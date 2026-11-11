@@ -477,9 +477,15 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         mux_loops.push_back(loops_[i].get());
     }
-    mux_.reset(
-        new MuxService(config_, metadata_, router_.get(), exec_.get(), pool_.get(), mux_loops)
-    );
+    mux_.reset(new MuxService(
+        config_,
+        metadata_,
+        router_.get(),
+        exec_.get(),
+        pool_.get(),
+        mux_loops,
+        [this](std::size_t shard) { on_mux_conn_closed(shard); }
+    ));
 }
 
 ReactorServer::~ReactorServer() {
@@ -910,6 +916,9 @@ void ReactorServer::accept_ready() {
         options.shutting_down = &shutting_down_;
         const std::uint64_t id = next_connection_id_++;
         options.on_closed = [this](std::uint64_t closed_id) { on_conn_closed(closed_id); };
+        options.on_mux_adopted = [this](std::uint64_t adopted_id) {
+            on_mux_conn_adopted(adopted_id);
+        };
 
         std::shared_ptr<Stream> stream;
         try {
@@ -940,6 +949,28 @@ void ReactorServer::accept_ready() {
         } else {
             loops_[shard]->post([connection]() { connection->start(); });
         }
+    }
+}
+
+void ReactorServer::on_mux_conn_adopted(std::uint64_t id) {
+    BasicLockGuard lock(connections_mutex_);
+    connections_.erase(id);
+}
+
+void ReactorServer::on_mux_conn_closed(std::size_t shard) {
+    bool resume = false;
+    {
+        BasicLockGuard lock(connections_mutex_);
+        if (shard < shard_connections_.size() && shard_connections_[shard] > 0U) {
+            --shard_connections_[shard];
+        }
+        if (listener_paused_) {
+            listener_paused_ = false;
+            resume = true;
+        }
+    }
+    if (resume && !shutting_down_.load() && !loops_.empty()) {
+        loops_[0]->post([this]() { resume_listener(); });
     }
 }
 

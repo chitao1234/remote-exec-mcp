@@ -129,7 +129,15 @@ void test_handshake_control_and_target_info() {
 
     std::vector<EventLoop*> loops;
     loops.push_back(&loop);
-    MuxService service(config, metadata, &router, nullptr, nullptr, loops);
+    MuxService service(
+        config,
+        metadata,
+        &router,
+        nullptr,
+        nullptr,
+        loops,
+        std::function<void(std::size_t)>()
+    );
 
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);

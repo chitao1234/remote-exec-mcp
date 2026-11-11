@@ -48,6 +48,8 @@ public:
 private:
     void accept_ready();
     void on_conn_closed(std::uint64_t id);
+    void on_mux_conn_adopted(std::uint64_t id);
+    void on_mux_conn_closed(std::size_t shard);
     void stop_loops();
     void finalize();
     void schedule_exec_tick();

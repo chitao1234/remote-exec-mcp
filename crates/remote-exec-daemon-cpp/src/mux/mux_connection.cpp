@@ -120,6 +120,7 @@ void MuxConnection::close() {
     if (closed_) {
         return;
     }
+    std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
     if (session_) {
         session_->on_connection_closed();
@@ -137,6 +138,7 @@ void MuxConnection::close() {
     if (service_ != nullptr) {
         service_->on_closed(id_);
     }
+    (void)keep_alive;
 }
 
 void MuxConnection::request_close() {

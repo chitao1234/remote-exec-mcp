@@ -36,6 +36,7 @@ public:
         std::atomic<bool>* shutting_down;
         std::function<void()> on_first_request;
         std::function<void(std::uint64_t)> on_closed;
+        std::function<void(std::uint64_t)> on_mux_adopted;
     };
 
     HttpConn(
@@ -107,6 +108,7 @@ private:
     std::atomic<bool>* shutting_down_;
     std::function<void()> on_first_request_;
     std::function<void(std::uint64_t)> on_closed_;
+    std::function<void(std::uint64_t)> on_mux_adopted_;
 
     ByteBuffer input_;
     std::string output_;

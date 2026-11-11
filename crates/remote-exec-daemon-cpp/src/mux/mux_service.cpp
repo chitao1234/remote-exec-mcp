@@ -16,9 +16,11 @@ MuxService::MuxService(
     const ReactorRouter* router,
     ExecService* exec,
     BlockingPool* pool,
-    const std::vector<EventLoop*>& loops
+    const std::vector<EventLoop*>& loops,
+    const std::function<void(std::size_t)>& on_listener_closed
 )
-    : session_options_(), loops_(loops), mutex_(), active_(), current_() {
+    : session_options_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
+      active_(), listener_connections_(), reverse_closed_(), current_() {
     session_options_.config = &config;
     session_options_.metadata = &metadata;
     session_options_.router = router;
@@ -30,17 +32,24 @@ MuxService::~MuxService() {
     close_all();
 }
 
-void MuxService::adopt(
+bool MuxService::adopt(
     std::uint64_t id,
     std::size_t shard,
     const std::shared_ptr<Stream>& stream,
     const std::string& initial_input
 ) {
+    return adopt_internal(id, shard, stream, initial_input, true);
+}
+
+bool MuxService::adopt_internal(
+    std::uint64_t id,
+    std::size_t shard,
+    const std::shared_ptr<Stream>& stream,
+    const std::string& initial_input,
+    bool listener_connection
+) {
     if (!stream || shard >= loops_.size() || loops_[shard] == nullptr) {
-        if (stream) {
-            stream->close();
-        }
-        return;
+        return false;
     }
 
     std::shared_ptr<MuxConnection> connection(
@@ -56,12 +65,16 @@ void MuxService::adopt(
             previous = it->second;
         }
         active_[id] = connection;
+        if (listener_connection) {
+            listener_connections_[id] = shard;
+        }
     }
     if (previous) {
         previous->request_close();
     }
 
     connection->start(initial_input);
+    return true;
 }
 
 void MuxService::adopt_reverse(
@@ -79,7 +92,7 @@ void MuxService::adopt_reverse(
         BasicLockGuard lock(mutex_);
         reverse_closed_[id] = on_closed;
     }
-    adopt(id, 0U, stream, std::string());
+    (void)adopt_internal(id, 0U, stream, std::string(), false);
 }
 
 void MuxService::close_all() {
@@ -94,6 +107,7 @@ void MuxService::close_all() {
             connections.push_back(it->second);
         }
         active_.clear();
+        listener_connections_.clear();
         reverse_closed_.clear();
         current_.clear();
     }
@@ -123,12 +137,21 @@ void MuxService::on_hello(std::uint64_t id, const std::string& broker_id) {
 
 void MuxService::on_closed(std::uint64_t id) {
     std::function<void()> reverse_closed;
+    bool listener_closed = false;
+    std::size_t listener_shard = 0U;
     {
         BasicLockGuard lock(mutex_);
         const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
             active_.find(id);
         if (it != active_.end()) {
             active_.erase(it);
+        }
+        const std::map<std::uint64_t, std::size_t>::iterator listener =
+            listener_connections_.find(id);
+        if (listener != listener_connections_.end()) {
+            listener_closed = true;
+            listener_shard = listener->second;
+            listener_connections_.erase(listener);
         }
         const std::map<std::uint64_t, std::function<void()>>::iterator reverse =
             reverse_closed_.find(id);
@@ -144,6 +167,9 @@ void MuxService::on_closed(std::uint64_t id) {
                 ++current;
             }
         }
+    }
+    if (listener_closed && on_listener_closed_) {
+        on_listener_closed_(listener_shard);
     }
     if (reverse_closed) {
         reverse_closed();

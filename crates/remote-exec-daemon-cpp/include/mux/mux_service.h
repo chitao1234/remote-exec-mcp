@@ -27,12 +27,15 @@ public:
         const ReactorRouter* router,
         ExecService* exec,
         BlockingPool* pool,
-        const std::vector<EventLoop*>& loops
+        const std::vector<EventLoop*>& loops,
+        const std::function<void(std::size_t)>& on_listener_closed
     );
     ~MuxService();
 
     // Called on the shard loop that owns the adopted stream.
-    void adopt(
+    // Returns false only when the connection could not be adopted. Once true,
+    // MuxService owns the stream and reports closure through its callbacks.
+    bool adopt(
         std::uint64_t id,
         std::size_t shard,
         const std::shared_ptr<Stream>& stream,
@@ -56,10 +59,20 @@ public:
     MuxService& operator=(const MuxService&) = delete;
 
 private:
+    bool adopt_internal(
+        std::uint64_t id,
+        std::size_t shard,
+        const std::shared_ptr<Stream>& stream,
+        const std::string& initial_input,
+        bool listener_connection
+    );
+
     MuxSession::Options session_options_;
     std::vector<EventLoop*> loops_;
     BasicMutex mutex_;
+    std::function<void(std::size_t)> on_listener_closed_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
+    std::map<std::uint64_t, std::size_t> listener_connections_;
     std::map<std::uint64_t, std::function<void()>> reverse_closed_;
     std::map<std::string, std::uint64_t> current_;
 };

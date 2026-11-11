@@ -216,7 +216,7 @@ HttpConn::HttpConn(
       exec_(options.exec), tunnel_(options.tunnel), mux_(options.mux),
       max_header_bytes_(options.max_header_bytes), max_body_bytes_(options.max_body_bytes),
       idle_timeout_ms_(options.idle_timeout_ms), shutting_down_(options.shutting_down),
-      on_closed_(options.on_closed),
+      on_closed_(options.on_closed), on_mux_adopted_(options.on_mux_adopted),
       input_(input_limit_for(options.max_header_bytes, options.max_body_bytes)), output_offset_(0U),
       state_(State::Reading), closed_(false), head_parsed_(false), first_request_(true),
       keep_alive_(true), close_after_write_(false), upgrade_after_write_(false), header_end_(0U),
@@ -620,13 +620,17 @@ void HttpConn::finish_mux_upgrade() {
     state_ = State::Closed;
     cancel_timer();
     loop_->remove(fd_);
+    if (mux_ != nullptr && mux_->adopt(id_, shard_index_, transport, initial_input)) {
+        if (on_mux_adopted_) {
+            on_mux_adopted_(id_);
+        }
+        return;
+    }
+    if (transport) {
+        transport->close();
+    }
     if (on_closed_) {
         on_closed_(id_);
-    }
-    if (mux_ != nullptr) {
-        mux_->adopt(id_, shard_index_, transport, initial_input);
-    } else if (transport) {
-        transport->close();
     }
 }
 
