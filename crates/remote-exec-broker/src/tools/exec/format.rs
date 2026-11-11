@@ -26,6 +26,15 @@ pub(super) fn format_exec_text(
     response: &ExecResponse,
     session_id: Option<&str>,
 ) -> String {
+    format_exec_text_with_status(cmd, response, session_id, None)
+}
+
+pub(super) fn format_exec_text_with_status(
+    cmd: Option<&str>,
+    response: &ExecResponse,
+    session_id: Option<&str>,
+    status_override: Option<&str>,
+) -> String {
     let response = response.output();
     let command = cmd
         .map(|cmd| format!("Command: {cmd}\n"))
@@ -34,10 +43,13 @@ pub(super) fn format_exec_text(
         .original_token_count
         .map(|count| format!("\nOriginal token count: {count}"))
         .unwrap_or_default();
-    let status = match (response.exit_code, session_id) {
-        (Some(code), _) => format!("Process exited with code {code}"),
-        (None, Some(id)) => format!("Process running with session ID {id}"),
-        (None, None) => "Process running".to_string(),
+    let status = match status_override {
+        Some(status) => status.to_string(),
+        None => match (response.exit_code, session_id) {
+            (Some(code), _) => format!("Process exited with code {code}"),
+            (None, Some(id)) => format!("Process running with session ID {id}"),
+            (None, None) => "Process running".to_string(),
+        },
     };
 
     format!(

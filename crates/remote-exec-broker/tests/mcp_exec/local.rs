@@ -125,3 +125,66 @@ async fn exec_command_local_pipe_mode_preserves_stdout_stderr_order() {
         "stdout-1\nstderr-1\nstdout-2\nstderr-2\n"
     );
 }
+
+#[tokio::test]
+async fn exec_output_is_archived_and_reports_offsets() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": "local",
+                "cmd": "printf first; sleep 1.5; printf second",
+                "shell": LOCAL_TEST_SHELL,
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running local session")
+        .to_string();
+    assert_eq!(started.structured_content["status"], "running");
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .expect("transcript path")
+        .to_string();
+    assert!(
+        std::path::Path::new(&output_path).exists(),
+        "transcript should exist at {output_path}"
+    );
+    assert!(started.structured_content["total_bytes"].as_u64().unwrap() >= 5);
+
+    let mut polled = started;
+    for _ in 0..20 {
+        polled = fixture
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "chars": "",
+                    "yield_time_ms": 1000
+                }),
+            )
+            .await;
+        if polled.structured_content["exit_code"].as_i64() == Some(0) {
+            break;
+        }
+    }
+
+    assert_eq!(polled.structured_content["status"], "exited");
+    assert_eq!(polled.structured_content["exit_code"], 0);
+    assert_eq!(polled.structured_content["gap"], false);
+    let total = polled.structured_content["total_bytes"].as_u64().unwrap();
+    let next = polled.structured_content["next_offset"].as_u64().unwrap();
+    assert!(
+        next <= total,
+        "next_offset {next} must not exceed total {total}"
+    );
+    let transcript = std::fs::read_to_string(&output_path).unwrap();
+    assert!(transcript.contains("first"), "transcript: {transcript}");
+    assert!(transcript.contains("second"), "transcript: {transcript}");
+}

@@ -291,6 +291,17 @@ impl DaemonClient {
         self.link.read().expect("daemon link lock poisoned").clone()
     }
 
+    /// Attach to a live session's output stream. HTTP-only targets cannot stream.
+    pub(crate) async fn attach_exec(
+        &self,
+        attach: &remote_exec_proto::wire_contract::ExecAttach,
+    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
+        match self.daemon_link() {
+            Some(link) if link.supports_exec_stream() => link.attach_exec(attach).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         if let Some(link) = self.daemon_link() {
             return link.target_info().await;

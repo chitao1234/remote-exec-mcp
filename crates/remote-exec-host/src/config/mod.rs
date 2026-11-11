@@ -16,6 +16,9 @@ pub use yield_time::{YieldTimeConfig, YieldTimeOperation, YieldTimeOperationConf
 pub const DEFAULT_MAX_OPEN_SESSIONS: usize = 64;
 pub const DEFAULT_EXEC_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_EXEC_REPLAY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_TRANSCRIPT_PER_SESSION_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_TRANSCRIPT_MAX_ENTRIES: usize = 64;
+pub const DEFAULT_TRANSCRIPT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Daemon-side exec replay window.
 ///
@@ -71,7 +74,50 @@ fn default_exec_replay_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("remote-exec").join("exec-replay"))
 }
 
-fn state_root() -> Option<PathBuf> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DurationValue {
+    Text(String),
+    Seconds(u64),
+}
+
+pub(crate) fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = DurationValue::deserialize(deserializer)?;
+    match value {
+        DurationValue::Seconds(seconds) => Ok(Duration::from_secs(seconds)),
+        DurationValue::Text(text) => parse_duration(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid duration `{text}`; use a number of seconds or a value like `30s`, `15m`, `24h`"
+            ))
+        }),
+    }
+}
+
+pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (number, unit) = text.split_at(
+        text.find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    let value: u64 = number.parse().ok()?;
+    let multiplier_ms = match unit.trim() {
+        "" | "s" => 1_000,
+        "ms" => 1,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(Duration::from_millis(value.checked_mul(multiplier_ms)?))
+}
+
+pub(crate) fn state_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")

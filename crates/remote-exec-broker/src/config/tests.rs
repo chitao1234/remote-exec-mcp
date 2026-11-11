@@ -739,3 +739,57 @@ path = "mcp"
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn exec_output_accepts_a_duration_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(
+        &dir,
+        format!(
+            "{}\n[exec_output]\ndir = {}\nttl = \"2h\"\n",
+            valid_target_config(DEFAULT_TEST_TARGET),
+            toml_string(dir.path())
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(config.exec_output.ttl, std::time::Duration::from_secs(7200));
+    assert_eq!(config.exec_output.dir, dir.path());
+}
+
+#[tokio::test]
+async fn exec_output_rejects_an_oversubscribed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = load_config(
+        &dir,
+        format!(
+            "{}\n[exec_output]\ndir = {}\nper_session_bytes = 1024\nmax_entries = 64\ntotal_bytes = 1024\n",
+            valid_target_config(DEFAULT_TEST_TARGET),
+            toml_string(dir.path())
+        ),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("exec_output.per_session_bytes * max_entries"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn exec_output_rejects_an_invalid_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = load_config(
+        &dir,
+        format!(
+            "{}\n[exec_output]\ndir = {}\nttl = \"soon\"\n",
+            valid_target_config(DEFAULT_TEST_TARGET),
+            toml_string(dir.path())
+        ),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid duration"), "{err}");
+}

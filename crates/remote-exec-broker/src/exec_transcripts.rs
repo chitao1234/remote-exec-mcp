@@ -1,0 +1,683 @@
+//! Broker-side exec transcript relay and fetch views.
+//!
+//! The execution daemon owns the process and its replay window. The broker
+//! relays pushed output into the local transcript store and keeps a bounded
+//! head/tail delta so each fetch can render a compact preview.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use remote_exec_host::exec::session::{ReplaySnapshot, SessionEvent, SessionExit};
+use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore};
+use remote_exec_proto::generated::contract::limits;
+use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::wire_contract::ExecAttach;
+use tokio::sync::{Mutex, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::daemon_client::DaemonClientError;
+use crate::exec_stream::ExecStream;
+use crate::target::TargetBackend;
+
+const BYTES_PER_TOKEN: u64 = 4;
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
+const RELAY_MIN_BACKOFF: Duration = Duration::from_millis(100);
+const RELAY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecViewStatus {
+    Running,
+    Exited,
+    Lost,
+}
+
+impl ExecViewStatus {
+    pub(crate) fn wire_value(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+impl From<SessionExit> for ExecViewStatus {
+    fn from(_exit: SessionExit) -> Self {
+        Self::Exited
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    received: u64,
+    finished: bool,
+    ready: bool,
+}
+
+/// Result of one fetch from a session's delta window.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExecFetch {
+    pub(crate) text: String,
+    pub(crate) from_offset: u64,
+    pub(crate) to_offset: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) earliest_offset: u64,
+    pub(crate) delta_token_count: u64,
+    pub(crate) truncated: bool,
+    pub(crate) gap: bool,
+    pub(crate) output_path: Option<String>,
+    pub(crate) status: ExecViewStatus,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) wall_time_seconds: f64,
+    pub(crate) running: bool,
+}
+
+pub(crate) struct ExecView {
+    pub(crate) public_session_id: String,
+    pub(crate) target: String,
+    pub(crate) session_command: String,
+    transcript_path: PathBuf,
+    started_at: Instant,
+    received: AtomicU64,
+    total: AtomicU64,
+    earliest: AtomicU64,
+    delivered: AtomicU64,
+    wall_time_ms: AtomicU64,
+    status: StdMutex<ExecViewStatus>,
+    exit_code: StdMutex<Option<i32>>,
+    delta: StdMutex<DeltaBuffer>,
+    gap: AtomicBool,
+    seen_replay: AtomicBool,
+    progress: watch::Sender<Progress>,
+    cancel: CancellationToken,
+}
+
+impl ExecView {
+    fn new(
+        public_session_id: String,
+        target: String,
+        session_command: String,
+        transcript_path: PathBuf,
+        received: u64,
+        total: u64,
+        earliest: u64,
+    ) -> Self {
+        let (progress, _) = watch::channel(Progress {
+            received,
+            finished: false,
+            ready: false,
+        });
+        Self {
+            public_session_id,
+            target,
+            session_command,
+            transcript_path,
+            started_at: Instant::now(),
+            received: AtomicU64::new(received),
+            total: AtomicU64::new(total.max(received)),
+            earliest: AtomicU64::new(earliest),
+            delivered: AtomicU64::new(received),
+            wall_time_ms: AtomicU64::new(0),
+            status: StdMutex::new(ExecViewStatus::Running),
+            exit_code: StdMutex::new(None),
+            delta: StdMutex::new(DeltaBuffer::new(received)),
+            gap: AtomicBool::new(false),
+            seen_replay: AtomicBool::new(false),
+            progress,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn received(&self) -> u64 {
+        self.received.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn status(&self) -> ExecViewStatus {
+        *self.status.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    fn observe_replay(&self, snapshot: &ReplaySnapshot) {
+        self.earliest
+            .fetch_max(snapshot.earliest_offset, Ordering::AcqRel);
+        self.total.fetch_max(snapshot.total_bytes, Ordering::AcqRel);
+        if snapshot.earliest_offset > self.received() {
+            self.gap.store(true, Ordering::Release);
+        }
+        self.notify();
+    }
+
+    fn record_output(&self, text: &str) {
+        let len = text.len() as u64;
+        let received = self.received.fetch_add(len, Ordering::AcqRel) + len;
+        self.total.fetch_max(received, Ordering::AcqRel);
+        self.delta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(text.as_bytes());
+        self.notify();
+    }
+
+    fn record_gap(&self, from_offset: u64, to_offset: u64) {
+        if from_offset < to_offset {
+            self.gap.store(true, Ordering::Release);
+        }
+        self.earliest.fetch_max(to_offset, Ordering::AcqRel);
+        self.notify();
+    }
+
+    fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Exited;
+        *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit.code();
+        self.wall_time_ms.store(wall_time_ms, Ordering::Release);
+        self.notify();
+    }
+
+    fn mark_lost(&self) {
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
+        self.notify();
+    }
+
+    fn notify(&self) {
+        let _ = self.progress.send_replace(Progress {
+            received: self.received(),
+            finished: self.status() != ExecViewStatus::Running,
+            ready: self.seen_replay.load(Ordering::Acquire),
+        });
+    }
+
+    pub(crate) async fn wait_until_ready(&self, timeout: Duration) -> bool {
+        let mut changes = self.progress.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.seen_replay.load(Ordering::Acquire) || self.status() != ExecViewStatus::Running
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, changes.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return self.seen_replay.load(Ordering::Acquire),
+            }
+        }
+    }
+
+    pub(crate) async fn wait_for_change(&self, after_received: u64, timeout: Duration) -> bool {
+        let mut changes = self.progress.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.received() > after_received || self.status() != ExecViewStatus::Running {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, changes.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return self.received() > after_received,
+            }
+        }
+    }
+
+    pub(crate) async fn wait_until_received(&self, target: u64, timeout: Duration) -> bool {
+        let mut changes = self.progress.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.received() >= target || self.status() != ExecViewStatus::Running {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, changes.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return self.received() >= target,
+            }
+        }
+    }
+
+    pub(crate) fn target_total(&self) -> u64 {
+        self.total.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fetch(&self, max_output_tokens: Option<u32>) -> ExecFetch {
+        let (rendered, to_offset, delta_bytes) = {
+            let mut delta = self.delta.lock().unwrap_or_else(|p| p.into_inner());
+            let to_offset = delta.end_offset();
+            let rendered = delta.render(&self.transcript_path, max_output_tokens);
+            let delta_bytes = to_offset.saturating_sub(delta.start_offset());
+            delta.reset();
+            (rendered, to_offset, delta_bytes)
+        };
+        self.delivered.store(to_offset, Ordering::Release);
+        let status = self.status();
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        ExecFetch {
+            text: rendered.text,
+            from_offset: rendered.from_offset,
+            to_offset,
+            total_bytes: self.total.load(Ordering::Acquire).max(to_offset),
+            earliest_offset: self.earliest.load(Ordering::Acquire),
+            delta_token_count: delta_bytes.div_ceil(BYTES_PER_TOKEN),
+            truncated: rendered.omitted > 0,
+            gap: self.gap.swap(false, Ordering::AcqRel),
+            output_path: Some(self.transcript_path.display().to_string()),
+            status,
+            exit_code,
+            wall_time_seconds: if status == ExecViewStatus::Running {
+                self.started_at.elapsed().as_secs_f64()
+            } else {
+                self.wall_time_ms.load(Ordering::Acquire) as f64 / 1000.0
+            },
+            running: status == ExecViewStatus::Running,
+        }
+    }
+}
+
+struct Rendered {
+    text: String,
+    from_offset: u64,
+    omitted: u64,
+}
+
+#[derive(Default)]
+struct DeltaBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    start_offset: u64,
+    end_offset: u64,
+}
+
+impl DeltaBuffer {
+    fn new(offset: u64) -> Self {
+        Self {
+            start_offset: offset,
+            end_offset: offset,
+            ..Self::default()
+        }
+    }
+
+    fn start_offset(&self) -> u64 {
+        self.start_offset
+    }
+
+    fn end_offset(&self) -> u64 {
+        self.end_offset
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let head_limit = max_head_bytes();
+        let mut remaining = bytes;
+        if self.head.len() < head_limit {
+            let take = (head_limit - self.head.len()).min(remaining.len());
+            self.head.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+        }
+        let tail_limit = max_tail_bytes();
+        if tail_limit == 0 {
+            self.tail.clear();
+        } else if !remaining.is_empty() {
+            if remaining.len() >= tail_limit {
+                self.tail = remaining[remaining.len() - tail_limit..]
+                    .iter()
+                    .copied()
+                    .collect();
+            } else {
+                let overflow = self
+                    .tail
+                    .len()
+                    .saturating_add(remaining.len())
+                    .saturating_sub(tail_limit);
+                self.tail.drain(..overflow);
+                self.tail.extend(remaining.iter().copied());
+            }
+        }
+        self.end_offset += bytes.len() as u64;
+    }
+
+    fn reset(&mut self) {
+        self.head.clear();
+        self.tail.clear();
+        self.start_offset = self.end_offset;
+    }
+
+    fn render(&self, path: &Path, max_output_tokens: Option<u32>) -> Rendered {
+        let limit_tokens = u64::from(max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS as u32))
+            .min(limits::MAX_PREVIEW_TOKENS);
+        let budget = (limit_tokens * BYTES_PER_TOKEN) as usize;
+        let head_len = self.head.len().min(budget / 2);
+        let tail_len = self.tail.len().min(budget - head_len);
+        let total = (self.end_offset - self.start_offset) as usize;
+        let retained = head_len + tail_len;
+        let omitted = total.saturating_sub(retained);
+        if omitted == 0 {
+            let mut bytes = self.head.clone();
+            bytes.extend(self.tail.iter().copied());
+            return Rendered {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                from_offset: self.start_offset,
+                omitted: 0,
+            };
+        }
+        let hole_from = self.start_offset + head_len as u64;
+        let hole_to = self.end_offset - tail_len as u64;
+        let mut text = String::from_utf8_lossy(&self.head[..head_len]).into_owned();
+        text.push_str(&format!(
+            "\n[... {omitted} bytes omitted (offsets {hole_from}..{hole_to}); full output: {} ...]\n",
+            path.display()
+        ));
+        let tail: Vec<u8> = self
+            .tail
+            .iter()
+            .copied()
+            .skip(self.tail.len() - tail_len)
+            .collect();
+        text.push_str(&String::from_utf8_lossy(&tail));
+        Rendered {
+            text,
+            from_offset: self.start_offset,
+            omitted: omitted as u64,
+        }
+    }
+}
+
+fn max_head_bytes() -> usize {
+    ((limits::MAX_PREVIEW_TOKENS / 2) * BYTES_PER_TOKEN) as usize
+}
+
+fn max_tail_bytes() -> usize {
+    ((limits::MAX_PREVIEW_TOKENS / 2) * BYTES_PER_TOKEN) as usize
+}
+
+#[derive(Clone)]
+pub(crate) struct ExecTranscripts {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: TranscriptStore,
+    views: Mutex<HashMap<String, Arc<ExecView>>>,
+}
+
+impl ExecTranscripts {
+    pub(crate) async fn open(config: TranscriptConfig) -> std::io::Result<Self> {
+        let store = TranscriptStore::open(config).await?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                store,
+                views: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    pub(crate) async fn open_view(
+        &self,
+        public_session_id: &str,
+        target: &str,
+        session_command: &str,
+    ) -> std::io::Result<Arc<ExecView>> {
+        let opened = self
+            .inner
+            .store
+            .open_session(public_session_id, "running")
+            .await?;
+        let view = Arc::new(ExecView::new(
+            public_session_id.to_string(),
+            target.to_string(),
+            session_command.to_string(),
+            opened.path,
+            opened.received_offset,
+            opened.total_bytes,
+            opened.earliest_offset,
+        ));
+        self.inner
+            .views
+            .lock()
+            .await
+            .insert(public_session_id.to_string(), view.clone());
+        Ok(view)
+    }
+
+    pub(crate) async fn view(&self, public_session_id: &str) -> Option<Arc<ExecView>> {
+        self.inner
+            .views
+            .lock()
+            .await
+            .get(public_session_id)
+            .cloned()
+    }
+
+    pub(crate) async fn remove(&self, public_session_id: &str) {
+        if let Some(view) = self.inner.views.lock().await.remove(public_session_id) {
+            view.cancel();
+        }
+    }
+
+    async fn close(&self, public_session_id: &str, status: &str) {
+        let _ = self.inner.store.close(public_session_id, status).await;
+    }
+}
+
+/// Start relaying a pushed session into its transcript.
+pub(crate) fn spawn_relay(
+    backend: TargetBackend,
+    transcripts: ExecTranscripts,
+    view: Arc<ExecView>,
+    daemon_session_id: String,
+    stream: ExecStream,
+) {
+    tokio::spawn(async move {
+        relay_loop(backend, transcripts, view, daemon_session_id, stream).await;
+    });
+}
+
+async fn relay_loop(
+    backend: TargetBackend,
+    transcripts: ExecTranscripts,
+    view: Arc<ExecView>,
+    daemon_session_id: String,
+    mut stream: ExecStream,
+) {
+    loop {
+        match relay_stream(&transcripts, &view, stream).await {
+            StreamEnd::Exit => return,
+            StreamEnd::Closed => {}
+        }
+        if view.cancel.is_cancelled() {
+            return;
+        }
+        let mut backoff = RELAY_MIN_BACKOFF;
+        loop {
+            let attach = ExecAttach {
+                daemon_session_id: daemon_session_id.clone(),
+                from_offset: view.received(),
+            };
+            match backend.attach_exec(&attach).await {
+                Ok(Some(next)) => {
+                    stream = next;
+                    break;
+                }
+                Ok(None) => {
+                    view.mark_lost();
+                    transcripts.close(&view.public_session_id, "lost").await;
+                    return;
+                }
+                Err(error) if is_unknown_session(&error) => {
+                    view.mark_lost();
+                    transcripts.close(&view.public_session_id, "lost").await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        target = %view.target,
+                        session_id = %view.public_session_id,
+                        "exec relay reattach failed"
+                    );
+                    tokio::select! {
+                        _ = view.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
+                }
+            }
+        }
+    }
+}
+
+fn is_unknown_session(error: &DaemonClientError) -> bool {
+    error.is_rpc_error_code(RpcErrorCode::UnknownSession)
+}
+
+enum StreamEnd {
+    Exit,
+    Closed,
+}
+
+async fn relay_stream(
+    transcripts: &ExecTranscripts,
+    view: &ExecView,
+    mut stream: ExecStream,
+) -> StreamEnd {
+    loop {
+        match stream.recv().await {
+            Some(SessionEvent::ReplayInfo(snapshot)) => view.observe_replay(&snapshot),
+            Some(SessionEvent::Output { text, .. }) => {
+                let offset = view.received();
+                if let Err(error) = transcripts
+                    .inner
+                    .store
+                    .append(&view.public_session_id, offset, text.as_bytes())
+                    .await
+                {
+                    tracing::error!(
+                        %error,
+                        session_id = %view.public_session_id,
+                        "failed to append exec transcript output"
+                    );
+                    return StreamEnd::Closed;
+                }
+                view.record_output(&text);
+                stream.acknowledge(view.received()).await;
+            }
+            Some(SessionEvent::Gap {
+                from_offset,
+                to_offset,
+            }) => view.record_gap(from_offset, to_offset),
+            Some(SessionEvent::Exit { exit, wall_time_ms }) => {
+                transcripts.close(&view.public_session_id, "exited").await;
+                view.finish(exit, wall_time_ms);
+                return StreamEnd::Exit;
+            }
+            None => return StreamEnd::Closed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeltaBuffer, ExecFetch, ExecTranscripts, ExecView, ExecViewStatus};
+    use remote_exec_host::exec::session::SessionExit;
+    use remote_exec_host::exec::transcript_store::TranscriptConfig;
+    use std::time::Duration;
+
+    fn config(root: &std::path::Path) -> TranscriptConfig {
+        TranscriptConfig {
+            dir: root.to_path_buf(),
+            per_session_bytes: 4096,
+            max_entries: 4,
+            total_bytes: 16384,
+            ttl: Duration::from_secs(3600),
+        }
+    }
+
+    async fn view(root: &std::path::Path) -> (ExecTranscripts, ArcView) {
+        let transcripts = ExecTranscripts::open(config(root)).await.unwrap();
+        let view = transcripts
+            .open_view("sess_1", "builder-a", "echo hi")
+            .await
+            .unwrap();
+        (transcripts, view)
+    }
+
+    type ArcView = std::sync::Arc<ExecView>;
+
+    #[test]
+    fn delta_buffer_renders_head_and_tail_with_offsets() {
+        let mut buffer = DeltaBuffer::new(10);
+        buffer.push(b"0123456789");
+        buffer.push(&vec![b'x'; 3 * 1024 * 1024]);
+        buffer.push(b"abcdefghij");
+        let rendered = buffer.render(std::path::Path::new("/tmp/out.log"), Some(10));
+        assert!(rendered.text.contains("bytes omitted (offsets"));
+        assert!(rendered.text.contains("full output: /tmp/out.log"));
+        assert!(rendered.text.starts_with("0123456789"));
+        assert!(rendered.text.ends_with("abcdefghij"));
+        assert!(rendered.omitted > 0);
+        assert_eq!(rendered.from_offset, 10);
+    }
+
+    #[test]
+    fn delta_buffer_renders_the_whole_delta_when_it_fits() {
+        let mut buffer = DeltaBuffer::new(4);
+        buffer.push(b"hello");
+        let rendered = buffer.render(std::path::Path::new("/tmp/out.log"), Some(10));
+        assert_eq!(rendered.text, "hello");
+        assert_eq!(rendered.omitted, 0);
+        assert_eq!(rendered.from_offset, 4);
+    }
+
+    #[tokio::test]
+    async fn fetch_advances_delivery_and_resets_the_delta() {
+        let root = tempfile::tempdir().unwrap();
+        let (transcripts, view) = view(root.path()).await;
+        view.record_output("hello ");
+        view.record_output("world");
+        let fetch: ExecFetch = view.fetch(Some(100));
+        assert_eq!(fetch.text, "hello world");
+        assert_eq!(fetch.from_offset, 0);
+        assert_eq!(fetch.to_offset, 11);
+        assert_eq!(fetch.delta_token_count, 3);
+        assert!(fetch.running);
+
+        let second = view.fetch(Some(100));
+        assert!(second.text.is_empty());
+        assert_eq!(second.from_offset, 11);
+        assert_eq!(second.to_offset, 11);
+
+        assert_eq!(view.received(), 11);
+        let _ = transcripts;
+    }
+
+    #[tokio::test]
+    async fn exit_status_is_reported_by_fetches() {
+        let root = tempfile::tempdir().unwrap();
+        let (transcripts, view) = view(root.path()).await;
+        view.record_output("done");
+        view.finish(SessionExit::Exited(7), 1200);
+        let fetch = view.fetch(Some(100));
+        assert_eq!(fetch.status, ExecViewStatus::Exited);
+        assert_eq!(fetch.exit_code, Some(7));
+        assert!(!fetch.running);
+        assert_eq!(fetch.wall_time_seconds, 1.2);
+        let _ = transcripts;
+    }
+}

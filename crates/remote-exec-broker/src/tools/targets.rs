@@ -116,6 +116,7 @@ mod tests {
         let state = BrokerState::new(BrokerStateInit {
             enable_transfer_compression: true,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+            exec_transcripts: None,
             disable_structured_content: false,
             prepend_tool_names: true,
             health_refresh_intervals: crate::state::TargetHealthRefreshIntervals {

@@ -101,9 +101,12 @@ impl BrokerFixture {
         std::fs::write(
             &config_path,
             format!(
-                "{}\n{}",
+                "{}\n{}\n[exec_output]\ndir = {}",
                 daemon_a.target_config_fragment(),
                 daemon_b.target_config_fragment(),
+                test_helpers::toml_string(
+                    &tempdir.path().join("transcripts").display().to_string()
+                ),
             ),
         )
         .unwrap();
@@ -336,6 +339,11 @@ impl DaemonFixture {
     pub async fn restart(&mut self) {
         self.stop().await;
         self.start().await;
+    }
+
+    pub async fn drop_connections(&self) {
+        self.proxy.drop_connections().await;
+        self.proxy.assert_no_task_panics().await;
     }
 
     pub async fn drop_port_tunnels(&self) {
@@ -588,6 +596,7 @@ mod tests {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),
                 active_port_tunnels: Arc::new(Mutex::new(Vec::new())),
+                active_connections: Arc::new(Mutex::new(Vec::new())),
                 background_tasks: Arc::new(Mutex::new(Vec::new())),
                 shutdown: None,
                 handle: None,

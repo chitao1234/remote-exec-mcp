@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use remote_exec_host::exec::replay_log::{ReplayGap, ReplayGapReason};
+use remote_exec_host::exec::session::{ReplaySnapshot, SessionEvent, SessionExit};
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxHandle, MuxStream, RpcError, RpcOperation, read_frame,
     read_response_json, read_welcome, start_client, write_hello, write_json, write_request,
 };
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ControlPing, ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove,
-    ForwardRemoveAck, Hello, Welcome,
+    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ForwardAccept, ForwardRegister,
+    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello, ReplayInfo, Welcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -107,6 +109,13 @@ impl DaemonLink {
     #[allow(dead_code, reason = "forwarding will read negotiated limits")]
     pub(crate) fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    pub(crate) fn supports_exec_stream(&self) -> bool {
+        self.welcome
+            .capabilities
+            .iter()
+            .any(|capability| capability == "exec_stream")
     }
 
     pub(crate) async fn open_stream(&self) -> Result<MuxStream, DaemonClientError> {
@@ -301,6 +310,99 @@ impl DaemonLink {
         Ok(info)
     }
 
+    pub(crate) async fn attach_exec(
+        &self,
+        attach: &ExecAttach,
+    ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
+        let mut stream = self
+            .handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        write_json(&mut stream, MessageKind::ExecAttach, attach)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (event_tx, event_rx) = mpsc::channel(64);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<u64>(64);
+
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let Ok((kind, body)) = read_frame(&mut reader).await else {
+                    break;
+                };
+                let event = match kind {
+                    MessageKind::ReplayInfo => serde_json::from_slice::<ReplayInfo>(&body)
+                        .ok()
+                        .map(|info| {
+                            SessionEvent::ReplayInfo(ReplaySnapshot {
+                                earliest_offset: info.earliest_offset,
+                                total_bytes: info.total_bytes,
+                                gaps: info.gaps.into_iter().map(map_gap).collect(),
+                            })
+                        }),
+                    MessageKind::ExecOutputChunk => {
+                        serde_json::from_slice::<ExecOutputChunk>(&body)
+                            .ok()
+                            .map(|chunk| SessionEvent::Output {
+                                seq: chunk.seq,
+                                text: chunk.text,
+                            })
+                    }
+                    MessageKind::ExecGap => {
+                        serde_json::from_slice::<GapInfo>(&body)
+                            .ok()
+                            .map(|gap| SessionEvent::Gap {
+                                from_offset: gap.from_offset,
+                                to_offset: gap.to_offset,
+                            })
+                    }
+                    MessageKind::ExecExit => {
+                        if let Ok(frame) = serde_json::from_slice::<ExecExit>(&body) {
+                            let exit = match frame.signal {
+                                Some(signal) => SessionExit::Signaled(signal),
+                                None => SessionExit::Exited(frame.code),
+                            };
+                            let _ = event_tx
+                                .send(SessionEvent::Exit {
+                                    exit,
+                                    wall_time_ms: frame.wall_time_ms,
+                                })
+                                .await;
+                        }
+                        break;
+                    }
+                    MessageKind::Error => break,
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    if event_tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let ack_task = tokio::spawn(async move {
+            while let Some(through_offset) = ack_rx.recv().await {
+                let ack = ExecAck { through_offset };
+                if write_json(&mut writer, MessageKind::ExecAck, &ack)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+        });
+
+        Ok(crate::exec_stream::ExecStream::new(
+            event_rx,
+            ack_tx,
+            vec![reader_task, ack_task],
+        ))
+    }
+
     pub(crate) async fn exec_start(
         &self,
         request: &remote_exec_proto::rpc::ExecStartRequest,
@@ -404,6 +506,14 @@ impl DaemonLink {
         read_response_json(&mut stream, operation)
             .await
             .map_err(map_rpc_error)
+    }
+}
+
+fn map_gap(gap: GapInfo) -> ReplayGap {
+    ReplayGap {
+        from_offset: gap.from_offset,
+        to_offset: gap.to_offset,
+        reason: ReplayGapReason::ReplayOverflow,
     }
 }
 

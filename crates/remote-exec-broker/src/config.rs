@@ -38,6 +38,8 @@ pub struct BrokerConfig {
     #[serde(default)]
     pub transfer_limits: TransferLimits,
     #[serde(default)]
+    pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
+    #[serde(default)]
     pub disable_structured_content: bool,
     #[serde(default = "default_prepend_tool_names")]
     pub prepend_tool_names: bool,
@@ -565,6 +567,7 @@ impl BrokerConfig {
         anyhow::ensure!(!self.broker_id.is_empty(), "broker_id must not be empty");
         self.mcp.validate()?;
         self.transfer_limits.validate()?;
+        self.exec_output.validate()?;
         self.port_forward_limits.validate()?;
         self.tools.validate()?;
         self.health_refresh.validate()?;

@@ -1,15 +1,25 @@
 mod format;
 
+use std::time::Duration;
+
 use anyhow::Context;
 
 use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::rpc::{
     ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
-    ExecStartResponse,
+    ExecStartResponse, ExecWarning,
 };
 
+use crate::exec_transcripts::{ExecFetch, ExecViewStatus};
 use crate::mcp_server::ToolCallOutput;
-use format::{format_exec_text, prepend_warning_text};
+use format::{format_exec_text, format_exec_text_with_status, prepend_warning_text};
+
+const DEFAULT_POLL_WAIT_MS: u64 = 5_000;
+const DEFAULT_INPUT_WAIT_MS: u64 = 250;
+const MAX_WAIT_MS: u64 = 300_000;
+const INITIAL_REPLAY_WAIT: Duration = Duration::from_millis(100);
+const INITIAL_READY_WAIT: Duration = Duration::from_millis(100);
+const INPUT_RELAY_WAIT: Duration = Duration::from_millis(50);
 
 struct WriteStdinCompletion {
     output: ToolCallOutput,
@@ -46,13 +56,61 @@ pub async fn exec_command(
     validate_exec_response(&response)?;
 
     let session_command = input.cmd.clone();
+    if response.running() {
+        let start = exec_start_response(response.clone())?;
+        let daemon_instance_id = start.response.output().daemon_instance_id.clone();
+        let warnings = start.response.output().warnings.clone();
+        if let Some(stream) = state
+            .attach_exec(&input.target, &start.daemon_session_id)
+            .await?
+        {
+            if let Some(started) = state
+                .start_exec_stream(
+                    &input.target,
+                    &start.daemon_session_id,
+                    &daemon_instance_id,
+                    &session_command,
+                    stream,
+                )
+                .await?
+            {
+                let view = started.view;
+                view.wait_until_ready(INITIAL_READY_WAIT).await;
+                view.wait_until_received(view.target_total(), INITIAL_REPLAY_WAIT)
+                    .await;
+                let fetch = view.fetch(input.max_output_tokens);
+                let running = fetch.running;
+                let output = push_output(
+                    input.target.clone(),
+                    session_command.clone(),
+                    Some(started.public_session_id.as_str()),
+                    &fetch,
+                    warnings,
+                )?;
+                tracing::info!(
+                    tool = "exec_command",
+                    target = %input.target,
+                    running,
+                    exit_code = fetch.exit_code,
+                    public_session_id = %started.public_session_id,
+                    total_bytes = fetch.total_bytes,
+                    "exec command streamed"
+                );
+                if !running {
+                    state.remove_exec_session(&started.public_session_id).await;
+                }
+                return Ok(output);
+            }
+        }
+    }
+
     let session_id = if response.running() {
         let start_response = exec_start_response(response.clone())?;
         register_public_session(state, &input.target, &session_command, &start_response).await
     } else {
         None
     };
-    let output = response.output();
+    let output = response.output().clone();
 
     tracing::info!(
         tool = "exec_command",
@@ -103,6 +161,10 @@ async fn write_stdin_inner(
     state: &crate::BrokerState,
     input: WriteStdinInput,
 ) -> anyhow::Result<WriteStdinCompletion> {
+    if let Some(view) = state.exec_view(&input.session_id).await {
+        return write_stdin_streamed(state, input, view).await;
+    }
+
     let written = state
         .write_exec_session(
             &input.session_id,
@@ -116,6 +178,73 @@ async fn write_stdin_inner(
     validate_exec_response(&written.response)?;
 
     write_stdin_output(written.record, written.response, written.public_session_id)
+}
+
+async fn write_stdin_streamed(
+    state: &crate::BrokerState,
+    input: WriteStdinInput,
+    view: std::sync::Arc<crate::exec_transcripts::ExecView>,
+) -> anyhow::Result<WriteStdinCompletion> {
+    if let Some(target) = &input.target {
+        anyhow::ensure!(
+            target == &view.target,
+            "session does not belong to target `{target}`"
+        );
+    }
+    let chars = input.chars.clone().unwrap_or_default();
+    let mut warnings = Vec::new();
+    if !chars.is_empty() {
+        let written = match state
+            .write_exec_session(
+                &input.session_id,
+                input.target.as_deref(),
+                chars.clone(),
+                Some(0),
+                Some(0),
+                input.pty_size,
+            )
+            .await
+        {
+            Ok(written) => written,
+            Err(error) => {
+                state.remove_exec_session(&input.session_id).await;
+                return Err(error);
+            }
+        };
+        validate_exec_response(&written.response)?;
+        warnings = written.response.output().warnings.clone();
+    }
+
+    let delivered = view.delivered();
+    let wait_ms = input.yield_time_ms.unwrap_or(if chars.is_empty() {
+        DEFAULT_POLL_WAIT_MS
+    } else {
+        DEFAULT_INPUT_WAIT_MS
+    });
+    let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+    if chars.is_empty() {
+        view.wait_for_change(delivered, wait).await;
+    } else {
+        view.wait_for_change(delivered, INPUT_RELAY_WAIT).await;
+    }
+
+    let fetch = view.fetch(input.max_output_tokens);
+    let running = fetch.running;
+    let output = push_output(
+        view.target.clone(),
+        view.session_command.clone(),
+        Some(input.session_id.as_str()),
+        &fetch,
+        warnings,
+    )?;
+    if !running {
+        state.remove_exec_session(&input.session_id).await;
+    }
+    Ok(WriteStdinCompletion {
+        output,
+        running,
+        exit_code: fetch.exit_code,
+    })
 }
 
 async fn register_public_session(
@@ -156,6 +285,8 @@ fn exec_command_output(
         ),
         &output.warnings,
     );
+    let (next_offset, total_bytes) = chunk_offsets(&output);
+    let status = legacy_status(&output);
     Ok(ToolCallOutput::text_and_structured(
         text,
         serde_json::to_value(CommandToolResult {
@@ -167,6 +298,12 @@ fn exec_command_output(
             session_command: Some(session_command),
             original_token_count: output.original_token_count,
             output: output.output,
+            status,
+            output_path: None,
+            next_offset,
+            total_bytes,
+            gap: false,
+            earliest_offset: 0,
             warnings: output.warnings,
         })?,
     ))
@@ -186,6 +323,8 @@ fn write_stdin_output(
         ),
         &output.warnings,
     );
+    let (next_offset, total_bytes) = chunk_offsets(&output);
+    let status = legacy_status(&output);
     let result = CommandToolResult {
         target: record.target,
         chunk_id: output.chunk_id,
@@ -195,6 +334,12 @@ fn write_stdin_output(
         session_command: Some(record.session_command),
         original_token_count: output.original_token_count,
         output: output.output,
+        status,
+        output_path: None,
+        next_offset,
+        total_bytes,
+        gap: false,
+        earliest_offset: 0,
         warnings: output.warnings,
     };
     Ok(WriteStdinCompletion {
@@ -202,6 +347,91 @@ fn write_stdin_output(
         exit_code: result.exit_code,
         output: ToolCallOutput::text_and_structured(text, serde_json::to_value(result)?),
     })
+}
+
+fn push_output(
+    target: String,
+    session_command: String,
+    session_id: Option<&str>,
+    fetch: &ExecFetch,
+    warnings: Vec<ExecWarning>,
+) -> anyhow::Result<ToolCallOutput> {
+    let chunk_id = new_chunk_id();
+    let output = ExecOutputResponse {
+        daemon_instance_id: String::new(),
+        running: fetch.running,
+        chunk_id: Some(chunk_id),
+        wall_time_seconds: fetch.wall_time_seconds,
+        exit_code: fetch.exit_code,
+        original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
+        output: fetch.text.clone(),
+        warnings: warnings.clone(),
+    };
+    let response = if fetch.running {
+        ExecResponse::Running(ExecRunningResponse {
+            daemon_session_id: session_id.unwrap_or_default().to_string(),
+            output,
+        })
+    } else {
+        ExecResponse::Completed(ExecCompletedResponse { output })
+    };
+    let status_note = match fetch.status {
+        ExecViewStatus::Running => None,
+        ExecViewStatus::Exited if fetch.exit_code.is_some() => None,
+        ExecViewStatus::Exited => Some("Process exited".to_string()),
+        ExecViewStatus::Lost => {
+            Some("Process lost: the daemon no longer has this session".to_string())
+        }
+    };
+    let text = prepend_warning_text(
+        format_exec_text_with_status(
+            Some(session_command.as_str()),
+            &response,
+            session_id,
+            status_note.as_deref(),
+        ),
+        &warnings,
+    );
+    Ok(ToolCallOutput::text_and_structured(
+        text,
+        serde_json::to_value(CommandToolResult {
+            target,
+            chunk_id: response.output().chunk_id.clone(),
+            wall_time_seconds: fetch.wall_time_seconds,
+            exit_code: fetch.exit_code,
+            session_id: fetch
+                .running
+                .then(|| session_id.unwrap_or_default().to_string()),
+            session_command: Some(session_command),
+            original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
+            output: fetch.text.clone(),
+            status: fetch.status.wire_value().to_string(),
+            output_path: fetch.output_path.clone(),
+            next_offset: fetch.to_offset,
+            total_bytes: fetch.total_bytes,
+            gap: fetch.gap,
+            earliest_offset: fetch.earliest_offset,
+            warnings,
+        })?,
+    ))
+}
+
+fn chunk_offsets(output: &ExecOutputResponse) -> (u64, u64) {
+    let len = output.output.len() as u64;
+    (len, len)
+}
+
+fn legacy_status(output: &ExecOutputResponse) -> String {
+    if output.exit_code.is_some() {
+        "exited".to_string()
+    } else {
+        "running".to_string()
+    }
+}
+
+fn new_chunk_id() -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    id[..6].to_string()
 }
 
 fn exec_start_response(response: ExecResponse) -> anyhow::Result<ExecStartResponse> {

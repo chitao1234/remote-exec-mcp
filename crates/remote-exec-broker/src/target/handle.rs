@@ -226,6 +226,10 @@ pub(crate) struct RemoteTargetHandle<'a> {
 }
 
 impl TargetHandle {
+    pub(crate) fn backend(&self) -> TargetBackend {
+        self.backend.clone()
+    }
+
     fn new(
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
@@ -349,6 +353,13 @@ impl TargetHandle {
         req: &ExecWriteRequest,
     ) -> Result<ExecResponse, DaemonClientError> {
         self.backend.exec_write(req).await
+    }
+
+    pub(crate) async fn attach_exec(
+        &self,
+        attach: &remote_exec_proto::wire_contract::ExecAttach,
+    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
+        self.backend.attach_exec(attach).await
     }
 
     pub(crate) async fn patch_apply(

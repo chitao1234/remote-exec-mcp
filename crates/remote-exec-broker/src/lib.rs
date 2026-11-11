@@ -4,6 +4,8 @@ mod client;
 mod config;
 mod daemon_client;
 mod daemon_link;
+mod exec_stream;
+mod exec_transcripts;
 mod local;
 mod logging;
 mod mcp_server;

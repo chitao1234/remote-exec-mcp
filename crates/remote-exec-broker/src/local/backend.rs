@@ -7,6 +7,7 @@ use remote_exec_proto::rpc::{
 };
 
 use crate::daemon_client::DaemonClientError;
+use crate::exec_stream::ExecStream;
 
 #[derive(Clone)]
 pub struct LocalDaemonClient {
@@ -55,6 +56,46 @@ impl LocalDaemonClient {
         remote_exec_host::exec::exec_write_local(self.state.clone(), req.clone())
             .await
             .map_err(map_host_rpc_error)
+    }
+
+    pub async fn attach_exec(
+        &self,
+        attach: &remote_exec_proto::wire_contract::ExecAttach,
+    ) -> Result<ExecStream, DaemonClientError> {
+        let Some(output) = self.state.session_output(&attach.daemon_session_id).await else {
+            return Err(DaemonClientError::Rpc {
+                error: remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
+                    "Unknown daemon session",
+                ),
+            });
+        };
+        let Some(attachment) = output.attach() else {
+            return Err(DaemonClientError::Rpc {
+                error: remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
+                    "Session output is no longer available",
+                ),
+            });
+        };
+        let tail = output.tail(attachment, attach.from_offset);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<u64>(64);
+        let pump = tokio::spawn(async move {
+            let mut tail = tail;
+            while let Some(event) = tail.recv().await {
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let ack_output = output.clone();
+        let ack = tokio::spawn(async move {
+            while let Some(offset) = ack_rx.recv().await {
+                ack_output.acknowledge(offset).await;
+            }
+        });
+        Ok(ExecStream::new(event_rx, ack_tx, vec![pump, ack]))
     }
 
     pub async fn patch_apply(

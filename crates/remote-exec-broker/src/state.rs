@@ -25,6 +25,7 @@ use crate::{
 pub(crate) struct BrokerStateInit {
     pub(crate) enable_transfer_compression: bool,
     pub(crate) transfer_limits: TransferLimits,
+    pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -61,6 +62,7 @@ impl BrokerHostFilesystemConfig {
 pub struct BrokerState {
     pub(crate) enable_transfer_compression: bool,
     pub(crate) transfer_limits: TransferLimits,
+    pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -119,6 +121,11 @@ pub(crate) struct RegisteredExecSession {
     pub(crate) public_session_id: String,
 }
 
+pub(crate) struct StartedExecStream {
+    pub(crate) public_session_id: String,
+    pub(crate) view: std::sync::Arc<crate::exec_transcripts::ExecView>,
+}
+
 pub(crate) struct ExecSessionWrite {
     pub(crate) record: SessionRecord,
     pub(crate) response: ExecResponse,
@@ -130,6 +137,7 @@ impl BrokerState {
         Self {
             enable_transfer_compression: init.enable_transfer_compression,
             transfer_limits: init.transfer_limits,
+            exec_transcripts: init.exec_transcripts,
             disable_structured_content: init.disable_structured_content,
             prepend_tool_names: init.prepend_tool_names,
             health_refresh_intervals: init.health_refresh_intervals,
@@ -439,6 +447,89 @@ impl BrokerState {
         self.normalize_target_result(name, target.image_read(req).await)
     }
 
+    /// Attach to a daemon session's pushed output when the target supports it.
+    pub(crate) async fn attach_exec(
+        &self,
+        name: &str,
+        daemon_session_id: &str,
+    ) -> anyhow::Result<Option<crate::exec_stream::ExecStream>> {
+        let target = self.verified_target(name).await?;
+        let info = target.cached_daemon_info_after_verification(name).await?;
+        anyhow::ensure!(
+            info.capabilities.supports_exec,
+            "target `{name}` does not support command execution"
+        );
+        let attach = remote_exec_proto::wire_contract::ExecAttach {
+            daemon_session_id: daemon_session_id.to_string(),
+            from_offset: 0,
+        };
+        let stream = self.normalize_target_result(name, target.attach_exec(&attach).await)?;
+        Ok(stream)
+    }
+
+    /// Register a public session and start relaying its pushed output.
+    pub(crate) async fn start_exec_stream(
+        &self,
+        target: &str,
+        daemon_session_id: &str,
+        daemon_instance_id: &str,
+        session_command: &str,
+        stream: crate::exec_stream::ExecStream,
+    ) -> anyhow::Result<Option<StartedExecStream>> {
+        let Some(transcripts) = &self.exec_transcripts else {
+            return Ok(None);
+        };
+        let backend = self.verified_target(target).await?.backend();
+        let record = self
+            .sessions
+            .insert(
+                target.to_string(),
+                daemon_session_id.to_string(),
+                daemon_instance_id.to_string(),
+                session_command.to_string(),
+            )
+            .await;
+        let view = match transcripts
+            .open_view(&record.session_id, target, session_command)
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(%error, target, "failed to open exec transcript");
+                self.sessions.remove(&record.session_id).await;
+                return Ok(None);
+            }
+        };
+        crate::exec_transcripts::spawn_relay(
+            backend,
+            transcripts.clone(),
+            view.clone(),
+            daemon_session_id.to_string(),
+            stream,
+        );
+        Ok(Some(StartedExecStream {
+            public_session_id: record.session_id,
+            view,
+        }))
+    }
+
+    pub(crate) async fn exec_view(
+        &self,
+        public_session_id: &str,
+    ) -> Option<std::sync::Arc<crate::exec_transcripts::ExecView>> {
+        self.exec_transcripts
+            .as_ref()?
+            .view(public_session_id)
+            .await
+    }
+
+    pub(crate) async fn remove_exec_session(&self, public_session_id: &str) {
+        self.sessions.remove(public_session_id).await;
+        if let Some(transcripts) = &self.exec_transcripts {
+            transcripts.remove(public_session_id).await;
+        }
+    }
+
     pub(crate) async fn register_exec_session(
         &self,
         target: &str,
@@ -503,7 +594,7 @@ impl BrokerState {
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                self.sessions.remove(&record.session_id).await;
+                self.remove_exec_session(&record.session_id).await;
                 return Err(anyhow::anyhow!(unknown_process_id_message(
                     &record.session_id
                 )));
@@ -518,7 +609,7 @@ impl BrokerState {
                 if let Ok(info) = target.target_info().await {
                     if info.daemon_instance_id != record.daemon_instance_id {
                         target.invalidate_cached_daemon_info(&record.target).await;
-                        self.sessions.remove(&record.session_id).await;
+                        self.remove_exec_session(&record.session_id).await;
                         return Err(anyhow::anyhow!(unknown_process_id_message(
                             &record.session_id
                         )));
@@ -531,7 +622,7 @@ impl BrokerState {
         let public_session_id = if response.running() {
             Some(record.session_id.clone())
         } else {
-            self.sessions.remove(&record.session_id).await;
+            self.remove_exec_session(&record.session_id).await;
             None
         };
 
@@ -587,9 +678,17 @@ impl BrokerState {
         target: &str,
         daemon_instance_id: &str,
     ) -> usize {
-        self.sessions
+        let removed = self
+            .sessions
             .remove_target_instance(target, daemon_instance_id)
-            .await
+            .await;
+        let count = removed.len();
+        if let Some(transcripts) = &self.exec_transcripts {
+            for record in removed {
+                transcripts.remove(&record.session_id).await;
+            }
+        }
+        count
     }
 
     pub(crate) async fn transfer_remote_target<'a>(

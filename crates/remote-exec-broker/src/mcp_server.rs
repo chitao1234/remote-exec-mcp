@@ -261,6 +261,7 @@ mod tool_router_contract_tests {
         let state = crate::BrokerState::new(crate::state::BrokerStateInit {
             enable_transfer_compression: true,
             transfer_limits: Default::default(),
+            exec_transcripts: None,
             disable_structured_content: false,
             prepend_tool_names: true,
             health_refresh_intervals: crate::state::TargetHealthRefreshIntervals {

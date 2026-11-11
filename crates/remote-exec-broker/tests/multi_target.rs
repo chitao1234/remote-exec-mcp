@@ -1065,3 +1065,108 @@ async fn mux_cluster_reconnects_after_daemon_restart() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+#[tokio::test]
+async fn remote_exec_output_streams_into_a_transcript() {
+    let cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "printf first; sleep 1.5; printf second",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running remote session")
+        .to_string();
+    assert_eq!(started.structured_content["status"], "running");
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .expect("transcript path")
+        .to_string();
+    assert!(std::path::Path::new(&output_path).exists());
+
+    let mut polled = started;
+    for _ in 0..20 {
+        polled = cluster
+            .broker
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "target": DEFAULT_TEST_TARGET,
+                    "chars": "",
+                    "yield_time_ms": 1000
+                }),
+            )
+            .await;
+        if polled.structured_content["exit_code"].as_i64() == Some(0) {
+            break;
+        }
+    }
+
+    assert_eq!(polled.structured_content["status"], "exited");
+    assert_eq!(polled.structured_content["exit_code"], 0);
+    let transcript = std::fs::read_to_string(&output_path).unwrap();
+    assert!(transcript.contains("first"), "transcript: {transcript}");
+    assert!(transcript.contains("second"), "transcript: {transcript}");
+}
+
+#[tokio::test]
+async fn exec_stream_reattaches_after_transport_loss() {
+    let cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "i=0; while [ $i -lt 10 ]; do printf tick; i=$((i+1)); sleep 0.2; done",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running remote session")
+        .to_string();
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .expect("transcript path")
+        .to_string();
+
+    cluster.daemon_a.drop_connections().await;
+
+    let mut polled = started;
+    for _ in 0..50 {
+        polled = cluster
+            .broker
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "target": DEFAULT_TEST_TARGET,
+                    "chars": "",
+                    "yield_time_ms": 500
+                }),
+            )
+            .await;
+        if polled.structured_content["exit_code"].as_i64() == Some(0) {
+            break;
+        }
+    }
+
+    assert_eq!(polled.structured_content["exit_code"], 0);
+    let transcript = std::fs::read_to_string(&output_path).unwrap();
+    assert_eq!(
+        transcript.matches("tick").count(),
+        10,
+        "unexpected transcript: {transcript}"
+    );
+}

@@ -64,10 +64,15 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     )
     .await?;
     insert_local_target(&config, &mut targets).await?;
+    let exec_transcripts =
+        crate::exec_transcripts::ExecTranscripts::open(config.exec_output.clone())
+            .await
+            .context("failed to open exec transcript store")?;
 
     Ok(BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
         transfer_limits: config.transfer_limits,
+        exec_transcripts: Some(exec_transcripts),
         disable_structured_content: config.disable_structured_content,
         prepend_tool_names: config.prepend_tool_names,
         health_refresh_intervals: TargetHealthRefreshIntervals {
@@ -379,6 +384,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -540,6 +550,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -590,6 +605,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -634,6 +654,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -672,6 +697,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -749,6 +779,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: Default::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -946,6 +981,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: Default::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -1090,6 +1130,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: Default::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -1177,6 +1222,11 @@ mod tests {
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                    dir: std::env::temp_dir()
+                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    ..Default::default()
+                },
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),

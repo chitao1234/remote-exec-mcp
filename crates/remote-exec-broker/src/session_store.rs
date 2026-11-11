@@ -63,7 +63,11 @@ impl SessionStore {
         }
     }
 
-    pub async fn remove_target_instance(&self, target: &str, daemon_instance_id: &str) -> usize {
+    pub async fn remove_target_instance(
+        &self,
+        target: &str,
+        daemon_instance_id: &str,
+    ) -> Vec<SessionRecord> {
         let mut removed = Vec::new();
         {
             let mut guard = self.inner.write().await;
@@ -81,8 +85,7 @@ impl SessionStore {
             }
         }
 
-        let removed_count = removed.len();
-        for record in removed {
+        for record in &removed {
             tracing::info!(
                 session_id = %record.session_id,
                 target = %record.target,
@@ -92,7 +95,7 @@ impl SessionStore {
             );
         }
 
-        removed_count
+        removed
     }
 }
 
@@ -130,7 +133,7 @@ mod tests {
 
         let removed = store.remove_target_instance("target-a", "daemon-old").await;
 
-        assert_eq!(removed, 1);
+        assert_eq!(removed.len(), 1);
         assert!(store.get(&old_target_session.session_id).await.is_none());
         assert!(store.get(&new_target_session.session_id).await.is_some());
         assert!(store.get(&other_target_session.session_id).await.is_some());

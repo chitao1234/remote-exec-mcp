@@ -31,6 +31,14 @@ trait TargetBackendClient: Send + Sync {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>>;
 
+    fn attach_exec<'a>(
+        &'a self,
+        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
+    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
+        let _ = attach;
+        Box::pin(async { Ok(None) })
+    }
+
     fn patch_apply<'a>(
         &'a self,
         req: &'a PatchApplyRequest,
@@ -115,6 +123,13 @@ impl TargetBackend {
         self.client.exec_write(req).await
     }
 
+    pub(crate) async fn attach_exec(
+        &self,
+        attach: &remote_exec_proto::wire_contract::ExecAttach,
+    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
+        self.client.attach_exec(attach).await
+    }
+
     pub(crate) async fn patch_apply(
         &self,
         req: &PatchApplyRequest,
@@ -195,6 +210,13 @@ impl TargetBackendClient for DaemonClient {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
         Box::pin(DaemonClient::exec_write(self, req))
+    }
+
+    fn attach_exec<'a>(
+        &'a self,
+        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
+    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
+        Box::pin(DaemonClient::attach_exec(self, attach))
     }
 
     fn patch_apply<'a>(
@@ -291,6 +313,13 @@ impl TargetBackendClient for LocalDaemonClient {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::exec_write(self, req))
+    }
+
+    fn attach_exec<'a>(
+        &'a self,
+        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
+    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
+        Box::pin(async move { LocalDaemonClient::attach_exec(self, attach).await.map(Some) })
     }
 
     fn patch_apply<'a>(

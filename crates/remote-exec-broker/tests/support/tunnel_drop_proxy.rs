@@ -48,6 +48,7 @@ pub struct TunnelDropProxy {
     pub listen_addr: std::net::SocketAddr,
     pub daemon_addr: Arc<Mutex<std::net::SocketAddr>>,
     pub active_port_tunnels: Arc<Mutex<Vec<oneshot::Sender<ProxyAction>>>>,
+    pub active_connections: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     pub background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pub shutdown: Option<oneshot::Sender<()>>,
     pub handle: Option<JoinHandle<()>>,
@@ -61,10 +62,12 @@ impl TunnelDropProxy {
         let listen_addr = listener.local_addr().expect("read tunnel drop proxy addr");
         let daemon_addr = Arc::new(Mutex::new(daemon_addr));
         let active_port_tunnels = Arc::new(Mutex::new(Vec::new()));
+        let active_connections = Arc::new(Mutex::new(Vec::new()));
         let background_tasks = Arc::new(Mutex::new(Vec::new()));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let daemon_addr_task = daemon_addr.clone();
         let active_port_tunnels_task = active_port_tunnels.clone();
+        let active_connections_task = active_connections.clone();
         let background_tasks_accept = background_tasks.clone();
         let handle = tokio::spawn(async move {
             loop {
@@ -79,10 +82,17 @@ impl TunnelDropProxy {
                         };
                         let daemon_addr = daemon_addr_task.clone();
                         let active_port_tunnels = active_port_tunnels_task.clone();
+                        let active_connections = active_connections_task.clone();
                         let connection_handle = tokio::spawn(async move {
                             let daemon_addr = *daemon_addr.lock().await;
-                            if let Err(err) =
-                                proxy_connection(stream, daemon_addr, active_port_tunnels, options).await
+                            if let Err(err) = proxy_connection(
+                                stream,
+                                daemon_addr,
+                                active_port_tunnels,
+                                active_connections,
+                                options,
+                            )
+                            .await
                             {
                                 if is_expected_proxy_teardown_error(&err) {
                                     return;
@@ -100,6 +110,7 @@ impl TunnelDropProxy {
             listen_addr,
             daemon_addr,
             active_port_tunnels,
+            active_connections,
             background_tasks,
             shutdown: Some(shutdown_tx),
             handle: Some(handle),
@@ -114,6 +125,14 @@ impl TunnelDropProxy {
         let mut active = self.active_port_tunnels.lock().await;
         for shutdown in active.drain(..) {
             let _ = shutdown.send(ProxyAction::Drop);
+        }
+    }
+
+    /// Drop every proxied connection without stopping the proxy.
+    pub async fn drop_connections(&self) {
+        let mut connections = self.active_connections.lock().await;
+        for shutdown in connections.drain(..) {
+            let _ = shutdown.send(());
         }
     }
 
@@ -174,11 +193,14 @@ async fn proxy_connection(
     mut client_stream: tokio::net::TcpStream,
     daemon_addr: std::net::SocketAddr,
     active_port_tunnels: Arc<Mutex<Vec<oneshot::Sender<ProxyAction>>>>,
+    active_connections: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     options: TunnelDropProxyOptions,
 ) -> std::io::Result<()> {
     let mut backend_stream = tokio::net::TcpStream::connect(daemon_addr).await?;
+    let (drop_tx, drop_rx) = oneshot::channel();
+    active_connections.lock().await.push(drop_tx);
     if options.raw_stream {
-        return proxy_plain_streams(client_stream, backend_stream).await;
+        return proxy_plain_streams(client_stream, backend_stream, drop_rx).await;
     }
     let mut request = Vec::new();
     let mut byte = [0u8; 1];
@@ -199,9 +221,9 @@ async fn proxy_connection(
 
     if is_port_tunnel {
         backend_stream.write_all(&request).await?;
-        let (drop_tx, drop_rx) = oneshot::channel();
-        active_port_tunnels.lock().await.push(drop_tx);
-        proxy_port_tunnel_streams(client_stream, backend_stream, drop_rx).await
+        let (tunnel_drop_tx, tunnel_drop_rx) = oneshot::channel();
+        active_port_tunnels.lock().await.push(tunnel_drop_tx);
+        proxy_port_tunnel_streams(client_stream, backend_stream, tunnel_drop_rx, drop_rx).await
     } else {
         let request = if options.rewrite_plain_requests {
             rewrite_request_connection_close(&request_text)
@@ -209,7 +231,7 @@ async fn proxy_connection(
             request
         };
         backend_stream.write_all(&request).await?;
-        proxy_plain_streams(client_stream, backend_stream).await
+        proxy_plain_streams(client_stream, backend_stream, drop_rx).await
     }
 }
 
@@ -243,8 +265,17 @@ fn rewrite_request_connection_close(request: &str) -> Vec<u8> {
 async fn proxy_plain_streams(
     mut client_stream: tokio::net::TcpStream,
     mut backend_stream: tokio::net::TcpStream,
+    mut drop_rx: oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut backend_stream).await?;
+    tokio::select! {
+        result = tokio::io::copy_bidirectional(&mut client_stream, &mut backend_stream) => {
+            let _ = result?;
+        }
+        _ = &mut drop_rx => {
+            let _ = client_stream.shutdown().await;
+            let _ = backend_stream.shutdown().await;
+        }
+    }
     Ok(())
 }
 
@@ -252,10 +283,15 @@ async fn proxy_port_tunnel_streams(
     mut client_stream: tokio::net::TcpStream,
     mut backend_stream: tokio::net::TcpStream,
     mut drop_rx: oneshot::Receiver<ProxyAction>,
+    mut connection_drop_rx: oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
     tokio::select! {
         result = tokio::io::copy_bidirectional(&mut client_stream, &mut backend_stream) => {
             let _ = result?;
+        }
+        _ = &mut connection_drop_rx => {
+            let _ = client_stream.shutdown().await;
+            let _ = backend_stream.shutdown().await;
         }
         action = &mut drop_rx => {
             match action {

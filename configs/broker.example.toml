@@ -119,6 +119,18 @@ expected_daemon_name = "builder-xp"
 #max_archive_bytes = 536870912
 #max_entry_bytes = 536870912
 
+# Optional. Agent-facing exec transcripts. Rust brokers archive pushed session
+# output here and return the file path as `output_path`. The store is a bounded
+# recent-output cache: finished entries are evicted by TTL and total size, and
+# live entries are trimmed only under pressure. `ttl` accepts a number of
+# seconds or a value like `30m`, `24h`, or `7d`.
+#[exec_output]
+#dir = "/var/lib/remote-exec/transcripts"
+#per_session_bytes = 16777216
+#max_entries = 64
+#total_bytes = 1073741824
+#ttl = "24h"
+
 # Optional broker-owned forwarding limits.
 # These are separate from daemon-side v4 tunnel limits and are enforced by the
 # broker while it bridges traffic between the two forwarding sides.

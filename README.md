@@ -143,7 +143,7 @@ Use the example configs as the canonical shape:
 
 | File | Covers |
 | --- | --- |
-| `configs/broker.example.toml` | MCP transport, targets, TLS client credentials, reverse listener, embedded or relay `local`, host sandbox, hidden file tools, transfer limits, exec replay, and forwarding limits. |
+| `configs/broker.example.toml` | MCP transport, targets, TLS client credentials, reverse listener, embedded or relay `local`, host sandbox, hidden file tools, transfer limits, exec replay and transcripts, and forwarding limits. |
 | `configs/daemon.example.toml` | Rust daemon target name, listen/reverse mode, default workdir, TLS or HTTP transport, bearer auth, shell/PTY policy, sandbox, transfer, yield-time, exec replay, and forwarding limits. |
 | `crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini` | C++ daemon listen address, direct/reverse TLS or HTTP transport, default workdir, bearer auth, request/session/forwarding limits, yield-time limits, and sandbox. |
 
@@ -167,6 +167,9 @@ Common rules:
 - Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
   requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
   build, for TLS.
+- Rust brokers archive exec output under `[exec_output]` (default 16 MiB per
+  session, 64 entries, 1 GiB total, 24 h TTL). The transcript lives on the
+  broker host when `local` is embedded, and `output_path` is readable there.
 - Rust execution hosts keep a bounded per-session output replay window
   (`[exec_replay]`, default 16 MiB per session and 1 GiB total) so output
   produced while no client is attached is not lost. The window is trimmed from
@@ -353,8 +356,11 @@ port forwards require a long-running broker, so prefer `--broker-url` for
 - returns `session_id` when still running
 - merges stdout/stderr order into one public `output` field for non-TTY exec
 - applies daemon or embedded broker-local `yield_time_ms` policy
-- truncates output by approximate token budget, where one token is about four
-  UTF-8 bytes
+- truncates the returned preview by approximate token budget, where one token is
+  about four UTF-8 bytes; the stored transcript keeps the full canonical output
+- archives running output to a transcript on the local endpoint and returns
+  `output_path`, `next_offset`, `total_bytes`, `status`, `gap`, and
+  `earliest_offset`; `output_path` is absent when the target cannot stream
 
 `remote_write_stdin`:
 
@@ -362,7 +368,11 @@ port forwards require a long-running broker, so prefer `--broker-url` for
 - can route by `session_id` alone
 - rejects mismatched `target` if supplied
 - accepts `pty_size` for live TTY resize before writing or polling
-- normalizes lost daemon sessions into the usual unknown-process error
+- fetches the delta since the previous fetch and advances `next_offset`
+- reports `status = "lost"` when the daemon no longer has the session while the
+  transcript remains readable
+- normalizes lost daemon sessions into the usual unknown-process error when no
+  transcript exists
 
 `remote_apply_patch`:
 

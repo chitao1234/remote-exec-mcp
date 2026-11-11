@@ -176,6 +176,7 @@ exec_replay = {{ dir = {exec_replay_dir} }}
 
 fn write_broker_config(
     path: &Path,
+    transcripts_dir: &Path,
     targets: &[BrokerConfigTarget<'_>],
     local: Option<&LocalBrokerConfig<'_>>,
     host_sandbox: Option<&str>,
@@ -192,6 +193,10 @@ fn write_broker_config(
     if let Some(local) = local {
         parts.push(render_local_broker_config(local));
     }
+    parts.push(format!(
+        "[exec_output]\ndir = {}",
+        toml_string(&transcripts_dir.display().to_string())
+    ));
     std::fs::write(path, parts.join("\n")).unwrap();
 }
 
@@ -205,6 +210,7 @@ fn write_broker_fixture_config(
     let broker_config = tempdir.path().join("broker.toml");
     write_broker_config(
         &broker_config,
+        &tempdir.path().join("transcripts"),
         targets,
         local,
         host_sandbox,
