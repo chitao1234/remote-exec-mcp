@@ -158,6 +158,8 @@ PORT_FORWARD_SRCS = \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_tunnel_frame.cpp
 
+MUX_SRCS = $(SOURCE_PREFIX)src/mux/yamux.cpp
+
 BASE64_SRCS = $(SOURCE_PREFIX)src/codec/base64_codec.cpp
 
 PATH_UTILS_SRCS = $(SOURCE_PREFIX)src/platform/path_utils.cpp
@@ -213,6 +215,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(PATCH_SRCS) \
 	$(ROUTE_SRCS) \
 	$(PORT_FORWARD_SRCS) \
+	$(MUX_SRCS) \
 	$(BASE64_SRCS) \
 	$(TRANSFER_SRCS) \
 	$(POLICY_SRCS) \
@@ -338,6 +341,10 @@ WINDOWS_SANDBOX_TEST_SRCS = \
 HOST_PORT_TUNNEL_FRAME_SRCS = \
 	$(SOURCE_PREFIX)tests/test_port_tunnel_frame.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_tunnel_frame.cpp
+
+HOST_MUX_SRCS = \
+	$(SOURCE_PREFIX)tests/test_yamux.cpp \
+	$(MUX_SRCS)
 
 WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR = \
 	$(SOURCE_PREFIX)src/exec/process_session_win32.cpp \

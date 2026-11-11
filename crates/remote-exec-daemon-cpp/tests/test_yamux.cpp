@@ -1,0 +1,521 @@
+#include "mux/yamux.h"
+
+#include "test_assert.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace remote_exec::mux;
+
+const std::uint16_t FLAG_SYN = static_cast<std::uint16_t>(FrameFlag::Syn);
+const std::uint16_t FLAG_ACK = static_cast<std::uint16_t>(FrameFlag::Ack);
+const std::uint16_t FLAG_FIN = static_cast<std::uint16_t>(FrameFlag::Fin);
+const std::uint16_t FLAG_RST = static_cast<std::uint16_t>(FrameFlag::Rst);
+
+std::vector<std::uint8_t> make_header(
+    std::uint8_t version,
+    std::uint8_t type,
+    std::uint16_t flags,
+    std::uint32_t stream_id,
+    std::uint32_t length
+) {
+    FrameHeader header;
+    header.version = version;
+    header.type = static_cast<FrameType>(type);
+    header.flags = flags;
+    header.stream_id = stream_id;
+    header.length = length;
+    return encode_frame_header(header);
+}
+
+void feed(Connection& connection, const std::vector<std::uint8_t>& bytes) {
+    connection.on_input(bytes.data(), bytes.size());
+}
+
+void pump(Connection& from, Connection& to) {
+    const std::vector<std::uint8_t> output = from.take_output();
+    if (!output.empty()) {
+        to.on_input(output.data(), output.size());
+    }
+}
+
+const Event* find_event(const std::vector<Event>& events, EventType type, std::uint32_t stream_id) {
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == type && events[i].stream_id == stream_id) {
+            return &events[i];
+        }
+    }
+    return nullptr;
+}
+
+std::vector<std::uint8_t> string_bytes(const std::string& value) {
+    return std::vector<std::uint8_t>(value.begin(), value.end());
+}
+
+void establish_stream(Connection& client, Connection& server, std::uint32_t* stream_id) {
+    TEST_ASSERT(client.open_stream(stream_id));
+    pump(client, server);
+    const std::vector<Event> opened = server.take_events();
+    TEST_ASSERT(opened.size() == 1U);
+    TEST_ASSERT(opened[0].type == EventType::StreamOpened);
+    TEST_ASSERT(opened[0].stream_id == *stream_id);
+
+    const std::vector<std::uint8_t> ack = server.take_output();
+    TEST_ASSERT(ack.size() == YAMUX_HEADER_LEN);
+    FrameHeader ack_header;
+    TEST_ASSERT(decode_frame_header(ack.data(), ack.size(), &ack_header) == HeaderDecodeResult::Ok);
+    TEST_ASSERT(ack_header.type == FrameType::WindowUpdate);
+    TEST_ASSERT(has_frame_flag(ack_header.flags, FrameFlag::Ack));
+    TEST_ASSERT(ack_header.stream_id == *stream_id);
+    client.on_input(ack.data(), ack.size());
+    TEST_ASSERT(client.take_events().empty());
+}
+
+void test_header_round_trip() {
+    FrameHeader data;
+    data.version = YAMUX_VERSION;
+    data.type = FrameType::Data;
+    data.flags = FLAG_SYN | FLAG_ACK | FLAG_FIN | FLAG_RST;
+    data.stream_id = 0x01020304U;
+    data.length = 0x00001234U;
+
+    const std::vector<std::uint8_t> encoded = encode_frame_header(data);
+    TEST_ASSERT(encoded.size() == YAMUX_HEADER_LEN);
+    const std::uint8_t expected[] =
+        {0x00U, 0x00U, 0x00U, 0x0fU, 0x01U, 0x02U, 0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U};
+    for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {
+        TEST_ASSERT(encoded[i] == expected[i]);
+    }
+
+    FrameHeader decoded;
+    TEST_ASSERT(
+        decode_frame_header(encoded.data(), encoded.size(), &decoded) == HeaderDecodeResult::Ok
+    );
+    TEST_ASSERT(decoded.version == YAMUX_VERSION);
+    TEST_ASSERT(decoded.type == FrameType::Data);
+    TEST_ASSERT(decoded.flags == data.flags);
+    TEST_ASSERT(decoded.stream_id == data.stream_id);
+    TEST_ASSERT(decoded.length == data.length);
+
+    FrameHeader update;
+    update.type = FrameType::WindowUpdate;
+    update.flags = FLAG_ACK;
+    update.stream_id = 0x89abcdefU;
+    update.length = 0x05060708U;
+    const std::vector<std::uint8_t> update_bytes = encode_frame_header(update);
+    const std::uint8_t expected_update[] =
+        {0x00U, 0x01U, 0x00U, 0x02U, 0x89U, 0xabU, 0xcdU, 0xefU, 0x05U, 0x06U, 0x07U, 0x08U};
+    for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {
+        TEST_ASSERT(update_bytes[i] == expected_update[i]);
+    }
+    TEST_ASSERT(
+        decode_frame_header(update_bytes.data(), update_bytes.size(), &decoded)
+        == HeaderDecodeResult::Ok
+    );
+    TEST_ASSERT(decoded.type == FrameType::WindowUpdate);
+    TEST_ASSERT(decoded.stream_id == update.stream_id);
+    TEST_ASSERT(decoded.length == update.length);
+}
+
+void test_header_rejects() {
+    FrameHeader decoded;
+    const std::vector<std::uint8_t> header = make_header(0U, 0U, 0U, 1U, 0U);
+
+    TEST_ASSERT(
+        decode_frame_header(header.data(), header.size() - 1U, &decoded)
+        == HeaderDecodeResult::Truncated
+    );
+    TEST_ASSERT(decode_frame_header(nullptr, 0U, &decoded) == HeaderDecodeResult::Truncated);
+    TEST_ASSERT(
+        decode_frame_header(header.data(), header.size(), nullptr) == HeaderDecodeResult::Truncated
+    );
+
+    const std::vector<std::uint8_t> bad_version = make_header(1U, 0U, 0U, 1U, 0U);
+    TEST_ASSERT(
+        decode_frame_header(bad_version.data(), bad_version.size(), &decoded)
+        == HeaderDecodeResult::BadVersion
+    );
+
+    const std::vector<std::uint8_t> bad_type = make_header(0U, 4U, 0U, 1U, 0U);
+    TEST_ASSERT(
+        decode_frame_header(bad_type.data(), bad_type.size(), &decoded)
+        == HeaderDecodeResult::BadType
+    );
+
+    const std::vector<std::uint8_t> oversized =
+        make_header(0U, 0U, 0U, 1U, YAMUX_MAX_FRAME_DATA + 1U);
+    TEST_ASSERT(
+        decode_frame_header(oversized.data(), oversized.size(), &decoded)
+        == HeaderDecodeResult::DataTooLarge
+    );
+
+    const std::vector<std::uint8_t> max_data = make_header(0U, 0U, 0U, 1U, YAMUX_MAX_FRAME_DATA);
+    TEST_ASSERT(
+        decode_frame_header(max_data.data(), max_data.size(), &decoded) == HeaderDecodeResult::Ok
+    );
+
+    const std::vector<std::uint8_t> large_update =
+        make_header(0U, 1U, 0U, 1U, YAMUX_MAX_FRAME_DATA + 1U);
+    TEST_ASSERT(
+        decode_frame_header(large_update.data(), large_update.size(), &decoded)
+        == HeaderDecodeResult::Ok
+    );
+    TEST_ASSERT(decoded.length == YAMUX_MAX_FRAME_DATA + 1U);
+}
+
+void test_handshake_and_bidirectional_data() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+
+    std::uint32_t stream_id = 0U;
+    establish_stream(client, server, &stream_id);
+    TEST_ASSERT((stream_id & 1U) != 0U);
+
+    const std::string request = "hello yamux";
+    TEST_ASSERT(client.write_stream(
+        stream_id,
+        reinterpret_cast<const std::uint8_t*>(request.data()),
+        request.size()
+    ));
+    pump(client, server);
+    std::vector<Event> events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamData);
+    TEST_ASSERT(events[0].stream_id == stream_id);
+    TEST_ASSERT(events[0].data == string_bytes(request));
+    TEST_ASSERT(server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW - request.size());
+    TEST_ASSERT(server.consume_stream(stream_id, request.size()));
+
+    const std::string response = "world";
+    TEST_ASSERT(server.write_stream(
+        stream_id,
+        reinterpret_cast<const std::uint8_t*>(response.data()),
+        response.size()
+    ));
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamData);
+    TEST_ASSERT(events[0].data == string_bytes(response));
+    TEST_ASSERT(client.consume_stream(stream_id, response.size()));
+
+    const std::vector<std::uint8_t> bulk(YAMUX_INITIAL_WINDOW / 2U, 'x');
+    TEST_ASSERT(client.write_stream(stream_id, bulk.data(), bulk.size()));
+    pump(client, server);
+    events = server.take_events();
+    std::size_t received = 0U;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        TEST_ASSERT(events[i].type == EventType::StreamData);
+        TEST_ASSERT(events[i].stream_id == stream_id);
+        received += events[i].data.size();
+    }
+    TEST_ASSERT(received == bulk.size());
+    TEST_ASSERT(
+        server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW - request.size() - bulk.size()
+    );
+    TEST_ASSERT(server.consume_stream(stream_id, received));
+
+    const std::vector<std::uint8_t> window_update = server.take_output();
+    TEST_ASSERT(window_update.size() == YAMUX_HEADER_LEN);
+    FrameHeader update_header;
+    TEST_ASSERT(
+        decode_frame_header(window_update.data(), window_update.size(), &update_header)
+        == HeaderDecodeResult::Ok
+    );
+    TEST_ASSERT(update_header.type == FrameType::WindowUpdate);
+    TEST_ASSERT(update_header.stream_id == stream_id);
+    TEST_ASSERT(update_header.length == request.size() + bulk.size());
+    client.on_input(window_update.data(), window_update.size());
+
+    events = client.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamWritable, stream_id) == nullptr);
+    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+
+    TEST_ASSERT(client.finish_stream(stream_id));
+    pump(client, server);
+    events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamClosed);
+    TEST_ASSERT(events[0].stream_id == stream_id);
+
+    TEST_ASSERT(server.finish_stream(stream_id));
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamClosed);
+    TEST_ASSERT(events[0].stream_id == stream_id);
+
+    TEST_ASSERT(client.stream_count() == 0U);
+    TEST_ASSERT(server.stream_count() == 0U);
+}
+
+void test_send_window_exhaustion() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+
+    std::uint32_t stream_id = 0U;
+    establish_stream(client, server, &stream_id);
+    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+
+    const std::vector<std::uint8_t> chunk(YAMUX_MAX_FRAME_DATA, 'a');
+    const std::uint32_t frames = YAMUX_INITIAL_WINDOW / YAMUX_MAX_FRAME_DATA;
+    for (std::uint32_t i = 0U; i < frames; ++i) {
+        TEST_ASSERT(client.write_stream(stream_id, chunk.data(), chunk.size()));
+    }
+    TEST_ASSERT(client.send_window(stream_id) == 0U);
+    TEST_ASSERT(!client.write_stream(stream_id, chunk.data(), chunk.size()));
+    TEST_ASSERT(client.send_window(stream_id) == 0U);
+
+    pump(client, server);
+    std::vector<Event> events = server.take_events();
+    std::size_t received = 0U;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        TEST_ASSERT(events[i].type == EventType::StreamData);
+        received += events[i].data.size();
+    }
+    TEST_ASSERT(received == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT(server.recv_window(stream_id) == 0U);
+    TEST_ASSERT(server.consume_stream(stream_id, received));
+    TEST_ASSERT(server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW);
+
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamWritable, stream_id) != nullptr);
+    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT(client.write_stream(stream_id, chunk.data(), chunk.size()));
+}
+
+void test_reset() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+
+    std::uint32_t stream_id = 0U;
+    establish_stream(client, server, &stream_id);
+
+    TEST_ASSERT(client.reset_stream(stream_id));
+    TEST_ASSERT(client.stream_count() == 0U);
+    pump(client, server);
+    std::vector<Event> events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamReset);
+    TEST_ASSERT(events[0].stream_id == stream_id);
+    TEST_ASSERT(!client.write_stream(stream_id, nullptr, 0U));
+    TEST_ASSERT(!client.reset_stream(stream_id));
+
+    std::uint32_t server_stream_id = 0U;
+    TEST_ASSERT(server.open_stream(&server_stream_id));
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+    pump(client, server);
+    TEST_ASSERT(server.take_events().empty());
+
+    TEST_ASSERT(server.reset_stream(server_stream_id));
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamReset);
+    TEST_ASSERT(events[0].stream_id == server_stream_id);
+}
+
+void test_ping_pong() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+
+    TEST_ASSERT(client.ping(0x01020304U));
+    pump(client, server);
+    std::vector<Event> events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Ping);
+    TEST_ASSERT(events[0].ping_value == 0x01020304U);
+    TEST_ASSERT(events[0].stream_id == 0U);
+
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::PingAck);
+    TEST_ASSERT(events[0].ping_value == 0x01020304U);
+
+    TEST_ASSERT(server.ping(0xffffffffU));
+    pump(server, client);
+    events = client.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Ping);
+    TEST_ASSERT(events[0].ping_value == 0xffffffffU);
+
+    pump(client, server);
+    events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::PingAck);
+    TEST_ASSERT(events[0].ping_value == 0xffffffffU);
+}
+
+void test_stream_id_parity() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+
+    std::uint32_t first_client = 0U;
+    std::uint32_t second_client = 0U;
+    TEST_ASSERT(client.open_stream(&first_client));
+    TEST_ASSERT(client.open_stream(&second_client));
+    TEST_ASSERT(first_client == 1U);
+    TEST_ASSERT(second_client == 3U);
+
+    std::uint32_t first_server = 0U;
+    std::uint32_t second_server = 0U;
+    TEST_ASSERT(server.open_stream(&first_server));
+    TEST_ASSERT(server.open_stream(&second_server));
+    TEST_ASSERT(first_server == 2U);
+    TEST_ASSERT(second_server == 4U);
+
+    pump(server, client);
+    std::vector<Event> events = client.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamOpened, first_server) != nullptr);
+    TEST_ASSERT(find_event(events, EventType::StreamOpened, second_server) != nullptr);
+
+    pump(client, server);
+    events = server.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamOpened, first_client) != nullptr);
+    TEST_ASSERT(find_event(events, EventType::StreamOpened, second_client) != nullptr);
+
+    Connection server_only(Mode::Server);
+    feed(server_only, make_header(0U, 0U, FLAG_SYN, 2U, 0U));
+    events = server_only.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(server_only.closed());
+    TEST_ASSERT(!server_only.last_error().empty());
+
+    Connection client_only(Mode::Client);
+    feed(client_only, make_header(0U, 0U, FLAG_SYN, 1U, 0U));
+    events = client_only.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+}
+
+void test_max_streams() {
+    Config config;
+    config.max_streams = 2U;
+    Connection client(Mode::Client, config);
+
+    std::uint32_t stream_id = 0U;
+    TEST_ASSERT(client.open_stream(&stream_id));
+    TEST_ASSERT(client.open_stream(&stream_id));
+    TEST_ASSERT(!client.open_stream(&stream_id));
+    TEST_ASSERT(client.stream_count() == 2U);
+
+    Connection server(Mode::Server, config);
+    feed(server, make_header(0U, 0U, FLAG_SYN, 1U, 0U));
+    TEST_ASSERT(server.stream_count() == 1U);
+    std::vector<Event> events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+
+    feed(server, make_header(0U, 0U, FLAG_SYN, 3U, 0U));
+    TEST_ASSERT(server.stream_count() == 2U);
+    events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+
+    feed(server, make_header(0U, 0U, FLAG_SYN, 5U, 0U));
+    events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(server.last_error() == "maximum stream count exceeded");
+}
+
+void test_protocol_errors() {
+    Connection truncated(Mode::Server);
+    const std::vector<std::uint8_t> header = make_header(0U, 0U, 0U, 1U, 0U);
+    truncated.on_input(header.data(), 5U);
+    TEST_ASSERT(truncated.take_events().empty());
+    TEST_ASSERT(!truncated.failed());
+
+    Connection bad_version(Mode::Server);
+    feed(bad_version, make_header(1U, 0U, 0U, 1U, 0U));
+    std::vector<Event> events = bad_version.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(bad_version.failed());
+    TEST_ASSERT(bad_version.closed());
+    TEST_ASSERT(bad_version.last_error() == "invalid protocol version");
+
+    Connection bad_type(Mode::Server);
+    feed(bad_type, make_header(0U, 4U, 0U, 1U, 0U));
+    events = bad_type.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(bad_type.last_error() == "invalid frame type");
+
+    Connection oversized(Mode::Server);
+    feed(oversized, make_header(0U, 0U, FLAG_SYN, 1U, YAMUX_MAX_FRAME_DATA + 1U));
+    events = oversized.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(oversized.last_error() == "data frame exceeds maximum length");
+
+    Config small;
+    small.initial_window = 1024U;
+    Connection window(Mode::Server, small);
+    std::vector<std::uint8_t> syn = make_header(0U, 0U, FLAG_SYN, 1U, 1024U);
+    syn.resize(YAMUX_HEADER_LEN + 1024U, 0U);
+    feed(window, syn);
+    events = window.take_events();
+    TEST_ASSERT(events.size() == 2U);
+    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+    TEST_ASSERT(events[1].type == EventType::StreamData);
+    TEST_ASSERT(window.recv_window(1U) == 0U);
+
+    std::vector<std::uint8_t> extra = make_header(0U, 0U, 0U, 1U, 1U);
+    extra.push_back(0x2aU);
+    feed(window, extra);
+    events = window.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(window.last_error() == "receive window exceeded");
+
+    Connection duplicate(Mode::Server);
+    const std::vector<std::uint8_t> syn_frame = make_header(0U, 0U, FLAG_SYN, 1U, 0U);
+    feed(duplicate, syn_frame);
+    TEST_ASSERT(duplicate.take_events().size() == 1U);
+    feed(duplicate, syn_frame);
+    events = duplicate.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT(duplicate.last_error() == "duplicate stream");
+}
+
+void test_go_away() {
+    Connection server(Mode::Server);
+    feed(server, make_header(0U, 3U, 0U, 0U, 0U));
+    const std::vector<Event> events = server.take_events();
+    TEST_ASSERT(events.size() == 1U);
+    TEST_ASSERT(events[0].type == EventType::ConnectionClosed);
+    TEST_ASSERT(server.closed());
+    TEST_ASSERT(!server.failed());
+    TEST_ASSERT(server.last_error().empty());
+
+    std::uint32_t stream_id = 0U;
+    TEST_ASSERT(!server.open_stream(&stream_id));
+    TEST_ASSERT(!server.ping(1U));
+}
+
+} // namespace
+
+int main() {
+    test_header_round_trip();
+    test_header_rejects();
+    test_handshake_and_bidirectional_data();
+    test_send_window_exhaustion();
+    test_reset();
+    test_ping_pong();
+    test_stream_id_parity();
+    test_max_streams();
+    test_protocol_errors();
+    test_go_away();
+    return 0;
+}

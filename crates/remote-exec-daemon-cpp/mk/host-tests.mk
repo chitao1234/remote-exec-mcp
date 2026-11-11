@@ -11,6 +11,7 @@ HOST_POSIX_TESTS = \
 	HTTP_REQUEST \
 	SANDBOX \
 	PORT_TUNNEL_FRAME \
+	MUX \
 	REACTOR_CORE
 
 HOST_BASIC_MUTEX_BIN = test_basic_mutex
@@ -20,6 +21,7 @@ HOST_CONFIG_BIN = test_config
 HOST_HTTP_REQUEST_BIN = test_http_request
 HOST_SANDBOX_BIN = test_sandbox
 HOST_PORT_TUNNEL_FRAME_BIN = test_port_tunnel_frame
+HOST_MUX_BIN = test_yamux
 HOST_REACTOR_CORE_BIN = test_reactor_core
 
 HOST_BASIC_MUTEX_NAME = basic-mutex
@@ -29,6 +31,7 @@ HOST_CONFIG_NAME = config
 HOST_HTTP_REQUEST_NAME = http-request
 HOST_SANDBOX_NAME = sandbox
 HOST_PORT_TUNNEL_FRAME_NAME = port-tunnel-frame
+HOST_MUX_NAME = mux
 HOST_REACTOR_CORE_NAME = reactor-core
 
 HOST_BASIC_MUTEX_TEST_TARGET = test-host-basic-mutex
@@ -38,4 +41,5 @@ HOST_CONFIG_TEST_TARGET = test-host-config
 HOST_HTTP_REQUEST_TEST_TARGET = test-host-http-request
 HOST_SANDBOX_TEST_TARGET = test-host-sandbox
 HOST_PORT_TUNNEL_FRAME_TEST_TARGET = test-port-tunnel-frame
+HOST_MUX_TEST_TARGET = test-host-mux
 HOST_REACTOR_CORE_TEST_TARGET = test-host-reactor-core
