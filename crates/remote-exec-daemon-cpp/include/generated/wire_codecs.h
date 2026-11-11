@@ -133,6 +133,9 @@ Json encode(const ReplayInfo& value);
 bool decode(const Json& value, ExecAck* out, std::string* error);
 Json encode(const ExecAck& value);
 
+bool decode(const Json& value, ExecAttach* out, std::string* error);
+Json encode(const ExecAttach& value);
+
 bool decode(const Json& value, ExportOpen* out, std::string* error);
 Json encode(const ExportOpen& value);
 

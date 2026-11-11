@@ -6,6 +6,8 @@ use super::super::canonical::TextSanitizer;
 #[cfg(not(unix))]
 use super::child::ChildStatus;
 use super::child::SessionChild;
+#[cfg(not(unix))]
+use super::output_pump::SessionExit;
 use super::output_pump::{READ_CHUNK_BYTES, SessionOutput, SessionWriter, start_output_pump};
 use crate::exec::replay_log::ReplayLog;
 
@@ -131,7 +133,7 @@ impl LiveSession {
             if state.total_bytes > self.read_offset {
                 return Ok(OutputWait::Chunk(self.read_available().await?));
             }
-            if state.finished {
+            if state.finished() {
                 return Ok(OutputWait::Closed);
             }
             let now = Instant::now();
@@ -154,14 +156,14 @@ impl LiveSession {
     }
 
     pub(crate) fn output_closed(&self) -> bool {
-        self.output.state().finished
+        self.output.state().finished()
     }
 
     pub async fn has_exited(&mut self) -> anyhow::Result<bool> {
         #[cfg(unix)]
         {
-            if let Some(exit_code) = self.output.exit_status() {
-                self.exit_code = exit_code;
+            if let Some(exit) = self.output.exit_status() {
+                self.exit_code = exit.code();
                 return Ok(true);
             }
             Ok(false)
@@ -170,9 +172,13 @@ impl LiveSession {
         match self.child.try_wait_status()? {
             ChildStatus::Running => Ok(false),
             ChildStatus::Exited(exit_code) => {
-                self.exit_code = exit_code;
-                self.output.report_exit(exit_code);
-                self.output.record_exit(exit_code).await;
+                let exit = match exit_code {
+                    Some(code) => SessionExit::Exited(code),
+                    None => SessionExit::Unknown,
+                };
+                self.exit_code = exit.code();
+                self.output.report_exit(exit);
+                self.output.record_exit(exit).await;
                 Ok(true)
             }
         }
@@ -207,6 +213,10 @@ impl LiveSession {
         self.exit_code
     }
 
+    pub fn output_handle(&self) -> SessionOutput {
+        self.output.clone()
+    }
+
     /// Directory holding this session's replay log.
     pub fn replay_dir(&self) -> &std::path::Path {
         self.output.session_dir()
@@ -220,7 +230,7 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        let finished = self.output.state().finished || self.output.exit_status().is_some();
+        let finished = self.output.state().finished() || self.output.exit_status().is_some();
         if self.exit_code.is_none() && !finished {
             let _ = self.child.terminate();
         }

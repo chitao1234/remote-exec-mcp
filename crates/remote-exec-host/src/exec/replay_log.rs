@@ -110,16 +110,20 @@ impl ReplayLog {
         self.total_bytes += text.len() as u64;
         let window_floor = self.total_bytes.saturating_sub(self.window_bytes);
         if window_floor > self.earliest_offset {
-            self.trim_to_offset(window_floor, ReplayGapReason::ReplayOverflow)
+            self.trim_to_offset(window_floor, Some(ReplayGapReason::ReplayOverflow))
                 .await?;
         }
         Ok(())
     }
 
+    /// Drop the prefix through `offset`.
+    ///
+    /// A reason records the removal as a gap; `None` is an acknowledged trim
+    /// where the consumer already holds the bytes.
     pub async fn trim_to_offset(
         &mut self,
         offset: u64,
-        reason: ReplayGapReason,
+        reason: Option<ReplayGapReason>,
     ) -> std::io::Result<()> {
         let target = offset.min(self.total_bytes);
         if target <= self.earliest_offset {
@@ -130,12 +134,14 @@ impl ReplayLog {
             return Ok(());
         }
         self.rewrite_suffix(aligned).await?;
-        if aligned > self.earliest_offset {
-            self.gaps.push(ReplayGap {
-                from_offset: self.earliest_offset,
-                to_offset: aligned,
-                reason,
-            });
+        if let Some(reason) = reason {
+            if aligned > self.earliest_offset {
+                self.gaps.push(ReplayGap {
+                    from_offset: self.earliest_offset,
+                    to_offset: aligned,
+                    reason,
+                });
+            }
         }
         self.earliest_offset = aligned;
         Ok(())
@@ -319,7 +325,7 @@ mod tests {
             .await
             .unwrap();
         log.append("aé").await.unwrap();
-        log.trim_to_offset(2, ReplayGapReason::ReplayOverflow)
+        log.trim_to_offset(2, Some(ReplayGapReason::ReplayOverflow))
             .await
             .unwrap();
         assert_eq!(log.earliest_offset(), 1);

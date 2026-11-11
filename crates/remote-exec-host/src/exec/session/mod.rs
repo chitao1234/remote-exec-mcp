@@ -4,6 +4,7 @@ mod environment;
 mod live;
 mod output_pump;
 mod pty_filter;
+mod session_tail;
 mod spawn;
 #[cfg(windows)]
 mod windows;
@@ -22,6 +23,8 @@ pub(crate) use spawn::{spawn_test_session, test_replay_log};
 
 pub use child::PtySession;
 pub use live::LiveSession;
+pub use output_pump::{OutputState, ReplaySnapshot, SessionAttachment, SessionExit, SessionOutput};
+pub use session_tail::{SessionEvent, SessionTail};
 
 pub(crate) use live::OutputWait;
 

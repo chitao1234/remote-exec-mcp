@@ -18,9 +18,9 @@ pub use forward::{
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
 pub use transcript::{
-    ExecAck, GapInfo, GapReason, ReplayInfo, TerminalReason, TranscriptAck, TranscriptAppendHeader,
-    TranscriptClose, TranscriptOpen, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
-    TranscriptStatus, TranscriptTrim,
+    ExecAck, ExecAttach, GapInfo, GapReason, ReplayInfo, TerminalReason, TranscriptAck,
+    TranscriptAppendHeader, TranscriptClose, TranscriptOpen, TranscriptOpenResult, TranscriptRead,
+    TranscriptReadResult, TranscriptStatus, TranscriptTrim,
 };
 pub use transfer::{
     DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,

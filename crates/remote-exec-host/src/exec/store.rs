@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
-use super::session::LiveSession;
+use super::session::{LiveSession, SessionOutput};
 
 type SharedSession = Arc<Mutex<LiveSession>>;
 const DEFAULT_SESSION_LIMIT: usize = 64;
@@ -18,6 +18,7 @@ fn session_matches(entry: &SessionEntry, session: &SharedSession) -> bool {
 #[derive(Clone)]
 struct SessionEntry {
     session: SharedSession,
+    output: SessionOutput,
     last_touched_at: Instant,
 }
 
@@ -73,6 +74,7 @@ impl SessionStore {
     ) -> Result<InsertOutcome, SessionLimitReached> {
         let warning_threshold = self.warning_threshold();
         let session_id_for_log = session_id.clone();
+        let output = session.output_handle();
         let shared_session = Arc::new(Mutex::new(session));
         let mut guard = shared_session.clone().lock_owned().await;
         let mut sessions = self.inner.write().await;
@@ -87,6 +89,7 @@ impl SessionStore {
             session_id.clone(),
             SessionEntry {
                 session: shared_session.clone(),
+                output: output.clone(),
                 last_touched_at: Instant::now(),
             },
         );
@@ -119,6 +122,15 @@ impl SessionStore {
             .expect("test session insert should succeed")
     }
 
+    /// Output capture for a stored session, without locking the session itself.
+    pub async fn output(&self, session_id: &str) -> Option<SessionOutput> {
+        self.inner
+            .read()
+            .await
+            .get(session_id)
+            .map(|entry| entry.output.clone())
+    }
+
     pub async fn lock(&self, session_id: &str) -> Option<SessionLease> {
         let session = self.inner.read().await.get(session_id)?.session.clone();
         self.lock_if_current(session_id, session).await
@@ -138,6 +150,18 @@ impl SessionStore {
             .ok_or(SessionLockError::UnknownSession)?;
         self.lock_if_current_with_timeout(session_id, session, timeout)
             .await
+    }
+
+    /// Remove a finished session and hand its capture back for cleanup.
+    pub async fn retire_if_finished(&self, session_id: &str) -> Option<SessionOutput> {
+        let mut sessions = self.inner.write().await;
+        let finished = sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.output.state().finished());
+        if !finished {
+            return None;
+        }
+        sessions.remove(session_id).map(|entry| entry.output)
     }
 
     pub async fn remove(&self, session_id: &str) {

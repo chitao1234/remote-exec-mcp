@@ -408,6 +408,14 @@ struct ExecAck {
     std::uint64_t through_offset{};
 };
 
+// Attach to a session output stream, starting at a logical offset.
+struct ExecAttach {
+    // Daemon-local session identifier.
+    std::string daemon_session_id{};
+    // First logical offset the broker has not received.
+    std::uint64_t from_offset{};
+};
+
 // Open an export on the source daemon.
 struct ExportOpen {
     // Opaque transfer identifier.

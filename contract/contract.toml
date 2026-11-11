@@ -669,3 +669,11 @@ id = 50
 [[message]]
 name = "ForwardRemoveAck"
 id = 51
+
+[[message]]
+name = "ExecAttach"
+id = 52
+
+[[message]]
+name = "ExecGap"
+id = 53

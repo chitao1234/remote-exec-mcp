@@ -81,6 +81,8 @@ enum class MessageKind {
     Pong,
     ForwardRegisterAck,
     ForwardRemoveAck,
+    ExecAttach,
+    ExecGap,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -187,6 +189,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 50;
     case MessageKind::ForwardRemoveAck:
         return 51;
+    case MessageKind::ExecAttach:
+        return 52;
+    case MessageKind::ExecGap:
+        return 53;
     }
     return 0;
 }
@@ -295,6 +301,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ForwardRegisterAck";
     case MessageKind::ForwardRemoveAck:
         return "ForwardRemoveAck";
+    case MessageKind::ExecAttach:
+        return "ExecAttach";
+    case MessageKind::ExecGap:
+        return "ExecGap";
     }
     return "";
 }
@@ -453,6 +463,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 51:
         *out = MessageKind::ForwardRemoveAck;
+        return true;
+    case 52:
+        *out = MessageKind::ExecAttach;
+        return true;
+    case 53:
+        *out = MessageKind::ExecGap;
         return true;
     }
     return false;

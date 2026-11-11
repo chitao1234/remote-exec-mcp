@@ -77,6 +77,8 @@ pub enum MessageKind {
     Pong,
     ForwardRegisterAck,
     ForwardRemoveAck,
+    ExecAttach,
+    ExecGap,
 }
 
 impl MessageKind {
@@ -133,6 +135,8 @@ impl MessageKind {
             Self::Pong => 49,
             Self::ForwardRegisterAck => 50,
             Self::ForwardRemoveAck => 51,
+            Self::ExecAttach => 52,
+            Self::ExecGap => 53,
         }
     }
 
@@ -189,6 +193,8 @@ impl MessageKind {
             Self::Pong => "Pong",
             Self::ForwardRegisterAck => "ForwardRegisterAck",
             Self::ForwardRemoveAck => "ForwardRemoveAck",
+            Self::ExecAttach => "ExecAttach",
+            Self::ExecGap => "ExecGap",
         }
     }
 
@@ -245,6 +251,8 @@ impl MessageKind {
             49 => Some(Self::Pong),
             50 => Some(Self::ForwardRegisterAck),
             51 => Some(Self::ForwardRemoveAck),
+            52 => Some(Self::ExecAttach),
+            53 => Some(Self::ExecGap),
             _ => None,
         }
     }

@@ -152,3 +152,12 @@ pub struct ExecAck {
     /// Durable logical offset.
     pub through_offset: u64,
 }
+
+/// Attach to a session output stream, starting at a logical offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecAttach {
+    /// Daemon-local session identifier.
+    pub daemon_session_id: String,
+    /// First logical offset the broker has not received.
+    pub from_offset: u64,
+}

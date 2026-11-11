@@ -1,4 +1,5 @@
 /// Yamux connection acceptance and RPC dispatch for the daemon.
+mod exec;
 mod forward;
 mod registry;
 mod rpc;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, Welcome,
+    ExecAttach, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck,
+    Welcome,
 };
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -128,6 +130,14 @@ pub(crate) async fn serve_stream(
                                     Ok(dial) => forwards.handle_dial(stream, dial).await,
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid ForwardDial preface");
+                                    }
+                                }
+                            }
+                            Ok((MessageKind::ExecAttach, body)) => {
+                                match serde_json::from_slice::<ExecAttach>(&body) {
+                                    Ok(attach) => exec::serve_attach(stream, attach, state, cancel).await,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "invalid ExecAttach preface");
                                     }
                                 }
                             }
@@ -257,6 +267,7 @@ fn capabilities(state: &AppState) -> Vec<String> {
     let mut capabilities = vec!["mux".to_string(), "file".to_string(), "forward".to_string()];
     if config.allow_exec {
         capabilities.push("exec".to_string());
+        capabilities.push("exec_stream".to_string());
     }
     if config.allow_apply_patch {
         capabilities.push("apply_patch".to_string());

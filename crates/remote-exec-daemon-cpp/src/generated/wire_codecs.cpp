@@ -1735,6 +1735,38 @@ Json encode(const ExecAck& value) {
     return out;
 }
 
+bool decode(const Json& value, ExecAttach* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecAttach must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecAttach.daemon_session_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_session_id, "ExecAttach.daemon_session_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("from_offset");
+        if (it == value.end()) {
+            return fail("ExecAttach.from_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->from_offset, "ExecAttach.from_offset", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecAttach& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["from_offset"] = value.from_offset;
+    return out;
+}
+
 bool decode(const Json& value, ExportOpen* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ExportOpen must be an object", error);

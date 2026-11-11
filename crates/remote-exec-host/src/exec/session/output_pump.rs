@@ -5,6 +5,8 @@
 //! offset, so a slow or absent consumer never blocks the child.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +14,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc::UnboundedReceiver, watch};
 
 use crate::exec::canonical::TextSanitizer;
-use crate::exec::replay_log::ReplayLog;
+use crate::exec::replay_log::{ReplayGap, ReplayLog};
 
 use super::pty_filter::TerminalOutputState;
 
@@ -53,33 +55,80 @@ impl SessionWriter {
     }
 }
 
+/// How the child process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExit {
+    /// The process exited with this code.
+    Exited(i32),
+    /// The process was terminated by this signal.
+    Signaled(i32),
+    /// The exit status could not be determined.
+    Unknown,
+}
+
+impl SessionExit {
+    pub fn code(self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(code),
+            Self::Signaled(_) | Self::Unknown => None,
+        }
+    }
+}
+
 /// Point-in-time capture state. Cheap to copy so callers never hold the log
 /// lock just to inspect offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OutputState {
+pub struct OutputState {
     pub total_bytes: u64,
     pub earliest_offset: u64,
-    pub finished: bool,
-    pub exit_code: Option<i32>,
+    /// `None` while the session is still running.
+    pub exit: Option<SessionExit>,
+}
+
+impl OutputState {
+    pub fn finished(&self) -> bool {
+        self.exit.is_some()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit.and_then(SessionExit::code)
+    }
+}
+
+/// Replay window state for an attaching consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySnapshot {
+    pub earliest_offset: u64,
+    pub total_bytes: u64,
+    pub gaps: Vec<ReplayGap>,
 }
 
 #[derive(Serialize)]
 struct ReplayExit {
     exit_code: Option<i32>,
+    signal: Option<i32>,
     wall_time_ms: u64,
 }
 
+/// Session output capture shared by the pump, sessions, and consumers.
 #[derive(Clone)]
-pub(crate) struct SessionOutput {
+pub struct SessionOutput {
     inner: Arc<Inner>,
 }
 
 struct Inner {
     state: watch::Sender<OutputState>,
-    exit: watch::Sender<Option<Option<i32>>>,
+    exit: watch::Sender<Option<SessionExit>>,
     replay: Mutex<ReplayLog>,
-    session_dir: std::path::PathBuf,
+    session_dir: PathBuf,
     started_at: Instant,
+    attachments: AtomicUsize,
+    discard_requested: AtomicBool,
+}
+
+/// Keeps a session's replay log alive while a consumer tails it.
+pub struct SessionAttachment {
+    inner: Arc<Inner>,
 }
 
 impl SessionOutput {
@@ -87,8 +136,7 @@ impl SessionOutput {
         let initial = OutputState {
             total_bytes: replay.total_bytes(),
             earliest_offset: replay.earliest_offset(),
-            finished: false,
-            exit_code: None,
+            exit: None,
         };
         let session_dir = replay.session_dir().to_path_buf();
         let (state, _) = watch::channel(initial);
@@ -106,47 +154,87 @@ impl SessionOutput {
                 replay: Mutex::new(replay),
                 session_dir,
                 started_at: Instant::now(),
+                attachments: AtomicUsize::new(0),
+                discard_requested: AtomicBool::new(false),
             }),
         }
     }
 
-    pub(crate) fn state(&self) -> OutputState {
+    pub fn state(&self) -> OutputState {
         *self.inner.state.borrow()
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<OutputState> {
+    pub fn subscribe(&self) -> watch::Receiver<OutputState> {
         self.inner.state.subscribe()
     }
 
-    pub(crate) fn exit_status(&self) -> Option<Option<i32>> {
+    pub fn exit_status(&self) -> Option<SessionExit> {
         *self.inner.exit.borrow()
     }
 
-    fn subscribe_exit(&self) -> watch::Receiver<Option<Option<i32>>> {
+    fn subscribe_exit(&self) -> watch::Receiver<Option<SessionExit>> {
         self.inner.exit.subscribe()
+    }
+
+    pub fn wall_time_ms(&self) -> u64 {
+        self.inner.started_at.elapsed().as_millis() as u64
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.inner.session_dir
+    }
+
+    /// Keep the replay log alive until the returned guard is dropped.
+    ///
+    /// Returns `None` once capture cleanup has started, because the log may
+    /// already be gone.
+    pub fn attach(&self) -> Option<SessionAttachment> {
+        self.inner.attachments.fetch_add(1, Ordering::SeqCst);
+        if self.inner.discard_requested.load(Ordering::SeqCst) {
+            self.inner.attachments.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(SessionAttachment {
+            inner: self.inner.clone(),
+        })
     }
 
     /// Report an exit status observed by the session owner.
     #[cfg_attr(unix, allow(dead_code))]
-    pub(crate) fn report_exit(&self, exit_code: Option<i32>) {
-        let _ = self.inner.exit.send_replace(Some(exit_code));
+    pub fn report_exit(&self, exit: SessionExit) {
+        let _ = self.inner.exit.send_replace(Some(exit));
     }
 
-    pub(crate) fn session_dir(&self) -> &std::path::Path {
-        &self.inner.session_dir
-    }
-
-    pub(crate) async fn read(
-        &self,
-        from_offset: u64,
-        max_bytes: usize,
-    ) -> std::io::Result<Vec<u8>> {
+    pub async fn read(&self, from_offset: u64, max_bytes: usize) -> std::io::Result<Vec<u8>> {
         self.inner
             .replay
             .lock()
             .await
             .read(from_offset, max_bytes)
             .await
+    }
+
+    pub async fn replay_snapshot(&self) -> ReplaySnapshot {
+        let replay = self.inner.replay.lock().await;
+        ReplaySnapshot {
+            earliest_offset: replay.earliest_offset(),
+            total_bytes: replay.total_bytes(),
+            gaps: replay.gaps().to_vec(),
+        }
+    }
+
+    /// Trim the replay log through an acknowledged offset.
+    pub async fn acknowledge(&self, through_offset: u64) {
+        let mut replay = self.inner.replay.lock().await;
+        if let Err(error) = replay.trim_to_offset(through_offset, None).await {
+            tracing::warn!(%error, "failed to trim acknowledged exec replay output");
+            return;
+        }
+        let current = *self.inner.state.borrow();
+        let _ = self.inner.state.send_replace(OutputState {
+            earliest_offset: replay.earliest_offset(),
+            ..current
+        });
     }
 
     async fn append(&self, text: &str) {
@@ -166,35 +254,42 @@ impl SessionOutput {
         });
     }
 
-    async fn finish(&self, exit_code: Option<i32>) {
+    async fn finish(&self, exit: SessionExit) {
         let replay = self.inner.replay.lock().await;
-        let exit = ReplayExit {
-            exit_code,
-            wall_time_ms: self.inner.started_at.elapsed().as_millis() as u64,
+        let record = ReplayExit {
+            exit_code: exit.code(),
+            signal: match exit {
+                SessionExit::Signaled(signal) => Some(signal),
+                SessionExit::Exited(_) | SessionExit::Unknown => None,
+            },
+            wall_time_ms: self.wall_time_ms(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&exit) {
+        if let Ok(bytes) = serde_json::to_vec(&record) {
             if let Err(error) = replay.write_exit(&bytes).await {
                 tracing::warn!(%error, "failed to write exec replay exit record");
             }
         }
         let current = *self.inner.state.borrow();
         let _ = self.inner.state.send_replace(OutputState {
-            finished: true,
-            exit_code,
+            exit: Some(exit),
             ..current
         });
     }
 
-    /// Record an exit code learned after the pump already stopped.
+    /// Record an exit status learned after the pump already stopped.
     #[cfg_attr(unix, allow(dead_code))]
-    pub(crate) async fn record_exit(&self, exit_code: Option<i32>) {
-        let exit = ReplayExit {
-            exit_code,
-            wall_time_ms: self.inner.started_at.elapsed().as_millis() as u64,
-        };
+    pub async fn record_exit(&self, exit: SessionExit) {
         {
             let replay = self.inner.replay.lock().await;
-            if let Ok(bytes) = serde_json::to_vec(&exit) {
+            let record = ReplayExit {
+                exit_code: exit.code(),
+                signal: match exit {
+                    SessionExit::Signaled(signal) => Some(signal),
+                    SessionExit::Exited(_) | SessionExit::Unknown => None,
+                },
+                wall_time_ms: self.wall_time_ms(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&record) {
                 if let Err(error) = replay.write_exit(&bytes).await {
                     tracing::warn!(%error, "failed to update exec replay exit record");
                 }
@@ -202,16 +297,41 @@ impl SessionOutput {
         }
         let current = *self.inner.state.borrow();
         let _ = self.inner.state.send_replace(OutputState {
-            exit_code,
+            exit: Some(exit),
             ..current
         });
     }
 
-    pub(crate) async fn cleanup(&self) {
-        let mut replay = self.inner.replay.lock().await;
-        if let Err(error) = replay.remove_session_dir().await {
-            tracing::debug!(%error, "failed to remove exec replay session directory");
+    /// Stop capturing and remove the session's replay directory.
+    ///
+    /// Removal is deferred while a consumer is attached so an in-flight tail
+    /// cannot lose the log mid-stream.
+    pub async fn cleanup(&self) {
+        self.inner.discard_requested.store(true, Ordering::SeqCst);
+        if self.inner.attachments.load(Ordering::SeqCst) == 0 {
+            remove_capture(&self.inner).await;
         }
+    }
+}
+
+impl Drop for SessionAttachment {
+    fn drop(&mut self) {
+        let remaining = self.inner.attachments.fetch_sub(1, Ordering::SeqCst);
+        if remaining == 1 && self.inner.discard_requested.load(Ordering::SeqCst) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = self.inner.clone();
+                handle.spawn(async move {
+                    remove_capture(&inner).await;
+                });
+            }
+        }
+    }
+}
+
+async fn remove_capture(inner: &Inner) {
+    let mut replay = inner.replay.lock().await;
+    if let Err(error) = replay.remove_session_dir().await {
+        tracing::debug!(%error, "failed to remove exec replay session directory");
     }
 }
 
@@ -279,8 +399,8 @@ async fn run_pump(
     if exit_rx.borrow().is_none() {
         let _ = tokio::time::timeout(EXIT_CODE_SETTLE, exit_rx.changed()).await;
     }
-    let exit_code = (*exit_rx.borrow_and_update()).flatten();
-    output.finish(exit_code).await;
+    let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
+    output.finish(exit).await;
 }
 
 fn filter_chunk(
@@ -303,23 +423,25 @@ fn filter_chunk(
 }
 
 #[cfg(unix)]
-fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<Option<i32>>>) {
+fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) {
     let spawned = std::thread::Builder::new()
         .name("remote-exec-exit-waiter".to_string())
         .spawn(move || {
             use nix::sys::wait::{WaitStatus, waitpid};
             use nix::unistd::Pid;
 
-            let code = loop {
+            let status = loop {
                 match waitpid(Pid::from_raw(pid as i32), None) {
-                    Ok(WaitStatus::Exited(_, code)) => break Some(code),
-                    Ok(WaitStatus::Signaled(_, _, _)) => break None,
-                    Ok(_) => break None,
+                    Ok(WaitStatus::Exited(_, code)) => break SessionExit::Exited(code),
+                    Ok(WaitStatus::Signaled(_, signal, _)) => {
+                        break SessionExit::Signaled(signal as i32);
+                    }
+                    Ok(_) => break SessionExit::Unknown,
                     Err(nix::errno::Errno::EINTR) => continue,
-                    Err(_) => break None,
+                    Err(_) => break SessionExit::Unknown,
                 }
             };
-            let _ = exit.send_replace(Some(code));
+            let _ = exit.send_replace(Some(status));
         });
     if let Err(error) = spawned {
         tracing::error!(%error, pid, "failed to start exec exit waiter thread");
@@ -343,7 +465,7 @@ mod tests {
 
     async fn wait_finished(output: &super::SessionOutput) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !output.state().finished {
+            while !output.state().finished() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -398,5 +520,62 @@ mod tests {
         assert_eq!(state.total_bytes, 16);
         assert_eq!(state.earliest_offset, 8);
         assert_eq!(output.read(0, 64).await.unwrap(), b"ijklmnop");
+    }
+
+    #[tokio::test]
+    async fn attach_defers_capture_cleanup_until_detach() {
+        let root = tempfile::tempdir().unwrap();
+        let log = replay(root.path(), 1024);
+        let (sender, receiver) = unbounded_channel();
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            Some(TextSanitizer::new()),
+            log,
+            None,
+        );
+        sender.send("hello".to_string()).unwrap();
+        drop(sender);
+        wait_finished(&output).await;
+
+        let attachment = output.attach().expect("attach before cleanup");
+        let dir = output.session_dir().to_path_buf();
+        output.cleanup().await;
+        assert!(dir.exists(), "attached capture must survive cleanup");
+
+        drop(attachment);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while dir.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("detach should remove the capture");
+
+        assert!(output.attach().is_none(), "cleanup is terminal");
+    }
+
+    #[tokio::test]
+    async fn acknowledge_advances_the_earliest_offset() {
+        let root = tempfile::tempdir().unwrap();
+        let log = replay(root.path(), 1024);
+        let (sender, receiver) = unbounded_channel();
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            Some(TextSanitizer::new()),
+            log,
+            None,
+        );
+        sender.send("hello world".to_string()).unwrap();
+        drop(sender);
+        wait_finished(&output).await;
+
+        output.acknowledge(6).await;
+        let state = output.state();
+        assert_eq!(state.earliest_offset, 6);
+        assert_eq!(output.replay_snapshot().await.gaps, Vec::new());
     }
 }

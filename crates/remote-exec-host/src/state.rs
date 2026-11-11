@@ -83,6 +83,21 @@ impl HostRuntimeState {
         &self.daemon_instance_id
     }
 
+    /// Output capture for a stored exec session.
+    pub async fn session_output(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::exec::session::SessionOutput> {
+        self.sessions.output(session_id).await
+    }
+
+    /// Release a finished session after its last consumer has detached.
+    pub async fn retire_exec_session(&self, session_id: &str) {
+        if let Some(output) = self.sessions.retire_if_finished(session_id).await {
+            output.cleanup().await;
+        }
+    }
+
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
     }
