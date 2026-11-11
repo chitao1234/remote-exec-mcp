@@ -1,0 +1,16 @@
+//! Shared yamux transport helpers for the broker and daemons.
+
+pub mod error;
+pub mod frame;
+pub mod handshake;
+pub mod mux;
+pub mod rpc;
+
+pub use error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
+pub use frame::{FrameError, read_frame, read_json, write_frame, write_json};
+pub use handshake::{read_hello, read_welcome, write_hello, write_welcome};
+pub use mux::{BoxedIo, BoxedIoStream, MuxHandle, MuxState, MuxStream, start_client, start_server};
+pub use rpc::{
+    RpcOperation, read_request, read_response, read_response_json, write_error, write_request,
+    write_response,
+};

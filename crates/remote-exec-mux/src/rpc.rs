@@ -1,0 +1,159 @@
+//! One-request/one-response RPC over a fresh mux stream.
+
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::wire_contract::Error as WireError;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
+use crate::frame::{read_frame, write_json};
+use crate::mux::MuxStream;
+
+/// Operations that use one request and one response stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcOperation {
+    /// Fetch daemon identity and capabilities.
+    TargetInfo,
+    /// Start or poll an exec session.
+    ExecStart,
+    /// Write stdin or poll an exec session.
+    ExecWrite,
+    /// Apply a patch.
+    PatchApply,
+    /// Read an image.
+    ImageRead,
+    /// Read a text file.
+    FileRead,
+    /// Write a text file.
+    FileWrite,
+    /// Edit a text file.
+    FileEdit,
+}
+
+impl RpcOperation {
+    /// Request message kind.
+    pub fn request_kind(self) -> MessageKind {
+        match self {
+            Self::TargetInfo => MessageKind::TargetInfoRequest,
+            Self::ExecStart => MessageKind::ExecStartRequest,
+            Self::ExecWrite => MessageKind::ExecWriteRequest,
+            Self::PatchApply => MessageKind::PatchApplyRequest,
+            Self::ImageRead => MessageKind::ImageReadRequest,
+            Self::FileRead => MessageKind::FileReadRequest,
+            Self::FileWrite => MessageKind::FileWriteRequest,
+            Self::FileEdit => MessageKind::FileEditRequest,
+        }
+    }
+
+    /// Expected response message kind.
+    pub fn response_kind(self) -> MessageKind {
+        match self {
+            Self::TargetInfo => MessageKind::TargetInfoResponse,
+            Self::ExecStart => MessageKind::ExecStartResponse,
+            Self::ExecWrite => MessageKind::ExecWriteResponse,
+            Self::PatchApply => MessageKind::PatchApplyResponse,
+            Self::ImageRead => MessageKind::ImageReadResponse,
+            Self::FileRead => MessageKind::FileReadResponse,
+            Self::FileWrite => MessageKind::FileWriteResponse,
+            Self::FileEdit => MessageKind::FileEditResponse,
+        }
+    }
+
+    /// Operations that can be encoded as a request.
+    pub fn from_request_kind(kind: MessageKind) -> Option<Self> {
+        match kind {
+            MessageKind::TargetInfoRequest => Some(Self::TargetInfo),
+            MessageKind::ExecStartRequest => Some(Self::ExecStart),
+            MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
+            MessageKind::PatchApplyRequest => Some(Self::PatchApply),
+            MessageKind::ImageReadRequest => Some(Self::ImageRead),
+            MessageKind::FileReadRequest => Some(Self::FileRead),
+            MessageKind::FileWriteRequest => Some(Self::FileWrite),
+            MessageKind::FileEditRequest => Some(Self::FileEdit),
+            _ => None,
+        }
+    }
+}
+
+/// Write a JSON request frame.
+pub async fn write_request<T>(
+    stream: &mut MuxStream,
+    operation: RpcOperation,
+    request: &T,
+) -> Result<(), MuxError>
+where
+    T: Serialize,
+{
+    write_json(stream, operation.request_kind(), request).await?;
+    Ok(())
+}
+
+/// Read a request and its operation.
+pub async fn read_request(stream: &mut MuxStream) -> Result<(RpcOperation, Vec<u8>), RpcError> {
+    let (kind, body) = read_frame(stream).await?;
+    if kind == MessageKind::Error {
+        return Err(RpcError::Remote(decode_wire_error(&body)?));
+    }
+    let operation = RpcOperation::from_request_kind(kind)
+        .ok_or_else(|| RpcError::Protocol(format!("unexpected request kind {}", kind.name())))?;
+    Ok((operation, body))
+}
+
+/// Write a JSON response frame.
+pub async fn write_response<T>(
+    stream: &mut MuxStream,
+    operation: RpcOperation,
+    response: &T,
+) -> Result<(), MuxError>
+where
+    T: Serialize,
+{
+    write_json(stream, operation.response_kind(), response).await?;
+    Ok(())
+}
+
+/// Read and validate the response frame for `operation`.
+pub async fn read_response(
+    stream: &mut MuxStream,
+    operation: RpcOperation,
+) -> Result<Vec<u8>, RpcError> {
+    let (kind, body) = read_frame(stream).await?;
+    if kind == MessageKind::Error {
+        return Err(RpcError::Remote(decode_wire_error(&body)?));
+    }
+    if kind != operation.response_kind() {
+        return Err(RpcError::Protocol(format!(
+            "expected {}, received {}",
+            operation.response_kind().name(),
+            kind.name()
+        )));
+    }
+    Ok(body)
+}
+
+/// Read and decode the response body for `operation`.
+pub async fn read_response_json<T>(
+    stream: &mut MuxStream,
+    operation: RpcOperation,
+) -> Result<T, RpcError>
+where
+    T: DeserializeOwned,
+{
+    let body = read_response(stream, operation).await?;
+    serde_json::from_slice(&body)
+        .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}")))
+}
+
+/// Write a structured error frame.
+pub async fn write_error(stream: &mut MuxStream, error: &DomainError) -> Result<(), MuxError> {
+    let wire = domain_to_wire(error);
+    write_json(stream, MessageKind::Error, &wire).await?;
+    Ok(())
+}
+
+fn decode_wire_error(body: &[u8]) -> Result<DomainError, RpcError> {
+    let wire: WireError = serde_json::from_slice(body)
+        .map_err(|error| RpcError::Protocol(format!("invalid error body: {error}")))?;
+    Ok(wire_to_domain(&wire))
+}

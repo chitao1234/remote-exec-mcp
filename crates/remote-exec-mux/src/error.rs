@@ -1,0 +1,69 @@
+//! Mux transport and RPC errors.
+
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::wire_contract::Error as WireError;
+
+use crate::frame::FrameError;
+
+/// A failure on the yamux connection itself.
+#[derive(Debug, thiserror::Error)]
+pub enum MuxError {
+    /// The connection or its command loop is closed.
+    #[error("mux connection is closed")]
+    Closed,
+    /// The peer sent an invalid or unexpected control message.
+    #[error("mux protocol error: {0}")]
+    Protocol(String),
+    /// Underlying I/O failed.
+    #[error("mux I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Envelope framing failed.
+    #[error("mux frame error: {0}")]
+    Frame(#[from] FrameError),
+    /// A JSON body could not be decoded.
+    #[error("mux JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Yamux reported a connection failure.
+    #[error("yamux error: {0}")]
+    Yamux(#[from] yamux::ConnectionError),
+}
+
+/// A one-request RPC failure.
+#[derive(Debug, thiserror::Error)]
+pub enum RpcError {
+    /// The connection or stream failed.
+    #[error("rpc transport error: {0}")]
+    Transport(#[from] MuxError),
+    /// The peer returned a structured error.
+    #[error("rpc remote error: {0}")]
+    Remote(DomainError),
+    /// The response did not match the request.
+    #[error("rpc protocol error: {0}")]
+    Protocol(String),
+}
+
+impl From<FrameError> for RpcError {
+    fn from(error: FrameError) -> Self {
+        Self::Transport(MuxError::Frame(error))
+    }
+}
+
+/// Convert a rich host error to the transport-neutral wire shape.
+pub fn domain_to_wire(error: &DomainError) -> WireError {
+    WireError {
+        kind: error.kind.as_str().to_string(),
+        code: error.code.as_str().to_string(),
+        message: error.message.clone(),
+        retryable: error.retryable,
+    }
+}
+
+/// Convert a wire error back to the rich host error.
+pub fn wire_to_domain(error: &WireError) -> DomainError {
+    DomainError::from_wire(
+        &error.kind,
+        &error.code,
+        error.message.clone(),
+        error.retryable,
+    )
+}

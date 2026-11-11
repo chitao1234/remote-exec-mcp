@@ -1,0 +1,17 @@
+[package]
+name = "remote-exec-mux"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+remote-exec-proto = { path = "../remote-exec-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+yamux = { workspace = true }

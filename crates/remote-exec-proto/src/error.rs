@@ -110,6 +110,33 @@ impl Error {
         }
     }
 
+    /// Decode the transport-neutral wire error into the richer host error.
+    pub fn from_wire(kind: &str, code: &str, message: impl Into<String>, retryable: bool) -> Self {
+        let kind = match kind {
+            "invalid_input" => ErrorKind::InvalidInput,
+            "not_found" => ErrorKind::NotFound,
+            "permission_denied" => ErrorKind::PermissionDenied,
+            "conflict" => ErrorKind::Conflict,
+            "unavailable" => ErrorKind::Unavailable,
+            "timeout" => ErrorKind::Timeout,
+            "resource_exhausted" => ErrorKind::ResourceExhausted,
+            "unsupported" => ErrorKind::Unsupported,
+            _ => ErrorKind::Internal,
+        };
+        Self {
+            kind,
+            code: DomainCode::raw(code),
+            message: message.into(),
+            details: serde_json::Value::Null,
+            retryable,
+            retry_after_ms: None,
+            target: None,
+            instance_id: None,
+            operation: None,
+            request_id: None,
+        }
+    }
+
     /// Attach structured details.
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
         self.details = details;
