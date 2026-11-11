@@ -9,7 +9,6 @@
 #include "core/text_utils.h"
 #include "exec/exec_service.h"
 #include "http/http_request.h"
-#include "mux/mux_service.h"
 #include "platform/platform.h"
 #include "port_forward/tunnel_service.h"
 #include "rpc/reactor_router.h"
@@ -213,14 +212,16 @@ HttpConn::HttpConn(
 )
     : id_(id), shard_index_(shard_index), fd_(stream ? stream->native_fd() : INVALID_SOCKET),
       stream_(std::move(stream)), loop_(options.loop), pool_(options.pool), router_(options.router),
-      exec_(options.exec), tunnel_(options.tunnel), mux_(options.mux),
-      max_header_bytes_(options.max_header_bytes), max_body_bytes_(options.max_body_bytes),
-      idle_timeout_ms_(options.idle_timeout_ms), shutting_down_(options.shutting_down),
-      on_closed_(options.on_closed), on_mux_adopted_(options.on_mux_adopted),
+      exec_(options.exec), tunnel_(options.tunnel), max_header_bytes_(options.max_header_bytes),
+      max_body_bytes_(options.max_body_bytes), idle_timeout_ms_(options.idle_timeout_ms),
+      shutting_down_(options.shutting_down), on_closed_(options.on_closed),
       input_(input_limit_for(options.max_header_bytes, options.max_body_bytes)), output_offset_(0U),
       state_(State::Reading), closed_(false), head_parsed_(false), first_request_(true),
       keep_alive_(true), close_after_write_(false), upgrade_after_write_(false), header_end_(0U),
       body_length_(0U), framing_(), head_(), scanner_(), timer_(0U), timer_armed_(false) {
+    if (!options.initial_input.empty()) {
+        input_.append(options.initial_input.data(), options.initial_input.size());
+    }
 }
 
 HttpConn::~HttpConn() {
@@ -251,6 +252,9 @@ void HttpConn::start() {
     std::shared_ptr<HttpConn> self = shared_from_this();
     if (!loop_->add(fd_, IO_READ, [self](int bits) { self->on_events(bits); })) {
         close();
+        return;
+    }
+    if (!input_.empty() && process_input()) {
         return;
     }
     arm_timer();
@@ -307,11 +311,6 @@ void HttpConn::on_readable() {
         if (result.status == IoStatus::Ok) {
             if (!input_.append(buffer, result.bytes)) {
                 fail(413, "request_too_large", "http request exceeds the configured body limit");
-                return;
-            }
-            if (first_request_ && !input_.empty()
-                && static_cast<unsigned char>(input_.data()[0]) == 0U) {
-                finish_mux_upgrade();
                 return;
             }
             if (process_input()) {
@@ -605,32 +604,6 @@ void HttpConn::finish_upgrade() {
     }
     if (tunnel_ != nullptr) {
         tunnel_->adopt(transport, initial_input);
-    }
-}
-
-void HttpConn::finish_mux_upgrade() {
-    if (closed_) {
-        return;
-    }
-    std::shared_ptr<Stream> transport = stream_;
-    stream_.reset();
-    std::string initial_input = input_.take();
-
-    closed_ = true;
-    state_ = State::Closed;
-    cancel_timer();
-    loop_->remove(fd_);
-    if (mux_ != nullptr && mux_->adopt(id_, shard_index_, transport, initial_input)) {
-        if (on_mux_adopted_) {
-            on_mux_adopted_(id_);
-        }
-        return;
-    }
-    if (transport) {
-        transport->close();
-    }
-    if (on_closed_) {
-        on_closed_(id_);
     }
 }
 

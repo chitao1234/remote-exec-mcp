@@ -21,6 +21,7 @@
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/tunnel_service.h"
 #include "rpc/reactor_router.h"
+#include "runtime/connection_dispatch.h"
 #include "runtime/route_context.h"
 #include "tls/tls_connection_transport.h"
 
@@ -770,7 +771,6 @@ void ReactorServer::serve_reverse_connection(const std::shared_ptr<Stream>& stre
     options.router = router_.get();
     options.exec = exec_.get();
     options.tunnel = tunnel_.get();
-    options.mux = nullptr;
     options.max_header_bytes = config_.max_request_header_bytes;
     options.max_body_bytes = config_.max_request_body_bytes;
     options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
@@ -903,23 +903,6 @@ void ReactorServer::accept_ready() {
             continue;
         }
 
-        HttpConn::Options options;
-        options.loop = loops_[shard].get();
-        options.pool = pool_.get();
-        options.router = router_.get();
-        options.exec = exec_.get();
-        options.tunnel = tunnel_.get();
-        options.mux = mux_.get();
-        options.max_header_bytes = config_.max_request_header_bytes;
-        options.max_body_bytes = config_.max_request_body_bytes;
-        options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
-        options.shutting_down = &shutting_down_;
-        const std::uint64_t id = next_connection_id_++;
-        options.on_closed = [this](std::uint64_t closed_id) { on_conn_closed(closed_id); };
-        options.on_mux_adopted = [this](std::uint64_t adopted_id) {
-            on_mux_conn_adopted(adopted_id);
-        };
-
         std::shared_ptr<Stream> stream;
         try {
             if (config_.transport == Transport::Tls) {
@@ -937,24 +920,70 @@ void ReactorServer::accept_ready() {
             continue;
         }
 
-        std::shared_ptr<HttpConn> connection(new HttpConn(id, shard, stream, options));
+        const std::uint64_t id = next_connection_id_++;
         {
             BasicLockGuard lock(connections_mutex_);
-            connections_[id] = connection;
             ++shard_connections_[shard];
         }
-
+        std::shared_ptr<ConnectionDispatch> dispatch(new ConnectionDispatch(
+            stream,
+            loops_[shard].get(),
+            [this, id, shard](
+                const std::shared_ptr<Stream>& detected_stream,
+                const std::string& initial_input
+            ) { on_detected_connection(id, shard, detected_stream, initial_input); },
+            [this, shard]() { on_mux_conn_closed(shard); }
+        ));
         if (shard == 0U) {
-            connection->start();
+            dispatch->start();
         } else {
-            loops_[shard]->post([connection]() { connection->start(); });
+            loops_[shard]->post([dispatch]() { dispatch->start(); });
         }
     }
 }
 
-void ReactorServer::on_mux_conn_adopted(std::uint64_t id) {
-    BasicLockGuard lock(connections_mutex_);
-    connections_.erase(id);
+void ReactorServer::on_detected_connection(
+    std::uint64_t id,
+    std::size_t shard,
+    const std::shared_ptr<Stream>& stream,
+    const std::string& initial_input
+) {
+    if (!stream) {
+        on_mux_conn_closed(shard);
+        return;
+    }
+    if (!initial_input.empty() && static_cast<unsigned char>(initial_input[0]) == 0U) {
+        if (mux_ != nullptr && mux_->adopt(id, shard, stream, initial_input)) {
+            return;
+        }
+        stream->close();
+        on_mux_conn_closed(shard);
+        return;
+    }
+
+    HttpConn::Options options;
+    options.loop = loops_[shard].get();
+    options.pool = pool_.get();
+    options.router = router_.get();
+    options.exec = exec_.get();
+    options.tunnel = tunnel_.get();
+    options.max_header_bytes = config_.max_request_header_bytes;
+    options.max_body_bytes = config_.max_request_body_bytes;
+    options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
+    options.shutting_down = &shutting_down_;
+    options.on_closed = [this](std::uint64_t closed_id) { on_conn_closed(closed_id); };
+    options.initial_input = initial_input;
+
+    std::shared_ptr<HttpConn> connection(new HttpConn(id, shard, stream, options));
+    {
+        BasicLockGuard lock(connections_mutex_);
+        connections_[id] = connection;
+    }
+    if (shard == 0U) {
+        connection->start();
+    } else {
+        loops_[shard]->post([connection]() { connection->start(); });
+    }
 }
 
 void ReactorServer::on_mux_conn_closed(std::size_t shard) {

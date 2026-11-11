@@ -15,7 +15,6 @@
 
 class BlockingPool;
 class ExecService;
-class MuxService;
 class ReactorRouter;
 class TunnelService;
 
@@ -29,14 +28,13 @@ public:
         const ReactorRouter* router;
         ExecService* exec;
         TunnelService* tunnel;
-        MuxService* mux;
         std::size_t max_header_bytes;
         std::size_t max_body_bytes;
         unsigned long idle_timeout_ms;
         std::atomic<bool>* shutting_down;
         std::function<void()> on_first_request;
         std::function<void(std::uint64_t)> on_closed;
-        std::function<void(std::uint64_t)> on_mux_adopted;
+        std::string initial_input;
     };
 
     HttpConn(
@@ -84,7 +82,6 @@ private:
     void dispatch(HttpRequest& request);
     void begin_tunnel_upgrade(const HttpRequest& request);
     void finish_upgrade();
-    void finish_mux_upgrade();
     void begin_write(const HttpResponse& response, bool keep_alive);
     void fail(int status, const char* code, const std::string& message);
     void arm_timer();
@@ -101,14 +98,12 @@ private:
     const ReactorRouter* router_;
     ExecService* exec_;
     TunnelService* tunnel_;
-    MuxService* mux_;
     std::size_t max_header_bytes_;
     std::size_t max_body_bytes_;
     unsigned long idle_timeout_ms_;
     std::atomic<bool>* shutting_down_;
     std::function<void()> on_first_request_;
     std::function<void(std::uint64_t)> on_closed_;
-    std::function<void(std::uint64_t)> on_mux_adopted_;
 
     ByteBuffer input_;
     std::string output_;

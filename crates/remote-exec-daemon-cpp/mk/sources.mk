@@ -205,6 +205,7 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/http/reactor_http_conn.cpp \
 	$(SOURCE_PREFIX)src/port_forward/tunnel_service.cpp \
 	$(SOURCE_PREFIX)src/rpc/reactor_router.cpp \
+	$(SOURCE_PREFIX)src/runtime/connection_dispatch.cpp \
 	$(SOURCE_PREFIX)src/runtime/reactor_server.cpp
 
 JSON_SRCS = $(SOURCE_PREFIX)src/core/json_value.cpp
