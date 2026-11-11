@@ -209,6 +209,8 @@ std::string read_blocking_raw(HANDLE pipe, bool* eof) {
     return std::string(buffer, static_cast<std::size_t>(read));
 }
 
+} // namespace
+
 std::string read_available_console_output(HANDLE pipe, std::string* carry) {
     return decode_console_output_with_code_pages(
         primary_console_output_code_page(),
