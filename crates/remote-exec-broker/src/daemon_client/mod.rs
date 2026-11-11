@@ -7,6 +7,7 @@ mod transfer_stream;
 mod tunnel;
 
 pub use client::DaemonClient;
+pub(crate) use client::DaemonLinkSlot;
 pub use error::DaemonClientError;
 pub use transfer::TransferExportStream;
 

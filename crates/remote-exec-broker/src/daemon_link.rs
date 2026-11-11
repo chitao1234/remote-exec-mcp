@@ -50,6 +50,14 @@ impl DaemonLink {
         let io = connect_transport(config)
             .await
             .map_err(|error| transport_error(target_name, error))?;
+        Self::connect_io(target_name, io, broker_id).await
+    }
+
+    pub(crate) async fn connect_io(
+        target_name: &str,
+        io: BoxedIo,
+        broker_id: &str,
+    ) -> Result<Self, DaemonClientError> {
         let (handle, mut inbound, _state) = start_client(io, mux_config());
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
         let dispatcher_routes = forward_routes.clone();

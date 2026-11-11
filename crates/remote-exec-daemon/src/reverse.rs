@@ -12,8 +12,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use remote_exec_proto::reverse::{
-    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, ReverseRegistration,
-    ReverseRegistrationAck,
+    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, ReverseConnectionProtocol,
+    ReverseRegistration, ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -48,9 +48,18 @@ where
         .as_ref()
         .context("reverse configuration is missing")?
         .clone();
-    let app = crate::http::routes::router(Arc::new(state.clone()), daemon_config.clone());
+    let state = Arc::new(state);
+    let app = crate::http::routes::router(state.clone(), daemon_config.clone());
     let daemon_instance_id = Arc::new(state.daemon_instance_id().to_string());
     let cancel = CancellationToken::new();
+    let mux_registry = Arc::new(crate::mux::MuxRegistry::default());
+    spawn_mux_worker(
+        state.clone(),
+        daemon_config.clone(),
+        reverse.clone(),
+        mux_registry,
+        cancel.clone(),
+    );
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let mut idle = BTreeSet::new();
     let mut workers = 0usize;
@@ -96,6 +105,77 @@ where
 
     cancel.cancel();
     state.join_background_tasks().await;
+    Ok(())
+}
+
+fn spawn_mux_worker(
+    state: Arc<AppState>,
+    daemon_config: Arc<DaemonConfig>,
+    reverse: ReverseConnectionConfig,
+    registry: Arc<crate::mux::MuxRegistry>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(reverse.reconnect_min_ms);
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let result = run_mux_lane(
+                state.clone(),
+                daemon_config.clone(),
+                &reverse,
+                registry.clone(),
+                &cancel,
+            )
+            .await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Err(error) = result {
+                tracing::debug!(target = %daemon_config.target, %error, "reverse mux connection ended");
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = backoff
+                    .saturating_mul(2)
+                    .min(Duration::from_millis(reverse.reconnect_max_ms));
+            } else {
+                backoff = Duration::from_millis(reverse.reconnect_min_ms);
+            }
+        }
+    });
+}
+
+async fn run_mux_lane(
+    state: Arc<AppState>,
+    daemon_config: Arc<DaemonConfig>,
+    reverse: &ReverseConnectionConfig,
+    registry: Arc<crate::mux::MuxRegistry>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(&reverse.broker_addr).await?;
+    stream.set_nodelay(true)?;
+    let mut io = connect_transport(stream, reverse).await?;
+    register_lane_with_protocol(
+        &mut io,
+        &daemon_config,
+        state.daemon_instance_id(),
+        reverse,
+        ReverseConnectionProtocol::Mux,
+    )
+    .await?;
+    tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
+    let io: remote_exec_mux::BoxedIo = Box::new(io);
+    crate::mux::serve_stream(
+        io,
+        state,
+        registry,
+        cancel.clone(),
+        daemon_config.daemon_id.clone(),
+    )
+    .await;
     Ok(())
 }
 
@@ -161,7 +241,14 @@ async fn run_lane(
     let stream = TcpStream::connect(&reverse.broker_addr).await?;
     stream.set_nodelay(true)?;
     let mut io = connect_transport(stream, reverse).await?;
-    register_lane(&mut io, &daemon_config, daemon_instance_id, reverse).await?;
+    register_lane_with_protocol(
+        &mut io,
+        &daemon_config,
+        daemon_instance_id,
+        reverse,
+        ReverseConnectionProtocol::Http,
+    )
+    .await?;
     let _ = events.send(LaneEvent::Connected(id));
     tracing::debug!(target = %daemon_config.target, lane_id = id, "reverse lane registered");
 
@@ -191,17 +278,19 @@ async fn run_lane(
     Ok(())
 }
 
-async fn register_lane(
+async fn register_lane_with_protocol(
     io: &mut BoxIo,
     daemon_config: &DaemonConfig,
     daemon_instance_id: &str,
     reverse: &ReverseConnectionConfig,
+    protocol: ReverseConnectionProtocol,
 ) -> anyhow::Result<()> {
-    let registration = ReverseRegistration::new(
+    let mut registration = ReverseRegistration::new(
         daemon_config.target.clone(),
         daemon_instance_id.to_string(),
         reverse.bearer_token.clone(),
     );
+    registration.protocol = protocol;
     let payload = serde_json::to_vec(&registration)?;
     anyhow::ensure!(
         payload.len() <= MAX_REVERSE_REGISTRATION_BYTES,

@@ -45,7 +45,16 @@ async fn serve_connection(
     shutdown: CancellationToken,
     daemon_id: Option<String>,
 ) {
-    let io: remote_exec_mux::BoxedIo = Box::new(stream);
+    serve_stream(Box::new(stream), state, registry, shutdown, daemon_id).await;
+}
+
+pub(crate) async fn serve_stream(
+    io: remote_exec_mux::BoxedIo,
+    state: Arc<AppState>,
+    registry: Arc<MuxRegistry>,
+    shutdown: CancellationToken,
+    daemon_id: Option<String>,
+) {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
     let Some(mut control) = inbound.recv().await else {
         tracing::warn!("mux connection closed before the control stream");

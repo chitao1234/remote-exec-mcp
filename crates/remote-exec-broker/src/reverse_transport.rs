@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, REVERSE_PROTOCOL_VERSION,
-    ReverseRegistration, ReverseRegistrationAck,
+    ReverseConnectionProtocol, ReverseRegistration, ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -141,12 +141,14 @@ impl LanePool {
 
 struct ReverseTarget {
     pool: Arc<LanePool>,
+    mux_link: crate::daemon_client::DaemonLinkSlot,
     bearer_token: Option<String>,
     base_url: String,
 }
 
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
+    broker_id: String,
     cancel: CancellationToken,
 }
 
@@ -159,11 +161,16 @@ pub(crate) struct ReverseTransportManager {
 pub(crate) struct ReverseTargetConnection {
     base_url: String,
     pool: Arc<LanePool>,
+    mux_link: crate::daemon_client::DaemonLinkSlot,
 }
 
 impl ReverseTargetConnection {
     pub(crate) fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub(crate) fn mux_link(&self) -> crate::daemon_client::DaemonLinkSlot {
+        self.mux_link.clone()
     }
 
     pub(crate) async fn reset_idle_connections(&self) -> usize {
@@ -200,6 +207,7 @@ impl ReverseTransportManager {
 
         for (name, target_config) in reverse_targets {
             let pool = Arc::new(LanePool::new());
+            let mux_link = Arc::new(std::sync::RwLock::new(None));
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let lane_timeout = Duration::from_millis(listener_config.lane_wait_timeout_ms);
@@ -215,6 +223,7 @@ impl ReverseTransportManager {
                 key,
                 ReverseTarget {
                     pool,
+                    mux_link,
                     // One-time setup: clone the bearer token from config for runtime auth checks.
                     bearer_token: target_config
                         .http_auth
@@ -225,7 +234,11 @@ impl ReverseTransportManager {
             );
         }
 
-        let inner = Arc::new(ReverseTransportInner { targets, cancel });
+        let inner = Arc::new(ReverseTransportInner {
+            targets,
+            broker_id: config.broker_id.clone(),
+            cancel,
+        });
         let manager = Self { inner };
         manager.spawn_acceptor(listener_config).await?;
         Ok(Some(manager))
@@ -238,6 +251,7 @@ impl ReverseTransportManager {
             .map(|target| ReverseTargetConnection {
                 base_url: target.base_url.clone(),
                 pool: target.pool.clone(),
+                mux_link: target.mux_link.clone(),
             })
     }
 
@@ -420,6 +434,18 @@ async fn accept_reverse_lane(
         },
     )
     .await?;
+    if registration.protocol == ReverseConnectionProtocol::Mux {
+        let io: remote_exec_mux::BoxedIo = Box::new(io);
+        let link =
+            crate::daemon_link::DaemonLink::connect_io(&registration.target, io, &inner.broker_id)
+                .await?;
+        *target
+            .mux_link
+            .write()
+            .expect("reverse mux link lock poisoned") = Some(Arc::new(link));
+        tracing::info!(target = %registration.target, "reverse mux connection established");
+        return Ok(());
+    }
     let outcome = target
         .pool
         .insert(ReverseLane {
@@ -568,6 +594,7 @@ mod tests {
         let reverse_connection = ReverseTargetConnection {
             base_url: "http://127.0.0.1:9".to_string(),
             pool: pool.clone(),
+            mux_link: Arc::new(std::sync::RwLock::new(None)),
         };
         let client = crate::daemon_client::DaemonClient::new(
             "reverse-target",
