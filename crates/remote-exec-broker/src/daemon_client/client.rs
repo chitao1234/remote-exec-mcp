@@ -798,6 +798,8 @@ fn spawn_forward_reconnect(
 ) {
     const MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
     const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+    const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+    const MISSED_PONGS_BEFORE_DEAD: u8 = 3;
 
     tokio::spawn(async move {
         let mut backoff = MIN_BACKOFF;
@@ -805,12 +807,34 @@ fn spawn_forward_reconnect(
             let link = slot.read().expect("daemon link lock poisoned").clone();
             if let Some(link) = link {
                 let mut state = link.state();
+                let mut interval = tokio::time::interval(PING_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                let mut missed = 0u8;
                 loop {
-                    if state.changed().await.is_err() {
-                        break;
-                    }
-                    if matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_)) {
-                        break;
+                    tokio::select! {
+                        changed = state.changed() => {
+                            if changed.is_err()
+                                || matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                            {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            if link.ping().await.is_err() {
+                                missed = missed.saturating_add(1);
+                                if missed >= MISSED_PONGS_BEFORE_DEAD {
+                                    tracing::warn!(
+                                        target = %target_name,
+                                        "daemon mux missed control pongs; reconnecting"
+                                    );
+                                    *slot.write().expect("daemon link lock poisoned") = None;
+                                    break;
+                                }
+                            } else {
+                                missed = 0;
+                            }
+                        }
                     }
                 }
             }
