@@ -1019,3 +1019,49 @@ async fn mux_cluster_forwards_udp_between_two_peers() {
         .0;
     assert_eq!(&buffer[..read_b], b"mux-udp-b");
 }
+
+#[tokio::test]
+async fn mux_cluster_reconnects_after_daemon_restart() {
+    let mut cluster = support::spawn_mux_cluster().await;
+
+    let first = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "printf mux-before",
+                "login": false,
+                "yield_time_ms": 5_000,
+            }),
+        )
+        .await;
+    assert!(first.text_output.contains("mux-before"));
+
+    cluster.daemon_a.restart().await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let result = cluster
+            .broker
+            .raw_call_tool(
+                "exec_command",
+                serde_json::json!({
+                    "target": DEFAULT_TEST_TARGET,
+                    "cmd": "printf mux-after",
+                    "login": false,
+                    "yield_time_ms": 5_000,
+                }),
+            )
+            .await;
+        if !result.is_error && result.text_output.contains("mux-after") {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "mux target did not reconnect: {}",
+            result.text_output
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

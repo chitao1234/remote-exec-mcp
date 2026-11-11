@@ -189,12 +189,24 @@ impl DaemonClient {
             match crate::daemon_link::DaemonLink::connect(&target_name, config, broker_id).await {
                 Ok(connection) => {
                     *link.write().expect("daemon link lock poisoned") = Some(Arc::new(connection));
+                    spawn_forward_reconnect(
+                        link.clone(),
+                        target_name.clone(),
+                        config.clone(),
+                        broker_id.to_string(),
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(
                         target = %target_name,
                         %error,
                         "daemon mux connection failed; falling back to HTTP RPC"
+                    );
+                    spawn_forward_reconnect(
+                        link.clone(),
+                        target_name.clone(),
+                        config.clone(),
+                        broker_id.to_string(),
                     );
                 }
             }
@@ -776,6 +788,62 @@ fn build_bearer_authorization_header(
     http_auth: &crate::config::HttpAuthConfig,
 ) -> anyhow::Result<HeaderValue> {
     HeaderValue::from_str(&http_auth.authorization_header_value()).map_err(anyhow::Error::from)
+}
+
+fn spawn_forward_reconnect(
+    slot: DaemonLinkSlot,
+    target_name: String,
+    config: TargetConfig,
+    broker_id: String,
+) {
+    const MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+
+    tokio::spawn(async move {
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            let link = slot.read().expect("daemon link lock poisoned").clone();
+            if let Some(link) = link {
+                let mut state = link.state();
+                loop {
+                    if state.changed().await.is_err() {
+                        break;
+                    }
+                    if matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_)) {
+                        break;
+                    }
+                }
+            }
+
+            let pause = jittered(backoff);
+            tokio::time::sleep(pause).await;
+            match crate::daemon_link::DaemonLink::connect(&target_name, &config, &broker_id).await {
+                Ok(connection) => {
+                    *slot.write().expect("daemon link lock poisoned") = Some(Arc::new(connection));
+                    backoff = MIN_BACKOFF;
+                    tracing::info!(target = %target_name, "daemon mux reconnected");
+                }
+                Err(error) => {
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    tracing::debug!(
+                        target = %target_name,
+                        %error,
+                        retry_in_ms = pause.as_millis(),
+                        "daemon mux reconnect failed"
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn jittered(backoff: std::time::Duration) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    let factor = 0.8 + (nanos % 400) as f64 / 1000.0;
+    backoff.mul_f64(factor)
 }
 
 pub(crate) fn apply_daemon_client_timeouts(

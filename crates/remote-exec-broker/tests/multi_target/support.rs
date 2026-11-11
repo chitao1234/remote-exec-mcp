@@ -199,7 +199,7 @@ impl BrokerFixture {
         );
     }
 
-    async fn raw_call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
+    pub async fn raw_call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
         let mcp_name = mcp_tool_name(name);
         let params = CallToolRequestParams::new(mcp_name)
             .with_arguments(arguments.as_object().unwrap().clone());

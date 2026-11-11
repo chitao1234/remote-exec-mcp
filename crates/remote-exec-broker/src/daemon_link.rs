@@ -116,6 +116,10 @@ impl DaemonLink {
             .map_err(|error| DaemonClientError::Transport(error.into()))
     }
 
+    pub(crate) fn state(&self) -> tokio::sync::watch::Receiver<remote_exec_mux::MuxState> {
+        self.handle.state()
+    }
+
     pub(crate) async fn add_forward_route(
         &self,
         forward_id: String,
