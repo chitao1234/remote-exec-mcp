@@ -119,6 +119,14 @@ pub struct PortForwardStore {
 }
 
 impl PortForwardStore {
+    pub async fn has_forward_involving(&self, target: &str) -> bool {
+        let state = read_store_state(&self.state);
+        state
+            .public_entries
+            .values()
+            .any(|entry| entry.listen_side == target || entry.connect_side == target)
+    }
+
     pub async fn reserve_open_batch(
         &self,
         listen_side: &str,

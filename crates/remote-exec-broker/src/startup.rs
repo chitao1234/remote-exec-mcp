@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use remote_exec_proto::rpc::TargetInfoResponse;
@@ -73,6 +73,8 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         enable_transfer_compression: config.enable_transfer_compression,
         transfer_limits: config.transfer_limits,
         exec_transcripts: Some(exec_transcripts),
+        connection_rotate_after: (config.connection_rotate_after_ms > 0)
+            .then(|| Duration::from_millis(config.connection_rotate_after_ms)),
         disable_structured_content: config.disable_structured_content,
         prepend_tool_names: config.prepend_tool_names,
         health_refresh_intervals: TargetHealthRefreshIntervals {
@@ -322,6 +324,7 @@ async fn periodic_target_refresh_loop(state: BrokerState, cancel: CancellationTo
             _ = interval.tick() => {}
         }
 
+        state.rotate_connections_if_due().await;
         let names = state
             .remote_targets_due_for_health_refresh(SystemTime::now())
             .await;
@@ -380,6 +383,7 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -546,6 +550,7 @@ mod tests {
         let build = tokio::spawn(build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -601,6 +606,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -650,6 +656,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -693,6 +700,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -773,6 +781,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -975,6 +984,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -1124,6 +1134,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -1218,6 +1229,7 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: "broker".to_string(),
+                connection_rotate_after_ms: 0,
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,

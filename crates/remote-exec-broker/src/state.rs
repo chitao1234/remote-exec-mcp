@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -26,6 +28,7 @@ pub(crate) struct BrokerStateInit {
     pub(crate) enable_transfer_compression: bool,
     pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
+    pub(crate) connection_rotate_after: Option<Duration>,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -63,6 +66,7 @@ pub struct BrokerState {
     pub(crate) enable_transfer_compression: bool,
     pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
+    pub(crate) connection_rotate_after: Option<Duration>,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -72,8 +76,19 @@ pub struct BrokerState {
     pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
     pub(crate) port_forwards: port_forward::PortForwardStore,
+    transfers_in_flight: Arc<AtomicUsize>,
     targets: BTreeMap<String, TargetHandle>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
+}
+
+pub(crate) struct TransferGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct TargetStatusSnapshot {
@@ -138,6 +153,7 @@ impl BrokerState {
             enable_transfer_compression: init.enable_transfer_compression,
             transfer_limits: init.transfer_limits,
             exec_transcripts: init.exec_transcripts,
+            connection_rotate_after: init.connection_rotate_after,
             disable_structured_content: init.disable_structured_content,
             prepend_tool_names: init.prepend_tool_names,
             health_refresh_intervals: init.health_refresh_intervals,
@@ -147,6 +163,7 @@ impl BrokerState {
             host_filesystem: init.host_filesystem,
             sessions: init.sessions,
             port_forwards: init.port_forwards,
+            transfers_in_flight: Arc::new(AtomicUsize::new(0)),
             targets: init.targets,
             _reverse_transport: init.reverse_transport,
         }
@@ -154,6 +171,31 @@ impl BrokerState {
 
     pub(crate) fn configured_target_count(&self) -> usize {
         self.targets.len()
+    }
+
+    pub(crate) fn begin_transfer(&self) -> TransferGuard {
+        self.transfers_in_flight.fetch_add(1, Ordering::AcqRel);
+        TransferGuard {
+            counter: self.transfers_in_flight.clone(),
+        }
+    }
+
+    /// Rotate mux connections that are old enough and currently idle.
+    pub(crate) async fn rotate_connections_if_due(&self) {
+        let Some(min_age) = self.connection_rotate_after else {
+            return;
+        };
+        if self.transfers_in_flight.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        for (name, handle) in &self.targets {
+            if self.port_forwards.has_forward_involving(name).await {
+                continue;
+            }
+            if handle.rotate_connection_if_idle(min_age) {
+                tracing::info!(target = %name, "broker mux connection rotation requested");
+            }
+        }
     }
 
     pub(crate) async fn target_status_snapshots(&self) -> Vec<TargetStatusSnapshot> {

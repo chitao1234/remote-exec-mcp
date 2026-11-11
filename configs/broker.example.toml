@@ -23,6 +23,12 @@
 # per-broker connection fencing. Defaults to "broker".
 #broker_id = "broker"
 
+# Optional. Replace an idle direct mux connection after this many milliseconds.
+# Rotation is deferred while a port forward on the target is open or a transfer
+# is running; exec sessions survive rotation and resume from the archived
+# offset. Set to 0 to disable. Defaults to 600000 (10 minutes).
+#connection_rotate_after_ms = 600000
+
 # Optional. When false, the broker keeps all transfer payloads uncompressed.
 # When enabled, the broker uses Zstandard for remote transfers unless every source
 # filename has a known already-compressed/container extension such as `.zip` or `.mp4`.

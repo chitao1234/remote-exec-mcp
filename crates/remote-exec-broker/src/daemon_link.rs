@@ -41,6 +41,9 @@ pub(crate) struct DaemonLink {
     cached_info: Mutex<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
     next_ping: AtomicU64,
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
+    connected_at: std::time::Instant,
+    in_flight: AtomicU64,
+    rotate: tokio::sync::Notify,
 }
 
 impl DaemonLink {
@@ -103,12 +106,32 @@ impl DaemonLink {
             cached_info: Mutex::new(None),
             next_ping: AtomicU64::new(1),
             forward_routes,
+            connected_at: std::time::Instant::now(),
+            in_flight: AtomicU64::new(0),
+            rotate: tokio::sync::Notify::new(),
         })
     }
 
     #[allow(dead_code, reason = "forwarding will read negotiated limits")]
     pub(crate) fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.connected_at.elapsed()
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) == 0
+    }
+
+    /// Ask the reconnect loop to replace this connection.
+    pub(crate) fn request_rotation(&self) {
+        self.rotate.notify_one();
+    }
+
+    pub(crate) async fn rotation_requested(&self) {
+        self.rotate.notified().await;
     }
 
     pub(crate) fn supports_exec_stream(&self) -> bool {
@@ -184,6 +207,7 @@ impl DaemonLink {
         Req: Serialize,
         Ack: DeserializeOwned,
     {
+        let _in_flight = RpcInFlight::new(&self.in_flight);
         let mut control = self.control.lock().await;
         write_json(&mut *control, kind, request)
             .await
@@ -244,7 +268,7 @@ impl DaemonLink {
             Some(info) => (info.identity.daemon_version, info.daemon_instance_id),
             None => (
                 self.welcome.daemon_id.clone(),
-                hex_id(&self.welcome.instance_id.0),
+                format!("inst_{}", hex_id(&self.welcome.instance_id.0)),
             ),
         };
         Ok(remote_exec_proto::rpc::HealthCheckResponse {
@@ -495,6 +519,7 @@ impl DaemonLink {
         Req: Serialize,
         Resp: DeserializeOwned,
     {
+        let _in_flight = RpcInFlight::new(&self.in_flight);
         let mut stream = self
             .handle
             .open_stream()
@@ -506,6 +531,23 @@ impl DaemonLink {
         read_response_json(&mut stream, operation)
             .await
             .map_err(map_rpc_error)
+    }
+}
+
+struct RpcInFlight<'a> {
+    counter: &'a AtomicU64,
+}
+
+impl<'a> RpcInFlight<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for RpcInFlight<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -740,5 +782,22 @@ mod tests {
 
         let _ = shutdown.send(());
         let _ = handle.await;
+    }
+}
+
+#[cfg(test)]
+mod instance_id_tests {
+    use super::hex_id;
+
+    #[test]
+    fn welcome_instance_id_renders_the_startup_id_shape() {
+        let bytes = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        assert_eq!(
+            format!("inst_{}", hex_id(&bytes)),
+            "inst_0123456789abcdef0123456789abcdef"
+        );
     }
 }

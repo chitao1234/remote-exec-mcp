@@ -39,6 +39,7 @@ pub struct DaemonClient {
     connection: Arc<DaemonConnection>,
     reverse_connection: Option<ReverseTargetConnection>,
     link: DaemonLinkSlot,
+    mux_enabled: bool,
     pub(super) target_name: String,
     pub(super) base_url: String,
     pub(super) authorization: Option<HeaderValue>,
@@ -228,6 +229,7 @@ impl DaemonClient {
                 |connection| connection.base_url().into(),
             ),
             reverse_connection,
+            mux_enabled: config.mux,
             link,
             target_name,
             authorization,
@@ -279,6 +281,7 @@ impl DaemonClient {
             }),
             reverse_connection: None,
             link: Arc::new(std::sync::RwLock::new(None)),
+            mux_enabled: false,
             target_name: remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET.to_string(),
             base_url,
             authorization,
@@ -291,6 +294,25 @@ impl DaemonClient {
         self.link.read().expect("daemon link lock poisoned").clone()
     }
 
+    fn mux_enabled(&self) -> bool {
+        self.mux_enabled || self.reverse_connection.is_some()
+    }
+
+    /// Rotate the mux connection when it is old enough and no RPC is in flight.
+    pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
+        if self.reverse_connection.is_some() {
+            return false;
+        }
+        let Some(link) = self.daemon_link() else {
+            return false;
+        };
+        if link.age() < min_age || !link.is_idle() {
+            return false;
+        }
+        link.request_rotation();
+        true
+    }
+
     /// Attach to a live session's output stream. HTTP-only targets cannot stream.
     pub(crate) async fn attach_exec(
         &self,
@@ -298,7 +320,11 @@ impl DaemonClient {
     ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
         match self.daemon_link() {
             Some(link) if link.supports_exec_stream() => link.attach_exec(attach).await.map(Some),
-            _ => Ok(None),
+            Some(_) => Ok(None),
+            None if self.mux_enabled() => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon mux connection is reconnecting"
+            ))),
+            None => Ok(None),
         }
     }
 
@@ -824,6 +850,11 @@ fn spawn_forward_reconnect(
                 let mut missed = 0u8;
                 loop {
                     tokio::select! {
+                        _ = link.rotation_requested() => {
+                            tracing::info!(target = %target_name, "rotating daemon mux connection");
+                            *slot.write().expect("daemon link lock poisoned") = None;
+                            break;
+                        }
                         changed = state.changed() => {
                             if changed.is_err()
                                 || matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_))

@@ -167,6 +167,10 @@ Common rules:
 - Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
   requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
   build, for TLS.
+- Direct mux connections rotate after `connection_rotate_after_ms` (default 10
+  minutes) when idle. Open forwards and running transfers defer rotation; live
+  exec sessions reattach at the archived offset, so rotation is invisible to
+  `write_stdin`.
 - Rust brokers archive exec output under `[exec_output]` (default 16 MiB per
   session, 64 entries, 1 GiB total, 24 h TTL). The transcript lives on the
   broker host when `local` is embedded, and `output_path` is readable there.

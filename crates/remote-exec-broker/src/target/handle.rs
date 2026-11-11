@@ -362,6 +362,10 @@ impl TargetHandle {
         self.backend.attach_exec(attach).await
     }
 
+    pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {
+        self.backend.rotate_connection_if_idle(min_age)
+    }
+
     pub(crate) async fn patch_apply(
         &self,
         req: &PatchApplyRequest,

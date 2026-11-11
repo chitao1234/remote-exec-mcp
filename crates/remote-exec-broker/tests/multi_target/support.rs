@@ -47,6 +47,19 @@ pub async fn spawn_mux_cluster() -> ClusterFixture {
     }
 }
 
+pub async fn spawn_mux_cluster_with_extra_config(extra_top_level: &str) -> ClusterFixture {
+    let daemon_a = DaemonFixture::spawn_mux(DEFAULT_TEST_TARGET).await;
+    let daemon_b = DaemonFixture::spawn_mux("builder-b").await;
+    let broker =
+        BrokerFixture::spawn_with_extra_config(&daemon_a, &daemon_b, extra_top_level).await;
+
+    ClusterFixture {
+        broker,
+        daemon_a,
+        daemon_b,
+    }
+}
+
 fn apply_quiet_test_logging(command: &mut tokio::process::Command) {
     shared::apply_quiet_test_logging(command);
 }
@@ -96,12 +109,21 @@ pub struct BrokerFixture {
 
 impl BrokerFixture {
     pub async fn spawn(daemon_a: &DaemonFixture, daemon_b: &DaemonFixture) -> Self {
+        Self::spawn_with_extra_config(daemon_a, daemon_b, "").await
+    }
+
+    pub async fn spawn_with_extra_config(
+        daemon_a: &DaemonFixture,
+        daemon_b: &DaemonFixture,
+        extra_top_level: &str,
+    ) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let config_path = tempdir.path().join("broker.toml");
         std::fs::write(
             &config_path,
             format!(
-                "{}\n{}\n[exec_output]\ndir = {}",
+                "{}\n{}\n{}\n[exec_output]\ndir = {}",
+                extra_top_level,
                 daemon_a.target_config_fragment(),
                 daemon_b.target_config_fragment(),
                 test_helpers::toml_string(

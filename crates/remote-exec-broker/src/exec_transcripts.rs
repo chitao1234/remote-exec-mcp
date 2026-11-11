@@ -499,7 +499,12 @@ async fn relay_loop(
     loop {
         match relay_stream(&transcripts, &view, stream).await {
             StreamEnd::Exit => return,
-            StreamEnd::Closed => {}
+            StreamEnd::Closed => {
+                tracing::debug!(
+                    session_id = %view.public_session_id,
+                    "exec relay stream closed; reattaching"
+                );
+            }
         }
         if view.cancel.is_cancelled() {
             return;
@@ -512,15 +517,29 @@ async fn relay_loop(
             };
             match backend.attach_exec(&attach).await {
                 Ok(Some(next)) => {
+                    tracing::debug!(
+                        session_id = %view.public_session_id,
+                        from_offset = attach.from_offset,
+                        "exec relay reattached"
+                    );
                     stream = next;
                     break;
                 }
                 Ok(None) => {
+                    tracing::debug!(
+                        session_id = %view.public_session_id,
+                        "exec relay attach unsupported"
+                    );
                     view.mark_lost();
                     transcripts.close(&view.public_session_id, "lost").await;
                     return;
                 }
                 Err(error) if is_unknown_session(&error) => {
+                    tracing::debug!(
+                        %error,
+                        session_id = %view.public_session_id,
+                        "exec relay session is gone"
+                    );
                     view.mark_lost();
                     transcripts.close(&view.public_session_id, "lost").await;
                     return;

@@ -47,6 +47,8 @@ pub struct BrokerConfig {
     pub tools: BrokerToolsConfig,
     #[serde(default)]
     pub port_forward_limits: BrokerPortForwardLimits,
+    #[serde(default = "default_connection_rotate_after_ms")]
+    pub connection_rotate_after_ms: u64,
     #[serde(default)]
     pub health_refresh: BrokerHealthRefreshConfig,
     #[serde(default)]
@@ -100,6 +102,10 @@ const fn default_prepend_tool_names() -> bool {
 
 fn default_broker_id() -> String {
     "broker".to_string()
+}
+
+const fn default_connection_rotate_after_ms() -> u64 {
+    600_000
 }
 
 const fn default_mux_enabled() -> bool {

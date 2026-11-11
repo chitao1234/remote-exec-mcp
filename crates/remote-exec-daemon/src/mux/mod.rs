@@ -288,7 +288,7 @@ fn clamp_u32(value: usize) -> u32 {
 
 fn parse_instance_id(value: &str) -> [u8; 16] {
     let mut bytes = [0u8; 16];
-    let raw = value.as_bytes();
+    let raw = value.strip_prefix("inst_").unwrap_or(value).as_bytes();
     for (index, byte) in bytes.iter_mut().enumerate() {
         let high = hex_digit(raw.get(index * 2).copied().unwrap_or(b'0'));
         let low = hex_digit(raw.get(index * 2 + 1).copied().unwrap_or(b'0'));
@@ -310,4 +310,20 @@ fn mux_config() -> Config {
     let mut config = Config::default();
     config.set_max_num_streams(512);
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_instance_id;
+
+    #[test]
+    fn instance_id_parsing_skips_the_prefix() {
+        assert_eq!(
+            parse_instance_id("inst_0123456789abcdef0123456789abcdef"),
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ]
+        );
+    }
 }

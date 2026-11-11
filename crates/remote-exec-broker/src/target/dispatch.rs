@@ -130,6 +130,12 @@ impl TargetBackend {
         self.client.attach_exec(attach).await
     }
 
+    pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
+        self.client
+            .remote_client()
+            .is_some_and(|client| client.rotate_connection_if_idle(min_age))
+    }
+
     pub(crate) async fn patch_apply(
         &self,
         req: &PatchApplyRequest,
