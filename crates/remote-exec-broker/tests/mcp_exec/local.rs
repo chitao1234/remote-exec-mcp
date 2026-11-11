@@ -188,3 +188,72 @@ async fn exec_output_is_archived_and_reports_offsets() {
     assert!(transcript.contains("first"), "transcript: {transcript}");
     assert!(transcript.contains("second"), "transcript: {transcript}");
 }
+
+#[tokio::test]
+async fn streamed_output_preserves_pipe_order_and_never_repeats() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": "local",
+                "cmd": "printf 'one\\n'; printf 'two\\n' >&2; sleep 0.5; printf 'three\\n'; printf 'four\\n' >&2",
+                "shell": LOCAL_TEST_SHELL,
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running local session")
+        .to_string();
+
+    let mut collected = started.structured_content["output"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut final_poll = started;
+    for _ in 0..20 {
+        final_poll = fixture
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "chars": "",
+                    "yield_time_ms": 1000
+                }),
+            )
+            .await;
+        collected.push_str(
+            final_poll.structured_content["output"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+        if final_poll.structured_content["exit_code"].as_i64() == Some(0) {
+            break;
+        }
+    }
+
+    assert_eq!(final_poll.structured_content["exit_code"], 0);
+    let positions: Vec<usize> = ["one", "two", "three", "four"]
+        .iter()
+        .map(|marker| {
+            collected
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing {marker}: {collected}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "out of order: {collected}"
+    );
+    for marker in ["one", "two", "three", "four"] {
+        assert_eq!(
+            collected.matches(marker).count(),
+            1,
+            "{marker} repeated in {collected}"
+        );
+    }
+}

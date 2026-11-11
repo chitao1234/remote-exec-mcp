@@ -971,6 +971,19 @@ mod tests {
     const TEST_DAEMON_INSTANCE_ID: &str = "daemon-test-instance";
 
     #[tokio::test]
+    async fn has_forward_involving_matches_either_side() {
+        let store = PortForwardStore::default();
+        assert!(!store.has_forward_involving("builder-a").await);
+
+        store
+            .insert(test_record_with_sides("fwd_sides", "local", "builder-a"))
+            .await;
+        assert!(store.has_forward_involving("local").await);
+        assert!(store.has_forward_involving("builder-a").await);
+        assert!(!store.has_forward_involving("builder-b").await);
+    }
+
+    #[tokio::test]
     async fn mark_ready_keeps_forward_reconnecting_until_both_sides_ready() {
         let store = PortForwardStore::default();
         store.insert(test_record("fwd_state")).await;

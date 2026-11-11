@@ -1224,3 +1224,59 @@ async fn exec_stream_survives_connection_rotation() {
         "unexpected transcript: {transcript}"
     );
 }
+
+#[tokio::test]
+async fn rotation_defers_while_a_forward_is_open() {
+    let cluster = support::spawn_mux_cluster_with_extra_config(
+        "connection_rotate_after_ms = 100\n[health_refresh]\nhealthy_interval_ms = 100\nunhealthy_interval_ms = 100\n",
+    )
+    .await;
+    let echo_addr = support::spawn_tcp_echo().await;
+    let open = cluster
+        .broker
+        .open_tcp_forward(
+            "local",
+            DEFAULT_TEST_TARGET,
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let forward_id = open.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .expect("forward id")
+        .to_string();
+    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .expect("listen endpoint")
+        .to_string();
+
+    let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut buffer = [0u8; 4];
+    stream.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"ping");
+
+    // Rotation is due several times over, but the open forward defers it.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    stream.write_all(b"pong").await.unwrap();
+    stream.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"pong");
+
+    let listed = cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({
+                "action": "list",
+                "forward_ids": [forward_id]
+            }),
+        )
+        .await;
+    assert_eq!(listed.structured_content["forwards"][0]["phase"], "ready");
+    assert_eq!(
+        listed.structured_content["forwards"][0]["listen_state"]["generation"],
+        1
+    );
+}

@@ -687,6 +687,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_reports_a_gap_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.record_gap(0, 4);
+        let fetch = view.fetch(Some(100));
+        assert!(fetch.gap);
+        assert_eq!(fetch.earliest_offset, 4);
+        let next = view.fetch(Some(100));
+        assert!(!next.gap);
+    }
+
+    #[tokio::test]
+    async fn replay_info_ahead_of_received_bytes_is_a_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.observe_replay(&remote_exec_host::exec::session::ReplaySnapshot {
+            earliest_offset: 10,
+            total_bytes: 10,
+            gaps: Vec::new(),
+        });
+        let fetch = view.fetch(Some(100));
+        assert!(fetch.gap);
+        assert_eq!(fetch.earliest_offset, 10);
+        assert_eq!(fetch.total_bytes, 10);
+    }
+
+    #[tokio::test]
     async fn exit_status_is_reported_by_fetches() {
         let root = tempfile::tempdir().unwrap();
         let (transcripts, view) = view(root.path()).await;
