@@ -64,6 +64,24 @@ void MuxService::adopt(
     connection->start(initial_input);
 }
 
+void MuxService::adopt_reverse(
+    std::uint64_t id,
+    const std::shared_ptr<Stream>& stream,
+    const std::function<void()>& on_closed
+) {
+    if (!stream) {
+        if (on_closed) {
+            on_closed();
+        }
+        return;
+    }
+    {
+        BasicLockGuard lock(mutex_);
+        reverse_closed_[id] = on_closed;
+    }
+    adopt(id, 0U, stream, std::string());
+}
+
 void MuxService::close_all() {
     std::vector<std::shared_ptr<MuxConnection>> connections;
     {
@@ -76,6 +94,7 @@ void MuxService::close_all() {
             connections.push_back(it->second);
         }
         active_.clear();
+        reverse_closed_.clear();
         current_.clear();
     }
     for (std::size_t i = 0; i < connections.size(); ++i) {
@@ -103,17 +122,30 @@ void MuxService::on_hello(std::uint64_t id, const std::string& broker_id) {
 }
 
 void MuxService::on_closed(std::uint64_t id) {
-    BasicLockGuard lock(mutex_);
-    const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it = active_.find(id);
-    if (it != active_.end()) {
-        active_.erase(it);
-    }
-    std::map<std::string, std::uint64_t>::iterator current = current_.begin();
-    while (current != current_.end()) {
-        if (current->second == id) {
-            current_.erase(current++);
-        } else {
-            ++current;
+    std::function<void()> reverse_closed;
+    {
+        BasicLockGuard lock(mutex_);
+        const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
+            active_.find(id);
+        if (it != active_.end()) {
+            active_.erase(it);
         }
+        const std::map<std::uint64_t, std::function<void()>>::iterator reverse =
+            reverse_closed_.find(id);
+        if (reverse != reverse_closed_.end()) {
+            reverse_closed = reverse->second;
+            reverse_closed_.erase(reverse);
+        }
+        std::map<std::string, std::uint64_t>::iterator current = current_.begin();
+        while (current != current_.end()) {
+            if (current->second == id) {
+                current_.erase(current++);
+            } else {
+                ++current;
+            }
+        }
+    }
+    if (reverse_closed) {
+        reverse_closed();
     }
 }

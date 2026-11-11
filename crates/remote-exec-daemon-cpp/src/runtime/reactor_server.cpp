@@ -162,8 +162,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         Done,
     };
 
-    ReverseConn(ReactorServer* server_value, std::uint64_t id_value)
-        : server(server_value), id(id_value), socket(), stream(), state(Connecting),
+    ReverseConn(ReactorServer* server_value, std::uint64_t id_value, bool mux_value)
+        : server(server_value), id(id_value), mux(mux_value), socket(), stream(), state(Connecting),
           registration_offset(0U), timer(0U), timer_armed(false), finished(false) {}
 
     ~ReverseConn() {
@@ -343,8 +343,12 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->loops_[0]->remove(stream->native_fd());
         std::shared_ptr<Stream> handed = stream;
         stream.reset();
-        server->reverse_attempt_finished(true);
-        server->serve_reverse_connection(handed);
+        server->reverse_attempt_finished(true, mux);
+        if (mux) {
+            server->serve_reverse_mux(handed);
+        } else {
+            server->serve_reverse_connection(handed);
+        }
     }
 
     void fail() {
@@ -361,7 +365,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             socket.reset();
         }
         log_message(LOG_WARN, "server", "reverse connection attempt failed");
-        server->reverse_attempt_finished(false);
+        server->reverse_attempt_finished(false, mux);
     }
 
     void arm_timer() {
@@ -390,6 +394,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     ReactorServer* server;
     std::uint64_t id;
+    bool mux;
     UniqueSocket socket;
     std::shared_ptr<Stream> stream;
     State state;
@@ -409,7 +414,8 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
       next_shard_(0U), next_connection_id_(1U), bound_port_(0U), listener_paused_(false),
       shutting_down_(false), finalized_(false), reverse_live_(0UL), reverse_busy_(0UL),
       reverse_max_(0UL), reverse_connect_in_progress_(false), reverse_next_attempt_ms_(0U),
-      next_reverse_id_(1U) {
+      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false),
+      reverse_mux_next_attempt_ms_(0U), next_reverse_id_(1U) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -672,20 +678,28 @@ void ReactorServer::reverse_tick() {
     }
     const unsigned long live = reverse_live_.load();
     const unsigned long busy = reverse_busy_.load();
+    if (!reverse_mux_active_ && !reverse_mux_connect_in_progress_
+        && now >= reverse_mux_next_attempt_ms_) {
+        start_reverse_connect(true);
+    }
     if (live >= reverse_max_) {
         return;
     }
     if (live - std::min(live, busy) >= config_.reverse_min_idle_connections) {
         return;
     }
-    start_reverse_connect();
+    start_reverse_connect(false);
 }
 
-void ReactorServer::start_reverse_connect() {
-    reverse_connect_in_progress_ = true;
+void ReactorServer::start_reverse_connect(bool mux) {
+    if (mux) {
+        reverse_mux_connect_in_progress_ = true;
+    } else {
+        reverse_connect_in_progress_ = true;
+    }
     const std::string host = config_.reverse_broker_host;
     const std::string service = std::to_string(config_.reverse_broker_port);
-    const bool posted = pool_->post([this, host, service]() {
+    const bool posted = pool_->post([this, host, service, mux]() {
         SocketAddressQuery query;
         query.family = AF_UNSPEC;
         query.socktype = SOCK_STREAM;
@@ -700,30 +714,31 @@ void ReactorServer::start_reverse_connect() {
             &addresses,
             &resolve_error
         );
-        loops_[0]->post([this, addresses, resolved, resolve_error]() {
+        loops_[0]->post([this, addresses, resolved, resolve_error, mux]() {
             if (!resolved || addresses.empty()) {
                 log_message(LOG_WARN, "server", "reverse broker resolve failed: " + resolve_error);
-                reverse_attempt_finished(false);
+                reverse_attempt_finished(false, mux);
                 return;
             }
-            begin_reverse_connect(addresses);
+            begin_reverse_connect(addresses, mux);
         });
     });
     if (!posted) {
-        reverse_attempt_finished(false);
+        reverse_attempt_finished(false, mux);
     }
 }
 
-void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addresses) {
+void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addresses, bool mux) {
     if (shutting_down_.load() || addresses.empty()) {
-        reverse_attempt_finished(false);
+        reverse_attempt_finished(false, mux);
         return;
     }
-    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
-    const std::string payload =
-        "{\"protocol_version\":1,\"target\":\"" + json_escape(config_.target)
-        + "\",\"daemon_instance_id\":\"" + json_escape(metadata_.daemon_instance_id)
-        + "\",\"bearer_token\":\"" + json_escape(config_.reverse_bearer_token) + "\"}";
+    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++, mux));
+    const std::string payload = "{\"protocol_version\":1,\"target\":\""
+                                + json_escape(config_.target) + "\",\"daemon_instance_id\":\""
+                                + json_escape(metadata_.daemon_instance_id) + "\",\"protocol\":\""
+                                + (mux ? "mux" : "http") + "\",\"bearer_token\":\""
+                                + json_escape(config_.reverse_bearer_token) + "\"}";
     const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
     conn->registration.assign(REVERSE_MAGIC, 8U);
     conn->registration.push_back(static_cast<char>((payload_size >> 24U) & 0xffU));
@@ -781,7 +796,41 @@ void ReactorServer::serve_reverse_connection(const std::shared_ptr<Stream>& stre
     }
 }
 
-void ReactorServer::reverse_attempt_finished(bool success) {
+void ReactorServer::serve_reverse_mux(const std::shared_ptr<Stream>& stream) {
+    if (!mux_ || !stream) {
+        reverse_mux_active_ = false;
+        if (stream) {
+            stream->close();
+        }
+        if (!shutting_down_.load()) {
+            reverse_mux_next_attempt_ms_ =
+                platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
+        }
+        return;
+    }
+
+    const std::uint64_t id = next_connection_id_++;
+    mux_->adopt_reverse(id, stream, [this]() {
+        reverse_mux_active_ = false;
+        if (!shutting_down_.load()) {
+            reverse_mux_next_attempt_ms_ =
+                platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
+        }
+    });
+}
+
+void ReactorServer::reverse_attempt_finished(bool success, bool mux) {
+    if (mux) {
+        reverse_mux_connect_in_progress_ = false;
+        if (success) {
+            reverse_mux_active_ = true;
+            reverse_mux_next_attempt_ms_ = 0U;
+        } else {
+            reverse_mux_next_attempt_ms_ =
+                platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
+        }
+        return;
+    }
     reverse_connect_in_progress_ = false;
     if (!success) {
         reverse_next_attempt_ms_ =

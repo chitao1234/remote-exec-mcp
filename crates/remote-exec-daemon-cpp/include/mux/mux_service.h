@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -37,6 +38,14 @@ public:
         const std::shared_ptr<Stream>& stream,
         const std::string& initial_input
     );
+
+    // Adopt one reverse-mode mux connection on shard 0 and invoke the callback
+    // when it closes.
+    void adopt_reverse(
+        std::uint64_t id,
+        const std::shared_ptr<Stream>& stream,
+        const std::function<void()>& on_closed
+    );
     void close_all();
 
     // Connection callbacks.
@@ -51,5 +60,6 @@ private:
     std::vector<EventLoop*> loops_;
     BasicMutex mutex_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
+    std::map<std::uint64_t, std::function<void()>> reverse_closed_;
     std::map<std::string, std::uint64_t> current_;
 };

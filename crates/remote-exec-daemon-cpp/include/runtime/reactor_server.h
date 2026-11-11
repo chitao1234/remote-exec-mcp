@@ -55,10 +55,11 @@ private:
     void schedule_tunnel_tick();
     void tunnel_tick();
     void reverse_tick();
-    void start_reverse_connect();
-    void begin_reverse_connect(const std::vector<SocketAddress>& addresses);
+    void start_reverse_connect(bool mux);
+    void begin_reverse_connect(const std::vector<SocketAddress>& addresses, bool mux);
     void serve_reverse_connection(const std::shared_ptr<Stream>& stream);
-    void reverse_attempt_finished(bool success);
+    void serve_reverse_mux(const std::shared_ptr<Stream>& stream);
+    void reverse_attempt_finished(bool success, bool mux);
     bool assign_shard(std::size_t* shard);
     std::size_t shard_capacity(std::size_t shard) const;
     void resume_listener();
@@ -94,5 +95,8 @@ private:
     unsigned long reverse_max_;
     bool reverse_connect_in_progress_;
     std::uint64_t reverse_next_attempt_ms_;
+    bool reverse_mux_active_;
+    bool reverse_mux_connect_in_progress_;
+    std::uint64_t reverse_mux_next_attempt_ms_;
     std::uint64_t next_reverse_id_;
 };
