@@ -6,7 +6,7 @@ use remote_exec_proto::rpc::{
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
 
-use crate::daemon_client::{DaemonClientError, DaemonRpcCode};
+use crate::daemon_client::DaemonClientError;
 
 #[derive(Clone)]
 pub struct LocalDaemonClient {
@@ -114,58 +114,29 @@ pub(crate) fn map_local_transfer_error(err: remote_exec_host::TransferError) -> 
 }
 
 pub(crate) fn map_host_rpc_error(err: remote_exec_host::HostRpcError) -> DaemonClientError {
-    let (status, body) = err.into_http_rpc_parts("broker_local");
-    DaemonClientError::Rpc {
-        status: reqwest::StatusCode::from_u16(status)
-            .expect("normalized HostRpcError status is valid"),
-        code: Some(DaemonRpcCode::from_wire_value(body.wire_code())),
-        message: body.message,
-    }
+    DaemonClientError::Rpc { error: err }
 }
 
 #[cfg(test)]
 mod tests {
+    use remote_exec_proto::generated::contract::ErrorKind;
     use remote_exec_proto::rpc::RpcErrorCode;
 
     use super::DaemonClientError;
 
     #[test]
-    fn host_internal_errors_preserve_server_status_for_local_backend() {
-        let err = super::map_host_rpc_error(remote_exec_host::HostRpcError {
-            status: 500,
-            code: RpcErrorCode::Internal,
-            message: "boom".to_string(),
-        });
+    fn host_internal_errors_preserve_the_structured_error() {
+        let err = super::map_host_rpc_error(remote_exec_host::HostRpcError::internal(
+            RpcErrorCode::Internal,
+            "boom",
+        ));
 
         assert!(matches!(
             &err,
-            DaemonClientError::Rpc {
-                status,
-                message,
-                ..
-            } if *status == reqwest::StatusCode::INTERNAL_SERVER_ERROR && message == "boom"
+            DaemonClientError::Rpc { error } if error.message == "boom"
         ));
         assert_eq!(err.rpc_code(), Some("internal_error"));
         assert_eq!(err.rpc_error_code(), Some(RpcErrorCode::Internal));
-    }
-
-    #[test]
-    fn invalid_host_status_falls_back_to_internal_server_error() {
-        let err = super::map_host_rpc_error(remote_exec_host::HostRpcError {
-            status: 42,
-            code: RpcErrorCode::Internal,
-            message: "invalid status".to_string(),
-        });
-
-        assert!(matches!(
-            &err,
-            DaemonClientError::Rpc {
-                status,
-                message,
-                ..
-            } if *status == reqwest::StatusCode::INTERNAL_SERVER_ERROR && message == "invalid status"
-        ));
-        assert_eq!(err.rpc_code(), Some("internal_error"));
-        assert_eq!(err.rpc_error_code(), Some(RpcErrorCode::Internal));
+        assert_eq!(err.error_kind(), ErrorKind::Internal);
     }
 }

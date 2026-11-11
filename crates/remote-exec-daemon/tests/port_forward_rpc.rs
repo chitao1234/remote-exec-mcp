@@ -242,7 +242,7 @@ max_tunnel_connections = 1
     let response = tokio::time::timeout(Duration::from_secs(1), rejected_tunnel(fixture.addr))
         .await
         .expect("second tunnel should be rejected promptly");
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     let error: remote_exec_proto::rpc::RpcErrorBody = response.json().await.unwrap();
     assert_eq!(error.wire_code(), "port_tunnel_limit_exceeded");
 }

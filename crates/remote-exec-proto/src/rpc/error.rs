@@ -12,6 +12,7 @@ pub enum RpcErrorCode {
     Unauthorized,
     UnknownSession,
     ExecSessionLockTimeout,
+    RequestTimeout,
     NotFound,
     UnknownEndpoint,
     InvalidPortTunnel,
@@ -53,6 +54,7 @@ pub enum RpcErrorCode {
     TransferCompressionUnsupported,
     TransferSourceUnsupported,
     TransferSourceMissing,
+    TransferLimitExceeded,
     TransferFailed,
     PatchFailed,
     FileMissing,
@@ -72,6 +74,7 @@ impl RpcErrorCode {
         Self::Unauthorized,
         Self::UnknownSession,
         Self::ExecSessionLockTimeout,
+        Self::RequestTimeout,
         Self::NotFound,
         Self::UnknownEndpoint,
         Self::InvalidPortTunnel,
@@ -113,6 +116,7 @@ impl RpcErrorCode {
         Self::TransferCompressionUnsupported,
         Self::TransferSourceUnsupported,
         Self::TransferSourceMissing,
+        Self::TransferLimitExceeded,
         Self::TransferFailed,
         Self::PatchFailed,
         Self::FileMissing,
@@ -132,6 +136,7 @@ impl RpcErrorCode {
             Self::Unauthorized => "unauthorized",
             Self::UnknownSession => "unknown_session",
             Self::ExecSessionLockTimeout => "exec_session_lock_timeout",
+            Self::RequestTimeout => "request_timeout",
             Self::NotFound => "not_found",
             Self::UnknownEndpoint => "unknown_endpoint",
             Self::InvalidPortTunnel => "invalid_port_tunnel",
@@ -173,6 +178,7 @@ impl RpcErrorCode {
             Self::TransferCompressionUnsupported => "transfer_compression_unsupported",
             Self::TransferSourceUnsupported => "transfer_source_unsupported",
             Self::TransferSourceMissing => "transfer_source_missing",
+            Self::TransferLimitExceeded => "transfer_limit_exceeded",
             Self::TransferFailed => "transfer_failed",
             Self::PatchFailed => "patch_failed",
             Self::FileMissing => "file_missing",
@@ -193,6 +199,7 @@ impl RpcErrorCode {
             "unauthorized" => Some(Self::Unauthorized),
             "unknown_session" => Some(Self::UnknownSession),
             "exec_session_lock_timeout" => Some(Self::ExecSessionLockTimeout),
+            "request_timeout" => Some(Self::RequestTimeout),
             "not_found" => Some(Self::NotFound),
             "unknown_endpoint" => Some(Self::UnknownEndpoint),
             "invalid_port_tunnel" => Some(Self::InvalidPortTunnel),
@@ -234,6 +241,7 @@ impl RpcErrorCode {
             "transfer_compression_unsupported" => Some(Self::TransferCompressionUnsupported),
             "transfer_source_unsupported" => Some(Self::TransferSourceUnsupported),
             "transfer_source_missing" => Some(Self::TransferSourceMissing),
+            "transfer_limit_exceeded" => Some(Self::TransferLimitExceeded),
             "transfer_failed" => Some(Self::TransferFailed),
             "patch_failed" => Some(Self::PatchFailed),
             "file_missing" => Some(Self::FileMissing),
@@ -245,10 +253,24 @@ impl RpcErrorCode {
             "file_read_failed" => Some(Self::FileReadFailed),
             "file_write_failed" => Some(Self::FileWriteFailed),
             "internal_error" => Some(Self::Internal),
-            // Legacy alias emitted by older daemons.
-            "internal" => Some(Self::Internal),
             _ => None,
         }
+    }
+
+    /// Catalogue entry for this code.
+    pub fn spec(self) -> &'static crate::generated::contract::ErrorSpec {
+        crate::generated::contract::error_spec(self.wire_value())
+            .expect("every RpcErrorCode has a contract spec")
+    }
+
+    /// Stable error kind.
+    pub fn kind(self) -> crate::generated::contract::ErrorKind {
+        self.spec().kind
+    }
+
+    /// Whether a retry may succeed.
+    pub fn retryable(self) -> bool {
+        self.spec().retryable
     }
 }
 
@@ -260,7 +282,7 @@ impl RpcErrorBody {
         }
     }
 
-    pub fn from_raw_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new_raw(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -314,11 +336,8 @@ mod tests {
     }
 
     #[test]
-    fn rpc_error_code_accepts_legacy_internal_alias() {
-        assert_eq!(
-            RpcErrorCode::from_wire_value("internal"),
-            Some(RpcErrorCode::Internal)
-        );
+    fn legacy_internal_alias_is_rejected() {
+        assert_eq!(RpcErrorCode::from_wire_value("internal"), None);
     }
 
     #[test]

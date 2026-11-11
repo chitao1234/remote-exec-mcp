@@ -506,14 +506,14 @@ fn ensure_entry_within_limits(
     limits: TransferLimits,
 ) -> anyhow::Result<()> {
     if entry_size > limits.max_entry_bytes {
-        return Err(TransferError::failed(format!(
+        return Err(TransferError::limit_exceeded(format!(
             "archive entry size {entry_size} exceeds transfer entry limit {}",
             limits.max_entry_bytes
         ))
         .into());
     }
     if copied_so_far.saturating_add(entry_size) > limits.max_archive_bytes {
-        return Err(TransferError::failed(format!(
+        return Err(TransferError::limit_exceeded(format!(
             "archive byte count exceeds transfer archive limit {}",
             limits.max_archive_bytes
         ))
@@ -605,7 +605,7 @@ fn read_tar_block_or_eof<R: Read>(
             Ok(0) if offset == 0 => return Ok(false),
             Ok(0) => return Err(TransferError::failed("truncated tar terminator")),
             Ok(read) => offset += read,
-            Err(err) => return Err(TransferError::failed(err.to_string())),
+            Err(err) => return Err(TransferError::internal(err.to_string())),
         }
     }
     Ok(true)

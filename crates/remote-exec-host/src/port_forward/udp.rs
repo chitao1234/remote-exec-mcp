@@ -234,11 +234,12 @@ async fn tunnel_udp_read_loop(
         ) {
             Ok(frame) => frame,
             Err(err) => {
+                let code = err.wire_code().to_string();
                 let _ = send_tunnel_error_code(
                     tx,
                     Some(generation),
                     stream_id,
-                    err.wire_code(),
+                    &code,
                     err.message,
                     false,
                 )
@@ -256,30 +257,26 @@ async fn tunnel_udp_read_loop(
             .await
         {
             if is_recoverable_pressure_error(&err) {
+                let code = err.wire_code().to_string();
                 let _ = send_forward_drop_report(
                     tx,
                     stream_id,
                     ForwardDropKind::UdpDatagram,
-                    err.wire_code(),
+                    &code,
                     err.message.clone(),
                 )
                 .await;
                 tracing::debug!(
-                    code = err.wire_code(),
+                    code = %code,
                     message = %err.message,
                     "dropping udp datagram due to local port tunnel pressure"
                 );
                 continue;
             }
-            let _ = send_tunnel_error_code(
-                tx,
-                Some(generation),
-                stream_id,
-                err.wire_code(),
-                err.message,
-                false,
-            )
-            .await;
+            let code = err.wire_code().to_string();
+            let _ =
+                send_tunnel_error_code(tx, Some(generation), stream_id, &code, err.message, false)
+                    .await;
             target.close_on_terminal_send_failure(stream_id).await;
             return;
         }

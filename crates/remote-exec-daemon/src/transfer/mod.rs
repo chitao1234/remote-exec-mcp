@@ -148,6 +148,5 @@ fn transfer_export_item(
 
 fn transfer_error_body(err: remote_exec_host::TransferError) -> RpcErrorBody {
     let host_error: HostRpcError = err.into();
-    let (_, body) = host_error.into_rpc_parts();
-    body
+    RpcErrorBody::new_raw(host_error.code.as_str().to_string(), host_error.message)
 }

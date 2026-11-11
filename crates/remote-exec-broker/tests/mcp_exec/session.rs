@@ -280,9 +280,9 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
         &first,
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
-        "write_stdin failed: temporary_failure: temporary failure (500 Internal Server Error)",
+        "request_timeout (timeout): temporary failure",
     );
-    assert!(first.contains("temporary_failure"));
+    assert!(first.contains("request_timeout"));
 
     let second = fixture
         .call_tool(

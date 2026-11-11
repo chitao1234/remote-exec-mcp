@@ -162,8 +162,7 @@ async fn prepare_exec_write_session(
             ));
         }
         Err(SessionLockError::TimedOut) => {
-            return Err(crate::error::rpc_error(
-                409,
+            return Err(crate::error::bad_request(
                 RpcErrorCode::ExecSessionLockTimeout,
                 format!(
                     "Timed out waiting for daemon session `{}` lock",

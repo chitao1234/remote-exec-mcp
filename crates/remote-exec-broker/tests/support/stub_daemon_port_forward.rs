@@ -1034,7 +1034,7 @@ fn header_eq(headers: &HeaderMap, name: &str, expected: &str) -> bool {
 fn unsupported_port_tunnel_request() -> (StatusCode, Json<RpcErrorBody>) {
     (
         StatusCode::BAD_REQUEST,
-        Json(RpcErrorBody::from_raw_code(
+        Json(RpcErrorBody::new_raw(
             "unsupported_operation",
             "stub port tunnel support is disabled",
         )),

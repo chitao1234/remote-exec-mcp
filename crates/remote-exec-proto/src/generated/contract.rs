@@ -170,7 +170,8 @@ impl MessageKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     InvalidInput,
     NotFound,
@@ -243,6 +244,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
     ErrorSpec {
         variant: "ExecSessionLockTimeout",
         wire: "exec_session_lock_timeout",
+        kind: ErrorKind::Timeout,
+        retryable: true,
+    },
+    ErrorSpec {
+        variant: "RequestTimeout",
+        wire: "request_timeout",
         kind: ErrorKind::Timeout,
         retryable: true,
     },
@@ -471,7 +478,7 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
     ErrorSpec {
         variant: "TransferDestinationUnsupported",
         wire: "transfer_destination_unsupported",
-        kind: ErrorKind::Unsupported,
+        kind: ErrorKind::InvalidInput,
         retryable: false,
     },
     ErrorSpec {
@@ -483,7 +490,7 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
     ErrorSpec {
         variant: "TransferSourceUnsupported",
         wire: "transfer_source_unsupported",
-        kind: ErrorKind::Unsupported,
+        kind: ErrorKind::InvalidInput,
         retryable: false,
     },
     ErrorSpec {
@@ -493,15 +500,21 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: false,
     },
     ErrorSpec {
+        variant: "TransferLimitExceeded",
+        wire: "transfer_limit_exceeded",
+        kind: ErrorKind::ResourceExhausted,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "TransferFailed",
         wire: "transfer_failed",
-        kind: ErrorKind::Internal,
+        kind: ErrorKind::InvalidInput,
         retryable: false,
     },
     ErrorSpec {
         variant: "PatchFailed",
         wire: "patch_failed",
-        kind: ErrorKind::Internal,
+        kind: ErrorKind::InvalidInput,
         retryable: false,
     },
     ErrorSpec {

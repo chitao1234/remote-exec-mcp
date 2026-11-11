@@ -1,12 +1,12 @@
 use bytes::Bytes;
 use futures_util::{Stream, TryStream, TryStreamExt};
+use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::{
     RpcErrorCode, TransferStreamDecodeError, decode_transfer_stream_body,
     encode_transfer_stream_body,
 };
-use reqwest::StatusCode;
 
-use super::{DaemonClientError, DaemonRpcCode};
+use super::DaemonClientError;
 
 pub(crate) fn decode_response_body(
     response: reqwest::Response,
@@ -39,23 +39,12 @@ where
                 .context("daemon returned malformed transfer stream error frame"),
         ),
         TransferStreamDecodeError::ErrorFrame { code, message } => {
-            let code = DaemonRpcCode::from_wire_value(code);
-            let status = status_for_terminal_error(code.known());
-            DaemonClientError::Rpc {
-                status,
-                code: Some(code),
-                message,
-            }
+            let error = match RpcErrorCode::from_wire_value(&code) {
+                Some(known) => Error::new(known, message),
+                None => Error::unknown(code, message),
+            };
+            DaemonClientError::Rpc { error }
         }
-    }
-}
-
-fn status_for_terminal_error(code: Option<RpcErrorCode>) -> StatusCode {
-    match code {
-        Some(RpcErrorCode::Internal | RpcErrorCode::TransferFailed) | None => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-        _ => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -118,13 +107,7 @@ mod tests {
         ];
         let err = decode_stream_for_test(chunks).await.unwrap_err();
 
-        assert!(matches!(
-            err,
-            DaemonClientError::Rpc {
-                code: Some(DaemonRpcCode::Known(RpcErrorCode::TransferFailed)),
-                ..
-            }
-        ));
+        assert_eq!(err.rpc_error_code(), Some(RpcErrorCode::TransferFailed));
     }
 
     async fn decode_stream_for_test(

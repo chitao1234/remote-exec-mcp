@@ -12,7 +12,7 @@ pub(super) fn operational_error(code: RpcErrorCode, message: impl Into<String>) 
         %message,
         "daemon port forward operation failed"
     );
-    crate::error::rpc_error(502, code, message)
+    HostRpcError::new(code, message)
 }
 
 pub(super) fn bind_error(code: RpcErrorCode) -> impl FnOnce(std::io::Error) -> HostRpcError {
@@ -27,7 +27,7 @@ pub(super) enum SessionCloseMode {
 }
 
 pub(super) fn is_recoverable_pressure_error(error: &HostRpcError) -> bool {
-    error.code == RpcErrorCode::PortTunnelLimitExceeded
+    error.code.as_str() == RpcErrorCode::PortTunnelLimitExceeded.wire_value()
 }
 
 #[cfg(test)]
@@ -39,14 +39,14 @@ mod tests {
     #[test]
     fn request_error_stays_bad_request() {
         let error = request_error(RpcErrorCode::InvalidPortTunnel, "bad tunnel");
-        assert_eq!(error.status, 400);
-        assert_eq!(error.code, RpcErrorCode::InvalidPortTunnel);
+        assert_eq!(error.status(), 400);
+        assert_eq!(error.code.as_str(), "invalid_port_tunnel");
     }
 
     #[test]
     fn operational_error_uses_server_side_status() {
         let error = operational_error(RpcErrorCode::PortConnectFailed, "connect failed");
-        assert_eq!(error.status, 502);
-        assert_eq!(error.code, RpcErrorCode::PortConnectFailed);
+        assert_eq!(error.status(), 503);
+        assert_eq!(error.code.as_str(), "port_connect_failed");
     }
 }

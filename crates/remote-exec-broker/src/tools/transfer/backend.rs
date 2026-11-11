@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use remote_exec_host::sandbox::CompiledFilesystemSandbox;
+use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::public::TransferEndpoint;
 use remote_exec_proto::rpc::{
     TransferExportRequest, TransferImportRequest, TransferImportResponse, TransferPathInfoRequest,
@@ -12,7 +13,7 @@ use remote_exec_proto::rpc::{
 };
 use remote_exec_proto::transfer::{TransferLimits, TransferSourceType};
 
-use crate::daemon_client::{DaemonClientError, RpcToolErrorMode, normalize_tool_result};
+use crate::daemon_client::DaemonClientError;
 use crate::target::RemoteTargetHandle;
 
 use super::endpoints::PlannedEndpoint;
@@ -106,8 +107,13 @@ pub(super) async fn backend_for_planned_endpoint<'a>(
             let current = match target.target_info().await {
                 Ok(current) => current,
                 Err(err) => {
-                    state.trigger_remote_target_health_recheck(&raw_endpoint.target);
-                    return Err(err.into_tool_error(RpcToolErrorMode::MessageOnly));
+                    if matches!(
+                        err.error_kind(),
+                        ErrorKind::Unavailable | ErrorKind::Timeout
+                    ) {
+                        state.trigger_remote_target_health_recheck(&raw_endpoint.target);
+                    }
+                    return Err(err.into_anyhow());
                 }
             };
             anyhow::ensure!(
@@ -229,9 +235,14 @@ impl TransferBackend for RemoteTransferBackend<'_> {
     ) -> BoxFuture<'a, Result<TransferPathInfoResponse, DaemonClientError>> {
         Box::pin(async move {
             let result = self.target.transfer_path_info(request).await;
-            if result.is_err() {
-                self.state
-                    .trigger_remote_target_health_recheck(self.target_name);
+            if let Err(err) = &result {
+                if matches!(
+                    err.error_kind(),
+                    ErrorKind::Unavailable | ErrorKind::Timeout
+                ) {
+                    self.state
+                        .trigger_remote_target_health_recheck(self.target_name);
+                }
             }
             result
         })
@@ -279,8 +290,13 @@ async fn handle_remote_transfer_result<T>(
     target_name: &str,
     result: Result<T, DaemonClientError>,
 ) -> anyhow::Result<T> {
-    if result.is_err() {
-        state.trigger_remote_target_health_recheck(target_name);
+    if let Err(err) = &result {
+        if matches!(
+            err.error_kind(),
+            ErrorKind::Unavailable | ErrorKind::Timeout
+        ) {
+            state.trigger_remote_target_health_recheck(target_name);
+        }
     }
-    normalize_tool_result(result, RpcToolErrorMode::MessageOnly)
+    result.map_err(DaemonClientError::into_anyhow)
 }

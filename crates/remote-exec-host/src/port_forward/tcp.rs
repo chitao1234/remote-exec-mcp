@@ -206,16 +206,17 @@ async fn acquire_active_tcp_stream_permit(
     match attachment.tx.limiter.try_acquire_active_tcp_stream() {
         Ok(permit) => Some(permit),
         Err(err) => {
+            let code = err.wire_code().to_string();
             let _ = send_forward_drop_report(
                 &attachment.tx,
                 listener_stream_id(session).await.unwrap_or(0),
                 ForwardDropKind::TcpStream,
-                err.wire_code(),
+                &code,
                 err.message.clone(),
             )
             .await;
             tracing::debug!(
-                code = err.wire_code(),
+                code = %code,
                 message = %err.message,
                 "dropping accepted tcp stream due to local port tunnel pressure"
             );
@@ -256,11 +257,12 @@ async fn register_accepted_tcp_stream(
         Ok(frame) => frame,
         Err(err) => {
             cancel_tcp_stream(&attachment.tcp_streams, stream_id).await;
+            let code = err.wire_code().to_string();
             let _ = send_tunnel_error_code(
                 &attachment.tx,
                 Some(session.generation()),
                 stream_id,
-                err.wire_code(),
+                &code,
                 err.message,
                 false,
             )
@@ -392,11 +394,12 @@ async fn tunnel_tcp_read_loop(
                     ))
                     .await
                 {
+                    let code = err.wire_code().to_string();
                     let _ = send_tunnel_error_code(
                         tx,
                         Some(generation),
                         stream_id,
-                        err.wire_code(),
+                        &code,
                         err.message,
                         false,
                     )

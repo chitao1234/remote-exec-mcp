@@ -9,7 +9,7 @@ use remote_exec_proto::rpc::{
 };
 use remote_exec_proto::transfer::TransferCompression;
 
-use crate::daemon_client::{RpcToolErrorMode, normalize_tool_error};
+use crate::daemon_client::DaemonClientError;
 use crate::local::BrokerHostOrTarget;
 
 use super::backend::{TransferBackend, backend_for_endpoint};
@@ -355,22 +355,15 @@ async fn existing_destination_is_directory(
     }
 }
 
-fn normalize_path_info_error(err: crate::daemon_client::DaemonClientError) -> anyhow::Error {
-    normalize_tool_error(err.into(), RpcToolErrorMode::MessageOnly)
+fn normalize_path_info_error(err: DaemonClientError) -> anyhow::Error {
+    err.into_anyhow()
 }
 
-fn path_info_missing_or_unsupported(err: &crate::daemon_client::DaemonClientError) -> bool {
-    match err {
-        crate::daemon_client::DaemonClientError::Rpc { status, .. } => {
-            *status == reqwest::StatusCode::NOT_FOUND
-                || *status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-                || matches!(
-                    err.rpc_error_code(),
-                    Some(RpcErrorCode::NotFound | RpcErrorCode::UnknownEndpoint)
-                )
-        }
-        _ => false,
-    }
+fn path_info_missing_or_unsupported(err: &DaemonClientError) -> bool {
+    matches!(
+        err.rpc_error_code(),
+        Some(RpcErrorCode::NotFound | RpcErrorCode::UnknownEndpoint)
+    )
 }
 
 pub(super) fn negotiate_transfer_compression(

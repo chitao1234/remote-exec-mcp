@@ -115,7 +115,11 @@ async fn direct_client_rejects_hidden_file_tools_when_disabled() {
         .unwrap();
 
     assert!(result.is_error);
-    assert_eq!(result.text_output, "unknown tool `read`");
+    assert!(
+        result.text_output.contains("unknown tool `read`"),
+        "{}",
+        result.text_output
+    );
 }
 
 #[tokio::test]

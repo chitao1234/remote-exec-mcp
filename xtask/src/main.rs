@@ -273,7 +273,8 @@ fn render_rust(contract: &Contract) -> String {
     }
     out.push_str("            _ => None,\n        }\n    }\n}\n\n");
 
-    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n");
+    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]\n");
+    out.push_str("#[serde(rename_all = \"snake_case\")]\n");
     out.push_str("pub enum ErrorKind {\n");
     for kind in &contract.error_kind {
         out.push_str(&format!("    {},\n", pascal(&kind.name)));

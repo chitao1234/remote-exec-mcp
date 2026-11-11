@@ -51,16 +51,16 @@ async fn handle_timeout_error(err: BoxError) -> (StatusCode, Json<RpcErrorBody>)
     if err.is::<tower::timeout::error::Elapsed>() {
         (
             StatusCode::REQUEST_TIMEOUT,
-            Json(RpcErrorBody::from_raw_code(
-                "request_timeout",
+            Json(RpcErrorBody::new(
+                remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
                 "request timed out",
             )),
         )
     } else {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(RpcErrorBody::from_raw_code(
-                "internal_error",
+            Json(RpcErrorBody::new(
+                remote_exec_proto::rpc::RpcErrorCode::Internal,
                 format!("unhandled internal error: {err}"),
             )),
         )

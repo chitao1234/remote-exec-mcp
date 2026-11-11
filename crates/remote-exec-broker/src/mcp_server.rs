@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::request_context::RequestContext;
 use crate::tools::registry::BrokerTool;
+use remote_exec_proto::error::Error;
+use remote_exec_proto::rpc::RpcErrorCode;
 
 pub struct ToolCallOutput {
     pub content: Vec<ContentBlock>,
@@ -57,20 +59,35 @@ impl ToolCallOutput {
     }
 }
 
-pub fn tool_error_result(text: String) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(text)])
+pub fn tool_error(error: Error) -> CallToolResult {
+    let context = crate::request_context::current();
+    let mut error = error;
+    if let Some(context) = &context {
+        error.operation = Some(context.tool().to_string());
+        if error.target.is_none() {
+            error.target = context.target().map(str::to_string);
+        }
+        if error.request_id.is_none() {
+            error.request_id = Some(context.request_id().to_string());
+        }
+    }
+    let text = match &context {
+        Some(context) => format_correlated_error(&error.render_text(), context),
+        None => error.render_text(),
+    };
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(serde_json::json!({ "error": error }));
+    result
 }
 
 fn format_tool_error_without_logging(err: anyhow::Error) -> CallToolResult {
-    format_tool_error_message(&format!("{err:#}"))
+    tool_error(extract_error(&err))
 }
 
-fn format_tool_error_message(message: &str) -> CallToolResult {
-    if let Some(context) = crate::request_context::current() {
-        return tool_error_result(format_correlated_error(message, &context));
-    }
-
-    tool_error_result(message.to_string())
+fn extract_error(err: &anyhow::Error) -> Error {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<Error>().cloned())
+        .unwrap_or_else(|| Error::new(RpcErrorCode::Internal, format!("{err:#}")))
 }
 
 fn format_correlated_error(
@@ -415,7 +432,8 @@ mod tests {
             text.contains(" tool=exec_command target=builder-a: "),
             "{text}"
         );
-        assert!(text.ends_with("daemon unavailable"), "{text}");
+        assert!(text.contains("internal_error"), "{text}");
+        assert!(text.contains("daemon unavailable"), "{text}");
     }
 
     #[tokio::test]
@@ -432,6 +450,30 @@ mod tests {
         assert!(text.starts_with("request_id=req_"), "{text}");
         assert!(text.contains(" tool=list_targets: "), "{text}");
         assert!(!text.contains(" target="), "{text}");
-        assert!(text.ends_with("bad list"), "{text}");
+        assert!(text.contains("bad list"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn tool_errors_include_structured_content() {
+        use remote_exec_proto::error::Error;
+        use remote_exec_proto::rpc::RpcErrorCode;
+
+        let context = RequestContext::new("read");
+        let result = crate::request_context::scope(context, async {
+            super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"))
+        })
+        .await;
+
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured error");
+        assert_eq!(structured["error"]["code"], "sandbox_denied");
+        assert_eq!(structured["error"]["kind"], "permission_denied");
+        assert_eq!(structured["error"]["operation"], "read");
+        assert!(
+            structured["error"]["request_id"]
+                .as_str()
+                .expect("request id")
+                .starts_with("req_")
+        );
     }
 }

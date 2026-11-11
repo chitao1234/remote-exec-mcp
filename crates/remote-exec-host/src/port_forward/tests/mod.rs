@@ -679,7 +679,10 @@ async fn tunnel_connection_limit_rejects_second_concurrent_tunnel() {
         .expect("second tunnel should be rejected promptly")
         .unwrap();
     let error = result.expect_err("second tunnel should exceed the connection limit");
-    assert_eq!(error.code, RpcErrorCode::PortTunnelLimitExceeded);
+    assert_eq!(
+        error.code.as_str(),
+        RpcErrorCode::PortTunnelLimitExceeded.wire_value()
+    );
 }
 
 #[tokio::test]
@@ -829,9 +832,9 @@ async fn concurrent_tunnel_open_allows_only_one_mode() {
     let already_open_count = [first, second]
         .into_iter()
         .filter(|result| {
-            result
-                .as_ref()
-                .is_err_and(|err| err.code == RpcErrorCode::PortTunnelAlreadyAttached)
+            result.as_ref().is_err_and(|err| {
+                err.code.as_str() == RpcErrorCode::PortTunnelAlreadyAttached.wire_value()
+            })
         })
         .count();
     assert_eq!(success_count, 1);

@@ -102,8 +102,8 @@ pub(super) async fn exec_write(
             *behavior = ExecWriteBehavior::Success;
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RpcErrorBody::from_raw_code(
-                    "temporary_failure",
+                Json(RpcErrorBody::new_raw(
+                    "request_timeout",
                     "temporary failure",
                 )),
             ));

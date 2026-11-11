@@ -174,10 +174,16 @@ macro_rules! define_broker_tool_impl {
             include_structured_content: bool,
         ) -> CallToolResult {
             let Some(tool) = Self::from_name(name) else {
-                return crate::mcp_server::tool_error_result(format!("unknown tool `{name}`"));
+                return crate::mcp_server::tool_error(remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                    format!("unknown tool `{name}`"),
+                ));
             };
             if !tool.enabled_by_config(&state.tools) {
-                return crate::mcp_server::tool_error_result(format!("unknown tool `{name}`"));
+                return crate::mcp_server::tool_error(remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                    format!("unknown tool `{name}`"),
+                ));
             }
 
             tool.call_direct_inner(state, arguments, include_structured_content)

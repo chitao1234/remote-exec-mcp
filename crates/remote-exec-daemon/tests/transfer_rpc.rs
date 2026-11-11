@@ -325,7 +325,7 @@ async fn export_reports_missing_sources_with_explicit_code() {
 
     let response = export_path(&fixture, missing.display(), TransferCompression::None).await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -965,7 +965,7 @@ async fn import_rejects_existing_destination_when_overwrite_is_fail() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1131,12 +1131,12 @@ max_entry_bytes = 8
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
         .unwrap();
-    assert_eq!(err.wire_code(), "transfer_failed");
+    assert_eq!(err.wire_code(), "transfer_limit_exceeded");
     assert!(err.message.contains("exceeds transfer entry limit"));
     assert!(!destination.exists());
 }
@@ -1232,7 +1232,7 @@ async fn import_rejects_missing_parent_when_create_parent_is_false() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1306,7 +1306,7 @@ async fn export_rejects_paths_outside_read_sandbox() {
 
     let response = export_path(&fixture, blocked.display(), TransferCompression::None).await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1369,7 +1369,7 @@ async fn export_rejects_zstd_when_transfer_compression_is_disabled() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1399,7 +1399,7 @@ async fn import_rejects_destinations_outside_write_sandbox() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1433,7 +1433,7 @@ async fn import_rejects_recursive_child_outside_write_sandbox() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await
@@ -1473,7 +1473,7 @@ async fn import_replace_authorizes_existing_children_before_removal() {
         )
         .await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     let err = response
         .json::<remote_exec_proto::rpc::RpcErrorBody>()
         .await

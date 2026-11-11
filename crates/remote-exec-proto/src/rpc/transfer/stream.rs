@@ -92,7 +92,7 @@ where
     pub fn error_frame_body(&self) -> Option<super::super::RpcErrorBody> {
         match self {
             Self::ErrorFrame { code, message } => {
-                Some(super::super::RpcErrorBody::from_raw_code(code, message))
+                Some(super::super::RpcErrorBody::new_raw(code, message))
             }
             _ => None,
         }

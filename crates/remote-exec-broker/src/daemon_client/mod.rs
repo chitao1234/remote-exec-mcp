@@ -7,18 +7,19 @@ mod transfer_stream;
 mod tunnel;
 
 pub use client::DaemonClient;
-pub use error::{DaemonClientError, DaemonRpcCode, RpcToolErrorMode};
+pub use error::DaemonClientError;
 pub use transfer::TransferExportStream;
 
 #[cfg(feature = "broker-tls")]
 pub(crate) use client::apply_daemon_client_timeouts;
-pub(crate) use error::{normalize_tool_error, normalize_tool_result};
 pub(in crate::daemon_client) use logging::{RpcCallContext, RpcCallKind};
 pub(in crate::daemon_client) use response::{RpcErrorDecodePolicy, decode_rpc_error};
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use remote_exec_proto::generated::contract::ErrorKind;
 
     use remote_exec_proto::request_id::{REQUEST_ID_HEADER, RequestId};
     use remote_exec_proto::rpc::{
@@ -597,7 +598,6 @@ mod tests {
     #[test]
     fn rpc_error_code_classifies_known_wire_values() {
         let err = decode_rpc_error_body(
-            reqwest::StatusCode::NOT_FOUND,
             serde_json::json!({
                 "code": RpcErrorCode::UnknownEndpoint.wire_value(),
                 "message": "unsupported"
@@ -614,7 +614,6 @@ mod tests {
     #[test]
     fn rpc_error_code_leaves_unknown_wire_values_unclassified() {
         let err = decode_rpc_error_body(
-            reqwest::StatusCode::BAD_REQUEST,
             serde_json::json!({
                 "code": "future_error_code",
                 "message": "newer daemon"
@@ -624,6 +623,7 @@ mod tests {
 
         assert_eq!(err.rpc_code(), Some("future_error_code"));
         assert_eq!(err.rpc_error_code(), None);
+        assert_eq!(err.error_kind(), ErrorKind::Internal);
     }
 
     #[tokio::test]

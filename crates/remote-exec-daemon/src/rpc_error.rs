@@ -6,15 +6,13 @@ use remote_exec_proto::rpc::{RpcErrorBody, RpcErrorCode};
 pub(crate) type RpcError = (StatusCode, Json<RpcErrorBody>);
 
 pub(crate) fn bad_request(message: impl Into<String>) -> RpcError {
-    host_rpc_error_response(HostRpcError::new(400, RpcErrorCode::BadRequest, message))
+    host_rpc_error_response(HostRpcError::new(RpcErrorCode::BadRequest, message))
 }
 
 pub(crate) fn host_rpc_error_response(err: HostRpcError) -> RpcError {
-    let (status, body) = err.into_http_rpc_parts("daemon");
-    (
-        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        Json(body),
-    )
+    let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = RpcErrorBody::new_raw(err.code.as_str().to_string(), err.message);
+    (status, Json(body))
 }
 
 pub(crate) fn domain_error_response<E>(err: E) -> RpcError
@@ -54,18 +52,26 @@ pub(crate) fn internal_response(err: anyhow::Error) -> RpcError {
 mod tests {
     use remote_exec_proto::rpc::RpcErrorCode;
 
-    use super::host_rpc_error_response;
     use super::*;
 
     #[test]
-    fn invalid_host_status_falls_back_to_internal_server_error() {
+    fn error_kind_selects_the_http_status() {
         let (status, body) = host_rpc_error_response(remote_exec_host::HostRpcError::new(
-            42,
+            RpcErrorCode::SandboxDenied,
+            "no",
+        ));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body.0.wire_code(), "sandbox_denied");
+        assert_eq!(body.0.message, "no");
+    }
+
+    #[test]
+    fn internal_errors_use_internal_server_error() {
+        let (status, body) = host_rpc_error_response(remote_exec_host::HostRpcError::internal(
             RpcErrorCode::Internal,
-            "invalid status",
+            "boom",
         ));
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0.wire_code(), "internal_error");
-        assert_eq!(body.0.message, "invalid status");
     }
 }

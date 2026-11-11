@@ -1,80 +1,22 @@
 use std::fmt;
 
-use remote_exec_proto::rpc::{RpcErrorBody, RpcErrorCode};
+use remote_exec_proto::error::Error;
+use remote_exec_proto::rpc::RpcErrorCode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostRpcError {
-    pub status: u16,
-    pub code: RpcErrorCode,
-    pub message: String,
+pub type HostRpcError = Error;
+
+pub(crate) fn bad_request(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
+    HostRpcError::new(code, message)
 }
 
-impl HostRpcError {
-    pub fn new(status: u16, code: RpcErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub fn wire_code(&self) -> &'static str {
-        self.code.wire_value()
-    }
-
-    pub fn into_http_rpc_parts(self, sink: &'static str) -> (u16, RpcErrorBody) {
-        let normalized_status = if (100..=999).contains(&self.status) {
-            self.status
-        } else {
-            tracing::error!(
-                sink,
-                status = self.status,
-                code = self.code.wire_value(),
-                message = %self.message,
-                "invalid host rpc http status; normalizing to 500"
-            );
-            500
-        };
-        (
-            normalized_status,
-            RpcErrorBody::new(self.code, self.message),
-        )
-    }
-
-    pub fn into_rpc_parts(self) -> (u16, RpcErrorBody) {
-        (self.status, RpcErrorBody::new(self.code, self.message))
-    }
-}
-
-pub(crate) fn rpc_error(
-    status: u16,
-    code: remote_exec_proto::rpc::RpcErrorCode,
-    message: impl Into<String>,
-) -> HostRpcError {
-    HostRpcError::new(status, code, message)
-}
-
-pub(crate) fn bad_request(
-    code: remote_exec_proto::rpc::RpcErrorCode,
-    message: impl Into<String>,
-) -> HostRpcError {
-    rpc_error(400, code, message)
-}
-
-pub(crate) fn logged_bad_request(
-    code: remote_exec_proto::rpc::RpcErrorCode,
-    message: impl Into<String>,
-) -> HostRpcError {
+pub(crate) fn logged_bad_request(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
     let message = message.into();
     tracing::warn!(code = code.wire_value(), %message, "daemon request rejected");
-    bad_request(code, message)
+    HostRpcError::new(code, message)
 }
 
-pub(crate) fn internal(
-    code: remote_exec_proto::rpc::RpcErrorCode,
-    message: impl Into<String>,
-) -> HostRpcError {
-    rpc_error(500, code, message)
+pub(crate) fn internal(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
+    HostRpcError::internal(code, message)
 }
 
 macro_rules! define_domain_error {
@@ -123,7 +65,7 @@ macro_rules! define_domain_error {
                     internal(code, message)
                 } else {
                     tracing::warn!(code = code.wire_value(), %message, "daemon request rejected");
-                    bad_request(code, message)
+                    HostRpcError::new(code, message)
                 }
             }
 
@@ -164,6 +106,7 @@ define_domain_error!(
         compression_unsupported => CompressionUnsupported => RpcErrorCode::TransferCompressionUnsupported,
         source_unsupported => SourceUnsupported => RpcErrorCode::TransferSourceUnsupported,
         source_missing => SourceMissing => RpcErrorCode::TransferSourceMissing,
+        limit_exceeded => LimitExceeded => RpcErrorCode::TransferLimitExceeded,
         failed => Failed => RpcErrorCode::TransferFailed,
         internal => Internal => RpcErrorCode::Internal,
     }
@@ -233,7 +176,14 @@ impl From<crate::sandbox::SandboxError> for FileError {
 
 impl From<std::io::Error> for PatchError {
     fn from(value: std::io::Error) -> Self {
-        Self::failed(value.to_string())
+        match value.kind() {
+            std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::IsADirectory
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::AlreadyExists => Self::failed(value.to_string()),
+            _ => Self::internal(value.to_string()),
+        }
     }
 }
 
@@ -245,6 +195,7 @@ impl From<std::string::FromUtf8Error> for PatchError {
 
 #[cfg(test)]
 mod tests {
+    use remote_exec_proto::generated::contract::ErrorKind;
     use remote_exec_proto::rpc::RpcErrorCode;
 
     use super::{FileError, HostRpcError, ImageError, PatchError, TransferError};
@@ -252,63 +203,53 @@ mod tests {
     #[test]
     fn transfer_internal_maps_to_internal_error_server_response() {
         let err: HostRpcError = TransferError::internal("transfer boom").into();
-        assert_eq!(err.status, 500);
-        assert_eq!(err.code, RpcErrorCode::Internal);
-        assert_eq!(err.wire_code(), "internal_error");
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert_eq!(err.code.as_str(), "internal_error");
         assert_eq!(err.message, "transfer boom");
+        assert_eq!(err.status(), 500);
     }
 
     #[test]
     fn image_internal_maps_to_internal_error_server_response() {
         let err: HostRpcError = ImageError::internal("image boom").into();
-        assert_eq!(err.status, 500);
-        assert_eq!(err.code, RpcErrorCode::Internal);
-        assert_eq!(err.wire_code(), "internal_error");
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert_eq!(err.code.as_str(), "internal_error");
         assert_eq!(err.message, "image boom");
+        assert_eq!(err.status(), 500);
     }
 
     #[test]
     fn image_decode_failed_stays_a_client_error() {
         let err: HostRpcError = ImageError::decode_failed("bad image bytes").into();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.code, RpcErrorCode::ImageDecodeFailed);
-        assert_eq!(err.wire_code(), "image_decode_failed");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert_eq!(err.code.as_str(), "image_decode_failed");
         assert_eq!(err.message, "bad image bytes");
+        assert_eq!(err.status(), 400);
     }
 
     #[test]
     fn patch_failed_stays_a_client_error() {
         let err: HostRpcError = PatchError::failed("patch boom").into();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.code, RpcErrorCode::PatchFailed);
-        assert_eq!(err.wire_code(), "patch_failed");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert_eq!(err.code.as_str(), "patch_failed");
         assert_eq!(err.message, "patch boom");
+        assert_eq!(err.status(), 400);
     }
 
     #[test]
     fn file_decode_failed_stays_a_client_error() {
         let err: HostRpcError = FileError::decode_failed("not text").into();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.code, RpcErrorCode::FileDecodeFailed);
-        assert_eq!(err.wire_code(), "file_decode_failed");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert_eq!(err.code.as_str(), "file_decode_failed");
         assert_eq!(err.message, "not text");
+        assert_eq!(err.status(), 400);
     }
 
     #[test]
-    fn invalid_http_status_normalizes_to_internal_server_error() {
-        let err = HostRpcError::new(42, RpcErrorCode::Internal, "invalid status");
-        let (status, body) = err.into_http_rpc_parts("test");
-        assert_eq!(status, 500);
-        assert_eq!(body.wire_code(), "internal_error");
-        assert_eq!(body.message, "invalid status");
-    }
-
-    #[test]
-    fn valid_http_status_is_preserved_during_http_normalization() {
-        let err = HostRpcError::new(599, RpcErrorCode::Internal, "status preserved");
-        let (status, body) = err.into_http_rpc_parts("test");
-        assert_eq!(status, 599);
-        assert_eq!(body.wire_code(), "internal_error");
-        assert_eq!(body.message, "status preserved");
+    fn error_kind_drives_status() {
+        let internal = HostRpcError::internal(RpcErrorCode::Internal, "boom");
+        let denied = HostRpcError::new(RpcErrorCode::SandboxDenied, "no");
+        assert_eq!(internal.status(), 500);
+        assert_eq!(denied.status(), 403);
     }
 }

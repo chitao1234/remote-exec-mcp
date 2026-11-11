@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context;
 use futures_util::future::join_all;
 use remote_exec_host::sandbox::CompiledFilesystemSandbox;
+use remote_exec_proto::error::Error;
+use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::path::PathPolicy;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
@@ -14,7 +16,7 @@ use remote_exec_proto::rpc::{
 use remote_exec_proto::transfer::TransferLimits;
 
 use crate::{
-    daemon_client::{DaemonClientError, RpcToolErrorMode, normalize_tool_result},
+    daemon_client::DaemonClientError,
     local::{self, BrokerHostOrTarget},
     port_forward,
     session_store::{SessionRecord, SessionStore},
@@ -365,10 +367,7 @@ impl BrokerState {
         name: &str,
         err: &anyhow::Error,
     ) {
-        if err
-            .chain()
-            .any(|cause| cause.downcast_ref::<DaemonClientError>().is_some())
-        {
+        if anyhow_error_is_unavailable(err) {
             self.trigger_remote_target_health_recheck(name);
         }
     }
@@ -392,12 +391,16 @@ impl BrokerState {
         &self,
         name: &str,
         result: Result<T, DaemonClientError>,
-        mode: RpcToolErrorMode,
     ) -> anyhow::Result<T> {
-        if result.is_err() {
-            self.trigger_remote_target_health_recheck(name);
+        if let Err(err) = &result {
+            if matches!(
+                err.error_kind(),
+                ErrorKind::Unavailable | ErrorKind::Timeout
+            ) {
+                self.trigger_remote_target_health_recheck(name);
+            }
         }
-        normalize_tool_result(result, mode)
+        result.map_err(DaemonClientError::into_anyhow)
     }
 
     pub(crate) async fn exec_path_policy(&self, name: &str) -> anyhow::Result<PathPolicy> {
@@ -421,7 +424,7 @@ impl BrokerState {
             info.capabilities.supports_exec,
             "target `{name}` does not support command execution"
         );
-        self.normalize_target_result(name, target.exec_start(req).await, RpcToolErrorMode::Full)
+        self.normalize_target_result(name, target.exec_start(req).await)
     }
 
     pub(crate) async fn patch_apply(
@@ -435,7 +438,7 @@ impl BrokerState {
             info.capabilities.supports_apply_patch,
             "target `{name}` does not support apply_patch"
         );
-        self.normalize_target_result(name, target.patch_apply(req).await, RpcToolErrorMode::Full)
+        self.normalize_target_result(name, target.patch_apply(req).await)
     }
 
     pub(crate) async fn image_read(
@@ -444,11 +447,7 @@ impl BrokerState {
         req: &ImageReadRequest,
     ) -> anyhow::Result<ImageReadResponse> {
         let target = self.verified_target(name).await?;
-        self.normalize_target_result(
-            name,
-            target.image_read(req).await,
-            RpcToolErrorMode::MessageOnly,
-        )
+        self.normalize_target_result(name, target.image_read(req).await)
     }
 
     pub(crate) async fn register_exec_session(
@@ -515,14 +514,18 @@ impl BrokerState {
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                self.trigger_remote_target_health_recheck(&record.target);
                 self.sessions.remove(&record.session_id).await;
                 return Err(anyhow::anyhow!(unknown_process_id_message(
                     &record.session_id
                 )));
             }
             Err(err) => {
-                self.trigger_remote_target_health_recheck(&record.target);
+                if matches!(
+                    err.error_kind(),
+                    ErrorKind::Unavailable | ErrorKind::Timeout
+                ) {
+                    self.trigger_remote_target_health_recheck(&record.target);
+                }
                 if let Ok(info) = target.target_info().await {
                     if info.daemon_instance_id != record.daemon_instance_id {
                         target.invalidate_cached_daemon_info(&record.target).await;
@@ -532,7 +535,7 @@ impl BrokerState {
                         )));
                     }
                 }
-                return normalize_tool_result(Err(err), RpcToolErrorMode::Full);
+                return Err(err.into_anyhow());
             }
         };
 
@@ -569,7 +572,7 @@ impl BrokerState {
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_read(req).await, RpcToolErrorMode::Full)
+        self.normalize_target_result(name, target.file_read(req).await)
     }
 
     pub(crate) async fn file_write(
@@ -578,7 +581,7 @@ impl BrokerState {
         req: &FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_write(req).await, RpcToolErrorMode::Full)
+        self.normalize_target_result(name, target.file_write(req).await)
     }
 
     pub(crate) async fn file_edit(
@@ -587,7 +590,7 @@ impl BrokerState {
         req: &FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_edit(req).await, RpcToolErrorMode::Full)
+        self.normalize_target_result(name, target.file_edit(req).await)
     }
 
     pub(crate) async fn invalidate_target_exec_sessions(
@@ -650,6 +653,22 @@ impl BrokerState {
             info.daemon_instance_id,
         ))
     }
+}
+
+fn anyhow_error_is_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<DaemonClientError>()
+            .is_some_and(|err| {
+                matches!(
+                    err.error_kind(),
+                    ErrorKind::Unavailable | ErrorKind::Timeout
+                )
+            })
+            || cause
+                .downcast_ref::<Error>()
+                .is_some_and(|err| matches!(err.kind, ErrorKind::Unavailable | ErrorKind::Timeout))
+    })
 }
 
 pub(crate) fn unknown_process_id_message(session_id: &str) -> String {
