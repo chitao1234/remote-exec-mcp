@@ -55,7 +55,8 @@ struct SandboxContracts {
 struct CompileSandboxCase {
     name: String,
     access: String,
-    allow: Vec<String>,
+    #[serde(default)]
+    allow: Option<Vec<String>>,
     deny: Vec<String>,
     setup: Option<SetupSpec>,
     expected: String,
@@ -67,7 +68,8 @@ struct AuthorizeSandboxCase {
     name: String,
     platforms: Option<Vec<String>>,
     access: String,
-    allow: Vec<String>,
+    #[serde(default)]
+    allow: Option<Vec<String>>,
     deny: Vec<String>,
     path: String,
     setup: Option<SetupSpec>,
@@ -177,15 +179,17 @@ fn create_symlink(_target: &Path, _link: &Path) {
 
 fn sandbox_for_case(
     access: &str,
-    allow: &[String],
+    allow: Option<&[String]>,
     deny: &[String],
     root: &Path,
 ) -> FilesystemSandbox {
     let list = SandboxPathList {
-        allow: allow
-            .iter()
-            .map(|entry| apply_template(entry, root))
-            .collect(),
+        allow: allow.map(|allow| {
+            allow
+                .iter()
+                .map(|entry| apply_template(entry, root))
+                .collect()
+        }),
         deny: deny
             .iter()
             .map(|entry| apply_template(entry, root))
@@ -266,7 +270,12 @@ fn shared_sandbox_compile_cases_match() {
     for case in &sandbox_contracts().compile {
         let tempdir = tempfile::tempdir().unwrap();
         apply_setup(tempdir.path(), case.setup.as_ref());
-        let sandbox = sandbox_for_case(&case.access, &case.allow, &case.deny, tempdir.path());
+        let sandbox = sandbox_for_case(
+            &case.access,
+            case.allow.as_deref(),
+            &case.deny,
+            tempdir.path(),
+        );
 
         match case.expected.as_str() {
             "ok" => {
@@ -299,7 +308,12 @@ fn shared_sandbox_authorize_cases_match() {
 
         let tempdir = tempfile::tempdir().unwrap();
         apply_setup(tempdir.path(), case.setup.as_ref());
-        let sandbox = sandbox_for_case(&case.access, &case.allow, &case.deny, tempdir.path());
+        let sandbox = sandbox_for_case(
+            &case.access,
+            case.allow.as_deref(),
+            &case.deny,
+            tempdir.path(),
+        );
         let compiled = compile_filesystem_sandbox(&sandbox).unwrap();
         let path = apply_template(&case.path, tempdir.path());
         let result = authorize_path(

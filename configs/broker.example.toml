@@ -130,7 +130,8 @@ expected_daemon_name = "builder-xp"
 # is enabled, also applies to the embedded local target. It is not used in relay mode
 # (`local = "builder-a"`), where the selected daemon's sandbox applies instead.
 # It does not restrict `remote_forward_ports` network access.
-# Missing `allow` or `allow = []` means "allow all", then `deny` refines it.
+# Missing `allow` means "allow all"; an explicit `allow = []` denies all paths.
+# `deny` refines the allowed set.
 #[host_sandbox.exec_cwd]
 #allow = ["/srv/local-work"]
 #deny = ["/srv/local-work/private"]

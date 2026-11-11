@@ -464,6 +464,7 @@ std::string compile_root(
 
 CompiledSandboxPathList compile_list(SandboxAccess access, const SandboxPathList& list) {
     CompiledSandboxPathList compiled;
+    compiled.allow_present = list.allow_present || !list.allow.empty();
     for (std::size_t i = 0; i < list.allow.size(); ++i) {
         compiled.allow.push_back(compile_root(access, "allow", list.allow[i]));
     }
@@ -509,7 +510,7 @@ void authorize_path(
         }
     }
 
-    if (rules.allow.empty()) {
+    if (!rules.allow_present) {
         return;
     }
     for (std::size_t i = 0; i < rules.allow.size(); ++i) {

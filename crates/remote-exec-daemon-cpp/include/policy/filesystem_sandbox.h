@@ -7,6 +7,7 @@
 #include "policy/path_policy.h"
 
 struct SandboxPathList {
+    bool allow_present = false;
     std::vector<std::string> allow;
     std::vector<std::string> deny;
 };
@@ -29,6 +30,7 @@ public:
 };
 
 struct CompiledSandboxPathList {
+    bool allow_present = false;
     std::vector<std::string> allow;
     std::vector<std::string> deny;
 };

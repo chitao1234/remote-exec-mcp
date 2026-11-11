@@ -6,12 +6,14 @@ pub(super) fn resolve_patch_path(
     state: &std::sync::Arc<AppState>,
     cwd: &Path,
     path: &Path,
-) -> crate::host_path::ResolvedHostPath {
-    crate::host_path::resolve_input_path_for_operation(
-        cwd,
-        &path.as_os_str().to_string_lossy(),
-        state.config.windows_posix_root.as_deref(),
-    )
+) -> Result<crate::host_path::ResolvedHostPath, crate::error::PatchError> {
+    crate::path_authority::PathAuthority::for_state(state)
+        .resolve_from(
+            cwd,
+            &path.as_os_str().to_string_lossy(),
+            crate::sandbox::SandboxAccess::Write,
+        )
+        .map_err(Into::into)
 }
 
 pub(super) fn display_relative(base: &Path, path: &Path) -> String {

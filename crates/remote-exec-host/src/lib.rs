@@ -6,6 +6,7 @@ pub mod host_path;
 pub mod ids;
 pub mod image;
 pub mod patch;
+pub mod path_authority;
 pub mod path_compare;
 pub mod port_forward;
 pub mod sandbox;

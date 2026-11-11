@@ -91,8 +91,8 @@ allow_login_shell = true
 #max_tunnel_queued_bytes = 8388608
 #connect_timeout_ms = 10000
 
-# Optional static path sandbox. Missing `allow` or `allow = []` means "allow all",
-# then `deny` can carve out exclusions.
+# Optional static path sandbox. Missing `allow` means "allow all"; an explicit
+# `allow = []` denies all paths, then `deny` refines an allow list.
 # `exec_cwd` applies only to the resolved starting cwd for `exec_command`.
 # `view_image`, `apply_patch`, and `transfer_files` use the resolved read/write path rules.
 #[sandbox.exec_cwd]

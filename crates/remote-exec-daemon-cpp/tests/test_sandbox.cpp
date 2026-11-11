@@ -191,8 +191,11 @@ void assign_sandbox_list(
 FilesystemSandbox sandbox_for_case(const Json& case_json, const fs::path& root) {
     SandboxPathList list;
     const Json& allow = case_json.at("allow");
-    for (Json::const_iterator it = allow.begin(); it != allow.end(); ++it) {
-        list.allow.push_back(test_contract::apply_template(it->get<std::string>(), root));
+    if (!allow.is_null()) {
+        list.allow_present = true;
+        for (Json::const_iterator it = allow.begin(); it != allow.end(); ++it) {
+            list.allow.push_back(test_contract::apply_template(it->get<std::string>(), root));
+        }
     }
     const Json& deny = case_json.at("deny");
     for (Json::const_iterator it = deny.begin(); it != deny.end(); ++it) {
@@ -478,6 +481,11 @@ int main() {
     const CompiledFilesystemSandbox deny_only_compiled = compile_filesystem_sandbox(deny_only);
     authorize_path(&deny_only_compiled, SANDBOX_READ, (sibling / "ok.txt").string());
     TEST_ASSERT(denied(&deny_only_compiled, SANDBOX_READ, (denied_root / "blocked.txt").string()));
+
+    FilesystemSandbox empty_allow;
+    empty_allow.read.allow_present = true;
+    const CompiledFilesystemSandbox empty_allow_compiled = compile_filesystem_sandbox(empty_allow);
+    TEST_ASSERT(denied(&empty_allow_compiled, SANDBOX_READ, (sibling / "ok.txt").string()));
 
     FilesystemSandbox invalid;
     invalid.exec_cwd.allow.push_back("relative/path");

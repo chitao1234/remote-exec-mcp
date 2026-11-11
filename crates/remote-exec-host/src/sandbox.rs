@@ -66,7 +66,7 @@ impl CompiledFilesystemSandbox {
 
 #[derive(Debug, Clone, Default)]
 struct CompiledSandboxPathList {
-    allow: Vec<PathBuf>,
+    allow: Option<Vec<PathBuf>>,
     deny: Vec<PathBuf>,
 }
 
@@ -111,20 +111,20 @@ pub fn authorize_path(
         )));
     }
 
-    if rules.allow.is_empty()
-        || rules
-            .allow
+    if let Some(allow) = &rules.allow {
+        if !allow
             .iter()
             .any(|allow_root| path_compare::path_is_within(&resolved, allow_root))
-    {
-        return Ok(());
+        {
+            return Err(SandboxError::denied(format!(
+                "{} access to `{}` is outside the configured sandbox",
+                access.label(),
+                resolved.display()
+            )));
+        }
     }
 
-    Err(SandboxError::denied(format!(
-        "{} access to `{}` is outside the configured sandbox",
-        access.label(),
-        resolved.display()
-    )))
+    Ok(())
 }
 
 pub fn authorize_resolved_path(
@@ -142,9 +142,14 @@ fn compile_list(
     Ok(CompiledSandboxPathList {
         allow: list
             .allow
-            .iter()
-            .map(|entry| compile_root(label, "allow", entry))
-            .collect::<Result<Vec<_>, _>>()?,
+            .as_ref()
+            .map(|allow| {
+                allow
+                    .iter()
+                    .map(|entry| compile_root(label, "allow", entry))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
         deny: list
             .deny
             .iter()
@@ -233,14 +238,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_allow_list_defaults_to_allow_all() {
+    fn missing_allow_list_defaults_to_allow_all() {
         let tempdir = tempfile::tempdir().unwrap();
         let nested = tempdir.path().join("nested");
         std::fs::create_dir_all(&nested).unwrap();
 
         let sandbox = FilesystemSandbox {
             read: SandboxPathList {
-                allow: Vec::new(),
+                allow: None,
                 deny: vec![nested.display().to_string()],
             },
             ..Default::default()
@@ -266,6 +271,29 @@ mod tests {
     }
 
     #[test]
+    fn explicit_empty_allow_list_denies_all_paths() {
+        let tempdir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tempdir.path()).unwrap();
+
+        let sandbox = FilesystemSandbox {
+            read: SandboxPathList {
+                allow: Some(Vec::new()),
+                deny: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let compiled = compile_filesystem_sandbox(&sandbox).unwrap();
+
+        let err = authorize_path(
+            Some(&compiled),
+            SandboxAccess::Read,
+            &tempdir.path().join("blocked.txt"),
+        )
+        .expect_err("an explicit empty allow list must deny access");
+        assert!(err.to_string().contains("outside the configured sandbox"));
+    }
+
+    #[test]
     fn non_empty_allow_list_requires_membership() {
         let tempdir = tempfile::tempdir().unwrap();
         let allowed = tempdir.path().join("allowed");
@@ -275,7 +303,7 @@ mod tests {
 
         let sandbox = FilesystemSandbox {
             write: SandboxPathList {
-                allow: vec![allowed.display().to_string()],
+                allow: Some(vec![allowed.display().to_string()]),
                 deny: Vec::new(),
             },
             ..Default::default()
@@ -306,7 +334,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let sandbox = FilesystemSandbox {
             read: SandboxPathList {
-                allow: vec![tempdir.path().display().to_string().to_uppercase()],
+                allow: Some(vec![tempdir.path().display().to_string().to_uppercase()]),
                 deny: Vec::new(),
             },
             ..Default::default()

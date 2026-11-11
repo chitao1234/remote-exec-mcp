@@ -152,12 +152,7 @@ async fn add_file(
     path: std::path::PathBuf,
     lines: Vec<String>,
 ) -> Result<String, PatchError> {
-    let resolved_path = verify::resolve_patch_path(state, cwd, &path);
-    crate::exec::ensure_resolved_sandbox_access(
-        state,
-        crate::sandbox::SandboxAccess::Write,
-        &resolved_path,
-    )?;
+    let resolved_path = verify::resolve_patch_path(state, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
     let text = ensure_trailing_newline(lines.join("\n"), LF);
@@ -193,12 +188,7 @@ async fn delete_file(
     cwd: &Path,
     path: std::path::PathBuf,
 ) -> Result<String, PatchError> {
-    let resolved_path = verify::resolve_patch_path(state, cwd, &path);
-    crate::exec::ensure_resolved_sandbox_access(
-        state,
-        crate::sandbox::SandboxAccess::Write,
-        &resolved_path,
-    )?;
+    let resolved_path = verify::resolve_patch_path(state, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
     tokio::fs::remove_file(path).await?;
@@ -212,12 +202,7 @@ async fn update_file(
     move_to: Option<std::path::PathBuf>,
     hunks: Vec<parser::UpdateChunk>,
 ) -> Result<String, PatchError> {
-    let resolved_source_path = verify::resolve_patch_path(state, cwd, &path);
-    crate::exec::ensure_resolved_sandbox_access(
-        state,
-        crate::sandbox::SandboxAccess::Write,
-        &resolved_source_path,
-    )?;
+    let resolved_source_path = verify::resolve_patch_path(state, cwd, &path)?;
     let source_path = resolved_source_path.path().to_path_buf();
     let current = crate::text_file::TextFile::read(
         &source_path,
@@ -233,10 +218,10 @@ async fn update_file(
     );
     let content = current.encode(&text)?;
 
-    let resolved_destination_path = move_to
-        .as_ref()
-        .map(|destination| verify::resolve_patch_path(state, cwd, destination))
-        .unwrap_or_else(|| resolved_source_path.clone());
+    let resolved_destination_path = match move_to.as_ref() {
+        Some(destination) => verify::resolve_patch_path(state, cwd, destination)?,
+        None => resolved_source_path.clone(),
+    };
     let destination_path = resolved_destination_path.path().to_path_buf();
     let remove_source =
         move_to.is_some() && !crate::path_compare::path_eq(&source_path, &destination_path);
@@ -247,11 +232,6 @@ async fn update_file(
         return Ok(format!("M {summary_path}"));
     }
 
-    crate::exec::ensure_resolved_sandbox_access(
-        state,
-        crate::sandbox::SandboxAccess::Write,
-        &resolved_destination_path,
-    )?;
     if let Some(parent) = destination_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

@@ -186,9 +186,10 @@ reactor automatically creates enough shards for `max_connections` plus the
 listener and wakeup socket. `io_threads` can raise that minimum; it never
 reduces it below what the configured connection limit requires.
 
-Omitted or empty allow lists permit all paths for that access class; deny rules
-override them. The sandbox applies to resolved operation paths and is not a
-general filesystem race-safety guarantee.
+Omitted allow lists permit all paths for that access class. An explicitly empty
+allow list (`allow = []`) denies all paths. Deny rules override either choice.
+The sandbox applies to resolved operation paths and is not a general filesystem
+race-safety guarantee.
 
 ## Build paths
 

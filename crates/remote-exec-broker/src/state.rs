@@ -7,7 +7,6 @@ use futures_util::future::join_all;
 use remote_exec_host::sandbox::CompiledFilesystemSandbox;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::generated::contract::ErrorKind;
-use remote_exec_proto::path::PathPolicy;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
@@ -401,16 +400,6 @@ impl BrokerState {
             }
         }
         result.map_err(DaemonClientError::into_anyhow)
-    }
-
-    pub(crate) async fn exec_path_policy(&self, name: &str) -> anyhow::Result<PathPolicy> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
-        anyhow::ensure!(
-            info.capabilities.supports_exec,
-            "target `{name}` does not support command execution"
-        );
-        Ok(info.path_policy())
     }
 
     pub(crate) async fn exec_start(

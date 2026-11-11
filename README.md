@@ -496,7 +496,7 @@ approval flow and no sandbox selection flow.
 
 Sandbox rules are static allow/deny lists:
 
-- missing `allow` or `allow = []` means allow all
+- missing `allow` means allow all; an explicit `allow = []` denies all
 - `deny` entries refine the allowed set
 - `remote_exec_command` checks only the resolved starting `cwd`
 - command text is not inspected for arbitrary path references

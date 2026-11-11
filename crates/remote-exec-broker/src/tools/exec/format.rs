@@ -1,9 +1,5 @@
 use remote_exec_proto::rpc::{ExecResponse, ExecWarning};
 
-pub(super) fn format_intercepted_patch_text(output: &str) -> String {
-    format!("Wall time: 0.0000 seconds\nProcess exited with code 0\nOutput:\n{output}")
-}
-
 pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> String {
     if warnings.is_empty() {
         return text;
@@ -54,7 +50,7 @@ pub(super) fn format_exec_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_exec_text, format_intercepted_patch_text, prepend_warning_text};
+    use super::{format_exec_text, prepend_warning_text};
     use remote_exec_proto::rpc::{
         ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecWarning,
     };
@@ -78,18 +74,6 @@ mod tests {
         let text = format_exec_text(Some("printf hi"), &completed_response(), None);
 
         assert!(text.starts_with("Command: printf hi\n"));
-    }
-
-    #[test]
-    fn format_intercepted_patch_text_omits_command_and_chunk_metadata() {
-        let text =
-            format_intercepted_patch_text("Success. Updated the following files:\nA hello.txt\n");
-
-        assert!(text.contains("Wall time: 0.0000 seconds"));
-        assert!(text.contains("Process exited with code 0"));
-        assert!(text.contains("Output:\nSuccess. Updated the following files:"));
-        assert!(!text.contains("Command:"));
-        assert!(!text.contains("Chunk ID:"));
     }
 
     #[test]

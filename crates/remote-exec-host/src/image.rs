@@ -12,7 +12,9 @@ use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
 
 use crate::AppState;
 use crate::error::ImageError;
+use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
+use tokio::io::AsyncReadExt;
 
 pub async fn read_image_local(
     state: Arc<AppState>,
@@ -27,15 +29,13 @@ pub async fn read_image_local(
     );
     let cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref())
         .map_err(|err| ImageError::internal(err.to_string()))?;
-    let resolved_path = crate::host_path::resolve_input_path_for_operation(
-        cwd.path(),
-        &req.path,
-        state.config.windows_posix_root.as_deref(),
-    );
-    crate::exec::ensure_resolved_sandbox_access(&state, SandboxAccess::Read, &resolved_path)
-        .map_err(|err| ImageError::sandbox_denied(err.to_string()))?;
+    let authority = PathAuthority::for_state(&state);
+    let resolved_path = authority
+        .resolve_from(cwd.path(), &req.path, SandboxAccess::Read)
+        .map_err(ImageError::from)?;
     let path = resolved_path.path();
-    let metadata = tokio::fs::metadata(&path)
+    let metadata = authority
+        .stat(&resolved_path)
         .await
         .map_err(|err| metadata_error(path, err))?;
     if !metadata.is_file() {
@@ -45,7 +45,12 @@ pub async fn read_image_local(
         )));
     }
 
-    let bytes = tokio::fs::read(path)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut file = authority
+        .open_read(&resolved_path)
+        .await
+        .map_err(|err| read_error(path, err))?;
+    file.read_to_end(&mut bytes)
         .await
         .map_err(|err| read_error(path, err))?;
     let (format, rendered_bytes) = render_image_bytes(path, bytes)?;

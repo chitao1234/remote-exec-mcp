@@ -10,7 +10,7 @@ use crate::{
     AppState, HostRpcError,
     config::YieldTimeOperation,
     host_path,
-    sandbox::{SandboxAccess, SandboxError, authorize_resolved_path},
+    sandbox::{SandboxAccess, SandboxError},
 };
 
 use super::{output, session, timing::EXEC_POLL_INTERVAL};
@@ -19,17 +19,7 @@ pub fn resolve_workdir_for_operation(
     state: &Arc<AppState>,
     workdir: Option<&str>,
 ) -> anyhow::Result<host_path::ResolvedHostPath> {
-    Ok(match workdir {
-        None => host_path::ResolvedHostPath::new(
-            state.config.default_workdir.display().to_string(),
-            state.config.default_workdir.clone(),
-        ),
-        Some(raw) => host_path::resolve_input_path_for_operation(
-            &state.config.default_workdir,
-            raw,
-            state.config.windows_posix_root.as_deref(),
-        ),
-    })
+    Ok(crate::path_authority::PathAuthority::for_state(state).resolve_workdir(workdir)?)
 }
 
 pub fn ensure_resolved_sandbox_access(
@@ -37,7 +27,7 @@ pub fn ensure_resolved_sandbox_access(
     access: SandboxAccess,
     path: &host_path::ResolvedHostPath,
 ) -> Result<(), SandboxError> {
-    authorize_resolved_path(state.sandbox.as_ref(), access, path)
+    crate::path_authority::PathAuthority::for_state(state).authorize(access, path)
 }
 
 pub fn internal_error(err: anyhow::Error) -> HostRpcError {

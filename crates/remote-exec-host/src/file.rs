@@ -10,6 +10,7 @@ use remote_exec_proto::rpc::{
 use crate::AppState;
 use crate::error::FileError;
 use crate::host_path::ResolvedHostPath;
+use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
 use crate::text_file::{TextFile, TextFileError, TextFileErrorKind};
 
@@ -37,10 +38,11 @@ pub async fn read_file_local(
         ));
     }
 
-    let resolved_path = resolve_file_path(&state, &req.path);
-    crate::exec::ensure_resolved_sandbox_access(&state, SandboxAccess::Read, &resolved_path)?;
+    let authority = PathAuthority::for_state(&state);
+    let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Read)?;
     let path = resolved_path.path();
-    let metadata = tokio::fs::metadata(&path)
+    let metadata = authority
+        .stat(&resolved_path)
         .await
         .map_err(|err| metadata_error(path, err))?;
     if !metadata.is_file() {
@@ -95,8 +97,8 @@ pub async fn write_file_local(
         ));
     }
 
-    let resolved_path = resolve_file_path(&state, &req.path);
-    crate::exec::ensure_resolved_sandbox_access(&state, SandboxAccess::Write, &resolved_path)?;
+    let authority = PathAuthority::for_state(&state);
+    let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Write)?;
     let path = resolved_path.path();
     let target = ensure_writable_file_target(path, req.max_bytes).await?;
     let content =
@@ -145,10 +147,11 @@ pub async fn edit_file_local(
         ));
     }
 
-    let resolved_path = resolve_file_path(&state, &req.path);
-    crate::exec::ensure_resolved_sandbox_access(&state, SandboxAccess::Write, &resolved_path)?;
+    let authority = PathAuthority::for_state(&state);
+    let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Write)?;
     let path = resolved_path.path();
-    let metadata = tokio::fs::metadata(&path)
+    let metadata = authority
+        .stat(&resolved_path)
         .await
         .map_err(|err| metadata_error(path, err))?;
     if !metadata.is_file() {
@@ -215,12 +218,12 @@ struct WritableFileTarget {
     created: bool,
 }
 
-fn resolve_file_path(state: &Arc<AppState>, raw: &str) -> ResolvedHostPath {
-    crate::host_path::resolve_input_path_for_operation(
-        &state.config.default_workdir,
-        raw,
-        state.config.windows_posix_root.as_deref(),
-    )
+fn resolve_file_path(
+    authority: &PathAuthority<'_>,
+    raw: &str,
+    access: SandboxAccess,
+) -> Result<ResolvedHostPath, FileError> {
+    authority.resolve(raw, access).map_err(FileError::from)
 }
 
 async fn ensure_writable_file_target(

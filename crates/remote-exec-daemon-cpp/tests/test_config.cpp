@@ -318,14 +318,27 @@ int main() {
     );
     TEST_ASSERT(sandbox_config.transfer_limits.max_entry_bytes == DEFAULT_TRANSFER_MAX_ENTRY_BYTES);
     TEST_ASSERT(sandbox_config.sandbox_configured);
+    TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow_present);
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow.size() == 2);
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow[0] == sandbox_workdir.string());
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow[1] == sandbox_tmp_workdir.string());
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.deny[0] == (sandbox_workdir / "private").string());
+    TEST_ASSERT(sandbox_config.sandbox.read.allow_present);
     TEST_ASSERT(sandbox_config.sandbox.read.allow[1] == sandbox_assets.string());
     TEST_ASSERT(sandbox_config.sandbox.read.deny[1] == (sandbox_assets / "secrets").string());
+    TEST_ASSERT(sandbox_config.sandbox.write.allow_present);
     TEST_ASSERT(sandbox_config.sandbox.write.allow[0] == sandbox_workdir.string());
     TEST_ASSERT(sandbox_config.sandbox.write.deny[1] == (sandbox_workdir / "readonly").string());
+
+    const fs::path empty_allow_config_path = root / "sandbox-empty-allow.ini";
+    write_text(
+        empty_allow_config_path,
+        minimal_config_text(default_workdir) + "sandbox_read_allow =\n"
+    );
+    const DaemonConfig empty_allow_config = load_config(empty_allow_config_path.string());
+    TEST_ASSERT(empty_allow_config.sandbox.read.allow_present);
+    TEST_ASSERT(empty_allow_config.sandbox.read.allow.empty());
+    TEST_ASSERT(!empty_allow_config.sandbox.write.allow_present);
 
     const YieldTimeConfig defaults = YieldTimeConfig();
     TEST_ASSERT(

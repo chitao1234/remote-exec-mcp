@@ -1344,7 +1344,7 @@ allow = {allow}
         )
         .await;
 
-    assert!(error.contains("read access"));
+    assert!(error.contains("read access"), "{error}");
     assert_eq!(std::fs::read_to_string(&blocked_source).unwrap(), "hello\n");
     assert!(!allowed_destination.exists());
 }

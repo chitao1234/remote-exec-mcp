@@ -81,7 +81,7 @@
     {
       "name": "deny_only_list_allows_outside_denied_root",
       "access": "read",
-      "allow": [],
+      "allow": null,
       "deny": [
         "{root}/allowed/secret"
       ],
@@ -90,6 +90,20 @@
       "setup": {
         "dirs": [
           "{root}/allowed/secret",
+          "{root}/sibling"
+        ]
+      }
+    },
+    {
+      "name": "empty_allow_list_denies_every_path",
+      "access": "read",
+      "allow": [],
+      "deny": [],
+      "path": "{root}/sibling/ok.txt",
+      "expected": "deny",
+      "expected_message_fragment": "outside the configured sandbox",
+      "setup": {
+        "dirs": [
           "{root}/sibling"
         ]
       }

@@ -174,6 +174,12 @@ impl From<crate::sandbox::SandboxError> for FileError {
     }
 }
 
+impl From<crate::sandbox::SandboxError> for ImageError {
+    fn from(value: crate::sandbox::SandboxError) -> Self {
+        Self::sandbox_denied(value.to_string())
+    }
+}
+
 impl From<std::io::Error> for PatchError {
     fn from(value: std::io::Error) -> Self {
         match value.kind() {

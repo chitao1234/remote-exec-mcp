@@ -1,18 +1,15 @@
 mod format;
-mod intercept;
 
 use anyhow::Context;
 
-use remote_exec_proto::path::PathPolicy;
 use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::rpc::{
     ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
-    ExecStartResponse, ExecWarning,
+    ExecStartResponse,
 };
 
 use crate::mcp_server::ToolCallOutput;
-use format::{format_exec_text, format_intercepted_patch_text, prepend_warning_text};
-use intercept::maybe_intercept_apply_patch;
+use format::{format_exec_text, prepend_warning_text};
 
 struct WriteStdinCompletion {
     output: ToolCallOutput,
@@ -35,13 +32,6 @@ pub async fn exec_command(
         cmd_preview = %cmd_preview,
         "exec command requested"
     );
-    let path_policy = state.exec_path_policy(&input.target).await?;
-
-    if let Some(output) =
-        maybe_intercepted_exec_output(state, &input, &input.target, path_policy).await?
-    {
-        return Ok(output);
-    }
 
     let request = ExecStartRequest {
         cmd: input.cmd.clone(),
@@ -67,7 +57,6 @@ pub async fn exec_command(
     tracing::info!(
         tool = "exec_command",
         target = %input.target,
-        intercepted = false,
         running = output.running,
         exit_code = output.exit_code,
         public_session_id = session_id.as_deref().unwrap_or("-"),
@@ -127,50 +116,6 @@ async fn write_stdin_inner(
     validate_exec_response(&written.response)?;
 
     write_stdin_output(written.record, written.response, written.public_session_id)
-}
-
-async fn maybe_intercepted_exec_output(
-    state: &crate::BrokerState,
-    input: &ExecCommandInput,
-    target_name: &str,
-    path_policy: PathPolicy,
-) -> anyhow::Result<Option<ToolCallOutput>> {
-    let Some(intercepted) =
-        maybe_intercept_apply_patch(&input.cmd, input.workdir.as_deref(), path_policy)
-    else {
-        return Ok(None);
-    };
-
-    let warnings = vec![ExecWarning::apply_patch_via_exec_command()];
-    let output = crate::tools::patch::forward_patch(
-        state,
-        &input.target,
-        intercepted.patch,
-        intercepted.workdir,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!(prepend_warning_text(err.to_string(), &warnings)))?;
-
-    tracing::info!(
-        tool = "exec_command",
-        target = %target_name,
-        intercepted = true,
-        "exec command intercepted"
-    );
-    Ok(Some(ToolCallOutput::text_and_structured(
-        prepend_warning_text(format_intercepted_patch_text(&output), &warnings),
-        serde_json::to_value(CommandToolResult {
-            target: input.target.clone(),
-            chunk_id: None,
-            wall_time_seconds: 0.0,
-            exit_code: Some(0),
-            session_id: None,
-            session_command: None,
-            original_token_count: None,
-            output,
-            warnings,
-        })?,
-    )))
 }
 
 async fn register_public_session(

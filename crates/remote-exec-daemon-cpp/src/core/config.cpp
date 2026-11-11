@@ -436,10 +436,13 @@ static void validate_existing_directory(const std::string& path, const std::stri
 
 static FilesystemSandbox read_sandbox(const ConfigValues& values) {
     FilesystemSandbox sandbox;
+    sandbox.exec_cwd.allow_present = values.find("sandbox_exec_cwd_allow") != values.end();
     sandbox.exec_cwd.allow = read_optional_path_list(values, "sandbox_exec_cwd_allow");
     sandbox.exec_cwd.deny = read_optional_path_list(values, "sandbox_exec_cwd_deny");
+    sandbox.read.allow_present = values.find("sandbox_read_allow") != values.end();
     sandbox.read.allow = read_optional_path_list(values, "sandbox_read_allow");
     sandbox.read.deny = read_optional_path_list(values, "sandbox_read_deny");
+    sandbox.write.allow_present = values.find("sandbox_write_allow") != values.end();
     sandbox.write.allow = read_optional_path_list(values, "sandbox_write_allow");
     sandbox.write.deny = read_optional_path_list(values, "sandbox_write_deny");
     return sandbox;
