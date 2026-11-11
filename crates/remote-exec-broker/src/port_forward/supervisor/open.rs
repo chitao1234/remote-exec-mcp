@@ -96,10 +96,26 @@ pub async fn open_forward(
     let listen_endpoint = normalize_endpoint(&spec.listen_endpoint)?;
     let connect_endpoint = ensure_nonzero_connect_endpoint(&spec.connect_endpoint)?;
     let forward_id = reservation.forward_id().clone();
-    if listen_side.daemon_link().is_some() && connect_side.daemon_link().is_some() {
-        return super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec)
+    if let (Some(listen_link), Some(connect_link)) =
+        (listen_side.daemon_link(), connect_side.daemon_link())
+    {
+        let supports_forward = |link: &crate::daemon_link::DaemonLink| {
+            link.welcome()
+                .capabilities
+                .iter()
+                .any(|capability| capability == "forward")
+        };
+        if supports_forward(&listen_link) && supports_forward(&connect_link) {
+            return super::mux::open_mux_forward(
+                reservation,
+                limits,
+                listen_side,
+                connect_side,
+                spec,
+            )
             .await?
             .context("mux forward setup returned no forward");
+        }
     }
     open_protocol_forward(ForwardOpenContext {
         store,

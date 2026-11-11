@@ -254,7 +254,7 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
 
 fn capabilities(state: &AppState) -> Vec<String> {
     let config = state.config();
-    let mut capabilities = vec!["mux".to_string(), "file".to_string()];
+    let mut capabilities = vec!["mux".to_string(), "file".to_string(), "forward".to_string()];
     if config.allow_exec {
         capabilities.push("exec".to_string());
     }
