@@ -58,6 +58,39 @@ jobs:
       - name: Check formatting
         run: crates/remote-exec-daemon-cpp/scripts/clang_format.sh check
 
+  contract:
+    name: Contract generation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt
+
+      - name: Install and cache clang-format
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        with:
+          packages: clang-format
+          version: clang-format-v1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check generated contract
+        run: cargo run -p xtask -- gen --check
+
+      - name: Check C++ wire fixtures
+        run: crates/remote-exec-daemon-cpp/scripts/check_wire_fixtures.sh
+
   rust-test:
     name: Rust test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

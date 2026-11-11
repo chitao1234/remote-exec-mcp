@@ -673,7 +673,9 @@ Full quality gate:
 cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo run -p xtask -- gen --check
 crates/remote-exec-daemon-cpp/scripts/clang_format.sh check
+crates/remote-exec-daemon-cpp/scripts/check_wire_fixtures.sh
 make -C crates/remote-exec-daemon-cpp check-posix
 make -C crates/remote-exec-daemon-cpp check-windows-2000
 make -C crates/remote-exec-daemon-cpp check-windows-xp
