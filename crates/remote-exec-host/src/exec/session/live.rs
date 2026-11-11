@@ -4,7 +4,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::super::canonical::TextSanitizer;
 use super::super::transcript::TranscriptBuffer;
-use super::child::{ChildStatus, SessionChild};
+#[cfg(not(unix))]
+use super::child::ChildStatus;
+use super::child::SessionChild;
 
 const TRANSCRIPT_LIMIT_BYTES: usize = 1024 * 1024;
 
@@ -17,6 +19,8 @@ pub struct LiveSession {
     pub(super) exit_code: Option<i32>,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
     sanitizer: Option<TextSanitizer>,
+    #[cfg(unix)]
+    exit_watch: tokio::sync::watch::Receiver<Option<Option<i32>>>,
 }
 
 pub(crate) enum OutputWait {
@@ -52,12 +56,44 @@ pub(super) fn new_winpty_live_session(
     )
 }
 
+#[cfg(unix)]
+fn spawn_exit_watcher(pid: Option<u32>) -> tokio::sync::watch::Receiver<Option<Option<i32>>> {
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    match pid {
+        Some(pid) => {
+            let _ = std::thread::Builder::new()
+                .name("remote-exec-exit-waiter".to_string())
+                .spawn(move || {
+                    use nix::sys::wait::{WaitStatus, waitpid};
+                    use nix::unistd::Pid;
+
+                    let code = loop {
+                        match waitpid(Pid::from_raw(pid as i32), None) {
+                            Ok(WaitStatus::Exited(_, code)) => break Some(code),
+                            Ok(WaitStatus::Signaled(_, _, _)) => break None,
+                            Ok(_) => break None,
+                            Err(nix::errno::Errno::EINTR) => continue,
+                            Err(_) => break None,
+                        }
+                    };
+                    let _ = sender.send(Some(code));
+                });
+        }
+        None => {
+            let _ = sender.send(Some(None));
+        }
+    }
+    receiver
+}
+
 fn new_live_session_with_terminal_output_state(
     tty: bool,
     child: SessionChild,
     receiver: UnboundedReceiver<String>,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> LiveSession {
+    #[cfg(unix)]
+    let exit_watch = spawn_exit_watcher(child.process_id());
     LiveSession {
         tty,
         started_at: Instant::now(),
@@ -67,6 +103,8 @@ fn new_live_session_with_terminal_output_state(
         exit_code: None,
         terminal_output_state,
         sanitizer: (!tty).then(TextSanitizer::new),
+        #[cfg(unix)]
+        exit_watch,
     }
 }
 
@@ -112,6 +150,15 @@ impl LiveSession {
     }
 
     pub async fn has_exited(&mut self) -> anyhow::Result<bool> {
+        #[cfg(unix)]
+        {
+            if let Some(exit_code) = *self.exit_watch.borrow() {
+                self.exit_code = exit_code;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        #[cfg(not(unix))]
         match self.child.try_wait_status()? {
             ChildStatus::Running => Ok(false),
             ChildStatus::Exited(exit_code) => {
@@ -204,7 +251,11 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        if self.exit_code.is_none() {
+        #[cfg(unix)]
+        let already_exited = self.exit_watch.borrow().is_some();
+        #[cfg(not(unix))]
+        let already_exited = false;
+        if self.exit_code.is_none() && !already_exited {
             let _ = self.child.terminate();
         }
     }

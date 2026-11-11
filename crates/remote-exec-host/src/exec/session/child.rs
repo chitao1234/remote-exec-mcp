@@ -2,6 +2,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(not(unix))]
 pub(super) enum ChildStatus {
     Running,
     Exited(Option<i32>),
@@ -21,11 +22,32 @@ pub struct PtySession {
 }
 
 #[cfg(unix)]
+fn terminate_unix_group(pid: u32) {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    let pgid = Pid::from_raw(pid as i32);
+    let _ = killpg(pgid, Signal::SIGTERM);
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = killpg(pgid, Signal::SIGKILL);
+}
+
+#[cfg(unix)]
+fn child_reaped_or_exited(child: &mut std::process::Child) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        // The waiter thread owns the reap; ECHILD means it already did.
+        Err(_) => true,
+    }
+}
+
+#[cfg(unix)]
 fn terminate_unix_process_group(child: &mut std::process::Child) -> anyhow::Result<()> {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
 
-    if child.try_wait()?.is_some() {
+    if child_reaped_or_exited(child) {
         return Ok(());
     }
 
@@ -33,18 +55,28 @@ fn terminate_unix_process_group(child: &mut std::process::Child) -> anyhow::Resu
     let _ = killpg(pgid, Signal::SIGTERM);
     let deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
+        if child_reaped_or_exited(child) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 
     let _ = killpg(pgid, Signal::SIGKILL);
-    let _ = child.wait()?;
+    let _ = child.wait();
     Ok(())
 }
 
 impl SessionChild {
+    pub(super) fn process_id(&self) -> Option<u32> {
+        match self {
+            SessionChild::Pty(pty) => pty.child.process_id(),
+            #[cfg(all(windows, feature = "winpty"))]
+            SessionChild::Winpty(_) => None,
+            SessionChild::Pipe(child) => Some(child.id()),
+        }
+    }
+
+    #[cfg(not(unix))]
     pub(super) fn try_wait_status(&mut self) -> anyhow::Result<ChildStatus> {
         match self {
             SessionChild::Pty(pty) => Ok(match pty.child.try_wait()? {
@@ -66,8 +98,19 @@ impl SessionChild {
     pub(super) fn terminate(&mut self) -> anyhow::Result<()> {
         match self {
             SessionChild::Pty(pty) => {
-                let _ = pty.child.kill();
-                let _ = pty.child.try_wait()?;
+                #[cfg(unix)]
+                {
+                    if let Some(pid) = pty.child.process_id() {
+                        terminate_unix_group(pid);
+                    } else {
+                        let _ = pty.child.kill();
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = pty.child.kill();
+                    let _ = pty.child.try_wait()?;
+                }
             }
             #[cfg(all(windows, feature = "winpty"))]
             SessionChild::Winpty(pty) => {
