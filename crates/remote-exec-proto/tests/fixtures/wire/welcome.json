@@ -1,0 +1,8 @@
+{
+  "protocol_version": 2,
+  "daemon_id": "daemon-a",
+  "instance_id": "00112233445566778899aabbccddeeff",
+  "capabilities": ["exec", "pty"],
+  "max_sessions": 64,
+  "max_forward_streams": 128
+}

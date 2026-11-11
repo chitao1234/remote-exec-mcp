@@ -6,6 +6,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+mod wire;
+
 const RUST_OUT: &str = "crates/remote-exec-proto/src/generated/contract.rs";
 const CPP_OUT: &str = "crates/remote-exec-daemon-cpp/include/generated/contract.h";
 
@@ -97,7 +99,8 @@ fn main() -> Result<()> {
 
     let ok_rust = emit(&root, RUST_OUT, &rust, check)?;
     let ok_cpp = emit(&root, CPP_OUT, &cpp, check)?;
-    if !ok_rust || !ok_cpp {
+    let ok_wire = wire::generate(&root, check)?;
+    if !ok_rust || !ok_cpp || !ok_wire {
         bail!("generated contract is out of date; run `cargo run -p xtask -- gen`");
     }
     if check {
@@ -378,7 +381,7 @@ fn render_cpp(contract: &Contract) -> String {
     out
 }
 
-fn format_with(
+pub(crate) fn format_with(
     root: &Path,
     file_name: &str,
     program: &str,
@@ -402,7 +405,7 @@ fn format_with(
     Ok(formatted)
 }
 
-fn emit(root: &Path, relative: &str, content: &str, check: bool) -> Result<bool> {
+pub(crate) fn emit(root: &Path, relative: &str, content: &str, check: bool) -> Result<bool> {
     let path = root.join(relative);
     if check {
         let existing = fs::read_to_string(&path).unwrap_or_default();

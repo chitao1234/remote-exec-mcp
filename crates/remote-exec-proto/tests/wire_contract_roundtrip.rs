@@ -1,0 +1,39 @@
+use remote_exec_proto::wire_contract::{
+    Error, ExecExit, ExecOutputChunk, Hello, InstanceId, ObjectId, TargetId, Warning, Welcome,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+fn roundtrip<T: DeserializeOwned + Serialize>(fixture: &str) {
+    let expected: Value = serde_json::from_str(fixture).expect("fixture is valid json");
+    let value: T = serde_json::from_str(fixture).expect("fixture decodes");
+    let actual = serde_json::to_value(&value).expect("value encodes");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn pilot_messages_round_trip() {
+    roundtrip::<Error>(include_str!("fixtures/wire/error.json"));
+    roundtrip::<Hello>(include_str!("fixtures/wire/hello.json"));
+    roundtrip::<Welcome>(include_str!("fixtures/wire/welcome.json"));
+    roundtrip::<ExecOutputChunk>(include_str!("fixtures/wire/output_chunk.json"));
+    roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit.json"));
+    roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit_signalled.json"));
+    roundtrip::<Warning>(include_str!("fixtures/wire/warning.json"));
+    roundtrip::<Warning>(include_str!("fixtures/wire/warning_detail.json"));
+}
+
+#[test]
+fn ids_use_lowercase_hex() {
+    let text = "\"00112233445566778899aabbccddeeff\"";
+    let target: TargetId = serde_json::from_str(text).unwrap();
+    let instance: InstanceId = serde_json::from_str(text).unwrap();
+    let object: ObjectId = serde_json::from_str(text).unwrap();
+    assert_eq!(serde_json::to_string(&target).unwrap(), text);
+    assert_eq!(serde_json::to_string(&instance).unwrap(), text);
+    assert_eq!(serde_json::to_string(&object).unwrap(), text);
+    assert_eq!(target.0[0], 0x00);
+    assert_eq!(target.0[15], 0xff);
+    assert!(serde_json::from_str::<TargetId>("\"0011\"").is_err());
+    assert!(serde_json::from_str::<TargetId>("\"00112233445566778899AABBCCDDEEFF\"").is_err());
+}

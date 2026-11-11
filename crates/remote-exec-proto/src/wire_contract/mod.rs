@@ -5,7 +5,103 @@
 //! integers, `bool`, `Vec<T>`, `Option<T>`, and named types from this module.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+mod hex_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        decode(&text).map_err(serde::de::Error::custom)
+    }
+
+    fn encode(bytes: &[u8; 16]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut text = String::with_capacity(32);
+        for byte in bytes {
+            text.push(DIGITS[(byte >> 4) as usize] as char);
+            text.push(DIGITS[(byte & 0x0f) as usize] as char);
+        }
+        text
+    }
+
+    fn decode(text: &str) -> Result<[u8; 16], String> {
+        if text.len() != 32 {
+            return Err("identifier must be 32 hex characters".to_string());
+        }
+        let mut bytes = [0u8; 16];
+        let raw = text.as_bytes();
+        for index in 0..16 {
+            let high = digit(raw[index * 2])?;
+            let low = digit(raw[index * 2 + 1])?;
+            bytes[index] = (high << 4) | low;
+        }
+        Ok(bytes)
+    }
+
+    fn digit(value: u8) -> Result<u8, String> {
+        match value {
+            b'0'..=b'9' => Ok(value - b'0'),
+            b'a'..=b'f' => Ok(10 + value - b'a'),
+            _ => Err("identifier must use lowercase hex".to_string()),
+        }
+    }
+}
+
+/// A target identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
+#[schemars(with = "String")]
+pub struct TargetId(pub [u8; 16]);
+
+impl Serialize for TargetId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        hex_id::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TargetId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        hex_id::deserialize(deserializer).map(Self)
+    }
+}
+
+/// A per-process daemon instance identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
+#[schemars(with = "String")]
+pub struct InstanceId(pub [u8; 16]);
+
+impl Serialize for InstanceId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        hex_id::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InstanceId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        hex_id::deserialize(deserializer).map(Self)
+    }
+}
+
+/// An opaque session or forward identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
+#[schemars(with = "String")]
+pub struct ObjectId(pub [u8; 16]);
+
+impl Serialize for ObjectId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        hex_id::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        hex_id::deserialize(deserializer).map(Self)
+    }
+}
 
 /// A protocol error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -39,7 +135,7 @@ pub struct Welcome {
     /// Stable daemon identifier.
     pub daemon_id: String,
     /// Per-process instance identifier.
-    pub instance_id: String,
+    pub instance_id: InstanceId,
     /// Capability names the daemon supports.
     pub capabilities: Vec<String>,
     /// Maximum concurrent sessions on this daemon.
@@ -76,6 +172,7 @@ pub struct ExecExit {
     /// Exit code, or 0 when the process was signalled.
     pub code: i32,
     /// Signal number when the process was signalled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     /// Wall-clock duration in milliseconds.
     pub wall_time_ms: u64,
@@ -89,5 +186,6 @@ pub struct Warning {
     /// Human-readable message.
     pub message: String,
     /// Optional detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

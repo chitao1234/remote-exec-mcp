@@ -1,0 +1,6 @@
+{
+  "kind": "invalid_input",
+  "code": "bad_request",
+  "message": "nope",
+  "retryable": false
+}
