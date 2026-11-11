@@ -6,7 +6,8 @@ use std::time::Duration;
 use remote_exec_proto::public::{ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::public::{ForwardPortProtocol, ForwardPortsInput};
 use support::cpp_daemon::{
-    CppDaemonBrokerFixture, CrashableCppDaemonBrokerFixture, wait_for_forward_ready,
+    CPP_MUX_TARGET_A, CPP_MUX_TARGET_B, CppDaemonBrokerFixture, CppMuxPairBrokerFixture,
+    CrashableCppDaemonBrokerFixture, wait_for_forward_ready,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -441,6 +442,174 @@ async fn cpp_forward_ports_reconnect_after_connect_tunnel_drop() {
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+}
+
+#[tokio::test]
+async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match echo_listener.accept().await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut total = 0usize;
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = match stream.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => return,
+                    };
+                    total += read;
+                    if stream.write_all(&buf[..read]).await.is_err() {
+                        return;
+                    }
+                }
+                let summary = format!("bye:{total}");
+                let _ = stream.write_all(summary.as_bytes()).await;
+            });
+        }
+    });
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    assert_eq!(opened["phase"], "ready");
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+    assert_ne!(listen_endpoint, "127.0.0.1:0");
+
+    let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    stream.write_all(b"mux-hello").await.unwrap();
+    let mut echoed = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+        .await
+        .expect("mux tcp echo timed out")
+        .unwrap();
+    assert_eq!(&echoed, b"mux-hello");
+
+    stream.shutdown().await.unwrap();
+    let mut summary = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut summary))
+        .await
+        .expect("mux tcp half-close timed out")
+        .unwrap();
+    assert_eq!(summary, b"bye:9");
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+}
+
+#[tokio::test]
+async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+
+    let echo_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            let (read, peer) = match echo_socket.recv_from(&mut buf).await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            if echo_socket.send_to(&buf[..read], peer).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Udp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let forward_id = open.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let client_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_a
+        .send_to(b"mux-udp-a", &listen_endpoint)
+        .await
+        .unwrap();
+    client_b
+        .send_to(b"mux-udp-b", &listen_endpoint)
+        .await
+        .unwrap();
+
+    let mut buf = [0u8; 1024];
+    let read_a = tokio::time::timeout(Duration::from_secs(5), client_a.recv(&mut buf))
+        .await
+        .expect("client a should receive mux udp reply")
+        .unwrap();
+    assert_eq!(&buf[..read_a], b"mux-udp-a");
+    let read_b = tokio::time::timeout(Duration::from_secs(5), client_b.recv(&mut buf))
+        .await
+        .expect("client b should receive mux udp reply")
+        .unwrap();
+    assert_eq!(&buf[..read_b], b"mux-udp-b");
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+}
+
+#[tokio::test]
+async fn cpp_mux_tcp_forward_reports_bind_conflict() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            occupied_addr.to_string(),
+            "127.0.0.1:9".to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(open.is_error, "expected occupied port failure");
+    assert!(
+        open.text_output.contains("opening tcp listener")
+            || open.text_output.contains("port_bind_failed"),
+        "unexpected bind conflict error: {}",
+        open.text_output
+    );
 }
 
 #[tokio::test]

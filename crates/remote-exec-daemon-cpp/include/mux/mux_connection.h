@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -39,6 +40,11 @@ public:
     // the peer window and socket allow.
     bool send_stream(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
     void reset_stream(std::uint32_t stream_id);
+
+    // Allocates a locally initiated stream and flushes its SYN.
+    bool open_stream(std::uint32_t* stream_id);
+    // Bytes queued for the stream that have not reached the peer window yet.
+    std::size_t queued_stream_bytes(std::uint32_t stream_id) const;
 
     MuxConnection(const MuxConnection&) = delete;
     MuxConnection& operator=(const MuxConnection&) = delete;

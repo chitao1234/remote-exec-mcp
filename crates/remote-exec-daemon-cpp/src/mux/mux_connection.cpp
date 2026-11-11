@@ -72,6 +72,14 @@ void MuxConnection::start(const std::string& initial_input) {
             self->reset_stream(stream_id);
         }
     };
+    options.open_stream = [weak](std::uint32_t* stream_id) {
+        std::shared_ptr<MuxConnection> self = weak.lock();
+        return self ? self->open_stream(stream_id) : false;
+    };
+    options.queued_bytes = [weak](std::uint32_t stream_id) {
+        std::shared_ptr<MuxConnection> self = weak.lock();
+        return self ? self->queued_stream_bytes(stream_id) : static_cast<std::size_t>(0U);
+    };
     options.hello = [weak](const std::string& broker_id) {
         std::shared_ptr<MuxConnection> self = weak.lock();
         if (self && self->service_ != nullptr) {
@@ -424,4 +432,23 @@ void MuxConnection::reset_stream(std::uint32_t stream_id) {
     pending_.erase(stream_id);
     core_.reset_stream(stream_id);
     flush();
+}
+
+bool MuxConnection::open_stream(std::uint32_t* stream_id) {
+    if (closed_ || stream_id == nullptr) {
+        return false;
+    }
+    if (!core_.open_stream(stream_id)) {
+        return false;
+    }
+    flush();
+    return !closed_;
+}
+
+std::size_t MuxConnection::queued_stream_bytes(std::uint32_t stream_id) const {
+    const std::map<std::uint32_t, Outbound>::const_iterator it = pending_.find(stream_id);
+    if (it == pending_.end()) {
+        return 0U;
+    }
+    return it->second.data.size() - it->second.offset;
 }

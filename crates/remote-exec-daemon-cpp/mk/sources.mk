@@ -165,6 +165,7 @@ MUX_CORE_SRCS = \
 MUX_SRCS = \
 	$(MUX_CORE_SRCS) \
 	$(SOURCE_PREFIX)src/mux/mux_connection.cpp \
+	$(SOURCE_PREFIX)src/mux/mux_forward.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_session.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_service.cpp
 

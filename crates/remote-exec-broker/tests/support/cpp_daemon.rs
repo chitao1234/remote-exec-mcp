@@ -14,6 +14,8 @@ use super::tunnel_drop_proxy::{TunnelDropProxy, TunnelDropProxyOptions};
 use super::certs::TestCerts;
 
 pub const CPP_TARGET: &str = "builder-cpp";
+pub const CPP_MUX_TARGET_A: &str = "builder-cpp-a";
+pub const CPP_MUX_TARGET_B: &str = "builder-cpp-b";
 
 const CPP_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const CPP_READY_POLL: Duration = Duration::from_millis(50);
@@ -283,6 +285,140 @@ impl Drop for CppDaemonBrokerFixture {
     fn drop(&mut self) {
         self.proxy.stop();
         let _ = self.daemon.start_kill();
+    }
+}
+
+/// Two real C++ daemons behind one broker with yamux links enabled, so a
+/// forward can use listener-mode mux forwarding on both sides.
+pub struct CppMuxPairBrokerFixture {
+    _tempdir: TempDir,
+    pub client: RemoteExecClient,
+    proxies: Vec<TunnelDropProxy>,
+    daemons: Vec<tokio::process::Child>,
+    workdirs: Vec<PathBuf>,
+}
+
+impl CppMuxPairBrokerFixture {
+    pub async fn spawn() -> Option<Self> {
+        let daemon_binary = match cpp_daemon_binary() {
+            Some(path) => path,
+            None => {
+                warn_missing_cpp_daemon_executable();
+                return None;
+            }
+        };
+        remote_exec_broker::install_crypto_provider().unwrap();
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let daemon_binary = stage_cpp_daemon_binary(&daemon_binary, tempdir.path());
+        let mut proxies = Vec::new();
+        let mut daemons = Vec::new();
+        let mut workdirs = Vec::new();
+        let mut target_configs = Vec::new();
+
+        for target in [CPP_MUX_TARGET_A, CPP_MUX_TARGET_B] {
+            let daemon_config = tempdir.path().join(format!("daemon-{target}.ini"));
+            let daemon_workdir = tempdir.path().join(format!("daemon-workdir-{target}"));
+            std::fs::create_dir_all(&daemon_workdir).unwrap();
+            workdirs.push(daemon_workdir.clone());
+            let daemon_bound_addr_file = tempdir.path().join(format!("daemon-{target}.addr"));
+            let daemon_config_body = format!(
+                "target = {target}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\n",
+                cpp_config_path(&daemon_workdir),
+                cpp_config_path(&daemon_bound_addr_file),
+            );
+            let (daemon, backend_addr) = spawn_cpp_daemon_with_bound_addr(
+                &daemon_binary,
+                &daemon_config,
+                &daemon_bound_addr_file,
+                daemon_config_body,
+                true,
+            )
+            .await;
+            daemons.push(daemon);
+            let proxy = TunnelDropProxy::spawn(
+                backend_addr,
+                TunnelDropProxyOptions {
+                    raw_stream: true,
+                    rewrite_plain_requests: false,
+                    panic_context: "C++ mux pair tunnel-drop proxy",
+                },
+            )
+            .await;
+            target_configs.push(format!(
+                "[targets.{target}]\nbase_url = \"http://{}\"\nallow_insecure_http = true\nmux = true\nexpected_daemon_name = \"{target}\"",
+                proxy.listen_addr
+            ));
+            proxies.push(proxy);
+        }
+
+        let broker_config = tempdir.path().join("broker.toml");
+        std::fs::write(&broker_config, target_configs.join("\n\n") + "\n").unwrap();
+        let client = RemoteExecClient::connect(Connection::Config {
+            config_path: broker_config,
+        })
+        .await
+        .unwrap();
+
+        Some(Self {
+            _tempdir: tempdir,
+            client,
+            proxies,
+            daemons,
+            workdirs,
+        })
+    }
+
+    pub fn workdir(&self, index: usize) -> &Path {
+        &self.workdirs[index]
+    }
+
+    pub async fn open_forward(
+        &self,
+        listen_side: &str,
+        connect_side: &str,
+        listen_endpoint: String,
+        connect_endpoint: String,
+        protocol: ForwardPortProtocol,
+    ) -> ToolResponse {
+        self.client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::Open {
+                    listen_side: listen_side.to_string(),
+                    connect_side: connect_side.to_string(),
+                    forwards: vec![remote_exec_proto::public::ForwardPortSpec {
+                        listen_endpoint,
+                        connect_endpoint,
+                        protocol,
+                    }],
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    pub async fn close_forward(&self, forward_id: String) -> ToolResponse {
+        self.client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::Close {
+                    forward_ids: vec![forward_id.into()],
+                },
+            )
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for CppMuxPairBrokerFixture {
+    fn drop(&mut self) {
+        for proxy in &mut self.proxies {
+            proxy.stop();
+        }
+        for daemon in &mut self.daemons {
+            let _ = daemon.start_kill();
+        }
     }
 }
 

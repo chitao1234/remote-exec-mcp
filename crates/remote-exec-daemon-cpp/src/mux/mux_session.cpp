@@ -11,7 +11,9 @@
 #include "core/json_value.h"
 #include "core/logging.h"
 #include "exec/exec_service.h"
+#include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/mux_forward.h"
 #include "platform/platform.h"
 #include "rpc/reactor_router.h"
 
@@ -137,15 +139,39 @@ bool route_for_request(
 
 MuxSession::Options::Options()
     : config(nullptr), metadata(nullptr), router(nullptr), exec(nullptr), pool(nullptr),
-      loop(nullptr), connection_id(0U), send(), reset(), hello(), close() {
+      loop(nullptr), connection_id(0U), send(), reset(), open_stream(), queued_bytes(), hello(),
+      close() {
 }
 
 MuxSession::MuxSession(const Options& options)
     : options_(options), closed_(false), control_stream_seen_(false), hello_complete_(false),
-      control_stream_id_(0U), control_input_(), broker_id_(), streams_() {
+      control_stream_id_(0U), control_input_(), broker_id_(), streams_(), raw_streams_(),
+      forward_() {
+    MuxForwardManager::Options forward_options;
+    forward_options.limits =
+        options_.config != nullptr ? &options_.config->port_forward_limits : nullptr;
+    forward_options.loop = options_.loop;
+    forward_options.pool = options_.pool;
+    forward_options.open_stream = options_.open_stream;
+    forward_options.queued_bytes = options_.queued_bytes;
+    forward_options.send =
+        [this](std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish) {
+            send_raw(stream_id, bytes, finish);
+        };
+    forward_options.reset = [this](std::uint32_t stream_id) {
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
+    };
+    forward_options.mark_raw = [this](std::uint32_t stream_id) { mark_raw_stream(stream_id); };
+    forward_options.forget_raw = [this](std::uint32_t stream_id) { forget_raw_stream(stream_id); };
+    forward_.reset(new MuxForwardManager(forward_options));
 }
 
 MuxSession::~MuxSession() {
+    if (forward_) {
+        forward_->close();
+    }
 }
 
 void MuxSession::on_stream_opened(std::uint32_t stream_id) {
@@ -182,6 +208,13 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         return;
     }
 
+    if (is_raw_stream(stream_id)) {
+        if (forward_) {
+            forward_->on_stream_data(stream_id, data);
+        }
+        return;
+    }
+
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
     if (it == streams_.end()) {
         it = streams_.insert(std::make_pair(stream_id, StreamState())).first;
@@ -214,6 +247,13 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         request_close();
         return;
     }
+    if (is_raw_stream(stream_id)) {
+        raw_streams_.erase(stream_id);
+        if (forward_) {
+            forward_->on_stream_closed(stream_id);
+        }
+        return;
+    }
     // A request stream may half-close after writing its request; the response is
     // still sent on the same stream.
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
@@ -237,11 +277,21 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
         request_close();
         return;
     }
+    if (is_raw_stream(stream_id)) {
+        raw_streams_.erase(stream_id);
+        if (forward_) {
+            forward_->on_stream_reset(stream_id);
+        }
+        return;
+    }
     streams_.erase(stream_id);
 }
 
 void MuxSession::on_connection_closed() {
     closed_ = true;
+    if (forward_) {
+        forward_->close();
+    }
 }
 
 bool MuxSession::closed() const {
@@ -361,6 +411,12 @@ void MuxSession::handle_control_message(
         return;
     case MessageKind::Pong:
         return;
+    case MessageKind::ForwardRegister:
+        handle_forward_register(body);
+        return;
+    case MessageKind::ForwardRemove:
+        handle_forward_remove(body);
+        return;
     case MessageKind::Error:
         log_message(LOG_WARN, "mux", "broker sent a control-stream error");
         return;
@@ -369,6 +425,77 @@ void MuxSession::handle_control_message(
         request_close();
         return;
     }
+}
+
+void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) {
+    remote_exec::wire::ForwardRegister registration;
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &registration, &decode_error)) {
+        send_error(
+            control_stream_id_,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid forward registration",
+            false
+        );
+        return;
+    }
+
+    std::string error;
+    std::string bound_endpoint;
+    bool registered = false;
+    if (forward_) {
+        registered = forward_->register_forward(registration, &error, &bound_endpoint);
+    } else {
+        error = "forwarding is unavailable";
+    }
+
+    remote_exec::wire::ForwardRegisterAck ack;
+    ack.forward_id = registration.forward_id;
+    if (registered && !bound_endpoint.empty()) {
+        ack.listen_endpoint.has = true;
+        ack.listen_endpoint.value = bound_endpoint;
+    }
+    if (!registered) {
+        ack.error.has = true;
+        ack.error.value.kind = "internal";
+        ack.error.value.code = "port_bind_failed";
+        ack.error.value.message = error.empty() ? "forward registration failed" : error;
+        ack.error.value.retryable = false;
+    }
+    send_control(
+        remote_exec::contract::MessageKind::ForwardRegisterAck,
+        string_to_bytes(remote_exec::wire::encode(ack).dump()),
+        false
+    );
+}
+
+void MuxSession::handle_forward_remove(const std::vector<std::uint8_t>& body) {
+    remote_exec::wire::ForwardRemove removal;
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &removal, &decode_error)) {
+        send_error(
+            control_stream_id_,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid forward removal",
+            false
+        );
+        return;
+    }
+    if (forward_) {
+        forward_->remove_forward(removal.forward_id);
+    }
+
+    remote_exec::wire::ForwardRemoveAck ack;
+    ack.forward_id = removal.forward_id;
+    send_control(
+        remote_exec::contract::MessageKind::ForwardRemoveAck,
+        string_to_bytes(remote_exec::wire::encode(ack).dump()),
+        false
+    );
 }
 
 void MuxSession::process_request_stream(std::uint32_t stream_id) {
@@ -398,9 +525,59 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
         return;
     }
 
+    if (kind == remote_exec::contract::MessageKind::ForwardDial) {
+        stream.input.erase(
+            stream.input.begin(),
+            stream.input.begin() + static_cast<std::ptrdiff_t>(consumed)
+        );
+        const std::vector<std::uint8_t> leftover = stream.input;
+        streams_.erase(it);
+
+        remote_exec::wire::ForwardDial dial;
+        const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+        std::string decode_error;
+        if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &dial, &decode_error)
+            || !forward_) {
+            if (options_.reset) {
+                options_.reset(stream_id);
+            }
+            return;
+        }
+
+        mark_raw_stream(stream_id);
+        forward_->on_dial(stream_id, dial);
+        if (!leftover.empty()) {
+            forward_->on_stream_data(stream_id, leftover);
+        }
+        return;
+    }
+
     stream.handled = true;
     stream.input.clear();
     dispatch_request(stream_id, kind, body);
+}
+
+bool MuxSession::is_raw_stream(std::uint32_t stream_id) const {
+    return raw_streams_.find(stream_id) != raw_streams_.end();
+}
+
+void MuxSession::mark_raw_stream(std::uint32_t stream_id) {
+    raw_streams_.insert(stream_id);
+}
+
+void MuxSession::forget_raw_stream(std::uint32_t stream_id) {
+    raw_streams_.erase(stream_id);
+}
+
+void MuxSession::send_raw(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& bytes,
+    bool finish
+) {
+    if (closed_ || !options_.send) {
+        return;
+    }
+    options_.send(stream_id, bytes, finish);
 }
 
 void MuxSession::dispatch_request(
@@ -670,6 +847,7 @@ std::string MuxSession::welcome_body() const {
     std::vector<std::string> capabilities;
     capabilities.push_back("mux");
     capabilities.push_back("file");
+    capabilities.push_back("forward");
     if (config.allow_exec) {
         capabilities.push_back("exec");
     }

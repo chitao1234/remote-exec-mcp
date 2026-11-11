@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,7 @@
 class BlockingPool;
 class EventLoop;
 class ExecService;
+class MuxForwardManager;
 class ReactorRouter;
 
 // One listener-side yamux session. The first inbound stream carries the
@@ -35,6 +38,8 @@ public:
         std::uint64_t connection_id;
         std::function<void(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
         std::function<void(std::uint32_t)> reset;
+        std::function<bool(std::uint32_t*)> open_stream;
+        std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::function<void(const std::string&)> hello;
         std::function<void()> close;
     };
@@ -66,7 +71,13 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
+    void handle_forward_register(const std::vector<std::uint8_t>& body);
+    void handle_forward_remove(const std::vector<std::uint8_t>& body);
     void process_request_stream(std::uint32_t stream_id);
+    bool is_raw_stream(std::uint32_t stream_id) const;
+    void mark_raw_stream(std::uint32_t stream_id);
+    void forget_raw_stream(std::uint32_t stream_id);
+    void send_raw(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
     void dispatch_request(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -119,4 +130,6 @@ private:
     std::vector<std::uint8_t> control_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
+    std::set<std::uint32_t> raw_streams_;
+    std::shared_ptr<MuxForwardManager> forward_;
 };
