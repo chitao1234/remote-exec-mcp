@@ -1,0 +1,521 @@
+//! Agent-facing transcript store on the local endpoint.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptConfig {
+    pub dir: PathBuf,
+    pub per_session_bytes: u64,
+    pub max_entries: usize,
+    pub total_bytes: u64,
+    pub ttl: Duration,
+}
+
+impl TranscriptConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_entries > 0,
+            "exec_output.max_entries must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.per_session_bytes > 0,
+            "exec_output.per_session_bytes must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.total_bytes > 0,
+            "exec_output.total_bytes must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.per_session_bytes * self.max_entries as u64 <= self.total_bytes,
+            "exec_output.per_session_bytes * max_entries must not exceed total_bytes"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptGap {
+    pub from_offset: u64,
+    pub to_offset: u64,
+    pub reason: TranscriptGapReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptGapReason {
+    TranscriptTrim,
+    ReplayOverflow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptOpenResult {
+    pub path: PathBuf,
+    pub received_offset: u64,
+    pub total_bytes: u64,
+    pub earliest_offset: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    id: String,
+    path: PathBuf,
+    total_bytes: u64,
+    earliest_offset: u64,
+    delivered_offset: u64,
+    status: String,
+    created_at_ms: u64,
+    last_touched_ms: u64,
+    gaps: Vec<TranscriptGap>,
+}
+
+pub struct TranscriptStore {
+    config: TranscriptConfig,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl TranscriptStore {
+    pub async fn open(config: TranscriptConfig) -> std::io::Result<Self> {
+        config
+            .validate()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        tokio::fs::create_dir_all(&config.dir).await?;
+        let store = Self {
+            config,
+            entries: Mutex::new(HashMap::new()),
+        };
+        store.load_existing().await?;
+        store.cleanup_expired().await?;
+        Ok(store)
+    }
+
+    pub fn config(&self) -> &TranscriptConfig {
+        &self.config
+    }
+
+    pub async fn open_session(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> std::io::Result<TranscriptOpenResult> {
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries.get_mut(id) {
+            entry.last_touched_ms = now_ms();
+            entry.status = status.to_string();
+            let result = open_result(entry);
+            drop(entries);
+            self.persist(id).await?;
+            return Ok(result);
+        }
+        let path = self.config.dir.join(format!("session-{id}.log"));
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        let total_bytes = file.metadata().await?.len();
+        let now = now_ms();
+        let entry = Entry {
+            id: id.to_string(),
+            path,
+            total_bytes,
+            earliest_offset: 0,
+            delivered_offset: 0,
+            status: status.to_string(),
+            created_at_ms: now,
+            last_touched_ms: now,
+            gaps: Vec::new(),
+        };
+        let result = open_result(&entry);
+        entries.insert(id.to_string(), entry);
+        drop(entries);
+        self.persist(id).await?;
+        Ok(result)
+    }
+
+    pub async fn append(&self, id: &str, from_offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        let mut entries = self.entries.lock().await;
+        let entry = entries.entry(id.to_string()).or_insert_with(|| Entry {
+            id: id.to_string(),
+            path: self.config.dir.join(format!("session-{id}.log")),
+            total_bytes: 0,
+            earliest_offset: 0,
+            delivered_offset: 0,
+            status: "running".to_string(),
+            created_at_ms: now_ms(),
+            last_touched_ms: now_ms(),
+            gaps: Vec::new(),
+        });
+        entry.last_touched_ms = now_ms();
+        if from_offset > entry.total_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "transcript append starts past the current end",
+            ));
+        }
+        let skip = (entry.total_bytes - from_offset).min(bytes.len() as u64) as usize;
+        if skip < bytes.len() {
+            let mut file = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&entry.path)
+                .await?;
+            file.write_all(&bytes[skip..]).await?;
+            entry.total_bytes += (bytes.len() - skip) as u64;
+        }
+        self.enforce_session_cap(entry).await?;
+        drop(entries);
+        self.enforce_total_cap().await?;
+        self.persist(id).await?;
+        Ok(())
+    }
+
+    pub async fn trim_to(&self, id: &str, through_offset: u64) -> std::io::Result<()> {
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries.get_mut(id) {
+            entry.delivered_offset = entry.delivered_offset.max(through_offset);
+            entry.last_touched_ms = now_ms();
+        }
+        drop(entries);
+        self.persist(id).await
+    }
+
+    pub async fn read(
+        &self,
+        id: &str,
+        from_offset: u64,
+        max_bytes: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        let entries = self.entries.lock().await;
+        let entry = entries.get(id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
+        })?;
+        let from = from_offset
+            .max(entry.earliest_offset)
+            .min(entry.total_bytes);
+        let available = (entry.total_bytes - from).min(max_bytes as u64) as usize;
+        let mut file = tokio::fs::File::open(&entry.path).await?;
+        file.seek(std::io::SeekFrom::Start(from - entry.earliest_offset))
+            .await?;
+        let mut buffer = vec![0u8; available];
+        file.read_exact(&mut buffer).await?;
+        Ok(buffer)
+    }
+
+    pub async fn close(&self, id: &str, status: &str) -> std::io::Result<()> {
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries.get_mut(id) {
+            entry.status = status.to_string();
+            entry.last_touched_ms = now_ms();
+        }
+        drop(entries);
+        self.persist(id).await
+    }
+
+    pub async fn entries(&self) -> Vec<TranscriptOpenResult> {
+        self.entries
+            .lock()
+            .await
+            .values()
+            .map(open_result)
+            .collect()
+    }
+
+    async fn enforce_session_cap(&self, entry: &mut Entry) -> std::io::Result<()> {
+        if entry.total_bytes - entry.earliest_offset <= self.config.per_session_bytes {
+            return Ok(());
+        }
+        let hard_target = entry.total_bytes - self.config.per_session_bytes;
+        let routine_target = hard_target.min(entry.delivered_offset);
+        let mut target = self.aligned_offset(entry, routine_target).await?;
+        let mut reason = TranscriptGapReason::TranscriptTrim;
+        if target <= entry.earliest_offset {
+            target = self.aligned_offset(entry, hard_target).await?;
+            reason = TranscriptGapReason::TranscriptTrim;
+        }
+        if target > entry.earliest_offset {
+            self.trim_entry(entry, target).await?;
+            entry.gaps.push(TranscriptGap {
+                from_offset: entry.earliest_offset,
+                to_offset: target,
+                reason,
+            });
+            entry.earliest_offset = target;
+        }
+        Ok(())
+    }
+
+    async fn aligned_offset(&self, entry: &Entry, offset: u64) -> std::io::Result<u64> {
+        let offset = offset.min(entry.total_bytes);
+        if offset <= entry.earliest_offset {
+            return Ok(entry.earliest_offset);
+        }
+        let physical = offset - entry.earliest_offset;
+        let start = physical.saturating_sub(3);
+        let len = (physical - start + 1) as usize;
+        let mut file = tokio::fs::File::open(&entry.path).await?;
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut buffer = vec![0u8; len];
+        file.read_exact(&mut buffer).await?;
+        for back in 0..=3u64 {
+            let candidate = offset - back;
+            if candidate <= entry.earliest_offset {
+                break;
+            }
+            let index = (candidate - entry.earliest_offset - start) as usize;
+            if index >= buffer.len() || buffer[index] & 0xC0 != 0x80 {
+                return Ok(candidate);
+            }
+        }
+        Ok(entry.earliest_offset)
+    }
+
+    async fn trim_entry(&self, entry: &Entry, from_offset: u64) -> std::io::Result<()> {
+        let temp_path = entry.path.with_extension("log.tmp");
+        let mut source = tokio::fs::File::open(&entry.path).await?;
+        source
+            .seek(std::io::SeekFrom::Start(
+                from_offset - entry.earliest_offset,
+            ))
+            .await?;
+        let mut temp = tokio::fs::File::create(&temp_path).await?;
+        let mut remaining = entry.total_bytes - from_offset;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let chunk = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..chunk]).await?;
+            temp.write_all(&buffer[..chunk]).await?;
+            remaining -= chunk as u64;
+        }
+        temp.flush().await?;
+        temp.sync_all().await?;
+        drop(temp);
+        tokio::fs::rename(&temp_path, &entry.path).await?;
+        Ok(())
+    }
+
+    async fn enforce_total_cap(&self) -> std::io::Result<()> {
+        loop {
+            let mut entries = self.entries.lock().await;
+            let total: u64 = entries.values().map(|entry| entry.total_bytes).sum();
+            if total <= self.config.total_bytes {
+                return Ok(());
+            }
+            let victim = entries
+                .values()
+                .filter(|entry| entry.status != "running")
+                .min_by_key(|entry| entry.last_touched_ms)
+                .map(|entry| entry.id.clone())
+                .or_else(|| {
+                    entries
+                        .values()
+                        .min_by_key(|entry| entry.last_touched_ms)
+                        .map(|entry| entry.id.clone())
+                });
+            let Some(victim) = victim else {
+                return Ok(());
+            };
+            let finished = entries
+                .get(&victim)
+                .is_some_and(|entry| entry.status != "running");
+            if finished {
+                if let Some(entry) = entries.remove(&victim) {
+                    let _ = tokio::fs::remove_file(&entry.path).await;
+                    let _ = tokio::fs::remove_file(metadata_path(&self.config.dir, &victim)).await;
+                }
+                continue;
+            }
+            if let Some(entry) = entries.get_mut(&victim) {
+                let target = self
+                    .aligned_offset(entry, entry.earliest_offset + 1)
+                    .await?;
+                if target <= entry.earliest_offset {
+                    return Ok(());
+                }
+                self.trim_entry(entry, target).await?;
+                entry.gaps.push(TranscriptGap {
+                    from_offset: entry.earliest_offset,
+                    to_offset: target,
+                    reason: TranscriptGapReason::TranscriptTrim,
+                });
+                entry.earliest_offset = target;
+            }
+        }
+    }
+
+    async fn cleanup_expired(&self) -> std::io::Result<()> {
+        let ttl_ms = self.config.ttl.as_millis() as u64;
+        let now = now_ms();
+        let mut entries = self.entries.lock().await;
+        let expired: Vec<String> = entries
+            .values()
+            .filter(|entry| {
+                entry.status != "running" && now.saturating_sub(entry.last_touched_ms) > ttl_ms
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        for id in expired {
+            if let Some(entry) = entries.remove(&id) {
+                let _ = tokio::fs::remove_file(&entry.path).await;
+                let _ = tokio::fs::remove_file(metadata_path(&self.config.dir, &id)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_existing(&self) -> std::io::Result<()> {
+        let mut dir = match tokio::fs::read_dir(&self.config.dir).await {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut entries = self.entries.lock().await;
+        while let Some(entry) = dir.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = tokio::fs::read(&path).await?;
+            if let Ok(loaded) = serde_json::from_slice::<Entry>(&bytes) {
+                entries.insert(loaded.id.clone(), loaded);
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist(&self, id: &str) -> std::io::Result<()> {
+        let entries = self.entries.lock().await;
+        if let Some(entry) = entries.get(id) {
+            self.persist_entry(entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_entry(&self, entry: &Entry) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+        tokio::fs::write(metadata_path(&self.config.dir, &entry.id), bytes).await
+    }
+}
+
+fn open_result(entry: &Entry) -> TranscriptOpenResult {
+    TranscriptOpenResult {
+        path: entry.path.clone(),
+        received_offset: entry.total_bytes,
+        total_bytes: entry.total_bytes,
+        earliest_offset: entry.earliest_offset,
+        status: entry.status.clone(),
+    }
+}
+
+fn metadata_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("session-{id}.json"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore};
+    use std::time::Duration;
+
+    fn config(root: &std::path::Path) -> TranscriptConfig {
+        TranscriptConfig {
+            dir: root.to_path_buf(),
+            per_session_bytes: 32,
+            max_entries: 2,
+            total_bytes: 64,
+            ttl: Duration::from_secs(3600),
+        }
+    }
+
+    #[tokio::test]
+    async fn append_and_read_absolute_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("s1", "running").await.unwrap();
+        store.append("s1", 0, b"hello").await.unwrap();
+        store.append("s1", 5, b" world").await.unwrap();
+        let entries = store.entries().await;
+        assert_eq!(entries[0].total_bytes, 11);
+        assert_eq!(store.read("s1", 6, 16).await.unwrap(), b"world");
+        assert_eq!(opened.path.file_name().unwrap(), "session-s1.log");
+    }
+
+    #[tokio::test]
+    async fn duplicate_append_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("s1", "running").await.unwrap();
+        store.append("s1", 0, b"hello").await.unwrap();
+        store.append("s1", 3, b"lo world").await.unwrap();
+        assert_eq!(store.read("s1", 0, 64).await.unwrap(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn per_session_trim_records_gap_and_keeps_utf8_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("s1", "running").await.unwrap();
+        store
+            .append("s1", 0, "aé".repeat(20).as_bytes())
+            .await
+            .unwrap();
+        let entries = store.entries().await;
+        assert!(entries[0].earliest_offset > 0);
+        let bytes = store.read("s1", 0, 128).await.unwrap();
+        assert!(std::str::from_utf8(&bytes).is_ok());
+        assert!(store.entries().await[0].total_bytes - entries[0].earliest_offset <= 32);
+    }
+
+    #[tokio::test]
+    async fn total_cap_evicts_finished_entries_first() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("done", "exited").await.unwrap();
+        store.append("done", 0, &[b'x'; 32]).await.unwrap();
+        store.open_session("live", "running").await.unwrap();
+        store.append("live", 0, &[b'y'; 40]).await.unwrap();
+        let ids: Vec<String> = store
+            .entries()
+            .await
+            .into_iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(ids.iter().all(|id| !id.contains("done")));
+    }
+
+    #[tokio::test]
+    async fn metadata_reloads_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("s1", "running").await.unwrap();
+        store.append("s1", 0, b"hello").await.unwrap();
+        drop(store);
+        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert_eq!(reopened.entries().await[0].total_bytes, 5);
+    }
+
+    #[test]
+    fn gap_reason_uses_expected_wire_name() {
+        let json = serde_json::to_string(&TranscriptGapReason::TranscriptTrim).unwrap();
+        assert_eq!(json, "\"transcript_trim\"");
+    }
+}

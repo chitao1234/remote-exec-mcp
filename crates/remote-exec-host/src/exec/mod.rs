@@ -9,6 +9,7 @@ pub(crate) mod shell;
 pub mod store;
 mod timing;
 pub mod transcript;
+pub mod transcript_store;
 #[cfg(all(windows, feature = "winpty"))]
 mod winpty;
 
