@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod generated;
 pub mod path;
 pub mod port_forward;
 pub mod port_tunnel;
@@ -9,3 +10,4 @@ pub mod rpc;
 pub mod sandbox;
 pub mod transfer;
 mod wire;
+pub mod wire_contract;

@@ -44,6 +44,42 @@ pub enum FrameType {
 }
 
 impl FrameType {
+    pub const ALL: &[Self] = &[
+        Self::Error,
+        Self::Close,
+        Self::SessionOpen,
+        Self::SessionReady,
+        Self::SessionResume,
+        Self::SessionResumed,
+        Self::TunnelOpen,
+        Self::TunnelReady,
+        Self::TunnelClose,
+        Self::TcpListen,
+        Self::TcpListenOk,
+        Self::TcpAccept,
+        Self::TcpConnect,
+        Self::TcpConnectOk,
+        Self::TcpData,
+        Self::TcpEof,
+        Self::TunnelClosed,
+        Self::TunnelHeartbeat,
+        Self::TunnelHeartbeatAck,
+        Self::ForwardRecovering,
+        Self::ForwardRecovered,
+        Self::ForwardDrop,
+        Self::UdpBind,
+        Self::UdpBindOk,
+        Self::UdpDatagram,
+    ];
+
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_id(value: u8) -> Option<Self> {
+        Self::from_u8(value).ok()
+    }
+
     fn from_u8(value: u8) -> io::Result<Self> {
         match value {
             1 => Ok(Self::Error),

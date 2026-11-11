@@ -1,0 +1,450 @@
+# Protocol tables. Message types stay in Rust; this file covers the parts that
+# were previously hand-maintained in both Rust and C++.
+#
+# Run `cargo run -p xtask -- gen` after editing, and `gen --check` in CI.
+
+[protocol]
+version = 2
+
+[ids]
+target_id_bytes = 16
+instance_id_bytes = 16
+object_id_bytes = 16
+
+[limits]
+max_frame_meta_bytes = 16384
+max_frame_data_bytes = 262144
+default_tunnel_queue_bytes = 8388608
+transfer_data_frame_max_bytes = 65536
+transfer_control_frame_max_bytes = 65536
+max_reverse_registration_bytes = 16384
+default_transfer_max_archive_bytes = 536870912
+default_transfer_max_entry_bytes = 536870912
+max_preview_tokens = 250000
+replay_window_bytes = 16777216
+transcript_per_session_bytes = 16777216
+store_total_bytes = 1073741824
+
+[[error_kind]]
+name = "invalid_input"
+status = 400
+
+[[error_kind]]
+name = "not_found"
+status = 404
+
+[[error_kind]]
+name = "permission_denied"
+status = 403
+
+[[error_kind]]
+name = "conflict"
+status = 409
+
+[[error_kind]]
+name = "unavailable"
+status = 503
+
+[[error_kind]]
+name = "timeout"
+status = 408
+
+[[error_kind]]
+name = "resource_exhausted"
+status = 429
+
+[[error_kind]]
+name = "unsupported"
+status = 501
+
+[[error_kind]]
+name = "internal"
+status = 500
+
+[[error]]
+variant = "BadRequest"
+wire = "bad_request"
+kind = "invalid_input"
+
+[[error]]
+variant = "Unauthorized"
+wire = "unauthorized"
+kind = "permission_denied"
+
+[[error]]
+variant = "UnknownSession"
+wire = "unknown_session"
+kind = "not_found"
+
+[[error]]
+variant = "ExecSessionLockTimeout"
+wire = "exec_session_lock_timeout"
+kind = "timeout"
+retryable = true
+
+[[error]]
+variant = "NotFound"
+wire = "not_found"
+kind = "not_found"
+
+[[error]]
+variant = "UnknownEndpoint"
+wire = "unknown_endpoint"
+kind = "not_found"
+
+[[error]]
+variant = "InvalidPortTunnel"
+wire = "invalid_port_tunnel"
+kind = "invalid_input"
+
+[[error]]
+variant = "PortTunnelUnavailable"
+wire = "port_tunnel_unavailable"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "PortTunnelLimitExceeded"
+wire = "port_tunnel_limit_exceeded"
+kind = "resource_exhausted"
+retryable = true
+
+[[error]]
+variant = "PortTunnelAlreadyAttached"
+wire = "port_tunnel_already_attached"
+kind = "conflict"
+
+[[error]]
+variant = "PortTunnelResumeExpired"
+wire = "port_tunnel_resume_expired"
+kind = "unavailable"
+
+[[error]]
+variant = "PortTunnelGenerationMismatch"
+wire = "port_tunnel_generation_mismatch"
+kind = "conflict"
+
+[[error]]
+variant = "UnknownPortTunnelSession"
+wire = "unknown_port_tunnel_session"
+kind = "not_found"
+
+[[error]]
+variant = "PortTunnelClosed"
+wire = "port_tunnel_closed"
+kind = "conflict"
+
+[[error]]
+variant = "InvalidPortTunnelMetadata"
+wire = "invalid_port_tunnel_metadata"
+kind = "invalid_input"
+
+[[error]]
+variant = "InvalidEndpoint"
+wire = "invalid_endpoint"
+kind = "invalid_input"
+
+[[error]]
+variant = "PortBindFailed"
+wire = "port_bind_failed"
+kind = "unavailable"
+
+[[error]]
+variant = "PortAcceptFailed"
+wire = "port_accept_failed"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "PortConnectFailed"
+wire = "port_connect_failed"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "PortReadFailed"
+wire = "port_read_failed"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "PortWriteFailed"
+wire = "port_write_failed"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "PortConnectionClosed"
+wire = "port_connection_closed"
+kind = "unavailable"
+
+[[error]]
+variant = "UnknownPortConnection"
+wire = "unknown_port_connection"
+kind = "not_found"
+
+[[error]]
+variant = "UnknownPortBind"
+wire = "unknown_port_bind"
+kind = "not_found"
+
+[[error]]
+variant = "SandboxDenied"
+wire = "sandbox_denied"
+kind = "permission_denied"
+
+[[error]]
+variant = "StdinClosed"
+wire = "stdin_closed"
+kind = "conflict"
+
+[[error]]
+variant = "StdinWriteTimeout"
+wire = "stdin_write_timeout"
+kind = "timeout"
+retryable = true
+
+[[error]]
+variant = "TtyDisabled"
+wire = "tty_disabled"
+kind = "unsupported"
+
+[[error]]
+variant = "TtyUnsupported"
+wire = "tty_unsupported"
+kind = "unsupported"
+
+[[error]]
+variant = "InvalidPtySize"
+wire = "invalid_pty_size"
+kind = "invalid_input"
+
+[[error]]
+variant = "LoginShellUnsupported"
+wire = "login_shell_unsupported"
+kind = "unsupported"
+
+[[error]]
+variant = "LoginShellDisabled"
+wire = "login_shell_disabled"
+kind = "unsupported"
+
+[[error]]
+variant = "ExecDisabled"
+wire = "exec_disabled"
+kind = "unsupported"
+
+[[error]]
+variant = "PatchDisabled"
+wire = "patch_disabled"
+kind = "unsupported"
+
+[[error]]
+variant = "InvalidDetail"
+wire = "invalid_detail"
+kind = "invalid_input"
+
+[[error]]
+variant = "ImageMissing"
+wire = "image_missing"
+kind = "not_found"
+
+[[error]]
+variant = "ImageNotFile"
+wire = "image_not_file"
+kind = "invalid_input"
+
+[[error]]
+variant = "ImageDecodeFailed"
+wire = "image_decode_failed"
+kind = "invalid_input"
+
+[[error]]
+variant = "TransferPathNotAbsolute"
+wire = "transfer_path_not_absolute"
+kind = "invalid_input"
+
+[[error]]
+variant = "TransferDestinationExists"
+wire = "transfer_destination_exists"
+kind = "conflict"
+
+[[error]]
+variant = "TransferParentMissing"
+wire = "transfer_parent_missing"
+kind = "not_found"
+
+[[error]]
+variant = "TransferDestinationUnsupported"
+wire = "transfer_destination_unsupported"
+kind = "unsupported"
+
+[[error]]
+variant = "TransferCompressionUnsupported"
+wire = "transfer_compression_unsupported"
+kind = "unsupported"
+
+[[error]]
+variant = "TransferSourceUnsupported"
+wire = "transfer_source_unsupported"
+kind = "unsupported"
+
+[[error]]
+variant = "TransferSourceMissing"
+wire = "transfer_source_missing"
+kind = "not_found"
+
+[[error]]
+variant = "TransferFailed"
+wire = "transfer_failed"
+kind = "internal"
+
+[[error]]
+variant = "PatchFailed"
+wire = "patch_failed"
+kind = "internal"
+
+[[error]]
+variant = "FileMissing"
+wire = "file_missing"
+kind = "not_found"
+
+[[error]]
+variant = "FileNotFile"
+wire = "file_not_file"
+kind = "invalid_input"
+
+[[error]]
+variant = "FileDecodeFailed"
+wire = "file_decode_failed"
+kind = "invalid_input"
+
+[[error]]
+variant = "FileTooLarge"
+wire = "file_too_large"
+kind = "resource_exhausted"
+
+[[error]]
+variant = "FileOldStringNotFound"
+wire = "file_old_string_not_found"
+kind = "not_found"
+
+[[error]]
+variant = "FileOldStringAmbiguous"
+wire = "file_old_string_ambiguous"
+kind = "conflict"
+
+[[error]]
+variant = "FileReadFailed"
+wire = "file_read_failed"
+kind = "internal"
+
+[[error]]
+variant = "FileWriteFailed"
+wire = "file_write_failed"
+kind = "internal"
+
+[[error]]
+variant = "Internal"
+wire = "internal_error"
+kind = "internal"
+
+[[frame]]
+name = "Error"
+id = 1
+
+[[frame]]
+name = "Close"
+id = 2
+
+[[frame]]
+name = "SessionOpen"
+id = 3
+
+[[frame]]
+name = "SessionReady"
+id = 4
+
+[[frame]]
+name = "SessionResume"
+id = 5
+
+[[frame]]
+name = "SessionResumed"
+id = 6
+
+[[frame]]
+name = "TunnelOpen"
+id = 7
+
+[[frame]]
+name = "TunnelReady"
+id = 8
+
+[[frame]]
+name = "TunnelClose"
+id = 9
+
+[[frame]]
+name = "TcpListen"
+id = 10
+
+[[frame]]
+name = "TcpListenOk"
+id = 11
+
+[[frame]]
+name = "TcpAccept"
+id = 12
+
+[[frame]]
+name = "TcpConnect"
+id = 13
+
+[[frame]]
+name = "TcpConnectOk"
+id = 14
+
+[[frame]]
+name = "TcpData"
+id = 15
+
+[[frame]]
+name = "TcpEof"
+id = 16
+
+[[frame]]
+name = "TunnelClosed"
+id = 17
+
+[[frame]]
+name = "TunnelHeartbeat"
+id = 18
+
+[[frame]]
+name = "TunnelHeartbeatAck"
+id = 19
+
+[[frame]]
+name = "ForwardRecovering"
+id = 20
+
+[[frame]]
+name = "ForwardRecovered"
+id = 21
+
+[[frame]]
+name = "ForwardDrop"
+id = 22
+
+[[frame]]
+name = "UdpBind"
+id = 30
+
+[[frame]]
+name = "UdpBindOk"
+id = 31
+
+[[frame]]
+name = "UdpDatagram"
+id = 32

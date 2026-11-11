@@ -8,6 +8,7 @@ members = [
   "crates/remote-exec-broker",
   "crates/remote-exec-pki",
   "crates/remote-exec-admin",
+  "xtask",
 ]
 exclude = [
   "winptyrs",

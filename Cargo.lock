@@ -3268,6 +3268,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtask"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "syn",
+ "toml",
+]
+
+[[package]]
 name = "yasna"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
