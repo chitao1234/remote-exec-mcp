@@ -75,6 +75,8 @@ pub enum MessageKind {
     FileEditResponse,
     Ping,
     Pong,
+    ForwardRegisterAck,
+    ForwardRemoveAck,
 }
 
 impl MessageKind {
@@ -129,6 +131,8 @@ impl MessageKind {
             Self::FileEditResponse => 47,
             Self::Ping => 48,
             Self::Pong => 49,
+            Self::ForwardRegisterAck => 50,
+            Self::ForwardRemoveAck => 51,
         }
     }
 
@@ -183,6 +187,8 @@ impl MessageKind {
             Self::FileEditResponse => "FileEditResponse",
             Self::Ping => "Ping",
             Self::Pong => "Pong",
+            Self::ForwardRegisterAck => "ForwardRegisterAck",
+            Self::ForwardRemoveAck => "ForwardRemoveAck",
         }
     }
 
@@ -237,6 +243,8 @@ impl MessageKind {
             47 => Some(Self::FileEditResponse),
             48 => Some(Self::Ping),
             49 => Some(Self::Pong),
+            50 => Some(Self::ForwardRegisterAck),
+            51 => Some(Self::ForwardRemoveAck),
             _ => None,
         }
     }

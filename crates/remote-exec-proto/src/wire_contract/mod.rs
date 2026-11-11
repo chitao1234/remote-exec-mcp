@@ -14,7 +14,8 @@ mod transfer;
 
 pub use fetch::{FetchRequest, FetchResponse};
 pub use forward::{
-    DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRemove,
+    DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,
+    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
 pub use transcript::{
     ExecAck, GapInfo, GapReason, ReplayInfo, TerminalReason, TranscriptAck, TranscriptAppendHeader,

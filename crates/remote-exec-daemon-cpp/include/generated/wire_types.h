@@ -23,6 +23,14 @@ enum class ForwardProtocol {
     Udp,
 };
 
+// Role of this daemon for a forward.
+enum class ForwardRole {
+    // Bind the listen endpoint and open streams on accept.
+    Listen,
+    // Dial the destination when the broker opens a stream.
+    Connect,
+};
+
 // Output stream of an exec session.
 enum class OutputStream {
     // Standard output.
@@ -147,6 +155,8 @@ struct FetchResponse {
 struct ForwardRegister {
     // Opaque forward identifier.
     std::string forward_id{};
+    // Role of the receiving daemon.
+    ForwardRole role{};
     // Transport protocol.
     ForwardProtocol protocol{};
     // Listen endpoint on the listen side.
@@ -159,6 +169,32 @@ struct ForwardRegister {
 
 // Remove a forward.
 struct ForwardRemove {
+    // Opaque forward identifier.
+    std::string forward_id{};
+};
+
+// A protocol error.
+struct Error {
+    // Error kind, for example `invalid_input`.
+    std::string kind{};
+    // Stable wire code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+    // Whether a retry may succeed.
+    bool retryable{};
+};
+
+// Result of registering a forward.
+struct ForwardRegisterAck {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Failure, or `None` when registration succeeded.
+    Optional<Error> error{};
+};
+
+// Result of removing a forward.
+struct ForwardRemoveAck {
     // Opaque forward identifier.
     std::string forward_id{};
 };
@@ -204,18 +240,6 @@ struct InstanceId {
 // An opaque session or forward identifier.
 struct ObjectId {
     std::array<std::uint8_t, 16> value{};
-};
-
-// A protocol error.
-struct Error {
-    // Error kind, for example `invalid_input`.
-    std::string kind{};
-    // Stable wire code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-    // Whether a retry may succeed.
-    bool retryable{};
 };
 
 // First message on a broker-daemon connection.

@@ -3,6 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::Error;
+
 /// Transport protocol of a forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -14,11 +16,24 @@ pub enum ForwardProtocol {
     Udp,
 }
 
+/// Role of this daemon for a forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+pub enum ForwardRole {
+    /// Bind the listen endpoint and open streams on accept.
+    Listen,
+    /// Dial the destination when the broker opens a stream.
+    Connect,
+}
+
 /// Register a forward.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ForwardRegister {
     /// Opaque forward identifier.
     pub forward_id: String,
+    /// Role of the receiving daemon.
+    pub role: ForwardRole,
     /// Transport protocol.
     pub protocol: ForwardProtocol,
     /// Listen endpoint on the listen side.
@@ -33,6 +48,23 @@ pub struct ForwardRegister {
 /// Remove a forward.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ForwardRemove {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+}
+
+/// Result of registering a forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardRegisterAck {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+    /// Failure, or `None` when registration succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
+/// Result of removing a forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardRemoveAck {
     /// Opaque forward identifier.
     pub forward_id: String,
 }

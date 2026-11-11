@@ -656,3 +656,11 @@ id = 48
 [[message]]
 name = "Pong"
 id = 49
+
+[[message]]
+name = "ForwardRegisterAck"
+id = 50
+
+[[message]]
+name = "ForwardRemoveAck"
+id = 51

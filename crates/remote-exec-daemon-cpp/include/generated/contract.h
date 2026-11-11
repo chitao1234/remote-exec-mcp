@@ -79,6 +79,8 @@ enum class MessageKind {
     FileEditResponse,
     Ping,
     Pong,
+    ForwardRegisterAck,
+    ForwardRemoveAck,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -181,6 +183,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 48;
     case MessageKind::Pong:
         return 49;
+    case MessageKind::ForwardRegisterAck:
+        return 50;
+    case MessageKind::ForwardRemoveAck:
+        return 51;
     }
     return 0;
 }
@@ -285,6 +291,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "Ping";
     case MessageKind::Pong:
         return "Pong";
+    case MessageKind::ForwardRegisterAck:
+        return "ForwardRegisterAck";
+    case MessageKind::ForwardRemoveAck:
+        return "ForwardRemoveAck";
     }
     return "";
 }
@@ -437,6 +447,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 49:
         *out = MessageKind::Pong;
+        return true;
+    case 50:
+        *out = MessageKind::ForwardRegisterAck;
+        return true;
+    case 51:
+        *out = MessageKind::ForwardRemoveAck;
         return true;
     }
     return false;

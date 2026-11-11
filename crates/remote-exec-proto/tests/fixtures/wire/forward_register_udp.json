@@ -1,5 +1,6 @@
 {
   "forward_id": "f2",
+  "role": "connect",
   "protocol": "udp",
   "listen_endpoint": "127.0.0.1:5353",
   "connect_endpoint": "127.0.0.1:53"

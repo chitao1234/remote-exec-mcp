@@ -13,6 +13,9 @@ namespace wire {
 bool decode(const Json& value, ForwardProtocol* out, std::string* error);
 Json encode(ForwardProtocol value);
 
+bool decode(const Json& value, ForwardRole* out, std::string* error);
+Json encode(ForwardRole value);
+
 bool decode(const Json& value, OutputStream* out, std::string* error);
 Json encode(OutputStream value);
 
@@ -52,6 +55,15 @@ Json encode(const ForwardRegister& value);
 bool decode(const Json& value, ForwardRemove* out, std::string* error);
 Json encode(const ForwardRemove& value);
 
+bool decode(const Json& value, Error* out, std::string* error);
+Json encode(const Error& value);
+
+bool decode(const Json& value, ForwardRegisterAck* out, std::string* error);
+Json encode(const ForwardRegisterAck& value);
+
+bool decode(const Json& value, ForwardRemoveAck* out, std::string* error);
+Json encode(const ForwardRemoveAck& value);
+
 bool decode(const Json& value, ForwardAccept* out, std::string* error);
 Json encode(const ForwardAccept& value);
 
@@ -69,9 +81,6 @@ Json encode(const InstanceId& value);
 
 bool decode(const Json& value, ObjectId* out, std::string* error);
 Json encode(const ObjectId& value);
-
-bool decode(const Json& value, Error* out, std::string* error);
-Json encode(const Error& value);
 
 bool decode(const Json& value, Hello* out, std::string* error);
 Json encode(const Hello& value);

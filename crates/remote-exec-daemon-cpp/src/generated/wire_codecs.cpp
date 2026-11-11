@@ -166,6 +166,32 @@ Json encode(ForwardProtocol value) {
     return "";
 }
 
+bool decode(const Json& value, ForwardRole* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("ForwardRole must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "listen") {
+        *out = ForwardRole::Listen;
+        return true;
+    }
+    if (text == "connect") {
+        *out = ForwardRole::Connect;
+        return true;
+    }
+    return fail("unknown ForwardRole value", error);
+}
+
+Json encode(ForwardRole value) {
+    switch (value) {
+    case ForwardRole::Listen:
+        return "listen";
+    case ForwardRole::Connect:
+        return "connect";
+    }
+    return "";
+}
+
 bool decode(const Json& value, OutputStream* out, std::string* error) {
     if (!value.is_string()) {
         return fail("OutputStream must be a string", error);
@@ -607,6 +633,15 @@ bool decode(const Json& value, ForwardRegister* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("role");
+        if (it == value.end()) {
+            return fail("ForwardRegister.role is required", error);
+        }
+        if (!decode(*it, &out->role, error)) {
+            return false;
+        }
+    }
+    {
         const auto it = value.find("protocol");
         if (it == value.end()) {
             return fail("ForwardRegister.protocol is required", error);
@@ -653,6 +688,7 @@ bool decode(const Json& value, ForwardRegister* out, std::string* error) {
 Json encode(const ForwardRegister& value) {
     Json out = Json::object();
     out["forward_id"] = value.forward_id;
+    out["role"] = encode(value.role);
     out["protocol"] = encode(value.protocol);
     out["listen_endpoint"] = value.listen_endpoint;
     out["connect_endpoint"] = value.connect_endpoint;
@@ -679,6 +715,114 @@ bool decode(const Json& value, ForwardRemove* out, std::string* error) {
 }
 
 Json encode(const ForwardRemove& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    return out;
+}
+
+bool decode(const Json& value, Error* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Error must be an object", error);
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("Error.kind is required", error);
+        }
+        if (!decode_string(*it, &out->kind, "Error.kind", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("Error.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "Error.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("Error.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "Error.message", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("retryable");
+        if (it == value.end()) {
+            return fail("Error.retryable is required", error);
+        }
+        if (!decode_bool(*it, &out->retryable, "Error.retryable", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const Error& value) {
+    Json out = Json::object();
+    out["kind"] = value.kind;
+    out["code"] = value.code;
+    out["message"] = value.message;
+    out["retryable"] = value.retryable;
+    return out;
+}
+
+bool decode(const Json& value, ForwardRegisterAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRegisterAck must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRegisterAck.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRegisterAck.forward_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("error");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->error.value, error)) {
+                return false;
+            }
+            out->error.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRegisterAck& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    if (value.error.has) {
+        out["error"] = encode(value.error.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ForwardRemoveAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRemoveAck must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRemoveAck.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRemoveAck.forward_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRemoveAck& value) {
     Json out = Json::object();
     out["forward_id"] = value.forward_id;
     return out;
@@ -831,58 +975,6 @@ bool decode(const Json& value, ObjectId* out, std::string* error) {
 
 Json encode(const ObjectId& value) {
     return encode_hex(value.value);
-}
-
-bool decode(const Json& value, Error* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Error must be an object", error);
-    }
-    {
-        const auto it = value.find("kind");
-        if (it == value.end()) {
-            return fail("Error.kind is required", error);
-        }
-        if (!decode_string(*it, &out->kind, "Error.kind", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("Error.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "Error.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("Error.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "Error.message", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("retryable");
-        if (it == value.end()) {
-            return fail("Error.retryable is required", error);
-        }
-        if (!decode_bool(*it, &out->retryable, "Error.retryable", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const Error& value) {
-    Json out = Json::object();
-    out["kind"] = value.kind;
-    out["code"] = value.code;
-    out["message"] = value.message;
-    out["retryable"] = value.retryable;
-    return out;
 }
 
 bool decode(const Json& value, Hello* out, std::string* error) {

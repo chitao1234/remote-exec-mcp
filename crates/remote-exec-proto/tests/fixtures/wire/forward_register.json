@@ -1,5 +1,6 @@
 {
   "forward_id": "f1",
+  "role": "listen",
   "protocol": "tcp",
   "listen_endpoint": "127.0.0.1:8080",
   "connect_endpoint": "127.0.0.1:80",
