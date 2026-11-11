@@ -236,12 +236,24 @@ struct Welcome {
     std::string daemon_id{};
     // Per-process instance identifier.
     InstanceId instance_id{};
+    // Opaque identifier for this broker-daemon connection.
+    std::string connection_id{};
     // Capability names the daemon supports.
     std::vector<std::string> capabilities{};
     // Maximum concurrent sessions on this daemon.
     std::uint32_t max_sessions{};
     // Maximum concurrent forward streams on this daemon.
     std::uint32_t max_forward_streams{};
+    // Maximum concurrent streams for one forward.
+    std::uint32_t max_streams_per_forward{};
+    // Maximum queued bytes for one forward stream.
+    std::uint64_t max_forward_queued_bytes{};
+};
+
+// Control-stream ping or pong body.
+struct ControlPing {
+    // Monotonic sequence used to match pongs.
+    std::uint64_t sequence{};
 };
 
 // One pushed output chunk.

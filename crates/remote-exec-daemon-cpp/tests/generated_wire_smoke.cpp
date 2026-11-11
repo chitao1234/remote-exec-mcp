@@ -4,6 +4,7 @@
 
 #include "generated/wire_codecs.h"
 
+using remote_exec::wire::ControlPing;
 using remote_exec::wire::EntryEnd;
 using remote_exec::wire::EntryStart;
 using remote_exec::wire::Error;
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
     ok = check<Error>(dir + "/error.json") && ok;
     ok = check<Hello>(dir + "/hello.json") && ok;
     ok = check<Welcome>(dir + "/welcome.json") && ok;
+    ok = check<ControlPing>(dir + "/control_ping.json") && ok;
     ok = check<ExecOutputChunk>(dir + "/output_chunk.json") && ok;
     ok = check<ExecExit>(dir + "/exec_exit.json") && ok;
     ok = check<ExecExit>(dir + "/exec_exit_signalled.json") && ok;

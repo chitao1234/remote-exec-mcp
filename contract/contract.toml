@@ -584,3 +584,75 @@ id = 30
 [[message]]
 name = "RawData"
 id = 31
+
+[[message]]
+name = "TargetInfoRequest"
+id = 32
+
+[[message]]
+name = "TargetInfoResponse"
+id = 33
+
+[[message]]
+name = "ExecStartRequest"
+id = 34
+
+[[message]]
+name = "ExecStartResponse"
+id = 35
+
+[[message]]
+name = "ExecWriteRequest"
+id = 36
+
+[[message]]
+name = "ExecWriteResponse"
+id = 37
+
+[[message]]
+name = "PatchApplyRequest"
+id = 38
+
+[[message]]
+name = "PatchApplyResponse"
+id = 39
+
+[[message]]
+name = "ImageReadRequest"
+id = 40
+
+[[message]]
+name = "ImageReadResponse"
+id = 41
+
+[[message]]
+name = "FileReadRequest"
+id = 42
+
+[[message]]
+name = "FileReadResponse"
+id = 43
+
+[[message]]
+name = "FileWriteRequest"
+id = 44
+
+[[message]]
+name = "FileWriteResponse"
+id = 45
+
+[[message]]
+name = "FileEditRequest"
+id = 46
+
+[[message]]
+name = "FileEditResponse"
+id = 47
+
+[[message]]
+name = "Ping"
+id = 48
+
+[[message]]
+name = "Pong"
+id = 49

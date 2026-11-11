@@ -61,6 +61,24 @@ enum class MessageKind {
     EntryEnd,
     TransferComplete,
     RawData,
+    TargetInfoRequest,
+    TargetInfoResponse,
+    ExecStartRequest,
+    ExecStartResponse,
+    ExecWriteRequest,
+    ExecWriteResponse,
+    PatchApplyRequest,
+    PatchApplyResponse,
+    ImageReadRequest,
+    ImageReadResponse,
+    FileReadRequest,
+    FileReadResponse,
+    FileWriteRequest,
+    FileWriteResponse,
+    FileEditRequest,
+    FileEditResponse,
+    Ping,
+    Pong,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -127,6 +145,42 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 30;
     case MessageKind::RawData:
         return 31;
+    case MessageKind::TargetInfoRequest:
+        return 32;
+    case MessageKind::TargetInfoResponse:
+        return 33;
+    case MessageKind::ExecStartRequest:
+        return 34;
+    case MessageKind::ExecStartResponse:
+        return 35;
+    case MessageKind::ExecWriteRequest:
+        return 36;
+    case MessageKind::ExecWriteResponse:
+        return 37;
+    case MessageKind::PatchApplyRequest:
+        return 38;
+    case MessageKind::PatchApplyResponse:
+        return 39;
+    case MessageKind::ImageReadRequest:
+        return 40;
+    case MessageKind::ImageReadResponse:
+        return 41;
+    case MessageKind::FileReadRequest:
+        return 42;
+    case MessageKind::FileReadResponse:
+        return 43;
+    case MessageKind::FileWriteRequest:
+        return 44;
+    case MessageKind::FileWriteResponse:
+        return 45;
+    case MessageKind::FileEditRequest:
+        return 46;
+    case MessageKind::FileEditResponse:
+        return 47;
+    case MessageKind::Ping:
+        return 48;
+    case MessageKind::Pong:
+        return 49;
     }
     return 0;
 }
@@ -195,6 +249,42 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TransferComplete";
     case MessageKind::RawData:
         return "RawData";
+    case MessageKind::TargetInfoRequest:
+        return "TargetInfoRequest";
+    case MessageKind::TargetInfoResponse:
+        return "TargetInfoResponse";
+    case MessageKind::ExecStartRequest:
+        return "ExecStartRequest";
+    case MessageKind::ExecStartResponse:
+        return "ExecStartResponse";
+    case MessageKind::ExecWriteRequest:
+        return "ExecWriteRequest";
+    case MessageKind::ExecWriteResponse:
+        return "ExecWriteResponse";
+    case MessageKind::PatchApplyRequest:
+        return "PatchApplyRequest";
+    case MessageKind::PatchApplyResponse:
+        return "PatchApplyResponse";
+    case MessageKind::ImageReadRequest:
+        return "ImageReadRequest";
+    case MessageKind::ImageReadResponse:
+        return "ImageReadResponse";
+    case MessageKind::FileReadRequest:
+        return "FileReadRequest";
+    case MessageKind::FileReadResponse:
+        return "FileReadResponse";
+    case MessageKind::FileWriteRequest:
+        return "FileWriteRequest";
+    case MessageKind::FileWriteResponse:
+        return "FileWriteResponse";
+    case MessageKind::FileEditRequest:
+        return "FileEditRequest";
+    case MessageKind::FileEditResponse:
+        return "FileEditResponse";
+    case MessageKind::Ping:
+        return "Ping";
+    case MessageKind::Pong:
+        return "Pong";
     }
     return "";
 }
@@ -293,6 +383,60 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 31:
         *out = MessageKind::RawData;
+        return true;
+    case 32:
+        *out = MessageKind::TargetInfoRequest;
+        return true;
+    case 33:
+        *out = MessageKind::TargetInfoResponse;
+        return true;
+    case 34:
+        *out = MessageKind::ExecStartRequest;
+        return true;
+    case 35:
+        *out = MessageKind::ExecStartResponse;
+        return true;
+    case 36:
+        *out = MessageKind::ExecWriteRequest;
+        return true;
+    case 37:
+        *out = MessageKind::ExecWriteResponse;
+        return true;
+    case 38:
+        *out = MessageKind::PatchApplyRequest;
+        return true;
+    case 39:
+        *out = MessageKind::PatchApplyResponse;
+        return true;
+    case 40:
+        *out = MessageKind::ImageReadRequest;
+        return true;
+    case 41:
+        *out = MessageKind::ImageReadResponse;
+        return true;
+    case 42:
+        *out = MessageKind::FileReadRequest;
+        return true;
+    case 43:
+        *out = MessageKind::FileReadResponse;
+        return true;
+    case 44:
+        *out = MessageKind::FileWriteRequest;
+        return true;
+    case 45:
+        *out = MessageKind::FileWriteResponse;
+        return true;
+    case 46:
+        *out = MessageKind::FileEditRequest;
+        return true;
+    case 47:
+        *out = MessageKind::FileEditResponse;
+        return true;
+    case 48:
+        *out = MessageKind::Ping;
+        return true;
+    case 49:
+        *out = MessageKind::Pong;
         return true;
     }
     return false;

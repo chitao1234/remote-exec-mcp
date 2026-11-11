@@ -970,6 +970,15 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("connection_id");
+        if (it == value.end()) {
+            return fail("Welcome.connection_id is required", error);
+        }
+        if (!decode_string(*it, &out->connection_id, "Welcome.connection_id", error)) {
+            return false;
+        }
+    }
+    {
         const auto it = value.find("capabilities");
         if (it == value.end()) {
             return fail("Welcome.capabilities is required", error);
@@ -1004,6 +1013,34 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("max_streams_per_forward");
+        if (it == value.end()) {
+            return fail("Welcome.max_streams_per_forward is required", error);
+        }
+        if (!decode_u32(
+                *it,
+                &out->max_streams_per_forward,
+                "Welcome.max_streams_per_forward",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_forward_queued_bytes");
+        if (it == value.end()) {
+            return fail("Welcome.max_forward_queued_bytes is required", error);
+        }
+        if (!decode_u64(
+                *it,
+                &out->max_forward_queued_bytes,
+                "Welcome.max_forward_queued_bytes",
+                error
+            )) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1012,12 +1049,37 @@ Json encode(const Welcome& value) {
     out["protocol_version"] = value.protocol_version;
     out["daemon_id"] = value.daemon_id;
     out["instance_id"] = encode(value.instance_id);
+    out["connection_id"] = value.connection_id;
     out["capabilities"] = Json::array();
     for (const auto& item : value.capabilities) {
         out["capabilities"].push_back(item);
     }
     out["max_sessions"] = value.max_sessions;
     out["max_forward_streams"] = value.max_forward_streams;
+    out["max_streams_per_forward"] = value.max_streams_per_forward;
+    out["max_forward_queued_bytes"] = value.max_forward_queued_bytes;
+    return out;
+}
+
+bool decode(const Json& value, ControlPing* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ControlPing must be an object", error);
+    }
+    {
+        const auto it = value.find("sequence");
+        if (it == value.end()) {
+            return fail("ControlPing.sequence is required", error);
+        }
+        if (!decode_u64(*it, &out->sequence, "ControlPing.sequence", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ControlPing& value) {
+    Json out = Json::object();
+    out["sequence"] = value.sequence;
     return out;
 }
 

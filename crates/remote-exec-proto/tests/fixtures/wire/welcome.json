@@ -2,7 +2,10 @@
   "protocol_version": 2,
   "daemon_id": "daemon-a",
   "instance_id": "00112233445566778899aabbccddeeff",
+  "connection_id": "conn-a",
   "capabilities": ["exec", "pty"],
   "max_sessions": 64,
-  "max_forward_streams": 128
+  "max_forward_streams": 128,
+  "max_streams_per_forward": 32,
+  "max_forward_queued_bytes": 8388608
 }
