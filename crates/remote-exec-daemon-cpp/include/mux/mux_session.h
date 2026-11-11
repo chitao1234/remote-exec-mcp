@@ -1,0 +1,122 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/config.h"
+#include "generated/contract.h"
+#include "http/http_helpers.h"
+#include "rpc/server_contract.h"
+#include "runtime/app_state.h"
+
+class BlockingPool;
+class EventLoop;
+class ExecService;
+class ReactorRouter;
+
+// One listener-side yamux session. The first inbound stream carries the
+// Hello/Welcome handshake and control ping/pong; every other inbound stream
+// carries one request envelope and one response envelope.
+class MuxSession : public std::enable_shared_from_this<MuxSession> {
+public:
+    struct Options {
+        Options();
+
+        const DaemonConfig* config;
+        const AppMetadata* metadata;
+        const ReactorRouter* router;
+        ExecService* exec;
+        BlockingPool* pool;
+        EventLoop* loop;
+        std::uint64_t connection_id;
+        std::function<void(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
+        std::function<void(std::uint32_t)> reset;
+        std::function<void(const std::string&)> hello;
+        std::function<void()> close;
+    };
+
+    explicit MuxSession(const Options& options);
+    ~MuxSession();
+
+    void on_stream_opened(std::uint32_t stream_id);
+    void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void on_stream_closed(std::uint32_t stream_id);
+    void on_stream_reset(std::uint32_t stream_id);
+    void on_connection_closed();
+    bool closed() const;
+
+    MuxSession(const MuxSession&) = delete;
+    MuxSession& operator=(const MuxSession&) = delete;
+
+private:
+    struct StreamState {
+        StreamState() : input(), handled(false) {}
+
+        std::vector<std::uint8_t> input;
+        bool handled;
+    };
+
+    void process_control_stream();
+    bool handle_hello(const std::vector<std::uint8_t>& body);
+    void handle_control_message(
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& body
+    );
+    void process_request_stream(std::uint32_t stream_id);
+    void dispatch_request(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& body
+    );
+    void dispatch_blocking(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind response_kind,
+        server_contract::RouteId route,
+        const std::vector<std::uint8_t>& body
+    );
+    void dispatch_exec(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind kind,
+        remote_exec::contract::MessageKind response_kind,
+        server_contract::RouteId route,
+        const std::vector<std::uint8_t>& body
+    );
+    void respond(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind response_kind,
+        const HttpResponse& response
+    );
+    void send_error(
+        std::uint32_t stream_id,
+        remote_exec::contract::ErrorKind kind,
+        const std::string& code,
+        const std::string& message,
+        bool retryable
+    );
+    void send_control(
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& body,
+        bool finish
+    );
+    void send_stream(
+        remote_exec::contract::MessageKind kind,
+        std::uint32_t stream_id,
+        const std::vector<std::uint8_t>& body,
+        bool finish
+    );
+    void request_close();
+    std::string welcome_body() const;
+
+    Options options_;
+    bool closed_;
+    bool control_stream_seen_;
+    bool hello_complete_;
+    std::uint32_t control_stream_id_;
+    std::vector<std::uint8_t> control_input_;
+    std::string broker_id_;
+    std::map<std::uint32_t, StreamState> streams_;
+};

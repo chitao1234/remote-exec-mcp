@@ -1,3 +1,4 @@
+#include "mux/envelope.h"
 #include "mux/yamux.h"
 
 #include "test_assert.h"
@@ -53,6 +54,20 @@ const Event* find_event(const std::vector<Event>& events, EventType type, std::u
 
 std::vector<std::uint8_t> string_bytes(const std::string& value) {
     return std::vector<std::uint8_t>(value.begin(), value.end());
+}
+
+void append_varint(std::vector<std::uint8_t>* output, std::uint64_t value) {
+    for (;;) {
+        std::uint8_t byte = static_cast<std::uint8_t>(value & 0x7fU);
+        value >>= 7U;
+        if (value != 0U) {
+            byte |= 0x80U;
+        }
+        output->push_back(byte);
+        if (value == 0U) {
+            return;
+        }
+    }
 }
 
 void establish_stream(Connection& client, Connection& server, std::uint32_t* stream_id) {
@@ -504,6 +519,70 @@ void test_go_away() {
     TEST_ASSERT(!server.ping(1U));
 }
 
+void test_envelope_round_trip() {
+    using remote_exec::contract::MessageKind;
+
+    const std::vector<std::uint8_t> hello_body = string_bytes("{}");
+    const std::vector<std::uint8_t> hello = encode_envelope(MessageKind::Hello, hello_body);
+    TEST_ASSERT(hello.size() == 4U);
+    TEST_ASSERT(hello[0] == 0x03U);
+    TEST_ASSERT(hello[1] == 0x01U);
+    TEST_ASSERT(hello[2] == '{');
+    TEST_ASSERT(hello[3] == '}');
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    std::size_t consumed = 0U;
+    TEST_ASSERT(decode_envelope(hello, &kind, &body, &consumed));
+    TEST_ASSERT(kind == MessageKind::Hello);
+    TEST_ASSERT(body == hello_body);
+    TEST_ASSERT(consumed == hello.size());
+
+    const std::vector<std::uint8_t> raw(200U, 0x5aU);
+    const std::vector<std::uint8_t> frame = encode_envelope(MessageKind::RawData, raw);
+    TEST_ASSERT(frame.size() == 203U);
+    TEST_ASSERT(frame[0] == 0xc9U);
+    TEST_ASSERT(frame[1] == 0x01U);
+    TEST_ASSERT(decode_envelope(frame, &kind, &body, &consumed));
+    TEST_ASSERT(kind == MessageKind::RawData);
+    TEST_ASSERT(body == raw);
+    TEST_ASSERT(consumed == frame.size());
+}
+
+void test_envelope_rejects() {
+    using remote_exec::contract::MessageKind;
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    std::size_t consumed = 0U;
+
+    const std::vector<std::uint8_t> empty;
+    TEST_ASSERT(!decode_envelope(empty, &kind, &body, &consumed));
+
+    const std::vector<std::uint8_t> zero_length(1U, 0x00U);
+    TEST_ASSERT(!decode_envelope(zero_length, &kind, &body, &consumed));
+
+    const std::vector<std::uint8_t> unknown = {0x02U, 0xfeU, 0x00U};
+    TEST_ASSERT(!decode_envelope(unknown, &kind, &body, &consumed));
+
+    const std::vector<std::uint8_t> truncated = {0x05U, 0x01U, 0x00U};
+    TEST_ASSERT(!decode_envelope(truncated, &kind, &body, &consumed));
+
+    std::vector<std::uint8_t> oversized;
+    append_varint(
+        &oversized,
+        static_cast<std::uint64_t>(remote_exec::contract::limits::kMaxEnvelopeBytes) + 1U
+    );
+    oversized.push_back(0x01U);
+    TEST_ASSERT(!decode_envelope(oversized, &kind, &body, &consumed));
+
+    const std::vector<std::uint8_t> too_large_body(
+        static_cast<std::size_t>(remote_exec::contract::limits::kMaxEnvelopeBytes),
+        0x00U
+    );
+    TEST_ASSERT(encode_envelope(MessageKind::RawData, too_large_body).empty());
+}
+
 } // namespace
 
 int main() {
@@ -517,5 +596,7 @@ int main() {
     test_max_streams();
     test_protocol_errors();
     test_go_away();
+    test_envelope_round_trip();
+    test_envelope_rejects();
     return 0;
 }

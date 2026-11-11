@@ -514,6 +514,10 @@ DaemonConfig load_config(const std::string& path) {
     config.connection_mode =
         connection_mode_str == "reverse" ? ConnectionMode::Reverse : ConnectionMode::Listen;
     config.target = read_required_string(values, "target");
+    config.daemon_id = read_optional_string(values, "daemon_id", "");
+    if (values.find("daemon_id") != values.end() && config.daemon_id.empty()) {
+        throw std::runtime_error("daemon_id must not be empty");
+    }
     if (config.connection_mode == ConnectionMode::Listen) {
         config.listen_host = read_required_string(values, "listen_host");
         config.listen_port = read_listen_port(values);

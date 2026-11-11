@@ -16,6 +16,7 @@
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
 #include "http/reactor_http_conn.h"
+#include "mux/mux_service.h"
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/tunnel_service.h"
@@ -404,7 +405,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     : config_(config), metadata_(), sandbox_(), loops_(), loop_threads_(), tunnel_loop_(),
       tunnel_thread_(),
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
-      router_(), listener_(), connections_mutex_(), connections_(), shard_connections_(),
+      router_(), mux_(), listener_(), connections_mutex_(), connections_(), shard_connections_(),
       next_shard_(0U), next_connection_id_(1U), bound_port_(0U), listener_paused_(false),
       shutting_down_(false), finalized_(false), reverse_live_(0UL), reverse_busy_(0UL),
       reverse_max_(0UL), reverse_connect_in_progress_(false), reverse_next_attempt_ms_(0U),
@@ -465,6 +466,14 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         pool_.get()
     ));
     router_.reset(new ReactorRouter(config_, metadata_, sandbox_));
+    std::vector<EventLoop*> mux_loops;
+    mux_loops.reserve(loops_.size());
+    for (std::size_t i = 0; i < loops_.size(); ++i) {
+        mux_loops.push_back(loops_[i].get());
+    }
+    mux_.reset(
+        new MuxService(config_, metadata_, router_.get(), exec_.get(), pool_.get(), mux_loops)
+    );
 }
 
 ReactorServer::~ReactorServer() {
@@ -740,6 +749,7 @@ void ReactorServer::serve_reverse_connection(const std::shared_ptr<Stream>& stre
     options.router = router_.get();
     options.exec = exec_.get();
     options.tunnel = tunnel_.get();
+    options.mux = nullptr;
     options.max_header_bytes = config_.max_request_header_bytes;
     options.max_body_bytes = config_.max_request_body_bytes;
     options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
@@ -844,6 +854,7 @@ void ReactorServer::accept_ready() {
         options.router = router_.get();
         options.exec = exec_.get();
         options.tunnel = tunnel_.get();
+        options.mux = mux_.get();
         options.max_header_bytes = config_.max_request_header_bytes;
         options.max_body_bytes = config_.max_request_body_bytes;
         options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
@@ -916,6 +927,9 @@ void ReactorServer::finalize() {
     }
     if (tunnel_) {
         tunnel_->shutdown();
+    }
+    if (mux_) {
+        mux_->close_all();
     }
     if (pool_) {
         pool_->stop();

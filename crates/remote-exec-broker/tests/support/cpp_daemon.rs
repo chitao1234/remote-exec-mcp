@@ -36,7 +36,7 @@ impl CppDaemonBrokerFixture {
     }
 
     pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, "", None).await
+        Self::spawn_with_transport(extra_daemon_config, "", false, None).await
     }
 
     /// Spawns with extra broker config appended after `[local]`, which is where
@@ -45,7 +45,7 @@ impl CppDaemonBrokerFixture {
         extra_daemon_config: &str,
         extra_broker_config: &str,
     ) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, None).await
+        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, false, None).await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -64,12 +64,17 @@ impl CppDaemonBrokerFixture {
             daemon_cert: cert_dir.join("server.pem"),
             daemon_key: cert_dir.join("server.key"),
         };
-        Self::spawn_with_transport(extra_daemon_config, "", Some((None, certs))).await
+        Self::spawn_with_transport(extra_daemon_config, "", true, Some((None, certs))).await
+    }
+
+    pub async fn spawn_mux() -> Option<Self> {
+        Self::spawn_with_transport("", "", true, None).await
     }
 
     async fn spawn_with_transport(
         extra_daemon_config: &str,
         extra_broker_config: &str,
+        mux: bool,
         #[cfg(feature = "broker-tls")] tls: Option<(Option<TempDir>, TestCerts)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
     ) -> Option<Self> {
@@ -129,9 +134,9 @@ impl CppDaemonBrokerFixture {
         )
         .await;
         #[cfg(feature = "broker-tls")]
-        let raw_stream = certs.is_some();
+        let raw_stream = mux || certs.is_some();
         #[cfg(not(feature = "broker-tls"))]
-        let raw_stream = false;
+        let raw_stream = mux;
         let proxy = TunnelDropProxy::spawn(
             backend_addr,
             TunnelDropProxyOptions {
@@ -146,20 +151,21 @@ impl CppDaemonBrokerFixture {
         #[cfg(feature = "broker-tls")]
         let broker_target = if let Some(certs) = certs.as_ref() {
             format!(
-                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\nexpected_daemon_name = \"{CPP_TARGET}\"",
+                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\nmux = {}\nexpected_daemon_name = \"{CPP_TARGET}\"",
                 daemon_addr.port(),
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_key.display().to_string()),
+                mux,
             )
         } else {
             format!(
-                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = false\nexpected_daemon_name = \"{CPP_TARGET}\""
+                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = {mux}\nexpected_daemon_name = \"{CPP_TARGET}\""
             )
         };
         #[cfg(not(feature = "broker-tls"))]
         let broker_target = format!(
-            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = false\nexpected_daemon_name = \"{CPP_TARGET}\""
+            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = {mux}\nexpected_daemon_name = \"{CPP_TARGET}\""
         );
 
         std::fs::write(

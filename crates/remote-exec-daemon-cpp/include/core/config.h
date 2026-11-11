@@ -102,6 +102,7 @@ struct DaemonConfig {
     ConnectionMode connection_mode = ConnectionMode::Listen;
     Transport transport = Transport::Http;
     std::string target;
+    std::string daemon_id;
     std::string listen_host;
     int listen_port;
     std::string test_bound_addr_file;

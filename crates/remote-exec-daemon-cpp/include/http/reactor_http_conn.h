@@ -15,6 +15,7 @@
 
 class BlockingPool;
 class ExecService;
+class MuxService;
 class ReactorRouter;
 class TunnelService;
 
@@ -28,6 +29,7 @@ public:
         const ReactorRouter* router;
         ExecService* exec;
         TunnelService* tunnel;
+        MuxService* mux;
         std::size_t max_header_bytes;
         std::size_t max_body_bytes;
         unsigned long idle_timeout_ms;
@@ -81,6 +83,7 @@ private:
     void dispatch(HttpRequest& request);
     void begin_tunnel_upgrade(const HttpRequest& request);
     void finish_upgrade();
+    void finish_mux_upgrade();
     void begin_write(const HttpResponse& response, bool keep_alive);
     void fail(int status, const char* code, const std::string& message);
     void arm_timer();
@@ -97,6 +100,7 @@ private:
     const ReactorRouter* router_;
     ExecService* exec_;
     TunnelService* tunnel_;
+    MuxService* mux_;
     std::size_t max_header_bytes_;
     std::size_t max_body_bytes_;
     unsigned long idle_timeout_ms_;

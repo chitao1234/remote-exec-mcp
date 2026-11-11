@@ -663,3 +663,15 @@ fn test_shell() -> &'static str {
 fn test_shell() -> &'static str {
     "/bin/sh"
 }
+
+#[tokio::test]
+async fn mux_public_tools_against_real_cpp_daemon() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+
+    let _ = assert_list_targets_smoke(&fixture).await;
+    assert_exec_command_smoke(&fixture).await;
+    assert_apply_patch_smoke(&fixture).await;
+    assert_view_image_smoke(&fixture).await;
+}

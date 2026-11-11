@@ -17,6 +17,7 @@
 class EventLoop;
 class BlockingPool;
 class ExecService;
+class MuxService;
 class ReactorRouter;
 class TunnelService;
 class TlsContext;
@@ -77,6 +78,7 @@ private:
     std::unique_ptr<ExecService> exec_;
     std::unique_ptr<TunnelService> tunnel_;
     std::unique_ptr<ReactorRouter> router_;
+    std::unique_ptr<MuxService> mux_;
     UniqueSocket listener_;
     BasicMutex connections_mutex_;
     std::map<std::uint64_t, std::shared_ptr<HttpConn>> connections_;

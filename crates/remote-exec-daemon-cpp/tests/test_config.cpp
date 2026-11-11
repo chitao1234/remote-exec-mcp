@@ -38,6 +38,7 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.max_open_sessions == DEFAULT_MAX_OPEN_SESSIONS);
     TEST_ASSERT(config.allow_exec);
     TEST_ASSERT(config.allow_apply_patch);
+    TEST_ASSERT(config.daemon_id.empty());
     TEST_ASSERT(config.windows_posix_root.empty());
     TEST_ASSERT(config.http_connection_idle_timeout_ms == DEFAULT_HTTP_CONNECTION_IDLE_TIMEOUT_MS);
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
@@ -120,6 +121,7 @@ int main() {
         config_path,
         "# comment\n"
         "target = builder-cpp\n"
+        "daemon_id = builder-cpp-daemon\n"
         "listen_host = 0.0.0.0\n"
         "listen_port = 8181\n"
         "default_workdir = "
@@ -157,6 +159,7 @@ int main() {
 
     const DaemonConfig config = load_config(config_path.string());
     TEST_ASSERT(config.target == "builder-cpp");
+    TEST_ASSERT(config.daemon_id == "builder-cpp-daemon");
     TEST_ASSERT(config.listen_host == "0.0.0.0");
     TEST_ASSERT(config.listen_port == 8181);
 
@@ -460,6 +463,10 @@ int main() {
               "http_auth_bearer_token = bad token\n"
     );
     TEST_ASSERT(config_rejected(invalid_auth_path));
+
+    const fs::path empty_daemon_id_path = root / "empty-daemon-id.ini";
+    write_text(empty_daemon_id_path, minimal_config_text(default_workdir) + "daemon_id =\n");
+    TEST_ASSERT(config_rejected(empty_daemon_id_path));
 
     const fs::path invalid_port_path = root / "invalid-port.ini";
     write_text(

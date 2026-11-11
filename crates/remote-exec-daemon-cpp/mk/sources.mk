@@ -158,7 +158,15 @@ PORT_FORWARD_SRCS = \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_tunnel_frame.cpp
 
-MUX_SRCS = $(SOURCE_PREFIX)src/mux/yamux.cpp
+MUX_CORE_SRCS = \
+	$(SOURCE_PREFIX)src/mux/yamux.cpp \
+	$(SOURCE_PREFIX)src/mux/envelope.cpp
+
+MUX_SRCS = \
+	$(MUX_CORE_SRCS) \
+	$(SOURCE_PREFIX)src/mux/mux_connection.cpp \
+	$(SOURCE_PREFIX)src/mux/mux_session.cpp \
+	$(SOURCE_PREFIX)src/mux/mux_service.cpp
 
 BASE64_SRCS = $(SOURCE_PREFIX)src/codec/base64_codec.cpp
 
@@ -344,7 +352,12 @@ HOST_PORT_TUNNEL_FRAME_SRCS = \
 
 HOST_MUX_SRCS = \
 	$(SOURCE_PREFIX)tests/test_yamux.cpp \
-	$(MUX_SRCS)
+	$(MUX_CORE_SRCS)
+
+HOST_MUX_CONNECTION_SRCS = \
+	$(SOURCE_PREFIX)tests/test_mux_connection.cpp \
+	$(POSIX_BASE_SRCS_NO_MAIN) \
+	$(POSIX_PROCESS_SESSION_SRCS)
 
 WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR = \
 	$(SOURCE_PREFIX)src/exec/process_session_win32.cpp \
