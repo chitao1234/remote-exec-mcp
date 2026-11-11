@@ -350,6 +350,7 @@ pub(super) async fn spawn_named_daemon_on_listener(
 
     let daemon_config = remote_exec_daemon::config::DaemonConfig {
         target: state.target.clone(),
+        daemon_id: None,
         listen: addr,
         connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
         reverse: None,

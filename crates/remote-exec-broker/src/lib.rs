@@ -3,6 +3,7 @@ pub mod cli;
 mod client;
 mod config;
 mod daemon_client;
+mod daemon_link;
 mod local;
 mod logging;
 mod mcp_server;

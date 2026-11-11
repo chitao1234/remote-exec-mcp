@@ -35,6 +35,7 @@ macro_rules! trace_health_or_warn {
 pub struct DaemonClient {
     connection: Arc<DaemonConnection>,
     reverse_connection: Option<ReverseTargetConnection>,
+    link: Option<Arc<crate::daemon_link::DaemonLink>>,
     pub(super) target_name: String,
     pub(super) base_url: String,
     pub(super) authorization: Option<HeaderValue>,
@@ -161,6 +162,7 @@ impl DaemonClient {
         target_name: impl Into<String>,
         config: &TargetConfig,
         reverse_connection: Option<ReverseTargetConnection>,
+        broker_id: &str,
     ) -> anyhow::Result<Self> {
         let target_name = target_name.into();
         crate::install_crypto_provider()?;
@@ -175,6 +177,22 @@ impl DaemonClient {
             .as_ref()
             .map(build_bearer_authorization_header)
             .transpose()?;
+
+        let link = if config.mux && reverse_connection.is_none() {
+            match crate::daemon_link::DaemonLink::connect(&target_name, config, broker_id).await {
+                Ok(link) => Some(Arc::new(link)),
+                Err(error) => {
+                    tracing::warn!(
+                        target = %target_name,
+                        %error,
+                        "daemon mux connection failed; falling back to HTTP RPC"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             connection: Arc::new(DaemonConnection {
@@ -192,6 +210,7 @@ impl DaemonClient {
                 |connection| connection.base_url().into(),
             ),
             reverse_connection,
+            link,
             target_name,
             authorization,
             request_timeout: timeouts.request_timeout(),
@@ -224,6 +243,7 @@ impl DaemonClient {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: None,
+            mux: false,
         };
         Self {
             connection: Arc::new(DaemonConnection {
@@ -240,6 +260,7 @@ impl DaemonClient {
                 target_known_unhealthy: AtomicBool::new(false),
             }),
             reverse_connection: None,
+            link: None,
             target_name: remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET.to_string(),
             base_url,
             authorization,
@@ -249,11 +270,17 @@ impl DaemonClient {
     }
 
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.target_info().await;
+        }
         self.post_idempotent("/v1/target-info", &serde_json::json!({}))
             .await
     }
 
     pub async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.health().await;
+        }
         self.post_idempotent("/v1/health", &serde_json::json!({}))
             .await
     }
@@ -278,6 +305,11 @@ impl DaemonClient {
         &self,
         req: &ExecStartRequest,
     ) -> Result<ExecResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link
+                .exec_start(req, self.exec_rpc_timeout(req.yield_time_ms))
+                .await;
+        }
         self.post_with_timeout(
             "/v1/exec/start",
             req,
@@ -290,6 +322,11 @@ impl DaemonClient {
         &self,
         req: &ExecWriteRequest,
     ) -> Result<ExecResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link
+                .exec_write(req, self.exec_rpc_timeout(req.yield_time_ms))
+                .await;
+        }
         self.post_with_timeout(
             "/v1/exec/write",
             req,
@@ -302,6 +339,9 @@ impl DaemonClient {
         &self,
         req: &PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.patch_apply(req).await;
+        }
         self.post("/v1/patch/apply", req).await
     }
 
@@ -309,6 +349,9 @@ impl DaemonClient {
         &self,
         req: &ImageReadRequest,
     ) -> Result<ImageReadResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.image_read(req).await;
+        }
         self.post("/v1/image/read", req).await
     }
 
@@ -316,6 +359,9 @@ impl DaemonClient {
         &self,
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.file_read(req).await;
+        }
         self.post("/v1/file/read", req).await
     }
 
@@ -323,6 +369,9 @@ impl DaemonClient {
         &self,
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.file_write(req).await;
+        }
         self.post("/v1/file/write", req).await
     }
 
@@ -330,6 +379,9 @@ impl DaemonClient {
         &self,
         req: &FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
+        if let Some(link) = &self.link {
+            return link.file_edit(req).await;
+        }
         self.post("/v1/file/edit", req).await
     }
 

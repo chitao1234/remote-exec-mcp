@@ -113,6 +113,7 @@ fn render_broker_target(target: &BrokerConfigTarget<'_>) -> String {
             r#"[targets.{name}]
 base_url = {base_url}
 allow_insecure_http = true
+mux = false
 expected_daemon_name = {expected_daemon_name}
 {extra_config}"#,
             name = target.name,
@@ -127,6 +128,7 @@ base_url = {base_url}
 ca_pem = {ca_pem}
 client_cert_pem = {client_cert_pem}
 client_key_pem = {client_key_pem}
+mux = false
 expected_daemon_name = {expected_daemon_name}
 {extra_config}"#,
             name = target.name,

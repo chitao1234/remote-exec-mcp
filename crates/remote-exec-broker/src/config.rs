@@ -21,6 +21,8 @@ use crate::port_forward::BrokerPortForwardLimits;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfig {
+    #[serde(default = "default_broker_id")]
+    pub broker_id: String,
     #[serde(default)]
     pub mcp: McpServerConfig,
     #[serde(default)]
@@ -91,6 +93,14 @@ pub struct BrokerToolsConfig {
 }
 
 const fn default_prepend_tool_names() -> bool {
+    true
+}
+
+fn default_broker_id() -> String {
+    "broker".to_string()
+}
+
+const fn default_mux_enabled() -> bool {
     true
 }
 
@@ -281,6 +291,9 @@ pub struct TargetConfig {
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
     pub expected_daemon_name: Option<String>,
+    /// Use the yamux control/RPC transport for this target.
+    #[serde(default = "default_mux_enabled")]
+    pub mux: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,6 +550,7 @@ impl BrokerConfig {
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.broker_id.is_empty(), "broker_id must not be empty");
         self.mcp.validate()?;
         self.transfer_limits.validate()?;
         self.port_forward_limits.validate()?;

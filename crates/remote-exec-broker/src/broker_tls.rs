@@ -6,6 +6,8 @@ mod implementation;
 #[path = "broker_tls_disabled.rs"]
 mod implementation;
 
+#[cfg(feature = "broker-tls")]
+pub(crate) use implementation::build_daemon_tls_connector;
 pub(crate) use implementation::{
     build_daemon_https_client, ensure_broker_url_supported, install_crypto_provider,
 };

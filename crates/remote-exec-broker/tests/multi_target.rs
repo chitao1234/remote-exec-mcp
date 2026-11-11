@@ -918,3 +918,26 @@ async fn wait_for_stale_forward_to_stop_accepting(endpoint: &str, timeout: Durat
         tokio::time::sleep(STALE_FORWARD_POLL).await;
     }
 }
+
+#[tokio::test]
+async fn mux_cluster_runs_exec_and_file_tools() {
+    let cluster = support::spawn_mux_cluster().await;
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "printf mux-cluster-ok",
+                "login": false,
+                "yield_time_ms": 5_000,
+            }),
+        )
+        .await;
+    assert!(
+        result.text_output.contains("mux-cluster-ok"),
+        "{}",
+        result.text_output
+    );
+}

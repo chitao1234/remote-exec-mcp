@@ -56,7 +56,13 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     let reverse_transport = ReverseTransportManager::start(&config).await?;
     let mut targets = BTreeMap::new();
 
-    insert_remote_targets(&config.targets, reverse_transport.as_ref(), &mut targets).await?;
+    insert_remote_targets(
+        &config.targets,
+        reverse_transport.as_ref(),
+        &config.broker_id,
+        &mut targets,
+    )
+    .await?;
     insert_local_target(&config, &mut targets).await?;
 
     Ok(BrokerState::new(BrokerStateInit {
@@ -137,6 +143,7 @@ async fn insert_local_target(
 async fn insert_remote_targets(
     target_configs: &BTreeMap<String, config::TargetConfig>,
     reverse_transport: Option<&ReverseTransportManager>,
+    broker_id: &str,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
     let probes = target_configs
@@ -144,7 +151,7 @@ async fn insert_remote_targets(
         .map(|(name, target_config)| async move {
             (
                 name.clone(),
-                build_remote_target_handle(name, target_config, reverse_transport).await,
+                build_remote_target_handle(name, target_config, reverse_transport, broker_id).await,
             )
         });
 
@@ -159,11 +166,18 @@ async fn build_remote_target_handle(
     name: &str,
     target_config: &config::TargetConfig,
     reverse_transport: Option<&ReverseTransportManager>,
+    broker_id: &str,
 ) -> anyhow::Result<TargetHandle> {
     let expected_name = target_config.expected_daemon_name.clone();
     let reverse_connection =
         reverse_transport.and_then(|transport| transport.target_connection(name));
-    let client = DaemonClient::new(name.to_string(), target_config, reverse_connection).await?;
+    let client = DaemonClient::new(
+        name.to_string(),
+        target_config,
+        reverse_connection,
+        broker_id,
+    )
+    .await?;
     match tokio::time::timeout(
         target_config.timeouts.startup_probe_timeout(),
         client.target_info(),
@@ -359,6 +373,7 @@ mod tests {
 
         let err = match build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -478,6 +493,7 @@ mod tests {
 
     fn remote_http_target(addr: std::net::SocketAddr, startup_probe_ms: u64) -> TargetConfig {
         TargetConfig {
+            mux: false,
             base_url: format!("http://{addr}"),
             http_auth: None,
             timeouts: TargetTimeoutConfig {
@@ -514,6 +530,7 @@ mod tests {
 
         let build = tokio::spawn(build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -563,6 +580,7 @@ mod tests {
 
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -602,6 +620,7 @@ mod tests {
     async fn periodic_target_refresh_task_stops_when_cancelled() {
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -639,6 +658,7 @@ mod tests {
 
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -695,6 +715,7 @@ mod tests {
         targets.insert(
             "reverse-target".to_string(),
             TargetConfig {
+                mux: false,
                 base_url: "reverse://".to_string(),
                 http_auth: Some(auth.clone()),
                 timeouts: TargetTimeoutConfig {
@@ -712,6 +733,7 @@ mod tests {
         );
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -741,6 +763,7 @@ mod tests {
 
         let workdir = tempfile::tempdir().unwrap();
         let daemon = DaemonConfig {
+            daemon_id: None,
             target: "reverse-target".to_string(),
             listen: "127.0.0.1:0".parse().unwrap(),
             connection_mode: DaemonConnectionMode::Reverse,
@@ -885,6 +908,7 @@ mod tests {
         targets.insert(
             "reverse-tls".to_string(),
             TargetConfig {
+                mux: false,
                 base_url: "reverse://".to_string(),
                 http_auth: None,
                 timeouts: TargetTimeoutConfig {
@@ -902,6 +926,7 @@ mod tests {
         );
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -935,6 +960,7 @@ mod tests {
 
         let reverse_daemon = &manifest.daemons["reverse-tls"];
         let daemon = DaemonConfig {
+            daemon_id: None,
             target: "reverse-tls".to_string(),
             listen: "127.0.0.1:0".parse().unwrap(),
             connection_mode: DaemonConnectionMode::Reverse,
@@ -1022,6 +1048,7 @@ mod tests {
         targets.insert(
             "cpp-reverse".to_string(),
             TargetConfig {
+                mux: false,
                 base_url: "reverse://".to_string(),
                 http_auth: Some(auth),
                 timeouts: TargetTimeoutConfig {
@@ -1039,6 +1066,7 @@ mod tests {
         );
         let state = build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 targets,
                 local: None,
@@ -1111,6 +1139,7 @@ mod tests {
         targets.insert(
             DEFAULT_TEST_TARGET.to_string(),
             TargetConfig {
+                mux: false,
                 base_url: "https://127.0.0.1:9443".to_string(),
                 http_auth: None,
                 timeouts: TargetTimeoutConfig::default(),
@@ -1126,6 +1155,7 @@ mod tests {
 
         let err = match build_state(
             BrokerConfig {
+                broker_id: "broker".to_string(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,

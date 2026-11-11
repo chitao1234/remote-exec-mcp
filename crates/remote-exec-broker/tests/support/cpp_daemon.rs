@@ -154,12 +154,12 @@ impl CppDaemonBrokerFixture {
             )
         } else {
             format!(
-                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{CPP_TARGET}\""
+                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = false\nexpected_daemon_name = \"{CPP_TARGET}\""
             )
         };
         #[cfg(not(feature = "broker-tls"))]
         let broker_target = format!(
-            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{CPP_TARGET}\""
+            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = false\nexpected_daemon_name = \"{CPP_TARGET}\""
         );
 
         std::fs::write(
@@ -357,6 +357,7 @@ impl CrashableCppDaemonBrokerFixture {
                 r#"[targets.{target}]
 base_url = "http://{daemon_addr}"
 allow_insecure_http = true
+mux = false
 expected_daemon_name = "{target}"
 
 [local]

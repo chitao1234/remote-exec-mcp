@@ -77,6 +77,53 @@ pub(crate) async fn build_daemon_https_client(
     build_pinned_https_client(config, &ca_pem, &client_cert_pem, &client_key_pem).await
 }
 
+pub(crate) async fn build_daemon_tls_connector(
+    config: &TargetConfig,
+) -> anyhow::Result<tokio_rustls::TlsConnector> {
+    let ca_pem = config
+        .ca_pem
+        .as_ref()
+        .context("ca_pem is required for https targets")?;
+    let client_cert_pem = config
+        .client_cert_pem
+        .as_ref()
+        .context("client_cert_pem is required for https targets")?;
+    let client_key_pem = config
+        .client_key_pem
+        .as_ref()
+        .context("client_key_pem is required for https targets")?;
+    let (ca_pem, client_cert_pem, client_key_pem) = tokio::try_join!(
+        tokio::fs::read(ca_pem),
+        tokio::fs::read(client_cert_pem),
+        tokio::fs::read(client_key_pem),
+    )?;
+
+    let roots = load_roots(&ca_pem)?;
+    let cert_chain = load_certs(&client_cert_pem)?;
+    let key = load_key(&client_key_pem)?;
+    let pinned = match &config.pinned_server_cert_pem {
+        Some(path) => Some(load_pinned_certs(&tokio::fs::read(path).await?)?),
+        None => None,
+    };
+
+    let tls = if config.skip_server_name_verification || pinned.is_some() {
+        let verifier = Arc::new(PinnedServerCertificateVerifier::new(
+            roots,
+            config.skip_server_name_verification,
+            pinned.unwrap_or_default(),
+        )?);
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(cert_chain, key)?
+    } else {
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, key)?
+    };
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(tls)))
+}
+
 async fn build_pinned_https_client(
     config: &TargetConfig,
     ca_pem: &[u8],
@@ -137,7 +184,7 @@ impl PinnedServerCertificateVerifier {
         pinned_leaf_certs: Vec<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !pinned_leaf_certs.is_empty(),
+            !pinned_leaf_certs.is_empty() || skip_server_name_verification,
             "pinned_server_cert_pem must contain at least one certificate"
         );
 
@@ -195,10 +242,11 @@ impl ServerCertVerifier for PinnedServerCertificateVerifier {
             }
         }
 
-        if !self
-            .pinned_leaf_certs
-            .iter()
-            .any(|pinned| pinned.as_slice() == end_entity.as_ref())
+        if !self.pinned_leaf_certs.is_empty()
+            && !self
+                .pinned_leaf_certs
+                .iter()
+                .any(|pinned| pinned.as_slice() == end_entity.as_ref())
         {
             return Err(rustls::Error::General(
                 "pinned server certificate mismatch".to_string(),

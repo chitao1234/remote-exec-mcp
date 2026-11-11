@@ -29,6 +29,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 remote-exec-host = { path = "../remote-exec-host", default-features = false }
+remote-exec-mux = { path = "../remote-exec-mux" }
 remote-exec-proto = { path = "../remote-exec-proto" }
 remote-exec-util = { path = "../remote-exec-util" }
 reqwest = { workspace = true }
@@ -46,6 +47,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+yamux = { workspace = true }
 
 [dev-dependencies]
 gethostname = { workspace = true }

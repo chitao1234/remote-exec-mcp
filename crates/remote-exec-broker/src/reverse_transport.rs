@@ -582,8 +582,10 @@ mod tests {
                 skip_server_name_verification: false,
                 pinned_server_cert_pem: None,
                 expected_daemon_name: Some("reverse-target".to_string()),
+                mux: false,
             },
             Some(reverse_connection),
+            "broker",
         )
         .await
         .unwrap();

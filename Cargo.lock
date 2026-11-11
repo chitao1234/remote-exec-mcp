@@ -1669,6 +1669,7 @@ dependencies = [
  "image",
  "remote-exec-daemon",
  "remote-exec-host",
+ "remote-exec-mux",
  "remote-exec-pki",
  "remote-exec-proto",
  "remote-exec-test-support",
@@ -1689,6 +1690,7 @@ dependencies = [
  "tracing",
  "uuid",
  "x509-parser",
+ "yamux",
  "zstd",
 ]
 

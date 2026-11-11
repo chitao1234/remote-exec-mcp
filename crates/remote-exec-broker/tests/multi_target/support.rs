@@ -35,6 +35,18 @@ pub async fn spawn_cluster() -> ClusterFixture {
     }
 }
 
+pub async fn spawn_mux_cluster() -> ClusterFixture {
+    let daemon_a = DaemonFixture::spawn_mux(DEFAULT_TEST_TARGET).await;
+    let daemon_b = DaemonFixture::spawn_mux("builder-b").await;
+    let broker = BrokerFixture::spawn(&daemon_a, &daemon_b).await;
+
+    ClusterFixture {
+        broker,
+        daemon_a,
+        daemon_b,
+    }
+}
+
 fn apply_quiet_test_logging(command: &mut tokio::process::Command) {
     shared::apply_quiet_test_logging(command);
 }
@@ -273,6 +285,7 @@ pub struct DaemonFixture {
     pub addr: std::net::SocketAddr,
     backend_addr: std::net::SocketAddr,
     pub workdir: PathBuf,
+    mux: bool,
     proxy: TunnelDropProxy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
@@ -280,6 +293,14 @@ pub struct DaemonFixture {
 
 impl DaemonFixture {
     pub async fn spawn(target: &str) -> Self {
+        Self::spawn_with_mux(target, false).await
+    }
+
+    pub async fn spawn_mux(target: &str) -> Self {
+        Self::spawn_with_mux(target, true).await
+    }
+
+    async fn spawn_with_mux(target: &str, mux: bool) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let backend_listener =
             bind_reusable_daemon_test_listener("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -289,6 +310,8 @@ impl DaemonFixture {
         let proxy = TunnelDropProxy::spawn(
             backend_addr,
             shared::tunnel_drop_proxy::TunnelDropProxyOptions {
+                raw_stream: mux,
+                rewrite_plain_requests: !mux,
                 panic_context: "multi-target tunnel-drop proxy",
                 ..Default::default()
             },
@@ -302,6 +325,7 @@ impl DaemonFixture {
             addr,
             backend_addr,
             workdir,
+            mux,
             proxy,
             shutdown: None,
             handle: None,
@@ -330,10 +354,12 @@ impl DaemonFixture {
             r#"[targets.{target}]
 base_url = {base_url}
 allow_insecure_http = true
+mux = {mux}
 expected_daemon_name = {expected_daemon_name}
 "#,
             target = self.target,
             base_url = test_helpers::toml_string(&format!("http://{}", self.addr)),
+            mux = self.mux,
             expected_daemon_name = test_helpers::toml_string(&self.target),
         )
     }
@@ -341,6 +367,7 @@ expected_daemon_name = {expected_daemon_name}
     fn daemon_config(&self) -> remote_exec_daemon::config::DaemonConfig {
         remote_exec_daemon::config::DaemonConfig {
             target: self.target.clone(),
+            daemon_id: None,
             listen: self.backend_addr,
             connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
             reverse: None,
@@ -549,6 +576,7 @@ mod tests {
             addr: "127.0.0.1:9443".parse().unwrap(),
             backend_addr: "127.0.0.1:9444".parse().unwrap(),
             workdir: PathBuf::from("/tmp/workdir"),
+            mux: false,
             proxy: TunnelDropProxy {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),

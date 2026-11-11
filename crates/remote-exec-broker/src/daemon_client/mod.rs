@@ -384,8 +384,10 @@ mod tests {
                 skip_server_name_verification: false,
                 pinned_server_cert_pem: None,
                 expected_daemon_name: None,
+                mux: false,
             },
             None,
+            "broker",
         )
         .await
         .unwrap();

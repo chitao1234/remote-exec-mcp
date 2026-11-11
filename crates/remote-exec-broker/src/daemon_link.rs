@@ -1,0 +1,454 @@
+//! Broker-side yamux connection to one daemon.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::Context;
+use remote_exec_mux::{
+    BoxedIo, BoxedIoStream, MuxHandle, MuxStream, RpcError, RpcOperation, read_response_json,
+    read_welcome, start_client, write_hello, write_json, write_request,
+};
+use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+use remote_exec_proto::wire_contract::{ControlPing, Hello, Welcome};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use yamux::Config;
+
+use crate::config::TargetConfig;
+use crate::daemon_client::DaemonClientError;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct DaemonLink {
+    handle: MuxHandle,
+    control: Mutex<MuxStream>,
+    welcome: Welcome,
+    cached_info: Mutex<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
+    next_ping: AtomicU64,
+}
+
+impl DaemonLink {
+    pub(crate) async fn connect(
+        target_name: &str,
+        config: &TargetConfig,
+        broker_id: &str,
+    ) -> Result<Self, DaemonClientError> {
+        let io = connect_transport(config)
+            .await
+            .map_err(|error| transport_error(target_name, error))?;
+        let (handle, mut inbound, _state) = start_client(io, mux_config());
+        // Drain inbound streams. RPCs are request streams opened by this side;
+        // forward streams will be handled by the forwarding registry later.
+        tokio::spawn(async move {
+            while let Some(stream) = inbound.recv().await {
+                drop(stream);
+            }
+        });
+
+        let mut control = handle
+            .open_stream()
+            .await
+            .map_err(|error| transport_error(target_name, error.into()))?;
+        write_hello(
+            &mut control,
+            &Hello {
+                protocol_version: PROTOCOL_VERSION,
+                broker_id: broker_id.to_string(),
+                capabilities: capabilities(),
+            },
+        )
+        .await
+        .map_err(|error| transport_error(target_name, error.into()))?;
+        let welcome = read_welcome(&mut control)
+            .await
+            .map_err(|error| transport_error(target_name, error.into()))?;
+        if welcome.protocol_version != PROTOCOL_VERSION {
+            return Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon `{target_name}` negotiated protocol version {}, expected {PROTOCOL_VERSION}",
+                welcome.protocol_version
+            )));
+        }
+        tracing::info!(
+            target = target_name,
+            daemon_id = %welcome.daemon_id,
+            connection_id = %welcome.connection_id,
+            "daemon mux connection established"
+        );
+        Ok(Self {
+            handle,
+            control: Mutex::new(control),
+            welcome,
+            cached_info: Mutex::new(None),
+            next_ping: AtomicU64::new(1),
+        })
+    }
+
+    #[allow(dead_code, reason = "forwarding will read negotiated limits")]
+    pub(crate) fn welcome(&self) -> &Welcome {
+        &self.welcome
+    }
+
+    pub(crate) async fn health(
+        &self,
+    ) -> Result<remote_exec_proto::rpc::HealthCheckResponse, DaemonClientError> {
+        self.ping().await?;
+        let cached = self.cached_info.lock().await.clone();
+        let (daemon_version, daemon_instance_id) = match cached {
+            Some(info) => (info.identity.daemon_version, info.daemon_instance_id),
+            None => (
+                self.welcome.daemon_id.clone(),
+                hex_id(&self.welcome.instance_id.0),
+            ),
+        };
+        Ok(remote_exec_proto::rpc::HealthCheckResponse {
+            status: remote_exec_proto::rpc::HealthStatus::Ok,
+            daemon_version,
+            daemon_instance_id,
+        })
+    }
+
+    pub(crate) async fn ping(&self) -> Result<(), DaemonClientError> {
+        let sequence = self.next_ping.fetch_add(1, Ordering::Relaxed);
+        let mut control = self.control.lock().await;
+        write_json(&mut *control, MessageKind::Ping, &ControlPing { sequence })
+            .await
+            .map_err(|error| transport_error("daemon", error.into()))?;
+        let result = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            loop {
+                let (kind, body) = remote_exec_mux::read_frame(&mut *control)
+                    .await
+                    .map_err(|error| transport_error("daemon", error.into()))?;
+                match kind {
+                    MessageKind::Pong => {
+                        let pong: ControlPing = serde_json::from_slice(&body).map_err(|error| {
+                            DaemonClientError::Decode(anyhow::Error::from(error))
+                        })?;
+                        if pong.sequence == sequence {
+                            return Ok(());
+                        }
+                    }
+                    MessageKind::Error => {
+                        let error: remote_exec_proto::wire_contract::Error =
+                            serde_json::from_slice(&body).map_err(|error| {
+                                DaemonClientError::Decode(anyhow::Error::from(error))
+                            })?;
+                        return Err(DaemonClientError::Rpc {
+                            error: remote_exec_mux::wire_to_domain(&error),
+                        });
+                    }
+                    other => {
+                        return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                            "unexpected control message {}",
+                            other.name()
+                        )));
+                    }
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon control ping timed out"
+            ))),
+        }
+    }
+
+    pub(crate) async fn target_info(
+        &self,
+    ) -> Result<remote_exec_proto::rpc::TargetInfoResponse, DaemonClientError> {
+        let info: remote_exec_proto::rpc::TargetInfoResponse =
+            self.rpc(RpcOperation::TargetInfo, &()).await?;
+        *self.cached_info.lock().await = Some(info.clone());
+        Ok(info)
+    }
+
+    pub(crate) async fn exec_start(
+        &self,
+        request: &remote_exec_proto::rpc::ExecStartRequest,
+        timeout: Duration,
+    ) -> Result<remote_exec_proto::rpc::ExecResponse, DaemonClientError> {
+        self.rpc_with_timeout(RpcOperation::ExecStart, request, timeout)
+            .await
+    }
+
+    pub(crate) async fn exec_write(
+        &self,
+        request: &remote_exec_proto::rpc::ExecWriteRequest,
+        timeout: Duration,
+    ) -> Result<remote_exec_proto::rpc::ExecResponse, DaemonClientError> {
+        self.rpc_with_timeout(RpcOperation::ExecWrite, request, timeout)
+            .await
+    }
+
+    pub(crate) async fn patch_apply(
+        &self,
+        request: &remote_exec_proto::rpc::PatchApplyRequest,
+    ) -> Result<remote_exec_proto::rpc::PatchApplyResponse, DaemonClientError> {
+        self.rpc(RpcOperation::PatchApply, request).await
+    }
+
+    pub(crate) async fn image_read(
+        &self,
+        request: &remote_exec_proto::rpc::ImageReadRequest,
+    ) -> Result<remote_exec_proto::rpc::ImageReadResponse, DaemonClientError> {
+        self.rpc(RpcOperation::ImageRead, request).await
+    }
+
+    pub(crate) async fn file_read(
+        &self,
+        request: &remote_exec_proto::rpc::FileReadRequest,
+    ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
+        self.rpc(RpcOperation::FileRead, request).await
+    }
+
+    pub(crate) async fn file_write(
+        &self,
+        request: &remote_exec_proto::rpc::FileWriteRequest,
+    ) -> Result<remote_exec_proto::rpc::FileWriteResponse, DaemonClientError> {
+        self.rpc(RpcOperation::FileWrite, request).await
+    }
+
+    pub(crate) async fn file_edit(
+        &self,
+        request: &remote_exec_proto::rpc::FileEditRequest,
+    ) -> Result<remote_exec_proto::rpc::FileEditResponse, DaemonClientError> {
+        self.rpc(RpcOperation::FileEdit, request).await
+    }
+
+    async fn rpc<Req, Resp>(
+        &self,
+        operation: RpcOperation,
+        request: &Req,
+    ) -> Result<Resp, DaemonClientError>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        self.rpc_inner(operation, request).await
+    }
+
+    async fn rpc_with_timeout<Req, Resp>(
+        &self,
+        operation: RpcOperation,
+        request: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, DaemonClientError>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        match tokio::time::timeout(timeout, self.rpc_inner(operation, request)).await {
+            Ok(result) => result,
+            Err(_) => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "{operation:?} RPC timed out after {timeout:?}"
+            ))),
+        }
+    }
+
+    async fn rpc_inner<Req, Resp>(
+        &self,
+        operation: RpcOperation,
+        request: &Req,
+    ) -> Result<Resp, DaemonClientError>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let mut stream = self
+            .handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        write_request(&mut stream, operation, request)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        read_response_json(&mut stream, operation)
+            .await
+            .map_err(map_rpc_error)
+    }
+}
+
+fn map_rpc_error(error: RpcError) -> DaemonClientError {
+    match error {
+        RpcError::Transport(error) => DaemonClientError::Transport(error.into()),
+        RpcError::Remote(error) => DaemonClientError::Rpc { error },
+        RpcError::Protocol(message) => DaemonClientError::Decode(anyhow::anyhow!(message)),
+    }
+}
+
+fn transport_error(target_name: &str, error: anyhow::Error) -> DaemonClientError {
+    DaemonClientError::Transport(
+        error.context(format!("daemon mux connection to `{target_name}` failed")),
+    )
+}
+
+async fn connect_transport(config: &TargetConfig) -> anyhow::Result<BoxedIo> {
+    let url = reqwest::Url::parse(&config.base_url)
+        .with_context(|| format!("invalid target base_url `{}`", config.base_url))?;
+    let host = url
+        .host_str()
+        .context("target base_url is missing a host")?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .context("target base_url is missing a port")?;
+    let address = format!("{host}:{port}");
+    let connect = tokio::time::timeout(
+        config.timeouts.connect_timeout(),
+        TcpStream::connect(&address),
+    )
+    .await
+    .context("daemon mux connect timed out")??;
+    connect.set_nodelay(true)?;
+
+    match config.transport_kind() {
+        crate::config::TargetTransportKind::Http => Ok(Box::new(connect) as Box<dyn BoxedIoStream>),
+        crate::config::TargetTransportKind::Https => {
+            #[cfg(feature = "broker-tls")]
+            {
+                let connector = crate::broker_tls::build_daemon_tls_connector(config).await?;
+                let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                    .with_context(|| format!("invalid TLS server name `{host}`"))?;
+                let tls = tokio::time::timeout(
+                    config.timeouts.connect_timeout(),
+                    connector.connect(server_name, connect),
+                )
+                .await
+                .context("daemon mux TLS handshake timed out")??;
+                Ok(Box::new(tls) as Box<dyn BoxedIoStream>)
+            }
+            #[cfg(not(feature = "broker-tls"))]
+            {
+                anyhow::bail!(crate::broker_tls::BROKER_TLS_FEATURE_REQUIRED_MESSAGE);
+            }
+        }
+    }
+}
+
+fn mux_config() -> Config {
+    Config::default()
+}
+
+fn capabilities() -> Vec<String> {
+    vec!["mux".to_string(), "rpc".to_string(), "forward".to_string()]
+}
+
+fn hex_id(bytes: &[u8; 16]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(32);
+    for byte in bytes {
+        text.push(DIGITS[(byte >> 4) as usize] as char);
+        text.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DaemonLink;
+    use crate::config::{TargetConfig, TargetTimeoutConfig};
+
+    async fn spawn_daemon() -> (
+        std::net::SocketAddr,
+        tempfile::TempDir,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let workdir = tempdir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = remote_exec_daemon::config::DaemonConfig {
+            target: "builder-a".to_string(),
+            daemon_id: Some("daemon-a".to_string()),
+            listen: addr,
+            connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
+            reverse: None,
+            default_workdir: workdir,
+            windows_posix_root: None,
+            transport: remote_exec_daemon::config::DaemonTransport::Http,
+            http_auth: None,
+            sandbox: None,
+            enable_transfer_compression: true,
+            transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+            max_open_sessions: remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
+            allow_login_shell: true,
+            allow_exec: true,
+            allow_apply_patch: true,
+            pty: remote_exec_host::config::PtyMode::None,
+            default_shell: None,
+            yield_time: remote_exec_host::config::YieldTimeConfig::default(),
+            port_forward_limits: remote_exec_host::config::HostPortForwardLimits::default(),
+            experimental_apply_patch_target_encoding_autodetect: false,
+            process_environment: remote_exec_host::config::ProcessEnvironment::capture_current(),
+            tls: None,
+            request_timeout_ms: 300_000,
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(remote_exec_daemon::test_support::run_until_on_listener(
+            config,
+            listener,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        (addr, tempdir, shutdown_tx, handle)
+    }
+
+    fn target_config(addr: std::net::SocketAddr) -> TargetConfig {
+        TargetConfig {
+            base_url: format!("http://{addr}"),
+            http_auth: None,
+            timeouts: TargetTimeoutConfig::default(),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            allow_insecure_http: true,
+            skip_server_name_verification: false,
+            pinned_server_cert_pem: None,
+            expected_daemon_name: Some("builder-a".to_string()),
+            mux: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn link_handshakes_and_runs_rpc() {
+        let (addr, _tempdir, shutdown, handle) = spawn_daemon().await;
+        let link = DaemonLink::connect("builder-a", &target_config(addr), "broker-test")
+            .await
+            .unwrap();
+        assert_eq!(link.welcome().daemon_id, "daemon-a");
+
+        link.ping().await.unwrap();
+        let info = link.target_info().await.unwrap();
+        assert_eq!(info.target, "builder-a");
+        assert!(!info.identity.daemon_version.is_empty());
+
+        let response = link
+            .exec_start(
+                &remote_exec_proto::rpc::ExecStartRequest {
+                    cmd: "printf mux-link".to_string(),
+                    workdir: None,
+                    shell: None,
+                    tty: false,
+                    yield_time_ms: Some(250),
+                    max_output_tokens: None,
+                    login: None,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(response.output().output.contains("mux-link"));
+
+        let health = link.health().await.unwrap();
+        assert_eq!(health.daemon_instance_id, info.daemon_instance_id);
+
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+}
