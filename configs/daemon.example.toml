@@ -16,8 +16,17 @@ allow_login_shell = true
 # are closed during daemon shutdown or restart.
 
 # Optional. Maximum live exec sessions retained by the Rust daemon. When this
-# limit is full, older sessions are pruned, preferring completed sessions.
+# limit is reached, new sessions are rejected with `exec_session_limit_exceeded`.
 #max_open_sessions = 64
+
+# Optional. Bounded daemon-side output replay window for exec sessions. The
+# window covers output produced while no consumer is attached and is trimmed
+# from the oldest bytes. It is not durable across a daemon restart. The window
+# size times `max_open_sessions` must not exceed `total_bytes`.
+#[exec_replay]
+#dir = "/var/lib/remote-exec/exec-replay"
+#window_bytes = 16777216
+#total_bytes = 1073741824
 
 # Optional. Defaults to "tls" when the daemon is built with the default `tls`
 # Cargo feature. Set to "http" to serve the Rust daemon over plain HTTP

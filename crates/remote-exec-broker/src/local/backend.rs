@@ -15,11 +15,13 @@ pub struct LocalDaemonClient {
 
 impl LocalDaemonClient {
     pub fn new(
+        broker_id: &str,
         config: &crate::config::LocalTargetConfig,
         sandbox: Option<remote_exec_proto::sandbox::FilesystemSandbox>,
         enable_transfer_compression: bool,
     ) -> anyhow::Result<Self> {
-        let host_config = config.host_runtime_config(sandbox, enable_transfer_compression);
+        let host_config =
+            config.host_runtime_config(broker_id, sandbox, enable_transfer_compression);
         let state = remote_exec_host::build_runtime_state(host_config)?;
         Ok(Self {
             state: Arc::new(state),

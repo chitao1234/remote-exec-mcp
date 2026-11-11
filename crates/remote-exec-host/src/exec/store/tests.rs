@@ -47,7 +47,7 @@ fn sleep_script(seconds: u64) -> String {
 }
 
 fn spawn_pipe_session(script: &str) -> session::LiveSession {
-    session::spawn(
+    session::spawn_test_session(
         &shell_argv(script),
         test_workdir(),
         false,
@@ -62,7 +62,7 @@ async fn lock_rejects_stale_snapshot_after_session_replacement() {
     let session_id = "session-1";
     let cmd = shell_argv(&sleep_script(2));
 
-    let first = session::spawn(
+    let first = session::spawn_test_session(
         &cmd,
         test_workdir(),
         false,
@@ -78,7 +78,7 @@ async fn lock_rejects_stale_snapshot_after_session_replacement() {
             .expect("session must exist for stale snapshot")
     };
 
-    let replacement = session::spawn(
+    let replacement = session::spawn_test_session(
         &cmd,
         test_workdir(),
         false,
@@ -108,7 +108,7 @@ async fn retire_prevents_waiting_lock_from_reusing_session() {
     let session_id = "session-1";
     let cmd = shell_argv(&sleep_script(2));
 
-    let session = session::spawn(
+    let session = session::spawn_test_session(
         &cmd,
         test_workdir(),
         false,
@@ -269,4 +269,23 @@ async fn insert_rejects_at_limit_without_killing_live_sessions() {
     assert_eq!(error, super::SessionLimitReached);
     assert!(store.lock("session-1").await.is_some());
     assert!(store.lock("session-2").await.is_some());
+}
+
+#[tokio::test]
+async fn limit_rejection_discards_the_new_replay_capture() {
+    let store = SessionStore::new(1);
+    store
+        .insert_for_test(
+            "session-1".to_string(),
+            spawn_pipe_session(&sleep_script(2)),
+        )
+        .await;
+
+    let rejected = spawn_pipe_session(&sleep_script(2));
+    let replay_dir = rejected.replay_dir().to_path_buf();
+    assert!(replay_dir.exists());
+
+    let result = store.insert("session-2".to_string(), rejected).await;
+    assert!(matches!(result, Err(super::SessionLimitReached)));
+    assert!(!replay_dir.exists(), "rejected session kept its replay dir");
 }

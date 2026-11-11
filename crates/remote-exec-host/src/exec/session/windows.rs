@@ -10,7 +10,9 @@ use anyhow::bail;
 use winptyrs::EnvBlock;
 
 use crate::config::{ProcessEnvironment, WindowsPtyBackendOverride};
+use crate::exec::replay_root::ReplayRoot;
 
+use super::output_pump::SessionWriter;
 use super::{LiveSession, SpawnCommand, portable_pty_probe, spawn_pty};
 #[cfg(feature = "winpty")]
 use super::{SessionChild, new_winpty_live_session};
@@ -84,13 +86,20 @@ fn spawn_compiled_winpty_session(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
+    let replay = replay_root
+        .open(session_id)
+        .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
     let (session, receiver) =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
     Ok(new_winpty_live_session(
         true,
-        SessionChild::Winpty(session),
+        SessionChild::Winpty(session.clone()),
+        SessionWriter::Winpty(session),
         receiver,
+        replay,
     ))
 }
 
@@ -99,8 +108,10 @@ fn spawn_compiled_winpty_session(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
-    let _ = (cmd, cwd, environment);
+    let _ = (cmd, cwd, environment, replay_root, session_id);
     bail!("{}", winpty_feature_disabled_message())
 }
 
@@ -138,14 +149,18 @@ pub(super) fn spawn_tty_session(
     cwd: &Path,
     windows_pty_backend_override: Option<WindowsPtyBackendOverride>,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     match select_pty_backend_with_override(
         windows_pty_backend_override,
         portable_pty_probe,
         compiled_winpty_probe,
     ) {
-        Some(PtyBackend::PortablePty) => spawn_pty(cmd, cwd, environment),
-        Some(PtyBackend::Winpty) => spawn_compiled_winpty_session(cmd, cwd, environment),
+        Some(PtyBackend::PortablePty) => spawn_pty(cmd, cwd, environment, replay_root, session_id),
+        Some(PtyBackend::Winpty) => {
+            spawn_compiled_winpty_session(cmd, cwd, environment, replay_root, session_id)
+        }
         None => bail!("tty is not supported on this host"),
     }
 }
@@ -298,15 +313,28 @@ async fn smoke_test_windows_backend(
     cwd: &Path,
     environment: &ProcessEnvironment,
 ) -> String {
+    let replay_root = ReplayRoot::new(
+        crate::config::ExecReplayConfig {
+            dir: std::env::temp_dir().join("remote-exec-pty-debug"),
+            ..Default::default()
+        },
+        "pty-debug".to_string(),
+        crate::ids::new_instance_id(),
+    );
+    let session_id = crate::ids::new_exec_session_id();
     match backend {
-        PtyBackend::PortablePty => match spawn_pty(cmd, cwd, environment) {
-            Ok(session) => summarize_windows_backend_session(session, backend).await,
-            Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
-        },
-        PtyBackend::Winpty => match spawn_compiled_winpty_session(cmd, cwd, environment) {
-            Ok(session) => summarize_windows_backend_session(session, backend).await,
-            Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
-        },
+        PtyBackend::PortablePty => {
+            match spawn_pty(cmd, cwd, environment, &replay_root, &session_id) {
+                Ok(session) => summarize_windows_backend_session(session, backend).await,
+                Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
+            }
+        }
+        PtyBackend::Winpty => {
+            match spawn_compiled_winpty_session(cmd, cwd, environment, &replay_root, &session_id) {
+                Ok(session) => summarize_windows_backend_session(session, backend).await,
+                Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
+            }
+        }
     }
 }
 

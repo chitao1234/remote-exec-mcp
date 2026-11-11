@@ -56,6 +56,7 @@ pub struct HostRuntimeState {
     pub(crate) daemon_instance_id: String,
     pub(crate) shutdown: CancellationToken,
     pub(crate) sessions: crate::exec::store::SessionStore,
+    pub(crate) replay_root: crate::exec::replay_root::ReplayRoot,
     pub(crate) port_forward_sessions: crate::port_forward::TunnelSessionStore,
     pub(crate) port_forward_limiter: Arc<crate::port_forward::PortForwardLimiter>,
     pub(crate) background_tasks: BackgroundTasks,
@@ -122,6 +123,12 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
 
     let port_forward_limits = config.port_forward_limits;
     let max_open_sessions = config.max_open_sessions;
+    let daemon_instance_id = crate::ids::new_instance_id();
+    let replay_root = crate::exec::replay_root::ReplayRoot::new(
+        config.exec_replay.clone(),
+        config.daemon_id.clone(),
+        daemon_instance_id.clone(),
+    );
 
     Ok(HostRuntimeState {
         config: Arc::new(config),
@@ -130,9 +137,10 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
         supports_pty,
         supports_transfer_compression,
         windows_pty_backend_override,
-        daemon_instance_id: crate::ids::new_instance_id(),
+        daemon_instance_id,
         shutdown: CancellationToken::new(),
         sessions: crate::exec::store::SessionStore::new(max_open_sessions),
+        replay_root,
         port_forward_sessions: crate::port_forward::TunnelSessionStore::default(),
         port_forward_limiter: Arc::new(crate::port_forward::PortForwardLimiter::new(
             port_forward_limits,

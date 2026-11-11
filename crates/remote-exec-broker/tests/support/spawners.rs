@@ -154,13 +154,20 @@ fn render_local_broker_config(local: &LocalBrokerConfig<'_>) -> String {
             ""
         };
     let extra_config = render_extra_config(local.extra_config);
+    let exec_replay_dir = local
+        .default_workdir
+        .parent()
+        .unwrap_or(local.default_workdir)
+        .join("exec-replay");
     format!(
         r#"[local]
 default_workdir = {default_workdir}
+exec_replay = {{ dir = {exec_replay_dir} }}
 {experimental_apply_patch_target_encoding_autodetect}
 {extra_config}
 "#,
         default_workdir = toml_string(&local.default_workdir.display().to_string()),
+        exec_replay_dir = toml_string(&exec_replay_dir.display().to_string()),
         experimental_apply_patch_target_encoding_autodetect =
             experimental_apply_patch_target_encoding_autodetect,
         extra_config = extra_config,

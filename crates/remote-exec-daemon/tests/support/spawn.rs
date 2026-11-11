@@ -77,6 +77,13 @@ pub(crate) fn base_daemon_config(
         pty,
         default_shell: None,
         yield_time: remote_exec_daemon::config::YieldTimeConfig::default(),
+        exec_replay: remote_exec_host::ExecReplayConfig {
+            dir: default_workdir
+                .parent()
+                .map(|parent| parent.join("exec-replay"))
+                .unwrap_or_else(|| default_workdir.join(".exec-replay")),
+            ..Default::default()
+        },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,
@@ -407,11 +414,14 @@ where
 listen = {listen}
 default_workdir = {default_workdir}
 transport = "http"
+exec_replay = {{ dir = {exec_replay_dir} }}
 {extra_config}
 "#,
             target = toml_string(target),
             listen = toml_string(&addr.to_string()),
             default_workdir = toml_string(&workdir.display().to_string()),
+            exec_replay_dir =
+                toml_string(&tempdir.path().join("exec-replay").display().to_string()),
         ),
     )
     .unwrap();

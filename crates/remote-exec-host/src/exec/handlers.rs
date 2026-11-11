@@ -34,12 +34,15 @@ pub async fn exec_start_local(
     }
     log_exec_start_request(&state, &req);
     let prepared = prepare_exec_start(&state, &req)?;
+    let daemon_session_id = crate::ids::new_exec_session_id();
     let mut session = session::spawn_with_windows_pty_backend_override(
         &prepared.command,
         &prepared.cwd,
         req.tty,
         state.windows_pty_backend_override,
         &prepared.process_environment,
+        &state.replay_root,
+        &daemon_session_id,
     )
     .map_err(internal_error)?;
 
@@ -50,7 +53,6 @@ pub async fn exec_start_local(
         let chunk = session.read_available().await.map_err(internal_error)?;
         if !chunk.is_empty() {
             output.push_str(&chunk);
-            session.record_output(&chunk);
         }
 
         if let Some(response) = completed_response_if_exited(
@@ -67,8 +69,14 @@ pub async fn exec_start_local(
         tokio::time::sleep(EXEC_POLL_INTERVAL).await;
     }
 
-    let started =
-        store_running_session(state.as_ref(), session, output, req.max_output_tokens).await?;
+    let started = store_running_session(
+        state.as_ref(),
+        daemon_session_id,
+        session,
+        output,
+        req.max_output_tokens,
+    )
+    .await?;
     tracing::info!(
         target = %state.config.target,
         daemon_session_id = %started.daemon_session_id,
@@ -258,12 +266,14 @@ async fn finish_completed_response(
             .await
             .map_err(internal_error)?,
     );
-    Ok(finish_response(
+    let response = finish_response(
         &state.daemon_instance_id,
         session,
         output,
         max_output_tokens,
-    ))
+    );
+    session.discard_capture().await;
+    Ok(response)
 }
 
 async fn completed_response_if_exited(
@@ -283,11 +293,11 @@ async fn completed_response_if_exited(
 
 async fn store_running_session(
     state: &AppState,
+    daemon_session_id: String,
     session: session::LiveSession,
     output: String,
     max_output_tokens: Option<u32>,
 ) -> Result<ExecStartResponse, HostRpcError> {
-    let daemon_session_id = crate::ids::new_exec_session_id();
     let insert_outcome = state
         .sessions
         .insert(daemon_session_id.clone(), session)

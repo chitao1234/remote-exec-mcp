@@ -14,6 +14,80 @@ pub use environment::ProcessEnvironment;
 pub use yield_time::{YieldTimeConfig, YieldTimeOperation, YieldTimeOperationConfig};
 
 pub const DEFAULT_MAX_OPEN_SESSIONS: usize = 64;
+pub const DEFAULT_EXEC_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_EXEC_REPLAY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Daemon-side exec replay window.
+///
+/// The replay log covers output produced while no consumer is attached. It is
+/// bounded per session and in total, and it is not durable across a daemon
+/// restart.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ExecReplayConfig {
+    pub dir: PathBuf,
+    pub window_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl Default for ExecReplayConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_exec_replay_dir(),
+            window_bytes: DEFAULT_EXEC_REPLAY_WINDOW_BYTES,
+            total_bytes: DEFAULT_EXEC_REPLAY_TOTAL_BYTES,
+        }
+    }
+}
+
+impl ExecReplayConfig {
+    pub fn validate(&self, max_open_sessions: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.dir.as_os_str().is_empty(),
+            "exec_replay.dir must not be empty"
+        );
+        anyhow::ensure!(
+            self.window_bytes > 0,
+            "exec_replay.window_bytes must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.total_bytes > 0,
+            "exec_replay.total_bytes must be greater than zero"
+        );
+        let required = self
+            .window_bytes
+            .saturating_mul(u64::try_from(max_open_sessions).unwrap_or(u64::MAX));
+        anyhow::ensure!(
+            required <= self.total_bytes,
+            "exec_replay.window_bytes * max_open_sessions must not exceed exec_replay.total_bytes"
+        );
+        Ok(())
+    }
+}
+
+fn default_exec_replay_dir() -> PathBuf {
+    state_root()
+        .map(|root| root.join("exec-replay"))
+        .unwrap_or_else(|| std::env::temp_dir().join("remote-exec").join("exec-replay"))
+}
+
+fn state_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|root| PathBuf::from(root).join("remote-exec"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })
+            .map(|root| root.join("remote-exec"))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsPtyBackendOverride {
@@ -34,6 +108,7 @@ pub enum PtyMode {
 #[derive(Debug, Clone)]
 pub struct HostRuntimeConfig {
     pub target: String,
+    pub daemon_id: String,
     pub default_workdir: PathBuf,
     pub windows_posix_root: Option<PathBuf>,
     pub sandbox: Option<FilesystemSandbox>,
@@ -46,6 +121,7 @@ pub struct HostRuntimeConfig {
     pub pty: PtyMode,
     pub default_shell: Option<String>,
     pub yield_time: YieldTimeConfig,
+    pub exec_replay: ExecReplayConfig,
     pub port_forward_limits: HostPortForwardLimits,
     pub experimental_apply_patch_target_encoding_autodetect: bool,
     pub process_environment: ProcessEnvironment,
@@ -73,6 +149,7 @@ impl Default for HostRuntimeConfigValidation {
 #[derive(Debug, Clone, Copy)]
 pub struct HostRuntimeConfigSource<'a> {
     pub target: &'a str,
+    pub daemon_id: &'a str,
     pub default_workdir: &'a Path,
     pub windows_posix_root: Option<&'a Path>,
     pub sandbox: Option<&'a FilesystemSandbox>,
@@ -85,6 +162,7 @@ pub struct HostRuntimeConfigSource<'a> {
     pub pty: PtyMode,
     pub default_shell: Option<&'a str>,
     pub yield_time: YieldTimeConfig,
+    pub exec_replay: &'a ExecReplayConfig,
     pub port_forward_limits: HostPortForwardLimits,
     pub experimental_apply_patch_target_encoding_autodetect: bool,
     pub process_environment: &'a ProcessEnvironment,
@@ -94,6 +172,7 @@ impl HostRuntimeConfigSource<'_> {
     pub fn into_config(self) -> HostRuntimeConfig {
         HostRuntimeConfig {
             target: self.target.to_string(),
+            daemon_id: self.daemon_id.to_string(),
             default_workdir: self.default_workdir.to_path_buf(),
             windows_posix_root: self.windows_posix_root.map(Path::to_path_buf),
             sandbox: self.sandbox.cloned(),
@@ -106,6 +185,7 @@ impl HostRuntimeConfigSource<'_> {
             pty: self.pty,
             default_shell: self.default_shell.map(str::to_string),
             yield_time: self.yield_time,
+            exec_replay: self.exec_replay.clone(),
             port_forward_limits: self.port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
@@ -286,6 +366,7 @@ impl HostRuntimeConfig {
             self.max_open_sessions > 0,
             "max_open_sessions must be greater than zero"
         );
+        self.exec_replay.validate(self.max_open_sessions)?;
         self.port_forward_limits.validate()?;
         Ok(())
     }

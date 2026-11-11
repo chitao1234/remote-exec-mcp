@@ -47,6 +47,7 @@ fn build_local_port_runtime() -> anyhow::Result<remote_exec_host::HostRuntimeSta
 fn local_port_forward_config(default_workdir: PathBuf) -> HostRuntimeConfig {
     HostRuntimeConfig {
         target: TARGET_NAME.to_string(),
+        daemon_id: TARGET_NAME.to_string(),
         default_workdir,
         windows_posix_root: None,
         sandbox: None,
@@ -59,6 +60,7 @@ fn local_port_forward_config(default_workdir: PathBuf) -> HostRuntimeConfig {
         pty: PtyMode::None,
         default_shell: None,
         yield_time: YieldTimeConfig::default(),
+        exec_replay: Default::default(),
         port_forward_limits: HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: ProcessEnvironment::capture_current(),

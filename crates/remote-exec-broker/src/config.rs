@@ -386,6 +386,8 @@ pub struct LocalTargetConfig {
     #[serde(default)]
     pub yield_time: YieldTimeConfig,
     #[serde(default)]
+    pub exec_replay: remote_exec_host::ExecReplayConfig,
+    #[serde(default)]
     pub transfer_limits: TransferLimits,
     #[serde(default)]
     pub port_forward_limits: HostPortForwardLimits,
@@ -469,12 +471,14 @@ impl TargetConfig {
 impl LocalTargetConfig {
     fn host_runtime_config_source<'a>(
         &'a self,
+        broker_id: &'a str,
         sandbox: Option<&'a FilesystemSandbox>,
         enable_transfer_compression: bool,
         process_environment: &'a ProcessEnvironment,
     ) -> HostRuntimeConfigSource<'a> {
         HostRuntimeConfigSource {
             target: local::TARGET_NAME,
+            daemon_id: broker_id,
             default_workdir: &self.default_workdir,
             windows_posix_root: self.windows_posix_root.as_deref(),
             sandbox,
@@ -487,6 +491,7 @@ impl LocalTargetConfig {
             pty: self.pty,
             default_shell: self.default_shell.as_deref(),
             yield_time: self.yield_time,
+            exec_replay: &self.exec_replay,
             port_forward_limits: self.port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
@@ -496,11 +501,13 @@ impl LocalTargetConfig {
 
     pub fn host_runtime_config(
         &self,
+        broker_id: &str,
         sandbox: Option<FilesystemSandbox>,
         enable_transfer_compression: bool,
     ) -> HostRuntimeConfig {
         let process_environment = ProcessEnvironment::capture_current();
         HostRuntimeConfig::from_source(self.host_runtime_config_source(
+            broker_id,
             sandbox.as_ref(),
             enable_transfer_compression,
             &process_environment,
@@ -509,14 +516,18 @@ impl LocalTargetConfig {
 
     fn validate_host_runtime_config(
         &self,
+        broker_id: &str,
         sandbox: Option<&FilesystemSandbox>,
         enable_transfer_compression: bool,
     ) -> anyhow::Result<HostRuntimeConfig> {
         let process_environment = ProcessEnvironment::capture_current();
-        self.host_runtime_config_source(sandbox, enable_transfer_compression, &process_environment)
-            .into_normalized_validated_config(HostRuntimeConfigValidation::new(
-                "local.default_workdir",
-            ))
+        self.host_runtime_config_source(
+            broker_id,
+            sandbox,
+            enable_transfer_compression,
+            &process_environment,
+        )
+        .into_normalized_validated_config(HostRuntimeConfigValidation::new("local.default_workdir"))
     }
 }
 
@@ -540,6 +551,7 @@ impl BrokerConfig {
         if let Some(LocalConfig::Embedded(local)) = &mut self.local {
             let process_environment = ProcessEnvironment::capture_current();
             let mut host_config = HostRuntimeConfig::from_source(local.host_runtime_config_source(
+                &self.broker_id,
                 None,
                 self.enable_transfer_compression,
                 &process_environment,
@@ -596,6 +608,7 @@ impl BrokerConfig {
                 LocalConfig::Embedded(local) => {
                     local
                         .validate_host_runtime_config(
+                            &self.broker_id,
                             self.host_sandbox.as_ref(),
                             self.enable_transfer_compression,
                         )

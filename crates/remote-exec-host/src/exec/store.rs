@@ -74,9 +74,11 @@ impl SessionStore {
         let warning_threshold = self.warning_threshold();
         let session_id_for_log = session_id.clone();
         let shared_session = Arc::new(Mutex::new(session));
-        let guard = shared_session.clone().lock_owned().await;
+        let mut guard = shared_session.clone().lock_owned().await;
         let mut sessions = self.inner.write().await;
         if sessions.len() >= self.limit {
+            drop(sessions);
+            guard.discard_capture().await;
             return Err(SessionLimitReached);
         }
         let crossed_warning_threshold =

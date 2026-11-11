@@ -3,24 +3,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::super::canonical::TextSanitizer;
-use super::super::transcript::TranscriptBuffer;
 #[cfg(not(unix))]
 use super::child::ChildStatus;
 use super::child::SessionChild;
-
-const TRANSCRIPT_LIMIT_BYTES: usize = 1024 * 1024;
+use super::output_pump::{READ_CHUNK_BYTES, SessionOutput, SessionWriter, start_output_pump};
+use crate::exec::replay_log::ReplayLog;
 
 pub struct LiveSession {
     pub tty: bool,
     pub started_at: Instant,
-    pub transcript: TranscriptBuffer,
     pub(crate) child: SessionChild,
-    pub(super) receiver: UnboundedReceiver<String>,
+    writer: SessionWriter,
+    output: SessionOutput,
+    read_offset: u64,
     pub(super) exit_code: Option<i32>,
-    terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
-    sanitizer: Option<TextSanitizer>,
-    #[cfg(unix)]
-    exit_watch: tokio::sync::watch::Receiver<Option<Option<i32>>>,
 }
 
 pub(crate) enum OutputWait {
@@ -32,12 +28,16 @@ pub(crate) enum OutputWait {
 pub(super) fn new_live_session(
     tty: bool,
     child: SessionChild,
+    writer: SessionWriter,
     receiver: UnboundedReceiver<String>,
+    replay: ReplayLog,
 ) -> LiveSession {
     new_live_session_with_terminal_output_state(
         tty,
         child,
+        writer,
         receiver,
+        replay,
         tty.then(super::pty_filter::TerminalOutputState::default),
     )
 }
@@ -46,86 +46,76 @@ pub(super) fn new_live_session(
 pub(super) fn new_winpty_live_session(
     tty: bool,
     child: SessionChild,
+    writer: SessionWriter,
     receiver: UnboundedReceiver<String>,
+    replay: ReplayLog,
 ) -> LiveSession {
     new_live_session_with_terminal_output_state(
         tty,
         child,
+        writer,
         receiver,
+        replay,
         Some(super::pty_filter::TerminalOutputState::winpty()),
     )
-}
-
-#[cfg(unix)]
-fn spawn_exit_watcher(pid: Option<u32>) -> tokio::sync::watch::Receiver<Option<Option<i32>>> {
-    let (sender, receiver) = tokio::sync::watch::channel(None);
-    match pid {
-        Some(pid) => {
-            let _ = std::thread::Builder::new()
-                .name("remote-exec-exit-waiter".to_string())
-                .spawn(move || {
-                    use nix::sys::wait::{WaitStatus, waitpid};
-                    use nix::unistd::Pid;
-
-                    let code = loop {
-                        match waitpid(Pid::from_raw(pid as i32), None) {
-                            Ok(WaitStatus::Exited(_, code)) => break Some(code),
-                            Ok(WaitStatus::Signaled(_, _, _)) => break None,
-                            Ok(_) => break None,
-                            Err(nix::errno::Errno::EINTR) => continue,
-                            Err(_) => break None,
-                        }
-                    };
-                    let _ = sender.send(Some(code));
-                });
-        }
-        None => {
-            let _ = sender.send(Some(None));
-        }
-    }
-    receiver
 }
 
 fn new_live_session_with_terminal_output_state(
     tty: bool,
     child: SessionChild,
+    writer: SessionWriter,
     receiver: UnboundedReceiver<String>,
+    replay: ReplayLog,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> LiveSession {
-    #[cfg(unix)]
-    let exit_watch = spawn_exit_watcher(child.process_id());
+    let pid = child.process_id();
+    let output = start_output_pump(
+        receiver,
+        writer.clone(),
+        terminal_output_state,
+        (!tty).then(TextSanitizer::new),
+        replay,
+        pid,
+    );
     LiveSession {
         tty,
         started_at: Instant::now(),
-        transcript: TranscriptBuffer::new(TRANSCRIPT_LIMIT_BYTES),
         child,
-        receiver,
+        writer,
+        output,
+        read_offset: 0,
         exit_code: None,
-        terminal_output_state,
-        sanitizer: (!tty).then(TextSanitizer::new),
-        #[cfg(unix)]
-        exit_watch,
     }
 }
 
 impl LiveSession {
     pub async fn read_available(&mut self) -> anyhow::Result<String> {
         let mut output = String::new();
-        while let Ok(chunk) = self.receiver.try_recv() {
-            let chunk = self.filter_output_chunk(chunk)?;
-            output.push_str(&chunk);
-        }
-
-        output.push_str(&self.flush_terminal_output_due());
-
-        Ok(output)
-    }
-
-    pub(crate) async fn read_available_final(&mut self) -> anyhow::Result<String> {
-        let mut output = self.read_available().await?;
-        output.push_str(&self.drain_terminal_output_buffer());
-        if let Some(sanitizer) = &mut self.sanitizer {
-            output.push_str(&sanitizer.finish());
+        loop {
+            let state = self.output.state();
+            if self.read_offset < state.earliest_offset {
+                tracing::warn!(
+                    requested_offset = self.read_offset,
+                    earliest_offset = state.earliest_offset,
+                    total_bytes = state.total_bytes,
+                    "exec replay window dropped output before it was read"
+                );
+                self.read_offset = state.earliest_offset;
+            }
+            if self.read_offset >= state.total_bytes {
+                break;
+            }
+            let available = state.total_bytes - self.read_offset;
+            let max_bytes = available.min(READ_CHUNK_BYTES as u64) as usize;
+            let bytes = self.output.read(self.read_offset, max_bytes).await?;
+            if bytes.is_empty() {
+                break;
+            }
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => output.push_str(text),
+                Err(_) => output.push_str(&String::from_utf8_lossy(&bytes)),
+            }
+            self.read_offset += bytes.len() as u64;
         }
         Ok(output)
     }
@@ -134,25 +124,43 @@ impl LiveSession {
         &mut self,
         timeout: Duration,
     ) -> anyhow::Result<OutputWait> {
-        match tokio::time::timeout(timeout, self.receiver.recv()).await {
-            Ok(Some(chunk)) => {
-                let mut output = self.filter_output_chunk(chunk)?;
-                output.push_str(&self.read_available().await?);
-                Ok(OutputWait::Chunk(output))
+        let deadline = Instant::now() + timeout;
+        let mut changes = self.output.subscribe();
+        loop {
+            let state = self.output.state();
+            if state.total_bytes > self.read_offset {
+                return Ok(OutputWait::Chunk(self.read_available().await?));
             }
-            Ok(None) => Ok(OutputWait::Closed),
-            Err(_) => Ok(OutputWait::TimedOut),
+            if state.finished {
+                return Ok(OutputWait::Closed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(OutputWait::TimedOut);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, changes.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => return Ok(OutputWait::Closed),
+                Err(_) => {
+                    let state = self.output.state();
+                    if state.total_bytes > self.read_offset {
+                        return Ok(OutputWait::Chunk(self.read_available().await?));
+                    }
+                    return Ok(OutputWait::TimedOut);
+                }
+            }
         }
     }
 
     pub(crate) fn output_closed(&self) -> bool {
-        self.receiver.is_closed()
+        self.output.state().finished
     }
 
     pub async fn has_exited(&mut self) -> anyhow::Result<bool> {
         #[cfg(unix)]
         {
-            if let Some(exit_code) = *self.exit_watch.borrow() {
+            if let Some(exit_code) = self.output.exit_status() {
                 self.exit_code = exit_code;
                 return Ok(true);
             }
@@ -163,6 +171,8 @@ impl LiveSession {
             ChildStatus::Running => Ok(false),
             ChildStatus::Exited(exit_code) => {
                 self.exit_code = exit_code;
+                self.output.report_exit(exit_code);
+                self.output.record_exit(exit_code).await;
                 Ok(true)
             }
         }
@@ -189,128 +199,30 @@ impl LiveSession {
     }
 
     fn write_chars_internal(&mut self, chars: &str) -> anyhow::Result<()> {
-        if chars.is_empty() {
-            return Ok(());
-        }
-
         let normalized_chars = super::pty_filter::normalize_input(chars, self.tty);
-
-        match &mut self.child {
-            SessionChild::Pty(pty) => {
-                use std::io::Write;
-
-                pty.writer.write_all(normalized_chars.as_bytes())?;
-                pty.writer.flush()?;
-                Ok(())
-            }
-            #[cfg(all(windows, feature = "winpty"))]
-            SessionChild::Winpty(pty) => pty.write(normalized_chars.as_ref()),
-            SessionChild::Pipe(_) => anyhow::bail!(
-                "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open"
-            ),
-        }
-    }
-
-    fn filter_output_chunk(&mut self, chunk: String) -> anyhow::Result<String> {
-        let result = self
-            .terminal_output_state
-            .as_mut()
-            .map(|state| state.filter_chunk(&chunk));
-        if let Some(result) = result {
-            self.write_chars_internal(&result.response)?;
-            return Ok(result.output);
-        }
-        if let Some(sanitizer) = &mut self.sanitizer {
-            return Ok(sanitizer.push(&chunk));
-        }
-        Ok(chunk)
-    }
-
-    fn drain_terminal_output_buffer(&mut self) -> String {
-        self.terminal_output_state
-            .as_mut()
-            .map(super::pty_filter::TerminalOutputState::drain_pending)
-            .unwrap_or_default()
-    }
-
-    fn flush_terminal_output_due(&mut self) -> String {
-        self.terminal_output_state
-            .as_mut()
-            .map(super::pty_filter::TerminalOutputState::flush_due)
-            .unwrap_or_default()
+        self.writer.write(&normalized_chars)
     }
 
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
 
-    pub fn record_output(&mut self, chunk: &str) {
-        self.transcript.push(chunk.as_bytes());
+    /// Directory holding this session's replay log.
+    pub fn replay_dir(&self) -> &std::path::Path {
+        self.output.session_dir()
+    }
+
+    /// Remove this session's replay directory once it is no longer needed.
+    pub async fn discard_capture(&mut self) {
+        self.output.cleanup().await;
     }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let already_exited = self.exit_watch.borrow().is_some();
-        #[cfg(not(unix))]
-        let already_exited = false;
-        if self.exit_code.is_none() && !already_exited {
+        let finished = self.output.state().finished || self.output.exit_status().is_some();
+        if self.exit_code.is_none() && !finished {
             let _ = self.child.terminate();
         }
-    }
-}
-
-#[cfg(all(test, windows, feature = "winpty"))]
-mod tests {
-    use std::process::{Command, Stdio};
-
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-
-    use crate::exec::output;
-
-    use super::super::child::SessionChild;
-    use super::super::pty_filter::TerminalOutputState;
-    use super::{LiveSession, new_live_session_with_terminal_output_state};
-
-    fn finished_winpty_filtered_pipe_session(receiver: UnboundedReceiver<String>) -> LiveSession {
-        let mut command = Command::new("cmd.exe");
-        command
-            .args(["/D", "/C", "exit 0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let child = command.spawn().expect("test child should spawn");
-        let mut session = new_live_session_with_terminal_output_state(
-            true,
-            SessionChild::Pipe(Box::new(child)),
-            receiver,
-            Some(TerminalOutputState::winpty()),
-        );
-        session.exit_code = Some(0);
-        session
-    }
-
-    #[tokio::test]
-    async fn read_available_after_exit_does_not_finalize_winpty_rows() {
-        let (sender, receiver) = unbounded_channel();
-        let mut session = finished_winpty_filtered_pipe_session(receiver);
-
-        sender.send("open".to_string()).expect("open row");
-        let mut output = session.read_available().await.expect("read open row");
-
-        sender
-            .send("\r\nnext\r\n".to_string())
-            .expect("closed rows");
-        drop(sender);
-
-        output.push_str(
-            &output::drain_after_exit(&mut session)
-                .await
-                .expect("exit drain"),
-        );
-
-        assert_eq!(output, "open\nnext\n");
     }
 }

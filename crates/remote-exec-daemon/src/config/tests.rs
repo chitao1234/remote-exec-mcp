@@ -514,3 +514,60 @@ ca_pem = {}
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn exec_replay_defaults_bound_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(&dir, "").await.unwrap();
+    let replay = &config.exec_replay;
+    assert_eq!(
+        replay.window_bytes,
+        remote_exec_host::config::DEFAULT_EXEC_REPLAY_WINDOW_BYTES
+    );
+    assert_eq!(
+        replay.total_bytes,
+        remote_exec_host::config::DEFAULT_EXEC_REPLAY_TOTAL_BYTES
+    );
+    assert!(!replay.dir.as_os_str().is_empty());
+    let required = replay.window_bytes * config.max_open_sessions as u64;
+    assert!(required <= replay.total_bytes);
+}
+
+#[tokio::test]
+async fn exec_replay_accepts_explicit_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let replay_dir = dir.path().join("replay");
+    let config = load_http_config_with_extra(
+        &dir,
+        &format!(
+            "max_open_sessions = 2\n[exec_replay]\ndir = {dir}\nwindow_bytes = 1024\ntotal_bytes = 4096\n",
+            dir = neutral_toml_path(&replay_dir)
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(config.exec_replay.dir, replay_dir);
+    assert_eq!(config.exec_replay.window_bytes, 1024);
+    assert_eq!(config.exec_replay.total_bytes, 4096);
+}
+
+#[tokio::test]
+async fn exec_replay_rejects_an_oversubscribed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(
+        &dir,
+        "[exec_replay]\nwindow_bytes = 1024\ntotal_bytes = 2048\n",
+    )
+    .await;
+    assert!(
+        error.contains("exec_replay.window_bytes * max_open_sessions"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn exec_replay_rejects_a_zero_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(&dir, "[exec_replay]\nwindow_bytes = 0\n").await;
+    assert!(error.contains("exec_replay.window_bytes"), "{error}");
+}

@@ -23,7 +23,7 @@ pub enum ReplayGapReason {
 #[derive(Debug)]
 pub struct ReplayLog {
     path: PathBuf,
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     earliest_offset: u64,
     total_bytes: u64,
     window_bytes: u64,
@@ -40,6 +40,7 @@ impl ReplayLog {
     ) -> std::io::Result<Self> {
         let dir = root.join(daemon_id).join(instance_id).join(session_id);
         tokio::fs::create_dir_all(&dir).await?;
+        super::replay_root::restrict_to_owner(&dir);
         let path = dir.join("output.log");
         let file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -50,7 +51,38 @@ impl ReplayLog {
         let total_bytes = file.metadata().await?.len();
         Ok(Self {
             path,
-            file,
+            file: Some(file),
+            earliest_offset: 0,
+            total_bytes,
+            window_bytes,
+            gaps: Vec::new(),
+        })
+    }
+
+    /// Open a replay log without an async runtime.
+    ///
+    /// Session spawn happens before any output exists, so the small blocking
+    /// directory and file setup is acceptable here.
+    pub fn open_blocking(
+        root: &Path,
+        daemon_id: &str,
+        instance_id: &str,
+        session_id: &str,
+        window_bytes: u64,
+    ) -> std::io::Result<Self> {
+        let dir = root.join(daemon_id).join(instance_id).join(session_id);
+        std::fs::create_dir_all(&dir)?;
+        super::replay_root::restrict_to_owner(&dir);
+        let path = dir.join("output.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        let total_bytes = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file: Some(tokio::fs::File::from_std(file)),
             earliest_offset: 0,
             total_bytes,
             window_bytes,
@@ -74,7 +106,7 @@ impl ReplayLog {
         if text.is_empty() {
             return Ok(());
         }
-        self.file.write_all(text.as_bytes()).await?;
+        self.file_mut()?.write_all(text.as_bytes()).await?;
         self.total_bytes += text.len() as u64;
         let window_floor = self.total_bytes.saturating_sub(self.window_bytes);
         if window_floor > self.earliest_offset {
@@ -112,11 +144,11 @@ impl ReplayLog {
     pub async fn read(&mut self, from_offset: u64, max_bytes: usize) -> std::io::Result<Vec<u8>> {
         let from = from_offset.max(self.earliest_offset).min(self.total_bytes);
         let available = (self.total_bytes - from).min(max_bytes as u64) as usize;
-        self.file
-            .seek(std::io::SeekFrom::Start(from - self.earliest_offset))
-            .await?;
+        let earliest = self.earliest_offset;
+        let file = self.file_mut()?;
+        file.seek(std::io::SeekFrom::Start(from - earliest)).await?;
         let mut buffer = vec![0u8; available];
-        self.file.read_exact(&mut buffer).await?;
+        file.read_exact(&mut buffer).await?;
         Ok(buffer)
     }
 
@@ -125,17 +157,39 @@ impl ReplayLog {
         tokio::fs::write(path, exit_json).await
     }
 
+    pub fn session_dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn file_mut(&mut self) -> std::io::Result<&mut tokio::fs::File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("replay log is closed"))
+    }
+
+    /// Release the file handle before removing the directory so Windows can
+    /// delete it.
+    pub async fn remove_session_dir(&mut self) -> std::io::Result<()> {
+        self.file = None;
+        match tokio::fs::remove_dir_all(self.session_dir()).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn utf8_boundary_at_or_before(&mut self, offset: u64) -> std::io::Result<u64> {
         if offset >= self.total_bytes {
             return Ok(self.total_bytes);
         }
         let start = offset.saturating_sub(3).max(self.earliest_offset);
         let len = (offset - start + 1) as usize;
-        self.file
-            .seek(std::io::SeekFrom::Start(start - self.earliest_offset))
+        let earliest = self.earliest_offset;
+        let file = self.file_mut()?;
+        file.seek(std::io::SeekFrom::Start(start - earliest))
             .await?;
         let mut buffer = vec![0u8; len];
-        self.file.read_exact(&mut buffer).await?;
+        file.read_exact(&mut buffer).await?;
         for back in 0..=3u64 {
             let candidate = offset - back;
             if candidate <= self.earliest_offset {
@@ -152,26 +206,32 @@ impl ReplayLog {
     async fn rewrite_suffix(&mut self, from_offset: u64) -> std::io::Result<()> {
         let temp_path = self.path.with_extension("log.tmp");
         let mut temp = tokio::fs::File::create(&temp_path).await?;
-        self.file
-            .seek(std::io::SeekFrom::Start(from_offset - self.earliest_offset))
-            .await?;
         let mut remaining = self.total_bytes - from_offset;
         let mut buffer = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let chunk = remaining.min(buffer.len() as u64) as usize;
-            self.file.read_exact(&mut buffer[..chunk]).await?;
-            temp.write_all(&buffer[..chunk]).await?;
-            remaining -= chunk as u64;
+        let earliest = self.earliest_offset;
+        {
+            let source = self.file_mut()?;
+            source
+                .seek(std::io::SeekFrom::Start(from_offset - earliest))
+                .await?;
+            while remaining > 0 {
+                let chunk = remaining.min(buffer.len() as u64) as usize;
+                source.read_exact(&mut buffer[..chunk]).await?;
+                temp.write_all(&buffer[..chunk]).await?;
+                remaining -= chunk as u64;
+            }
         }
         temp.flush().await?;
         temp.sync_all().await?;
         drop(temp);
         tokio::fs::rename(&temp_path, &self.path).await?;
-        self.file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&self.path)
-            .await?;
+        self.file = Some(
+            tokio::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&self.path)
+                .await?,
+        );
         Ok(())
     }
 }
@@ -193,6 +253,30 @@ pub async fn cleanup_other_instances(
         }
         if entry.file_type().await?.is_dir() {
             tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove instance directories left behind by earlier daemon processes.
+pub fn cleanup_other_instances_blocking(
+    root: &Path,
+    daemon_id: &str,
+    instance_id: &str,
+) -> std::io::Result<()> {
+    let daemon_dir = root.join(daemon_id);
+    let entries = match std::fs::read_dir(&daemon_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == instance_id {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(())

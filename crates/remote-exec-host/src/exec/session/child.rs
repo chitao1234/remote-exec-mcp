@@ -1,4 +1,3 @@
-use std::io::Write;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -11,14 +10,13 @@ pub(super) enum ChildStatus {
 pub(crate) enum SessionChild {
     Pty(PtySession),
     #[cfg(all(windows, feature = "winpty"))]
-    Winpty(super::super::winpty::WinptySession),
+    Winpty(std::sync::Arc<super::super::winpty::WinptySession>),
     Pipe(Box<std::process::Child>),
 }
 
 pub struct PtySession {
     pub child: Box<dyn portable_pty::Child + Send>,
     pub master: Box<dyn portable_pty::MasterPty + Send>,
-    pub writer: Box<dyn Write + Send>,
 }
 
 #[cfg(unix)]

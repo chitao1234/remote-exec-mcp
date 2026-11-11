@@ -141,6 +141,7 @@ fn inline_help_file_path(arg: &OsString) -> anyhow::Result<PathBuf> {
 fn local_config(default_workdir: PathBuf) -> HostRuntimeConfig {
     HostRuntimeConfig {
         target: "local".to_string(),
+        daemon_id: "local".to_string(),
         default_workdir,
         windows_posix_root: None,
         sandbox: None,
@@ -153,6 +154,7 @@ fn local_config(default_workdir: PathBuf) -> HostRuntimeConfig {
         pty: PtyMode::None,
         default_shell: None,
         yield_time: YieldTimeConfig::default(),
+        exec_replay: Default::default(),
         port_forward_limits: HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: ProcessEnvironment::capture_current(),

@@ -534,6 +534,7 @@ fn build_stub_port_tunnel_state(
     Arc::new(
         build_runtime_state(HostRuntimeConfig {
             target: target.to_string(),
+            daemon_id: target.to_string(),
             default_workdir: workdir,
             windows_posix_root: None,
             sandbox: None,
@@ -546,6 +547,7 @@ fn build_stub_port_tunnel_state(
             pty: PtyMode::None,
             default_shell: None,
             yield_time: YieldTimeConfig::default(),
+            exec_replay: Default::default(),
             port_forward_limits: remote_exec_host::HostPortForwardLimits::default(),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: ProcessEnvironment::capture_current(),

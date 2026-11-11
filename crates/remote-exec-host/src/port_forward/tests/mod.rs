@@ -994,6 +994,7 @@ fn test_state_with_limits(port_forward_limits: crate::HostPortForwardLimits) -> 
     Arc::new(
         build_runtime_state(HostRuntimeConfig {
             target: "test".to_string(),
+            daemon_id: "test".to_string(),
             default_workdir: workdir,
             windows_posix_root: None,
             sandbox: None,
@@ -1006,6 +1007,7 @@ fn test_state_with_limits(port_forward_limits: crate::HostPortForwardLimits) -> 
             pty: PtyMode::None,
             default_shell: None,
             yield_time: YieldTimeConfig::default(),
+            exec_replay: Default::default(),
             port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: ProcessEnvironment::capture_current(),

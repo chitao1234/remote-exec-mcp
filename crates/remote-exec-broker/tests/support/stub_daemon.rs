@@ -368,6 +368,12 @@ pub(super) async fn spawn_named_daemon_on_listener(
         pty: remote_exec_daemon::config::PtyMode::Auto,
         default_shell: None,
         yield_time: remote_exec_daemon::config::YieldTimeConfig::default(),
+        exec_replay: remote_exec_host::ExecReplayConfig {
+            dir: std::env::temp_dir()
+                .join("remote-exec-stub-replay")
+                .join(&state.target),
+            ..Default::default()
+        },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),

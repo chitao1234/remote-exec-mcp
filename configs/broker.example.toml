@@ -205,6 +205,14 @@ expected_daemon_name = "builder-xp"
 #max_ms = 30000
 #min_ms = 250
 
+# Optional. Bounded output replay window for embedded local exec sessions, in
+# the same shape as a Rust daemon `[exec_replay]` table. It is not durable
+# across a broker restart.
+#[local.exec_replay]
+#dir = "/var/lib/remote-exec/exec-replay"
+#window_bytes = 16777216
+#total_bytes = 1073741824
+
 # Reverse connection example (use `base_url = "reverse://"` for its targets):
 #[reverse]
 #listen = "0.0.0.0:9555"

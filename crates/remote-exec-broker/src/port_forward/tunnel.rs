@@ -931,7 +931,8 @@ mod tests {
         std::sync::Arc::new(
             remote_exec_host::build_runtime_state(remote_exec_host::HostRuntimeConfig {
                 target: "local-test".to_string(),
-                default_workdir: workdir,
+                daemon_id: "local-test".to_string(),
+                default_workdir: workdir.clone(),
                 windows_posix_root: None,
                 sandbox: None,
                 enable_transfer_compression: false,
@@ -943,6 +944,10 @@ mod tests {
                 pty: remote_exec_host::PtyMode::None,
                 default_shell: None,
                 yield_time: remote_exec_host::YieldTimeConfig::default(),
+                exec_replay: remote_exec_host::ExecReplayConfig {
+                    dir: workdir.join("exec-replay"),
+                    ..Default::default()
+                },
                 port_forward_limits,
                 experimental_apply_patch_target_encoding_autodetect: false,
                 process_environment: remote_exec_host::ProcessEnvironment::capture_current(),

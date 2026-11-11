@@ -143,8 +143,8 @@ Use the example configs as the canonical shape:
 
 | File | Covers |
 | --- | --- |
-| `configs/broker.example.toml` | MCP transport, targets, TLS client credentials, reverse listener, embedded or relay `local`, host sandbox, hidden file tools, transfer limits, and forwarding limits. |
-| `configs/daemon.example.toml` | Rust daemon target name, listen/reverse mode, default workdir, TLS or HTTP transport, bearer auth, shell/PTY policy, sandbox, transfer, yield-time, and forwarding limits. |
+| `configs/broker.example.toml` | MCP transport, targets, TLS client credentials, reverse listener, embedded or relay `local`, host sandbox, hidden file tools, transfer limits, exec replay, and forwarding limits. |
+| `configs/daemon.example.toml` | Rust daemon target name, listen/reverse mode, default workdir, TLS or HTTP transport, bearer auth, shell/PTY policy, sandbox, transfer, yield-time, exec replay, and forwarding limits. |
 | `crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini` | C++ daemon listen address, direct/reverse TLS or HTTP transport, default workdir, bearer auth, request/session/forwarding limits, yield-time limits, and sandbox. |
 
 Common rules:
@@ -167,6 +167,11 @@ Common rules:
 - Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
   requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
   build, for TLS.
+- Rust execution hosts keep a bounded per-session output replay window
+  (`[exec_replay]`, default 16 MiB per session and 1 GiB total) so output
+  produced while no client is attached is not lost. The window is trimmed from
+  the oldest bytes and is not durable across a daemon restart. On a host that
+  shares a replay directory, each daemon needs a unique `daemon_id`.
 
 On macOS, use an existing directory such as `/Users/you/work` in place of the
 examples' `/srv/work` paths. The Rust broker, Rust daemon, and C++ daemon support
@@ -530,8 +535,8 @@ for normal Rust targets. Plain HTTP requires explicit opt-in.
 - `remote_exec_command` and `remote_write_stdin` use at least `yield_time_ms` plus a small
   slow-host margin for their daemon RPC timeout.
 - Rust daemon and broker-host live exec sessions are capped by
-  `max_open_sessions` and prune older sessions under pressure, preferring
-  completed sessions.
+  `max_open_sessions`; new sessions are rejected with
+  `exec_session_limit_exceeded` when the limit is reached.
 - `forward_ports open` is all-or-nothing for a single tool call.
 - Explicit `forward_ports close` reports an error if daemon-side cleanup cannot
   be confirmed, leaving listed state available for retry or inspection.

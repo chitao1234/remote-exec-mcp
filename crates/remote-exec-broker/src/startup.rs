@@ -123,6 +123,7 @@ async fn insert_local_target(
     };
 
     let client = LocalDaemonClient::new(
+        &config.broker_id,
         local_config,
         config.host_sandbox.clone(),
         config.enable_transfer_compression,
@@ -392,6 +393,10 @@ mod tests {
                     pty: remote_exec_host::PtyMode::Auto,
                     default_shell: Some(missing_shell.to_string()),
                     yield_time: remote_exec_host::YieldTimeConfig::default(),
+                    exec_replay: remote_exec_host::ExecReplayConfig {
+                        dir: tempdir.path().join("exec-replay"),
+                        ..Default::default()
+                    },
                     transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                     port_forward_limits: remote_exec_host::HostPortForwardLimits::default(),
                     experimental_apply_patch_target_encoding_autodetect: false,
@@ -599,6 +604,10 @@ mod tests {
                     pty: remote_exec_host::PtyMode::Auto,
                     default_shell: None,
                     yield_time: remote_exec_host::YieldTimeConfig::default(),
+                    exec_replay: remote_exec_host::ExecReplayConfig {
+                        dir: tempdir.path().join("exec-replay"),
+                        ..Default::default()
+                    },
                     transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                     port_forward_limits: remote_exec_host::HostPortForwardLimits::default(),
                     experimental_apply_patch_target_encoding_autodetect: false,
@@ -793,6 +802,10 @@ mod tests {
             pty: remote_exec_daemon::config::PtyMode::None,
             default_shell: None,
             yield_time: Default::default(),
+            exec_replay: remote_exec_host::ExecReplayConfig {
+                dir: workdir.path().join("exec-replay"),
+                ..Default::default()
+            },
             port_forward_limits: Default::default(),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
@@ -996,6 +1009,10 @@ mod tests {
             pty: remote_exec_daemon::config::PtyMode::None,
             default_shell: None,
             yield_time: Default::default(),
+            exec_replay: remote_exec_host::ExecReplayConfig {
+                dir: tempdir.path().join("exec-replay"),
+                ..Default::default()
+            },
             port_forward_limits: Default::default(),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),

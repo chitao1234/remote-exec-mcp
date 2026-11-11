@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -19,12 +20,15 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::System::Console::GetConsoleOutputCP;
 
 use crate::config::{ProcessEnvironment, WindowsPtyBackendOverride};
+use crate::exec::replay_log::ReplayLog;
+use crate::exec::replay_root::ReplayRoot;
 
 use super::capability::default_pty_size;
 #[cfg(not(windows))]
 use super::capability::supports_pty;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
+use super::output_pump::SessionWriter;
 
 const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
 
@@ -112,32 +116,98 @@ pub fn spawn_with_windows_pty_backend_override(
     tty: bool,
     windows_pty_backend_override: Option<WindowsPtyBackendOverride>,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     if tty {
         #[cfg(windows)]
         {
-            super::windows::spawn_tty_session(cmd, cwd, windows_pty_backend_override, environment)
+            super::windows::spawn_tty_session(
+                cmd,
+                cwd,
+                windows_pty_backend_override,
+                environment,
+                replay_root,
+                session_id,
+            )
         }
 
         #[cfg(not(windows))]
         {
             let _ = windows_pty_backend_override;
             anyhow::ensure!(supports_pty(), "tty is not supported on this host");
-            spawn_pty(cmd, cwd, environment)
+            spawn_pty(cmd, cwd, environment, replay_root, session_id)
         }
     } else {
-        spawn_pipe(cmd, cwd, environment)
+        spawn_pipe(cmd, cwd, environment, replay_root, session_id)
     }
 }
 
+#[allow(dead_code, reason = "exercised through exec session tests")]
 pub fn spawn(
     cmd: &[String],
     cwd: &std::path::Path,
     tty: bool,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     let cmd = SpawnCommand::from_argv(cmd)?;
-    spawn_with_windows_pty_backend_override(&cmd, cwd, tty, None, environment)
+    spawn_with_windows_pty_backend_override(
+        &cmd,
+        cwd,
+        tty,
+        None,
+        environment,
+        replay_root,
+        session_id,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_session(
+    cmd: &[String],
+    cwd: &std::path::Path,
+    tty: bool,
+    environment: &ProcessEnvironment,
+) -> anyhow::Result<LiveSession> {
+    spawn(
+        cmd,
+        cwd,
+        tty,
+        environment,
+        &test_replay_root(),
+        &crate::ids::new_exec_session_id(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_replay_root() -> ReplayRoot {
+    use std::sync::OnceLock;
+
+    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let tempdir = ROOT.get_or_init(|| tempfile::tempdir().expect("test replay root"));
+    ReplayRoot::new(
+        crate::config::ExecReplayConfig {
+            dir: tempdir.path().to_path_buf(),
+            ..Default::default()
+        },
+        "test-daemon".to_string(),
+        "inst_test".to_string(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_replay_log() -> ReplayLog {
+    test_replay_root()
+        .open(&crate::ids::new_exec_session_id())
+        .expect("test replay log")
+}
+
+fn open_replay(replay_root: &ReplayRoot, session_id: &str) -> anyhow::Result<ReplayLog> {
+    replay_root
+        .open(session_id)
+        .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))
 }
 
 #[cfg(windows)]
@@ -149,7 +219,10 @@ pub(super) fn spawn_pty(
     cmd: &SpawnCommand,
     cwd: &std::path::Path,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
+    let replay = open_replay(replay_root, session_id)?;
     let pty = NativePtySystem::default().openpty(default_pty_size())?;
     let mut builder = CommandBuilder::new(&cmd.program);
     if let Some(argv0) = &cmd.argv0 {
@@ -175,6 +248,7 @@ pub(super) fn spawn_pty(
     let child = pty.slave.spawn_command(builder)?;
     let writer = pty.master.take_writer()?;
     let reader = pty.master.try_clone_reader()?;
+    let writer = SessionWriter::Pty(Arc::new(StdMutex::new(writer)));
     let (sender, receiver) = unbounded_channel();
     spawn_output_reader(reader, sender);
 
@@ -183,9 +257,10 @@ pub(super) fn spawn_pty(
         SessionChild::Pty(PtySession {
             child,
             master: pty.master,
-            writer,
         }),
+        writer,
         receiver,
+        replay,
     ))
 }
 
@@ -193,7 +268,10 @@ fn spawn_pipe(
     cmd: &SpawnCommand,
     cwd: &std::path::Path,
     environment: &ProcessEnvironment,
+    replay_root: &ReplayRoot,
+    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
+    let replay = open_replay(replay_root, session_id)?;
     let (reader, writer) = os_pipe::pipe()?;
     let stderr = writer.try_clone()?;
     let mut command = Command::new(&cmd.program);
@@ -228,7 +306,13 @@ fn spawn_pipe(
     }
     let child = command.spawn()?;
     let (sender, receiver) = unbounded_channel();
-    let session = new_live_session(false, SessionChild::Pipe(Box::new(child)), receiver);
+    let session = new_live_session(
+        false,
+        SessionChild::Pipe(Box::new(child)),
+        SessionWriter::Closed,
+        receiver,
+        replay,
+    );
 
     spawn_output_reader(reader, sender);
 

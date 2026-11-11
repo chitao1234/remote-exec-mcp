@@ -2,6 +2,7 @@ mod capability;
 mod child;
 mod environment;
 mod live;
+mod output_pump;
 mod pty_filter;
 mod spawn;
 #[cfg(windows)]
@@ -11,9 +12,13 @@ pub use capability::{
     supports_pty, supports_pty_for_mode, supports_pty_with_override, validate_pty_mode,
     windows_pty_backend_override_for_mode,
 };
+pub use spawn::SpawnCommand;
 #[cfg(windows)]
 pub use spawn::windows_pty_debug_report;
-pub use spawn::{SpawnCommand, spawn, spawn_with_windows_pty_backend_override};
+#[allow(unused_imports, reason = "shared with exec tests")]
+pub(crate) use spawn::{spawn, spawn_with_windows_pty_backend_override};
+#[cfg(test)]
+pub(crate) use spawn::{spawn_test_session, test_replay_log};
 
 pub use child::PtySession;
 pub use live::LiveSession;
@@ -91,9 +96,55 @@ mod tests {
         command.stderr(Stdio::null());
 
         let child = command.spawn().expect("test child should spawn");
-        let mut session = new_live_session(false, SessionChild::Pipe(Box::new(child)), receiver);
+        let mut session = new_live_session(
+            false,
+            SessionChild::Pipe(Box::new(child)),
+            super::output_pump::SessionWriter::Closed,
+            receiver,
+            super::test_replay_log(),
+        );
         session.exit_code = Some(0);
         session
+    }
+
+    #[tokio::test]
+    async fn pump_captures_short_lived_pipe_output() {
+        #[cfg(unix)]
+        let cmd = vec![
+            TEST_SHELL.to_string(),
+            "-c".to_string(),
+            "printf hello".to_string(),
+        ];
+        #[cfg(windows)]
+        let cmd = vec![
+            TEST_SHELL.to_string(),
+            "/D".to_string(),
+            "/C".to_string(),
+            "echo|set /p=hello".to_string(),
+        ];
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut session = super::spawn_test_session(
+            &cmd,
+            tempdir.path(),
+            false,
+            &crate::config::ProcessEnvironment::capture_current(),
+        )
+        .expect("session should spawn");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let output = session.read_available().await.expect("read");
+                if output.contains("hello") {
+                    break;
+                }
+                if session.output_closed() {
+                    panic!("pump finished without capturing output");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pump should capture output");
     }
 
     #[cfg(unix)]
@@ -155,7 +206,7 @@ mod tests {
         let script = "child=''; trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 0' TERM; (trap 'exit 0' TERM; while :; do sleep 1; done) & child=$!; echo ready:$child; while :; do sleep 1; done";
         let cmd = vec![TEST_SHELL.to_string(), "-c".to_string(), script.to_string()];
 
-        let mut session = super::spawn::spawn(
+        let mut session = super::spawn::spawn_test_session(
             &cmd,
             tempdir.path(),
             false,
@@ -187,7 +238,7 @@ mod tests {
         let script = "child=''; trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 0' TERM; (trap 'exit 0' TERM; while :; do sleep 1; done) & child=$!; echo ready:$child; while :; do sleep 1; done";
         let cmd = vec![TEST_SHELL.to_string(), "-c".to_string(), script.to_string()];
 
-        let mut session = super::spawn::spawn(
+        let mut session = super::spawn::spawn_test_session(
             &cmd,
             tempdir.path(),
             false,

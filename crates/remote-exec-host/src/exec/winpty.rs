@@ -96,7 +96,7 @@ pub(crate) fn spawn_winpty(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: EnvBlock,
-) -> anyhow::Result<(WinptySession, UnboundedReceiver<String>)> {
+) -> anyhow::Result<(Arc<WinptySession>, UnboundedReceiver<String>)> {
     let mut pty = winpty_builder().open().map_err(anyhow::Error::new)?;
     let spawn = SpawnConfig::new(resolve_executable_for_winpty(&cmd.program))
         .cwd(cwd.as_os_str().to_os_string());
@@ -155,7 +155,7 @@ pub(crate) fn spawn_winpty(
         }
     });
 
-    Ok((WinptySession { child, pid, pty }, receiver))
+    Ok((Arc::new(WinptySession { child, pid, pty }), receiver))
 }
 
 impl WinptySession {

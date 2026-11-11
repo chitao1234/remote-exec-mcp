@@ -46,7 +46,6 @@ pub(super) async fn poll_until(
     while Instant::now() < deadline {
         let chunk = session.read_available().await?;
         if !chunk.is_empty() {
-            session.record_output(&chunk);
             output.push_str(&chunk);
         }
 
