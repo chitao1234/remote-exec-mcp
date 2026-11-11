@@ -136,7 +136,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
 }
 
 #[tokio::test]
-async fn broker_prunes_cpp_exec_sessions_when_daemon_limit_is_reached() {
+async fn broker_rejects_cpp_exec_sessions_when_daemon_limit_is_reached() {
     let Some(fixture) = CppDaemonBrokerFixture::spawn_with_daemon_config(
         "max_open_sessions = 2\n\
 yield_time_exec_command_default_ms = 1\n\
@@ -194,24 +194,28 @@ yield_time_write_stdin_input_min_ms = 1\n",
         )
         .await
         .unwrap();
-    assert!(!third.is_error, "third exec failed: {}", third.text_output);
-    let third_session_id = third.structured_content["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert!(
+        third.is_error,
+        "third exec should be rejected at the session limit"
+    );
+    assert!(
+        third.text_output.contains("exec_session_limit_exceeded")
+            || third.text_output.contains("too many open exec sessions"),
+        "unexpected limit error: {}",
+        third.text_output
+    );
 
     let first_poll = fixture
         .client
         .call_tool("write_stdin", &poll_request(&first_session_id))
         .await
         .unwrap();
-    assert!(first_poll.is_error, "expected pruned session failure");
-    support::assert_correlated_direct_tool_error(
-        &first_poll.text_output,
-        "write_stdin",
-        Some("builder-cpp"),
-        &format!("write_stdin failed: Unknown process id {first_session_id}"),
+    assert!(
+        !first_poll.is_error,
+        "first poll failed: {}",
+        first_poll.text_output
     );
+    assert_eq!(first_poll.structured_content["target"], "builder-cpp");
 
     let second_poll = fixture
         .client
@@ -224,18 +228,6 @@ yield_time_write_stdin_input_min_ms = 1\n",
         second_poll.text_output
     );
     assert_eq!(second_poll.structured_content["target"], "builder-cpp");
-
-    let third_poll = fixture
-        .client
-        .call_tool("write_stdin", &poll_request(&third_session_id))
-        .await
-        .unwrap();
-    assert!(
-        !third_poll.is_error,
-        "third poll failed: {}",
-        third_poll.text_output
-    );
-    assert_eq!(third_poll.structured_content["target"], "builder-cpp");
 }
 
 #[tokio::test]

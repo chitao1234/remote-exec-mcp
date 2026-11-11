@@ -145,7 +145,7 @@ HttpResponse exec_exception_response(
         }
     } catch (const SessionLimitError& ex) {
         log_message(LOG_WARN, "server", route_name + " rejected: " + ex.what());
-        return make_rpc_error_response(429, "session_limit_exceeded", ex.what());
+        return make_rpc_error_response(429, "exec_session_limit_exceeded", ex.what());
     } catch (const SandboxError& ex) {
         const std::string action = kind == ExecRouteKind::Start ? " denied: " : " rejected: ";
         log_message(LOG_WARN, "server", route_name + action + ex.what());

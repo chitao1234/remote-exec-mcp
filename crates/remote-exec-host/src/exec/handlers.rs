@@ -291,7 +291,13 @@ async fn store_running_session(
     let insert_outcome = state
         .sessions
         .insert(daemon_session_id.clone(), session)
-        .await;
+        .await
+        .map_err(|_| {
+            HostRpcError::new(
+                RpcErrorCode::ExecSessionLimitExceeded,
+                "exec session limit reached",
+            )
+        })?;
     let warnings = if insert_outcome.crossed_warning_threshold {
         vec![ExecWarning::session_limit_approaching(
             &state.config.target,

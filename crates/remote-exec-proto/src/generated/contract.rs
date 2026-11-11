@@ -328,6 +328,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: true,
     },
     ErrorSpec {
+        variant: "ExecSessionLimitExceeded",
+        wire: "exec_session_limit_exceeded",
+        kind: ErrorKind::ResourceExhausted,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "RequestTimeout",
         wire: "request_timeout",
         kind: ErrorKind::Timeout,

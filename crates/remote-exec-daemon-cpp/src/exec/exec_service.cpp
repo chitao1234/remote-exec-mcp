@@ -52,13 +52,6 @@ bool crosses_warning_threshold(std::size_t open_sessions, unsigned long max_open
     return open_sessions < threshold && next_open_sessions >= threshold;
 }
 
-std::size_t protected_recent_count(std::size_t open_sessions) {
-    if (open_sessions == 0U) {
-        return 0U;
-    }
-    return std::min<std::size_t>(RECENT_PROTECTED_SESSION_COUNT, open_sessions - 1U);
-}
-
 } // namespace
 
 struct ExecSession {
@@ -250,112 +243,12 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
 }
 
 bool ExecService::reserve_start_slot() {
-    for (;;) {
-        {
-            BasicLockGuard lock(mutex_);
-            if (sessions_.size() + pending_starts_ < max_open_sessions_) {
-                ++pending_starts_;
-                return true;
-            }
-        }
-        if (!prune_for_start()) {
-            return false;
-        }
+    BasicLockGuard lock(mutex_);
+    if (sessions_.size() + pending_starts_ >= max_open_sessions_) {
+        return false;
     }
-}
-
-bool ExecService::prune_for_start() {
-    struct Candidate {
-        std::string id;
-        std::shared_ptr<ExecSession> session;
-        std::uint64_t touch;
-    };
-
-    for (;;) {
-        std::vector<Candidate> snapshot;
-        {
-            BasicLockGuard lock(mutex_);
-            if (sessions_.size() + pending_starts_ < max_open_sessions_) {
-                return true;
-            }
-            if (sessions_.empty()) {
-                return false;
-            }
-            snapshot.reserve(sessions_.size());
-            for (std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
-                     sessions_.begin();
-                 it != sessions_.end();
-                 ++it) {
-                Candidate candidate;
-                candidate.id = it->first;
-                candidate.session = it->second;
-                candidate.touch = it->second->last_touched.load();
-                snapshot.push_back(candidate);
-            }
-        }
-
-        std::sort(
-            snapshot.begin(),
-            snapshot.end(),
-            [](const Candidate& left, const Candidate& right) {
-                if (left.touch != right.touch) {
-                    return left.touch < right.touch;
-                }
-                return left.id < right.id;
-            }
-        );
-
-        const std::size_t prunable = snapshot.size() - protected_recent_count(snapshot.size());
-        if (prunable == 0U) {
-            return false;
-        }
-
-        std::shared_ptr<ExecSession> victim;
-        for (std::size_t i = 0; i < prunable; ++i) {
-            if (snapshot[i].session->poll_active.load()) {
-                continue;
-            }
-            if (snapshot[i].session->completed.load() || snapshot[i].session->exited.load()) {
-                victim = snapshot[i].session;
-                break;
-            }
-        }
-        if (!victim) {
-            for (std::size_t i = 0; i < prunable; ++i) {
-                if (!snapshot[i].session->poll_active.load()) {
-                    victim = snapshot[i].session;
-                    break;
-                }
-            }
-        }
-        if (!victim) {
-            return false;
-        }
-
-        bool removed = false;
-        {
-            BasicLockGuard lock(mutex_);
-            std::map<std::string, std::shared_ptr<ExecSession>>::iterator it =
-                sessions_.find(victim->id);
-            if (it != sessions_.end() && it->second == victim) {
-                sessions_.erase(it);
-                removed = true;
-            }
-        }
-        if (!removed) {
-            continue;
-        }
-
-        retire_session(victim);
-        log_message(
-            LOG_WARN,
-            "exec_service",
-            LogMessageBuilder("pruned exec session")
-                .quoted_field("daemon_session_id", victim->id)
-                .str()
-        );
-        return true;
-    }
+    ++pending_starts_;
+    return true;
 }
 
 void ExecService::start_prologue(

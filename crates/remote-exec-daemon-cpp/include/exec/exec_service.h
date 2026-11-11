@@ -70,7 +70,6 @@ private:
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     bool reserve_start_slot();
-    bool prune_for_start();
     bool acquire_poll_slot(const std::shared_ptr<ExecSession>& session);
     void release_poll_slot(const std::shared_ptr<ExecSession>& session);
     void register_start(

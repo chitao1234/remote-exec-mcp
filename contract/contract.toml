@@ -84,6 +84,11 @@ kind = "timeout"
 retryable = true
 
 [[error]]
+variant = "ExecSessionLimitExceeded"
+wire = "exec_session_limit_exceeded"
+kind = "resource_exhausted"
+
+[[error]]
 variant = "RequestTimeout"
 wire = "request_timeout"
 kind = "timeout"
