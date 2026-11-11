@@ -7,6 +7,25 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+mod fetch;
+mod forward;
+mod transcript;
+mod transfer;
+
+pub use fetch::{FetchRequest, FetchResponse};
+pub use forward::{
+    DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRemove,
+};
+pub use transcript::{
+    ExecAck, GapInfo, GapReason, ReplayInfo, TerminalReason, TranscriptAck, TranscriptAppendHeader,
+    TranscriptClose, TranscriptOpen, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
+    TranscriptStatus, TranscriptTrim,
+};
+pub use transfer::{
+    DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,
+    RootStart, Roots, TransferAccept, TransferComplete, TransferCompression, TransferMode,
+};
+
 mod hex_id {
     use serde::{Deserialize, Deserializer, Serializer};
 

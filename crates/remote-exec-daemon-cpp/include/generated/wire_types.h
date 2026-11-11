@@ -15,12 +15,180 @@ template <typename T> struct Optional {
     T value{};
 };
 
+// Transport protocol of a forward.
+enum class ForwardProtocol {
+    // Stream-oriented TCP.
+    Tcp,
+    // Datagram-oriented UDP.
+    Udp,
+};
+
 // Output stream of an exec session.
 enum class OutputStream {
     // Standard output.
     Stdout,
     // Standard error.
     Stderr,
+};
+
+// Current state of a transcript.
+enum class TranscriptStatus {
+    // The session is still running.
+    Running,
+    // The session exited normally or was signalled.
+    Exited,
+    // The session was lost because the daemon restarted.
+    Lost,
+};
+
+// Why a session ended.
+enum class TerminalReason {
+    // The process exited.
+    Exited,
+    // The daemon restarted.
+    DaemonRestarted,
+    // The broker was lost.
+    BrokerLost,
+    // The session was abandoned.
+    Abandoned,
+};
+
+// Why a gap exists.
+enum class GapReason {
+    // The replay window dropped the oldest bytes.
+    ReplayOverflow,
+    // The transcript sink was unreachable.
+    SinkOutage,
+    // The transcript trimmed the oldest bytes.
+    TranscriptTrim,
+};
+
+// Kind of a source or entry root.
+enum class RootKind {
+    // A regular file.
+    File,
+    // A directory.
+    Directory,
+    // A symbolic link.
+    Symlink,
+    // Multiple sources sharing a destination root.
+    Multiple,
+};
+
+// How the destination interprets its path.
+enum class TransferMode {
+    // Destination is the target path.
+    Exact,
+    // Destination is a directory that receives one child per root.
+    IntoDirectory,
+    // Choose based on the destination.
+    Auto,
+};
+
+// Compression chosen for a transfer.
+enum class TransferCompression {
+    // No compression.
+    None,
+    // Zstandard.
+    Zstd,
+};
+
+// Kind of a transferred entry.
+enum class EntryKind {
+    // A regular file.
+    File,
+    // A directory.
+    Directory,
+    // A symbolic link.
+    Symlink,
+};
+
+// Final destination state.
+enum class DestinationState {
+    // The destination did not exist.
+    Created,
+    // Entries were merged into an existing destination.
+    Merged,
+    // The destination roots were replaced.
+    Replaced,
+    // The transfer failed after writing something.
+    Partial,
+};
+
+// Request for the output delta since `delivered_offset`.
+struct FetchRequest {
+    // First logical offset the caller has not seen.
+    std::uint64_t delivered_offset{};
+    // Maximum preview size in tokens.
+    std::uint32_t max_output_tokens{};
+};
+
+// Compacted preview of an output delta.
+struct FetchResponse {
+    // First logical offset in the served window.
+    std::uint64_t from_offset{};
+    // Logical offset just past the served window.
+    std::uint64_t to_offset{};
+    // Total bytes produced by the session.
+    std::uint64_t total_bytes{};
+    // Compacted text.
+    std::string text{};
+    // Whether the middle of the window was omitted.
+    bool truncated{};
+    // Whether the served window intersects a gap.
+    bool gap{};
+    // Full-output path, when the transcript exists.
+    Optional<std::string> output_path{};
+    // Oldest retained logical offset, when `gap` is true.
+    Optional<std::uint64_t> earliest_offset{};
+};
+
+// Register a forward.
+struct ForwardRegister {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Transport protocol.
+    ForwardProtocol protocol{};
+    // Listen endpoint on the listen side.
+    std::string listen_endpoint{};
+    // Destination endpoint on the connect side.
+    std::string connect_endpoint{};
+    // Optional per-forward stream cap.
+    Optional<std::uint32_t> max_streams{};
+};
+
+// Remove a forward.
+struct ForwardRemove {
+    // Opaque forward identifier.
+    std::string forward_id{};
+};
+
+// Open a forwarded TCP stream on the listen side.
+struct ForwardAccept {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Broker-visible stream sequence.
+    std::uint64_t stream_seq{};
+    // Peer address.
+    std::string peer{};
+};
+
+// Open a forwarded TCP stream on the connect side.
+struct ForwardDial {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Broker-visible stream sequence.
+    std::uint64_t stream_seq{};
+    // Peer address.
+    std::string peer{};
+};
+
+// Header for a UDP datagram frame. The payload follows the header.
+struct DatagramHeader {
+    // Peer address.
+    std::string peer{};
+    // Payload length in bytes.
+    std::uint32_t length{};
 };
 
 // A target identifier.
@@ -104,6 +272,187 @@ struct Warning {
     std::string message{};
     // Optional detail.
     Optional<std::string> detail{};
+};
+
+// Open or resume a transcript.
+struct TranscriptOpen {
+    // Public session identifier.
+    ObjectId public_session_id{};
+};
+
+// Result of opening a transcript.
+struct TranscriptOpenResult {
+    // Agent-visible transcript path.
+    std::string path{};
+    // Bytes durably appended.
+    std::uint64_t received_offset{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+    // Oldest retained logical offset.
+    std::uint64_t earliest_offset{};
+    // Current session state.
+    TranscriptStatus status{};
+};
+
+// Header for an append frame. The payload follows the header.
+struct TranscriptAppendHeader {
+    // Logical offset of the first payload byte.
+    std::uint64_t from_offset{};
+    // Payload length in bytes.
+    std::uint64_t length{};
+};
+
+// Advance the retention floor to the delivered offset.
+struct TranscriptTrim {
+    // Delivered logical offset.
+    std::uint64_t through_offset{};
+};
+
+// Acknowledge durably appended bytes.
+struct TranscriptAck {
+    // Durable logical offset.
+    std::uint64_t through_offset{};
+};
+
+// Read a logical byte range from the transcript.
+struct TranscriptRead {
+    // First logical offset.
+    std::uint64_t from_offset{};
+    // Maximum bytes to return.
+    std::uint64_t max_bytes{};
+};
+
+// Header for a read response. The payload follows the header.
+struct TranscriptReadResult {
+    // First logical offset in the payload.
+    std::uint64_t from_offset{};
+    // File offset of the payload.
+    std::uint64_t file_offset{};
+    // Payload length in bytes.
+    std::uint64_t length{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+};
+
+// Close a transcript.
+struct TranscriptClose {
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+    // Terminal event.
+    ExecExit exit{};
+    // Why the session ended.
+    TerminalReason terminal_reason{};
+};
+
+// One missing logical range.
+struct GapInfo {
+    // First missing logical offset.
+    std::uint64_t from_offset{};
+    // One past the last missing logical offset.
+    std::uint64_t to_offset{};
+    // Why the range is missing.
+    GapReason reason{};
+};
+
+// Replay state on reattach.
+struct ReplayInfo {
+    // Oldest retained logical offset.
+    std::uint64_t earliest_offset{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+    // Known gaps.
+    std::vector<GapInfo> gaps{};
+};
+
+// Acknowledge output the broker has durably forwarded.
+struct ExecAck {
+    // Durable logical offset.
+    std::uint64_t through_offset{};
+};
+
+// Open an export on the source daemon.
+struct ExportOpen {
+    // Opaque transfer identifier.
+    std::string transfer_id{};
+    // Source paths.
+    std::vector<std::string> sources{};
+};
+
+// One source root.
+struct Root {
+    // Root name.
+    std::string name{};
+    // Root kind.
+    RootKind kind{};
+};
+
+// Roots returned by an export.
+struct Roots {
+    // Source endpoint identity.
+    std::string source_endpoint_id{};
+    // Source roots.
+    std::vector<Root> roots{};
+};
+
+// Open an import on the destination daemon.
+struct ImportOpen {
+    // Opaque transfer identifier.
+    std::string transfer_id{};
+    // Destination path.
+    std::string destination{};
+    // Destination interpretation.
+    TransferMode mode{};
+    // Source roots.
+    std::vector<Root> roots{};
+    // Source endpoint identity.
+    std::string source_endpoint_id{};
+};
+
+// Destination acceptance.
+struct TransferAccept {
+    // Resolved destination interpretation.
+    TransferMode destination_mode{};
+    // Destination names for each source root.
+    std::vector<std::string> root_plan{};
+    // Negotiated compression.
+    TransferCompression compression{};
+};
+
+// Start a source root.
+struct RootStart {
+    // Index into `root_plan`.
+    std::uint32_t root_index{};
+    // Destination name.
+    std::string name{};
+};
+
+// Start one entry.
+struct EntryStart {
+    // Index into `root_plan`.
+    std::uint32_t root_index{};
+    // Path relative to the root.
+    std::string rel_path{};
+    // Entry kind.
+    EntryKind kind{};
+    // Size in bytes.
+    std::uint64_t size{};
+    // Unix mode, when known.
+    Optional<std::uint32_t> mode{};
+    // Symlink target, when the entry is a symlink.
+    Optional<std::string> symlink_target{};
+};
+
+// End one entry.
+struct EntryEnd {};
+
+// Transfer completion summary.
+struct TransferComplete {
+    // Number of entries written.
+    std::uint64_t entries{};
+    // Number of bytes written.
+    std::uint64_t bytes{};
+    // Final destination state.
+    DestinationState destination_state{};
 };
 
 } // namespace wire

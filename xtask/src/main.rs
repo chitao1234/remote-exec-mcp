@@ -6,6 +6,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+mod schemas;
 mod wire;
 
 const RUST_OUT: &str = "crates/remote-exec-proto/src/generated/contract.rs";
@@ -23,6 +24,8 @@ struct Contract {
     error: Vec<ErrorSpec>,
     #[serde(default)]
     frame: Vec<FrameSpec>,
+    #[serde(default)]
+    message: Vec<MessageSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +57,12 @@ struct ErrorSpec {
 
 #[derive(Debug, Deserialize)]
 struct FrameSpec {
+    name: String,
+    id: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageSpec {
     name: String,
     id: u8,
 }
@@ -100,7 +109,8 @@ fn main() -> Result<()> {
     let ok_rust = emit(&root, RUST_OUT, &rust, check)?;
     let ok_cpp = emit(&root, CPP_OUT, &cpp, check)?;
     let ok_wire = wire::generate(&root, check)?;
-    if !ok_rust || !ok_cpp || !ok_wire {
+    let ok_schemas = schemas::generate(&root, check)?;
+    if !ok_rust || !ok_cpp || !ok_wire || !ok_schemas {
         bail!("generated contract is out of date; run `cargo run -p xtask -- gen`");
     }
     if check {
@@ -179,6 +189,23 @@ fn validate(contract: &Contract) -> Result<()> {
             bail!("limit `{name}` is zero");
         }
     }
+
+    let mut message_ids = BTreeMap::new();
+    let mut message_names = BTreeMap::new();
+    for message in &contract.message {
+        if !valid_ident(&message.name) {
+            bail!("invalid message name `{}`", message.name);
+        }
+        if message.id == 0 {
+            bail!("message `{}` has id 0", message.name);
+        }
+        if message_ids.insert(message.id, ()).is_some() {
+            bail!("duplicate message id {}", message.id);
+        }
+        if message_names.insert(message.name.as_str(), ()).is_some() {
+            bail!("duplicate message name `{}`", message.name);
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +240,38 @@ fn render_rust(contract: &Contract) -> String {
         ));
     }
     out.push_str("}\n\n");
+
+    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n");
+    out.push_str("pub enum MessageKind {\n");
+    for message in &contract.message {
+        out.push_str(&format!("    {},\n", message.name));
+    }
+    out.push_str("}\n\n");
+    out.push_str("impl MessageKind {\n");
+    out.push_str("    pub fn id(self) -> u8 {\n        match self {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "            Self::{} => {},\n",
+            message.name, message.id
+        ));
+    }
+    out.push_str("        }\n    }\n\n");
+    out.push_str("    pub fn name(self) -> &'static str {\n        match self {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "            Self::{} => \"{}\",\n",
+            message.name, message.name
+        ));
+    }
+    out.push_str("        }\n    }\n\n");
+    out.push_str("    pub fn from_id(id: u8) -> Option<Self> {\n        match id {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "            {} => Some(Self::{}),\n",
+            message.id, message.name
+        ));
+    }
+    out.push_str("            _ => None,\n        }\n    }\n}\n\n");
 
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n");
     out.push_str("pub enum ErrorKind {\n");
@@ -314,6 +373,40 @@ fn render_cpp(contract: &Contract) -> String {
         ));
     }
     out.push_str("}  // namespace limits\n\n");
+
+    out.push_str("enum class MessageKind {\n");
+    for message in &contract.message {
+        out.push_str(&format!("    {},\n", message.name));
+    }
+    out.push_str("};\n\n");
+    out.push_str("inline std::uint8_t message_kind_id(MessageKind kind) {\n");
+    out.push_str("    switch (kind) {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "        case MessageKind::{}:\n            return {};\n",
+            message.name, message.id
+        ));
+    }
+    out.push_str("    }\n    return 0;\n}\n\n");
+    out.push_str("inline const char* message_kind_name(MessageKind kind) {\n");
+    out.push_str("    switch (kind) {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "        case MessageKind::{}:\n            return \"{}\";\n",
+            message.name, message.name
+        ));
+    }
+    out.push_str("    }\n    return \"\";\n}\n\n");
+    out.push_str(
+        "inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {\n    switch (id) {\n",
+    );
+    for message in &contract.message {
+        out.push_str(&format!(
+            "        case {}:\n            *out = MessageKind::{};\n            return true;\n",
+            message.id, message.name
+        ));
+    }
+    out.push_str("    }\n    return false;\n}\n\n");
 
     out.push_str("enum class ErrorKind {\n");
     for kind in &contract.error_kind {

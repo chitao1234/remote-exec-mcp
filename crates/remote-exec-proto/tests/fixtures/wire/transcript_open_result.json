@@ -1,0 +1,7 @@
+{
+  "path": "/tmp/out.log",
+  "received_offset": 10,
+  "total_bytes": 10,
+  "earliest_offset": 0,
+  "status": "exited"
+}

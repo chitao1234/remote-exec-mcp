@@ -1,0 +1,8 @@
+{
+  "root_index": 0,
+  "rel_path": "a/link",
+  "kind": "symlink",
+  "size": 0,
+  "mode": 511,
+  "symlink_target": "b.txt"
+}

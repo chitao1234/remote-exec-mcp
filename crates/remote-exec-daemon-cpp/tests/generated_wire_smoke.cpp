@@ -4,10 +4,19 @@
 
 #include "generated/wire_codecs.h"
 
+using remote_exec::wire::EntryEnd;
+using remote_exec::wire::EntryStart;
 using remote_exec::wire::Error;
 using remote_exec::wire::ExecExit;
 using remote_exec::wire::ExecOutputChunk;
+using remote_exec::wire::FetchResponse;
+using remote_exec::wire::ForwardRegister;
 using remote_exec::wire::Hello;
+using remote_exec::wire::ImportOpen;
+using remote_exec::wire::ReplayInfo;
+using remote_exec::wire::TranscriptClose;
+using remote_exec::wire::TranscriptOpenResult;
+using remote_exec::wire::TransferAccept;
 using remote_exec::wire::Warning;
 using remote_exec::wire::Welcome;
 
@@ -57,5 +66,17 @@ int main(int argc, char** argv) {
     ok = check<ExecExit>(dir + "/exec_exit_signalled.json") && ok;
     ok = check<Warning>(dir + "/warning.json") && ok;
     ok = check<Warning>(dir + "/warning_detail.json") && ok;
+    ok = check<FetchResponse>(dir + "/fetch_response.json") && ok;
+    ok = check<FetchResponse>(dir + "/fetch_response_plain.json") && ok;
+    ok = check<ForwardRegister>(dir + "/forward_register.json") && ok;
+    ok = check<ForwardRegister>(dir + "/forward_register_udp.json") && ok;
+    ok = check<TranscriptClose>(dir + "/transcript_close.json") && ok;
+    ok = check<ImportOpen>(dir + "/import_open.json") && ok;
+    ok = check<EntryStart>(dir + "/entry_start.json") && ok;
+    ok = check<EntryStart>(dir + "/entry_start_symlink.json") && ok;
+    ok = check<EntryEnd>(dir + "/entry_end.json") && ok;
+    ok = check<TranscriptOpenResult>(dir + "/transcript_open_result.json") && ok;
+    ok = check<ReplayInfo>(dir + "/replay_info.json") && ok;
+    ok = check<TransferAccept>(dir + "/transfer_accept.json") && ok;
     return ok ? 0 : 1;
 }

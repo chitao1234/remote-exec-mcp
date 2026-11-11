@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ForwardPortsInput",
+  "type": "object",
+  "properties": {
+    "action": {
+      "description": "The action to perform.",
+      "type": "string",
+      "enum": [
+        "open",
+        "list",
+        "close"
+      ]
+    },
+    "connect_side": {
+      "description": "Target name or \"local\" for the connecting side. Required for open, optional filter for list.",
+      "type": "string"
+    },
+    "forward_ids": {
+      "description": "Forward IDs to list or close. Required for close, optional filter for list.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "forwards": {
+      "description": "Port forward specifications. Required for open.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "connect_endpoint": {
+            "type": "string"
+          },
+          "listen_endpoint": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "listen_endpoint",
+          "connect_endpoint",
+          "protocol"
+        ]
+      }
+    },
+    "listen_side": {
+      "description": "Target name or \"local\" for the listening side. Required for open, optional filter for list.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "action"
+  ]
+}

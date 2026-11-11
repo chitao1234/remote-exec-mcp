@@ -10,8 +10,56 @@
 namespace remote_exec {
 namespace wire {
 
+bool decode(const Json& value, ForwardProtocol* out, std::string* error);
+Json encode(ForwardProtocol value);
+
 bool decode(const Json& value, OutputStream* out, std::string* error);
 Json encode(OutputStream value);
+
+bool decode(const Json& value, TranscriptStatus* out, std::string* error);
+Json encode(TranscriptStatus value);
+
+bool decode(const Json& value, TerminalReason* out, std::string* error);
+Json encode(TerminalReason value);
+
+bool decode(const Json& value, GapReason* out, std::string* error);
+Json encode(GapReason value);
+
+bool decode(const Json& value, RootKind* out, std::string* error);
+Json encode(RootKind value);
+
+bool decode(const Json& value, TransferMode* out, std::string* error);
+Json encode(TransferMode value);
+
+bool decode(const Json& value, TransferCompression* out, std::string* error);
+Json encode(TransferCompression value);
+
+bool decode(const Json& value, EntryKind* out, std::string* error);
+Json encode(EntryKind value);
+
+bool decode(const Json& value, DestinationState* out, std::string* error);
+Json encode(DestinationState value);
+
+bool decode(const Json& value, FetchRequest* out, std::string* error);
+Json encode(const FetchRequest& value);
+
+bool decode(const Json& value, FetchResponse* out, std::string* error);
+Json encode(const FetchResponse& value);
+
+bool decode(const Json& value, ForwardRegister* out, std::string* error);
+Json encode(const ForwardRegister& value);
+
+bool decode(const Json& value, ForwardRemove* out, std::string* error);
+Json encode(const ForwardRemove& value);
+
+bool decode(const Json& value, ForwardAccept* out, std::string* error);
+Json encode(const ForwardAccept& value);
+
+bool decode(const Json& value, ForwardDial* out, std::string* error);
+Json encode(const ForwardDial& value);
+
+bool decode(const Json& value, DatagramHeader* out, std::string* error);
+Json encode(const DatagramHeader& value);
 
 bool decode(const Json& value, TargetId* out, std::string* error);
 Json encode(const TargetId& value);
@@ -39,6 +87,66 @@ Json encode(const ExecExit& value);
 
 bool decode(const Json& value, Warning* out, std::string* error);
 Json encode(const Warning& value);
+
+bool decode(const Json& value, TranscriptOpen* out, std::string* error);
+Json encode(const TranscriptOpen& value);
+
+bool decode(const Json& value, TranscriptOpenResult* out, std::string* error);
+Json encode(const TranscriptOpenResult& value);
+
+bool decode(const Json& value, TranscriptAppendHeader* out, std::string* error);
+Json encode(const TranscriptAppendHeader& value);
+
+bool decode(const Json& value, TranscriptTrim* out, std::string* error);
+Json encode(const TranscriptTrim& value);
+
+bool decode(const Json& value, TranscriptAck* out, std::string* error);
+Json encode(const TranscriptAck& value);
+
+bool decode(const Json& value, TranscriptRead* out, std::string* error);
+Json encode(const TranscriptRead& value);
+
+bool decode(const Json& value, TranscriptReadResult* out, std::string* error);
+Json encode(const TranscriptReadResult& value);
+
+bool decode(const Json& value, TranscriptClose* out, std::string* error);
+Json encode(const TranscriptClose& value);
+
+bool decode(const Json& value, GapInfo* out, std::string* error);
+Json encode(const GapInfo& value);
+
+bool decode(const Json& value, ReplayInfo* out, std::string* error);
+Json encode(const ReplayInfo& value);
+
+bool decode(const Json& value, ExecAck* out, std::string* error);
+Json encode(const ExecAck& value);
+
+bool decode(const Json& value, ExportOpen* out, std::string* error);
+Json encode(const ExportOpen& value);
+
+bool decode(const Json& value, Root* out, std::string* error);
+Json encode(const Root& value);
+
+bool decode(const Json& value, Roots* out, std::string* error);
+Json encode(const Roots& value);
+
+bool decode(const Json& value, ImportOpen* out, std::string* error);
+Json encode(const ImportOpen& value);
+
+bool decode(const Json& value, TransferAccept* out, std::string* error);
+Json encode(const TransferAccept& value);
+
+bool decode(const Json& value, RootStart* out, std::string* error);
+Json encode(const RootStart& value);
+
+bool decode(const Json& value, EntryStart* out, std::string* error);
+Json encode(const EntryStart& value);
+
+bool decode(const Json& value, EntryEnd* out, std::string* error);
+Json encode(const EntryEnd& value);
+
+bool decode(const Json& value, TransferComplete* out, std::string* error);
+Json encode(const TransferComplete& value);
 
 } // namespace wire
 } // namespace remote_exec

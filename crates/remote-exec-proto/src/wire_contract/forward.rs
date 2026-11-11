@@ -1,0 +1,69 @@
+//! Port-forward control messages.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Transport protocol of a forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    /// Stream-oriented TCP.
+    Tcp,
+    /// Datagram-oriented UDP.
+    Udp,
+}
+
+/// Register a forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardRegister {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+    /// Transport protocol.
+    pub protocol: ForwardProtocol,
+    /// Listen endpoint on the listen side.
+    pub listen_endpoint: String,
+    /// Destination endpoint on the connect side.
+    pub connect_endpoint: String,
+    /// Optional per-forward stream cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+}
+
+/// Remove a forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardRemove {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+}
+
+/// Open a forwarded TCP stream on the listen side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardAccept {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+    /// Broker-visible stream sequence.
+    pub stream_seq: u64,
+    /// Peer address.
+    pub peer: String,
+}
+
+/// Open a forwarded TCP stream on the connect side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardDial {
+    /// Opaque forward identifier.
+    pub forward_id: String,
+    /// Broker-visible stream sequence.
+    pub stream_seq: u64,
+    /// Peer address.
+    pub peer: String,
+}
+
+/// Header for a UDP datagram frame. The payload follows the header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatagramHeader {
+    /// Peer address.
+    pub peer: String,
+    /// Payload length in bytes.
+    pub length: u32,
+}

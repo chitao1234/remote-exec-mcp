@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WriteInput",
+  "type": "object",
+  "properties": {
+    "content": {
+      "type": "string"
+    },
+    "file_path": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "file_path",
+    "content"
+  ]
+}

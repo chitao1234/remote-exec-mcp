@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransferFilesInput",
+  "type": "object",
+  "properties": {
+    "create_parent": {
+      "type": "boolean"
+    },
+    "destination": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "path"
+      ]
+    },
+    "destination_mode": {
+      "type": "string",
+      "default": "auto",
+      "enum": [
+        "auto",
+        "exact",
+        "into_directory"
+      ]
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "overwrite": {
+      "type": "string",
+      "default": "merge",
+      "enum": [
+        "fail",
+        "merge",
+        "replace"
+      ]
+    },
+    "source": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "default": null,
+      "required": [
+        "target",
+        "path"
+      ]
+    },
+    "sources": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "target",
+          "path"
+        ]
+      }
+    },
+    "symlink_mode": {
+      "type": "string",
+      "default": "preserve",
+      "enum": [
+        "preserve",
+        "follow",
+        "skip"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "destination",
+    "create_parent"
+  ]
+}

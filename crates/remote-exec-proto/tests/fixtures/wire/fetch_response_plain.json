@@ -1,0 +1,8 @@
+{
+  "from_offset": 0,
+  "to_offset": 5,
+  "total_bytes": 5,
+  "text": "hello",
+  "truncated": false,
+  "gap": false
+}

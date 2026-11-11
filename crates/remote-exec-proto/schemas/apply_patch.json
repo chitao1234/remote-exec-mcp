@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApplyPatchInput",
+  "type": "object",
+  "properties": {
+    "input": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "workdir": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "input"
+  ]
+}

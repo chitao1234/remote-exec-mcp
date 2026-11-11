@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod envelope;
 pub mod generated;
 pub mod path;
 pub mod port_forward;
@@ -8,6 +9,7 @@ pub mod request_id;
 pub mod reverse;
 pub mod rpc;
 pub mod sandbox;
+pub mod text;
 pub mod transfer;
 mod wire;
 pub mod wire_contract;

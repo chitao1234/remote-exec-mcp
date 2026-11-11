@@ -17,6 +17,7 @@ namespace limits {
 constexpr std::uint64_t kDefaultTransferMaxArchiveBytes = 536870912ULL;
 constexpr std::uint64_t kDefaultTransferMaxEntryBytes = 536870912ULL;
 constexpr std::uint64_t kDefaultTunnelQueueBytes = 8388608ULL;
+constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxFrameDataBytes = 262144ULL;
 constexpr std::uint64_t kMaxFrameMetaBytes = 16384ULL;
 constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;
@@ -27,6 +28,275 @@ constexpr std::uint64_t kTranscriptPerSessionBytes = 16777216ULL;
 constexpr std::uint64_t kTransferControlFrameMaxBytes = 65536ULL;
 constexpr std::uint64_t kTransferDataFrameMaxBytes = 65536ULL;
 } // namespace limits
+
+enum class MessageKind {
+    Hello,
+    Welcome,
+    Error,
+    ExecOutputChunk,
+    ExecExit,
+    ExecAck,
+    ReplayInfo,
+    FetchRequest,
+    FetchResponse,
+    TranscriptOpen,
+    TranscriptOpenResult,
+    TranscriptAppendHeader,
+    TranscriptTrim,
+    TranscriptAck,
+    TranscriptRead,
+    TranscriptReadResult,
+    TranscriptClose,
+    ForwardRegister,
+    ForwardRemove,
+    ForwardAccept,
+    ForwardDial,
+    DatagramHeader,
+    ExportOpen,
+    Roots,
+    ImportOpen,
+    TransferAccept,
+    RootStart,
+    EntryStart,
+    EntryEnd,
+    TransferComplete,
+    RawData,
+};
+
+inline std::uint8_t message_kind_id(MessageKind kind) {
+    switch (kind) {
+    case MessageKind::Hello:
+        return 1;
+    case MessageKind::Welcome:
+        return 2;
+    case MessageKind::Error:
+        return 3;
+    case MessageKind::ExecOutputChunk:
+        return 4;
+    case MessageKind::ExecExit:
+        return 5;
+    case MessageKind::ExecAck:
+        return 6;
+    case MessageKind::ReplayInfo:
+        return 7;
+    case MessageKind::FetchRequest:
+        return 8;
+    case MessageKind::FetchResponse:
+        return 9;
+    case MessageKind::TranscriptOpen:
+        return 10;
+    case MessageKind::TranscriptOpenResult:
+        return 11;
+    case MessageKind::TranscriptAppendHeader:
+        return 12;
+    case MessageKind::TranscriptTrim:
+        return 13;
+    case MessageKind::TranscriptAck:
+        return 14;
+    case MessageKind::TranscriptRead:
+        return 15;
+    case MessageKind::TranscriptReadResult:
+        return 16;
+    case MessageKind::TranscriptClose:
+        return 17;
+    case MessageKind::ForwardRegister:
+        return 18;
+    case MessageKind::ForwardRemove:
+        return 19;
+    case MessageKind::ForwardAccept:
+        return 20;
+    case MessageKind::ForwardDial:
+        return 21;
+    case MessageKind::DatagramHeader:
+        return 22;
+    case MessageKind::ExportOpen:
+        return 23;
+    case MessageKind::Roots:
+        return 24;
+    case MessageKind::ImportOpen:
+        return 25;
+    case MessageKind::TransferAccept:
+        return 26;
+    case MessageKind::RootStart:
+        return 27;
+    case MessageKind::EntryStart:
+        return 28;
+    case MessageKind::EntryEnd:
+        return 29;
+    case MessageKind::TransferComplete:
+        return 30;
+    case MessageKind::RawData:
+        return 31;
+    }
+    return 0;
+}
+
+inline const char* message_kind_name(MessageKind kind) {
+    switch (kind) {
+    case MessageKind::Hello:
+        return "Hello";
+    case MessageKind::Welcome:
+        return "Welcome";
+    case MessageKind::Error:
+        return "Error";
+    case MessageKind::ExecOutputChunk:
+        return "ExecOutputChunk";
+    case MessageKind::ExecExit:
+        return "ExecExit";
+    case MessageKind::ExecAck:
+        return "ExecAck";
+    case MessageKind::ReplayInfo:
+        return "ReplayInfo";
+    case MessageKind::FetchRequest:
+        return "FetchRequest";
+    case MessageKind::FetchResponse:
+        return "FetchResponse";
+    case MessageKind::TranscriptOpen:
+        return "TranscriptOpen";
+    case MessageKind::TranscriptOpenResult:
+        return "TranscriptOpenResult";
+    case MessageKind::TranscriptAppendHeader:
+        return "TranscriptAppendHeader";
+    case MessageKind::TranscriptTrim:
+        return "TranscriptTrim";
+    case MessageKind::TranscriptAck:
+        return "TranscriptAck";
+    case MessageKind::TranscriptRead:
+        return "TranscriptRead";
+    case MessageKind::TranscriptReadResult:
+        return "TranscriptReadResult";
+    case MessageKind::TranscriptClose:
+        return "TranscriptClose";
+    case MessageKind::ForwardRegister:
+        return "ForwardRegister";
+    case MessageKind::ForwardRemove:
+        return "ForwardRemove";
+    case MessageKind::ForwardAccept:
+        return "ForwardAccept";
+    case MessageKind::ForwardDial:
+        return "ForwardDial";
+    case MessageKind::DatagramHeader:
+        return "DatagramHeader";
+    case MessageKind::ExportOpen:
+        return "ExportOpen";
+    case MessageKind::Roots:
+        return "Roots";
+    case MessageKind::ImportOpen:
+        return "ImportOpen";
+    case MessageKind::TransferAccept:
+        return "TransferAccept";
+    case MessageKind::RootStart:
+        return "RootStart";
+    case MessageKind::EntryStart:
+        return "EntryStart";
+    case MessageKind::EntryEnd:
+        return "EntryEnd";
+    case MessageKind::TransferComplete:
+        return "TransferComplete";
+    case MessageKind::RawData:
+        return "RawData";
+    }
+    return "";
+}
+
+inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
+    switch (id) {
+    case 1:
+        *out = MessageKind::Hello;
+        return true;
+    case 2:
+        *out = MessageKind::Welcome;
+        return true;
+    case 3:
+        *out = MessageKind::Error;
+        return true;
+    case 4:
+        *out = MessageKind::ExecOutputChunk;
+        return true;
+    case 5:
+        *out = MessageKind::ExecExit;
+        return true;
+    case 6:
+        *out = MessageKind::ExecAck;
+        return true;
+    case 7:
+        *out = MessageKind::ReplayInfo;
+        return true;
+    case 8:
+        *out = MessageKind::FetchRequest;
+        return true;
+    case 9:
+        *out = MessageKind::FetchResponse;
+        return true;
+    case 10:
+        *out = MessageKind::TranscriptOpen;
+        return true;
+    case 11:
+        *out = MessageKind::TranscriptOpenResult;
+        return true;
+    case 12:
+        *out = MessageKind::TranscriptAppendHeader;
+        return true;
+    case 13:
+        *out = MessageKind::TranscriptTrim;
+        return true;
+    case 14:
+        *out = MessageKind::TranscriptAck;
+        return true;
+    case 15:
+        *out = MessageKind::TranscriptRead;
+        return true;
+    case 16:
+        *out = MessageKind::TranscriptReadResult;
+        return true;
+    case 17:
+        *out = MessageKind::TranscriptClose;
+        return true;
+    case 18:
+        *out = MessageKind::ForwardRegister;
+        return true;
+    case 19:
+        *out = MessageKind::ForwardRemove;
+        return true;
+    case 20:
+        *out = MessageKind::ForwardAccept;
+        return true;
+    case 21:
+        *out = MessageKind::ForwardDial;
+        return true;
+    case 22:
+        *out = MessageKind::DatagramHeader;
+        return true;
+    case 23:
+        *out = MessageKind::ExportOpen;
+        return true;
+    case 24:
+        *out = MessageKind::Roots;
+        return true;
+    case 25:
+        *out = MessageKind::ImportOpen;
+        return true;
+    case 26:
+        *out = MessageKind::TransferAccept;
+        return true;
+    case 27:
+        *out = MessageKind::RootStart;
+        return true;
+    case 28:
+        *out = MessageKind::EntryStart;
+        return true;
+    case 29:
+        *out = MessageKind::EntryEnd;
+        return true;
+    case 30:
+        *out = MessageKind::TransferComplete;
+        return true;
+    case 31:
+        *out = MessageKind::RawData;
+        return true;
+    }
+    return false;
+}
 
 enum class ErrorKind {
     InvalidInput,

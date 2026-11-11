@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ViewImageInput",
+  "type": "object",
+  "properties": {
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "path": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "workdir": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "path"
+  ]
+}

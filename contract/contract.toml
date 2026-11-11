@@ -24,6 +24,7 @@ max_preview_tokens = 250000
 replay_window_bytes = 16777216
 transcript_per_session_bytes = 16777216
 store_total_bytes = 1073741824
+max_envelope_bytes = 8388608
 
 [[error_kind]]
 name = "invalid_input"
@@ -448,3 +449,127 @@ id = 31
 [[frame]]
 name = "UdpDatagram"
 id = 32
+
+[[message]]
+name = "Hello"
+id = 1
+
+[[message]]
+name = "Welcome"
+id = 2
+
+[[message]]
+name = "Error"
+id = 3
+
+[[message]]
+name = "ExecOutputChunk"
+id = 4
+
+[[message]]
+name = "ExecExit"
+id = 5
+
+[[message]]
+name = "ExecAck"
+id = 6
+
+[[message]]
+name = "ReplayInfo"
+id = 7
+
+[[message]]
+name = "FetchRequest"
+id = 8
+
+[[message]]
+name = "FetchResponse"
+id = 9
+
+[[message]]
+name = "TranscriptOpen"
+id = 10
+
+[[message]]
+name = "TranscriptOpenResult"
+id = 11
+
+[[message]]
+name = "TranscriptAppendHeader"
+id = 12
+
+[[message]]
+name = "TranscriptTrim"
+id = 13
+
+[[message]]
+name = "TranscriptAck"
+id = 14
+
+[[message]]
+name = "TranscriptRead"
+id = 15
+
+[[message]]
+name = "TranscriptReadResult"
+id = 16
+
+[[message]]
+name = "TranscriptClose"
+id = 17
+
+[[message]]
+name = "ForwardRegister"
+id = 18
+
+[[message]]
+name = "ForwardRemove"
+id = 19
+
+[[message]]
+name = "ForwardAccept"
+id = 20
+
+[[message]]
+name = "ForwardDial"
+id = 21
+
+[[message]]
+name = "DatagramHeader"
+id = 22
+
+[[message]]
+name = "ExportOpen"
+id = 23
+
+[[message]]
+name = "Roots"
+id = 24
+
+[[message]]
+name = "ImportOpen"
+id = 25
+
+[[message]]
+name = "TransferAccept"
+id = 26
+
+[[message]]
+name = "RootStart"
+id = 27
+
+[[message]]
+name = "EntryStart"
+id = 28
+
+[[message]]
+name = "EntryEnd"
+id = 29
+
+[[message]]
+name = "TransferComplete"
+id = 30
+
+[[message]]
+name = "RawData"
+id = 31

@@ -1,0 +1,5 @@
+{
+  "destination_mode": "into_directory",
+  "root_plan": ["a", "b"],
+  "compression": "zstd"
+}

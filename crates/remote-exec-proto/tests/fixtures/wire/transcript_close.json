@@ -1,0 +1,9 @@
+{
+  "total_bytes": 10,
+  "exit": {
+    "code": 0,
+    "signal": 15,
+    "wall_time_ms": 5
+  },
+  "terminal_reason": "exited"
+}

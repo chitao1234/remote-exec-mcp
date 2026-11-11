@@ -3272,7 +3272,10 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "remote-exec-proto",
+ "schemars",
  "serde",
+ "serde_json",
  "syn",
  "toml",
 ]

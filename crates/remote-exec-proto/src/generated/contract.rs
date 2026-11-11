@@ -12,6 +12,7 @@ pub mod limits {
     pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 536870912;
     pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 536870912;
     pub const DEFAULT_TUNNEL_QUEUE_BYTES: u64 = 8388608;
+    pub const MAX_ENVELOPE_BYTES: u64 = 8388608;
     pub const MAX_FRAME_DATA_BYTES: u64 = 262144;
     pub const MAX_FRAME_META_BYTES: u64 = 16384;
     pub const MAX_PREVIEW_TOKENS: u64 = 250000;
@@ -21,6 +22,152 @@ pub mod limits {
     pub const TRANSCRIPT_PER_SESSION_BYTES: u64 = 16777216;
     pub const TRANSFER_CONTROL_FRAME_MAX_BYTES: u64 = 65536;
     pub const TRANSFER_DATA_FRAME_MAX_BYTES: u64 = 65536;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageKind {
+    Hello,
+    Welcome,
+    Error,
+    ExecOutputChunk,
+    ExecExit,
+    ExecAck,
+    ReplayInfo,
+    FetchRequest,
+    FetchResponse,
+    TranscriptOpen,
+    TranscriptOpenResult,
+    TranscriptAppendHeader,
+    TranscriptTrim,
+    TranscriptAck,
+    TranscriptRead,
+    TranscriptReadResult,
+    TranscriptClose,
+    ForwardRegister,
+    ForwardRemove,
+    ForwardAccept,
+    ForwardDial,
+    DatagramHeader,
+    ExportOpen,
+    Roots,
+    ImportOpen,
+    TransferAccept,
+    RootStart,
+    EntryStart,
+    EntryEnd,
+    TransferComplete,
+    RawData,
+}
+
+impl MessageKind {
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Hello => 1,
+            Self::Welcome => 2,
+            Self::Error => 3,
+            Self::ExecOutputChunk => 4,
+            Self::ExecExit => 5,
+            Self::ExecAck => 6,
+            Self::ReplayInfo => 7,
+            Self::FetchRequest => 8,
+            Self::FetchResponse => 9,
+            Self::TranscriptOpen => 10,
+            Self::TranscriptOpenResult => 11,
+            Self::TranscriptAppendHeader => 12,
+            Self::TranscriptTrim => 13,
+            Self::TranscriptAck => 14,
+            Self::TranscriptRead => 15,
+            Self::TranscriptReadResult => 16,
+            Self::TranscriptClose => 17,
+            Self::ForwardRegister => 18,
+            Self::ForwardRemove => 19,
+            Self::ForwardAccept => 20,
+            Self::ForwardDial => 21,
+            Self::DatagramHeader => 22,
+            Self::ExportOpen => 23,
+            Self::Roots => 24,
+            Self::ImportOpen => 25,
+            Self::TransferAccept => 26,
+            Self::RootStart => 27,
+            Self::EntryStart => 28,
+            Self::EntryEnd => 29,
+            Self::TransferComplete => 30,
+            Self::RawData => 31,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hello => "Hello",
+            Self::Welcome => "Welcome",
+            Self::Error => "Error",
+            Self::ExecOutputChunk => "ExecOutputChunk",
+            Self::ExecExit => "ExecExit",
+            Self::ExecAck => "ExecAck",
+            Self::ReplayInfo => "ReplayInfo",
+            Self::FetchRequest => "FetchRequest",
+            Self::FetchResponse => "FetchResponse",
+            Self::TranscriptOpen => "TranscriptOpen",
+            Self::TranscriptOpenResult => "TranscriptOpenResult",
+            Self::TranscriptAppendHeader => "TranscriptAppendHeader",
+            Self::TranscriptTrim => "TranscriptTrim",
+            Self::TranscriptAck => "TranscriptAck",
+            Self::TranscriptRead => "TranscriptRead",
+            Self::TranscriptReadResult => "TranscriptReadResult",
+            Self::TranscriptClose => "TranscriptClose",
+            Self::ForwardRegister => "ForwardRegister",
+            Self::ForwardRemove => "ForwardRemove",
+            Self::ForwardAccept => "ForwardAccept",
+            Self::ForwardDial => "ForwardDial",
+            Self::DatagramHeader => "DatagramHeader",
+            Self::ExportOpen => "ExportOpen",
+            Self::Roots => "Roots",
+            Self::ImportOpen => "ImportOpen",
+            Self::TransferAccept => "TransferAccept",
+            Self::RootStart => "RootStart",
+            Self::EntryStart => "EntryStart",
+            Self::EntryEnd => "EntryEnd",
+            Self::TransferComplete => "TransferComplete",
+            Self::RawData => "RawData",
+        }
+    }
+
+    pub fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Hello),
+            2 => Some(Self::Welcome),
+            3 => Some(Self::Error),
+            4 => Some(Self::ExecOutputChunk),
+            5 => Some(Self::ExecExit),
+            6 => Some(Self::ExecAck),
+            7 => Some(Self::ReplayInfo),
+            8 => Some(Self::FetchRequest),
+            9 => Some(Self::FetchResponse),
+            10 => Some(Self::TranscriptOpen),
+            11 => Some(Self::TranscriptOpenResult),
+            12 => Some(Self::TranscriptAppendHeader),
+            13 => Some(Self::TranscriptTrim),
+            14 => Some(Self::TranscriptAck),
+            15 => Some(Self::TranscriptRead),
+            16 => Some(Self::TranscriptReadResult),
+            17 => Some(Self::TranscriptClose),
+            18 => Some(Self::ForwardRegister),
+            19 => Some(Self::ForwardRemove),
+            20 => Some(Self::ForwardAccept),
+            21 => Some(Self::ForwardDial),
+            22 => Some(Self::DatagramHeader),
+            23 => Some(Self::ExportOpen),
+            24 => Some(Self::Roots),
+            25 => Some(Self::ImportOpen),
+            26 => Some(Self::TransferAccept),
+            27 => Some(Self::RootStart),
+            28 => Some(Self::EntryStart),
+            29 => Some(Self::EntryEnd),
+            30 => Some(Self::TransferComplete),
+            31 => Some(Self::RawData),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

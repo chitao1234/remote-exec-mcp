@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EditInput",
+  "type": "object",
+  "properties": {
+    "file_path": {
+      "type": "string"
+    },
+    "new_string": {
+      "type": "string"
+    },
+    "old_string": {
+      "type": "string"
+    },
+    "replace_all": {
+      "type": "boolean",
+      "default": false
+    },
+    "target": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "file_path",
+    "old_string",
+    "new_string"
+  ]
+}

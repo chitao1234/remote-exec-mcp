@@ -690,12 +690,18 @@ fn render_struct_codec(out: &mut String, item: &StructDef) {
         "    if (!value.is_object()) {{\n        return fail(\"{} must be an object\", error);\n    }}\n",
         item.name
     ));
+    if item.fields.is_empty() {
+        out.push_str("    (void)out;\n");
+    }
     for field in &item.fields {
         render_decode_field(out, item, field);
     }
     out.push_str("    return true;\n}\n\n");
     out.push_str(&format!("Json encode(const {}& value) {{\n", item.name));
     out.push_str("    Json out = Json::object();\n");
+    if item.fields.is_empty() {
+        out.push_str("    (void)value;\n");
+    }
     for field in &item.fields {
         render_encode_field(out, item, field);
     }

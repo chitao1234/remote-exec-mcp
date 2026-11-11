@@ -1,0 +1,12 @@
+{
+  "transfer_id": "t1",
+  "destination": "/tmp/dest",
+  "mode": "into_directory",
+  "roots": [
+    {
+      "name": "a",
+      "kind": "directory"
+    }
+  ],
+  "source_endpoint_id": "daemon-a"
+}
