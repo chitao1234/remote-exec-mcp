@@ -3,6 +3,7 @@ mod handlers;
 mod locale;
 mod output;
 mod policy;
+pub mod replay_log;
 pub mod session;
 pub(crate) mod shell;
 pub mod store;
