@@ -1,19 +1,24 @@
 //! Broker-side yamux connection to one daemon.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
 use remote_exec_mux::{
-    BoxedIo, BoxedIoStream, MuxHandle, MuxStream, RpcError, RpcOperation, read_response_json,
-    read_welcome, start_client, write_hello, write_json, write_request,
+    BoxedIo, BoxedIoStream, MuxHandle, MuxStream, RpcError, RpcOperation, read_frame,
+    read_response_json, read_welcome, start_client, write_hello, write_json, write_request,
 };
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
-use remote_exec_proto::wire_contract::{ControlPing, Hello, Welcome};
+use remote_exec_proto::wire_contract::{
+    ControlPing, ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove,
+    ForwardRemoveAck, Hello, Welcome,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use yamux::Config;
 
 use crate::config::TargetConfig;
@@ -21,12 +26,19 @@ use crate::daemon_client::DaemonClientError;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// An inbound forwarded stream accepted by a listen-side daemon.
+pub(crate) struct InboundForward {
+    pub(crate) stream: MuxStream,
+    pub(crate) accept: ForwardAccept,
+}
+
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
     control: Mutex<MuxStream>,
     welcome: Welcome,
     cached_info: Mutex<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
     next_ping: AtomicU64,
+    forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
 }
 
 impl DaemonLink {
@@ -39,12 +51,10 @@ impl DaemonLink {
             .await
             .map_err(|error| transport_error(target_name, error))?;
         let (handle, mut inbound, _state) = start_client(io, mux_config());
-        // Drain inbound streams. RPCs are request streams opened by this side;
-        // forward streams will be handled by the forwarding registry later.
+        let forward_routes = Arc::new(Mutex::new(HashMap::new()));
+        let dispatcher_routes = forward_routes.clone();
         tokio::spawn(async move {
-            while let Some(stream) = inbound.recv().await {
-                drop(stream);
-            }
+            run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
         });
 
         let mut control = handle
@@ -82,12 +92,126 @@ impl DaemonLink {
             welcome,
             cached_info: Mutex::new(None),
             next_ping: AtomicU64::new(1),
+            forward_routes,
         })
     }
 
     #[allow(dead_code, reason = "forwarding will read negotiated limits")]
     pub(crate) fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    pub(crate) async fn open_stream(&self) -> Result<MuxStream, DaemonClientError> {
+        self.handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))
+    }
+
+    pub(crate) async fn add_forward_route(
+        &self,
+        forward_id: String,
+        sender: mpsc::Sender<InboundForward>,
+    ) {
+        self.forward_routes.lock().await.insert(forward_id, sender);
+    }
+
+    pub(crate) async fn remove_forward_route(&self, forward_id: &str) {
+        self.forward_routes.lock().await.remove(forward_id);
+    }
+
+    pub(crate) async fn register_forward(
+        &self,
+        registration: &ForwardRegister,
+    ) -> Result<Option<String>, DaemonClientError> {
+        let ack: ForwardRegisterAck = self
+            .control_request(
+                MessageKind::ForwardRegister,
+                registration,
+                MessageKind::ForwardRegisterAck,
+            )
+            .await?;
+        if let Some(error) = ack.error {
+            return Err(DaemonClientError::Rpc {
+                error: remote_exec_mux::wire_to_domain(&error),
+            });
+        }
+        Ok(ack.listen_endpoint)
+    }
+
+    pub(crate) async fn remove_forward(&self, forward_id: &str) -> Result<(), DaemonClientError> {
+        let removal = ForwardRemove {
+            forward_id: forward_id.to_string(),
+        };
+        let _: ForwardRemoveAck = self
+            .control_request(
+                MessageKind::ForwardRemove,
+                &removal,
+                MessageKind::ForwardRemoveAck,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn control_request<Req, Ack>(
+        &self,
+        kind: MessageKind,
+        request: &Req,
+        expected: MessageKind,
+    ) -> Result<Ack, DaemonClientError>
+    where
+        Req: Serialize,
+        Ack: DeserializeOwned,
+    {
+        let mut control = self.control.lock().await;
+        write_json(&mut *control, kind, request)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let result = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            loop {
+                let (kind, body) = read_frame(&mut *control)
+                    .await
+                    .map_err(|error| DaemonClientError::Transport(error.into()))?;
+                match kind {
+                    MessageKind::Ping => {
+                        let ping: ControlPing = serde_json::from_slice(&body).map_err(|error| {
+                            DaemonClientError::Decode(anyhow::Error::from(error))
+                        })?;
+                        write_json(&mut *control, MessageKind::Pong, &ping)
+                            .await
+                            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+                    }
+                    MessageKind::Pong => {}
+                    MessageKind::Error => {
+                        let error: remote_exec_proto::wire_contract::Error =
+                            serde_json::from_slice(&body).map_err(|error| {
+                                DaemonClientError::Decode(anyhow::Error::from(error))
+                            })?;
+                        return Err(DaemonClientError::Rpc {
+                            error: remote_exec_mux::wire_to_domain(&error),
+                        });
+                    }
+                    kind if kind == expected => {
+                        return serde_json::from_slice(&body).map_err(|error| {
+                            DaemonClientError::Decode(anyhow::Error::from(error))
+                        });
+                    }
+                    other => {
+                        return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                            "unexpected control message {}",
+                            other.name()
+                        )));
+                    }
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon control request timed out"
+            ))),
+        }
     }
 
     pub(crate) async fn health(
@@ -276,6 +400,46 @@ fn map_rpc_error(error: RpcError) -> DaemonClientError {
         RpcError::Transport(error) => DaemonClientError::Transport(error.into()),
         RpcError::Remote(error) => DaemonClientError::Rpc { error },
         RpcError::Protocol(message) => DaemonClientError::Decode(anyhow::anyhow!(message)),
+    }
+}
+
+async fn run_inbound_dispatcher(
+    inbound: &mut mpsc::Receiver<MuxStream>,
+    routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
+) {
+    while let Some(mut stream) = inbound.recv().await {
+        match read_frame(&mut stream).await {
+            Ok((MessageKind::ForwardAccept, body)) => {
+                match serde_json::from_slice::<ForwardAccept>(&body) {
+                    Ok(accept) => {
+                        let sender = routes.lock().await.get(&accept.forward_id).cloned();
+                        if let Some(sender) = sender {
+                            if sender
+                                .send(InboundForward { stream, accept })
+                                .await
+                                .is_err()
+                            {
+                                tracing::debug!("forward route receiver dropped");
+                            }
+                        } else {
+                            tracing::debug!(
+                                forward_id = %accept.forward_id,
+                                "forward accept for an unknown route"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "invalid ForwardAccept preface");
+                    }
+                }
+            }
+            Ok((kind, _)) => {
+                tracing::debug!("unexpected inbound mux stream {}", kind.name());
+            }
+            Err(error) => {
+                tracing::debug!(%error, "inbound mux stream preface failed");
+            }
+        }
     }
 }
 

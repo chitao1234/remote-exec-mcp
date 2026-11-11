@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use remote_exec_mux::{RpcError, RpcOperation, read_request, write_error, write_response};
+use remote_exec_mux::{RpcOperation, write_error, write_response};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::{
     ExecStartRequest, ExecWriteRequest, FileEditRequest, FileReadRequest, FileWriteRequest,
@@ -14,29 +14,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
-pub(crate) async fn handle(
+pub(crate) async fn handle_frame(
     mut stream: remote_exec_mux::MuxStream,
+    kind: remote_exec_proto::generated::contract::MessageKind,
+    body: Vec<u8>,
     state: Arc<AppState>,
     cancel: CancellationToken,
 ) {
-    let request = tokio::select! {
-        _ = cancel.cancelled() => return,
-        request = read_request(&mut stream) => request,
-    };
-    let (operation, body) = match request {
-        Ok(request) => request,
-        Err(RpcError::Transport(_)) => return,
-        Err(RpcError::Remote(error)) => {
-            tracing::warn!(%error, "broker sent an error as an RPC request");
-            return;
-        }
-        Err(RpcError::Protocol(error)) => {
-            let error = DomainError::new(RpcErrorCode::BadRequest, error);
+    let operation = match RpcOperation::from_request_kind(kind) {
+        Some(operation) => operation,
+        None => {
+            let error = DomainError::new(
+                RpcErrorCode::BadRequest,
+                format!("unexpected request kind {}", kind.name()),
+            );
             let _ = write_error(&mut stream, &error).await;
             return;
         }
     };
-
+    let _ = cancel;
     match dispatch(&state, operation, &body).await {
         Ok(value) => {
             let _ = write_response(&mut stream, operation, &value).await;

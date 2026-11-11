@@ -786,6 +786,20 @@ bool decode(const Json& value, ForwardRegisterAck* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("listen_endpoint");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->listen_endpoint.value,
+                    "ForwardRegisterAck.listen_endpoint",
+                    error
+                )) {
+                return false;
+            }
+            out->listen_endpoint.has = true;
+        }
+    }
+    {
         const auto it = value.find("error");
         if (it != value.end() && !it->is_null()) {
             if (!decode(*it, &out->error.value, error)) {
@@ -800,6 +814,9 @@ bool decode(const Json& value, ForwardRegisterAck* out, std::string* error) {
 Json encode(const ForwardRegisterAck& value) {
     Json out = Json::object();
     out["forward_id"] = value.forward_id;
+    if (value.listen_endpoint.has) {
+        out["listen_endpoint"] = value.listen_endpoint.value;
+    }
     if (value.error.has) {
         out["error"] = encode(value.error.value);
     }

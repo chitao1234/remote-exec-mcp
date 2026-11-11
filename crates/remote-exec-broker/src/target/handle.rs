@@ -395,6 +395,10 @@ impl TargetHandle {
             })
     }
 
+    pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        self.backend.daemon_link()
+    }
+
     pub(crate) async fn port_tunnel(
         &self,
         max_queued_bytes: usize,

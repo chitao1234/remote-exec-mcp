@@ -1,0 +1,265 @@
+use std::net::SocketAddr;
+
+use remote_exec_mux::{read_frame, write_json};
+use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::wire_contract::{
+    ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRegisterAck, ForwardRole,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+mod support;
+
+use support::spawn;
+use support::test_helpers::DEFAULT_TEST_TARGET;
+
+async fn spawn_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let Ok(length) = socket.read(&mut buffer).await else {
+                        break;
+                    };
+                    if length == 0 {
+                        break;
+                    }
+                    if socket.write_all(&buffer[..length]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+async fn spawn_udp_echo_server() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 65_536];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            if socket.send_to(&buffer[..length], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    addr
+}
+
+fn free_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+async fn register(
+    mux: &mut support::mux_client::TestMux,
+    role: ForwardRole,
+    protocol: ForwardProtocol,
+    listen_endpoint: String,
+    connect_endpoint: String,
+) {
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            forward_id: "fwd-test".to_string(),
+            role,
+            protocol,
+            listen_endpoint,
+            connect_endpoint,
+            max_streams: Some(4),
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert_eq!(ack.forward_id, "fwd-test");
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+}
+
+#[tokio::test]
+async fn tcp_forward_relays_through_both_daemon_roles() {
+    let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let connect_fixture = spawn::spawn_daemon("builder-b").await;
+    let echo = spawn_echo_server().await;
+    let port = free_port();
+    let listen_endpoint = format!("127.0.0.1:{port}");
+    let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
+    let mut connect_mux = support::mux_client::connect(connect_fixture.addr, "broker-test").await;
+
+    register(
+        &mut listen_mux,
+        ForwardRole::Listen,
+        ForwardProtocol::Tcp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+    register(
+        &mut connect_mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Tcp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+
+    let support::mux_client::TestMux {
+        client: connect_client,
+        control: _connect_control,
+        inbound: _,
+        ..
+    } = connect_mux;
+    let support::mux_client::TestMux {
+        client: _listen_client,
+        control: _listen_control,
+        mut inbound,
+        ..
+    } = listen_mux;
+    let relay = tokio::spawn(async move {
+        let mut accepted = inbound.recv().await.expect("forward accept stream");
+        let (kind, body) = read_frame(&mut accepted).await.unwrap();
+        assert_eq!(kind, MessageKind::ForwardAccept);
+        let accept: ForwardAccept = serde_json::from_slice(&body).unwrap();
+        assert_eq!(accept.forward_id, "fwd-test");
+
+        let mut dialed = connect_client.open_stream().await.unwrap();
+        write_json(
+            &mut dialed,
+            MessageKind::ForwardDial,
+            &ForwardDial {
+                forward_id: accept.forward_id,
+                stream_seq: accept.stream_seq,
+                peer: accept.peer,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut accepted, &mut dialed).await;
+    });
+
+    let mut socket = TcpStream::connect(listen_endpoint).await.unwrap();
+    socket.write_all(b"hello-forward").await.unwrap();
+    let mut buffer = [0u8; 13];
+    socket.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"hello-forward");
+
+    drop(socket);
+    relay.abort();
+}
+
+#[tokio::test]
+async fn udp_forward_relays_datagrams_and_replies() {
+    let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let connect_fixture = spawn::spawn_daemon("builder-b").await;
+    let echo = spawn_udp_echo_server().await;
+    let port = free_udp_port();
+    let listen_endpoint = format!("127.0.0.1:{port}");
+    let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
+    let mut connect_mux = support::mux_client::connect(connect_fixture.addr, "broker-test").await;
+
+    register(
+        &mut listen_mux,
+        ForwardRole::Listen,
+        ForwardProtocol::Udp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+    register(
+        &mut connect_mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Udp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+
+    let support::mux_client::TestMux {
+        client: connect_client,
+        control: _connect_control,
+        inbound: _,
+        ..
+    } = connect_mux;
+    let support::mux_client::TestMux {
+        client: _listen_client,
+        control: _listen_control,
+        mut inbound,
+        ..
+    } = listen_mux;
+    let relay = tokio::spawn(async move {
+        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
+        let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
+        assert_eq!(kind, MessageKind::ForwardAccept);
+        let _: ForwardAccept = serde_json::from_slice(&body).unwrap();
+
+        let mut connect_stream = connect_client.open_stream().await.unwrap();
+        write_json(
+            &mut connect_stream,
+            MessageKind::ForwardDial,
+            &ForwardDial {
+                forward_id: "fwd-test".to_string(),
+                stream_seq: 0,
+                peer: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut listen_stream, &mut connect_stream).await;
+    });
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(b"udp-forward", listen_endpoint.as_str())
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 32];
+    let (length, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.recv_from(&mut buffer),
+    )
+    .await
+    .expect("UDP reply timed out")
+    .unwrap();
+    assert_eq!(&buffer[..length], b"udp-forward");
+
+    relay.abort();
+}
+
+#[tokio::test]
+async fn tcp_forward_register_reports_bind_conflict() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = occupied.local_addr().unwrap().to_string();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-test").await;
+
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            forward_id: "fwd-conflict".to_string(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: endpoint,
+            connect_endpoint: "127.0.0.1:9".to_string(),
+            max_streams: Some(1),
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert_eq!(ack.forward_id, "fwd-conflict");
+    assert!(ack.error.is_some());
+}

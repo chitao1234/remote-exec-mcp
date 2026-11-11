@@ -1,19 +1,22 @@
-//! Yamux connection acceptance and RPC dispatch for the daemon.
-
+/// Yamux connection acceptance and RPC dispatch for the daemon.
+mod forward;
 mod registry;
 mod rpc;
 
 use std::sync::Arc;
 
-use remote_exec_mux::{MuxState, read_hello, start_server, write_welcome};
-use remote_exec_proto::generated::contract::PROTOCOL_VERSION;
-use remote_exec_proto::wire_contract::Welcome;
+use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json, write_welcome};
+use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+use remote_exec_proto::wire_contract::{
+    ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, Welcome,
+};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use yamux::Config;
 
 use crate::AppState;
 use crate::http_serve::{AcceptedStream, MuxAcceptHandler};
+use forward::ForwardManager;
 
 pub(crate) use registry::MuxRegistry;
 
@@ -89,6 +92,11 @@ async fn serve_connection(
         "mux connection established"
     );
 
+    let handle = Arc::new(handle);
+    let forwards = Arc::new(ForwardManager::new(
+        handle.clone(),
+        connection_cancel.clone(),
+    ));
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -100,11 +108,27 @@ async fn serve_connection(
                 }
             }
             stream = inbound.recv() => match stream {
-                Some(stream) => {
+                Some(mut stream) => {
                     let state = state.clone();
                     let cancel = connection_cancel.clone();
+                    let forwards = forwards.clone();
                     requests.spawn(async move {
-                        rpc::handle(stream, state, cancel).await;
+                        match read_frame(&mut stream).await {
+                            Ok((MessageKind::ForwardDial, body)) => {
+                                match serde_json::from_slice::<ForwardDial>(&body) {
+                                    Ok(dial) => forwards.handle_dial(stream, dial).await,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "invalid ForwardDial preface");
+                                    }
+                                }
+                            }
+                            Ok((kind, body)) => {
+                                rpc::handle_frame(stream, kind, body, state, cancel).await;
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "mux request stream read failed");
+                            }
+                        }
                     });
                 }
                 None => break,
@@ -112,7 +136,9 @@ async fn serve_connection(
             frame = remote_exec_mux::read_frame(&mut control) => {
                 match frame {
                     Ok((kind, body)) => {
-                        if let Err(error) = handle_control(&mut control, kind, &body).await {
+                        if let Err(error) =
+                            handle_control(&mut control, kind, &body, &forwards).await
+                        {
                             tracing::debug!(%error, "mux control stream ended");
                             break;
                         }
@@ -127,6 +153,7 @@ async fn serve_connection(
     }
 
     requests.abort_all();
+    connection_cancel.cancel();
     drop(handle);
     registry.remove(&hello.broker_id, &connection_id);
     tracing::info!(
@@ -140,15 +167,49 @@ async fn handle_control(
     control: &mut remote_exec_mux::MuxStream,
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
+    forwards: &ForwardManager,
 ) -> Result<(), remote_exec_mux::MuxError> {
     use remote_exec_proto::generated::contract::MessageKind;
     match kind {
         MessageKind::Ping => {
             let ping: remote_exec_proto::wire_contract::ControlPing =
                 serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
-            remote_exec_mux::write_json(control, MessageKind::Pong, &ping).await?;
+            write_json(control, MessageKind::Pong, &ping).await?;
         }
         MessageKind::Pong => {}
+        MessageKind::ForwardRegister => {
+            let registration: ForwardRegister =
+                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
+            let forward_id = registration.forward_id.clone();
+            let registered = forwards.register(registration).await;
+            let (listen_endpoint, error) = match registered {
+                Ok(listen_endpoint) => (listen_endpoint, None),
+                Err(error) => (None, Some(error)),
+            };
+            write_json(
+                control,
+                MessageKind::ForwardRegisterAck,
+                &ForwardRegisterAck {
+                    forward_id,
+                    listen_endpoint,
+                    error: error.as_ref().map(remote_exec_mux::domain_to_wire),
+                },
+            )
+            .await?;
+        }
+        MessageKind::ForwardRemove => {
+            let removal: ForwardRemove =
+                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
+            forwards.remove(&removal.forward_id).await;
+            write_json(
+                control,
+                MessageKind::ForwardRemoveAck,
+                &ForwardRemoveAck {
+                    forward_id: removal.forward_id,
+                },
+            )
+            .await?;
+        }
         MessageKind::Error => {
             tracing::debug!("broker sent a control-stream error");
         }

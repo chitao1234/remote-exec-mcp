@@ -189,6 +189,8 @@ struct Error {
 struct ForwardRegisterAck {
     // Opaque forward identifier.
     std::string forward_id{};
+    // Bound listen endpoint selected by the daemon, when this was the listen side.
+    Optional<std::string> listen_endpoint{};
     // Failure, or `None` when registration succeeded.
     Optional<Error> error{};
 };

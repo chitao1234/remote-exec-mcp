@@ -269,6 +269,10 @@ impl DaemonClient {
         }
     }
 
+    pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        self.link.clone()
+    }
+
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         if let Some(link) = &self.link {
             return link.target_info().await;

@@ -941,3 +941,81 @@ async fn mux_cluster_runs_exec_and_file_tools() {
         result.text_output
     );
 }
+
+#[tokio::test]
+async fn mux_cluster_forwards_tcp_and_closes_cleanly() {
+    let cluster = support::spawn_mux_cluster().await;
+    let echo_addr = support::spawn_tcp_echo().await;
+    let open = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let forward_id = open.forward_id();
+    let listen_endpoint = open.listen_endpoint();
+
+    let mut socket = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    socket.write_all(b"mux-tcp").await.unwrap();
+    let mut buffer = [0u8; 7];
+    socket.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"mux-tcp");
+
+    let closed = cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({
+                "action": "close",
+                "forward_ids": [forward_id]
+            }),
+        )
+        .await;
+    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+}
+
+#[tokio::test]
+async fn mux_cluster_forwards_udp_between_two_peers() {
+    let cluster = support::spawn_mux_cluster().await;
+    let echo_addr = support::spawn_udp_echo().await;
+    let open = cluster
+        .broker
+        .open_udp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let listen_endpoint = open.listen_endpoint();
+
+    let client_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_a
+        .send_to(b"mux-udp-a", &listen_endpoint)
+        .await
+        .unwrap();
+    client_b
+        .send_to(b"mux-udp-b", &listen_endpoint)
+        .await
+        .unwrap();
+
+    let mut buffer = [0u8; 64];
+    let read_a = tokio::time::timeout(Duration::from_secs(2), client_a.recv_from(&mut buffer))
+        .await
+        .expect("client a should receive a reply")
+        .unwrap()
+        .0;
+    assert_eq!(&buffer[..read_a], b"mux-udp-a");
+    let read_b = tokio::time::timeout(Duration::from_secs(2), client_b.recv_from(&mut buffer))
+        .await
+        .expect("client b should receive a reply")
+        .unwrap()
+        .0;
+    assert_eq!(&buffer[..read_b], b"mux-udp-b");
+}

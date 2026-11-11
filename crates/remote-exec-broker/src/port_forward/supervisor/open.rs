@@ -96,6 +96,11 @@ pub async fn open_forward(
     let listen_endpoint = normalize_endpoint(&spec.listen_endpoint)?;
     let connect_endpoint = ensure_nonzero_connect_endpoint(&spec.connect_endpoint)?;
     let forward_id = reservation.forward_id().clone();
+    if listen_side.daemon_link().is_some() && connect_side.daemon_link().is_some() {
+        return super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec)
+            .await?
+            .context("mux forward setup returned no forward");
+    }
     open_protocol_forward(ForwardOpenContext {
         store,
         reservation,
@@ -268,7 +273,7 @@ async fn build_opened_forward(
             connect_side.owner(),
         ),
         reservation,
-        runtime,
+        runtime: Some(runtime),
     })
 }
 

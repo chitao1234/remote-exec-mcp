@@ -1,3 +1,4 @@
+mod mux;
 mod open;
 mod reconnect;
 mod tunnel_open;
@@ -213,7 +214,7 @@ impl ForwardRuntime {
 pub struct OpenedForward {
     pub record: PortForwardRecord,
     reservation: OpenForwardReservation,
-    runtime: ForwardRuntime,
+    runtime: Option<ForwardRuntime>,
 }
 
 impl OpenedForward {
@@ -221,13 +222,22 @@ impl OpenedForward {
         self.record.entry()
     }
 
+    pub(super) fn from_mux(record: PortForwardRecord, reservation: OpenForwardReservation) -> Self {
+        Self {
+            record,
+            reservation,
+            runtime: None,
+        }
+    }
+
     pub async fn register_and_start(
         self,
         store: super::store::PortForwardStore,
     ) -> anyhow::Result<()> {
-        let runtime = self.runtime;
-        let task = spawn_forward(runtime, store.clone());
-        self.record.set_task(task).await;
+        if let Some(runtime) = self.runtime {
+            let task = spawn_forward(runtime, store.clone());
+            self.record.set_task(task).await;
+        }
         if let Err(err) = store.commit_open(self.reservation, self.record).await {
             let message = err.to_string();
             let _ = close_record(err.into_record()).await;

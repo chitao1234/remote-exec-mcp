@@ -1,6 +1,7 @@
 #[cfg(feature = "tls")]
 mod certs;
 pub mod fixture;
+pub mod mux_client;
 pub mod spawn;
 
 use std::path::Path;

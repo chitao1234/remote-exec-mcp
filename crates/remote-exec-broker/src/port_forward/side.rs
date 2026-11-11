@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::TargetHandle;
 use crate::daemon_client::DaemonClientError;
 use crate::local::TARGET_NAME;
@@ -65,6 +67,13 @@ impl SideHandle {
         match self {
             Self::Target { handle, .. } => handle.port_tunnel(max_queued_bytes).await,
             Self::Local(client) => PortTunnel::local(client.state(), max_queued_bytes).await,
+        }
+    }
+
+    pub(super) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        match self {
+            Self::Target { handle, .. } => handle.daemon_link(),
+            Self::Local(_) => None,
         }
     }
 }

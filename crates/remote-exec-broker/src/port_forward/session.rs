@@ -60,6 +60,30 @@ impl ListenSessionControl {
         }
     }
 
+    /// Create the close bookkeeping entry for a yamux forward. The relay task
+    /// owns listener removal, so there is no legacy tunnel to close.
+    pub(super) fn new_mux(
+        side: SideHandle,
+        forward_id: ForwardId,
+        protocol: PublicForwardPortProtocol,
+        resume_timeout: Duration,
+        max_tunnel_queued_bytes: usize,
+    ) -> Self {
+        Self {
+            side,
+            forward_id,
+            session_id: String::new(),
+            protocol,
+            listener_stream_id: LISTEN_SESSION_STREAM_ID,
+            resume_timeout,
+            max_tunnel_queued_bytes,
+            state: Mutex::new(ListenSessionState {
+                generation: super::epoch::INITIAL_FORWARD_GENERATION,
+                current_tunnel: None,
+            }),
+        }
+    }
+
     pub(super) async fn snapshot(&self) -> ListenSessionSnapshot {
         self.with_session_state(|state| ListenSessionSnapshot {
             generation: state.generation,

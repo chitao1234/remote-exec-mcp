@@ -65,6 +65,10 @@ trait TargetBackendClient: Send + Sync {
         None
     }
 
+    fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        None
+    }
+
     fn health_probe_timeout(&self) -> Option<std::time::Duration> {
         None
     }
@@ -148,6 +152,10 @@ impl TargetBackend {
 
     pub(crate) fn remote_client(&self) -> Option<&DaemonClient> {
         self.client.remote_client()
+    }
+
+    pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        self.client.daemon_link()
     }
 
     pub(crate) fn health_probe_timeout(&self) -> Option<std::time::Duration> {
@@ -238,6 +246,10 @@ impl TargetBackendClient for DaemonClient {
 
     fn remote_client(&self) -> Option<&DaemonClient> {
         Some(self)
+    }
+
+    fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        DaemonClient::daemon_link(self)
     }
 
     fn health_probe_timeout(&self) -> Option<std::time::Duration> {
