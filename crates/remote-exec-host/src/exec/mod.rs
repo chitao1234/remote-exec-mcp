@@ -1,3 +1,4 @@
+mod canonical;
 mod handlers;
 mod locale;
 mod output;

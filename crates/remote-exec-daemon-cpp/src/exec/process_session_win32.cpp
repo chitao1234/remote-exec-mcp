@@ -20,6 +20,7 @@
 
 #include "core/logging.h"
 #include "core/shell_policy_internal.h"
+#include "core/text_utils.h"
 #include "exec/console_output.h"
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
@@ -508,11 +509,13 @@ public:
             output = read_console_output(stdout_read_.get(), false, eof, carry);
             *eof = output.empty();
         }
-        return output;
+        return canonical_filter_.push(output);
     }
 
     std::string flush_carry(std::string* carry) override {
-        return flush_console_output_carry(carry);
+        std::string output = canonical_filter_.push(flush_console_output_carry(carry));
+        output += canonical_filter_.finish();
+        return output;
     }
 
     bool has_exited(int* exit_code) override {
@@ -578,6 +581,7 @@ public:
     }
 
 private:
+    CanonicalTextFilter canonical_filter_;
     UniqueHandle process_handle_;
     DWORD process_id_;
     UniqueHandle stdin_write_;

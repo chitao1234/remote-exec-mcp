@@ -160,4 +160,9 @@ inline const Json& transfer_semantics_contract() {
     return fixture;
 }
 
+inline const Json& canonicalization_cases() {
+    static const Json fixture = load_contract_fixture("output_canonicalization.json");
+    return fixture;
+}
+
 } // namespace test_contract

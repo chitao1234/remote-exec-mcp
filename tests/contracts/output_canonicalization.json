@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "name": "strip_csi",
+      "input": "a\u001b[31mred\u001b[0m",
+      "expected": "ared"
+    },
+    {
+      "name": "strip_osc_bel",
+      "input": "a\u001b]0;title\u0007b",
+      "expected": "ab"
+    },
+    {
+      "name": "strip_osc_st",
+      "input": "a\u001b]0;title\u001b\\b",
+      "expected": "ab"
+    },
+    {
+      "name": "strip_two_byte_escape",
+      "input": "a\u001bMb",
+      "expected": "ab"
+    },
+    {
+      "name": "drop_c0",
+      "input": "a\u0000b\u0007c",
+      "expected": "abc"
+    },
+    {
+      "name": "drop_c1",
+      "input": "a\u0085b\u009bc",
+      "expected": "abc"
+    },
+    {
+      "name": "crlf",
+      "input": "a\r\nb",
+      "expected": "a\nb"
+    },
+    {
+      "name": "lone_cr",
+      "input": "a\rb",
+      "expected": "a\nb"
+    },
+    {
+      "name": "tab",
+      "input": "a\tb",
+      "expected": "a\tb"
+    },
+    {
+      "name": "utf8",
+      "input": "héllo",
+      "expected": "héllo"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::super::canonical::TextSanitizer;
 use super::super::transcript::TranscriptBuffer;
 use super::child::{ChildStatus, SessionChild};
 
@@ -14,8 +15,8 @@ pub struct LiveSession {
     pub(crate) child: SessionChild,
     pub(super) receiver: UnboundedReceiver<String>,
     pub(super) exit_code: Option<i32>,
-    #[cfg(windows)]
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
+    sanitizer: Option<TextSanitizer>,
 }
 
 pub(crate) enum OutputWait {
@@ -29,15 +30,11 @@ pub(super) fn new_live_session(
     child: SessionChild,
     receiver: UnboundedReceiver<String>,
 ) -> LiveSession {
-    #[cfg(windows)]
-    let terminal_output_state = tty.then(super::pty_filter::TerminalOutputState::default);
-
     new_live_session_with_terminal_output_state(
         tty,
         child,
         receiver,
-        #[cfg(windows)]
-        terminal_output_state,
+        tty.then(super::pty_filter::TerminalOutputState::default),
     )
 }
 
@@ -59,7 +56,7 @@ fn new_live_session_with_terminal_output_state(
     tty: bool,
     child: SessionChild,
     receiver: UnboundedReceiver<String>,
-    #[cfg(windows)] terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
+    terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> LiveSession {
     LiveSession {
         tty,
@@ -68,8 +65,8 @@ fn new_live_session_with_terminal_output_state(
         child,
         receiver,
         exit_code: None,
-        #[cfg(windows)]
         terminal_output_state,
+        sanitizer: (!tty).then(TextSanitizer::new),
     }
 }
 
@@ -77,31 +74,22 @@ impl LiveSession {
     pub async fn read_available(&mut self) -> anyhow::Result<String> {
         let mut output = String::new();
         while let Ok(chunk) = self.receiver.try_recv() {
-            #[cfg(windows)]
-            let chunk = self.filter_terminal_output(chunk)?;
+            let chunk = self.filter_output_chunk(chunk)?;
             output.push_str(&chunk);
         }
 
-        #[cfg(windows)]
         output.push_str(&self.flush_terminal_output_due());
 
         Ok(output)
     }
 
     pub(crate) async fn read_available_final(&mut self) -> anyhow::Result<String> {
-        let output = self.read_available().await?;
-
-        #[cfg(windows)]
-        {
-            let mut output = output;
-            output.push_str(&self.drain_terminal_output_buffer());
-            Ok(output)
+        let mut output = self.read_available().await?;
+        output.push_str(&self.drain_terminal_output_buffer());
+        if let Some(sanitizer) = &mut self.sanitizer {
+            output.push_str(&sanitizer.finish());
         }
-
-        #[cfg(not(windows))]
-        {
-            Ok(output)
-        }
+        Ok(output)
     }
 
     pub(crate) async fn wait_for_output(
@@ -110,10 +98,7 @@ impl LiveSession {
     ) -> anyhow::Result<OutputWait> {
         match tokio::time::timeout(timeout, self.receiver.recv()).await {
             Ok(Some(chunk)) => {
-                #[cfg(windows)]
-                let chunk = self.filter_terminal_output(chunk)?;
-
-                let mut output = chunk;
+                let mut output = self.filter_output_chunk(chunk)?;
                 output.push_str(&self.read_available().await?);
                 Ok(OutputWait::Chunk(output))
             }
@@ -161,10 +146,7 @@ impl LiveSession {
             return Ok(());
         }
 
-        #[cfg(windows)]
         let normalized_chars = super::pty_filter::normalize_input(chars, self.tty);
-        #[cfg(not(windows))]
-        let normalized_chars = chars;
 
         match &mut self.child {
             SessionChild::Pty(pty) => {
@@ -182,21 +164,21 @@ impl LiveSession {
         }
     }
 
-    #[cfg(windows)]
-    fn filter_terminal_output(&mut self, chunk: String) -> anyhow::Result<String> {
-        let Some(result) = self
+    fn filter_output_chunk(&mut self, chunk: String) -> anyhow::Result<String> {
+        let result = self
             .terminal_output_state
             .as_mut()
-            .map(|state| state.filter_chunk(&chunk))
-        else {
-            return Ok(chunk);
-        };
-
-        self.write_chars_internal(&result.response)?;
-        Ok(result.output)
+            .map(|state| state.filter_chunk(&chunk));
+        if let Some(result) = result {
+            self.write_chars_internal(&result.response)?;
+            return Ok(result.output);
+        }
+        if let Some(sanitizer) = &mut self.sanitizer {
+            return Ok(sanitizer.push(&chunk));
+        }
+        Ok(chunk)
     }
 
-    #[cfg(windows)]
     fn drain_terminal_output_buffer(&mut self) -> String {
         self.terminal_output_state
             .as_mut()
@@ -204,7 +186,6 @@ impl LiveSession {
             .unwrap_or_default()
     }
 
-    #[cfg(windows)]
     fn flush_terminal_output_due(&mut self) -> String {
         self.terminal_output_state
             .as_mut()

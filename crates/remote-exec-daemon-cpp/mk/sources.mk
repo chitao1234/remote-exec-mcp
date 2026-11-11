@@ -202,6 +202,7 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/json_value.cpp \
 	$(SOURCE_PREFIX)src/exec/bounded_transcript.cpp \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
+	$(SOURCE_PREFIX)src/exec/terminal_output_filter.cpp \
 	$(SOURCE_PREFIX)src/http/reactor_http_conn.cpp \
 	$(SOURCE_PREFIX)src/port_forward/tunnel_service.cpp \
 	$(SOURCE_PREFIX)src/rpc/reactor_router.cpp \
@@ -303,6 +304,7 @@ WINDOWS_BASIC_MUTEX_TEST_SRCS = \
 WINDOWS_CONSOLE_OUTPUT_TEST_SRCS = \
 	$(SOURCE_PREFIX)tests/test_console_output.cpp \
 	$(SOURCE_PREFIX)src/exec/console_output.cpp \
+	$(SOURCE_PREFIX)src/exec/terminal_output_filter.cpp \
 	$(PLATFORM_SRCS) \
 	$(WIN32_ERROR_SRCS) \
 	$(LOGGING_SRCS) \
@@ -361,10 +363,15 @@ HOST_MUX_CONNECTION_SRCS = \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
 
+HOST_CANONICAL_TEXT_SRCS = \
+	$(SOURCE_PREFIX)tests/test_canonical_text.cpp \
+	$(SOURCE_PREFIX)src/core/text_utils.cpp
+
 WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR = \
 	$(SOURCE_PREFIX)src/exec/process_session_win32.cpp \
 	$(PROCESS_ENVIRONMENT_SRCS) \
 	$(SOURCE_PREFIX)src/exec/console_output.cpp \
+	$(SOURCE_PREFIX)src/exec/terminal_output_filter.cpp \
 	$(SOURCE_PREFIX)src/platform/win32_process_tree.cpp
 
 WINDOWS_DAEMON_SUPPORT_SRCS = \

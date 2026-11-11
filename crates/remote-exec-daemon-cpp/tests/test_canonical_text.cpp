@@ -1,0 +1,18 @@
+#include <string>
+
+#include "core/text_utils.h"
+#include "test_assert.h"
+#include "test_contract_fixtures.h"
+
+int main() {
+    const Json& cases = test_contract::canonicalization_cases().at("cases");
+    for (Json::const_iterator it = cases.begin(); it != cases.end(); ++it) {
+        CanonicalTextFilter filter;
+        const std::string input = it->at("input").get<std::string>();
+        const std::string expected = it->at("expected").get<std::string>();
+        std::string actual = filter.push(input);
+        actual += filter.finish();
+        TEST_ASSERT(actual == expected);
+    }
+    return 0;
+}

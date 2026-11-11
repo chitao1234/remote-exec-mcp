@@ -13,6 +13,7 @@ HOST_POSIX_TESTS = \
 	PORT_TUNNEL_FRAME \
 	MUX \
 	MUX_CONNECTION \
+	CANONICAL_TEXT \
 	REACTOR_CORE
 
 HOST_BASIC_MUTEX_BIN = test_basic_mutex
@@ -24,6 +25,7 @@ HOST_SANDBOX_BIN = test_sandbox
 HOST_PORT_TUNNEL_FRAME_BIN = test_port_tunnel_frame
 HOST_MUX_BIN = test_yamux
 HOST_MUX_CONNECTION_BIN = test_mux_connection
+HOST_CANONICAL_TEXT_BIN = test_canonical_text
 HOST_REACTOR_CORE_BIN = test_reactor_core
 
 HOST_BASIC_MUTEX_NAME = basic-mutex
@@ -35,6 +37,7 @@ HOST_SANDBOX_NAME = sandbox
 HOST_PORT_TUNNEL_FRAME_NAME = port-tunnel-frame
 HOST_MUX_NAME = mux
 HOST_MUX_CONNECTION_NAME = mux-connection
+HOST_CANONICAL_TEXT_NAME = canonical-text
 HOST_REACTOR_CORE_NAME = reactor-core
 
 HOST_BASIC_MUTEX_TEST_TARGET = test-host-basic-mutex
@@ -46,4 +49,5 @@ HOST_SANDBOX_TEST_TARGET = test-host-sandbox
 HOST_PORT_TUNNEL_FRAME_TEST_TARGET = test-port-tunnel-frame
 HOST_MUX_TEST_TARGET = test-host-mux
 HOST_MUX_CONNECTION_TEST_TARGET = test-host-mux-connection
+HOST_CANONICAL_TEXT_TEST_TARGET = test-host-canonical-text
 HOST_REACTOR_CORE_TEST_TARGET = test-host-reactor-core

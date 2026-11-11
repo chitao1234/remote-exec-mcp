@@ -17,10 +17,12 @@
 #include <unistd.h>
 
 #include "core/logging.h"
+#include "core/text_utils.h"
 #include "exec/locale.h"
 #include "exec/posix_child_reaper.h"
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
+#include "exec/terminal_output_filter.h"
 #include "exec/utf8_stream_decode.h"
 #include "platform/basic_mutex.h"
 #include "platform/platform.h"
@@ -429,11 +431,18 @@ public:
             }
             throw std::runtime_error(errno_error::operation_failed("read(stdout)", errno));
         }
-        return utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
+        const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
+        return tty_ ? decoded : canonical_filter_.push(decoded);
     }
 
     std::string flush_carry(std::string* carry) override {
-        return utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
+        const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
+        if (tty_) {
+            return decoded;
+        }
+        std::string output = canonical_filter_.push(decoded);
+        output += canonical_filter_.finish();
+        return output;
     }
 
     bool has_exited(int* exit_code) override {
@@ -522,6 +531,8 @@ private:
     UniqueFd input_write_;
     UniqueFd output_read_;
     BasicMutex exit_status_mutex_;
+    CanonicalTextFilter canonical_filter_;
+    TerminalOutputFilter terminal_filter_;
     bool reaped_;
     int exit_code_;
 };
