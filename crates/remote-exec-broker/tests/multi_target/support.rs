@@ -313,7 +313,6 @@ impl DaemonFixture {
                 raw_stream: mux,
                 rewrite_plain_requests: !mux,
                 panic_context: "multi-target tunnel-drop proxy",
-                ..Default::default()
             },
         )
         .await;

@@ -88,7 +88,7 @@ Default-hidden file tools are available only when explicitly enabled under
 | `remote-exec-broker` | Public MCP server over stdio or streamable HTTP. It validates targets, routes calls, owns public `session_id` and `forward_id` namespaces, and can expose `local` as the broker host or as a relay to one configured remote. |
 | `remote-exec` | CLI client built from the broker crate. It can run against a config in-process or a streamable-HTTP broker. |
 | `apply_patch` | Standalone local CLI built by both the Rust host crate and C++ daemon build. It reads a Codex-style patch from standard input. `--help` prints built-in usage; `--help --help-file PATH` prints the supplied help file instead. Without `--help`, `--help-file PATH` is ignored. |
-| `remote-exec-daemon` | Rust per-machine daemon. It supports mutual TLS by default, optional plain HTTP, exec, patch, image, transfer, sandbox checks, and v4 port-forward tunnels. |
+| `remote-exec-daemon` | Rust per-machine daemon. It supports mutual TLS by default, optional plain HTTP, yamux RPC and forwarding, exec, patch, image, transfer, sandbox checks, and legacy v4 port-forward tunnels for non-mux clients. |
 | `remote-exec-host` | Shared Rust host runtime reused by the Rust daemon and broker-host `local` behavior. |
 | `remote-exec-daemon-cpp` | Standalone C++11 daemon with optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL mTLS, explicit plain HTTP, and POSIX and legacy Windows build paths. |
 | `remote-exec-proto` | Public MCP schemas, broker-daemon RPC schemas, path and sandbox helpers, and port-forward protocol types. |
@@ -123,8 +123,10 @@ Important invariants:
   both operations are supported for compatibility.
 - Temporarily unreachable targets can remain configured. Broker startup may
   succeed and verify a target before the first forwarded call.
-- Broker-daemon RPC uses HTTP/1.1 JSON. Port forwarding uses daemon-private
-  HTTP/1.1 Upgrade tunnels.
+- Broker-daemon RPC uses a yamux connection over each target's existing TLS or
+  plain transport when `mux = true` (the default). Transfer and non-mux targets
+  continue to use HTTP/1.1 JSON. Port forwarding uses yamux streams on mux
+  targets and daemon-private HTTP/1.1 Upgrade tunnels on non-mux targets.
 - Direct targets and daemon-initiated reverse targets preserve the same public
   MCP behavior and broker-owned ID namespaces.
 - `remote_forward_ports` v4 uses `X-Remote-Exec-Port-Tunnel-Version: 4`. Frame numbers
@@ -160,8 +162,8 @@ Common rules:
 - Plain C++ daemon targets require `allow_insecure_http = true` and should
   usually use bearer auth when they are not isolated by another trusted
   transport.
-- Reverse mode keeps a bounded adaptive lane pool because transfers and
-  port-forward upgrades can occupy HTTP/1.1 connections for long periods.
+- Reverse mode keeps one yamux connection plus a bounded adaptive HTTP lane pool
+  for transfers. Non-mux daemons use only the HTTP lanes.
 - Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
   requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
   build, for TLS.
