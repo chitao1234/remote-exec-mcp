@@ -675,3 +675,34 @@ async fn mux_public_tools_against_real_cpp_daemon() {
     assert_apply_patch_smoke(&fixture).await;
     assert_view_image_smoke(&fixture).await;
 }
+
+#[tokio::test]
+async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
+    use remote_exec_proto::public::ExecCommandInput;
+
+    let Some(fixture) = support::cpp_daemon::CppReverseBrokerFixture::spawn().await else {
+        return;
+    };
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &ExecCommandInput {
+                target: CPP_TARGET.to_string(),
+                cmd: "printf reverse-mux-ok".to_string(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                yield_time_ms: Some(5_000),
+                max_output_tokens: None,
+                login: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.text_output.contains("reverse-mux-ok"),
+        "unexpected response: {}",
+        result.text_output
+    );
+}

@@ -618,6 +618,114 @@ impl Drop for CrashableCppDaemonBrokerFixture {
     }
 }
 
+pub struct CppReverseBrokerFixture {
+    _tempdir: TempDir,
+    pub client: RemoteExecClient,
+    daemon: tokio::process::Child,
+}
+
+impl CppReverseBrokerFixture {
+    pub async fn spawn() -> Option<Self> {
+        let daemon_binary = match cpp_daemon_binary() {
+            Some(path) => path,
+            None => {
+                warn_missing_cpp_daemon_executable();
+                return None;
+            }
+        };
+        remote_exec_broker::install_crypto_provider().unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reverse_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let daemon_binary = stage_cpp_daemon_binary(&daemon_binary, tempdir.path());
+        let broker_config = tempdir.path().join("broker.toml");
+        let daemon_config = tempdir.path().join("daemon-cpp.ini");
+        let daemon_workdir = tempdir.path().join("daemon-workdir");
+        std::fs::create_dir_all(&daemon_workdir).unwrap();
+        let bearer_token = "cpp-reverse-secret";
+
+        std::fs::write(
+            &broker_config,
+            format!(
+                r#"[targets.{CPP_TARGET}]
+base_url = "reverse://"
+expected_daemon_name = "{CPP_TARGET}"
+
+[targets.{CPP_TARGET}.http_auth]
+bearer_token = "{bearer_token}"
+
+[reverse]
+listen = "{reverse_addr}"
+transport = "http"
+allow_insecure_http = true
+"#
+            ),
+        )
+        .unwrap();
+
+        let daemon_body = format!(
+            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_bearer_token = {bearer_token}\nreverse_min_idle_connections = 1\nreverse_max_connections = 2\nreverse_reconnect_ms = 50\ndefault_workdir = {}\n",
+            reverse_addr.port(),
+            cpp_config_path(&daemon_workdir),
+        );
+        std::fs::write(&daemon_config, daemon_body).unwrap();
+
+        let client = RemoteExecClient::connect(Connection::Config {
+            config_path: broker_config,
+        })
+        .await
+        .unwrap();
+
+        let mut command = tokio::process::Command::new(&daemon_binary);
+        command.arg(&daemon_config);
+        super::apply_quiet_test_logging(&mut command);
+        let daemon = spawn_cpp_daemon_process(&mut command).await;
+
+        let fixture = Self {
+            _tempdir: tempdir,
+            client,
+            daemon,
+        };
+        fixture.wait_until_ready().await;
+        Some(fixture)
+    }
+
+    async fn wait_until_ready(&self) {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(result) = self
+                .client
+                .call_tool("list_targets", &serde_json::json!({}))
+                .await
+            {
+                if !result.is_error {
+                    if let Some(targets) = result.structured_content["targets"].as_array() {
+                        if targets
+                            .iter()
+                            .any(|target| target["name"] == CPP_TARGET && target["healthy"] == true)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            if started.elapsed() >= CPP_READY_TIMEOUT {
+                panic!("C++ reverse daemon did not become healthy");
+            }
+            tokio::time::sleep(CPP_READY_POLL).await;
+        }
+    }
+}
+
+impl Drop for CppReverseBrokerFixture {
+    fn drop(&mut self) {
+        let _ = self.daemon.start_kill();
+    }
+}
+
 fn cpp_daemon_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("REMOTE_EXEC_CPP_DAEMON").map(PathBuf::from) {
         return path.exists().then_some(path);
