@@ -35,7 +35,8 @@ where
     let header = encode_frame_header(frame)?;
     writer.write_all(&header).await?;
     writer.write_all(&frame.meta).await?;
-    writer.write_all(&frame.data).await
+    writer.write_all(&frame.data).await?;
+    writer.flush().await
 }
 
 pub(super) async fn read_frame<R>(reader: &mut R) -> io::Result<Frame>

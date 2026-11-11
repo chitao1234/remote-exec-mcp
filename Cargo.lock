@@ -1709,6 +1709,7 @@ dependencies = [
  "image",
  "portable-pty",
  "remote-exec-host",
+ "remote-exec-mux",
  "remote-exec-pki",
  "remote-exec-proto",
  "remote-exec-test-support",
@@ -1726,6 +1727,8 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "uuid",
+ "yamux",
 ]
 
 [[package]]

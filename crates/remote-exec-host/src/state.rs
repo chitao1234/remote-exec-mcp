@@ -66,6 +66,10 @@ impl HostRuntimeState {
         &self.default_shell
     }
 
+    pub fn config(&self) -> &HostRuntimeConfig {
+        &self.config
+    }
+
     pub fn supports_pty(&self) -> bool {
         self.supports_pty
     }

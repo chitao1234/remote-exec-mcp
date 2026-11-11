@@ -51,6 +51,18 @@ async fn load_http_config_error(dir: &tempfile::TempDir, extra: &str) -> String 
 }
 
 #[tokio::test]
+async fn daemon_id_is_optional_and_must_not_be_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(&dir, "daemon_id = \"daemon-a\"\n")
+        .await
+        .unwrap();
+    assert_eq!(config.daemon_id.as_deref(), Some("daemon-a"));
+
+    let error = load_http_config_error(&dir, "daemon_id = \"\"\n").await;
+    assert!(error.contains("daemon_id"), "{error}");
+}
+
+#[tokio::test]
 async fn load_accepts_http_transport_without_tls_block() {
     let dir = tempfile::tempdir().unwrap();
     let config = load_http_config_with_extra(&dir, "").await.unwrap();

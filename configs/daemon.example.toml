@@ -1,4 +1,6 @@
 target = "builder-a"
+# Stable daemon identity advertised over the mux handshake. Defaults to target.
+#daemon_id = "builder-a"
 listen = "0.0.0.0:9443"
 # Must already exist when the daemon starts.
 default_workdir = "/srv/work"

@@ -9,6 +9,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::BufStream;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -22,6 +24,8 @@ pub type AcceptedStream = Box<dyn AcceptedStreamIo>;
 pub type AcceptStream = Arc<
     dyn Fn(TcpStream) -> BoxFuture<'static, anyhow::Result<Option<AcceptedStream>>> + Send + Sync,
 >;
+/// A listener-side handler for connections that begin with a yamux frame.
+pub type MuxAcceptHandler = Arc<dyn Fn(AcceptedStream) -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub async fn serve_http1_connections<F>(
     listener: TcpListener,
@@ -29,6 +33,7 @@ pub async fn serve_http1_connections<F>(
     shutdown: F,
     accept_stream: AcceptStream,
     log_label: &'static str,
+    mux_handler: Option<MuxAcceptHandler>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
@@ -57,6 +62,7 @@ where
                 );
                 let app = app.clone();
                 let accept_stream = accept_stream.clone();
+                let mux_handler = mux_handler.clone();
                 let mut connection_shutdown = connection_shutdown_tx.subscribe();
                 connections.spawn(async move {
                     let stream = match accept_stream(stream).await {
@@ -73,7 +79,27 @@ where
                         }
                     };
 
-                    let io = TokioIo::new(stream);
+                    let mut stream = BufStream::new(stream);
+                    let first = match stream.fill_buf().await {
+                        Ok(buffer) => buffer.first().copied(),
+                        Err(err) => {
+                            tracing::debug!(peer = %peer_addr, ?err, "connection peek failed");
+                            return;
+                        }
+                    };
+                    if first == Some(0) {
+                        match mux_handler {
+                            Some(handler) => {
+                                handler(Box::new(stream) as AcceptedStream).await;
+                            }
+                            None => {
+                                tracing::warn!(peer = %peer_addr, "mux connection is not enabled");
+                            }
+                        }
+                        return;
+                    }
+
+                    let io = TokioIo::new(Box::new(stream) as AcceptedStream);
                     let service = service_fn(move |request: Request<Incoming>| {
                         let app = app.clone();
                         async move { app.oneshot(request.map(Body::new)).await }

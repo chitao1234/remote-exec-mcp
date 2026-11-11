@@ -14,7 +14,7 @@ use rustls::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{DaemonConfig, DaemonConnectionMode, DaemonTransport};
-use crate::http_serve::{AcceptStream, AcceptedStream, serve_http1_connections};
+use crate::http_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_http1_connections};
 
 pub(crate) const TLS_CONFIG_REQUIRED_MESSAGE: &str =
     "tls config is required when transport = \"tls\"";
@@ -62,7 +62,7 @@ where
     F: Future<Output = ()> + Send,
 {
     let listener = crate::server_transport::bind_listener(daemon_config.listen)?;
-    serve_tls_with_shutdown_on_listener(app, daemon_config, listener, shutdown).await
+    serve_tls_with_shutdown_on_listener(app, daemon_config, listener, shutdown, None).await
 }
 
 pub(crate) async fn serve_tls_with_shutdown_on_listener<F>(
@@ -70,6 +70,7 @@ pub(crate) async fn serve_tls_with_shutdown_on_listener<F>(
     daemon_config: Arc<DaemonConfig>,
     listener: tokio::net::TcpListener,
     shutdown: F,
+    mux_handler: Option<MuxAcceptHandler>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
@@ -89,7 +90,7 @@ where
             }
         })
     });
-    serve_http1_connections(listener, app, shutdown, accept_stream, "tls").await
+    serve_http1_connections(listener, app, shutdown, accept_stream, "tls", mux_handler).await
 }
 
 async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerConfig> {

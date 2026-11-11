@@ -37,6 +37,9 @@ pub enum DaemonConnectionMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonConfig {
     pub target: String,
+    /// Stable daemon identity advertised in `Welcome`. Defaults to `target`.
+    #[serde(default)]
+    pub daemon_id: Option<String>,
     #[serde(default = "default_daemon_listen")]
     pub listen: SocketAddr,
     #[serde(default)]
@@ -150,6 +153,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
         Self {
             target,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            daemon_id: None,
             connection_mode: DaemonConnectionMode::Listen,
             reverse: None,
             default_workdir,
@@ -217,6 +221,9 @@ impl DaemonConfig {
             .into_normalized_validated()
             .map(|_| ())?;
         self.validate_http_auth()?;
+        if let Some(daemon_id) = &self.daemon_id {
+            anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
+        }
         anyhow::ensure!(
             self.request_timeout_ms > 0,
             "request_timeout_ms must be greater than zero"

@@ -5,6 +5,7 @@ pub mod http;
 pub(crate) mod http_serve;
 pub mod image;
 pub mod logging;
+pub(crate) mod mux;
 pub mod patch;
 pub mod port_forward;
 mod reverse;

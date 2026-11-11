@@ -39,6 +39,7 @@ pub(crate) async fn serve_tls_with_shutdown_on_listener<F>(
     _: Arc<DaemonConfig>,
     _: tokio::net::TcpListener,
     _: F,
+    _: Option<crate::http_serve::MuxAcceptHandler>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,

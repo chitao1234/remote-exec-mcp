@@ -5,7 +5,7 @@ use axum::Router;
 use tokio::net::{TcpListener, TcpSocket};
 
 use crate::config::{DaemonConfig, DaemonTransport};
-use crate::http_serve::{AcceptStream, AcceptedStream, serve_http1_connections};
+use crate::http_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_http1_connections};
 
 pub(crate) fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
@@ -26,17 +26,31 @@ pub(crate) async fn serve_with_shutdown_on_listener<F>(
     daemon_config: Arc<DaemonConfig>,
     listener: TcpListener,
     shutdown: F,
+    mux_handler: Option<MuxAcceptHandler>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
 {
     match daemon_config.transport {
         DaemonTransport::Tls => {
-            crate::tls::serve_tls_with_shutdown_on_listener(app, daemon_config, listener, shutdown)
-                .await
+            crate::tls::serve_tls_with_shutdown_on_listener(
+                app,
+                daemon_config,
+                listener,
+                shutdown,
+                mux_handler,
+            )
+            .await
         }
         DaemonTransport::Http => {
-            serve_http_with_shutdown_on_listener(app, daemon_config, listener, shutdown).await
+            serve_http_with_shutdown_on_listener(
+                app,
+                daemon_config,
+                listener,
+                shutdown,
+                mux_handler,
+            )
+            .await
         }
     }
 }
@@ -46,6 +60,7 @@ pub(crate) async fn serve_http_with_shutdown_on_listener<F>(
     _daemon_config: Arc<DaemonConfig>,
     listener: TcpListener,
     shutdown: F,
+    mux_handler: Option<MuxAcceptHandler>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
@@ -54,5 +69,5 @@ where
     tracing::info!(listen = %local_addr, "daemon http listener bound");
     let accept_stream: AcceptStream =
         Arc::new(|stream| Box::pin(async move { Ok(Some(Box::new(stream) as AcceptedStream)) }));
-    serve_http1_connections(listener, app, shutdown, accept_stream, "http").await
+    serve_http1_connections(listener, app, shutdown, accept_stream, "http", mux_handler).await
 }

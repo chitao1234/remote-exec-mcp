@@ -1,0 +1,232 @@
+//! Yamux connection acceptance and RPC dispatch for the daemon.
+
+mod registry;
+mod rpc;
+
+use std::sync::Arc;
+
+use remote_exec_mux::{MuxState, read_hello, start_server, write_welcome};
+use remote_exec_proto::generated::contract::PROTOCOL_VERSION;
+use remote_exec_proto::wire_contract::Welcome;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use yamux::Config;
+
+use crate::AppState;
+use crate::http_serve::{AcceptedStream, MuxAcceptHandler};
+
+pub(crate) use registry::MuxRegistry;
+
+/// Build the listener-side handler for yamux transports.
+pub(crate) fn accept_handler(
+    state: Arc<AppState>,
+    registry: Arc<MuxRegistry>,
+    shutdown: CancellationToken,
+    daemon_id: Option<String>,
+) -> MuxAcceptHandler {
+    Arc::new(move |stream| {
+        let state = state.clone();
+        let registry = registry.clone();
+        let shutdown = shutdown.clone();
+        let daemon_id = daemon_id.clone();
+        Box::pin(async move {
+            serve_connection(stream, state, registry, shutdown, daemon_id).await;
+        })
+    })
+}
+
+async fn serve_connection(
+    stream: AcceptedStream,
+    state: Arc<AppState>,
+    registry: Arc<MuxRegistry>,
+    shutdown: CancellationToken,
+    daemon_id: Option<String>,
+) {
+    let io: remote_exec_mux::BoxedIo = Box::new(stream);
+    let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
+    let Some(mut control) = inbound.recv().await else {
+        tracing::warn!("mux connection closed before the control stream");
+        return;
+    };
+
+    let hello = match read_hello(&mut control).await {
+        Ok(hello) => hello,
+        Err(error) => {
+            tracing::warn!(%error, "mux handshake failed");
+            return;
+        }
+    };
+    if hello.protocol_version != PROTOCOL_VERSION {
+        tracing::warn!(
+            received = hello.protocol_version,
+            expected = PROTOCOL_VERSION,
+            "mux protocol version mismatch"
+        );
+        return;
+    }
+    if hello.broker_id.is_empty() {
+        tracing::warn!("mux handshake used an empty broker id");
+        return;
+    }
+
+    let connection_id = uuid::Uuid::new_v4().to_string();
+    let connection_cancel = CancellationToken::new();
+    if let Some(previous) =
+        registry.install(&hello.broker_id, &connection_id, connection_cancel.clone())
+    {
+        previous.cancel();
+    }
+
+    let welcome = build_welcome(&state, &connection_id, daemon_id.as_deref());
+    if let Err(error) = write_welcome(&mut control, &welcome).await {
+        tracing::warn!(%error, "failed to write mux welcome");
+        registry.remove(&hello.broker_id, &connection_id);
+        return;
+    }
+    tracing::info!(
+        broker_id = %hello.broker_id,
+        connection_id = %connection_id,
+        "mux connection established"
+    );
+
+    let mut requests = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = connection_cancel.cancelled() => break,
+            changed = connection_state.changed() => {
+                if changed.is_err() || matches!(&*connection_state.borrow(), MuxState::Closed(_)) {
+                    break;
+                }
+            }
+            stream = inbound.recv() => match stream {
+                Some(stream) => {
+                    let state = state.clone();
+                    let cancel = connection_cancel.clone();
+                    requests.spawn(async move {
+                        rpc::handle(stream, state, cancel).await;
+                    });
+                }
+                None => break,
+            },
+            frame = remote_exec_mux::read_frame(&mut control) => {
+                match frame {
+                    Ok((kind, body)) => {
+                        if let Err(error) = handle_control(&mut control, kind, &body).await {
+                            tracing::debug!(%error, "mux control stream ended");
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "mux control stream read failed");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    requests.abort_all();
+    drop(handle);
+    registry.remove(&hello.broker_id, &connection_id);
+    tracing::info!(
+        broker_id = %hello.broker_id,
+        connection_id = %connection_id,
+        "mux connection closed"
+    );
+}
+
+async fn handle_control(
+    control: &mut remote_exec_mux::MuxStream,
+    kind: remote_exec_proto::generated::contract::MessageKind,
+    body: &[u8],
+) -> Result<(), remote_exec_mux::MuxError> {
+    use remote_exec_proto::generated::contract::MessageKind;
+    match kind {
+        MessageKind::Ping => {
+            let ping: remote_exec_proto::wire_contract::ControlPing =
+                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
+            remote_exec_mux::write_json(control, MessageKind::Pong, &ping).await?;
+        }
+        MessageKind::Pong => {}
+        MessageKind::Error => {
+            tracing::debug!("broker sent a control-stream error");
+        }
+        other => {
+            return Err(remote_exec_mux::MuxError::Protocol(format!(
+                "unexpected control message {}",
+                other.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>) -> Welcome {
+    let daemon_id = daemon_id
+        .map(str::to_string)
+        .unwrap_or_else(|| state.config().target.clone());
+    let config = state.config();
+    Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        daemon_id,
+        instance_id: remote_exec_proto::wire_contract::InstanceId(parse_instance_id(
+            state.daemon_instance_id(),
+        )),
+        connection_id: connection_id.to_string(),
+        capabilities: capabilities(state),
+        max_sessions: clamp_u32(config.max_open_sessions),
+        max_forward_streams: clamp_u32(config.port_forward_limits.max_active_tcp_streams),
+        max_streams_per_forward: clamp_u32(config.port_forward_limits.max_active_tcp_streams),
+        max_forward_queued_bytes: config.port_forward_limits.max_tunnel_queued_bytes as u64,
+    }
+}
+
+fn capabilities(state: &AppState) -> Vec<String> {
+    let config = state.config();
+    let mut capabilities = vec!["mux".to_string(), "file".to_string()];
+    if config.allow_exec {
+        capabilities.push("exec".to_string());
+    }
+    if config.allow_apply_patch {
+        capabilities.push("apply_patch".to_string());
+    }
+    if state.supports_pty() {
+        capabilities.push("pty".to_string());
+    }
+    if config.allow_exec {
+        capabilities.push("image".to_string());
+    }
+    capabilities.push("transfer_http".to_string());
+    capabilities
+}
+
+fn clamp_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn parse_instance_id(value: &str) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    let raw = value.as_bytes();
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = hex_digit(raw.get(index * 2).copied().unwrap_or(b'0'));
+        let low = hex_digit(raw.get(index * 2 + 1).copied().unwrap_or(b'0'));
+        *byte = (high << 4) | low;
+    }
+    bytes
+}
+
+fn hex_digit(value: u8) -> u8 {
+    match value {
+        b'0'..=b'9' => value - b'0',
+        b'a'..=b'f' => value - b'a' + 10,
+        b'A'..=b'F' => value - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn mux_config() -> Config {
+    let mut config = Config::default();
+    config.set_max_num_streams(512);
+    config
+}

@@ -5,6 +5,7 @@ use anyhow::Result;
 use axum::Json;
 use axum::extract::State;
 use remote_exec_proto::rpc::{HealthCheckResponse, HealthStatus, TargetInfoResponse};
+use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::config::DaemonConfig;
@@ -20,11 +21,27 @@ where
 {
     let state = Arc::new(state);
     let app = crate::http::routes::router(state.clone(), daemon_config.clone());
+    let mux_registry = Arc::new(crate::mux::MuxRegistry::default());
+    let mux_shutdown = CancellationToken::new();
+    let mux_handler = Some(crate::mux::accept_handler(
+        state.clone(),
+        mux_registry,
+        mux_shutdown.clone(),
+        daemon_config.daemon_id.clone(),
+    ));
+    let shutdown = {
+        let mux_shutdown = mux_shutdown.clone();
+        async move {
+            shutdown.await;
+            mux_shutdown.cancel();
+        }
+    };
     let result = crate::server_transport::serve_with_shutdown_on_listener(
         app,
         daemon_config,
         listener,
         shutdown,
+        mux_handler,
     )
     .await;
     state.join_background_tasks().await;
