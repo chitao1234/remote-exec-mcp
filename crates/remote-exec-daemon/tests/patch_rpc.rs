@@ -1309,6 +1309,42 @@ async fn apply_patch_rejects_writes_outside_sandbox() {
 }
 
 #[tokio::test]
+async fn apply_patch_denies_a_denied_child_inside_an_allowed_root() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config_for_workdir(
+        DEFAULT_TEST_TARGET,
+        |workdir| {
+            support::sandbox_allow_config(
+                "write",
+                &workdir.join("visible"),
+                Some(&workdir.join("visible/.git")),
+            )
+        },
+    )
+    .await;
+    tokio::fs::create_dir_all(fixture.workdir.join("visible/.git"))
+        .await
+        .unwrap();
+
+    let err = fixture
+        .rpc_error(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: "*** Begin Patch\n*** Add File: visible/.git/config\n+x\n*** End Patch\n"
+                    .to_string(),
+                workdir: None,
+            },
+        )
+        .await;
+
+    assert_eq!(err.wire_code(), "sandbox_denied");
+    assert!(
+        tokio::fs::metadata(fixture.workdir.join("visible/.git/config"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn later_sandbox_denial_preserves_earlier_updates() {
     let fixture = support::spawn::spawn_daemon_with_extra_config_for_workdir(
         DEFAULT_TEST_TARGET,

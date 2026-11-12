@@ -12,6 +12,7 @@
 #include "platform/win32_error.h"
 #include "platform/win32_native_string.h"
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 
 #endif
@@ -208,38 +209,33 @@ std::string parent_for_windows_path(std::string path) {
 
 std::string full_windows_path_for_existing_path(const std::string& path) {
     const remote_exec_win32::NativeString native = native_from_utf8_path(path);
-    DWORD length =
-        remote_exec_win32::get_full_path_name_native(native.c_str(), 0, nullptr, nullptr);
-    if (length == 0U) {
-        throw SandboxError(
-            "unable to canonicalize `" + path + "`: "
-            + error_message_from_code(
-                remote_exec_win32::native_api_name("GetFullPathName").c_str(),
-                GetLastError()
-            )
+    // Do not rely on GetFullPathName(length=0); legacy Windows returns the
+    // required length inconsistently. Grow a real buffer instead.
+    std::vector<remote_exec_win32::NativeChar> buffer(MAX_PATH);
+    for (;;) {
+        const DWORD length = remote_exec_win32::get_full_path_name_native(
+            native.c_str(),
+            static_cast<DWORD>(buffer.size()),
+            &buffer[0],
+            nullptr
         );
+        if (length == 0U) {
+            throw SandboxError(
+                "unable to canonicalize `" + path + "`: "
+                + error_message_from_code(
+                    remote_exec_win32::native_api_name("GetFullPathName").c_str(),
+                    GetLastError()
+                )
+            );
+        }
+        if (length < buffer.size()) {
+            return lexical_normalize_for_policy(
+                windows_path_policy(),
+                utf8_from_native_path(remote_exec_win32::NativeString(&buffer[0], length))
+            );
+        }
+        buffer.resize(static_cast<std::size_t>(length) + 1U);
     }
-
-    std::vector<remote_exec_win32::NativeChar> buffer(length + 1U);
-    length = remote_exec_win32::get_full_path_name_native(
-        native.c_str(),
-        static_cast<DWORD>(buffer.size()),
-        &buffer[0],
-        nullptr
-    );
-    if (length == 0U || length >= buffer.size()) {
-        throw SandboxError(
-            "unable to canonicalize `" + path + "`: "
-            + error_message_from_code(
-                remote_exec_win32::native_api_name("GetFullPathName").c_str(),
-                GetLastError()
-            )
-        );
-    }
-    return lexical_normalize_for_policy(
-        windows_path_policy(),
-        utf8_from_native_path(remote_exec_win32::NativeString(&buffer[0], length))
-    );
 }
 
 std::string long_windows_leaf_for_existing_path(const std::string& path) {
@@ -389,21 +385,31 @@ std::string canonicalize_posix_for_sandbox(const std::string& path) {
     std::vector<std::string> missing_components;
 
     for (;;) {
+        struct stat info;
         errno = 0;
-        char* resolved = realpath(probe.c_str(), nullptr);
-        if (resolved != nullptr) {
-            std::string rebuilt(resolved);
-            std::free(resolved);
-            rebuilt = lexical_normalize_for_policy(policy, rebuilt);
-            for (std::vector<std::string>::const_reverse_iterator it = missing_components.rbegin();
-                 it != missing_components.rend();
-                 ++it) {
-                rebuilt = join_for_policy(policy, rebuilt, *it);
+        const bool exists = ::lstat(probe.c_str(), &info) == 0;
+        if (exists) {
+            errno = 0;
+            char* resolved = realpath(probe.c_str(), nullptr);
+            if (resolved != nullptr) {
+                std::string rebuilt(resolved);
+                std::free(resolved);
+                rebuilt = lexical_normalize_for_policy(policy, rebuilt);
+                for (std::vector<std::string>::const_reverse_iterator it =
+                         missing_components.rbegin();
+                     it != missing_components.rend();
+                     ++it) {
+                    rebuilt = join_for_policy(policy, rebuilt, *it);
+                }
+                return lexical_normalize_for_policy(policy, rebuilt);
             }
-            return lexical_normalize_for_policy(policy, rebuilt);
-        }
-
-        if (errno != ENOENT) {
+            if (errno != ENOENT) {
+                throw SandboxError(
+                    "unable to canonicalize `" + normalized
+                    + "`: " + errno_error::message_from_errno(errno)
+                );
+            }
+        } else if (errno != ENOENT) {
             throw SandboxError(
                 "unable to canonicalize `" + normalized
                 + "`: " + errno_error::message_from_errno(errno)
@@ -424,19 +430,6 @@ std::string canonicalize_posix_for_sandbox(const std::string& path) {
     }
 }
 #endif
-
-std::string canonicalize_for_sandbox(const std::string& path) {
-    const PathPolicy policy = host_path_policy();
-#ifdef _WIN32
-    if (policy.style == PATH_STYLE_WINDOWS) {
-        return canonicalize_windows_for_sandbox(path);
-    }
-    return lexical_normalize_for_policy(policy, path);
-#else
-    (void)policy;
-    return canonicalize_posix_for_sandbox(path);
-#endif
-}
 
 std::string compile_root(
     SandboxAccess access,
@@ -476,6 +469,58 @@ CompiledSandboxPathList compile_list(SandboxAccess access, const SandboxPathList
 
 } // namespace
 
+std::string canonicalize_for_sandbox(const std::string& path) {
+    const PathPolicy policy = host_path_policy();
+#ifdef _WIN32
+    if (policy.style == PATH_STYLE_WINDOWS) {
+        return canonicalize_windows_for_sandbox(path);
+    }
+    return lexical_normalize_for_policy(policy, path);
+#else
+    (void)policy;
+    return canonicalize_posix_for_sandbox(path);
+#endif
+}
+
+bool sandbox_is_unrestricted(const CompiledFilesystemSandbox* sandbox, SandboxAccess access) {
+    if (sandbox == nullptr) {
+        return true;
+    }
+    const CompiledSandboxPathList& rules = compiled_list(*sandbox, access);
+    return !rules.allow_present && rules.deny.empty();
+}
+
+void authorize_canonical_path(
+    const CompiledFilesystemSandbox* sandbox,
+    SandboxAccess access,
+    const std::string& resolved
+) {
+    if (sandbox_is_unrestricted(sandbox, access)) {
+        return;
+    }
+    const CompiledSandboxPathList& rules = compiled_list(*sandbox, access);
+    for (std::size_t i = 0; i < rules.deny.size(); ++i) {
+        if (host_path_is_within(resolved, rules.deny[i])) {
+            throw SandboxError(
+                std::string(access_label(access)) + " access to `" + resolved
+                + "` is denied by sandbox rule `" + rules.deny[i] + "`"
+            );
+        }
+    }
+    if (!rules.allow_present) {
+        return;
+    }
+    for (std::size_t i = 0; i < rules.allow.size(); ++i) {
+        if (host_path_is_within(resolved, rules.allow[i])) {
+            return;
+        }
+    }
+    throw SandboxError(
+        std::string(access_label(access)) + " access to `" + resolved
+        + "` is outside the configured sandbox"
+    );
+}
+
 CompiledFilesystemSandbox compile_filesystem_sandbox(const FilesystemSandbox& sandbox) {
     CompiledFilesystemSandbox compiled;
     compiled.exec_cwd = compile_list(SANDBOX_EXEC_CWD, source_list(sandbox, SANDBOX_EXEC_CWD));
@@ -494,33 +539,10 @@ void authorize_path(
         throw SandboxError(std::string("path `") + path + "` is not absolute");
     }
 
-    if (sandbox == nullptr) {
+    if (sandbox_is_unrestricted(sandbox, access)) {
         return;
     }
 
     const std::string resolved = canonicalize_for_sandbox(path);
-    const CompiledSandboxPathList& rules = compiled_list(*sandbox, access);
-
-    for (std::size_t i = 0; i < rules.deny.size(); ++i) {
-        if (host_path_is_within(resolved, rules.deny[i])) {
-            throw SandboxError(
-                std::string(access_label(access)) + " access to `" + resolved
-                + "` is denied by sandbox rule `" + rules.deny[i] + "`"
-            );
-        }
-    }
-
-    if (!rules.allow_present) {
-        return;
-    }
-    for (std::size_t i = 0; i < rules.allow.size(); ++i) {
-        if (host_path_is_within(resolved, rules.allow[i])) {
-            return;
-        }
-    }
-
-    throw SandboxError(
-        std::string(access_label(access)) + " access to `" + resolved
-        + "` is outside the configured sandbox"
-    );
+    authorize_canonical_path(sandbox, access, resolved);
 }

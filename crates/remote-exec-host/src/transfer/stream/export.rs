@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     error::TransferError,
+    path_authority::{PathAuthority, PathAuthorizationCache},
     sandbox::{CompiledFilesystemSandbox, SandboxAccess, authorize_path},
 };
 
@@ -114,7 +115,17 @@ pub fn stream_export(
             max_entry_bytes: export.max_entry_bytes,
             warnings: Vec::new(),
         };
-        let result = stream_prepared(&export, &root_plan, &compression, &sender, &mut counters);
+        let authority = PathAuthority::for_sandbox(export.sandbox.as_ref());
+        let mut auth_cache = PathAuthorizationCache::default();
+        let result = stream_prepared(
+            &export,
+            &authority,
+            &mut auth_cache,
+            &root_plan,
+            &compression,
+            &sender,
+            &mut counters,
+        );
         let terminal = match result {
             Ok(()) => Ok(ExportEvent::Complete {
                 entries: counters.entries,
@@ -130,6 +141,8 @@ pub fn stream_export(
 
 fn stream_prepared(
     export: &PreparedExport,
+    authority: &PathAuthority<'_>,
+    auth_cache: &mut PathAuthorizationCache,
     root_plan: &[String],
     compression: &TransferCompression,
     sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
@@ -151,6 +164,8 @@ fn stream_prepared(
         let mut visited = HashSet::new();
         stream_entry(
             export,
+            authority,
+            auth_cache,
             &root.path,
             index as u32,
             &root.path,
@@ -167,6 +182,8 @@ fn stream_prepared(
 #[allow(clippy::too_many_arguments)]
 fn stream_entry(
     export: &PreparedExport,
+    authority: &PathAuthority<'_>,
+    auth_cache: &mut PathAuthorizationCache,
     root_path: &Path,
     root_index: u32,
     current_path: &Path,
@@ -182,14 +199,12 @@ fn stream_entry(
     if !rel_path.as_os_str().is_empty() && export.exclude.is_excluded_path(&rel_text) {
         return Ok(());
     }
-    authorize_path(export.sandbox.as_ref(), SandboxAccess::Read, current_path).map_err(|err| {
-        transfer_error_from_sandbox_error(
-            "transfer source path",
-            &current_path.display().to_string(),
-            err,
-        )
-    })?;
-
+    authorize_export_path(
+        authority,
+        auth_cache,
+        current_path,
+        Some(metadata.file_type().is_symlink()),
+    )?;
     if metadata.file_type().is_symlink() {
         match export.symlink_mode {
             TransferSymlinkMode::Skip => {
@@ -208,6 +223,8 @@ fn stream_entry(
                     send_entry_dir(sender, root_index, &rel_text, &target, counters)?;
                     stream_directory(
                         export,
+                        authority,
+                        auth_cache,
                         root_path,
                         root_index,
                         current_path,
@@ -261,6 +278,8 @@ fn stream_entry(
         send_entry_dir(sender, root_index, &rel_text, &metadata, counters)?;
         stream_directory(
             export,
+            authority,
+            auth_cache,
             root_path,
             root_index,
             current_path,
@@ -290,9 +309,35 @@ fn stream_entry(
     Ok(())
 }
 
+fn authorize_export_path(
+    authority: &PathAuthority<'_>,
+    cache: &mut PathAuthorizationCache,
+    path: &Path,
+    leaf_is_symlink: Option<bool>,
+) -> Result<(), TransferError> {
+    authority
+        .resolve_cached_from_known_leaf(
+            cache,
+            Path::new(""),
+            &path.to_string_lossy(),
+            SandboxAccess::Read,
+            leaf_is_symlink,
+        )
+        .map(|_| ())
+        .map_err(|err| {
+            transfer_error_from_sandbox_error(
+                "transfer source path",
+                &path.display().to_string(),
+                err,
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_directory(
     export: &PreparedExport,
+    authority: &PathAuthority<'_>,
+    auth_cache: &mut PathAuthorizationCache,
     root_path: &Path,
     root_index: u32,
     directory_path: &Path,
@@ -321,6 +366,8 @@ fn stream_directory(
         }
         stream_entry(
             export,
+            authority,
+            auth_cache,
             root_path,
             root_index,
             &path,

@@ -21,6 +21,7 @@ use crate::{
 
 use super::TransferContext;
 
+use crate::path_authority::{PathAuthority, PathAuthorizationCache};
 use crate::transfer::path::host_path;
 use crate::transfer::transfer_error_from_sandbox_error;
 
@@ -35,6 +36,7 @@ pub struct ImportPlan {
     destination_existed: bool,
     compression: TransferCompression,
     limits: TransferLimits,
+    sandbox: Option<crate::sandbox::CompiledFilesystemSandbox>,
 }
 
 pub enum WriterCommand {
@@ -190,6 +192,7 @@ pub async fn prepare_import(
         destination_existed,
         compression: request.compression,
         limits: context.limits,
+        sandbox: context.sandbox.clone(),
     };
     let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
     let mut writer = Writer::new(plan);
@@ -334,6 +337,7 @@ struct Writer {
     committed_roots: Vec<String>,
     current_root: Option<usize>,
     entry_open: bool,
+    auth_cache: PathAuthorizationCache,
 }
 
 struct CurrentEntry {
@@ -360,6 +364,7 @@ impl Writer {
             committed_roots: Vec::new(),
             current_root: None,
             entry_open: false,
+            auth_cache: PathAuthorizationCache::default(),
         }
     }
 
@@ -435,6 +440,7 @@ impl Writer {
         } else {
             root.join(&rel)
         };
+        self.authorize_destination_path(&path)?;
         if !self.written[index].insert(path_key(&rel)) {
             return Err(TransferError::destination_exists(format!(
                 "duplicate transfer entry `{}`",
@@ -510,6 +516,25 @@ impl Writer {
         }
         self.entries += 1;
         Ok(())
+    }
+
+    fn authorize_destination_path(&mut self, path: &Path) -> Result<(), TransferError> {
+        let Some(sandbox) = self.plan.sandbox.as_ref() else {
+            return Ok(());
+        };
+        let authority = PathAuthority::for_sandbox(Some(sandbox));
+        let raw = path.to_string_lossy();
+        authority
+            .resolve_cached_from(
+                &mut self.auth_cache,
+                Path::new(""),
+                &raw,
+                SandboxAccess::Write,
+            )
+            .map(|_| ())
+            .map_err(|err| {
+                transfer_error_from_sandbox_error("transfer destination path", &raw, err)
+            })
     }
 
     fn write_data(&mut self, bytes: &[u8]) -> Result<(), TransferError> {

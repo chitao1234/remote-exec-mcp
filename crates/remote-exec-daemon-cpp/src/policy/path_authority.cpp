@@ -18,6 +18,66 @@ std::string PathAuthority::resolve_from(
     return resolved;
 }
 
+std::string PathAuthority::resolve_cached_from(
+    const std::string& base,
+    const std::string& raw,
+    SandboxAccess access,
+    std::map<std::string, std::string>* cache
+) const {
+    const std::string resolved =
+        resolve_input_path_for_policy(host_path_policy(), base, raw, context_.windows_posix_root);
+    if (context_.active_sandbox == nullptr) {
+        return resolved;
+    }
+    if (!is_absolute_for_policy(host_path_policy(), resolved)) {
+        throw SandboxError("path `" + resolved + "` is not absolute");
+    }
+    if (sandbox_is_unrestricted(context_.active_sandbox, access)) {
+        return resolved;
+    }
+
+    const std::string parent = path_utils::parent_directory(resolved);
+    std::string leaf;
+    const bool has_leaf = !parent.empty()
+                          && basename_for_policy(host_path_policy(), resolved, &leaf)
+                          && !leaf.empty();
+    if (!has_leaf) {
+        authorize_path(context_.active_sandbox, access, resolved);
+        return resolved;
+    }
+
+    std::string canonical_parent;
+    std::map<std::string, std::string>::const_iterator cached = cache->find(parent);
+    if (cached != cache->end()) {
+        canonical_parent = cached->second;
+    } else {
+        try {
+            canonical_parent = canonicalize_for_sandbox(parent);
+            authorize_canonical_path(context_.active_sandbox, access, canonical_parent);
+            (*cache)[parent] = canonical_parent;
+        } catch (const SandboxError&) {
+            authorize_path(context_.active_sandbox, access, resolved);
+            return resolved;
+        }
+    }
+
+    errno = 0;
+    path_utils::PathMetadata metadata;
+    if (path_utils::path_metadata_no_follow(resolved, &metadata)) {
+        if (metadata.is_symlink) {
+            authorize_path(context_.active_sandbox, access, resolved);
+            return resolved;
+        }
+    } else if (errno != 0 && errno != ENOENT) {
+        authorize_path(context_.active_sandbox, access, resolved);
+        return resolved;
+    }
+
+    const std::string canonical = path_utils::join_path(canonical_parent, leaf);
+    authorize_canonical_path(context_.active_sandbox, access, canonical);
+    return resolved;
+}
+
 void PathAuthority::authorize(SandboxAccess access, const std::string& path) const {
     // No sandbox means allow all. The CLI relies on this and runs relative.
     if (context_.active_sandbox == nullptr) {

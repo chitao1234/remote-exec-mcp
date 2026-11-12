@@ -62,6 +62,11 @@ impl CompiledFilesystemSandbox {
             SandboxAccess::Write => &self.write,
         }
     }
+
+    pub(crate) fn is_unrestricted(&self, access: SandboxAccess) -> bool {
+        let rules = self.list(access);
+        rules.allow.is_none() && rules.deny.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,8 +90,7 @@ pub fn authorize_path(
     access: SandboxAccess,
     path: &Path,
 ) -> Result<(), SandboxError> {
-    let policy = host_path::host_path_policy();
-    if !policy.is_absolute(&path.to_string_lossy()) {
+    if !is_absolute_path(path) {
         return Err(SandboxError::NotAbsolute {
             path: path.to_path_buf(),
         });
@@ -96,12 +100,32 @@ pub fn authorize_path(
         return Ok(());
     };
 
+    if sandbox.is_unrestricted(access) {
+        return Ok(());
+    }
+
     let resolved = canonicalize_for_sandbox(path)?;
+    authorize_canonical_path(Some(sandbox), access, &resolved)
+}
+
+pub(crate) fn authorize_canonical_path(
+    sandbox: Option<&CompiledFilesystemSandbox>,
+    access: SandboxAccess,
+    resolved: &Path,
+) -> Result<(), SandboxError> {
+    let Some(sandbox) = sandbox else {
+        return Ok(());
+    };
+
     let rules = sandbox.list(access);
+    if rules.allow.is_none() && rules.deny.is_empty() {
+        return Ok(());
+    }
+
     if let Some(deny_root) = rules
         .deny
         .iter()
-        .find(|deny_root| path_compare::path_is_within(&resolved, deny_root))
+        .find(|deny_root| path_compare::path_is_within(resolved, deny_root))
     {
         return Err(SandboxError::denied(format!(
             "{} access to `{}` is denied by sandbox rule `{}`",
@@ -114,7 +138,7 @@ pub fn authorize_path(
     if let Some(allow) = &rules.allow {
         if !allow
             .iter()
-            .any(|allow_root| path_compare::path_is_within(&resolved, allow_root))
+            .any(|allow_root| path_compare::path_is_within(resolved, allow_root))
         {
             return Err(SandboxError::denied(format!(
                 "{} access to `{}` is outside the configured sandbox",
@@ -175,35 +199,34 @@ fn compile_root(access_label: &str, list_label: &str, raw: &str) -> Result<PathB
     })
 }
 
-fn canonicalize_for_sandbox(path: &Path) -> Result<PathBuf, SandboxError> {
+#[cfg(unix)]
+pub(crate) fn is_absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+}
+
+#[cfg(windows)]
+pub(crate) fn is_absolute_path(path: &Path) -> bool {
+    host_path::host_path_policy().is_absolute(&path.to_string_lossy())
+}
+
+pub(crate) fn canonicalize_for_sandbox(path: &Path) -> Result<PathBuf, SandboxError> {
     let normalized = host_path::lexical_normalize(path);
     let mut probe = normalized.as_path();
     let mut missing_components = Vec::<OsString>::new();
 
-    loop {
-        match std::fs::canonicalize(probe) {
-            Ok(canonical) => {
-                let mut rebuilt = host_path::lexical_normalize(&canonical);
-                for component in missing_components.iter().rev() {
-                    rebuilt.push(component);
+    let canonical = loop {
+        match std::fs::symlink_metadata(probe) {
+            Ok(_) => match std::fs::canonicalize(probe) {
+                Ok(canonical) => break canonical,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SandboxError::denied(format!(
+                        "unable to canonicalize `{}`: {err}",
+                        normalized.display()
+                    )));
                 }
-                return Ok(host_path::lexical_normalize(&rebuilt));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let component = probe.file_name().ok_or_else(|| {
-                    SandboxError::denied(format!(
-                        "unable to resolve an existing ancestor for `{}`",
-                        normalized.display()
-                    ))
-                })?;
-                missing_components.push(component.to_os_string());
-                probe = probe.parent().ok_or_else(|| {
-                    SandboxError::denied(format!(
-                        "unable to resolve an existing ancestor for `{}`",
-                        normalized.display()
-                    ))
-                })?;
-            }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(SandboxError::denied(format!(
                     "unable to canonicalize `{}`: {err}",
@@ -211,7 +234,30 @@ fn canonicalize_for_sandbox(path: &Path) -> Result<PathBuf, SandboxError> {
                 )));
             }
         }
+
+        let component = probe.file_name().ok_or_else(|| {
+            SandboxError::denied(format!(
+                "unable to resolve an existing ancestor for `{}`",
+                normalized.display()
+            ))
+        })?;
+        missing_components.push(component.to_os_string());
+        probe = probe
+            .parent()
+            .filter(|parent| *parent != probe)
+            .ok_or_else(|| {
+                SandboxError::denied(format!(
+                    "unable to resolve an existing ancestor for `{}`",
+                    normalized.display()
+                ))
+            })?;
+    };
+
+    let mut rebuilt = host_path::lexical_normalize(&canonical);
+    for component in missing_components.iter().rev() {
+        rebuilt.push(component);
     }
+    Ok(host_path::lexical_normalize(&rebuilt))
 }
 
 #[cfg(test)]

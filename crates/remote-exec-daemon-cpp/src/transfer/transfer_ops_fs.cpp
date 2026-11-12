@@ -26,12 +26,6 @@ namespace {
 
 static const std::size_t MAX_REMOVE_DEPTH = 256;
 
-void authorize_path_if_present(const TransferPathAuthorizer& authorizer, const std::string& path) {
-    if (authorizer) {
-        authorizer(path);
-    }
-}
-
 void authorize_existing_path_recursive(
     const std::string& path,
     const TransferPathAuthorizer& authorizer,

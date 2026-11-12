@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -242,8 +244,10 @@ PreparedExport prepare_export(
     result.exclude = open.exclude;
     if (paths.active_sandbox != nullptr) {
         const PathAuthority authority(paths);
-        result.authorizer = [authority](const std::string& path) {
-            authority.authorize(SANDBOX_READ, path);
+        const std::shared_ptr<std::map<std::string, std::string>> auth_cache =
+            std::make_shared<std::map<std::string, std::string>>();
+        result.authorizer = [authority, auth_cache](const std::string& path) {
+            (void)authority.resolve_cached_from("", path, SANDBOX_READ, auth_cache.get());
         };
     }
     for (std::size_t i = 0U; i < open.sources.size(); ++i) {
@@ -638,8 +642,10 @@ PreparedImport prepare_import(
     plan.limits = config.transfer_limits;
     if (paths.active_sandbox != nullptr) {
         const PathAuthority authority(paths);
-        plan.authorizer = [authority](const std::string& path) {
-            authority.authorize(SANDBOX_WRITE, path);
+        const std::shared_ptr<std::map<std::string, std::string>> auth_cache =
+            std::make_shared<std::map<std::string, std::string>>();
+        plan.authorizer = [authority, auth_cache](const std::string& path) {
+            (void)authority.resolve_cached_from("", path, SANDBOX_WRITE, auth_cache.get());
         };
     }
 

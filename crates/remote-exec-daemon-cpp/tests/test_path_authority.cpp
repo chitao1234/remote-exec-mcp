@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <map>
 #include <string>
 
 #include "policy/path_authority.h"
@@ -79,6 +80,29 @@ int main() {
         denied = true;
     }
     TEST_ASSERT(denied);
+
+    const fs::path allowed = root / "allowed";
+    fs::create_directories(allowed / ".git");
+    fs::write_file_bytes(allowed / "ok.txt", "ok");
+    fs::write_file_bytes(allowed / ".git" / "config", "secret");
+    FilesystemSandbox write_sandbox;
+    write_sandbox.write.allow.push_back(allowed.string());
+    write_sandbox.write.deny.push_back((allowed / ".git").string());
+    const CompiledFilesystemSandbox compiled_write = compile_filesystem_sandbox(write_sandbox);
+    const PathResolutionContext cached_context(default_workdir, empty_root, &compiled_write);
+    const PathAuthority cached_authority(cached_context);
+    std::map<std::string, std::string> cache;
+    (
+        void
+    )cached_authority.resolve_cached_from(default_workdir, "allowed/ok.txt", SANDBOX_WRITE, &cache);
+    bool denied_child = false;
+    try {
+        (void)cached_authority
+            .resolve_cached_from(default_workdir, "allowed/.git/config", SANDBOX_WRITE, &cache);
+    } catch (const SandboxError&) {
+        denied_child = true;
+    }
+    TEST_ASSERT(denied_child);
 
     fs::remove_all(root);
     return 0;

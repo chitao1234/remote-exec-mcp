@@ -49,6 +49,11 @@ fn path_component_eq(left: Component<'_>, right: Component<'_>) -> bool {
 
 #[cfg(windows)]
 fn os_str_eq(left: &OsStr, right: &OsStr) -> bool {
+    if let (Some(left_text), Some(right_text)) = (left.to_str(), right.to_str()) {
+        if left_text.is_ascii() && right_text.is_ascii() {
+            return left_text.eq_ignore_ascii_case(right_text);
+        }
+    }
     let left_wide: Vec<u16> = left.encode_wide().collect();
     let right_wide: Vec<u16> = right.encode_wide().collect();
     unsafe {

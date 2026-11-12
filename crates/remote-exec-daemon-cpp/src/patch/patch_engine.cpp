@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <functional>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -951,9 +951,11 @@ PlannedAction plan_add_action(
     const PatchAction& action,
     const PathAuthority& authority,
     const PatchApplyOptions& options,
-    PathOverlay* overlay
+    PathOverlay* overlay,
+    std::map<std::string, std::string>* auth_cache
 ) {
-    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
+    const std::string source_path =
+        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
     ensure_writable_file_target(authority, source_path, *overlay);
 
     const std::string content = render_added_content(action.lines);
@@ -995,9 +997,11 @@ PlannedAction plan_delete_action(
     const std::string& root,
     const PatchAction& action,
     const PathAuthority& authority,
-    PathOverlay* overlay
+    PathOverlay* overlay,
+    std::map<std::string, std::string>* auth_cache
 ) {
-    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
+    const std::string source_path =
+        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
     require_deletable_file_target(authority, source_path, *overlay);
     set_overlay_state(overlay, source_path, planned_deleted_state());
 
@@ -1015,13 +1019,16 @@ PlannedAction plan_update_action(
     const PatchAction& action,
     const PathAuthority& authority,
     const PatchApplyOptions& options,
-    PathOverlay* overlay
+    PathOverlay* overlay,
+    std::map<std::string, std::string>* auth_cache
 ) {
-    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
+    const std::string source_path =
+        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
     const PlannedFile current = require_planned_file(authority, source_path, *overlay, options);
     const std::string destination_path =
-        action.move_to.empty() ? source_path
-                               : authority.resolve_from(root, action.move_to, SANDBOX_WRITE);
+        action.move_to.empty()
+            ? source_path
+            : authority.resolve_cached_from(root, action.move_to, SANDBOX_WRITE, auth_cache);
     const bool remove_source =
         !action.move_to.empty() && !paths_equal(source_path, destination_path);
     if (remove_source) {
@@ -1059,17 +1066,22 @@ std::vector<PlannedAction> plan_patch_action(
     const std::string& root,
     const PatchAction& action,
     const PathAuthority& authority,
-    const PatchApplyOptions& options
+    const PatchApplyOptions& options,
+    std::map<std::string, std::string>* auth_cache
 ) {
     PathOverlay overlay;
     std::vector<PlannedAction> planned;
     try {
         if (action.kind == PatchKind::Add) {
-            planned.push_back(plan_add_action(root, action, authority, options, &overlay));
+            planned.push_back(
+                plan_add_action(root, action, authority, options, &overlay, auth_cache)
+            );
         } else if (action.kind == PatchKind::Delete) {
-            planned.push_back(plan_delete_action(root, action, authority, &overlay));
+            planned.push_back(plan_delete_action(root, action, authority, &overlay, auth_cache));
         } else {
-            planned.push_back(plan_update_action(root, action, authority, options, &overlay));
+            planned.push_back(
+                plan_update_action(root, action, authority, options, &overlay, auth_cache)
+            );
         }
     } catch (const SandboxError& error) {
         throw SandboxError(action_failure_message(action, error.what()));
@@ -1162,6 +1174,7 @@ PatchApplyResult apply_patch_with_options(
     PathResolutionContext context(root, windows_posix_root, nullptr);
     const PathAuthority local_authority(context);
     const PathAuthority& resolved_authority = authority != nullptr ? *authority : local_authority;
+    std::map<std::string, std::string> auth_cache;
 
     const ParsedPatch parsed = parse_patch(patch_text, windows_posix_root);
     std::vector<std::string> summary;
@@ -1169,8 +1182,13 @@ PatchApplyResult apply_patch_with_options(
 
     for (std::size_t i = 0; i < parsed.actions.size(); ++i) {
         try {
-            const std::vector<PlannedAction> planned =
-                plan_patch_action(root, parsed.actions[i], resolved_authority, options);
+            const std::vector<PlannedAction> planned = plan_patch_action(
+                root,
+                parsed.actions[i],
+                resolved_authority,
+                options,
+                &auth_cache
+            );
             const std::vector<std::string> updated =
                 execute_planned_actions(resolved_authority, planned);
             summary.insert(summary.end(), updated.begin(), updated.end());

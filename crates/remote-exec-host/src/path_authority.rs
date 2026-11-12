@@ -9,11 +9,21 @@
 //! this interface. The portable path leaves a small TOCTOU window between
 //! authorization and the filesystem operation.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::HostRuntimeState;
 use crate::host_path::{self, ResolvedHostPath};
-use crate::sandbox::{CompiledFilesystemSandbox, SandboxAccess, SandboxError, authorize_path};
+use crate::sandbox::{
+    CompiledFilesystemSandbox, SandboxAccess, SandboxError, authorize_canonical_path,
+    authorize_path, canonicalize_for_sandbox,
+};
+
+/// Caches directory authorization for multi-file operations such as patch.
+#[derive(Default)]
+pub struct PathAuthorizationCache {
+    dirs: HashMap<PathBuf, PathBuf>,
+}
 
 /// Resolves operation paths and enforces the endpoint sandbox.
 pub struct PathAuthority<'a> {
@@ -28,6 +38,15 @@ impl<'a> PathAuthority<'a> {
             sandbox: state.sandbox.as_ref(),
             default_workdir: state.config.default_workdir.as_path(),
             windows_posix_root: state.config.windows_posix_root.as_deref(),
+        }
+    }
+
+    /// Build an authority for already-resolved absolute paths.
+    pub fn for_sandbox(sandbox: Option<&'a CompiledFilesystemSandbox>) -> Self {
+        Self {
+            sandbox,
+            default_workdir: Path::new(""),
+            windows_posix_root: None,
         }
     }
 
@@ -50,6 +69,89 @@ impl<'a> PathAuthority<'a> {
         let resolved =
             host_path::resolve_input_path_for_operation(base, raw, self.windows_posix_root);
         authorize_path(self.sandbox, access, resolved.path())?;
+        Ok(resolved)
+    }
+
+    /// Resolve and authorize a path for a multi-file operation.
+    ///
+    /// Each parent directory is canonicalized and authorized once. Children
+    /// reuse the cached canonical parent and are only rule-checked, except for
+    /// symlink targets, which fall back to full resolution.
+    pub fn resolve_cached_from(
+        &self,
+        cache: &mut PathAuthorizationCache,
+        base: &Path,
+        raw: &str,
+        access: SandboxAccess,
+    ) -> Result<ResolvedHostPath, SandboxError> {
+        self.resolve_cached_from_known_leaf(cache, base, raw, access, None)
+    }
+
+    /// Cached resolution when the caller already knows whether the leaf is a
+    /// symlink. Avoids a second `lstat` for multi-entry operations.
+    pub fn resolve_cached_from_known_leaf(
+        &self,
+        cache: &mut PathAuthorizationCache,
+        base: &Path,
+        raw: &str,
+        access: SandboxAccess,
+        leaf_is_symlink: Option<bool>,
+    ) -> Result<ResolvedHostPath, SandboxError> {
+        let resolved =
+            host_path::resolve_input_path_for_operation(base, raw, self.windows_posix_root);
+        let path = resolved.path();
+
+        let Some(sandbox) = self.sandbox else {
+            return Ok(resolved);
+        };
+        if !crate::sandbox::is_absolute_path(path) {
+            return Err(SandboxError::NotAbsolute {
+                path: path.to_path_buf(),
+            });
+        }
+        if sandbox.is_unrestricted(access) {
+            return Ok(resolved);
+        }
+
+        let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+            authorize_path(Some(sandbox), access, path)?;
+            return Ok(resolved);
+        };
+
+        let canonical_parent = match cache.dirs.get(parent).cloned() {
+            Some(canonical) => canonical,
+            None => match canonicalize_and_authorize(sandbox, access, parent) {
+                Ok(canonical) => {
+                    cache.dirs.insert(parent.to_path_buf(), canonical.clone());
+                    canonical
+                }
+                Err(_) => {
+                    // A file-specific allow rule can authorize the leaf while
+                    // its parent directory is not itself in the allow list.
+                    authorize_path(Some(sandbox), access, path)?;
+                    return Ok(resolved);
+                }
+            },
+        };
+
+        let is_symlink = match leaf_is_symlink {
+            Some(value) => value,
+            None => match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata.file_type().is_symlink(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => {
+                    authorize_path(Some(sandbox), access, path)?;
+                    return Ok(resolved);
+                }
+            },
+        };
+        if is_symlink {
+            authorize_path(Some(sandbox), access, path)?;
+            return Ok(resolved);
+        }
+
+        let canonical = canonical_parent.join(leaf);
+        authorize_canonical_path(Some(sandbox), access, &canonical)?;
         Ok(resolved)
     }
 
@@ -123,23 +225,37 @@ impl<'a> PathAuthority<'a> {
     }
 }
 
+fn canonicalize_and_authorize(
+    sandbox: &CompiledFilesystemSandbox,
+    access: SandboxAccess,
+    path: &Path,
+) -> Result<PathBuf, SandboxError> {
+    let canonical = canonicalize_for_sandbox(path)?;
+    authorize_canonical_path(Some(sandbox), access, &canonical)?;
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::PathAuthority;
+    use super::{PathAuthority, PathAuthorizationCache};
     use crate::HostRuntimeConfig;
     use crate::config::DEFAULT_MAX_OPEN_SESSIONS;
-    use crate::sandbox::SandboxAccess;
+    use crate::sandbox::{SandboxAccess, SandboxError};
     use crate::state::build_runtime_state;
+    use remote_exec_proto::sandbox::{FilesystemSandbox, SandboxPathList};
 
-    fn test_state(workdir: &std::path::Path) -> crate::HostRuntimeState {
+    fn test_state(
+        workdir: &std::path::Path,
+        sandbox: Option<FilesystemSandbox>,
+    ) -> crate::HostRuntimeState {
         build_runtime_state(HostRuntimeConfig {
             target: "path-authority-test".to_string(),
             daemon_id: "path-authority-test".to_string(),
             default_workdir: workdir.to_path_buf(),
             windows_posix_root: None,
-            sandbox: None,
+            sandbox,
             enable_transfer_compression: false,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
             max_open_sessions: DEFAULT_MAX_OPEN_SESSIONS,
@@ -167,7 +283,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&workdir).unwrap();
-        let state = test_state(&workdir);
+        let state = test_state(&workdir, None);
         let authority = PathAuthority::for_state(&state);
 
         let source = authority
@@ -193,6 +309,61 @@ mod tests {
         assert_eq!(authority.stat(&destination).await.unwrap().len(), 5);
         authority.remove(&destination).await.unwrap();
         assert!(authority.stat(&destination).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn cached_resolution_checks_each_child_against_deny_rules() {
+        let workdir = std::env::temp_dir().join(format!(
+            "remote-exec-path-authority-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let allowed = workdir.join("allowed");
+        std::fs::create_dir_all(allowed.join(".git")).unwrap();
+        std::fs::write(allowed.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(allowed.join(".git/config"), b"secret").unwrap();
+
+        let sandbox = FilesystemSandbox {
+            write: SandboxPathList {
+                allow: Some(vec![allowed.display().to_string()]),
+                deny: vec![allowed.join(".git").display().to_string()],
+            },
+            ..Default::default()
+        };
+        let state = test_state(&workdir, Some(sandbox));
+        let authority = PathAuthority::for_state(&state);
+        let mut cache = PathAuthorizationCache::default();
+
+        authority
+            .resolve_cached_from(&mut cache, &workdir, "allowed/ok.txt", SandboxAccess::Write)
+            .unwrap();
+        let denied = authority
+            .resolve_cached_from(
+                &mut cache,
+                &workdir,
+                "allowed/.git/config",
+                SandboxAccess::Write,
+            )
+            .unwrap_err();
+        assert!(matches!(denied, SandboxError::Denied { .. }));
+
+        #[cfg(unix)]
+        {
+            let outside = workdir.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("file"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, allowed.join("escape")).unwrap();
+            let escaped = authority
+                .resolve_cached_from(
+                    &mut cache,
+                    &workdir,
+                    "allowed/escape/file",
+                    SandboxAccess::Write,
+                )
+                .unwrap_err();
+            assert!(matches!(escaped, SandboxError::Denied { .. }));
+        }
 
         let _ = std::fs::remove_dir_all(&workdir);
     }

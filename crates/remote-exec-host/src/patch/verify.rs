@@ -2,11 +2,13 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) fn resolve_patch_path(
     authority: &crate::path_authority::PathAuthority<'_>,
+    cache: &mut crate::path_authority::PathAuthorizationCache,
     cwd: &Path,
     path: &Path,
 ) -> Result<crate::host_path::ResolvedHostPath, crate::error::PatchError> {
     authority
-        .resolve_from(
+        .resolve_cached_from(
+            cache,
             cwd,
             &path.as_os_str().to_string_lossy(),
             crate::sandbox::SandboxAccess::Write,

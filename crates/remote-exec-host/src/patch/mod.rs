@@ -13,7 +13,7 @@ use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode
 use crate::{
     AppState, HostRpcError,
     error::{PatchError, logged_bad_request},
-    path_authority::PathAuthority,
+    path_authority::{PathAuthority, PathAuthorizationCache},
 };
 
 const LF: &str = "\n";
@@ -101,10 +101,11 @@ async fn execute_actions(
     actions: Vec<parser::PatchAction>,
 ) -> Result<Vec<String>, ExecuteActionsFailure> {
     let mut summary = Vec::with_capacity(actions.len());
+    let mut auth_cache = PathAuthorizationCache::default();
 
     for action in actions {
         let description = action_description(&action);
-        let result = execute_action(state, cwd, action).await;
+        let result = execute_action(state, cwd, &mut auth_cache, action).await;
 
         match result {
             Ok(updated_path) => summary.push(updated_path),
@@ -136,27 +137,31 @@ fn action_description(action: &parser::PatchAction) -> String {
 async fn execute_action(
     state: &Arc<AppState>,
     cwd: &Path,
+    auth_cache: &mut PathAuthorizationCache,
     action: parser::PatchAction,
 ) -> Result<String, PatchError> {
     match action {
-        parser::PatchAction::Add { path, lines } => add_file(state, cwd, path, lines).await,
-        parser::PatchAction::Delete { path } => delete_file(state, cwd, path).await,
+        parser::PatchAction::Add { path, lines } => {
+            add_file(state, cwd, auth_cache, path, lines).await
+        }
+        parser::PatchAction::Delete { path } => delete_file(state, cwd, auth_cache, path).await,
         parser::PatchAction::Update {
             path,
             move_to,
             hunks,
-        } => update_file(state, cwd, path, move_to, hunks).await,
+        } => update_file(state, cwd, auth_cache, path, move_to, hunks).await,
     }
 }
 
 async fn add_file(
     state: &Arc<AppState>,
     cwd: &Path,
+    auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
     lines: Vec<String>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
-    let resolved_path = verify::resolve_patch_path(&authority, cwd, &path)?;
+    let resolved_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
     let text = ensure_trailing_newline(lines.join("\n"), LF);
@@ -181,10 +186,11 @@ async fn add_file(
 async fn delete_file(
     state: &Arc<AppState>,
     cwd: &Path,
+    auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
-    let resolved_path = verify::resolve_patch_path(&authority, cwd, &path)?;
+    let resolved_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
     authority.remove(&resolved_path).await?;
@@ -194,12 +200,13 @@ async fn delete_file(
 async fn update_file(
     state: &Arc<AppState>,
     cwd: &Path,
+    auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
     move_to: Option<std::path::PathBuf>,
     hunks: Vec<parser::UpdateChunk>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
-    let resolved_source_path = verify::resolve_patch_path(&authority, cwd, &path)?;
+    let resolved_source_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let source_path = resolved_source_path.path().to_path_buf();
     let current = read_patch_text(state, &authority, &resolved_source_path).await?;
     let line_ending = detect_line_ending(&current.text);
@@ -210,7 +217,7 @@ async fn update_file(
     let content = current.encode(&text)?;
 
     let resolved_destination_path = match move_to.as_ref() {
-        Some(destination) => verify::resolve_patch_path(&authority, cwd, destination)?,
+        Some(destination) => verify::resolve_patch_path(&authority, auth_cache, cwd, destination)?,
         None => resolved_source_path.clone(),
     };
     let destination_path = resolved_destination_path.path().to_path_buf();

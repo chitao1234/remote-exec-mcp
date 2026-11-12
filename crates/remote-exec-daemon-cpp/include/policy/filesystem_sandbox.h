@@ -48,3 +48,13 @@ void authorize_path(
     SandboxAccess access,
     const std::string& path
 );
+
+bool sandbox_is_unrestricted(const CompiledFilesystemSandbox* sandbox, SandboxAccess access);
+
+std::string canonicalize_for_sandbox(const std::string& path);
+
+void authorize_canonical_path(
+    const CompiledFilesystemSandbox* sandbox,
+    SandboxAccess access,
+    const std::string& resolved
+);

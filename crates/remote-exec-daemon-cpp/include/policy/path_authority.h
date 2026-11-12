@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <string>
 
 #include "platform/path_utils.h"
@@ -18,6 +19,12 @@ public:
         const std::string& base,
         const std::string& raw,
         SandboxAccess access
+    ) const;
+    std::string resolve_cached_from(
+        const std::string& base,
+        const std::string& raw,
+        SandboxAccess access,
+        std::map<std::string, std::string>* cache
     ) const;
     void authorize(SandboxAccess access, const std::string& path) const;
 

@@ -85,6 +85,15 @@ CompareStringOrdinalFn compare_string_ordinal_fn() {
 }
 #endif
 
+bool ascii_only(const std::string& value) {
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (static_cast<unsigned char>(value[i]) >= 0x80U) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ascii_case_equal(const std::string& left, const std::string& right) {
     if (left.size() != right.size()) {
         return false;
@@ -102,6 +111,9 @@ bool ascii_case_equal(const std::string& left, const std::string& right) {
 }
 
 bool component_equal(const std::string& left, const std::string& right) {
+    if (ascii_only(left) && ascii_only(right)) {
+        return ascii_case_equal(left, right);
+    }
     try {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
         const remote_exec_win32::NativeString left_native =
@@ -197,5 +209,18 @@ bool host_path_has_prefix(const std::string& path, const std::string& prefix) {
 }
 
 bool host_path_is_within(const std::string& path, const std::string& root) {
+#ifndef _WIN32
+    if (root == "/") {
+        return !path.empty() && path[0] == '/';
+    }
+    if (path == root) {
+        return true;
+    }
+    if (path.size() <= root.size() || path.compare(0, root.size(), root) != 0) {
+        return false;
+    }
+    return root[root.size() - 1] == '/' || path[root.size()] == '/';
+#else
     return host_path_has_prefix(path, root);
+#endif
 }
