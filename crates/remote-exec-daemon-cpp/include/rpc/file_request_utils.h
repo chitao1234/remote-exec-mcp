@@ -9,8 +9,8 @@
 struct HttpRequest;
 struct PathResolutionContext;
 
-// Wire error codes shared with the Rust daemon's file tools. Names match
-// remote-exec-proto's RpcErrorCode wire values.
+// Wire error codes for the file tools. Names match remote-exec-proto's
+// RpcErrorCode wire values.
 enum class FileRpcCode {
     InvalidRequest,
     SandboxDenied,
@@ -36,8 +36,8 @@ const char* file_error_code_name(FileRpcCode code);
 remote_exec::contract::ErrorKind file_error_kind(FileRpcCode code);
 int file_error_status(FileRpcCode code);
 
-// Byte limits and line windows arrive as JSON numbers that the Rust daemon
-// treats as u64. Parse them without narrowing to the platform long width.
+// Byte limits and line windows arrive as JSON numbers that are parsed as u64.
+// Parse them without narrowing to the platform long width.
 struct FileReadRequestSpec {
     std::string path;
     bool has_offset;

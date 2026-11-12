@@ -1,8 +1,9 @@
 //! One place for path resolution, sandbox authorization, and file access.
 //!
 //! The implementation is portable on purpose: it works on targets without
-//! `openat2` or `openat` (Windows, legacy POSIX, and the C++ daemon). It
-//! resolves host path semantics, authorizes the requested access, and then
+//! `openat2` or `openat` (Windows, POSIX systems without those syscalls, and
+//! the C++ daemon). It resolves host path semantics, authorizes the requested
+//! access, and then
 //! performs the operation on the resolved path. A Linux `openat2`
 //! implementation can replace the internals when available without changing
 //! this interface. The portable path leaves a small TOCTOU window between

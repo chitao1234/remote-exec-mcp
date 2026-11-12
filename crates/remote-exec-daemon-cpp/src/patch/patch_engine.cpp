@@ -960,8 +960,7 @@ PlannedAction plan_add_action(
     planned.remove_source = false;
     planned.has_encoding = false;
 
-    // Overwriting an existing file keeps that file's detected encoding, the
-    // same way the Rust daemon does.
+    // Overwriting an existing file keeps that file's detected encoding.
     if (options.allow_encoding_autodetect) {
         const PlannedPathEntry* planned_entry = find_overlay_entry(*overlay, source_path);
         const bool exists =

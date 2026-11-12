@@ -10,7 +10,7 @@
 #include "runtime/route_context.h"
 
 // Typed dispatcher for mux request streams. Payloads are generated from the
-// shared Rust contract; no HTTP request/response objects and no hand-written
+// shared wire contract; no HTTP request/response objects and no hand-written
 // JSON field tables are involved.
 class MuxRpc {
 public:

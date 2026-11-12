@@ -174,8 +174,8 @@ std::string read_and_check(
     return bytes;
 }
 
-// Counts lines the way Rust's str::lines does: a trailing newline does not
-// introduce an extra empty line, and "\n\n" is two lines.
+// A trailing newline does not introduce an extra empty line, and "\n\n" is
+// two lines.
 std::uint64_t count_lines(const std::string& text) {
     std::uint64_t count = 0U;
     std::size_t start = 0U;
@@ -370,7 +370,7 @@ FileWriteOutcome write_file_text(
     }
 
     // An existing file keeps its detected encoding; a new file is written as
-    // UTF-8, which is what the Rust daemon does.
+    // UTF-8.
     const std::string content =
         exists
             ? encode_text(decode_text(read_file_bytes(path), settings, path), request.content, path)

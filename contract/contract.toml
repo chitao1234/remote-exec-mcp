@@ -367,8 +367,8 @@ wire = "internal_error"
 kind = "internal"
 
 
-# HTTP endpoint names and paths for the C++ daemon's legacy HTTP surface.
-# Exec is mux-only and has no HTTP route.
+# HTTP endpoint names and paths for the C++ daemon.
+# Exec uses the mux transport.
 
 [[route]]
 name = "health"

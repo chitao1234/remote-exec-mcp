@@ -78,7 +78,7 @@ client_cert_pem = "/etc/remote-exec/broker.pem"
 client_key_pem = "/etc/remote-exec/broker.key"
 expected_daemon_name = "builder-a"
 # Optional. Use the yamux control/RPC transport for this target. Defaults to
-# true; set false only for a daemon that does not implement it yet.
+# true; set false to disable the mux transport for this target.
 # An unavailable mux connection reports a reconnecting transport error; RPCs
 # do not fall back to HTTP while its Hello/Welcome handshake is pending.
 # mux = true

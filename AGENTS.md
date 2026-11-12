@@ -17,11 +17,10 @@ and documentation maintained in:
   `crates/remote-exec-proto/src/public/`
 
 Rust crate APIs and C++ daemon source/header structure in this workspace are
-internal implementation details. The C++ daemon follows the same stability rule
-as the Rust daemon: the daemon protocol, MCP-visible behavior, operator-facing
-configuration, and maintained external documentation are the compatibility
-boundary. Nothing else in source code is guaranteed to be stable unless a task
-explicitly changes that assumption.
+internal implementation details. For both daemons, the daemon protocol,
+MCP-visible behavior, operator-facing configuration, and maintained external
+documentation are the compatibility boundary. Nothing else in source code is
+guaranteed to be stable unless a task explicitly changes that assumption.
 
 ## Skill Content Boundary
 
@@ -50,7 +49,7 @@ performing a normal tool or CLI workflow:
   or implementation algorithms
 - cache, probe, retry, buffering, compression, transport, or process-supervision
   mechanics
-- Rust/C++ implementation differences, build matrices, or platform internals;
+- implementation-specific details, build matrices, or platform internals;
   prefer advertised capabilities and public errors when callers can use those
 - maintainer testing, release, debugging, or log-correlation procedures
 - historical compatibility details or internal switches that a normal caller
@@ -64,9 +63,9 @@ them outside the skill.
 ## Project Overview
 
 This repository is a Rust 2024 workspace for a remote-first MCP server that
-exposes Codex-style local-system tools across configured Linux, macOS, and Windows
-targets. It also contains a narrower standalone C++11 daemon with native POSIX
-and legacy Windows build paths. The GNU make matrix separates the Win32 API
+exposes Codex-style local-system tools across configured Linux, macOS, and
+Windows targets. It ships a Rust daemon and a C++11 daemon, each with native
+POSIX and Windows build paths. The GNU make matrix separates the Win32 API
 floor from the Winsock version and Windows family macros, covering a Winsock 1
 path tested on Windows NT 3.51 and Windows NT 4.0, an NT 4.0 Winsock 2 path,
 Windows 2000 and Windows XP combinations, and an ANSI Win32 API Winsock 1.1
@@ -107,10 +106,9 @@ The architecture is intentionally split:
   by default, optional plain HTTP, command sessions, patching, text file
   reads/writes/edits, image reads, transfer import/export, sandbox checks, and
   v4 port-forward upgrade tunnels.
-- `remote-exec-daemon-cpp`: standalone C++11 daemon. It shares the
-  broker-daemon protocol where implemented, supports optional OpenSSL or
-  LibreSSL mTLS and POSIX BoringSSL mTLS, explicit plain HTTP, native POSIX and
-  legacy Windows builds, and intentionally omits transfer compression.
+- `remote-exec-daemon-cpp`: C++11 daemon. It implements the broker-daemon
+  protocol and supports optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL
+  mTLS, explicit plain HTTP, and native POSIX and Windows builds.
 - `remote-exec-proto`: shared MCP tool schemas, broker-daemon RPC payloads,
   path helpers, sandbox helpers, and port-forward protocol types.
 - `remote-exec-admin`: operator CLI for certificate/bootstrap workflows.
@@ -118,7 +116,7 @@ The architecture is intentionally split:
   private-key write helpers.
 
 Avoid broad new abstraction layers unless the existing Linux, Windows, POSIX
-C++11, and legacy-Windows-targeting C++11 split actually needs them.
+C++11, and Windows-compatibility C++11 split actually needs them.
 
 ## Workspace Map
 
@@ -194,14 +192,14 @@ C++11, and legacy-Windows-targeting C++11 split actually needs them.
 - Forwarding reconnect preserves the forward and future listen-side traffic when
   only broker-daemon transport is lost and the daemon stays alive. Active TCP
   streams and UDP per-peer connector state are not preserved.
-- Keep Rust daemon and C++ daemon behavior aligned where they share MCP
-  behavior or broker-daemon protocol. If C++ intentionally lacks a feature,
-  report that truthfully through target metadata or documented errors.
+- Keep Rust and C++ daemon behavior aligned for MCP behavior and the
+  broker-daemon protocol. Report capability differences through target metadata
+  or documented errors.
 - Do not churn the broker-daemon protocol casually. It is internal to this
   workspace and may be changed when the old protocol is badly designed,
   insufficient for a new requirement, or clearly increasing maintenance risk,
-  but such changes should update Rust broker, Rust daemon, C++ daemon behavior
-  where applicable, and compatibility tests together.
+  but such changes should update the Rust broker, Rust daemon, C++ daemon, and
+  compatibility tests together.
 
 ## Change Guidance
 
@@ -216,8 +214,8 @@ structured-content behavior, update these together:
 - `crates/remote-exec-broker/src/bin/remote_exec.rs` when the CLI surface should
   expose the behavior
 - Rust daemon RPC routes/handlers when daemon behavior changes
-- `crates/remote-exec-daemon-cpp` when the C++ daemon shares the behavior or
-  broker-daemon protocol
+- `crates/remote-exec-daemon-cpp` for behavior or broker-daemon protocol
+  changes
 - `README.md` and `configs/*.example.toml` when configuration or behavior
   changes, and `skills/using-remote-exec-mcp/SKILL.md` only when the change
   affects a normal caller's tool or CLI workflow under the skill content
@@ -230,7 +228,7 @@ When changing broker-daemon RPC contracts:
 - update `crates/remote-exec-broker/src/daemon_client.rs`
 - update Rust daemon HTTP route/handler paths
 - update `remote-exec-host` if the host runtime owns the behavior
-- update `remote-exec-daemon-cpp` if the C++ daemon shares that route
+- update `remote-exec-daemon-cpp` for routes implemented by the C++ daemon
 - keep typed RPC error codes stable where retry, normalization, or tests depend
   on them
 - protocol changes are allowed when they simplify a bad design or satisfy a new
@@ -245,8 +243,7 @@ When changing `remote_forward_ports`:
 - update `crates/remote-exec-host/src/port_forward/`
 - update `crates/remote-exec-daemon/src/port_forward.rs`
 - update `crates/remote-exec-daemon-cpp/include/port_tunnel*.h` and
-  `crates/remote-exec-daemon-cpp/src/port_tunnel*.cpp` when C++ shares the
-  behavior
+  `crates/remote-exec-daemon-cpp/src/port_tunnel*.cpp` for port-forward behavior
 - update broker, daemon, C++ tests, README, and config examples; update the skill
   only for caller-visible workflow changes that qualify under its content
   boundary
@@ -267,7 +264,7 @@ When changing sandbox behavior:
 - update `crates/remote-exec-proto/src/sandbox.rs`
 - update broker `host_sandbox` config/enforcement
 - update Rust daemon sandbox config/enforcement
-- update C++ daemon sandbox config/enforcement if applicable
+- update C++ daemon sandbox config/enforcement
 - update README and config examples
 
 When changing certificate/bootstrap behavior:
@@ -365,8 +362,7 @@ committing C++ changes, and expect
   for historical-doc maintenance.
 - If user-facing behavior changes, include or update MCP/broker behavior tests
   and docs in the same change.
-- For C++ daemon work, keep GNU make, BSD make, and NMAKE entry points aligned
-  only where they intentionally support the same build path. BSD make is
-  POSIX-only.
+- For C++ daemon work, keep the GNU make, BSD make, and NMAKE entry points
+  aligned for shared build paths. BSD make is POSIX-only.
 - For Windows behavior, verify Windows-only Rust code with an appropriate local
   Windows target when CI failure risk is plausible.

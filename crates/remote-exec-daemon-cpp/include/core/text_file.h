@@ -8,11 +8,10 @@
 
 // Text decoding for the file tools and the patch engine.
 //
-// The FastPath is byte-identical to UTF-8, which is what legacy daemon
-// behavior always assumed. When decoding with autodetection enabled, a file
-// that is not valid UTF-8 is decoded with a detected encoding and rewritten
-// in that same encoding, so a read/modify/write cycle preserves the bytes
-// around the change.
+// The FastPath is byte-identical to UTF-8. When decoding with autodetection
+// enabled, a file that is not valid UTF-8 is decoded with a detected encoding
+// and rewritten in that same encoding, so a read/modify/write cycle preserves
+// the bytes around the change.
 
 struct DetectedTextEncoding {
     DetectedTextEncoding() : kind_id(0U), bom_length(0U) {}
@@ -49,13 +48,13 @@ private:
 // Decoded text plus the encoding needed to write it back.
 class TextFile {
 public:
-    // Decode raw file bytes. `allow_autodetect` mirrors the Rust daemon's
-    // experimental_apply_patch_target_encoding_autodetect switch; when false
+    // Decode raw file bytes. `allow_autodetect` enables the
+    // experimental_apply_patch_target_encoding_autodetect behavior; when false
     // only UTF-8 is accepted.
     static TextFile from_bytes(const std::string& bytes, bool allow_autodetect);
 
     // Encode `text` back into the original encoding. Fails when a character
-    // cannot be represented, which is what the Rust daemon does too.
+    // cannot be represented.
     std::string encode(const std::string& text) const;
 
     const std::string& text() const { return text_; }

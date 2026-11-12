@@ -102,8 +102,8 @@ allow_login_shell = true
 #request_timeout_ms = 300000
 
 # Optional daemon-side forwarding limits.
-# Rust daemons enforce all values below daemon-wide. C++ daemon builds expose
-# matching flat INI keys in crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini.
+# Daemons enforce all values below daemon-wide. C++ builds expose equivalent flat
+# INI keys in crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini.
 #[port_forward_limits]
 #max_tunnel_connections = 128
 #max_retained_sessions = 64

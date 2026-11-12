@@ -13,7 +13,7 @@ broker plus daemon implementation.
 
 - Start with `configs/broker.example.toml` and `configs/daemon.example.toml`.
 - Use `crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini` for the
-  standalone C++ daemon.
+  C++ daemon.
 - Use `skills/using-remote-exec-mcp/SKILL.md` for agent-facing tool guidance.
 - Treat `docs/` as historical planning and audit context unless a task
   explicitly asks for maintenance there.
@@ -50,9 +50,8 @@ cargo run -p remote-exec-broker --bin remote-exec -- \
   list-targets
 ```
 
-Run the C++ daemon when you need a smaller daemon or legacy Windows coverage.
-It supports optional OpenSSL or LibreSSL mutual TLS, POSIX BoringSSL mutual TLS,
-and explicit plain HTTP:
+The C++ daemon provides a native C++11 runtime with optional OpenSSL or LibreSSL
+mutual TLS, POSIX BoringSSL mutual TLS, and explicit plain HTTP:
 
 ```bash
 make -C crates/remote-exec-daemon-cpp check-posix
@@ -90,7 +89,7 @@ Default-hidden file tools are available only when explicitly enabled under
 | `apply_patch` | Standalone local CLI built by both the Rust host crate and C++ daemon build. It reads a Codex-style patch from standard input. `--help` prints built-in usage; `--help --help-file PATH` prints the supplied help file instead. Without `--help`, `--help-file PATH` is ignored. |
 | `remote-exec-daemon` | Rust per-machine daemon. It supports mutual TLS by default, optional plain HTTP, yamux RPC and forwarding, exec, patch, image, transfer, sandbox checks, and legacy v4 port-forward tunnels for non-mux clients. |
 | `remote-exec-host` | Shared Rust host runtime reused by the Rust daemon and broker-host `local` behavior. |
-| `remote-exec-daemon-cpp` | Standalone C++11 daemon with optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL mTLS, explicit plain HTTP, and POSIX and legacy Windows build paths. |
+| `remote-exec-daemon-cpp` | C++11 daemon with optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL mTLS, explicit plain HTTP, and native POSIX and Windows build paths. |
 | `remote-exec-proto` | Public MCP schemas, broker-daemon RPC schemas, path and sandbox helpers, and port-forward protocol types. |
 | `remote-exec-admin` | Certificate/bootstrap CLI. |
 | `remote-exec-pki` | Reusable certificate generation, manifest, and private-key write helpers. |
@@ -151,29 +150,26 @@ Common rules:
 
 - `default_workdir` must already exist when a broker `[local]` target or daemon
   starts.
-- Rust broker and Rust daemon targets use TLS by default.
+- Target connections use TLS by default when the build supports it.
 - Plain HTTP targets must be configured with `allow_insecure_http = true` in the
   broker.
-- The C++ daemon streams pushed exec output and can host the broker's `local`
-  transcript sink, matching the Rust daemon's `exec_stream` and
-  `transcript_sink` capabilities.
+- The C++ daemon provides `exec_stream` pushed output and hosts the broker's
+  `local` `transcript_sink`.
 - The C++ daemon defaults to `TLS=auto`. POSIX builds compile and link TLS when
   OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL is available;
   the detected compatible library is used automatically. Windows XP and newer
   targets enable TLS automatically, while older Windows targets default to TLS
   off.
-- Plain C++ daemon targets require `allow_insecure_http = true` and should
-  usually use bearer auth when they are not isolated by another trusted
-  transport.
+- Plain daemon targets require `allow_insecure_http = true` and should usually
+  use bearer auth when they are not isolated by another trusted transport.
 - Reverse mode keeps one yamux connection plus a bounded adaptive HTTP lane pool
   for transfers. Non-mux daemons use only the HTTP lanes.
 - Targets configured with `mux = true` become healthy after the Hello/Welcome
   handshake completes. While that connection is unavailable, RPC calls report a
   reconnecting transport error instead of falling back to HTTP. The mux
   handshake has a 10-second deadline.
-- Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
-  requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
-  build, for TLS.
+- Both daemons support reverse TLS and explicit insecure HTTP. C++ TLS builds
+  use OpenSSL, LibreSSL, or POSIX BoringSSL.
 - Direct mux connections rotate after `connection_rotate_after_ms` (default 10
   minutes) when idle. Open forwards and running transfers defer rotation; live
   exec sessions reattach at the archived offset, so rotation is invisible to
@@ -182,15 +178,16 @@ Common rules:
   session, 64 entries, 1 GiB total, 24 h TTL). The transcript lives on the
   broker host when `local` is embedded and on the relayed target when `local`
   names one, so `output_path` always names the filesystem the agent shares.
-- Rust execution hosts keep a bounded per-session output replay window
-  (`[exec_replay]`, default 16 MiB per session and 1 GiB total) so output
-  produced while no client is attached is not lost. The window is trimmed from
+- Execution hosts keep a bounded per-session output replay window
+  (`[exec_replay]` for Rust, `exec_replay_window_bytes` for C++; default 16 MiB
+  per session and 1 GiB total) so output produced while no client is attached
+  is not lost. The window is trimmed from
   the oldest bytes and is not durable across a daemon restart. On a host that
   shares a replay directory, each daemon needs a unique `daemon_id`.
 
 On macOS, use an existing directory such as `/Users/you/work` in place of the
-examples' `/srv/work` paths. The Rust broker, Rust daemon, and C++ daemon support
-native command execution, PTYs, file operations, transfers, and TCP/UDP forwards.
+examples' `/srv/work` paths. The broker and daemons support native command
+execution, PTYs, file operations, transfers, and TCP/UDP forwards.
 The system `sh`, Bash, and zsh load their login profiles when `login` is omitted
 or true; set `login: false` to skip profile initialization. C++ builds use the
 Xcode Command Line Tools' `c++` and `make` through the existing `all-posix` and
@@ -198,7 +195,8 @@ Xcode Command Line Tools' `c++` and `make` through the existing `all-posix` and
 
 ## TLS And Bootstrap
 
-Rust broker and Rust daemon targets use mutual TLS by default:
+Broker and daemon targets use mutual TLS by default when built with TLS support.
+In Rust builds:
 
 - broker feature `broker-tls` is enabled by default
 - daemon feature `tls` is enabled by default
@@ -444,7 +442,7 @@ Default-hidden file tools:
 - accepts `detail` for compatibility but does not use it
 - preserves PNG, JPEG, and WebP bytes without resizing
 - Rust daemon transcodes BMP, GIF, ICO, PNM (including PPM), and TGA to PNG;
-  the C++ daemon supports passthrough PNG, JPEG, and WebP only
+  the C++ daemon returns PNG, JPEG, and WebP bytes unchanged
 
 `remote_transfer_files`:
 
@@ -558,16 +556,15 @@ for normal Rust targets. Plain HTTP requires explicit opt-in.
   daemon response restores warning-level reset logging.
 - `remote_exec_command` and `remote_write_stdin` use at least `yield_time_ms` plus a small
   slow-host margin for their daemon RPC timeout.
-- Rust daemon and broker-host live exec sessions are capped by
-  `max_open_sessions`; new sessions are rejected with
-  `exec_session_limit_exceeded` when the limit is reached.
+- Live exec sessions are capped by `max_open_sessions`; new sessions are
+  rejected with `exec_session_limit_exceeded` when the limit is reached.
 - `forward_ports open` is all-or-nothing for a single tool call.
 - Explicit `forward_ports close` reports an error if daemon-side cleanup cannot
   be confirmed, leaving listed state available for retry or inspection.
 - If the broker disappears without closing a forward, daemon-side detached
   listeners and UDP sockets are reclaimed after the reconnect grace window.
-- Rust daemon shutdown cancels pending tunnel work and closes live forwarded
-  sockets before exit.
+- Daemon shutdown cancels pending tunnel work and closes live forwarded sockets
+  before exit.
 - C++ daemon forwarding bounds worker count, tunnel I/O, queued bytes, UDP
   binds, active TCP streams, retained sessions/listeners, and TCP connect time.
 - C++ daemon Windows non-PTY commands are detached from the daemon console.
@@ -584,18 +581,18 @@ for normal Rust targets. Plain HTTP requires explicit opt-in.
 
 ## C++ Daemon
 
-The C++ daemon intentionally supports a smaller surface than the Rust daemon:
+The C++ daemon implements the remote-exec daemon surface:
 
 | Area | C++ daemon behavior |
 | --- | --- |
 | Transport | Optional OpenSSL or LibreSSL direct/reverse mTLS, BoringSSL direct/reverse mTLS on POSIX, or explicit plain HTTP. TLS builds use `https://...`; plain targets use `http://...` and `allow_insecure_http = true`. |
 | Security | Mutual TLS with OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL on POSIX, optional bearer auth, certificate pinning, and static path sandboxing. |
-| Exec | C++11 implementation for POSIX and legacy Windows hosts. POSIX PTY is supported when the host can allocate one. GNU/MSVC Windows PTY support depends on vendored `winpty`. |
-| Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, transfer import/export, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with the same semantics and wire error codes as the Rust daemon. |
+| Exec | C++11 implementation for POSIX and Windows hosts. POSIX PTY is supported when the host can allocate one. GNU/MSVC Windows PTY support depends on vendored `winpty`. |
+| Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, transfer import/export, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. With `experimental_apply_patch_target_encoding_autodetect`, the file tools and `apply_patch` decode and rewrite a target file's detected encoding instead of requiring UTF-8. Can be omitted from the binary with `TEXT_ENCODING=off`. |
 | Transfers | File, directory, and broker-built multi-source transfers. No transfer compression. |
 | Forwarding | v4 TCP/UDP port-forward tunnel support with daemon-local worker and queue limits. |
-| Legacy Windows | GNU paths cover NT 3.x Winsock 1.1, NT 4.0 Winsock 1.1/2, Windows 2000, XP, XP x64, x64 NT-family, and ANSI Windows 9x/Me variants. MSVC covers native, x86 `v141_xp`, and x64 XP-compatible paths. |
+| Windows compatibility | GNU paths cover NT 3.x Winsock 1.1, NT 4.0 Winsock 1.1/2, Windows 2000, XP, XP x64, x64 NT-family, and ANSI Windows 9x/Me variants. MSVC covers native, x86 `v141_xp`, and x64 XP-compatible paths. |
 
 The daemon builds as C++11 on every supported build path. In this repository,
 "Windows XP-compatible" means using a toolchain that can target XP while still
@@ -768,11 +765,11 @@ cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows
 cargo build --workspace --all-targets --all-features --target x86_64-pc-windows-gnu
 ```
 
-CI covers Rust broker/daemon paths on Linux, macOS, and Windows, standalone C++
-daemon jobs on Linux, macOS, and Windows, C++ formatting, selected Wine runs for
+CI covers broker/daemon paths on Linux, macOS, and Windows, C++ daemon jobs on
+Linux, macOS, and Windows, C++ formatting, selected Wine runs for
 legacy GNU Windows binaries when available, and periodic/manual BSD coverage
-using BSD make. Rust broker integration tests consume a prebuilt C++ daemon
-binary when one is present and skip C++ daemon scenarios when it is absent.
+using BSD make. Rust broker integration tests run C++ daemon scenarios against
+the prebuilt C++ daemon binary.
 
 ## References
 

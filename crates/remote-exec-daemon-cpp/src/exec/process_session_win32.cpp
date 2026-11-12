@@ -1071,7 +1071,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
 
     stdin_pipe.read_end.reset();
     stdout_pipe.write_end.reset();
-    // Non-tty commands see EOF on stdin, matching the POSIX and Rust hosts.
+    // Non-tty commands see EOF on stdin on every host.
     stdin_pipe.write_end.reset();
 
     if (created == 0) {

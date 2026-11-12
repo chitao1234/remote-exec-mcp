@@ -1,9 +1,8 @@
 # remote-exec-daemon-cpp
 
-`remote-exec-daemon-cpp` is the standalone C++11 daemon for
-`remote-exec-mcp`. Use it when a smaller daemon is useful or when the legacy
-Windows build matrix is required. It speaks the broker-daemon HTTP/1.1 JSON
-protocol and supports POSIX, GNU Windows, and MSVC builds.
+`remote-exec-daemon-cpp` is the C++11 daemon for `remote-exec-mcp`. It speaks
+the broker-daemon HTTP/1.1 JSON protocol and supports POSIX, GNU Windows, and
+MSVC builds.
 
 The repository root [README](../../README.md) documents the complete
 `remote-exec-mcp` system. This file covers the C++ daemon's build and runtime
@@ -28,8 +27,8 @@ The production entrypoint handles all routes and modes:
   resume, TCP, and UDP;
 - direct and reverse mode over plain HTTP or TLS.
 
-`target-info` advertises the reactor's actual capabilities. There is no
-separate legacy server implementation in the build.
+`target-info` advertises the reactor's actual capabilities. The build uses one
+reactor entrypoint for every supported mode.
 
 The reactor core bounds HTTP input and connection count, uses timers instead of
 polling ticks, and shards `select()` sets on Winsock 1.1 so `max_connections`
@@ -49,7 +48,7 @@ The table describes the wire capabilities the daemon provides.
 | Images | PNG, JPEG, and WebP passthrough without resizing. `detail` is accepted for protocol compatibility and has no effect. |
 | Transfers | Regular files, directory trees, and broker-built multi-source bundles. Imports and exports stream tar bodies; transfer compression is not implemented. |
 | Port forwarding | v4 TCP/UDP upgrade tunnels, including reconnect handling and resource limits. |
-| Hidden file tools | `read`, `write`, and `edit`, matching the Rust daemon's semantics and wire error codes. |
+| Hidden file tools | `read`, `write`, and `edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. When built in and enabled in config, text tools decode and re-encode legacy encodings instead of requiring UTF-8. |
 
 Windows commands are detached from the daemon console so a command waiting
@@ -136,7 +135,7 @@ crates/remote-exec-daemon-cpp/build/remote-exec-daemon-cpp \
 
 GNU make, BSD make, and NMAKE embed the Git revision and UTC build date in
 `daemon_version`, reported by health, target-info, and the broker's target
-metadata. The format matches Rust: `0.2.0+g<short-commit>.<YYYYMMDD>`. Git uses
+metadata. The version format is `0.2.0+g<short-commit>.<YYYYMMDD>`. Git uses
 at least 12 hexadecimal characters for the commit. Builds without Git metadata
 use `0.2.0+<YYYYMMDD>`. Incremental C++ builds refresh this metadata when HEAD
 or the UTC date changes; uncommitted changes do not add a `dirty` marker.
@@ -340,8 +339,8 @@ OpenSSL 1.0.x remains available when a legacy compatibility path requires it.
   standard streams remain connected to daemon-owned pipes. A stdin pipe write
   that exceeds `stdin_write_timeout_ms` terminates and retires the session so
   the request and daemon shutdown cannot remain blocked indefinitely.
-- Console detachment does not provide a PTY. Legacy Windows builds without a
-  usable WinPTY continue to advertise `supports_pty = false`.
+- Console detachment does not provide a PTY. Windows builds without a usable
+  WinPTY advertise `supports_pty = false`.
 - Transfers and patch actions are non-transactional: a later failure can leave
   earlier filesystem changes in place. Transfer overwrite modes are `fail`,
   `merge`, and `replace`.

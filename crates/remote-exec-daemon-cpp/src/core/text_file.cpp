@@ -41,7 +41,7 @@ void append_utf8_code_point(std::uint32_t code_point, std::string* out) {
 }
 
 // Strict UTF-8 validation. Rejects overlong forms, surrogates, and values
-// above U+10FFFF, matching the Rust daemon's String::from_utf8 strictness.
+// above U+10FFFF.
 bool decode_utf8(const std::string& bytes, std::string* out) {
     out->clear();
     out->reserve(bytes.size());
@@ -344,8 +344,8 @@ bool looks_like_text(const std::string& text) {
         i += width;
     }
 
-    // Mirrors the Rust daemon's threshold: all-clean text passes, and up to
-    // one suspicious control byte in twenty is tolerated.
+    // All-clean text passes, and up to one suspicious control byte in twenty
+    // is tolerated.
     return suspicious_controls == 0U
            || suspicious_controls * 20U <= (char_count == 0U ? 1U : char_count);
 }
@@ -355,8 +355,8 @@ TextFile TextFile::from_bytes(const std::string& bytes, bool allow_autodetect) {
     std::string decoded;
     if (decode_utf8(bytes, &decoded)) {
         // Deliberately not routed through detection: valid UTF-8 wins over a
-        // byte-order mark guess, matching the Rust daemon, which only reaches
-        // detection after String::from_utf8 fails.
+        // byte-order mark guess; detection runs only after strict UTF-8
+        // validation fails.
         file.text_ = decoded;
         file.encoding_.kind_id = ENCODING_UTF8;
         file.encoding_.bom.clear();
