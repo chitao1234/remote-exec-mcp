@@ -154,6 +154,9 @@ Common rules:
 - Rust broker and Rust daemon targets use TLS by default.
 - Plain HTTP targets must be configured with `allow_insecure_http = true` in the
   broker.
+- The C++ daemon streams pushed exec output and can host the broker's `local`
+  transcript sink, matching the Rust daemon's `exec_stream` and
+  `transcript_sink` capabilities.
 - The C++ daemon defaults to `TLS=auto`. POSIX builds compile and link TLS when
   OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL is available;
   the detected compatible library is used automatically. Windows XP and newer
@@ -164,6 +167,10 @@ Common rules:
   transport.
 - Reverse mode keeps one yamux connection plus a bounded adaptive HTTP lane pool
   for transfers. Non-mux daemons use only the HTTP lanes.
+- Targets configured with `mux = true` become healthy after the Hello/Welcome
+  handshake completes. While that connection is unavailable, RPC calls report a
+  reconnecting transport error instead of falling back to HTTP. The mux
+  handshake has a 10-second deadline.
 - Both daemons support reverse TLS and explicit insecure HTTP. The C++ daemon
   requires an OpenSSL- or LibreSSL-backed build, or a BoringSSL-backed POSIX
   build, for TLS.

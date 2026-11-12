@@ -586,6 +586,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reverse_mux_waits_for_welcome_without_using_http() {
+        use remote_exec_mux::{read_hello, start_server, write_welcome};
+        use remote_exec_proto::rpc::{ExecStartRequest, ExecWriteRequest};
+        use remote_exec_proto::wire_contract::{InstanceId, Welcome};
+
+        let pool = Arc::new(LanePool::new());
+        pool.insert(lane("instance")).await.unwrap();
+        let mux_link = Arc::new(std::sync::RwLock::new(None));
+        let inner = Arc::new(ReverseTransportInner {
+            targets: BTreeMap::from([(
+                "reverse-target".to_string(),
+                ReverseTarget {
+                    pool: pool.clone(),
+                    mux_link: mux_link.clone(),
+                    bearer_token: None,
+                    base_url: "http://127.0.0.1:9".to_string(),
+                },
+            )]),
+            broker_id: "broker".to_string(),
+            cancel: CancellationToken::new(),
+        });
+        let config: TargetConfig = toml::from_str("base_url = 'reverse://'\nmux = true").unwrap();
+        let client = crate::daemon_client::DaemonClient::new(
+            "reverse-target",
+            &config,
+            Some(ReverseTargetConnection {
+                base_url: "http://127.0.0.1:9".to_string(),
+                pool: pool.clone(),
+                mux_link: mux_link.clone(),
+            }),
+            "broker",
+        )
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registration = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_reverse_lane(
+                inner,
+                ReverseAcceptor::Plain,
+                stream,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        let mut daemon = TcpStream::connect(addr).await.unwrap();
+        let payload = serde_json::to_vec(&ReverseRegistration::new_mux(
+            "reverse-target".to_string(),
+            "instance".to_string(),
+            None,
+        ))
+        .unwrap();
+        daemon.write_all(REVERSE_PROTOCOL_MAGIC).await.unwrap();
+        daemon.write_u32(payload.len() as u32).await.unwrap();
+        daemon.write_all(&payload).await.unwrap();
+        let mut magic = [0; REVERSE_PROTOCOL_MAGIC.len()];
+        daemon.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, REVERSE_PROTOCOL_MAGIC);
+        let length = daemon.read_u32().await.unwrap();
+        let mut payload = vec![0; length as usize];
+        daemon.read_exact(&mut payload).await.unwrap();
+        assert!(
+            serde_json::from_slice::<ReverseRegistrationAck>(&payload)
+                .unwrap()
+                .accepted
+        );
+
+        let (daemon_mux, mut inbound, _) = start_server(Box::new(daemon), yamux::Config::default());
+        let mut control = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = read_hello(&mut control).await.unwrap();
+        assert_eq!(hello.broker_id, "broker");
+        assert!(client.daemon_link().is_none());
+
+        // The HTTP lane exists, but a mux target must stay unavailable until
+        // Welcome has arrived instead of probing or executing over HTTP.
+        let info = client.target_info().await.unwrap_err();
+        assert!(
+            info.to_string().contains("mux connection is reconnecting"),
+            "{info}"
+        );
+        let start = client
+            .exec_start(&ExecStartRequest {
+                cmd: "echo should-not-run".to_string(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                yield_time_ms: Some(1),
+                max_output_tokens: None,
+                login: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            start.to_string().contains("mux connection is reconnecting"),
+            "{start}"
+        );
+        let write = client
+            .exec_write(&ExecWriteRequest {
+                daemon_session_id: "session".to_string(),
+                chars: String::new(),
+                yield_time_ms: Some(1),
+                max_output_tokens: None,
+                pty_size: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            write.to_string().contains("mux connection is reconnecting"),
+            "{write}"
+        );
+        assert_eq!(pool.state.lock().await.lanes.len(), 1);
+
+        write_welcome(
+            &mut control,
+            &Welcome {
+                protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                daemon_id: "reverse-target".to_string(),
+                instance_id: InstanceId([7; 16]),
+                connection_id: "connection".to_string(),
+                capabilities: vec!["rpc".to_string()],
+                max_sessions: 8,
+                max_forward_streams: 8,
+                max_streams_per_forward: 4,
+                max_forward_queued_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), registration)
+            .await
+            .expect("delayed Welcome must wake the broker")
+            .unwrap()
+            .unwrap();
+        assert!(client.daemon_link().is_some());
+        let mut state = client.daemon_link().unwrap().state();
+        drop(control);
+        drop(daemon_mux);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                &*state.borrow_and_update(),
+                remote_exec_mux::MuxState::Closed(_)
+            ) {
+                state.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("closed reverse mux must be observed");
+        assert!(client.daemon_link().is_none());
+        let health = client.health().await.unwrap_err();
+        assert!(
+            health
+                .to_string()
+                .contains("mux connection is reconnecting"),
+            "{health}"
+        );
+    }
+
+    #[tokio::test]
     async fn reverse_connection_reset_requires_consecutive_timeouts() {
         let pool = Arc::new(LanePool::new());
         pool.insert(lane("instance")).await.unwrap();

@@ -201,7 +201,7 @@ impl DaemonClient {
                     tracing::warn!(
                         target = %target_name,
                         %error,
-                        "daemon mux connection failed; falling back to HTTP RPC"
+                        "daemon mux connection failed; waiting for reconnect"
                     );
                     spawn_forward_reconnect(
                         link.clone(),
@@ -291,7 +291,21 @@ impl DaemonClient {
     }
 
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
-        self.link.read().expect("daemon link lock poisoned").clone()
+        self.link
+            .read()
+            .expect("daemon link lock poisoned")
+            .clone()
+            .filter(|link| !link.is_closed())
+    }
+
+    fn rpc_link(&self) -> Result<Option<Arc<crate::daemon_link::DaemonLink>>, DaemonClientError> {
+        match self.daemon_link() {
+            Some(link) => Ok(Some(link)),
+            None if self.mux_enabled => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon mux connection is reconnecting"
+            ))),
+            None => Ok(None),
+        }
     }
 
     fn mux_enabled(&self) -> bool {
@@ -352,7 +366,7 @@ impl DaemonClient {
     }
 
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.target_info().await;
         }
         self.post_idempotent("/v1/target-info", &serde_json::json!({}))
@@ -360,7 +374,7 @@ impl DaemonClient {
     }
 
     pub async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.health().await;
         }
         self.post_idempotent("/v1/health", &serde_json::json!({}))
@@ -387,7 +401,7 @@ impl DaemonClient {
         &self,
         req: &ExecStartRequest,
     ) -> Result<ExecResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link
                 .exec_start(req, self.exec_rpc_timeout(req.yield_time_ms))
                 .await;
@@ -404,7 +418,7 @@ impl DaemonClient {
         &self,
         req: &ExecWriteRequest,
     ) -> Result<ExecResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link
                 .exec_write(req, self.exec_rpc_timeout(req.yield_time_ms))
                 .await;
@@ -421,7 +435,7 @@ impl DaemonClient {
         &self,
         req: &PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.patch_apply(req).await;
         }
         self.post("/v1/patch/apply", req).await
@@ -431,7 +445,7 @@ impl DaemonClient {
         &self,
         req: &ImageReadRequest,
     ) -> Result<ImageReadResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.image_read(req).await;
         }
         self.post("/v1/image/read", req).await
@@ -441,7 +455,7 @@ impl DaemonClient {
         &self,
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.file_read(req).await;
         }
         self.post("/v1/file/read", req).await
@@ -451,7 +465,7 @@ impl DaemonClient {
         &self,
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.file_write(req).await;
         }
         self.post("/v1/file/write", req).await
@@ -461,7 +475,7 @@ impl DaemonClient {
         &self,
         req: &FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
-        if let Some(link) = self.daemon_link() {
+        if let Some(link) = self.rpc_link()? {
             return link.file_edit(req).await;
         }
         self.post("/v1/file/edit", req).await

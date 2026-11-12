@@ -71,23 +71,28 @@ impl DaemonLink {
             run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
         });
 
-        let mut control = handle
-            .open_stream()
-            .await
-            .map_err(|error| transport_error(target_name, error.into()))?;
-        write_hello(
-            &mut control,
-            &Hello {
-                protocol_version: PROTOCOL_VERSION,
-                broker_id: broker_id.to_string(),
-                capabilities: capabilities(),
-            },
-        )
+        let (control, welcome) = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            let mut control = handle.open_stream().await?;
+            write_hello(
+                &mut control,
+                &Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    broker_id: broker_id.to_string(),
+                    capabilities: capabilities(),
+                },
+            )
+            .await?;
+            let welcome = read_welcome(&mut control).await?;
+            Ok::<_, remote_exec_mux::MuxError>((control, welcome))
+        })
         .await
+        .map_err(|_| {
+            transport_error(
+                target_name,
+                anyhow::anyhow!("mux handshake timed out after {CONTROL_TIMEOUT:?}"),
+            )
+        })?
         .map_err(|error| transport_error(target_name, error.into()))?;
-        let welcome = read_welcome(&mut control)
-            .await
-            .map_err(|error| transport_error(target_name, error.into()))?;
         if welcome.protocol_version != PROTOCOL_VERSION {
             return Err(DaemonClientError::Transport(anyhow::anyhow!(
                 "daemon `{target_name}` negotiated protocol version {}, expected {PROTOCOL_VERSION}",
@@ -202,6 +207,10 @@ impl DaemonLink {
 
     pub(crate) fn state(&self) -> tokio::sync::watch::Receiver<remote_exec_mux::MuxState> {
         self.handle.state()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     pub(crate) async fn add_forward_route(
@@ -730,6 +739,35 @@ fn hex_id(bytes: &[u8; 16]) -> String {
 mod tests {
     use super::DaemonLink;
     use crate::config::{TargetConfig, TargetTimeoutConfig};
+
+    #[tokio::test]
+    async fn silent_peer_cannot_hold_mux_handshake_open() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let result = tokio::time::timeout(
+            super::CONTROL_TIMEOUT + std::time::Duration::from_secs(2),
+            DaemonLink::connect_io("silent-daemon", Box::new(io), "broker"),
+        )
+        .await
+        .expect("handshake must have a deadline");
+        let error = match result {
+            Ok(_) => panic!("silent peer must not complete the handshake"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("mux handshake timed out"),
+            "{error}"
+        );
+
+        let mut sent = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut sent),
+        )
+        .await
+        .expect("timed-out handshake must release its socket")
+        .unwrap();
+        assert!(!sent.is_empty(), "broker must have attempted Hello");
+    }
 
     async fn spawn_daemon() -> (
         std::net::SocketAddr,
