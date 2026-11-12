@@ -6,10 +6,12 @@
 #include <string>
 #include <vector>
 
-class TerminalOutputFilter {
+// Screen-model output filter for the Windows winpty path. POSIX and other tty
+// sessions use ControlSequenceFilter in control_sequence_filter.h.
+class WinptyOutputFilter {
 public:
-    TerminalOutputFilter();
-    TerminalOutputFilter(unsigned long debounce_ms, unsigned long max_hold_ms);
+    WinptyOutputFilter();
+    WinptyOutputFilter(unsigned long debounce_ms, unsigned long max_hold_ms);
 
     std::string filter_chunk(const std::string& chunk);
     std::string filter_chunk_at(const std::string& chunk, std::uint64_t now_ms);
@@ -89,12 +91,12 @@ private:
 };
 
 #ifdef REMOTE_EXEC_CPP_TESTING
-std::string filter_terminal_output_for_test(TerminalOutputFilter* filter, const std::string& chunk);
-std::string filter_terminal_output_at_for_test(
-    TerminalOutputFilter* filter,
+std::string filter_winpty_output_for_test(WinptyOutputFilter* filter, const std::string& chunk);
+std::string filter_winpty_output_at_for_test(
+    WinptyOutputFilter* filter,
     const std::string& chunk,
     std::uint64_t now_ms
 );
-std::string flush_terminal_output_due_for_test(TerminalOutputFilter* filter, std::uint64_t now_ms);
-std::string drain_terminal_output_for_test(TerminalOutputFilter* filter);
+std::string flush_winpty_output_due_for_test(WinptyOutputFilter* filter, std::uint64_t now_ms);
+std::string drain_winpty_output_for_test(WinptyOutputFilter* filter);
 #endif

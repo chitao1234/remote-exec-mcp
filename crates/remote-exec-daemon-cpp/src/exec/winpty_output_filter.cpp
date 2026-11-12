@@ -1,4 +1,4 @@
-#include "exec/terminal_output_filter.h"
+#include "exec/winpty_output_filter.h"
 
 #include <algorithm>
 #include <limits>
@@ -68,21 +68,21 @@ bool line_has_nonspace_char(const std::string& text) {
 
 } // namespace
 
-TerminalOutputFilter::TerminalOutputFilter()
+WinptyOutputFilter::WinptyOutputFilter()
     : state_(State::Ground), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
       debounce_ms_(0UL), max_hold_ms_(0UL), debounce_enabled_(false) {
 }
 
-TerminalOutputFilter::TerminalOutputFilter(unsigned long debounce_ms, unsigned long max_hold_ms)
+WinptyOutputFilter::WinptyOutputFilter(unsigned long debounce_ms, unsigned long max_hold_ms)
     : state_(State::Ground), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
       debounce_ms_(debounce_ms), max_hold_ms_(max_hold_ms), debounce_enabled_(debounce_ms > 0UL) {
 }
 
-std::string TerminalOutputFilter::filter_chunk(const std::string& chunk) {
+std::string WinptyOutputFilter::filter_chunk(const std::string& chunk) {
     return filter_chunk_at(chunk, platform::monotonic_ms());
 }
 
-std::string TerminalOutputFilter::filter_chunk_at(const std::string& chunk, std::uint64_t now_ms) {
+std::string WinptyOutputFilter::filter_chunk_at(const std::string& chunk, std::uint64_t now_ms) {
     std::string utf8_pending;
     utf8_pending.reserve(4U);
 
@@ -121,11 +121,11 @@ std::string TerminalOutputFilter::filter_chunk_at(const std::string& chunk, std:
     return emit_due_rows(now_ms);
 }
 
-std::string TerminalOutputFilter::flush_due() {
+std::string WinptyOutputFilter::flush_due() {
     return flush_due_at(platform::monotonic_ms());
 }
 
-std::string TerminalOutputFilter::flush_due_at(std::uint64_t now_ms) {
+std::string WinptyOutputFilter::flush_due_at(std::uint64_t now_ms) {
     if (!debounce_enabled_) {
         return emit_touched_rows();
     }
@@ -133,7 +133,7 @@ std::string TerminalOutputFilter::flush_due_at(std::uint64_t now_ms) {
     return emit_due_rows(now_ms);
 }
 
-std::string TerminalOutputFilter::drain_pending() {
+std::string WinptyOutputFilter::drain_pending() {
     state_ = State::Ground;
     csi_buffer_.clear();
     std::string output = debounce_enabled_ ? emit_all_pending_rows() : emit_touched_rows();
@@ -142,7 +142,7 @@ std::string TerminalOutputFilter::drain_pending() {
     return output;
 }
 
-void TerminalOutputFilter::process_byte(unsigned char byte) {
+void WinptyOutputFilter::process_byte(unsigned char byte) {
     switch (state_) {
     case State::Ground:
         if (byte == 0x1BU) {
@@ -217,7 +217,7 @@ void TerminalOutputFilter::process_byte(unsigned char byte) {
     }
 }
 
-void TerminalOutputFilter::emit_control(unsigned char byte) {
+void WinptyOutputFilter::emit_control(unsigned char byte) {
     switch (byte) {
     case '\r':
         current_col_ = 0;
@@ -253,10 +253,7 @@ void TerminalOutputFilter::emit_control(unsigned char byte) {
     }
 }
 
-void TerminalOutputFilter::emit_printable_codepoint(
-    unsigned int codepoint,
-    const std::string& utf8
-) {
+void WinptyOutputFilter::emit_printable_codepoint(unsigned int codepoint, const std::string& utf8) {
     if (utf8 == " ") {
         emit_explicit_space();
         return;
@@ -264,11 +261,11 @@ void TerminalOutputFilter::emit_printable_codepoint(
     write_cell_text(utf8, utf8_text::display_width(codepoint), false);
 }
 
-void TerminalOutputFilter::emit_explicit_space() {
+void WinptyOutputFilter::emit_explicit_space() {
     write_cell_text(" ", 1U, true);
 }
 
-void TerminalOutputFilter::write_cell_text(
+void WinptyOutputFilter::write_cell_text(
     const std::string& text,
     unsigned int width,
     bool explicit_space
@@ -313,7 +310,7 @@ void TerminalOutputFilter::write_cell_text(
     current_col_ = next_col;
 }
 
-void TerminalOutputFilter::dispatch_csi(char action) {
+void WinptyOutputFilter::dispatch_csi(char action) {
     std::string params = csi_buffer_;
     if (!params.empty() && params[0] == '?') {
         params.erase(0, 1);
@@ -361,11 +358,11 @@ void TerminalOutputFilter::dispatch_csi(char action) {
     }
 }
 
-void TerminalOutputFilter::set_cursor_col(int col) {
+void WinptyOutputFilter::set_cursor_col(int col) {
     current_col_ = std::max(0, col);
 }
 
-void TerminalOutputFilter::clear_line_from_cursor(int mode) {
+void WinptyOutputFilter::clear_line_from_cursor(int mode) {
     if (current_row_ < 0) {
         current_row_ = 0;
     }
@@ -384,7 +381,7 @@ void TerminalOutputFilter::clear_line_from_cursor(int mode) {
     touch_row(static_cast<std::size_t>(current_row_));
 }
 
-void TerminalOutputFilter::clear_screen_from_cursor(int mode) {
+void WinptyOutputFilter::clear_screen_from_cursor(int mode) {
     if (mode == 2) {
         lines_.clear();
         touched_rows_.clear();
@@ -416,7 +413,7 @@ void TerminalOutputFilter::clear_screen_from_cursor(int mode) {
     }
 }
 
-void TerminalOutputFilter::touch_row(std::size_t row) {
+void WinptyOutputFilter::touch_row(std::size_t row) {
     if (row >= lines_.size()) {
         lines_.resize(row + 1U);
     }
@@ -426,14 +423,14 @@ void TerminalOutputFilter::touch_row(std::size_t row) {
     }
 }
 
-TerminalOutputFilter::Line& TerminalOutputFilter::ensure_line(std::size_t row) {
+WinptyOutputFilter::Line& WinptyOutputFilter::ensure_line(std::size_t row) {
     if (row >= lines_.size()) {
         lines_.resize(row + 1U);
     }
     return lines_[row];
 }
 
-void TerminalOutputFilter::clear_cells_range(Line* line, int start_col, int end_col) {
+void WinptyOutputFilter::clear_cells_range(Line* line, int start_col, int end_col) {
     if (line == nullptr) {
         return;
     }
@@ -497,7 +494,7 @@ void TerminalOutputFilter::clear_cells_range(Line* line, int start_col, int end_
     }
 }
 
-std::string TerminalOutputFilter::serialize_row(std::size_t row) const {
+std::string WinptyOutputFilter::serialize_row(std::size_t row) const {
     if (row >= lines_.size()) {
         return "";
     }
@@ -522,7 +519,7 @@ std::string TerminalOutputFilter::serialize_row(std::size_t row) const {
     return out;
 }
 
-void TerminalOutputFilter::queue_touched_rows(std::uint64_t now_ms) {
+void WinptyOutputFilter::queue_touched_rows(std::uint64_t now_ms) {
     if (touched_rows_.empty()) {
         return;
     }
@@ -550,7 +547,7 @@ void TerminalOutputFilter::queue_touched_rows(std::uint64_t now_ms) {
     touched_rows_.clear();
 }
 
-bool TerminalOutputFilter::pending_row_due(const PendingRow& pending, std::uint64_t now_ms) const {
+bool WinptyOutputFilter::pending_row_due(const PendingRow& pending, std::uint64_t now_ms) const {
     if (pending.last_changed_at_ms == 0U || pending.first_pending_at_ms == 0U) {
         return true;
     }
@@ -561,7 +558,7 @@ bool TerminalOutputFilter::pending_row_due(const PendingRow& pending, std::uint6
            && now_ms - pending.first_pending_at_ms >= static_cast<std::uint64_t>(max_hold_ms_);
 }
 
-std::string TerminalOutputFilter::emit_rows(const std::vector<std::size_t>& rows) {
+std::string WinptyOutputFilter::emit_rows(const std::vector<std::size_t>& rows) {
     if (rows.empty()) {
         return "";
     }
@@ -628,7 +625,7 @@ std::string TerminalOutputFilter::emit_rows(const std::vector<std::size_t>& rows
     return output;
 }
 
-std::string TerminalOutputFilter::emit_touched_rows() {
+std::string WinptyOutputFilter::emit_touched_rows() {
     if (touched_rows_.empty()) {
         return "";
     }
@@ -643,7 +640,7 @@ std::string TerminalOutputFilter::emit_touched_rows() {
     return output;
 }
 
-std::string TerminalOutputFilter::emit_due_rows(std::uint64_t now_ms) {
+std::string WinptyOutputFilter::emit_due_rows(std::uint64_t now_ms) {
     if (pending_rows_.empty()) {
         return "";
     }
@@ -667,7 +664,7 @@ std::string TerminalOutputFilter::emit_due_rows(std::uint64_t now_ms) {
     return output;
 }
 
-std::string TerminalOutputFilter::emit_all_pending_rows() {
+std::string WinptyOutputFilter::emit_all_pending_rows() {
     if (!touched_rows_.empty()) {
         queue_touched_rows(platform::monotonic_ms());
     }
@@ -688,26 +685,23 @@ std::string TerminalOutputFilter::emit_all_pending_rows() {
 }
 
 #ifdef REMOTE_EXEC_CPP_TESTING
-std::string filter_terminal_output_for_test(
-    TerminalOutputFilter* filter,
-    const std::string& chunk
-) {
+std::string filter_winpty_output_for_test(WinptyOutputFilter* filter, const std::string& chunk) {
     return filter->filter_chunk(chunk);
 }
 
-std::string filter_terminal_output_at_for_test(
-    TerminalOutputFilter* filter,
+std::string filter_winpty_output_at_for_test(
+    WinptyOutputFilter* filter,
     const std::string& chunk,
     std::uint64_t now_ms
 ) {
     return filter->filter_chunk_at(chunk, now_ms);
 }
 
-std::string flush_terminal_output_due_for_test(TerminalOutputFilter* filter, std::uint64_t now_ms) {
+std::string flush_winpty_output_due_for_test(WinptyOutputFilter* filter, std::uint64_t now_ms) {
     return filter->flush_due_at(now_ms);
 }
 
-std::string drain_terminal_output_for_test(TerminalOutputFilter* filter) {
+std::string drain_winpty_output_for_test(WinptyOutputFilter* filter) {
     return filter->drain_pending();
 }
 

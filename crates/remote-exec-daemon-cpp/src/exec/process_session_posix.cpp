@@ -18,6 +18,7 @@
 
 #include "core/logging.h"
 #include "core/text_utils.h"
+#include "exec/control_sequence_filter.h"
 #include "exec/locale.h"
 #include "exec/posix_child_reaper.h"
 #include "exec/process_environment.h"
@@ -379,7 +380,39 @@ public:
         }
     }
 
+    void queue_terminal_response(const std::string& response) {
+        if (response.empty()) {
+            return;
+        }
+        pending_terminal_response_.append(response);
+        flush_terminal_response();
+    }
+
+    void flush_terminal_response() {
+        while (!pending_terminal_response_.empty() && input_write_.valid()) {
+            const ssize_t written = posix_fd::write_retry(
+                input_write_.get(),
+                pending_terminal_response_.data(),
+                pending_terminal_response_.size()
+            );
+            if (written < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return;
+                }
+                pending_terminal_response_.clear();
+                return;
+            }
+            if (written == 0) {
+                return;
+            }
+            pending_terminal_response_.erase(0U, static_cast<std::size_t>(written));
+        }
+    }
+
     std::string read_output(bool block, bool* eof, std::string* carry) override {
+        if (tty_) {
+            flush_terminal_response();
+        }
         *eof = false;
         std::string raw;
         char buffer[PROCESS_OUTPUT_READ_BUFFER_SIZE];
@@ -431,13 +464,20 @@ public:
             throw std::runtime_error(errno_error::operation_failed("read(stdout)", errno));
         }
         const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
-        return tty_ ? decoded : canonical_filter_.push(decoded);
+        if (!tty_) {
+            return canonical_filter_.push(decoded);
+        }
+        const ControlSequenceResult filtered = terminal_filter_.filter_chunk(decoded);
+        queue_terminal_response(filtered.response);
+        return filtered.output;
     }
 
     std::string flush_carry(std::string* carry) override {
         const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
         if (tty_) {
-            return decoded;
+            const ControlSequenceResult filtered = terminal_filter_.filter_chunk(decoded);
+            queue_terminal_response(filtered.response);
+            return filtered.output + terminal_filter_.drain_pending();
         }
         std::string output = canonical_filter_.push(decoded);
         output += canonical_filter_.finish();
@@ -531,6 +571,8 @@ private:
     UniqueFd output_read_;
     BasicMutex exit_status_mutex_;
     CanonicalTextFilter canonical_filter_;
+    ControlSequenceFilter terminal_filter_;
+    std::string pending_terminal_response_;
     bool reaped_;
     int exit_code_;
 };

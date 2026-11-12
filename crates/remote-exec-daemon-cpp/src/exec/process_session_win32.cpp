@@ -24,8 +24,8 @@
 #include "exec/console_output.h"
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
-#include "exec/terminal_output_filter.h"
 #include "exec/utf8_stream_decode.h"
+#include "exec/winpty_output_filter.h"
 #include "platform/basic_mutex.h"
 #include "platform/deadline.h"
 #include "platform/platform.h"
@@ -968,7 +968,7 @@ private:
     UniqueHandle stdout_read_;
     bool console_closed_;
     unsigned long stdin_write_timeout_ms_;
-    TerminalOutputFilter output_filter_;
+    WinptyOutputFilter output_filter_;
 };
 
 std::unique_ptr<ProcessSession> launch_winpty_process_session(

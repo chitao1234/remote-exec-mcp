@@ -7,7 +7,7 @@
 #include <windows.h>
 
 #include "exec/console_output.h"
-#include "exec/terminal_output_filter.h"
+#include "exec/winpty_output_filter.h"
 #include "platform/win32_utf8.h"
 
 namespace {
@@ -382,113 +382,113 @@ void test_utf8_stream_decode_replaces_invalid_scalar_sequences() {
     TEST_ASSERT(carry.empty());
 }
 
-void test_terminal_output_filter_strips_winpty_control_sequences() {
-    TerminalOutputFilter filter;
+void test_winpty_output_filter_strips_winpty_control_sequences() {
+    WinptyOutputFilter filter;
     TEST_ASSERT(
-        filter_terminal_output_for_test(
+        filter_winpty_output_for_test(
             &filter,
             "\x1b[0m\x1b[0Khello\x1b[0K\x1b[?25l\r\n\x1b[0K\x1b[?25h"
         )
         == "hello\n"
     );
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_strips_osc_title_sequences() {
-    TerminalOutputFilter filter;
+void test_winpty_output_filter_strips_osc_title_sequences() {
+    WinptyOutputFilter filter;
     TEST_ASSERT(
-        filter_terminal_output_for_test(
+        filter_winpty_output_for_test(
             &filter,
             "\x1b]0;C:\\Windows\\system32\\cmd.exe\x07hello \r\n"
         )
         == "hello\n"
     );
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_handles_split_escape_sequences() {
-    TerminalOutputFilter filter;
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "before\x1b[") == "before");
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "0Kafter") == "\nbeforeafter");
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+void test_winpty_output_filter_handles_split_escape_sequences() {
+    WinptyOutputFilter filter;
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "before\x1b[") == "before");
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "0Kafter") == "\nbeforeafter");
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_applies_backspace_to_utf8_codepoints() {
-    TerminalOutputFilter filter;
+void test_winpty_output_filter_applies_backspace_to_utf8_codepoints() {
+    WinptyOutputFilter filter;
     TEST_ASSERT(
-        filter_terminal_output_for_test(&filter, "\xE4\xBD\xA0\xE5\xA5\xBD\x08!\r\n")
+        filter_winpty_output_for_test(&filter, "\xE4\xBD\xA0\xE5\xA5\xBD\x08!\r\n")
         == "\xE4\xBD\xA0!\n"
     );
 }
 
-void test_terminal_output_filter_preserves_blank_lines() {
-    TerminalOutputFilter filter;
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "one\r\n\r\ntwo\r\n") == "one\n\ntwo\n");
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+void test_winpty_output_filter_preserves_blank_lines() {
+    WinptyOutputFilter filter;
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "one\r\n\r\ntwo\r\n") == "one\n\ntwo\n");
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_keeps_closed_rows_separate() {
-    TerminalOutputFilter filter;
+void test_winpty_output_filter_keeps_closed_rows_separate() {
+    WinptyOutputFilter filter;
     const std::string first(80U, 'a');
     const std::string input = first + "\r\nsecond\r\n";
 
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, input) == first + "\nsecond\n");
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, input) == first + "\nsecond\n");
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_debounces_touched_rows() {
-    TerminalOutputFilter filter(100UL, 500UL);
-    TEST_ASSERT(filter_terminal_output_at_for_test(&filter, "hello", 1000U).empty());
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1099U).empty());
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1100U) == "hello");
-    TEST_ASSERT(drain_terminal_output_for_test(&filter).empty());
+void test_winpty_output_filter_debounces_touched_rows() {
+    WinptyOutputFilter filter(100UL, 500UL);
+    TEST_ASSERT(filter_winpty_output_at_for_test(&filter, "hello", 1000U).empty());
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1099U).empty());
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1100U) == "hello");
+    TEST_ASSERT(drain_winpty_output_for_test(&filter).empty());
 }
 
-void test_terminal_output_filter_debounce_uses_latest_repaint() {
-    TerminalOutputFilter filter(100UL, 500UL);
+void test_winpty_output_filter_debounce_uses_latest_repaint() {
+    WinptyOutputFilter filter(100UL, 500UL);
     TEST_ASSERT(
-        filter_terminal_output_at_for_test(&filter, "prompt>echo hello\x1b[116Ghell\r\no", 1000U)
+        filter_winpty_output_at_for_test(&filter, "prompt>echo hello\x1b[116Ghell\r\no", 1000U)
             .empty()
     );
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1050U).empty());
-    TEST_ASSERT(filter_terminal_output_at_for_test(
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1050U).empty());
+    TEST_ASSERT(filter_winpty_output_at_for_test(
                     &filter,
                     "\r\x1b[1Aprompt>echo hello\x1b[0K\r\nhello",
                     1050U
     )
                     .empty());
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1149U).empty());
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1149U).empty());
 
-    const std::string emitted = flush_terminal_output_due_for_test(&filter, 1150U);
+    const std::string emitted = flush_winpty_output_due_for_test(&filter, 1150U);
     TEST_ASSERT(emitted == "prompt>echo hello\nhello");
 }
 
-void test_terminal_output_filter_debounce_drain_flushes_immediately() {
-    TerminalOutputFilter filter(1000UL, 2000UL);
-    TEST_ASSERT(filter_terminal_output_at_for_test(&filter, "prompt:", 1000U).empty());
-    TEST_ASSERT(drain_terminal_output_for_test(&filter) == "prompt:");
+void test_winpty_output_filter_debounce_drain_flushes_immediately() {
+    WinptyOutputFilter filter(1000UL, 2000UL);
+    TEST_ASSERT(filter_winpty_output_at_for_test(&filter, "prompt:", 1000U).empty());
+    TEST_ASSERT(drain_winpty_output_for_test(&filter) == "prompt:");
 }
 
-void test_terminal_output_filter_does_not_finalize_partial_rows_on_flush_due() {
-    TerminalOutputFilter filter(150UL, 500UL);
+void test_winpty_output_filter_does_not_finalize_partial_rows_on_flush_due() {
+    WinptyOutputFilter filter(150UL, 500UL);
     TEST_ASSERT(
-        filter_terminal_output_at_for_test(&filter, "prompt>echo hello\x1b[116Ghell\r\no", 1000U)
+        filter_winpty_output_at_for_test(&filter, "prompt>echo hello\x1b[116Ghell\r\no", 1000U)
             .empty()
     );
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1100U).empty());
-    TEST_ASSERT(filter_terminal_output_at_for_test(
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1100U).empty());
+    TEST_ASSERT(filter_winpty_output_at_for_test(
                     &filter,
                     "\r\x1b[1Aprompt>echo hello\x1b[0K\r\nhello\r\n",
                     1150U
     )
                     .empty());
-    TEST_ASSERT(flush_terminal_output_due_for_test(&filter, 1299U).empty());
-    const std::string actual = flush_terminal_output_due_for_test(&filter, 1300U)
-                               + drain_terminal_output_for_test(&filter);
+    TEST_ASSERT(flush_winpty_output_due_for_test(&filter, 1299U).empty());
+    const std::string actual =
+        flush_winpty_output_due_for_test(&filter, 1300U) + drain_winpty_output_for_test(&filter);
     TEST_ASSERT(actual == "prompt>echo hello\nhello\n");
 }
 
-void test_terminal_output_filter_bounds_cursor_arithmetic() {
+void test_winpty_output_filter_bounds_cursor_arithmetic() {
     const std::string sequences[] = {
         "\x1b[2147483647C\x1b[C\x1b[1K\r",
         "\x1b[2147483648A",
@@ -498,22 +498,22 @@ void test_terminal_output_filter_bounds_cursor_arithmetic() {
         "\x1b[999999999999999999999999999999999B\x1b[999999999999999999999999999999999A",
     };
     for (std::size_t i = 0; i < sizeof(sequences) / sizeof(sequences[0]); ++i) {
-        TerminalOutputFilter filter;
-        TEST_ASSERT(filter_terminal_output_for_test(&filter, sequences[i] + "ok") == "ok");
+        WinptyOutputFilter filter;
+        TEST_ASSERT(filter_winpty_output_for_test(&filter, sequences[i] + "ok") == "ok");
     }
 }
 
-void test_terminal_output_filter_rejects_unrepresentable_text_coordinates() {
+void test_winpty_output_filter_rejects_unrepresentable_text_coordinates() {
     const std::string sequences[] = {
         "\x1b[2147483647CX",
         "\x1b[2147483646C\xE4\xBD\xA0",
         "\x1b[2147483647B\n",
     };
     for (std::size_t i = 0; i < sizeof(sequences) / sizeof(sequences[0]); ++i) {
-        TerminalOutputFilter filter;
+        WinptyOutputFilter filter;
         bool rejected = false;
         try {
-            (void)filter_terminal_output_for_test(&filter, sequences[i]);
+            (void)filter_winpty_output_for_test(&filter, sequences[i]);
         } catch (const std::length_error&) {
             rejected = true;
         }
@@ -521,11 +521,11 @@ void test_terminal_output_filter_rejects_unrepresentable_text_coordinates() {
     }
 }
 
-void test_terminal_output_filter_erases_only_stored_cells() {
-    TerminalOutputFilter filter;
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "text") == "text");
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "\x1b[2147483647C\x1b[1K") == "\n");
-    TEST_ASSERT(filter_terminal_output_for_test(&filter, "\rreplacement") == "replacement");
+void test_winpty_output_filter_erases_only_stored_cells() {
+    WinptyOutputFilter filter;
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "text") == "text");
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "\x1b[2147483647C\x1b[1K") == "\n");
+    TEST_ASSERT(filter_winpty_output_for_test(&filter, "\rreplacement") == "replacement");
 }
 
 } // namespace
@@ -544,18 +544,18 @@ int main() {
     test_utf8_stream_decode_carry();
     test_utf8_stream_decode_flush_replaces_incomplete_suffix();
     test_utf8_stream_decode_replaces_invalid_scalar_sequences();
-    test_terminal_output_filter_strips_winpty_control_sequences();
-    test_terminal_output_filter_strips_osc_title_sequences();
-    test_terminal_output_filter_handles_split_escape_sequences();
-    test_terminal_output_filter_applies_backspace_to_utf8_codepoints();
-    test_terminal_output_filter_preserves_blank_lines();
-    test_terminal_output_filter_keeps_closed_rows_separate();
-    test_terminal_output_filter_debounces_touched_rows();
-    test_terminal_output_filter_debounce_uses_latest_repaint();
-    test_terminal_output_filter_debounce_drain_flushes_immediately();
-    test_terminal_output_filter_does_not_finalize_partial_rows_on_flush_due();
-    test_terminal_output_filter_bounds_cursor_arithmetic();
-    test_terminal_output_filter_rejects_unrepresentable_text_coordinates();
-    test_terminal_output_filter_erases_only_stored_cells();
+    test_winpty_output_filter_strips_winpty_control_sequences();
+    test_winpty_output_filter_strips_osc_title_sequences();
+    test_winpty_output_filter_handles_split_escape_sequences();
+    test_winpty_output_filter_applies_backspace_to_utf8_codepoints();
+    test_winpty_output_filter_preserves_blank_lines();
+    test_winpty_output_filter_keeps_closed_rows_separate();
+    test_winpty_output_filter_debounces_touched_rows();
+    test_winpty_output_filter_debounce_uses_latest_repaint();
+    test_winpty_output_filter_debounce_drain_flushes_immediately();
+    test_winpty_output_filter_does_not_finalize_partial_rows_on_flush_due();
+    test_winpty_output_filter_bounds_cursor_arithmetic();
+    test_winpty_output_filter_rejects_unrepresentable_text_coordinates();
+    test_winpty_output_filter_erases_only_stored_cells();
     return 0;
 }

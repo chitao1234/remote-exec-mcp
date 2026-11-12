@@ -784,6 +784,34 @@ void test_exec_rpc_over_mux() {
     );
     TEST_ASSERT(envelope.output.output.find("hello") != std::string::npos);
 
+    remote_exec::wire::ExecStartRequest color_start;
+    color_start.cmd = "printf '\\033[31mred\\033[0m\\n'";
+    color_start.tty = true;
+    color_start.yield_time_ms.has = true;
+    color_start.yield_time_ms.value = 5000UL;
+    std::uint32_t color_stream = 0U;
+    TEST_ASSERT(client.open_stream(&color_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        color_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(color_start).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, color_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(!envelope.output.running);
+    TEST_ASSERT(envelope.output.output.find("red") != std::string::npos);
+    TEST_ASSERT(envelope.output.output.find('\x1b') == std::string::npos);
+
     ticking.store(false);
     loop.post([&service, &loop]() {
         service.close_all();
