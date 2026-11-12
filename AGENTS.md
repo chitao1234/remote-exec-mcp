@@ -167,8 +167,8 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   for one target must not be usable as another target.
 - Keep `remote_list_targets` broker-local and cache-based. It must not probe daemons at
   read time. It should report current cached daemon metadata truthfully,
-  including `supports_pty`, `supports_port_forward`, and
-  `port_forward_protocol_version` when known.
+  including exec, patch, PTY, file-tool, image, and port-forward capability
+  flags.
 - Preserve startup tolerance for unreachable targets. Broker startup may
   succeed with temporarily unavailable daemons; identity and availability are
   verified before the first forwarded call.
