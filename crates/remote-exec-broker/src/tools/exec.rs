@@ -78,7 +78,7 @@ pub async fn exec_command(
                 view.wait_until_ready(INITIAL_READY_WAIT).await;
                 view.wait_until_received(view.target_total(), INITIAL_REPLAY_WAIT)
                     .await;
-                let fetch = view.fetch(input.max_output_tokens);
+                let fetch = view.fetch(input.max_output_tokens).await;
                 let running = fetch.running;
                 let output = push_output(
                     input.target.clone(),
@@ -228,7 +228,7 @@ async fn write_stdin_streamed(
         view.wait_for_change(delivered, INPUT_RELAY_WAIT).await;
     }
 
-    let fetch = view.fetch(input.max_output_tokens);
+    let fetch = view.fetch(input.max_output_tokens).await;
     let running = fetch.running;
     let output = push_output(
         view.target.clone(),

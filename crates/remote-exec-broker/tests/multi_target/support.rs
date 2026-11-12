@@ -390,6 +390,13 @@ impl DaemonFixture {
         self.start().await;
     }
 
+    pub fn transcript_dir(&self) -> PathBuf {
+        self.workdir
+            .parent()
+            .unwrap_or(&self.workdir)
+            .join("transcripts")
+    }
+
     pub fn stop_proxy(&mut self) {
         self.proxy.stop();
     }

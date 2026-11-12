@@ -73,6 +73,13 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         enable_transfer_compression: config.enable_transfer_compression,
         transfer_limits: config.transfer_limits,
         exec_transcripts: Some(exec_transcripts),
+        local_endpoint: match &config.local {
+            None => crate::state::LocalEndpoint::None,
+            Some(config::LocalConfig::Embedded(_)) => crate::state::LocalEndpoint::Embedded,
+            Some(config::LocalConfig::Remote(target)) => {
+                crate::state::LocalEndpoint::Relay(target.clone())
+            }
+        },
         connection_rotate_after: (config.connection_rotate_after_ms > 0)
             .then(|| Duration::from_millis(config.connection_rotate_after_ms)),
         disable_structured_content: config.disable_structured_content,

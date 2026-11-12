@@ -262,6 +262,7 @@ mod tool_router_contract_tests {
             enable_transfer_compression: true,
             transfer_limits: Default::default(),
             exec_transcripts: None,
+            local_endpoint: crate::state::LocalEndpoint::None,
             connection_rotate_after: None,
             disable_structured_content: false,
             prepend_tool_names: true,

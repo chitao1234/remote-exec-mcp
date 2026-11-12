@@ -298,6 +298,29 @@ impl DaemonClient {
         self.mux_enabled || self.reverse_connection.is_some()
     }
 
+    /// Open the local endpoint's transcript sink for one public session.
+    pub(crate) async fn open_transcript_sink(
+        &self,
+        public_session_id: &str,
+    ) -> Result<
+        Option<(
+            remote_exec_mux::MuxStream,
+            remote_exec_proto::wire_contract::TranscriptOpenResult,
+        )>,
+        DaemonClientError,
+    > {
+        match self.daemon_link() {
+            Some(link) if link.supports_transcript_sink() => {
+                link.open_transcript_sink(public_session_id).await
+            }
+            Some(_) => Ok(None),
+            None if self.mux_enabled() => Err(DaemonClientError::Transport(anyhow::anyhow!(
+                "daemon mux connection is reconnecting"
+            ))),
+            None => Ok(None),
+        }
+    }
+
     /// Rotate the mux connection when it is old enough and no RPC is in flight.
     pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
         if self.reverse_connection.is_some() {

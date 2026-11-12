@@ -39,6 +39,23 @@ trait TargetBackendClient: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    fn open_transcript_sink<'a>(
+        &'a self,
+        public_session_id: &'a str,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<(
+                remote_exec_mux::MuxStream,
+                remote_exec_proto::wire_contract::TranscriptOpenResult,
+            )>,
+            DaemonClientError,
+        >,
+    > {
+        let _ = public_session_id;
+        Box::pin(async { Ok(None) })
+    }
+
     fn patch_apply<'a>(
         &'a self,
         req: &'a PatchApplyRequest,
@@ -128,6 +145,19 @@ impl TargetBackend {
         attach: &remote_exec_proto::wire_contract::ExecAttach,
     ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
         self.client.attach_exec(attach).await
+    }
+
+    pub(crate) async fn open_transcript_sink(
+        &self,
+        public_session_id: &str,
+    ) -> Result<
+        Option<(
+            remote_exec_mux::MuxStream,
+            remote_exec_proto::wire_contract::TranscriptOpenResult,
+        )>,
+        DaemonClientError,
+    > {
+        self.client.open_transcript_sink(public_session_id).await
     }
 
     pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
@@ -223,6 +253,22 @@ impl TargetBackendClient for DaemonClient {
         attach: &'a remote_exec_proto::wire_contract::ExecAttach,
     ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
         Box::pin(DaemonClient::attach_exec(self, attach))
+    }
+
+    fn open_transcript_sink<'a>(
+        &'a self,
+        public_session_id: &'a str,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<(
+                remote_exec_mux::MuxStream,
+                remote_exec_proto::wire_contract::TranscriptOpenResult,
+            )>,
+            DaemonClientError,
+        >,
+    > {
+        Box::pin(DaemonClient::open_transcript_sink(self, public_session_id))
     }
 
     fn patch_apply<'a>(

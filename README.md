@@ -173,7 +173,8 @@ Common rules:
   `write_stdin`.
 - Rust brokers archive exec output under `[exec_output]` (default 16 MiB per
   session, 64 entries, 1 GiB total, 24 h TTL). The transcript lives on the
-  broker host when `local` is embedded, and `output_path` is readable there.
+  broker host when `local` is embedded and on the relayed target when `local`
+  names one, so `output_path` always names the filesystem the agent shares.
 - Rust execution hosts keep a bounded per-session output replay window
   (`[exec_replay]`, default 16 MiB per session and 1 GiB total) so output
   produced while no client is attached is not lost. The window is trimmed from
@@ -362,9 +363,11 @@ port forwards require a long-running broker, so prefer `--broker-url` for
 - applies daemon or embedded broker-local `yield_time_ms` policy
 - truncates the returned preview by approximate token budget, where one token is
   about four UTF-8 bytes; the stored transcript keeps the full canonical output
-- archives running output to a transcript on the local endpoint and returns
+- archives running output to a transcript on the `local` endpoint and returns
   `output_path`, `next_offset`, `total_bytes`, `status`, `gap`, and
-  `earliest_offset`; `output_path` is absent when the target cannot stream
+  `earliest_offset`; with `local = "target-x"`, target-x's daemon writes the
+  transcript and `output_path` is a path on target-x; `output_path` is absent
+  when the target cannot stream
 
 `remote_write_stdin`:
 

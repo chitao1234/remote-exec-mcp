@@ -24,11 +24,19 @@ use crate::{
     target::{CachedDaemonInfo, RemoteTargetHandle, TargetHandle},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalEndpoint {
+    None,
+    Embedded,
+    Relay(String),
+}
+
 pub(crate) struct BrokerStateInit {
     pub(crate) enable_transfer_compression: bool,
     pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
+    pub(crate) local_endpoint: LocalEndpoint,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -67,6 +75,7 @@ pub struct BrokerState {
     pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
+    pub(crate) local_endpoint: LocalEndpoint,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
     pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
@@ -154,6 +163,7 @@ impl BrokerState {
             transfer_limits: init.transfer_limits,
             exec_transcripts: init.exec_transcripts,
             connection_rotate_after: init.connection_rotate_after,
+            local_endpoint: init.local_endpoint,
             disable_structured_content: init.disable_structured_content,
             prepend_tool_names: init.prepend_tool_names,
             health_refresh_intervals: init.health_refresh_intervals,
@@ -531,8 +541,22 @@ impl BrokerState {
                 session_command.to_string(),
             )
             .await;
+        let transcript = match &self.local_endpoint {
+            LocalEndpoint::Relay(_) => {
+                let local = self.verified_target("local").await?;
+                crate::exec_transcripts::ViewTranscript::Remote(
+                    crate::transcript_sink::RemoteTranscriptSink::spawn(
+                        local.backend(),
+                        record.session_id.clone(),
+                    ),
+                )
+            }
+            LocalEndpoint::None | LocalEndpoint::Embedded => {
+                crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store())
+            }
+        };
         let view = match transcripts
-            .open_view(&record.session_id, target, session_command)
+            .open_view(&record.session_id, target, session_command, transcript)
             .await
         {
             Ok(view) => view,
@@ -544,7 +568,6 @@ impl BrokerState {
         };
         crate::exec_transcripts::spawn_relay(
             backend,
-            transcripts.clone(),
             view.clone(),
             daemon_session_id.to_string(),
             stream,

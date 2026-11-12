@@ -18,6 +18,7 @@ mod startup;
 mod state;
 mod target;
 mod tools;
+mod transcript_sink;
 
 pub use client::{Connection, RemoteExecClient, ToolResponse};
 pub use config::{BrokerConfig, ValidatedBrokerConfig};

@@ -1391,3 +1391,65 @@ async fn replay_window_gap_is_reported_after_an_outage() {
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("start"), "transcript: {transcript}");
 }
+
+#[tokio::test]
+async fn local_relay_archives_on_the_local_endpoint() {
+    let cluster = support::spawn_mux_cluster_with_extra_config("local = \"builder-a\"\n").await;
+    let local_transcript_dir = cluster.daemon_a.transcript_dir();
+
+    for target in ["local", "builder-b"] {
+        let started = cluster
+            .broker
+            .call_tool(
+                "exec_command",
+                serde_json::json!({
+                    "target": target,
+                    "cmd": "printf relayed; sleep 1",
+                    "yield_time_ms": 250
+                }),
+            )
+            .await;
+        let session_id = started.structured_content["session_id"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!(
+                    "running session on {target}: {:?}",
+                    started.structured_content
+                )
+            })
+            .to_string();
+        let output_path = started.structured_content["output_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("transcript path on {target}"))
+            .to_string();
+        assert!(
+            std::path::Path::new(&output_path).starts_with(&local_transcript_dir),
+            "{target} transcript {output_path} is not under {}",
+            local_transcript_dir.display()
+        );
+
+        let mut last = started;
+        for _ in 0..20 {
+            last = cluster
+                .broker
+                .call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "chars": "",
+                        "yield_time_ms": 500
+                    }),
+                )
+                .await;
+            if last.structured_content["exit_code"].as_i64() == Some(0) {
+                break;
+            }
+        }
+        assert_eq!(
+            last.structured_content["exit_code"], 0,
+            "session on {target} did not finish"
+        );
+        let transcript = std::fs::read_to_string(&output_path).unwrap();
+        assert!(transcript.contains("relayed"), "{target}: {transcript}");
+    }
+}

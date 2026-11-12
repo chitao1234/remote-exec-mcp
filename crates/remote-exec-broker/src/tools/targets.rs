@@ -117,6 +117,7 @@ mod tests {
             enable_transfer_compression: true,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
             exec_transcripts: None,
+            local_endpoint: crate::state::LocalEndpoint::None,
             connection_rotate_after: None,
             disable_structured_content: false,
             prepend_tool_names: true,

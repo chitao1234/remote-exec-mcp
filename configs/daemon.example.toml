@@ -28,6 +28,17 @@ allow_login_shell = true
 #window_bytes = 16777216
 #total_bytes = 1073741824
 
+# Optional. Agent-facing transcript sink used when this daemon is the broker's
+# `local` endpoint. The broker relays pushed session output here and returns
+# this host's file path as `output_path`. Appends are acknowledged only after
+# they are durable. `ttl` accepts seconds or a value like `24h`.
+#[exec_output]
+#dir = "/var/lib/remote-exec/transcripts"
+#per_session_bytes = 16777216
+#max_entries = 64
+#total_bytes = 1073741824
+#ttl = "24h"
+
 # Optional. Defaults to "tls" when the daemon is built with the default `tls`
 # Cargo feature. Set to "http" to serve the Rust daemon over plain HTTP
 # without TLS or client-certificate authentication.
