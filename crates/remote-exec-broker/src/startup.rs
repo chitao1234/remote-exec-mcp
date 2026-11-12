@@ -71,7 +71,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
 
     Ok(BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
-        transfer_limits: config.transfer_limits,
+        transfer_limits: local_transfer_limits(&config),
         exec_transcripts: Some(exec_transcripts),
         local_endpoint: match &config.local {
             None => crate::state::LocalEndpoint::None,
@@ -115,11 +115,7 @@ async fn insert_local_target(
     config: &config::BrokerConfig,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
-    let Some(local_config) = &config.local else {
-        return Ok(());
-    };
-
-    if let config::LocalConfig::Remote(target_name) = local_config {
+    if let Some(config::LocalConfig::Remote(target_name)) = &config.local {
         let target = targets
             .remove(target_name)
             .with_context(|| format!("local relay target `{target_name}` is not configured"))?;
@@ -132,17 +128,37 @@ async fn insert_local_target(
         return Ok(());
     }
 
-    let config::LocalConfig::Embedded(local_config) = local_config else {
-        unreachable!("remote local config handled above")
+    let (client, exec_capable) = match &config.local {
+        Some(config::LocalConfig::Embedded(local_config)) => (
+            LocalDaemonClient::new(
+                &config.broker_id,
+                local_config,
+                config.host_sandbox.clone(),
+                config.enable_transfer_compression,
+            )?,
+            true,
+        ),
+        Some(config::LocalConfig::Remote(_)) => unreachable!("local relay handled above"),
+        None => (
+            LocalDaemonClient::new_with_capabilities(
+                &config.broker_id,
+                &default_local_target_config(config),
+                config.host_sandbox.clone(),
+                config.enable_transfer_compression,
+                false,
+                false,
+            )?,
+            false,
+        ),
     };
 
-    let client = LocalDaemonClient::new(
-        &config.broker_id,
-        local_config,
-        config.host_sandbox.clone(),
-        config.enable_transfer_compression,
-    )?;
-    let info = client.target_info().await?;
+    let mut info = client.target_info().await?;
+    if !exec_capable {
+        info.capabilities.supports_exec = false;
+        info.capabilities.supports_apply_patch = false;
+        info.capabilities.supports_pty = false;
+        info.supports_image_read = false;
+    }
     log_local_target_enabled(&info);
     targets.insert(
         local::TARGET_NAME.to_string(),
@@ -153,6 +169,32 @@ async fn insert_local_target(
         ),
     );
     Ok(())
+}
+
+fn local_transfer_limits(
+    config: &config::BrokerConfig,
+) -> remote_exec_proto::transfer::TransferLimits {
+    config
+        .local
+        .as_ref()
+        .and_then(config::LocalConfig::embedded)
+        .map(|local| local.transfer_limits)
+        .unwrap_or_default()
+}
+
+fn default_local_target_config(_config: &config::BrokerConfig) -> config::LocalTargetConfig {
+    config::LocalTargetConfig {
+        default_workdir: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        windows_posix_root: None,
+        allow_login_shell: false,
+        pty: remote_exec_host::PtyMode::None,
+        default_shell: None,
+        yield_time: remote_exec_host::YieldTimeConfig::default(),
+        exec_replay: remote_exec_host::ExecReplayConfig::default(),
+        transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+        port_forward_limits: remote_exec_host::HostPortForwardLimits::default(),
+        experimental_apply_patch_target_encoding_autodetect: false,
+    }
 }
 
 async fn insert_remote_targets(
@@ -394,7 +436,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -561,7 +602,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -598,7 +638,7 @@ mod tests {
             .expect("startup should finish after releasing probes")
             .unwrap()
             .unwrap();
-        assert_eq!(state.configured_target_count(), 4);
+        assert_eq!(state.configured_target_count(), 5);
         for snapshot in state.target_status_snapshots().await {
             assert!(snapshot.daemon_info.is_some());
         }
@@ -617,7 +657,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -667,7 +706,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -711,7 +749,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -794,7 +831,6 @@ mod tests {
                 local: None,
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: Default::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -1001,7 +1037,6 @@ mod tests {
                 local: None,
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: Default::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -1155,7 +1190,6 @@ mod tests {
                 local: None,
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: Default::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
@@ -1248,7 +1282,6 @@ mod tests {
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
-                transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),

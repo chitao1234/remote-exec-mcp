@@ -380,8 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_connector_limit_refuses_new_peer_without_evicting_existing_peer() {
-        let tunnel = SideHandle::broker_host()
-            .unwrap()
+        let tunnel = SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap())
             .port_tunnel(PortTunnel::DEFAULT_MAX_QUEUED_BYTES)
             .await
             .unwrap();
@@ -677,7 +676,7 @@ mod tests {
     ) -> ForwardRuntime {
         let initial_epoch = udp_test_epoch(listen_tunnel.clone(), connect_tunnel.clone());
         let listen_session = Arc::new(ListenSessionControl::new_for_test(
-            SideHandle::broker_host().unwrap(),
+            SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
             ForwardId::new("fwd_test"),
             "test-session".to_string(),
             PublicForwardPortProtocol::Udp,
@@ -688,8 +687,8 @@ mod tests {
         ForwardRuntime::new(
             ForwardIdentity::new(
                 ForwardId::new("fwd_test"),
-                SideHandle::broker_host().unwrap(),
-                SideHandle::broker_host().unwrap(),
+                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
+                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
                 PublicForwardPortProtocol::Udp,
                 "127.0.0.1:1".to_string(),
             ),

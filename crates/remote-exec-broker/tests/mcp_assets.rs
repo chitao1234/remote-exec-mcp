@@ -115,40 +115,49 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
         .call_tool("list_targets", serde_json::json!({}))
         .await;
 
+    assert!(result.text_output.contains("- builder-a: healthy"));
+    assert!(result.text_output.contains("- builder-b: maybe unhealthy"));
+    assert!(result.text_output.contains("- local:"));
+    let targets = result.structured_content["targets"].as_array().unwrap();
+    let remote: Vec<_> = targets
+        .iter()
+        .filter(|target| target["name"] != "local")
+        .cloned()
+        .collect();
     assert_eq!(
-        result.text_output,
-        "Configured targets:\n- builder-a: healthy, linux/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=yes, forward_ports=no\n- builder-b: maybe unhealthy (no cached daemon info)"
-    );
-    assert_eq!(
-        result.structured_content,
-        serde_json::json!({
-            "targets": [
-                {
-                    "name": DEFAULT_TEST_TARGET,
-                    "healthy": true,
-                    "health_status": "healthy",
-                    "daemon_info": {
-                        "daemon_version": "0.1.0",
-                        "hostname": "builder-a-host",
-                        "platform": "linux",
-                        "arch": "x86_64",
-                        "supports_exec": true,
-                        "supports_apply_patch": true,
-                        "supports_pty": true,
-                        "supports_port_forward": false,
-                        "transfer_stream_protocol_version": 2,
-                        "file_tool_protocol_version": 1
-                    }
-                },
-                {
-                    "name": "builder-b",
-                    "healthy": false,
-                    "health_status": "maybe_unhealthy",
-                    "daemon_info": null
+        remote,
+        serde_json::json!([
+            {
+                "name": DEFAULT_TEST_TARGET,
+                "healthy": true,
+                "health_status": "healthy",
+                "daemon_info": {
+                    "daemon_version": "0.1.0",
+                    "hostname": "builder-a-host",
+                    "platform": "linux",
+                    "arch": "x86_64",
+                    "supports_exec": true,
+                    "supports_apply_patch": true,
+                    "supports_pty": true,
+                    "supports_port_forward": false,
+                    "transfer_stream_protocol_version": 2,
+                    "file_tool_protocol_version": 1
                 }
-            ]
-        })
+            },
+            {
+                "name": "builder-b",
+                "healthy": false,
+                "health_status": "maybe_unhealthy",
+                "daemon_info": null
+            }
+        ])
+        .as_array()
+        .unwrap()
+        .clone()
     );
+    assert!(targets.iter().any(|target| target["name"] == "local"
+        && target["daemon_info"]["supports_exec"] == serde_json::json!(false)
+        && target["daemon_info"]["supports_apply_patch"] == serde_json::json!(false)));
 }
 
 #[tokio::test]
@@ -159,10 +168,12 @@ async fn list_targets_omits_structured_content_when_broker_disables_it() {
         .call_tool("list_targets", serde_json::json!({}))
         .await;
 
-    assert_eq!(
-        result.text_output,
-        "Configured targets:\n- builder-a: healthy, linux/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=yes, forward_ports=no"
+    assert!(
+        result
+            .text_output
+            .starts_with("Configured targets:\n- builder-a: healthy")
     );
+    assert!(result.text_output.contains("- local:"));
     assert_eq!(result.structured_content, serde_json::Value::Null);
 }
 
@@ -173,10 +184,10 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
         .call_tool("list_targets", serde_json::json!({}))
         .await;
 
-    assert_eq!(
-        result.text_output,
-        "Configured targets:\n- builder-a: healthy, windows/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=no, forward_ports=no"
-    );
+    assert!(result.text_output.contains(
+        "- builder-a: healthy, windows/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=no, forward_ports=no"
+    ));
+    assert!(result.text_output.contains("- local:"));
 }
 
 #[tokio::test]
@@ -565,4 +576,35 @@ async fn view_image_is_advertised_as_read_only() {
             .and_then(|annotations| annotations.read_only_hint),
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_section() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+
+    for (tool, arguments, code) in [
+        (
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "true"}),
+            "exec_disabled",
+        ),
+        (
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": "*** Begin Patch\n*** Add File: x.txt\n+x\n*** End Patch\n"
+            }),
+            "patch_disabled",
+        ),
+        (
+            "view_image",
+            serde_json::json!({"target": "local", "path": "/tmp/missing.png"}),
+            "image_disabled",
+        ),
+    ] {
+        let result = fixture.call_tool_error_result(tool, arguments).await;
+        assert!(result.is_error, "{tool}: {}", result.text_output);
+        assert_eq!(result.structured_content["error"]["kind"], "unsupported");
+        assert_eq!(result.structured_content["error"]["code"], code);
+    }
 }

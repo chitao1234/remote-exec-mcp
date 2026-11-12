@@ -23,7 +23,6 @@ use remote_exec_proto::wire_contract::{
 use tokio::sync::mpsc;
 
 use crate::daemon_link::DaemonLink;
-use crate::local::BrokerHostOrTarget;
 
 use super::TransferPlanRequest;
 
@@ -458,21 +457,19 @@ fn destination_state_name(state: DestinationState) -> &'static str {
 }
 
 async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
-    match BrokerHostOrTarget::from_name(target) {
-        BrokerHostOrTarget::BrokerHost if !state.local_is_remote() => Ok(Endpoint::Local),
-        BrokerHostOrTarget::BrokerHost | BrokerHostOrTarget::Target(_) => {
-            let handle = state.transfer_remote_target(target).await?;
-            let Some(link) = handle.daemon_link() else {
-                return Err(unsupported(
-                    "target does not expose a mux connection for transfer",
-                ));
-            };
-            if !link.supports_transfer() {
-                return Err(unsupported("target does not support streamed transfer"));
-            }
-            Ok(Endpoint::Remote(link))
-        }
+    if target == crate::local::TARGET_NAME && !state.local_is_relay() {
+        return Ok(Endpoint::Local);
     }
+    let handle = state.transfer_remote_target(target).await?;
+    let Some(link) = handle.daemon_link() else {
+        return Err(unsupported(
+            "target does not expose a mux connection for transfer",
+        ));
+    };
+    if !link.supports_transfer() {
+        return Err(unsupported("target does not support streamed transfer"));
+    }
+    Ok(Endpoint::Remote(link))
 }
 
 fn unsupported(message: &str) -> anyhow::Error {

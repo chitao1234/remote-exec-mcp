@@ -36,8 +36,6 @@ pub struct BrokerConfig {
     #[serde(default = "default_enable_transfer_compression")]
     pub enable_transfer_compression: bool,
     #[serde(default)]
-    pub transfer_limits: TransferLimits,
-    #[serde(default)]
     pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
     #[serde(default)]
     pub disable_structured_content: bool,
@@ -572,9 +570,11 @@ impl BrokerConfig {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.broker_id.is_empty(), "broker_id must not be empty");
         self.mcp.validate()?;
-        self.transfer_limits.validate()?;
         self.exec_output.validate()?;
         self.port_forward_limits.validate()?;
+        if let Some(LocalConfig::Embedded(local)) = &self.local {
+            local.transfer_limits.validate()?;
+        }
         self.tools.validate()?;
         self.health_refresh.validate()?;
         if let Some(reverse) = &self.reverse {

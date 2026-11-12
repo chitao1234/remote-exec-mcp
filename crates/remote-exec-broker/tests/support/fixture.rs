@@ -80,6 +80,22 @@ impl BrokerFixture {
         self.raw_call_tool(name, arguments).await
     }
 
+    pub async fn call_tool_error_result(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult {
+        let result = self.raw_call_tool(name, arguments).await;
+        assert!(
+            result.is_error,
+            "expected tool error, text={}, structured={}, raw={}",
+            result.text_output,
+            result.structured_content,
+            serde_json::Value::Array(result.raw_content.clone())
+        );
+        result
+    }
+
     pub async fn call_tool_error(&self, name: &str, arguments: serde_json::Value) -> String {
         let result = self.raw_call_tool(name, arguments).await;
         assert!(

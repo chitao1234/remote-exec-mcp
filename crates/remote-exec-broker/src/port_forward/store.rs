@@ -1522,7 +1522,7 @@ mod tests {
                 },
             ),
             Arc::new(ListenSessionControl::new_for_test(
-                SideHandle::broker_host().unwrap(),
+                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
                 ForwardId::new(forward_id),
                 format!("session-{forward_id}"),
                 ForwardPortProtocol::Tcp,
@@ -1576,7 +1576,7 @@ mod tests {
                 },
             ),
             Arc::new(ListenSessionControl::new_for_test(
-                SideHandle::broker_host().unwrap(),
+                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
                 ForwardId::new(forward_id),
                 format!("session-{forward_id}"),
                 ForwardPortProtocol::Tcp,

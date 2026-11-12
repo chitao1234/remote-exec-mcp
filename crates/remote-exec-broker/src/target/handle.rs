@@ -22,6 +22,7 @@ pub struct CachedDaemonInfo {
     pub identity: DaemonIdentity,
     pub capabilities: TargetCapabilities,
     pub supports_transfer_compression: bool,
+    pub supports_image_read: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +257,7 @@ impl TargetHandle {
             identity: info.identity.clone(),
             capabilities: info.capabilities.clone(),
             supports_transfer_compression: info.supports_transfer_compression,
+            supports_image_read: info.supports_image_read,
         }
     }
 

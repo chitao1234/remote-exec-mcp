@@ -272,6 +272,11 @@ wire = "image_decode_failed"
 kind = "invalid_input"
 
 [[error]]
+variant = "ImageDisabled"
+wire = "image_disabled"
+kind = "unsupported"
+
+[[error]]
 variant = "TransferPathNotAbsolute"
 wire = "transfer_path_not_absolute"
 kind = "invalid_input"

@@ -18,7 +18,6 @@ use remote_exec_proto::transfer::TransferLimits;
 
 use crate::{
     daemon_client::DaemonClientError,
-    local::{self, BrokerHostOrTarget},
     port_forward,
     session_store::{SessionRecord, SessionStore},
     target::{CachedDaemonInfo, RemoteTargetHandle, TargetHandle},
@@ -469,10 +468,13 @@ impl BrokerState {
     ) -> anyhow::Result<ExecResponse> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
-        anyhow::ensure!(
-            info.capabilities.supports_exec,
-            "target `{name}` does not support command execution"
-        );
+        if !info.capabilities.supports_exec {
+            return Err(Error::new(
+                RpcErrorCode::ExecDisabled,
+                format!("target `{name}` does not support command execution"),
+            )
+            .into());
+        }
         self.normalize_target_result(name, target.exec_start(req).await)
     }
 
@@ -483,10 +485,13 @@ impl BrokerState {
     ) -> anyhow::Result<PatchApplyResponse> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
-        anyhow::ensure!(
-            info.capabilities.supports_apply_patch,
-            "target `{name}` does not support apply_patch"
-        );
+        if !info.capabilities.supports_apply_patch {
+            return Err(Error::new(
+                RpcErrorCode::PatchDisabled,
+                format!("target `{name}` does not support apply_patch"),
+            )
+            .into());
+        }
         self.normalize_target_result(name, target.patch_apply(req).await)
     }
 
@@ -496,6 +501,14 @@ impl BrokerState {
         req: &ImageReadRequest,
     ) -> anyhow::Result<ImageReadResponse> {
         let target = self.verified_target(name).await?;
+        let info = target.cached_daemon_info_after_verification(name).await?;
+        if !info.supports_image_read {
+            return Err(Error::new(
+                RpcErrorCode::ImageDisabled,
+                format!("target `{name}` does not support image reads"),
+            )
+            .into());
+        }
         self.normalize_target_result(name, target.image_read(req).await)
     }
 
@@ -507,10 +520,13 @@ impl BrokerState {
     ) -> anyhow::Result<Option<crate::exec_stream::ExecStream>> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
-        anyhow::ensure!(
-            info.capabilities.supports_exec,
-            "target `{name}` does not support command execution"
-        );
+        if !info.capabilities.supports_exec {
+            return Err(Error::new(
+                RpcErrorCode::ExecDisabled,
+                format!("target `{name}` does not support command execution"),
+            )
+            .into());
+        }
         let attach = remote_exec_proto::wire_contract::ExecAttach {
             daemon_session_id: daemon_session_id.to_string(),
             from_offset: 0,
@@ -643,11 +659,16 @@ impl BrokerState {
         let info = target
             .cached_daemon_info_after_verification(&record.target)
             .await?;
-        anyhow::ensure!(
-            info.capabilities.supports_exec,
-            "target `{}` does not support command execution",
-            record.target
-        );
+        if !info.capabilities.supports_exec {
+            return Err(Error::new(
+                RpcErrorCode::ExecDisabled,
+                format!(
+                    "target `{}` does not support command execution",
+                    record.target
+                ),
+            )
+            .into());
+        }
         let request = ExecWriteRequest {
             daemon_session_id: record.daemon_session_id.clone(),
             chars,
@@ -766,26 +787,14 @@ impl BrokerState {
             .with_context(|| format!("target `{name}` is not a remote target"))
     }
 
-    pub(crate) fn configured_local_target_enabled(&self) -> bool {
-        self.targets.contains_key(local::TARGET_NAME)
-    }
-
-    pub(crate) fn local_is_remote(&self) -> bool {
-        self.targets
-            .get(local::TARGET_NAME)
-            .is_some_and(|target| target.as_remote().is_some())
+    pub(crate) fn local_is_relay(&self) -> bool {
+        matches!(self.local_endpoint, LocalEndpoint::Relay(_))
     }
 
     pub(crate) async fn port_forward_side(
         &self,
         name: &str,
     ) -> anyhow::Result<port_forward::SideHandle> {
-        if BrokerHostOrTarget::from_name(name) == BrokerHostOrTarget::BrokerHost
-            && !self.configured_local_target_enabled()
-        {
-            return port_forward::SideHandle::broker_host();
-        }
-
         let handle = self.verified_target(name).await?;
         let info = handle.cached_daemon_info_after_verification(name).await?;
         anyhow::ensure!(

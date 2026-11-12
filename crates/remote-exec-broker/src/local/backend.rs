@@ -21,8 +21,32 @@ impl LocalDaemonClient {
         sandbox: Option<remote_exec_proto::sandbox::FilesystemSandbox>,
         enable_transfer_compression: bool,
     ) -> anyhow::Result<Self> {
-        let host_config =
+        Self::new_with_capabilities(
+            broker_id,
+            config,
+            sandbox,
+            enable_transfer_compression,
+            true,
+            true,
+        )
+    }
+
+    pub fn new_with_capabilities(
+        broker_id: &str,
+        config: &crate::config::LocalTargetConfig,
+        sandbox: Option<remote_exec_proto::sandbox::FilesystemSandbox>,
+        enable_transfer_compression: bool,
+        allow_exec: bool,
+        allow_apply_patch: bool,
+    ) -> anyhow::Result<Self> {
+        let mut host_config =
             config.host_runtime_config(broker_id, sandbox, enable_transfer_compression);
+        host_config.allow_exec = allow_exec;
+        host_config.allow_apply_patch = allow_apply_patch;
+        if !allow_exec {
+            host_config.allow_login_shell = false;
+            host_config.pty = remote_exec_host::PtyMode::None;
+        }
         let state = remote_exec_host::build_runtime_state(host_config)?;
         Ok(Self {
             state: Arc::new(state),

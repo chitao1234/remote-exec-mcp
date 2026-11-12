@@ -442,8 +442,12 @@ mod tests {
                 store,
                 forward_id: reservation.forward_id().clone(),
                 reservation,
-                listen_side: SideHandle::broker_host().unwrap(),
-                connect_side: SideHandle::broker_host().unwrap(),
+                listen_side: SideHandle::Local(
+                    crate::local::port::LocalPortClient::global().unwrap(),
+                ),
+                connect_side: SideHandle::Local(
+                    crate::local::port::LocalPortClient::global().unwrap(),
+                ),
                 listen_endpoint: "127.0.0.1:10000".to_string(),
                 connect_endpoint: "127.0.0.1:10001".to_string(),
                 requested_limits: BrokerPortForwardLimits::default().public_summary(),

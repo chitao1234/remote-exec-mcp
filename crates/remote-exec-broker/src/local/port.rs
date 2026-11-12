@@ -1,3 +1,8 @@
+#![allow(dead_code)]
+
+// Retained for the port-forward bridge tests, which exercise the embedded
+// broker-host side directly.
+
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 

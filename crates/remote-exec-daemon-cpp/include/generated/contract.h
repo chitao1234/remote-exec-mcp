@@ -587,6 +587,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"ImageMissing", "image_missing", ErrorKind::NotFound, false},
     {"ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},
     {"ImageDecodeFailed", "image_decode_failed", ErrorKind::InvalidInput, false},
+    {"ImageDisabled", "image_disabled", ErrorKind::Unsupported, false},
     {"TransferPathNotAbsolute", "transfer_path_not_absolute", ErrorKind::InvalidInput, false},
     {"TransferDestinationExists", "transfer_destination_exists", ErrorKind::Conflict, false},
     {"TransferParentMissing", "transfer_parent_missing", ErrorKind::NotFound, false},

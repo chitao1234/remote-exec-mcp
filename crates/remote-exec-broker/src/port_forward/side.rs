@@ -23,14 +23,11 @@ pub enum SideHandle {
         handle: TargetHandle,
         daemon_instance_id: String,
     },
+    #[allow(dead_code)]
     Local(LocalPortClient),
 }
 
 impl SideHandle {
-    pub fn broker_host() -> anyhow::Result<Self> {
-        Ok(Self::Local(LocalPortClient::global()?))
-    }
-
     pub fn target(name: String, handle: TargetHandle, daemon_instance_id: String) -> Self {
         Self::Target {
             name,

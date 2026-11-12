@@ -552,6 +552,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: false,
     },
     ErrorSpec {
+        variant: "ImageDisabled",
+        wire: "image_disabled",
+        kind: ErrorKind::Unsupported,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "TransferPathNotAbsolute",
         wire: "transfer_path_not_absolute",
         kind: ErrorKind::InvalidInput,

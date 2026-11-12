@@ -121,11 +121,8 @@ expected_daemon_name = "builder-xp"
 #[targets.builder-xp.http_auth]
 #bearer_token = "replace-me"
 
-# Optional broker-host transfer import safety limits for endpoints that use
-# `target = "local"` without relay mode. Remote daemon limits apply in relay mode.
-#[transfer_limits]
-#max_archive_bytes = 536870912
-#max_entry_bytes = 536870912
+# Transfer limits for the local endpoint are configured under
+# `[local.transfer_limits]`. Remote daemon limits apply in relay mode.
 
 # Optional. Agent-facing exec transcripts. Rust brokers archive pushed session
 # output here and return the file path as `output_path`. The store is a bounded

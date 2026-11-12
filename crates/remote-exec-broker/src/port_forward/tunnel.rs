@@ -643,8 +643,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_port_tunnel_binds_tcp_listener() {
-        let tunnel = SideHandle::broker_host()
-            .unwrap()
+        let tunnel = SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap())
             .port_tunnel(PortTunnel::DEFAULT_MAX_QUEUED_BYTES)
             .await
             .unwrap();
