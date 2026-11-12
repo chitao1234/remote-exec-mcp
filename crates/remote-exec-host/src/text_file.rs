@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::fmt;
-use std::path::Path;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
@@ -37,14 +36,6 @@ pub(crate) enum TextFileError {
 }
 
 impl TextFile {
-    pub(crate) async fn read(
-        path: &Path,
-        allow_encoding_autodetect: bool,
-    ) -> Result<Self, TextFileError> {
-        let bytes = tokio::fs::read(path).await.map_err(TextFileError::Io)?;
-        Self::from_bytes(bytes, allow_encoding_autodetect)
-    }
-
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match &self.encoding {
             TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),

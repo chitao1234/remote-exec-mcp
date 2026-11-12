@@ -9,6 +9,7 @@
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "platform/scoped_file.h"
+#include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
 
 namespace {
@@ -32,9 +33,9 @@ ImageFailure internal_image_failure(const std::string& message) {
     return ImageFailure(ImageRpcCode::Internal, message);
 }
 
-std::string read_binary_file_bytes(const std::string& path) {
+std::string read_binary_file_bytes(const PathAuthority& authority, const std::string& path) {
     errno = 0;
-    ScopedFile input(path_utils::open_file(path, "rb"));
+    ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
         const int error_code = errno;
         if (error_code != 0) {
@@ -62,9 +63,9 @@ std::string read_binary_file_bytes(const std::string& path) {
     return bytes;
 }
 
-void require_regular_image_file(const std::string& path) {
+void require_regular_image_file(const PathAuthority& authority, const std::string& path) {
     path_utils::PathMetadata metadata;
-    if (path_utils::path_metadata(path, &metadata)) {
+    if (authority.stat(path, &metadata)) {
         if (!metadata.is_regular_file) {
             throw not_file_image_failure(path);
         }
@@ -101,9 +102,9 @@ std::string image_mime_type(const std::string& path, const std::string& bytes) {
 
 } // namespace
 
-ImageReadResult read_image_original(const std::string& path) {
-    require_regular_image_file(path);
-    const std::string bytes = read_binary_file_bytes(path);
+ImageReadResult read_image_original(const PathAuthority& authority, const std::string& path) {
+    require_regular_image_file(authority, path);
+    const std::string bytes = read_binary_file_bytes(authority, path);
     ImageReadResult result;
     result.mime_type = image_mime_type(path, bytes);
     result.bytes = bytes;

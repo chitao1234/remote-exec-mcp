@@ -1,13 +1,11 @@
 use std::path::{Component, Path, PathBuf};
 
-use crate::AppState;
-
 pub(super) fn resolve_patch_path(
-    state: &std::sync::Arc<AppState>,
+    authority: &crate::path_authority::PathAuthority<'_>,
     cwd: &Path,
     path: &Path,
 ) -> Result<crate::host_path::ResolvedHostPath, crate::error::PatchError> {
-    crate::path_authority::PathAuthority::for_state(state)
+    authority
         .resolve_from(
             cwd,
             &path.as_os_str().to_string_lossy(),

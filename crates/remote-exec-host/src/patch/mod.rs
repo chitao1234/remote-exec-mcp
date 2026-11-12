@@ -6,7 +6,7 @@ mod verify;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode};
 
@@ -155,19 +155,14 @@ async fn add_file(
     path: std::path::PathBuf,
     lines: Vec<String>,
 ) -> Result<String, PatchError> {
-    let resolved_path = verify::resolve_patch_path(state, cwd, &path)?;
+    let authority = PathAuthority::for_state(state);
+    let resolved_path = verify::resolve_patch_path(&authority, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
     let text = ensure_trailing_newline(lines.join("\n"), LF);
-    let content = match tokio::fs::metadata(path).await {
+    let content = match authority.stat(&resolved_path).await {
         Ok(metadata) if metadata.is_file() => {
-            let existing = crate::text_file::TextFile::read(
-                path,
-                state
-                    .config
-                    .experimental_apply_patch_target_encoding_autodetect,
-            )
-            .await?;
+            let existing = read_patch_text(state, &authority, &resolved_path).await?;
             existing.encode(&text)?
         }
         Ok(_) => {
@@ -179,7 +174,6 @@ async fn add_file(
         Err(error) => return Err(error.into()),
     };
 
-    let authority = PathAuthority::for_state(state);
     write_patch_file(&authority, &resolved_path, true, &content).await?;
     Ok(format!("A {summary_path}"))
 }
@@ -189,10 +183,11 @@ async fn delete_file(
     cwd: &Path,
     path: std::path::PathBuf,
 ) -> Result<String, PatchError> {
-    let resolved_path = verify::resolve_patch_path(state, cwd, &path)?;
+    let authority = PathAuthority::for_state(state);
+    let resolved_path = verify::resolve_patch_path(&authority, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
-    tokio::fs::remove_file(path).await?;
+    authority.remove(&resolved_path).await?;
     Ok(format!("D {summary_path}"))
 }
 
@@ -203,15 +198,10 @@ async fn update_file(
     move_to: Option<std::path::PathBuf>,
     hunks: Vec<parser::UpdateChunk>,
 ) -> Result<String, PatchError> {
-    let resolved_source_path = verify::resolve_patch_path(state, cwd, &path)?;
+    let authority = PathAuthority::for_state(state);
+    let resolved_source_path = verify::resolve_patch_path(&authority, cwd, &path)?;
     let source_path = resolved_source_path.path().to_path_buf();
-    let current = crate::text_file::TextFile::read(
-        &source_path,
-        state
-            .config
-            .experimental_apply_patch_target_encoding_autodetect,
-    )
-    .await?;
+    let current = read_patch_text(state, &authority, &resolved_source_path).await?;
     let line_ending = detect_line_ending(&current.text);
     let text = ensure_trailing_newline(
         engine::apply_hunks(&current.text, &hunks, line_ending)?,
@@ -220,7 +210,7 @@ async fn update_file(
     let content = current.encode(&text)?;
 
     let resolved_destination_path = match move_to.as_ref() {
-        Some(destination) => verify::resolve_patch_path(state, cwd, destination)?,
+        Some(destination) => verify::resolve_patch_path(&authority, cwd, destination)?,
         None => resolved_source_path.clone(),
     };
     let destination_path = resolved_destination_path.path().to_path_buf();
@@ -229,16 +219,11 @@ async fn update_file(
     let summary_path = verify::display_relative(cwd, &destination_path);
 
     if !remove_source {
-        let authority = PathAuthority::for_state(state);
         write_patch_file(&authority, &resolved_destination_path, false, &content).await?;
         return Ok(format!("M {summary_path}"));
     }
 
-    let authority = PathAuthority::for_state(state);
     if content == current.encode(&current.text)? {
-        if let Some(parent) = destination_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
         authority
             .rename(&resolved_source_path, &resolved_destination_path)
             .await?;
@@ -246,8 +231,24 @@ async fn update_file(
     }
 
     write_patch_file(&authority, &resolved_destination_path, true, &content).await?;
-    tokio::fs::remove_file(&source_path).await?;
+    authority.remove(&resolved_source_path).await?;
     Ok(format!("M {summary_path}"))
+}
+
+async fn read_patch_text(
+    state: &Arc<AppState>,
+    authority: &PathAuthority<'_>,
+    path: &crate::host_path::ResolvedHostPath,
+) -> Result<crate::text_file::TextFile, PatchError> {
+    let mut file = authority.open_read(path).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    Ok(crate::text_file::TextFile::from_bytes(
+        bytes,
+        state
+            .config
+            .experimental_apply_patch_target_encoding_autodetect,
+    )?)
 }
 
 async fn write_patch_file(

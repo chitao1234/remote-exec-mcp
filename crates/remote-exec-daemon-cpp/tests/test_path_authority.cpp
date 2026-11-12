@@ -64,6 +64,8 @@ int main() {
     TEST_ASSERT(!authority.open_read(source).valid());
     TEST_ASSERT(authority.stat(destination, &metadata));
     TEST_ASSERT(metadata.size == 5U);
+    TEST_ASSERT(authority.remove(destination));
+    TEST_ASSERT(!authority.stat(destination, &metadata));
 
     FilesystemSandbox sandbox;
     sandbox.write.allow.push_back((root / "allowed").string());

@@ -240,9 +240,9 @@ std::string normalize_patch_path(const std::string& raw, const std::string& wind
     return normalize_relative_path(normalized);
 }
 
-bool file_exists(const std::string& path) {
+bool file_exists(const PathAuthority& authority, const std::string& path) {
     path_utils::PathMetadata metadata;
-    return path_utils::path_metadata(path, &metadata);
+    return authority.stat(path, &metadata);
 }
 
 bool paths_equal(const std::string& left, const std::string& right) {
@@ -261,8 +261,8 @@ std::string system_error_detail() {
 #endif
 }
 
-std::string read_text_file(const std::string& path) {
-    ScopedFile input(path_utils::open_file(path, "rb"));
+std::string read_text_file(const PathAuthority& authority, const std::string& path) {
+    ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
         throw std::runtime_error("unable to read " + path + ": " + system_error_detail());
     }
@@ -283,9 +283,12 @@ std::string read_text_file(const std::string& path) {
     return text;
 }
 
-void write_text_file(const std::string& path, const std::string& content) {
-    path_utils::create_parent_directories(path);
-    ScopedFile output(path_utils::open_file(path, "wb"));
+void write_text_file(
+    const PathAuthority& authority,
+    const std::string& path,
+    const std::string& content
+) {
+    ScopedFile output = authority.open_write(path, true);
     if (!output.valid()) {
         throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
     }
@@ -298,8 +301,8 @@ void write_text_file(const std::string& path, const std::string& content) {
     }
 }
 
-void remove_file_required(const std::string& path) {
-    if (!path_utils::remove_path(path)) {
+void remove_file_required(const PathAuthority& authority, const std::string& path) {
+    if (!authority.remove(path)) {
         throw std::runtime_error("unable to remove " + path + ": " + system_error_detail());
     }
 }
@@ -809,12 +812,13 @@ void mark_overlay_parent_directories(PathOverlay* overlay, const std::string& pa
 }
 
 void require_metadata_or_missing(
+    const PathAuthority& authority,
     const std::string& path,
     path_utils::PathMetadata* metadata,
     bool* exists
 ) {
     errno = 0;
-    if (path_utils::path_metadata(path, metadata)) {
+    if (authority.stat(path, metadata)) {
         *exists = true;
         return;
     }
@@ -825,7 +829,11 @@ void require_metadata_or_missing(
     throw std::runtime_error("unable to stat " + path);
 }
 
-void ensure_parent_directories_can_exist(const std::string& path, const PathOverlay& overlay) {
+void ensure_parent_directories_can_exist(
+    const PathAuthority& authority,
+    const std::string& path,
+    const PathOverlay& overlay
+) {
     std::string parent = path_utils::parent_directory(path);
     while (!parent.empty()) {
         const PlannedPathEntry* planned = find_overlay_entry(overlay, parent);
@@ -843,7 +851,7 @@ void ensure_parent_directories_can_exist(const std::string& path, const PathOver
 
         path_utils::PathMetadata metadata;
         bool exists = false;
-        require_metadata_or_missing(parent, &metadata, &exists);
+        require_metadata_or_missing(authority, parent, &metadata, &exists);
         if (exists && !metadata.is_directory) {
             throw std::runtime_error("parent path is not a directory: " + parent);
         }
@@ -851,11 +859,15 @@ void ensure_parent_directories_can_exist(const std::string& path, const PathOver
     }
 }
 
-void ensure_writable_file_target(const std::string& path, const PathOverlay& overlay) {
+void ensure_writable_file_target(
+    const PathAuthority& authority,
+    const std::string& path,
+    const PathOverlay& overlay
+) {
     if (overlay_contains_directory(overlay, path)) {
         throw std::runtime_error("patch target is not a file: " + path);
     }
-    ensure_parent_directories_can_exist(path, overlay);
+    ensure_parent_directories_can_exist(authority, path, overlay);
 
     const PlannedPathEntry* planned = find_overlay_entry(overlay, path);
     if (planned != nullptr) {
@@ -864,13 +876,14 @@ void ensure_writable_file_target(const std::string& path, const PathOverlay& ove
 
     path_utils::PathMetadata metadata;
     bool exists = false;
-    require_metadata_or_missing(path, &metadata, &exists);
+    require_metadata_or_missing(authority, path, &metadata, &exists);
     if (exists && !metadata.is_regular_file) {
         throw std::runtime_error("patch target is not a file: " + path);
     }
 }
 
 PlannedFile require_planned_file(
+    const PathAuthority& authority,
     const std::string& path,
     const PathOverlay& overlay,
     const PatchApplyOptions& options
@@ -889,7 +902,7 @@ PlannedFile require_planned_file(
 
     path_utils::PathMetadata metadata;
     bool exists = false;
-    require_metadata_or_missing(path, &metadata, &exists);
+    require_metadata_or_missing(authority, path, &metadata, &exists);
     if (!exists || !metadata.is_regular_file) {
         throw std::runtime_error("unable to read " + path);
     }
@@ -898,17 +911,21 @@ PlannedFile require_planned_file(
     file.has_encoding = false;
     if (options.allow_encoding_autodetect) {
         try {
-            const TextFile decoded = TextFile::from_bytes(read_text_file(path), true);
+            const TextFile decoded = TextFile::from_bytes(read_text_file(authority, path), true);
             return planned_file_from_text_file(decoded);
         } catch (const TextFileError& error) {
             throw std::runtime_error("unable to read " + path + ": " + error.what());
         }
     }
-    file.text = read_text_file(path);
+    file.text = read_text_file(authority, path);
     return file;
 }
 
-void require_deletable_file_target(const std::string& path, const PathOverlay& overlay) {
+void require_deletable_file_target(
+    const PathAuthority& authority,
+    const std::string& path,
+    const PathOverlay& overlay
+) {
     if (overlay_contains_directory(overlay, path)) {
         throw std::runtime_error("patch target is not a file: " + path);
     }
@@ -923,7 +940,7 @@ void require_deletable_file_target(const std::string& path, const PathOverlay& o
 
     path_utils::PathMetadata metadata;
     bool exists = false;
-    require_metadata_or_missing(path, &metadata, &exists);
+    require_metadata_or_missing(authority, path, &metadata, &exists);
     if (!exists || !metadata.is_regular_file) {
         throw std::runtime_error("unable to read " + path);
     }
@@ -937,7 +954,7 @@ PlannedAction plan_add_action(
     PathOverlay* overlay
 ) {
     const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
-    ensure_writable_file_target(source_path, *overlay);
+    ensure_writable_file_target(authority, source_path, *overlay);
 
     const std::string content = render_added_content(action.lines);
     mark_overlay_parent_directories(overlay, source_path);
@@ -954,11 +971,12 @@ PlannedAction plan_add_action(
     // Overwriting an existing file keeps that file's detected encoding.
     if (options.allow_encoding_autodetect) {
         const PlannedPathEntry* planned_entry = find_overlay_entry(*overlay, source_path);
-        const bool exists =
-            planned_entry != nullptr ? !planned_entry->state.deleted : file_exists(source_path);
+        const bool exists = planned_entry != nullptr ? !planned_entry->state.deleted
+                                                     : file_exists(authority, source_path);
         if (exists) {
             try {
-                const TextFile existing = TextFile::from_bytes(read_text_file(source_path), true);
+                const TextFile existing =
+                    TextFile::from_bytes(read_text_file(authority, source_path), true);
                 planned.has_encoding = true;
                 planned.encoding_source = existing;
                 set_overlay_state(overlay, source_path, planned_file_state_from(existing));
@@ -980,7 +998,7 @@ PlannedAction plan_delete_action(
     PathOverlay* overlay
 ) {
     const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
-    require_deletable_file_target(source_path, *overlay);
+    require_deletable_file_target(authority, source_path, *overlay);
     set_overlay_state(overlay, source_path, planned_deleted_state());
 
     PlannedAction planned;
@@ -1000,14 +1018,14 @@ PlannedAction plan_update_action(
     PathOverlay* overlay
 ) {
     const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
-    const PlannedFile current = require_planned_file(source_path, *overlay, options);
+    const PlannedFile current = require_planned_file(authority, source_path, *overlay, options);
     const std::string destination_path =
         action.move_to.empty() ? source_path
                                : authority.resolve_from(root, action.move_to, SANDBOX_WRITE);
     const bool remove_source =
         !action.move_to.empty() && !paths_equal(source_path, destination_path);
     if (remove_source) {
-        ensure_writable_file_target(destination_path, *overlay);
+        ensure_writable_file_target(authority, destination_path, *overlay);
     }
 
     const std::string content = apply_update_chunks(current.text, action.chunks);
@@ -1061,19 +1079,26 @@ std::vector<PlannedAction> plan_patch_action(
     return planned;
 }
 
-void write_planned_content(const PlannedAction& action, const std::string& path) {
+void write_planned_content(
+    const PathAuthority& authority,
+    const PlannedAction& action,
+    const std::string& path
+) {
     if (!action.has_encoding) {
-        write_text_file(path, action.content);
+        write_text_file(authority, path, action.content);
         return;
     }
     try {
-        write_text_file(path, action.encoding_source.encode(action.content));
+        write_text_file(authority, path, action.encoding_source.encode(action.content));
     } catch (const TextFileError& error) {
         throw std::runtime_error("unable to encode updated text for " + path + ": " + error.what());
     }
 }
 
-std::vector<std::string> execute_planned_actions(const std::vector<PlannedAction>& actions) {
+std::vector<std::string> execute_planned_actions(
+    const PathAuthority& authority,
+    const std::vector<PlannedAction>& actions
+) {
     std::vector<std::string> summary;
     summary.reserve(actions.size());
 
@@ -1081,19 +1106,19 @@ std::vector<std::string> execute_planned_actions(const std::vector<PlannedAction
         const PlannedAction& action = actions[i];
         try {
             if (action.kind == PatchKind::Add) {
-                write_planned_content(action, action.source_path);
+                write_planned_content(authority, action, action.source_path);
                 summary.push_back("A " + action.summary_path);
                 continue;
             }
             if (action.kind == PatchKind::Delete) {
-                remove_file_required(action.source_path);
+                remove_file_required(authority, action.source_path);
                 summary.push_back("D " + action.summary_path);
                 continue;
             }
 
-            write_planned_content(action, action.destination_path);
-            if (action.remove_source && file_exists(action.source_path)) {
-                remove_file_required(action.source_path);
+            write_planned_content(authority, action, action.destination_path);
+            if (action.remove_source && file_exists(authority, action.source_path)) {
+                remove_file_required(authority, action.source_path);
             }
             summary.push_back("M " + action.summary_path);
         } catch (const std::exception& error) {
@@ -1146,7 +1171,8 @@ PatchApplyResult apply_patch_with_options(
         try {
             const std::vector<PlannedAction> planned =
                 plan_patch_action(root, parsed.actions[i], resolved_authority, options);
-            const std::vector<std::string> updated = execute_planned_actions(planned);
+            const std::vector<std::string> updated =
+                execute_planned_actions(resolved_authority, planned);
             summary.insert(summary.end(), updated.begin(), updated.end());
         } catch (const std::exception& error) {
             if (summary.empty()) {

@@ -108,7 +108,14 @@ impl<'a> PathAuthority<'a> {
         from: &ResolvedHostPath,
         to: &ResolvedHostPath,
     ) -> std::io::Result<()> {
+        if let Some(parent) = to.path().parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         tokio::fs::rename(from.path(), to.path()).await
+    }
+
+    pub async fn remove(&self, path: &ResolvedHostPath) -> std::io::Result<()> {
+        tokio::fs::remove_file(path.path()).await
     }
 
     pub async fn stat(&self, path: &ResolvedHostPath) -> std::io::Result<std::fs::Metadata> {
@@ -154,7 +161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_write_read_stat_and_rename_round_trip() {
+    async fn open_write_read_stat_rename_and_remove_round_trip() {
         let workdir = std::env::temp_dir().join(format!(
             "remote-exec-path-authority-{}",
             uuid::Uuid::new_v4()
@@ -184,6 +191,8 @@ mod tests {
         authority.rename(&source, &destination).await.unwrap();
         assert!(authority.open_read(&source).await.is_err());
         assert_eq!(authority.stat(&destination).await.unwrap().len(), 5);
+        authority.remove(&destination).await.unwrap();
+        assert!(authority.stat(&destination).await.is_err());
 
         let _ = std::fs::remove_dir_all(&workdir);
     }

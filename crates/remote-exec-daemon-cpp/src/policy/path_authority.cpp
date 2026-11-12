@@ -41,6 +41,10 @@ bool PathAuthority::rename(const std::string& source, const std::string& destina
     return path_utils::rename_path(source, destination);
 }
 
+bool PathAuthority::remove(const std::string& path) const {
+    return path_utils::remove_path(path);
+}
+
 bool PathAuthority::stat(const std::string& path, path_utils::PathMetadata* metadata) const {
     return path_utils::path_metadata(path, metadata);
 }

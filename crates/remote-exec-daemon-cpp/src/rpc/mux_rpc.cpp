@@ -201,9 +201,10 @@ MuxRpc::Result MuxRpc::file_edit(const remote_exec::wire::FileEditRequest& reque
 MuxRpc::Result MuxRpc::image_read(const remote_exec::wire::ImageReadRequest& request) const {
     try {
         const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
-        const std::string path = resolve_typed_input_path(paths_, workdir, request.path);
-        PathAuthority(paths_).authorize(SANDBOX_READ, path);
-        const ImageReadResult image = read_image_original(path);
+        const PathAuthority authority(paths_);
+        const std::string base = resolve_typed_workdir(paths_, workdir);
+        const std::string path = authority.resolve_from(base, request.path, SANDBOX_READ);
+        const ImageReadResult image = read_image_original(authority, path);
 
         remote_exec::wire::ImageReadResponse response;
         response.image_url =

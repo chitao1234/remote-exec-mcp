@@ -10,8 +10,3 @@ std::string resolve_typed_workdir(
     const PathResolutionContext& context,
     const std::string& raw_workdir
 );
-std::string resolve_typed_input_path(
-    const PathResolutionContext& context,
-    const std::string& raw_workdir,
-    const std::string& raw_path
-);

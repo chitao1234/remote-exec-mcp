@@ -24,6 +24,7 @@ public:
     ScopedFile open_read(const std::string& path) const;
     ScopedFile open_write(const std::string& path, bool create_parent) const;
     bool rename(const std::string& source, const std::string& destination) const;
+    bool remove(const std::string& path) const;
     bool stat(const std::string& path, path_utils::PathMetadata* metadata) const;
 
 private:

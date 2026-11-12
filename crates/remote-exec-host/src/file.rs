@@ -2,7 +2,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
@@ -62,7 +62,8 @@ pub async fn read_file_local(
         )));
     }
 
-    let text = read_text_file_with_max_bytes(&state, path, req.max_bytes).await?;
+    let text =
+        read_text_file_with_max_bytes(&state, &authority, &resolved_path, req.max_bytes).await?;
     let rendered = render_read_output(&text.text, req.offset, req.limit);
     tracing::info!(
         target = %state.config.target,
@@ -102,10 +103,16 @@ pub async fn write_file_local(
     let authority = PathAuthority::for_state(&state);
     let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Write)?;
     let path = resolved_path.path();
-    let target = ensure_writable_file_target(path, req.max_bytes).await?;
-    let content =
-        encode_for_existing_file(&state, path, &req.content, !target.created, req.max_bytes)
-            .await?;
+    let target = ensure_writable_file_target(&authority, &resolved_path, req.max_bytes).await?;
+    let content = encode_for_existing_file(
+        &state,
+        &authority,
+        &resolved_path,
+        &req.content,
+        !target.created,
+        req.max_bytes,
+    )
+    .await?;
     write_all(&authority, &resolved_path, false, &content)
         .await
         .map_err(|err| write_error(path, err))?;
@@ -164,7 +171,8 @@ pub async fn edit_file_local(
     }
     enforce_max_bytes(path, metadata.len(), req.max_bytes)?;
 
-    let text = read_text_file_with_max_bytes(&state, path, req.max_bytes).await?;
+    let text =
+        read_text_file_with_max_bytes(&state, &authority, &resolved_path, req.max_bytes).await?;
     let matches = text.text.match_indices(&req.old_string).count();
     match matches {
         0 => {
@@ -240,10 +248,12 @@ async fn write_all(
 }
 
 async fn ensure_writable_file_target(
-    path: &Path,
+    authority: &PathAuthority<'_>,
+    resolved: &ResolvedHostPath,
     max_bytes: u64,
 ) -> Result<WritableFileTarget, FileError> {
-    match tokio::fs::metadata(path).await {
+    let path = resolved.path();
+    match authority.stat(resolved).await {
         Ok(metadata) if metadata.is_file() => {
             enforce_max_bytes(path, metadata.len(), max_bytes)?;
             Ok(WritableFileTarget { created: false })
@@ -262,7 +272,8 @@ async fn ensure_writable_file_target(
 
 async fn encode_for_existing_file(
     state: &Arc<AppState>,
-    path: &Path,
+    authority: &PathAuthority<'_>,
+    resolved: &ResolvedHostPath,
     content: &str,
     existing: bool,
     max_bytes: u64,
@@ -271,17 +282,24 @@ async fn encode_for_existing_file(
         return Ok(content.as_bytes().to_vec());
     }
 
-    let text = read_text_file_with_max_bytes(state, path, max_bytes).await?;
+    let text = read_text_file_with_max_bytes(state, authority, resolved, max_bytes).await?;
     text.encode(content)
-        .map_err(|err| text_write_encoding_error(path, err))
+        .map_err(|err| text_write_encoding_error(resolved.path(), err))
 }
 
 async fn read_text_file_with_max_bytes(
     state: &Arc<AppState>,
-    path: &Path,
+    authority: &PathAuthority<'_>,
+    resolved: &ResolvedHostPath,
     max_bytes: u64,
 ) -> Result<TextFile, FileError> {
-    let bytes = tokio::fs::read(path)
+    let path = resolved.path();
+    let mut file = authority
+        .open_read(resolved)
+        .await
+        .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .await
         .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
     enforce_max_bytes(path, bytes.len() as u64, max_bytes)?;
