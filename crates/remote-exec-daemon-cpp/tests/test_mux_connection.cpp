@@ -577,8 +577,11 @@ void test_transcript_sink_over_mux() {
 void test_transfer_roundtrip_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-transfer");
     test_fs::create_directories(root);
-    const test_fs::path source = root / "source.txt";
-    test_fs::write_file_bytes(source, "hello");
+    const test_fs::path source = root / "source";
+    test_fs::create_directories(source);
+    test_fs::create_directories(source / "sub");
+    test_fs::write_file_bytes(source / "a.txt", "hello");
+    test_fs::write_file_bytes(source / "sub" / "b.txt", "world");
     const test_fs::path destination = root / "destination";
     test_fs::create_directories(destination);
 
@@ -686,23 +689,18 @@ void test_transfer_roundtrip_over_mux() {
         remote_exec::wire::encode(accept).dump()
     );
 
-    std::string exported;
+    std::vector<std::pair<MessageKind, std::vector<std::uint8_t>>> exported_frames;
     bool export_complete = false;
-    for (int frame_index = 0; frame_index < 20 && !export_complete; ++frame_index) {
+    for (int frame_index = 0; frame_index < 100 && !export_complete; ++frame_index) {
         TEST_ASSERT(read_buffered(client, client_fd, export_stream, &pending, &kind, &body));
-        if (kind == MessageKind::RawData) {
-            exported += bytes_string(body);
-        } else if (kind == MessageKind::TransferComplete) {
+        if (kind == MessageKind::TransferComplete) {
             export_complete = true;
         } else {
-            TEST_ASSERT(
-                kind == MessageKind::RootStart || kind == MessageKind::EntryStart
-                || kind == MessageKind::EntryEnd
-            );
+            exported_frames.push_back(std::make_pair(kind, body));
         }
     }
     TEST_ASSERT(export_complete);
-    TEST_ASSERT(exported == "hello");
+    TEST_ASSERT(!exported_frames.empty());
 
     remote_exec::wire::ImportOpen import_open;
     import_open.transfer_id = "transfer-1";
@@ -713,8 +711,8 @@ void test_transfer_roundtrip_over_mux() {
     import_open.source_endpoint_id = roots.source_endpoint_id;
     import_open.compression = remote_exec::wire::TransferCompression::None;
     remote_exec::wire::Root root_entry;
-    root_entry.name = "source.txt";
-    root_entry.kind = remote_exec::wire::RootKind::File;
+    root_entry.name = "source";
+    root_entry.kind = remote_exec::wire::RootKind::Directory;
     import_open.roots.push_back(root_entry);
 
     std::uint32_t import_stream = 0U;
@@ -730,41 +728,12 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(read_buffered(client, client_fd, import_stream, &pending, &kind, &body));
     TEST_ASSERT(kind == MessageKind::TransferAccept);
 
-    remote_exec::wire::RootStart root_start;
-    root_start.root_index = 0U;
-    root_start.name = "source.txt";
-    send_json(
-        client,
-        client_fd,
-        import_stream,
-        MessageKind::RootStart,
-        remote_exec::wire::encode(root_start).dump()
-    );
-
-    remote_exec::wire::EntryStart entry;
-    entry.root_index = 0U;
-    entry.rel_path = "";
-    entry.kind = remote_exec::wire::EntryKind::File;
-    entry.size = 5U;
-    send_json(
-        client,
-        client_fd,
-        import_stream,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
-    );
-    const std::vector<std::uint8_t> data = string_bytes("hello");
-    const std::vector<std::uint8_t> data_frame =
-        remote_exec::mux::encode_envelope(MessageKind::RawData, data);
-    TEST_ASSERT(client.write_stream(import_stream, data_frame.data(), data_frame.size()));
-    pump(client, client_fd);
-    send_json(
-        client,
-        client_fd,
-        import_stream,
-        MessageKind::EntryEnd,
-        remote_exec::wire::encode(remote_exec::wire::EntryEnd()).dump()
-    );
+    for (std::size_t i = 0; i < exported_frames.size(); ++i) {
+        const std::vector<std::uint8_t> frame =
+            remote_exec::mux::encode_envelope(exported_frames[i].first, exported_frames[i].second);
+        TEST_ASSERT(client.write_stream(import_stream, frame.data(), frame.size()));
+        pump(client, client_fd);
+    }
     send_json(
         client,
         client_fd,
@@ -774,14 +743,15 @@ void test_transfer_roundtrip_over_mux() {
     );
 
     bool import_complete = false;
-    for (int frame_index = 0; frame_index < 20 && !import_complete; ++frame_index) {
+    for (int frame_index = 0; frame_index < 100 && !import_complete; ++frame_index) {
         TEST_ASSERT(read_buffered(client, client_fd, import_stream, &pending, &kind, &body));
         if (kind == MessageKind::TransferComplete) {
             import_complete = true;
         }
     }
     TEST_ASSERT(import_complete);
-    TEST_ASSERT(read_text_file(destination / "source.txt") == "hello");
+    TEST_ASSERT(read_text_file(destination / "source" / "a.txt") == "hello");
+    TEST_ASSERT(read_text_file(destination / "source" / "sub" / "b.txt") == "world");
 
     loop.post([&service, &loop]() {
         service.close_all();

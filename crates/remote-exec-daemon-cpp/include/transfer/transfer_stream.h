@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -10,7 +11,13 @@
 #include "runtime/route_context.h"
 #include "transfer/transfer_types.h"
 
+namespace transfer_glob {
+class Matcher;
+}
+
 namespace transfer_stream {
+
+struct ExportDirectoryFrame;
 
 struct ExportRoot {
     ExportRoot() : path(), name(), kind(remote_exec::wire::RootKind::File) {}
@@ -34,21 +41,6 @@ struct PreparedExport {
     TransferLimitConfig limits;
 };
 
-struct PlannedEntry {
-    PlannedEntry()
-        : path(), rel_path(), kind(remote_exec::wire::EntryKind::File), size(0), has_mode(false),
-          mode(0), symlink_target(), has_symlink_target(false) {}
-
-    std::string path;
-    std::string rel_path;
-    remote_exec::wire::EntryKind kind;
-    std::uint64_t size;
-    bool has_mode;
-    std::uint32_t mode;
-    std::string symlink_target;
-    bool has_symlink_target;
-};
-
 struct PreparedImport {
     PreparedImport()
         : accept(), roots(), root_paths(), overwrite(TransferOverwrite::Merge),
@@ -69,12 +61,6 @@ PreparedExport prepare_export(
     const PathResolutionContext& paths,
     const std::string& source_endpoint_id,
     const remote_exec::wire::ExportOpen& open
-);
-
-std::vector<std::vector<PlannedEntry>> plan_export(
-    const PreparedExport& export_request,
-    const std::vector<std::string>& root_plan,
-    std::vector<TransferWarning>* warnings
 );
 
 struct ExportStep {
@@ -115,14 +101,19 @@ private:
     bool next_entry(ExportStep* step, std::string* error);
 
     std::string error_;
+    PreparedExport export_request_;
     std::vector<std::string> root_plan_;
-    std::vector<std::vector<PlannedEntry>> roots_;
     std::vector<TransferWarning> warnings_;
+    std::unique_ptr<transfer_glob::Matcher> matcher_;
+    std::vector<std::shared_ptr<ExportDirectoryFrame>> dir_stack_;
+    std::set<std::pair<unsigned long long, unsigned long long>> followed_inodes_;
     std::size_t root_index_;
-    std::size_t entry_index_;
     bool root_started_;
+    bool root_entry_emitted_;
+    bool pending_directory_entry_end_;
     bool entry_open_;
     bool entry_is_file_;
+    std::string entry_path_;
     FILE* file_;
     std::uint64_t entry_remaining_;
     std::uint64_t bytes_;
