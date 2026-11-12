@@ -1,9 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::rpc::{
-    DaemonIdentity, ExecPtySize, ExecWarning, FileToolProtocolVersion, TargetCapabilities,
-};
+use crate::rpc::{DaemonIdentity, ExecPtySize, ExecWarning, TargetCapabilities};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -79,8 +77,7 @@ pub struct ListTargetDaemonInfo {
     pub supports_apply_patch: bool,
     pub supports_pty: bool,
     pub supports_port_forward: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_tool_protocol_version: Option<FileToolProtocolVersion>,
+    pub supports_file_tools: bool,
 }
 
 impl ListTargetDaemonInfo {
@@ -94,7 +91,7 @@ impl ListTargetDaemonInfo {
             supports_apply_patch: capabilities.supports_apply_patch,
             supports_pty: capabilities.supports_pty,
             supports_port_forward: capabilities.supports_compatible_port_forward(),
-            file_tool_protocol_version: capabilities.file_tool_protocol_version,
+            supports_file_tools: capabilities.supports_file_tools,
         }
     }
 }

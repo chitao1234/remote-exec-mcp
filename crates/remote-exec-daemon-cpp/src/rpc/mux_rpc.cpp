@@ -110,18 +110,7 @@ MuxRpc::Result MuxRpc::target_info() const {
     info.capabilities.supports_apply_patch = capabilities_.supports_apply_patch;
     info.capabilities.supports_pty = capabilities_.supports_pty;
     info.capabilities.supports_port_forward = capabilities_.supports_port_forward;
-    if (capabilities_.port_forward_protocol_version > 0U) {
-        remote_exec::wire::PortForwardProtocolVersion version;
-        version.value = capabilities_.port_forward_protocol_version;
-        info.capabilities.port_forward_protocol_version.has = true;
-        info.capabilities.port_forward_protocol_version.value = version;
-    }
-    if (capabilities_.file_tool_protocol_version > 0U) {
-        remote_exec::wire::FileToolProtocolVersion version;
-        version.value = capabilities_.file_tool_protocol_version;
-        info.capabilities.file_tool_protocol_version.has = true;
-        info.capabilities.file_tool_protocol_version.value = version;
-    }
+    info.capabilities.supports_file_tools = capabilities_.supports_file_tools;
     info.supports_image_read = capabilities_.supports_image_read;
     info.supports_transfer_compression = capabilities_.supports_transfer_compression;
     Result result;

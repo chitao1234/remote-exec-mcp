@@ -104,12 +104,7 @@ async fn target_info_is_available_over_plain_http() {
     assert!(info.capabilities.supports_apply_patch);
     assert!(info.supports_image_read);
     assert!(info.supports_transfer_compression);
-    assert_eq!(
-        info.capabilities
-            .file_tool_protocol_version
-            .map(|version| version.get()),
-        Some(1)
-    );
+    assert!(info.capabilities.supports_file_tools);
 }
 
 #[tokio::test]

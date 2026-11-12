@@ -262,7 +262,7 @@ async fn remote_file_tools_reject_targets_without_file_capability() {
         )
         .await;
 
-    assert!(err.contains("does not support file tool protocol version 1"));
+    assert!(err.contains("does not support file tools"));
     assert!(fixture.last_file_read_request().await.is_none());
 }
 

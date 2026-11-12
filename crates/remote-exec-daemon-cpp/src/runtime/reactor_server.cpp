@@ -69,7 +69,7 @@ DaemonCapabilities reactor_capabilities(const DaemonConfig& config) {
     capabilities.supports_exec = config.allow_exec;
     capabilities.supports_pty = process_session_supports_pty();
     capabilities.supports_port_forward = true;
-    capabilities.port_forward_protocol_version = server_contract::PORT_TUNNEL_PROTOCOL_VERSION;
+    capabilities.supports_file_tools = true;
     return capabilities;
 }
 

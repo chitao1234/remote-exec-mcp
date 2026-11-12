@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use remote_exec_proto::rpc::{
-    DaemonIdentity, FileToolProtocolVersion, PortForwardProtocolVersion, TargetCapabilities,
-    TargetInfoResponse,
-};
+use remote_exec_proto::rpc::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -216,8 +213,7 @@ pub fn target_info_response(state: &HostRuntimeState, daemon_version: &str) -> T
             supports_apply_patch: state.config.allow_apply_patch,
             supports_pty: state.supports_pty,
             supports_port_forward: true,
-            port_forward_protocol_version: Some(PortForwardProtocolVersion::v4()),
-            file_tool_protocol_version: Some(FileToolProtocolVersion::v1()),
+            supports_file_tools: true,
         },
         supports_image_read: true,
         supports_transfer_compression: state.supports_transfer_compression,

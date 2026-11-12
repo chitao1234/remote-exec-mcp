@@ -496,8 +496,8 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
         .find(|target| target["name"] == CPP_TARGET)
         .expect("C++ daemon target should be listed");
     assert_eq!(
-        target["daemon_info"]["file_tool_protocol_version"], 1,
-        "C++ daemon should advertise file tool protocol version 1"
+        target["daemon_info"]["supports_file_tools"], true,
+        "C++ daemon should advertise file tool support"
     );
 
     let write = fixture

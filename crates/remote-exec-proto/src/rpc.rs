@@ -19,8 +19,7 @@ pub use file::{
 pub use image::{ImageReadRequest, ImageReadResponse};
 pub use patch::{PatchApplyRequest, PatchApplyResponse};
 pub use target::{
-    DaemonIdentity, FileToolProtocolVersion, HealthCheckResponse, HealthStatus,
-    PortForwardProtocolVersion, TargetCapabilities, TargetInfoResponse,
+    DaemonIdentity, HealthCheckResponse, HealthStatus, TargetCapabilities, TargetInfoResponse,
 };
 pub use transfer::{TransferImportResponse, TransferWarning};
 pub use warning::WarningCode;

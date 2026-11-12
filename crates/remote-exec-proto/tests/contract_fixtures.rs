@@ -1,11 +1,8 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
-use remote_exec_proto::{
-    port_tunnel::{
-        FrameType, HEADER_LEN, MAX_DATA_LEN, MAX_META_LEN, PREFACE, TUNNEL_PROTOCOL_VERSION,
-        TUNNEL_PROTOCOL_VERSION_HEADER, UPGRADE_TOKEN,
-    },
-    rpc::PortForwardProtocolVersion,
+use remote_exec_proto::port_tunnel::{
+    FrameType, HEADER_LEN, MAX_DATA_LEN, MAX_META_LEN, PREFACE, TUNNEL_PROTOCOL_VERSION,
+    TUNNEL_PROTOCOL_VERSION_HEADER, UPGRADE_TOKEN,
 };
 use serde::Deserialize;
 
@@ -17,7 +14,6 @@ struct PortTunnelContract {
     max_data_length: usize,
     protocol_version_header: String,
     protocol_version_value: String,
-    protocol_version_number: u32,
     upgrade_token: String,
     frame_types: BTreeMap<String, u8>,
 }
@@ -45,10 +41,6 @@ fn port_tunnel_constants_match_shared_contract_fixture() {
         contract.protocol_version_header
     );
     assert_eq!(TUNNEL_PROTOCOL_VERSION, contract.protocol_version_value);
-    assert_eq!(
-        PortForwardProtocolVersion::v4().get(),
-        contract.protocol_version_number
-    );
     assert_eq!(UPGRADE_TOKEN, contract.upgrade_token);
 }
 

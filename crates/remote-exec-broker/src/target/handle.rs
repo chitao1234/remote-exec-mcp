@@ -640,8 +640,7 @@ mod tests {
     use std::time::Duration;
 
     use remote_exec_proto::rpc::{
-        DaemonIdentity, FileToolProtocolVersion, HealthCheckResponse, HealthStatus,
-        PortForwardProtocolVersion, TargetCapabilities, TargetInfoResponse,
+        DaemonIdentity, HealthCheckResponse, HealthStatus, TargetCapabilities, TargetInfoResponse,
     };
 
     use crate::{daemon_client::DaemonClient, target::TargetBackend};
@@ -870,8 +869,7 @@ mod tests {
                 supports_port_forward: true,
                 supports_exec: true,
                 supports_apply_patch: true,
-                port_forward_protocol_version: Some(PortForwardProtocolVersion::v4()),
-                file_tool_protocol_version: Some(FileToolProtocolVersion::v1()),
+                supports_file_tools: true,
             },
             supports_image_read: true,
             supports_transfer_compression: true,

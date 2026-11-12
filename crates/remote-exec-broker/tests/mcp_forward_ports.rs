@@ -196,32 +196,6 @@ async fn forward_ports_keeps_forward_open_after_stream_connect_error() {
 }
 
 #[tokio::test]
-async fn forward_ports_rejects_targets_without_tunnel_protocol_version() {
-    let fixture = support::spawners::spawn_broker_with_stub_port_forward_version(3).await;
-
-    let error = fixture
-        .call_tool_error(
-            "forward_ports",
-            serde_json::json!({
-                "action": "open",
-                "listen_side": DEFAULT_TEST_TARGET,
-                "connect_side": "local",
-                "forwards": [{
-                    "listen_endpoint": "127.0.0.1:0",
-                    "connect_endpoint": "127.0.0.1:1",
-                    "protocol": "tcp"
-                }]
-            }),
-        )
-        .await;
-
-    assert!(
-        error.contains("does not support port forward protocol version 4"),
-        "unexpected error: {error}"
-    );
-}
-
-#[tokio::test]
 async fn forward_ports_reports_effective_daemon_limits() {
     let fixture =
         support::spawners::spawn_broker_with_local_and_stub_port_forward_version_and_port_forward_limits(

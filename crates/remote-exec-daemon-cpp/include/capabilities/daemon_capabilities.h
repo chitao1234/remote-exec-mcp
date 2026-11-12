@@ -11,10 +11,9 @@ struct DaemonCapabilities {
     bool supports_image_read;
     bool supports_transfer_compression;
     bool supports_port_forward;
-    unsigned int port_forward_protocol_version;
     // Always advertised: the broker decides whether to expose remote_read,
     // remote_write, and remote_edit through its own [tools.file] config.
-    unsigned int file_tool_protocol_version;
+    bool supports_file_tools;
 };
 
 DaemonCapabilities detect_daemon_capabilities(const DaemonConfig& config);

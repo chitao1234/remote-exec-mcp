@@ -88,12 +88,6 @@ Json encode(const HealthCheckResponse& value);
 bool decode(const Json& value, DaemonIdentity* out, std::string* error);
 Json encode(const DaemonIdentity& value);
 
-bool decode(const Json& value, PortForwardProtocolVersion* out, std::string* error);
-Json encode(const PortForwardProtocolVersion& value);
-
-bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error);
-Json encode(const FileToolProtocolVersion& value);
-
 bool decode(const Json& value, TargetCapabilities* out, std::string* error);
 Json encode(const TargetCapabilities& value);
 

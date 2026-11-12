@@ -174,11 +174,11 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(info.capabilities.port_forward_protocol_version, None);
+        assert!(info.capabilities.supports_port_forward);
     }
 
     #[test]
-    fn target_info_parses_protocol_version() {
+    fn target_info_ignores_removed_protocol_version_fields() {
         let info: crate::rpc::TargetInfoResponse = serde_json::from_value(serde_json::json!({
             "target": "daemon",
             "daemon_version": "0.1.0",
@@ -192,16 +192,13 @@ mod tests {
             "supports_port_forward": true,
             "supports_image_read": true,
             "supports_transfer_compression": false,
-            "port_forward_protocol_version": 4
+            "port_forward_protocol_version": 4,
+            "file_tool_protocol_version": 1
         }))
         .unwrap();
 
-        assert_eq!(
-            info.capabilities
-                .port_forward_protocol_version
-                .map(crate::rpc::PortForwardProtocolVersion::get),
-            Some(4)
-        );
+        assert!(info.capabilities.supports_port_forward);
+        assert!(!info.capabilities.supports_file_tools);
     }
 
     #[test]

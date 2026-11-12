@@ -221,21 +221,12 @@ struct DaemonIdentity {
     std::string arch{};
 };
 
-struct PortForwardProtocolVersion {
-    std::uint32_t value{};
-};
-
-struct FileToolProtocolVersion {
-    std::uint32_t value{};
-};
-
 struct TargetCapabilities {
     bool supports_exec{};
     bool supports_apply_patch{};
     bool supports_pty{};
     bool supports_port_forward{};
-    Optional<PortForwardProtocolVersion> port_forward_protocol_version{};
-    Optional<FileToolProtocolVersion> file_tool_protocol_version{};
+    bool supports_file_tools{};
 };
 
 struct TargetInfoResponse {

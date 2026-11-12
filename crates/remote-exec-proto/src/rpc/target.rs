@@ -1,9 +1,5 @@
-use std::num::NonZeroU32;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-pub const MIN_PORT_FORWARD_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,18 +28,13 @@ pub struct TargetCapabilities {
     pub supports_apply_patch: bool,
     pub supports_pty: bool,
     pub supports_port_forward: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port_forward_protocol_version: Option<PortForwardProtocolVersion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_tool_protocol_version: Option<FileToolProtocolVersion>,
+    #[serde(default)]
+    pub supports_file_tools: bool,
 }
 
 impl TargetCapabilities {
     pub fn supports_compatible_port_forward(&self) -> bool {
         self.supports_port_forward
-            && self
-                .port_forward_protocol_version
-                .is_some_and(|version| version.get() >= MIN_PORT_FORWARD_PROTOCOL_VERSION)
     }
 }
 
@@ -60,74 +51,23 @@ pub struct TargetInfoResponse {
     pub supports_transfer_compression: bool,
 }
 
-#[derive(
-    Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
-)]
-#[serde(transparent)]
-pub struct PortForwardProtocolVersion(NonZeroU32);
-
-impl PortForwardProtocolVersion {
-    pub fn v4() -> Self {
-        Self(NonZeroU32::new(MIN_PORT_FORWARD_PROTOCOL_VERSION).expect("v4 is nonzero"))
-    }
-
-    pub fn new(value: NonZeroU32) -> Self {
-        Self(value)
-    }
-
-    pub fn get(self) -> u32 {
-        self.0.get()
-    }
-}
-
-#[derive(
-    Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
-)]
-#[serde(transparent)]
-pub struct FileToolProtocolVersion(NonZeroU32);
-
-impl FileToolProtocolVersion {
-    pub fn v1() -> Self {
-        Self(NonZeroU32::new(1).expect("v1 is nonzero"))
-    }
-
-    pub fn new(value: NonZeroU32) -> Self {
-        Self(value)
-    }
-
-    pub fn get(self) -> u32 {
-        self.0.get()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{FileToolProtocolVersion, PortForwardProtocolVersion, TargetCapabilities};
+    use super::TargetCapabilities;
 
-    fn capabilities(
-        supports_port_forward: bool,
-        port_forward_protocol_version: Option<PortForwardProtocolVersion>,
-    ) -> TargetCapabilities {
+    fn capabilities(supports_port_forward: bool) -> TargetCapabilities {
         TargetCapabilities {
             supports_exec: true,
             supports_apply_patch: true,
             supports_pty: true,
             supports_port_forward,
-            port_forward_protocol_version,
-            file_tool_protocol_version: Some(FileToolProtocolVersion::v1()),
+            supports_file_tools: true,
         }
     }
 
     #[test]
-    fn compatible_port_forward_support_requires_flag_and_protocol_version() {
-        assert!(
-            capabilities(true, Some(PortForwardProtocolVersion::v4()))
-                .supports_compatible_port_forward()
-        );
-        assert!(
-            !capabilities(false, Some(PortForwardProtocolVersion::v4()))
-                .supports_compatible_port_forward()
-        );
-        assert!(!capabilities(true, None).supports_compatible_port_forward());
+    fn compatible_port_forward_support_tracks_the_capability_flag() {
+        assert!(capabilities(true).supports_compatible_port_forward());
+        assert!(!capabilities(false).supports_compatible_port_forward());
     }
 }

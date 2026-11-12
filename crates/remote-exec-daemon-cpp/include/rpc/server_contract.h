@@ -27,8 +27,5 @@ const char* route_path(RouteId id);
 extern const char PORT_TUNNEL_UPGRADE_TOKEN[];
 extern const char PORT_TUNNEL_VERSION_HEADER[];
 extern const char PORT_TUNNEL_VERSION_VALUE[];
-extern const unsigned int PORT_TUNNEL_PROTOCOL_VERSION;
-
-extern const unsigned int FILE_TOOL_PROTOCOL_VERSION;
 
 } // namespace server_contract

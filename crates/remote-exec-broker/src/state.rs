@@ -722,13 +722,9 @@ impl BrokerState {
     async fn file_tool_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
-        let Some(version) = info.capabilities.file_tool_protocol_version else {
-            anyhow::bail!("target `{name}` does not support file tool protocol version 1");
-        };
-        anyhow::ensure!(
-            version.get() >= 1,
-            "target `{name}` does not support file tool protocol version 1"
-        );
+        if !info.capabilities.supports_file_tools {
+            anyhow::bail!("target `{name}` does not support file tools");
+        }
         Ok(target)
     }
 

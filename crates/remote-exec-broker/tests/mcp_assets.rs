@@ -140,7 +140,7 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
                     "supports_apply_patch": true,
                     "supports_pty": true,
                     "supports_port_forward": false,
-                    "file_tool_protocol_version": 1
+                    "supports_file_tools": true
                 }
             },
             {
@@ -190,7 +190,7 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
 }
 
 #[tokio::test]
-async fn list_targets_reports_version_checked_port_forward_support() {
+async fn list_targets_reports_port_forward_support() {
     let fixture = support::spawners::spawn_broker_with_stub_port_forward_version(4).await;
     let result = fixture
         .call_tool("list_targets", serde_json::json!({}))
@@ -201,36 +201,7 @@ async fn list_targets_reports_version_checked_port_forward_support() {
         serde_json::json!(true)
     );
     assert!(
-        result.structured_content["targets"][0]["daemon_info"]
-            .get("port_forward_protocol_version")
-            .is_none()
-    );
-    assert!(
         result.text_output.contains("forward_ports=yes")
-            && !result.text_output.contains("forward_protocol"),
-        "unexpected text: {}",
-        result.text_output
-    );
-}
-
-#[tokio::test]
-async fn list_targets_rejects_port_forward_support_without_v4_protocol() {
-    let fixture = support::spawners::spawn_broker_with_stub_port_forward_version(3).await;
-    let result = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
-
-    assert_eq!(
-        result.structured_content["targets"][0]["daemon_info"]["supports_port_forward"],
-        serde_json::json!(false)
-    );
-    assert!(
-        result.structured_content["targets"][0]["daemon_info"]
-            .get("port_forward_protocol_version")
-            .is_none()
-    );
-    assert!(
-        result.text_output.contains("forward_ports=no")
             && !result.text_output.contains("forward_protocol"),
         "unexpected text: {}",
         result.text_output

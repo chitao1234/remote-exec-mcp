@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::num::NonZeroU32;
 #[cfg(feature = "broker-tls")]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,9 +14,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use futures_util::FutureExt;
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecWarning, ExecWriteRequest, FileToolProtocolVersion, HealthCheckResponse,
-    HealthStatus, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
-    PortForwardProtocolVersion, RpcErrorBody, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
+    DaemonIdentity, ExecWarning, ExecWriteRequest, HealthCheckResponse, HealthStatus,
+    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorBody, RpcErrorCode,
+    TargetCapabilities, TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -75,8 +74,7 @@ pub(crate) struct StubDaemonState {
     target_supports_pty: bool,
     pub(super) target_supports_transfer_compression: bool,
     target_supports_port_forward: bool,
-    target_port_forward_protocol_version: Option<PortForwardProtocolVersion>,
-    target_file_tool_protocol_version: Option<FileToolProtocolVersion>,
+    target_supports_file_tools: bool,
     required_bearer_token: Option<String>,
     pub(super) exec_write_behavior: Arc<Mutex<ExecWriteBehavior>>,
     pub(super) exec_start_behavior: Arc<Mutex<ExecStartBehavior>>,
@@ -126,8 +124,7 @@ pub(super) fn stub_daemon_state(
         target_supports_pty: supports_pty,
         target_supports_transfer_compression: true,
         target_supports_port_forward: false,
-        target_port_forward_protocol_version: None,
-        target_file_tool_protocol_version: Some(FileToolProtocolVersion::v1()),
+        target_supports_file_tools: true,
         required_bearer_token: None,
         exec_write_behavior: Arc::new(Mutex::new(exec_write_behavior)),
         exec_start_behavior: Arc::new(Mutex::new(ExecStartBehavior::Success)),
@@ -175,21 +172,12 @@ pub(super) fn set_transfer_compression_support(state: &mut StubDaemonState, enab
     state.target_supports_transfer_compression = enabled;
 }
 
-pub(super) fn set_port_forward_support(state: &mut StubDaemonState, enabled: bool, version: u32) {
+pub(super) fn set_port_forward_support(state: &mut StubDaemonState, enabled: bool, _version: u32) {
     state.target_supports_port_forward = enabled;
-    state.target_port_forward_protocol_version = if enabled {
-        NonZeroU32::new(version).map(PortForwardProtocolVersion::new)
-    } else {
-        None
-    };
 }
 
 pub(super) fn set_file_tool_support(state: &mut StubDaemonState, enabled: bool) {
-    state.target_file_tool_protocol_version = if enabled {
-        Some(FileToolProtocolVersion::v1())
-    } else {
-        None
-    };
+    state.target_supports_file_tools = enabled;
 }
 
 pub(super) fn set_required_bearer_token(state: &mut StubDaemonState, token: &str) {
@@ -501,8 +489,7 @@ async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoRes
             supports_port_forward: state.target_supports_port_forward,
             supports_exec: true,
             supports_apply_patch: true,
-            port_forward_protocol_version: state.target_port_forward_protocol_version,
-            file_tool_protocol_version: state.target_file_tool_protocol_version,
+            supports_file_tools: state.target_supports_file_tools,
         },
         supports_image_read: true,
         supports_transfer_compression: state.target_supports_transfer_compression,

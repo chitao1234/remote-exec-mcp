@@ -1168,28 +1168,6 @@ Json encode(const DaemonIdentity& value) {
     return out;
 }
 
-bool decode(const Json& value, PortForwardProtocolVersion* out, std::string* error) {
-    if (!decode_u32(value, &out->value, "PortForwardProtocolVersion", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const PortForwardProtocolVersion& value) {
-    return value.value;
-}
-
-bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error) {
-    if (!decode_u32(value, &out->value, "FileToolProtocolVersion", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const FileToolProtocolVersion& value) {
-    return value.value;
-}
-
 bool decode(const Json& value, TargetCapabilities* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TargetCapabilities must be an object", error);
@@ -1241,21 +1219,18 @@ bool decode(const Json& value, TargetCapabilities* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("port_forward_protocol_version");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->port_forward_protocol_version.value, error)) {
+        const auto it = value.find("supports_file_tools");
+        if (it != value.end()) {
+            if (!decode_bool(
+                    *it,
+                    &out->supports_file_tools,
+                    "TargetCapabilities.supports_file_tools",
+                    error
+                )) {
                 return false;
             }
-            out->port_forward_protocol_version.has = true;
-        }
-    }
-    {
-        const auto it = value.find("file_tool_protocol_version");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->file_tool_protocol_version.value, error)) {
-                return false;
-            }
-            out->file_tool_protocol_version.has = true;
+        } else {
+            out->supports_file_tools = {};
         }
     }
     return true;
@@ -1267,12 +1242,7 @@ Json encode(const TargetCapabilities& value) {
     out["supports_apply_patch"] = value.supports_apply_patch;
     out["supports_pty"] = value.supports_pty;
     out["supports_port_forward"] = value.supports_port_forward;
-    if (value.port_forward_protocol_version.has) {
-        out["port_forward_protocol_version"] = encode(value.port_forward_protocol_version.value);
-    }
-    if (value.file_tool_protocol_version.has) {
-        out["file_tool_protocol_version"] = encode(value.file_tool_protocol_version.value);
-    }
+    out["supports_file_tools"] = value.supports_file_tools;
     return out;
 }
 

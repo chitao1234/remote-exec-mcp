@@ -7,6 +7,5 @@ void write_daemon_capabilities(Json* target, const DaemonCapabilities& capabilit
     (*target)["supports_image_read"] = capabilities.supports_image_read;
     (*target)["supports_transfer_compression"] = capabilities.supports_transfer_compression;
     (*target)["supports_port_forward"] = capabilities.supports_port_forward;
-    (*target)["port_forward_protocol_version"] = capabilities.port_forward_protocol_version;
-    (*target)["file_tool_protocol_version"] = capabilities.file_tool_protocol_version;
+    (*target)["supports_file_tools"] = capabilities.supports_file_tools;
 }
