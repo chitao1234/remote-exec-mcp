@@ -17,8 +17,6 @@ use remote_exec_proto::rpc::{
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-#[cfg(feature = "broker-tls")]
-use super::certs::TestCerts;
 use super::test_helpers::DEFAULT_TEST_TARGET;
 
 #[path = "stub_daemon_exec.rs"]
@@ -27,8 +25,6 @@ mod stub_daemon_exec;
 mod stub_daemon_file;
 #[path = "stub_daemon_image.rs"]
 mod stub_daemon_image;
-#[path = "stub_daemon_port_forward.rs"]
-mod stub_daemon_port_forward;
 pub(crate) use stub_daemon_exec::{ExecStartBehavior, ExecWriteBehavior};
 pub(crate) use stub_daemon_exec::{set_exec_start_behavior, set_exec_write_behavior};
 pub(crate) use stub_daemon_file::{
@@ -37,27 +33,6 @@ pub(crate) use stub_daemon_file::{
 };
 pub(crate) use stub_daemon_image::StubImageReadResponse;
 pub(crate) use stub_daemon_image::set_image_read_response;
-use stub_daemon_port_forward::StubPortForwardState;
-#[allow(
-    unused_imports,
-    reason = "Different broker integration tests use different port-forward stub helpers"
-)]
-pub(crate) use stub_daemon_port_forward::{
-    UdpConnectorStats, assert_port_tunnel_relay_preserves_partial_frame_reads,
-    block_connect_tunnel_open_after_first, block_session_ready_after_first, block_session_resume,
-    closed_port_tunnel_transport_count, delay_session_ready_after_first,
-    drop_next_connect_tunnel_opens, drop_tcp_connect_ok_frames, enable_reconnectable_port_tunnel,
-    fail_first_forward_runtime_before_multi_open_finishes, fail_next_port_tunnel_upgrades,
-    fail_next_udp_connector_bind, force_close_connect_port_tunnel_transport,
-    force_close_listen_port_tunnel_transport, force_close_port_tunnel_transport,
-    hang_session_resume, override_tunnel_ready_limits, resume_attempt_count,
-    set_port_tunnel_resume_error, set_session_resume_timeout, tunnel_open_count,
-    udp_connector_stats, wait_for_closed_port_tunnel_transports,
-    wait_for_connect_port_tunnel_transports, wait_for_listen_port_tunnel_transports,
-    wait_for_port_tunnel_transports, wait_for_resume_attempts,
-};
-const STUB_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const STUB_READY_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub(crate) struct StubDaemonState {
@@ -87,7 +62,6 @@ pub(crate) struct StubDaemonState {
     pub(super) file_read_response: Arc<Mutex<StubFileReadResponse>>,
     pub(super) file_write_response: Arc<Mutex<StubFileWriteResponse>>,
     pub(super) file_edit_response: Arc<Mutex<StubFileEditResponse>>,
-    port_forward: StubPortForwardState,
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -157,7 +131,6 @@ pub(super) fn stub_daemon_state(
                 line_count: 1,
             },
         ))),
-        port_forward: StubPortForwardState::new(target),
         background_tasks: Arc::new(Mutex::new(Vec::new())),
     }
 }
@@ -358,58 +331,6 @@ async fn patch_apply(
 
 fn trim_horizontal(value: &str) -> &str {
     value.trim_matches([' ', '\t'])
-}
-
-#[cfg(feature = "broker-tls")]
-async fn wait_until_ready(certs: &TestCerts, addr: std::net::SocketAddr) {
-    let ca = reqwest::Certificate::from_pem(&std::fs::read(&certs.ca_cert).unwrap()).unwrap();
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .tls_certs_only([ca])
-        .danger_accept_invalid_hostnames(true)
-        .identity(
-            reqwest::Identity::from_pem(
-                &[
-                    std::fs::read(&certs.client_cert).unwrap(),
-                    std::fs::read(&certs.client_key).unwrap(),
-                ]
-                .concat(),
-            )
-            .unwrap(),
-        )
-        .build()
-        .unwrap();
-
-    tokio::time::timeout(STUB_READY_TIMEOUT, async {
-        loop {
-            if client
-                .post(format!("https://{addr}/v1/health"))
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            tokio::time::sleep(STUB_READY_POLL).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "TLS stub daemon at https://{addr} did not become ready within {STUB_READY_TIMEOUT:?}"
-        )
-    });
-}
-
-async fn wait_until_ready_http(addr: std::net::SocketAddr) {
-    super::wait_until_ready_http(
-        addr,
-        STUB_READY_TIMEOUT,
-        STUB_READY_POLL,
-        "plain HTTP stub daemon",
-    )
-    .await;
 }
 
 async fn serve_mux_connection(

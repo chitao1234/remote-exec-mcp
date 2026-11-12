@@ -371,38 +371,6 @@ kind = "internal"
 # HTTP endpoint names and paths for the C++ daemon.
 # Exec uses the mux transport.
 
-[[route]]
-name = "health"
-path = "/v1/health"
-
-[[route]]
-name = "target_info"
-path = "/v1/target-info"
-
-[[route]]
-name = "image_read"
-path = "/v1/image/read"
-
-[[route]]
-name = "patch_apply"
-path = "/v1/patch/apply"
-
-[[route]]
-name = "file_read"
-path = "/v1/file/read"
-
-[[route]]
-name = "file_write"
-path = "/v1/file/write"
-
-[[route]]
-name = "file_edit"
-path = "/v1/file/edit"
-
-[[route]]
-name = "port_tunnel"
-path = "/v1/port/tunnel"
-
 [[frame]]
 name = "Error"
 id = 1

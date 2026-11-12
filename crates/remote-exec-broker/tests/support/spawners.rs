@@ -815,16 +815,6 @@ pub async fn spawn_broker_with_local_target_and_extra_config(extra_config: &str)
     .await
 }
 
-async fn wait_until_ready_http(addr: std::net::SocketAddr) {
-    super::wait_until_ready_http(
-        addr,
-        TEST_HTTP_READY_TIMEOUT,
-        TEST_HTTP_READY_POLL,
-        "plain HTTP stub daemon",
-    )
-    .await;
-}
-
 async fn wait_until_ready_mcp_http(url: &str) {
     super::wait_until_ready_mcp_http(
         url,

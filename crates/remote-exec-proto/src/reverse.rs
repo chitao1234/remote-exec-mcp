@@ -8,7 +8,6 @@ pub const MAX_REVERSE_REGISTRATION_BYTES: usize = 16 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum ReverseConnectionProtocol {
     #[default]
-    Http,
     Mux,
 }
 
@@ -20,8 +19,6 @@ pub struct ReverseRegistration {
     pub daemon_instance_id: String,
     #[serde(default)]
     pub protocol: ReverseConnectionProtocol,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bearer_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,24 +29,12 @@ pub struct ReverseRegistrationAck {
 }
 
 impl ReverseRegistration {
-    pub fn new(target: String, daemon_instance_id: String, bearer_token: Option<String>) -> Self {
+    pub fn new(target: String, daemon_instance_id: String) -> Self {
         Self {
             protocol_version: REVERSE_PROTOCOL_VERSION,
             target,
             daemon_instance_id,
-            protocol: ReverseConnectionProtocol::Http,
-            bearer_token,
-        }
-    }
-
-    pub fn new_mux(
-        target: String,
-        daemon_instance_id: String,
-        bearer_token: Option<String>,
-    ) -> Self {
-        Self {
             protocol: ReverseConnectionProtocol::Mux,
-            ..Self::new(target, daemon_instance_id, bearer_token)
         }
     }
 }
@@ -60,11 +45,8 @@ mod tests {
 
     #[test]
     fn registration_round_trips() {
-        let registration = ReverseRegistration::new(
-            "builder-a".to_string(),
-            "instance-a".to_string(),
-            Some("secret".to_string()),
-        );
+        let registration =
+            ReverseRegistration::new("builder-a".to_string(), "instance-a".to_string());
         let encoded = serde_json::to_vec(&registration).unwrap();
         assert_eq!(
             serde_json::from_slice::<ReverseRegistration>(&encoded).unwrap(),

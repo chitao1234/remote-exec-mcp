@@ -131,8 +131,7 @@ ROUTE_SRCS = \
 PORT_FORWARD_SRCS = \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_endpoint.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_error.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_tunnel_frame.cpp
+	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp
 
 MUX_CORE_SRCS = \
 	$(SOURCE_PREFIX)src/mux/yamux.cpp \
@@ -331,10 +330,6 @@ WINDOWS_SANDBOX_TEST_SRCS = \
 	$(SOURCE_PREFIX)tests/test_sandbox.cpp \
 	$(WINDOWS_BASE_SRCS_NO_MAIN) \
 	$(WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR)
-
-HOST_PORT_TUNNEL_FRAME_SRCS = \
-	$(SOURCE_PREFIX)tests/test_port_tunnel_frame.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_tunnel_frame.cpp
 
 HOST_MUX_SRCS = \
 	$(SOURCE_PREFIX)tests/test_yamux.cpp \

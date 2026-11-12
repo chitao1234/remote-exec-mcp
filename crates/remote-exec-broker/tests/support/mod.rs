@@ -156,36 +156,6 @@ pub fn apply_quiet_test_logging(command: &mut tokio::process::Command) {
     command.env("REMOTE_EXEC_LOG", filter);
 }
 
-/// Polls a plain HTTP daemon's `/v1/health` until it responds or `timeout` elapses.
-pub async fn wait_until_ready_http(
-    addr: std::net::SocketAddr,
-    timeout: Duration,
-    poll: Duration,
-    description: &str,
-) {
-    remote_exec_broker::install_crypto_provider().unwrap();
-    let client = reqwest::Client::builder().build().unwrap();
-
-    tokio::time::timeout(timeout, async {
-        loop {
-            if client
-                .post(format!("http://{addr}/v1/health"))
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            tokio::time::sleep(poll).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("{description} at http://{addr} did not become ready within {timeout:?}")
-    });
-}
-
 /// Polls a daemon's yamux listener until a handshake completes or `timeout` elapses.
 pub async fn wait_until_ready_mux(
     addr: std::net::SocketAddr,

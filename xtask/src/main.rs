@@ -23,17 +23,9 @@ struct Contract {
     #[serde(default)]
     error: Vec<ErrorSpec>,
     #[serde(default)]
-    route: Vec<RouteSpec>,
-    #[serde(default)]
     frame: Vec<FrameSpec>,
     #[serde(default)]
     message: Vec<MessageSpec>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RouteSpec {
-    name: String,
-    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,23 +161,6 @@ fn validate(contract: &Contract) -> Result<()> {
         }
         if wires.insert(error.wire.as_str(), ()).is_some() {
             bail!("duplicate error wire value `{}`", error.wire);
-        }
-    }
-
-    let mut route_names = BTreeMap::new();
-    let mut route_paths = BTreeMap::new();
-    for route in &contract.route {
-        if !valid_ident(&route.name) {
-            bail!("invalid route name `{}`", route.name);
-        }
-        if !route.path.starts_with('/') || route.path.len() < 2 {
-            bail!("invalid route path `{}`", route.path);
-        }
-        if route_names.insert(route.name.as_str(), ()).is_some() {
-            bail!("duplicate route name `{}`", route.name);
-        }
-        if route_paths.insert(route.path.as_str(), ()).is_some() {
-            bail!("duplicate route path `{}`", route.path);
         }
     }
 
@@ -489,43 +464,6 @@ fn render_cpp(contract: &Contract) -> String {
     );
     out.push_str(
         "inline const ErrorSpec* error_spec_by_wire(const char* wire) {\n    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {\n        if (std::strcmp(kErrorSpecs[i].wire, wire) == 0) {\n            return &kErrorSpecs[i];\n        }\n    }\n    return nullptr;\n}\n\n",
-    );
-
-    out.push_str("enum class RouteId {\n    Unknown,\n");
-    for route in &contract.route {
-        out.push_str(&format!("    {},\n", pascal(&route.name)));
-    }
-    out.push_str("};\n\n");
-    out.push_str("struct RouteSpec {\n    RouteId id;\n    const char* path;\n};\n\n");
-    out.push_str("constexpr RouteSpec kRouteSpecs[] = {\n");
-    for route in &contract.route {
-        out.push_str(&format!(
-            "    {{RouteId::{}, \"{}\"}},\n",
-            pascal(&route.name),
-            route.path
-        ));
-    }
-    out.push_str("};\n");
-    out.push_str(
-        "constexpr std::size_t kRouteSpecCount = sizeof(kRouteSpecs) / sizeof(kRouteSpecs[0]);\n\n",
-    );
-    out.push_str(
-        "inline RouteId route_id_for_path(const std::string& path) {\n    for (std::size_t i = 0; i < kRouteSpecCount; ++i) {\n        if (path == kRouteSpecs[i].path) {\n            return kRouteSpecs[i].id;\n        }\n    }\n    return RouteId::Unknown;\n}\n\n",
-    );
-    out.push_str(
-        "inline const char* route_path(RouteId id) {\n    for (std::size_t i = 0; i < kRouteSpecCount; ++i) {\n        if (kRouteSpecs[i].id == id) {\n            return kRouteSpecs[i].path;\n        }\n    }\n    return \"\";\n}\n\n",
-    );
-    out.push_str("struct FrameSpec {\n");
-    out.push_str("    const char* name;\n");
-    out.push_str("    std::uint8_t id;\n");
-    out.push_str("};\n\n");
-    out.push_str("constexpr FrameSpec kFrameSpecs[] = {\n");
-    for frame in &contract.frame {
-        out.push_str(&format!("    {{\"{}\", {}}},\n", frame.name, frame.id));
-    }
-    out.push_str("};\n");
-    out.push_str(
-        "constexpr std::size_t kFrameSpecCount = sizeof(kFrameSpecs) / sizeof(kFrameSpecs[0]);\n\n",
     );
 
     out.push_str("}  // namespace contract\n}  // namespace remote_exec\n");

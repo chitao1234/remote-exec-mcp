@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use remote_exec_proto::reverse::{
-    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, ReverseConnectionProtocol,
-    ReverseRegistration, ReverseRegistrationAck,
+    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, ReverseRegistration,
+    ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -118,12 +118,8 @@ async fn register_lane(
     daemon_instance_id: &str,
     reverse: &ReverseConnectionConfig,
 ) -> anyhow::Result<()> {
-    let mut registration = ReverseRegistration::new(
-        daemon_config.target.clone(),
-        daemon_instance_id.to_string(),
-        None,
-    );
-    registration.protocol = ReverseConnectionProtocol::Mux;
+    let registration =
+        ReverseRegistration::new(daemon_config.target.clone(), daemon_instance_id.to_string());
     let payload = serde_json::to_vec(&registration)?;
     anyhow::ensure!(
         payload.len() <= MAX_REVERSE_REGISTRATION_BYTES,
