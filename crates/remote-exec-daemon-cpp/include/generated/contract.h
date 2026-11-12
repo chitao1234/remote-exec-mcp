@@ -16,8 +16,6 @@ constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
 
 namespace limits {
-constexpr std::uint64_t kDefaultTransferMaxArchiveBytes = 536870912ULL;
-constexpr std::uint64_t kDefaultTransferMaxEntryBytes = 536870912ULL;
 constexpr std::uint64_t kDefaultTunnelQueueBytes = 8388608ULL;
 constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxFrameDataBytes = 262144ULL;
@@ -27,8 +25,6 @@ constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
 constexpr std::uint64_t kReplayWindowBytes = 16777216ULL;
 constexpr std::uint64_t kStoreTotalBytes = 1073741824ULL;
 constexpr std::uint64_t kTranscriptPerSessionBytes = 16777216ULL;
-constexpr std::uint64_t kTransferControlFrameMaxBytes = 65536ULL;
-constexpr std::uint64_t kTransferDataFrameMaxBytes = 65536ULL;
 } // namespace limits
 
 enum class MessageKind {
@@ -643,9 +639,6 @@ enum class RouteId {
     FileRead,
     FileWrite,
     FileEdit,
-    TransferExport,
-    TransferPathInfo,
-    TransferImport,
     PortTunnel,
 };
 
@@ -662,9 +655,6 @@ constexpr RouteSpec kRouteSpecs[] = {
     {RouteId::FileRead, "/v1/file/read"},
     {RouteId::FileWrite, "/v1/file/write"},
     {RouteId::FileEdit, "/v1/file/edit"},
-    {RouteId::TransferExport, "/v1/transfer/export"},
-    {RouteId::TransferPathInfo, "/v1/transfer/path-info"},
-    {RouteId::TransferImport, "/v1/transfer/import"},
     {RouteId::PortTunnel, "/v1/port/tunnel"},
 };
 constexpr std::size_t kRouteSpecCount = sizeof(kRouteSpecs) / sizeof(kRouteSpecs[0]);

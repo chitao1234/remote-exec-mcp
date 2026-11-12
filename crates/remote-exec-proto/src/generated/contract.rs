@@ -9,8 +9,6 @@ pub const INSTANCE_ID_BYTES: usize = 16;
 pub const OBJECT_ID_BYTES: usize = 16;
 
 pub mod limits {
-    pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 536870912;
-    pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 536870912;
     pub const DEFAULT_TUNNEL_QUEUE_BYTES: u64 = 8388608;
     pub const MAX_ENVELOPE_BYTES: u64 = 8388608;
     pub const MAX_FRAME_DATA_BYTES: u64 = 262144;
@@ -20,8 +18,6 @@ pub mod limits {
     pub const REPLAY_WINDOW_BYTES: u64 = 16777216;
     pub const STORE_TOTAL_BYTES: u64 = 1073741824;
     pub const TRANSCRIPT_PER_SESSION_BYTES: u64 = 16777216;
-    pub const TRANSFER_CONTROL_FRAME_MAX_BYTES: u64 = 65536;
-    pub const TRANSFER_DATA_FRAME_MAX_BYTES: u64 = 65536;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

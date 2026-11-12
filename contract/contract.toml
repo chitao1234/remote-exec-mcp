@@ -15,11 +15,7 @@ object_id_bytes = 16
 max_frame_meta_bytes = 16384
 max_frame_data_bytes = 262144
 default_tunnel_queue_bytes = 8388608
-transfer_data_frame_max_bytes = 65536
-transfer_control_frame_max_bytes = 65536
 max_reverse_registration_bytes = 16384
-default_transfer_max_archive_bytes = 536870912
-default_transfer_max_entry_bytes = 536870912
 max_preview_tokens = 250000
 replay_window_bytes = 16777216
 transcript_per_session_bytes = 16777216
@@ -402,18 +398,6 @@ path = "/v1/file/write"
 [[route]]
 name = "file_edit"
 path = "/v1/file/edit"
-
-[[route]]
-name = "transfer_export"
-path = "/v1/transfer/export"
-
-[[route]]
-name = "transfer_path_info"
-path = "/v1/transfer/path-info"
-
-[[route]]
-name = "transfer_import"
-path = "/v1/transfer/import"
 
 [[route]]
 name = "port_tunnel"
