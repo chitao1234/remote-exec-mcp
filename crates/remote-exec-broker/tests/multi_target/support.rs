@@ -60,6 +60,23 @@ pub async fn spawn_mux_cluster_with_extra_config(extra_top_level: &str) -> Clust
     }
 }
 
+pub async fn spawn_mux_cluster_with_replay_window(
+    extra_top_level: &str,
+    replay_window_bytes: u64,
+) -> ClusterFixture {
+    let daemon_a =
+        DaemonFixture::spawn_mux_with_replay_window(DEFAULT_TEST_TARGET, replay_window_bytes).await;
+    let daemon_b = DaemonFixture::spawn_mux("builder-b").await;
+    let broker =
+        BrokerFixture::spawn_with_extra_config(&daemon_a, &daemon_b, extra_top_level).await;
+
+    ClusterFixture {
+        broker,
+        daemon_a,
+        daemon_b,
+    }
+}
+
 fn apply_quiet_test_logging(command: &mut tokio::process::Command) {
     shared::apply_quiet_test_logging(command);
 }
@@ -311,6 +328,7 @@ pub struct DaemonFixture {
     backend_addr: std::net::SocketAddr,
     pub workdir: PathBuf,
     mux: bool,
+    replay_window_bytes: Option<u64>,
     proxy: TunnelDropProxy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
@@ -325,7 +343,15 @@ impl DaemonFixture {
         Self::spawn_with_mux(target, true).await
     }
 
+    pub async fn spawn_mux_with_replay_window(target: &str, window_bytes: u64) -> Self {
+        Self::spawn_with_options(target, true, Some(window_bytes)).await
+    }
+
     async fn spawn_with_mux(target: &str, mux: bool) -> Self {
+        Self::spawn_with_options(target, mux, None).await
+    }
+
+    async fn spawn_with_options(target: &str, mux: bool, replay_window_bytes: Option<u64>) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let backend_listener =
             bind_reusable_daemon_test_listener("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -350,6 +376,7 @@ impl DaemonFixture {
             backend_addr,
             workdir,
             mux,
+            replay_window_bytes,
             proxy,
             shutdown: None,
             handle: None,
@@ -361,6 +388,23 @@ impl DaemonFixture {
     pub async fn restart(&mut self) {
         self.stop().await;
         self.start().await;
+    }
+
+    pub fn stop_proxy(&mut self) {
+        self.proxy.stop();
+    }
+
+    pub async fn start_proxy(&mut self) {
+        self.proxy = TunnelDropProxy::spawn_on(
+            self.addr,
+            self.backend_addr,
+            shared::tunnel_drop_proxy::TunnelDropProxyOptions {
+                raw_stream: self.mux,
+                rewrite_plain_requests: !self.mux,
+                panic_context: "multi-target tunnel-drop proxy",
+            },
+        )
+        .await;
     }
 
     pub async fn drop_connections(&self) {
@@ -420,6 +464,9 @@ expected_daemon_name = {expected_daemon_name}
                     .parent()
                     .unwrap_or(&self.workdir)
                     .join("exec-replay"),
+                window_bytes: self
+                    .replay_window_bytes
+                    .unwrap_or(remote_exec_host::config::DEFAULT_EXEC_REPLAY_WINDOW_BYTES),
                 ..Default::default()
             },
             port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
@@ -614,6 +661,7 @@ mod tests {
             backend_addr: "127.0.0.1:9444".parse().unwrap(),
             workdir: PathBuf::from("/tmp/workdir"),
             mux: false,
+            replay_window_bytes: None,
             proxy: TunnelDropProxy {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),

@@ -56,9 +56,17 @@ pub struct TunnelDropProxy {
 
 impl TunnelDropProxy {
     pub async fn spawn(daemon_addr: std::net::SocketAddr, options: TunnelDropProxyOptions) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind tunnel drop proxy");
+        Self::spawn_on("127.0.0.1:0".parse().unwrap(), daemon_addr, options).await
+    }
+
+    /// Spawn on a specific listen address, allowing a stopped proxy to be
+    /// replaced on the same port.
+    pub async fn spawn_on(
+        listen_addr: std::net::SocketAddr,
+        daemon_addr: std::net::SocketAddr,
+        options: TunnelDropProxyOptions,
+    ) -> Self {
+        let listener = bind_reusable(listen_addr);
         let listen_addr = listener.local_addr().expect("read tunnel drop proxy addr");
         let daemon_addr = Arc::new(Mutex::new(daemon_addr));
         let active_port_tunnels = Arc::new(Mutex::new(Vec::new()));
@@ -187,6 +195,17 @@ pub async fn assert_no_background_task_panics(
     for handle in finished {
         handle.await.expect(context);
     }
+}
+
+fn bind_reusable(addr: std::net::SocketAddr) -> TcpListener {
+    let socket = match addr {
+        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+    }
+    .expect("create proxy socket");
+    socket.set_reuseaddr(true).expect("set proxy reuseaddr");
+    socket.bind(addr).expect("bind tunnel drop proxy");
+    socket.listen(1024).expect("listen on tunnel drop proxy")
 }
 
 async fn proxy_connection(

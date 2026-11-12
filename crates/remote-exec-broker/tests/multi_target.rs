@@ -1280,3 +1280,114 @@ async fn rotation_defers_while_a_forward_is_open() {
         1
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_window_gap_is_reported_after_an_outage() {
+    let mut cluster =
+        support::spawn_mux_cluster_with_replay_window("connection_rotate_after_ms = 0\n", 16).await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "printf start; sleep 1; head -c 200 /dev/zero | tr '\\0' 'x'; sleep 0.5",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running remote session")
+        .to_string();
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .expect("transcript path")
+        .to_string();
+
+    // Ensure the pre-outage bytes are archived before the target goes away.
+    let mut pre_outage = started.structured_content["output"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut last = started;
+    for _ in 0..20 {
+        if pre_outage.contains("start") {
+            break;
+        }
+        last = cluster
+            .broker
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "target": DEFAULT_TEST_TARGET,
+                    "chars": "",
+                    "yield_time_ms": 100
+                }),
+            )
+            .await;
+        pre_outage.push_str(
+            last.structured_content["output"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+    }
+    assert!(
+        pre_outage.contains("start"),
+        "pre-outage output was not archived: {pre_outage:?}"
+    );
+
+    cluster.daemon_a.stop_proxy();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    cluster.daemon_a.start_proxy().await;
+
+    let mut saw_gap = false;
+    let mut collected = String::new();
+    let mut saw_exit = false;
+    for _ in 0..60 {
+        last = cluster
+            .broker
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "target": DEFAULT_TEST_TARGET,
+                    "chars": "",
+                    "yield_time_ms": 500
+                }),
+            )
+            .await;
+        if last.structured_content["gap"].as_bool() == Some(true) {
+            saw_gap = true;
+        }
+        if let Some(output) = last.structured_content["output"].as_str() {
+            collected.push_str(output);
+        }
+        if last.structured_content["exit_code"].as_i64() == Some(0) {
+            saw_exit = true;
+            break;
+        }
+    }
+
+    assert!(
+        saw_exit,
+        "session did not finish after reattach; last={:?}",
+        last.structured_content
+    );
+    assert!(
+        saw_gap,
+        "expected a replay gap after the outage; last={:?} collected={collected:?}",
+        last.structured_content
+    );
+    assert!(
+        last.structured_content["earliest_offset"]
+            .as_u64()
+            .is_some_and(|offset| offset > 5),
+        "earliest_offset did not advance: {:?}",
+        last.structured_content
+    );
+    let transcript = std::fs::read_to_string(&output_path).unwrap();
+    assert!(transcript.contains("start"), "transcript: {transcript}");
+}
