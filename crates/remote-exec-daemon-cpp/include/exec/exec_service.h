@@ -98,7 +98,15 @@ private:
     );
     void drain_all();
     void drain_session(const std::shared_ptr<ExecSession>& session);
-    void complete_waiters();
+    std::shared_ptr<ExecWaiter> make_waiter(
+        const std::shared_ptr<ExecSession>& session,
+        unsigned long max_output_tokens,
+        unsigned long yield_ms,
+        const ExecCallback& done
+    );
+    void enqueue_waiter(const std::shared_ptr<ExecWaiter>& waiter);
+    void sync_waiter_output(const std::shared_ptr<ExecWaiter>& waiter);
+    void complete_waiters_for_session(const std::shared_ptr<ExecSession>& session);
     void complete_waiter(const std::shared_ptr<ExecWaiter>& waiter);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);

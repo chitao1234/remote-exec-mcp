@@ -169,27 +169,37 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
           registration_offset(0U), timer(0U), timer_armed(false), finished(false) {}
 
     ~ReverseConn() {
+        // The owning loop may already be mid-destruction. Never call back into
+        // the server from this destructor; finalize() cancels live connections
+        // while the loops are still valid.
         if (finished) {
             return;
         }
         finished = true;
-        if (server != nullptr && server->shutting_down_.load()) {
-            // The loop may already be stopping or being destroyed. Its
-            // callbacks and timers are dropped with the loop; only release
-            // our own sockets here.
-            if (stream) {
-                stream->close();
-            } else if (socket.valid()) {
-                socket.reset();
-            }
-            return;
-        }
-        cancel_timer();
         if (stream) {
-            server->loops_[0]->remove(stream->native_fd());
             stream->close();
         } else if (socket.valid()) {
-            server->loops_[0]->remove(socket.get());
+            socket.reset();
+        }
+    }
+
+    void cancel() {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        cancel_timer();
+        const bool loops_available = server != nullptr && !server->loops_.empty();
+        if (stream) {
+            if (loops_available) {
+                server->loops_[0]->remove(stream->native_fd());
+            }
+            stream->close();
+            stream.reset();
+        } else if (socket.valid()) {
+            if (loops_available) {
+                server->loops_[0]->remove(socket.get());
+            }
             socket.reset();
         }
     }
@@ -390,7 +400,9 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         if (!timer_armed) {
             return;
         }
-        server->loops_[0]->cancel_timer(timer);
+        if (server != nullptr && !server->loops_.empty()) {
+            server->loops_[0]->cancel_timer(timer);
+        }
         timer_armed = false;
     }
 
@@ -409,15 +421,15 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 };
 
 ReactorServer::ReactorServer(const DaemonConfig& config)
-    : config_(config), metadata_(), sandbox_(), loops_(), loop_threads_(), tunnel_loop_(),
-      tunnel_thread_(),
+    : config_(config), metadata_(), sandbox_(), shutting_down_(false), loops_(), loop_threads_(),
+      tunnel_loop_(), tunnel_thread_(),
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
       router_(), mux_(), listener_(), connections_mutex_(), connections_(), shard_connections_(),
       next_shard_(0U), next_connection_id_(1U), bound_port_(0U), listener_paused_(false),
-      shutting_down_(false), finalized_(false), reverse_live_(0UL), reverse_busy_(0UL),
-      reverse_max_(0UL), reverse_connect_in_progress_(false), reverse_next_attempt_ms_(0U),
-      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false),
-      reverse_mux_next_attempt_ms_(0U), next_reverse_id_(1U) {
+      finalized_(false), reverse_live_(0UL), reverse_busy_(0UL), reverse_max_(0UL),
+      reverse_connect_in_progress_(false), reverse_next_attempt_ms_(0U), reverse_mux_active_(false),
+      reverse_mux_connect_in_progress_(false), reverse_mux_next_attempt_ms_(0U),
+      next_reverse_id_(1U) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -766,6 +778,18 @@ void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addr
     conn->registration.push_back(static_cast<char>((payload_size >> 8U) & 0xffU));
     conn->registration.push_back(static_cast<char>(payload_size & 0xffU));
     conn->registration += payload;
+    {
+        BasicLockGuard lock(connections_mutex_);
+        for (std::vector<std::weak_ptr<ReverseConn>>::iterator it = reverse_connections_.begin();
+             it != reverse_connections_.end();) {
+            if (it->expired()) {
+                it = reverse_connections_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        reverse_connections_.push_back(conn);
+    }
     conn->start(addresses[0]);
 }
 
@@ -1042,6 +1066,7 @@ void ReactorServer::finalize() {
         return;
     }
     finalized_ = true;
+    shutting_down_.store(true);
     if (exec_) {
         exec_->cancel_all();
     }
@@ -1053,6 +1078,24 @@ void ReactorServer::finalize() {
     }
     if (pool_) {
         pool_->stop();
+    }
+
+    std::vector<std::shared_ptr<ReverseConn>> reverse_connections;
+    {
+        BasicLockGuard lock(connections_mutex_);
+        for (std::vector<std::weak_ptr<ReverseConn>>::const_iterator it =
+                 reverse_connections_.begin();
+             it != reverse_connections_.end();
+             ++it) {
+            std::shared_ptr<ReverseConn> conn = it->lock();
+            if (conn) {
+                reverse_connections.push_back(conn);
+            }
+        }
+        reverse_connections_.clear();
+    }
+    for (std::size_t i = 0; i < reverse_connections.size(); ++i) {
+        reverse_connections[i]->cancel();
     }
 
     std::vector<std::shared_ptr<HttpConn>> connections;
@@ -1076,4 +1119,7 @@ void ReactorServer::finalize() {
     if (listener_.valid()) {
         listener_.reset();
     }
+    // Destroy callbacks while the server state used by them is still alive.
+    // Every service that owns loop registrations has been stopped above.
+    loops_.clear();
 }

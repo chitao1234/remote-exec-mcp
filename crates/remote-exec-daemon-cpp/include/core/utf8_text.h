@@ -1,0 +1,120 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace utf8_text {
+
+inline std::string replacement() {
+    return "\xEF\xBF\xBD";
+}
+
+inline bool is_continuation_byte(unsigned char ch) {
+    return (ch & 0xC0U) == 0x80U;
+}
+
+// Returns 1 for ASCII, 2-4 for a valid lead byte, and 0 for an invalid lead.
+inline std::size_t sequence_length(unsigned char ch) {
+    if (ch < 0x80U) {
+        return 1U;
+    }
+    if (ch >= 0xC2U && ch <= 0xDFU) {
+        return 2U;
+    }
+    if (ch >= 0xE0U && ch <= 0xEFU) {
+        return 3U;
+    }
+    if (ch >= 0xF0U && ch <= 0xF4U) {
+        return 4U;
+    }
+    return 0U;
+}
+
+inline bool is_valid_sequence_byte(unsigned char lead, std::size_t offset, unsigned char ch) {
+    if (offset > 1U) {
+        return is_continuation_byte(ch);
+    }
+    if (lead == 0xE0U) {
+        return ch >= 0xA0U && ch <= 0xBFU;
+    }
+    if (lead >= 0xE1U && lead <= 0xECU) {
+        return is_continuation_byte(ch);
+    }
+    if (lead == 0xEDU) {
+        return ch >= 0x80U && ch <= 0x9FU;
+    }
+    if (lead >= 0xEEU && lead <= 0xEFU) {
+        return is_continuation_byte(ch);
+    }
+    if (lead == 0xF0U) {
+        return ch >= 0x90U && ch <= 0xBFU;
+    }
+    if (lead >= 0xF1U && lead <= 0xF3U) {
+        return is_continuation_byte(ch);
+    }
+    if (lead == 0xF4U) {
+        return ch >= 0x80U && ch <= 0x8FU;
+    }
+    return is_continuation_byte(ch);
+}
+
+inline unsigned int decode_codepoint(const std::string& utf8) {
+    if (utf8.empty()) {
+        return 0U;
+    }
+    const unsigned char first = static_cast<unsigned char>(utf8[0]);
+    if ((first & 0x80U) == 0U) {
+        return first;
+    }
+    if ((first & 0xE0U) == 0xC0U && utf8.size() >= 2U) {
+        return ((first & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[1]) & 0x3FU);
+    }
+    if ((first & 0xF0U) == 0xE0U && utf8.size() >= 3U) {
+        return ((first & 0x0FU) << 12U) | ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 6U)
+               | (static_cast<unsigned char>(utf8[2]) & 0x3FU);
+    }
+    if ((first & 0xF8U) == 0xF0U && utf8.size() >= 4U) {
+        return ((first & 0x07U) << 18U) | ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 12U)
+               | ((static_cast<unsigned char>(utf8[2]) & 0x3FU) << 6U)
+               | (static_cast<unsigned char>(utf8[3]) & 0x3FU);
+    }
+    return 0U;
+}
+
+inline bool is_combining_codepoint(unsigned int codepoint) {
+    return (codepoint >= 0x0300U && codepoint <= 0x036FU)
+           || (codepoint >= 0x1AB0U && codepoint <= 0x1AFFU)
+           || (codepoint >= 0x1DC0U && codepoint <= 0x1DFFU)
+           || (codepoint >= 0x20D0U && codepoint <= 0x20FFU)
+           || (codepoint >= 0xFE20U && codepoint <= 0xFE2FU);
+}
+
+inline bool is_wide_codepoint(unsigned int codepoint) {
+    if (codepoint >= 0x1100U
+        && (codepoint <= 0x115FU || codepoint == 0x2329U || codepoint == 0x232AU
+            || (codepoint >= 0x2E80U && codepoint <= 0xA4CFU && codepoint != 0x303FU)
+            || (codepoint >= 0xAC00U && codepoint <= 0xD7A3U)
+            || (codepoint >= 0xF900U && codepoint <= 0xFAFFU)
+            || (codepoint >= 0xFE10U && codepoint <= 0xFE19U)
+            || (codepoint >= 0xFE30U && codepoint <= 0xFE6FU)
+            || (codepoint >= 0xFF00U && codepoint <= 0xFF60U)
+            || (codepoint >= 0xFFE0U && codepoint <= 0xFFE6U))) {
+        return true;
+    }
+    return codepoint >= 0x1F300U && codepoint <= 0x1FAFFU;
+}
+
+inline unsigned int display_width(unsigned int codepoint) {
+    if (codepoint == 0U) {
+        return 1U;
+    }
+    if (is_combining_codepoint(codepoint)) {
+        return 0U;
+    }
+    if (is_wide_codepoint(codepoint)) {
+        return 2U;
+    }
+    return 1U;
+}
+
+} // namespace utf8_text

@@ -6,74 +6,11 @@
 #include <string>
 #include <vector>
 
+#include "core/ansi_text.h"
+#include "core/utf8_text.h"
 #include "platform/platform.h"
 
 namespace {
-
-bool is_c0_control(unsigned char byte) {
-    return byte <= 0x1FU || byte == 0x7FU;
-}
-
-unsigned int decode_utf8_codepoint(const std::string& utf8) {
-    if (utf8.empty()) {
-        return 0U;
-    }
-
-    const unsigned char first = static_cast<unsigned char>(utf8[0]);
-    if ((first & 0x80U) == 0U) {
-        return first;
-    }
-    if ((first & 0xE0U) == 0xC0U && utf8.size() >= 2U) {
-        return ((first & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[1]) & 0x3FU);
-    }
-    if ((first & 0xF0U) == 0xE0U && utf8.size() >= 3U) {
-        return ((first & 0x0FU) << 12U) | ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 6U)
-               | (static_cast<unsigned char>(utf8[2]) & 0x3FU);
-    }
-    if ((first & 0xF8U) == 0xF0U && utf8.size() >= 4U) {
-        return ((first & 0x07U) << 18U) | ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 12U)
-               | ((static_cast<unsigned char>(utf8[2]) & 0x3FU) << 6U)
-               | (static_cast<unsigned char>(utf8[3]) & 0x3FU);
-    }
-    return 0U;
-}
-
-bool is_combining_codepoint(unsigned int codepoint) {
-    return (codepoint >= 0x0300U && codepoint <= 0x036FU)
-           || (codepoint >= 0x1AB0U && codepoint <= 0x1AFFU)
-           || (codepoint >= 0x1DC0U && codepoint <= 0x1DFFU)
-           || (codepoint >= 0x20D0U && codepoint <= 0x20FFU)
-           || (codepoint >= 0xFE20U && codepoint <= 0xFE2FU);
-}
-
-bool is_wide_codepoint(unsigned int codepoint) {
-    if (codepoint >= 0x1100U
-        && (codepoint <= 0x115FU || codepoint == 0x2329U || codepoint == 0x232AU
-            || (codepoint >= 0x2E80U && codepoint <= 0xA4CFU && codepoint != 0x303FU)
-            || (codepoint >= 0xAC00U && codepoint <= 0xD7A3U)
-            || (codepoint >= 0xF900U && codepoint <= 0xFAFFU)
-            || (codepoint >= 0xFE10U && codepoint <= 0xFE19U)
-            || (codepoint >= 0xFE30U && codepoint <= 0xFE6FU)
-            || (codepoint >= 0xFF00U && codepoint <= 0xFF60U)
-            || (codepoint >= 0xFFE0U && codepoint <= 0xFFE6U))) {
-        return true;
-    }
-
-    return codepoint >= 0x1F300U && codepoint <= 0x1FAFFU;
-}
-
-unsigned int display_width_for_codepoint(unsigned int codepoint) {
-    if (codepoint == 0U) {
-        return 1U;
-    }
-    if (is_combining_codepoint(codepoint)) {
-        return 0U;
-    }
-    if (is_wide_codepoint(codepoint)) {
-        return 2U;
-    }
-    return 1U;
-}
 
 std::vector<unsigned int> parse_csi_params(const std::string& raw) {
     std::vector<unsigned int> params;
@@ -151,7 +88,7 @@ std::string TerminalOutputFilter::filter_chunk_at(const std::string& chunk, std:
 
     for (std::string::const_iterator it = chunk.begin(); it != chunk.end(); ++it) {
         const unsigned char byte = static_cast<unsigned char>(*it);
-        if (state_ == State::Ground && byte != 0x1BU && !is_c0_control(byte)) {
+        if (state_ == State::Ground && byte != 0x1BU && !ansi_text::is_c0_or_del(byte)) {
             utf8_pending.push_back(static_cast<char>(byte));
             const unsigned char first = static_cast<unsigned char>(utf8_pending[0]);
             const bool complete = (first & 0x80U) == 0U
@@ -159,21 +96,21 @@ std::string TerminalOutputFilter::filter_chunk_at(const std::string& chunk, std:
                                   || (utf8_pending.size() == 3U && (first & 0xF0U) == 0xE0U)
                                   || (utf8_pending.size() == 4U && (first & 0xF8U) == 0xF0U);
             if (complete) {
-                emit_printable_codepoint(decode_utf8_codepoint(utf8_pending), utf8_pending);
+                emit_printable_codepoint(utf8_text::decode_codepoint(utf8_pending), utf8_pending);
                 utf8_pending.clear();
             }
             continue;
         }
 
         if (!utf8_pending.empty()) {
-            emit_printable_codepoint(decode_utf8_codepoint(utf8_pending), utf8_pending);
+            emit_printable_codepoint(utf8_text::decode_codepoint(utf8_pending), utf8_pending);
             utf8_pending.clear();
         }
         process_byte(byte);
     }
 
     if (!utf8_pending.empty()) {
-        emit_printable_codepoint(decode_utf8_codepoint(utf8_pending), utf8_pending);
+        emit_printable_codepoint(utf8_text::decode_codepoint(utf8_pending), utf8_pending);
     }
 
     if (!debounce_enabled_) {
@@ -212,7 +149,7 @@ void TerminalOutputFilter::process_byte(unsigned char byte) {
             state_ = State::Escape;
             return;
         }
-        if (is_c0_control(byte)) {
+        if (ansi_text::is_c0_or_del(byte)) {
             emit_control(byte);
         }
         return;
@@ -226,11 +163,11 @@ void TerminalOutputFilter::process_byte(unsigned char byte) {
             state_ = State::OscString;
             return;
         }
-        if (byte == 'P' || byte == 'X' || byte == '^' || byte == '_') {
+        if (ansi_text::is_string_control(byte)) {
             state_ = State::IgnoreString;
             return;
         }
-        if (byte >= 0x20U && byte <= 0x2FU) {
+        if (ansi_text::is_escape_intermediate(byte)) {
             state_ = State::EscapeIntermediate;
             return;
         }
@@ -253,13 +190,13 @@ void TerminalOutputFilter::process_byte(unsigned char byte) {
             csi_buffer_.clear();
             return;
         }
-        if (byte >= 0x40U && byte <= 0x7EU) {
+        if (ansi_text::is_csi_final(byte)) {
             dispatch_csi(static_cast<char>(byte));
             state_ = State::Ground;
             csi_buffer_.clear();
             return;
         }
-        if ((byte >= 0x30U && byte <= 0x3FU) || byte == ';') {
+        if (ansi_text::is_csi_parameter(byte)) {
             csi_buffer_.push_back(static_cast<char>(byte));
         }
         return;
@@ -273,7 +210,7 @@ void TerminalOutputFilter::process_byte(unsigned char byte) {
         }
         return;
     case State::IgnoreString:
-        if (byte == '\\' || byte == 0x07U) {
+        if (ansi_text::ends_string(byte)) {
             state_ = State::Ground;
         }
         return;
@@ -324,7 +261,7 @@ void TerminalOutputFilter::emit_printable_codepoint(
         emit_explicit_space();
         return;
     }
-    write_cell_text(utf8, display_width_for_codepoint(codepoint), false);
+    write_cell_text(utf8, utf8_text::display_width(codepoint), false);
 }
 
 void TerminalOutputFilter::emit_explicit_space() {

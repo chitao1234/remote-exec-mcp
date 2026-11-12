@@ -77,6 +77,8 @@ private:
     DaemonConfig config_;
     AppMetadata metadata_;
     AppSandboxState sandbox_;
+    // Declared before loops_ so late loop callbacks can still observe shutdown.
+    std::atomic<bool> shutting_down_;
     std::vector<std::unique_ptr<EventLoop>> loops_;
     std::vector<std::thread> loop_threads_;
     std::unique_ptr<EventLoop> tunnel_loop_;
@@ -100,7 +102,6 @@ private:
     std::uint64_t next_connection_id_;
     unsigned short bound_port_;
     bool listener_paused_;
-    std::atomic<bool> shutting_down_;
     bool finalized_;
     std::atomic<unsigned long> reverse_live_;
     std::atomic<unsigned long> reverse_busy_;
@@ -111,4 +112,5 @@ private:
     bool reverse_mux_connect_in_progress_;
     std::uint64_t reverse_mux_next_attempt_ms_;
     std::uint64_t next_reverse_id_;
+    std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
 };

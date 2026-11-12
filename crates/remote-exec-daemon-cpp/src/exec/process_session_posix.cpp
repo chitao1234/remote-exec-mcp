@@ -22,7 +22,6 @@
 #include "exec/posix_child_reaper.h"
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
-#include "exec/terminal_output_filter.h"
 #include "exec/utf8_stream_decode.h"
 #include "platform/basic_mutex.h"
 #include "platform/platform.h"
@@ -532,7 +531,6 @@ private:
     UniqueFd output_read_;
     BasicMutex exit_status_mutex_;
     CanonicalTextFilter canonical_filter_;
-    TerminalOutputFilter terminal_filter_;
     bool reaped_;
     int exit_code_;
 };

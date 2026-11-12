@@ -14,7 +14,8 @@ enum EventInterest {
 
 // Single-owner readiness loop. Descriptor state (add/remove/interest) is only
 // touched by the loop thread; post(), stop(), and timer cancellation are safe
-// from other threads.
+// from other threads. Destructors release all callbacks before loop state is
+// torn down, so captured objects may call remove() or cancel_timer() safely.
 class EventLoop {
 public:
     typedef std::uint64_t TimerId;

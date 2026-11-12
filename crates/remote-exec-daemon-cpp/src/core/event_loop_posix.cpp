@@ -54,12 +54,30 @@ struct EventLoop::Impl {
     int wake_write;
     bool stop_requested;
     std::size_t capacity;
+
+    void detach_callbacks() {
+        // Destroy callbacks while the loop state is still usable. Captured
+        // objects may call remove() or cancel_timer() from their destructors.
+        std::map<SOCKET, Entry> detached_fds;
+        detached_fds.swap(fds);
+        std::deque<std::function<void()>> detached_posted;
+        detached_posted.swap(posted);
+        std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>> detached_timers;
+        detached_timers.swap(timers);
+        detached_fds.clear();
+        detached_posted.clear();
+        detached_timers.clear();
+        // Drop anything posted while those callbacks were being destroyed.
+        std::deque<std::function<void()>> posted_during_detach;
+        posted_during_detach.swap(posted);
+    }
 };
 
 EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
     if (capacity != 0U) {
         impl_->capacity = capacity;
     }
+
     int fds[2];
     if (posix_fd::create_cloexec_pipe(fds) != 0) {
         return;
@@ -74,6 +92,7 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
 }
 
 EventLoop::~EventLoop() {
+    impl_->detach_callbacks();
     if (impl_->wake_read >= 0) {
         posix_fd::close_ignoring_errors(impl_->wake_read);
     }

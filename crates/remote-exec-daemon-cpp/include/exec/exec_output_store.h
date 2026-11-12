@@ -29,6 +29,14 @@ public:
     void trim_to(std::uint64_t through_offset);
     void finish(int exit_code, bool signaled, std::uint64_t wall_time_ms);
 
+    // Keeps bytes from `offset` onward available to a polling reader. While a
+    // floor is set, acknowledgements and window trimming cannot advance the
+    // earliest retained offset past it.
+    void set_retention_floor(std::uint64_t offset);
+    void clear_retention_floor();
+
+    std::uint64_t earliest_offset() const;
+    std::uint64_t total_bytes() const;
     bool finished() const;
 
     struct Snapshot {
@@ -67,4 +75,6 @@ private:
     bool signaled_;
     std::uint64_t wall_time_ms_;
     std::vector<ExecOutputGap> gaps_;
+    bool retention_active_;
+    std::uint64_t retention_floor_;
 };

@@ -124,6 +124,34 @@ void test_event_loop() {
     loop_thread.join();
     close(fds[0]);
     close(fds[1]);
+
+    // EventLoop must release callbacks while its internal state is still
+    // usable. Connection and connection-dispatch destructors call back into
+    // the loop, so destroying callbacks during Impl teardown would be unsafe.
+    int probe_fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, probe_fds) == 0);
+    struct LoopCallbackProbe {
+        LoopCallbackProbe(EventLoop* loop_value, SOCKET fd_value)
+            : loop(loop_value), fd(fd_value) {}
+
+        ~LoopCallbackProbe() {
+            loop->remove(fd);
+            loop->cancel_timer(0U);
+        }
+
+        EventLoop* loop;
+        SOCKET fd;
+    };
+    {
+        EventLoop doomed;
+        TEST_ASSERT(doomed.valid());
+        std::shared_ptr<LoopCallbackProbe> probe(new LoopCallbackProbe(&doomed, probe_fds[0]));
+        TEST_ASSERT(doomed.add(probe_fds[0], IO_READ, [probe](int) {}));
+        doomed.add_timer(platform::monotonic_ms() + 1000U, [probe]() {});
+        doomed.post([probe]() {});
+    }
+    close(probe_fds[0]);
+    close(probe_fds[1]);
 }
 #endif
 

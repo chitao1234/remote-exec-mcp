@@ -20,7 +20,8 @@ std::size_t floor_utf8_boundary(const std::string& text, std::size_t index) {
 
 ExecOutputStore::ExecOutputStore(std::size_t window_bytes)
     : mutex_(), buffer_(), earliest_offset_(0U), total_bytes_(0U), window_bytes_(window_bytes),
-      finished_(false), exit_code_(0), signaled_(false), wall_time_ms_(0U), gaps_() {
+      finished_(false), exit_code_(0), signaled_(false), wall_time_ms_(0U), gaps_(),
+      retention_active_(false), retention_floor_(0U) {
 }
 
 void ExecOutputStore::append(const std::string& text) {
@@ -48,7 +49,13 @@ void ExecOutputStore::trim_to(std::uint64_t through_offset) {
     if (through_offset <= earliest_offset_) {
         return;
     }
-    const std::uint64_t target = std::min(through_offset, total_bytes_);
+    std::uint64_t target = std::min(through_offset, total_bytes_);
+    if (retention_active_) {
+        target = std::min(target, retention_floor_);
+    }
+    if (target <= earliest_offset_) {
+        return;
+    }
     std::size_t drop = static_cast<std::size_t>(target - earliest_offset_);
     drop = std::min(drop, buffer_.size());
     drop = floor_utf8_boundary(buffer_, drop);
@@ -65,6 +72,28 @@ void ExecOutputStore::finish(int exit_code, bool signaled, std::uint64_t wall_ti
     exit_code_ = exit_code;
     signaled_ = signaled;
     wall_time_ms_ = wall_time_ms;
+}
+
+void ExecOutputStore::set_retention_floor(std::uint64_t offset) {
+    BasicLockGuard lock(mutex_);
+    retention_active_ = true;
+    retention_floor_ = std::min(std::max(offset, earliest_offset_), total_bytes_);
+}
+
+void ExecOutputStore::clear_retention_floor() {
+    BasicLockGuard lock(mutex_);
+    retention_active_ = false;
+    retention_floor_ = total_bytes_;
+}
+
+std::uint64_t ExecOutputStore::earliest_offset() const {
+    BasicLockGuard lock(mutex_);
+    return earliest_offset_;
+}
+
+std::uint64_t ExecOutputStore::total_bytes() const {
+    BasicLockGuard lock(mutex_);
+    return total_bytes_;
 }
 
 bool ExecOutputStore::finished() const {

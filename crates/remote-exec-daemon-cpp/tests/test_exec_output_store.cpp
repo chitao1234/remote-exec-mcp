@@ -66,6 +66,20 @@ void test_finish_records_terminal_state() {
     TEST_ASSERT(snapshot.wall_time_ms == 1250U);
 }
 
+void test_retention_floor_blocks_ack_trim() {
+    ExecOutputStore store(1024U);
+    store.append("abcdefgh");
+    store.set_retention_floor(0U);
+    store.trim_to(4U);
+    TEST_ASSERT(store.earliest_offset() == 0U);
+    TEST_ASSERT(store.read(0U, 64U).bytes == "abcdefgh");
+
+    store.clear_retention_floor();
+    store.trim_to(4U);
+    TEST_ASSERT(store.earliest_offset() == 4U);
+    TEST_ASSERT(store.read(0U, 64U).bytes == "efgh");
+}
+
 void test_contiguous_gaps_merge() {
     ExecOutputStore store(4U);
     store.append("aaaa");
@@ -85,5 +99,6 @@ int main() {
     test_utf8_trim_never_splits_a_character();
     test_finish_records_terminal_state();
     test_contiguous_gaps_merge();
+    test_retention_floor_blocks_ack_trim();
     return 0;
 }

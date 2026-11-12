@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "exec/console_output.h"
+#include "exec/terminal_output_filter.h"
 #include "platform/win32_utf8.h"
 
 namespace {

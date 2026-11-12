@@ -228,7 +228,13 @@ int run_server(const DaemonConfig& config) {
         server.request_stop();
     });
 
-    server.run();
+    try {
+        server.run();
+    } catch (...) {
+        wake_shutdown_waiter();
+        shutdown_thread.join();
+        throw;
+    }
     wake_shutdown_waiter();
     shutdown_thread.join();
 

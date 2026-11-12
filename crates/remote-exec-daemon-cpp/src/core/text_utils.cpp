@@ -2,6 +2,7 @@
 #include <cctype>
 #include <string>
 
+#include "core/ansi_text.h"
 #include "core/text_utils.h"
 
 bool is_http_token_char(char ch) {
@@ -159,7 +160,7 @@ void CanonicalTextFilter::push_byte(unsigned char byte, std::string& output) {
         }
         return;
     case State::Csi:
-        if (byte >= 0x40U && byte <= 0x7EU) {
+        if (ansi_text::is_csi_final(byte)) {
             state_ = State::Ground;
         }
         return;

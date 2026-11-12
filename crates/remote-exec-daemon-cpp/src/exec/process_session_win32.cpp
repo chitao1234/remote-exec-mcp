@@ -24,6 +24,7 @@
 #include "exec/console_output.h"
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
+#include "exec/terminal_output_filter.h"
 #include "exec/utf8_stream_decode.h"
 #include "platform/basic_mutex.h"
 #include "platform/deadline.h"

@@ -166,10 +166,10 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 
 struct ExecSession {
     ExecSession()
-        : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false),
-          transcript(EXEC_OUTPUT_LIMIT), output(), output_finished(false), exited(false),
-          exit_code(0), exited_at_ms(0U), eof(false), descendant_cleanup_requested(false),
-          completed(false), retired(false), stdin_open(false), poll_active(false) {}
+        : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false), output(),
+          output_finished(false), poll_offset(0U), exited(false), exit_code(0), exited_at_ms(0U),
+          eof(false), descendant_cleanup_requested(false), completed(false), retired(false),
+          stdin_open(false), poll_active(false) {}
 
     std::string id;
     std::unique_ptr<ProcessSession> process;
@@ -177,9 +177,9 @@ struct ExecSession {
     std::atomic<std::uint64_t> last_touched;
     int output_fd;
     bool output_registered;
-    BoundedTranscript transcript;
     std::shared_ptr<ExecOutputStore> output;
     bool output_finished;
+    std::uint64_t poll_offset;
     std::string decode_carry;
     std::atomic<bool> exited;
     int exit_code;
@@ -196,14 +196,19 @@ struct ExecSession {
 
 struct ExecWaiter {
     ExecWaiter()
-        : deadline_ms(0U), max_output_tokens(0U), output(EXEC_OUTPUT_LIMIT), original_bytes(0U) {}
+        : deadline_ms(0U), max_output_tokens(0U), from_offset(0U), start_offset(0U),
+          output(EXEC_OUTPUT_LIMIT), original_bytes(0U), timer(0U), timer_armed(false) {}
 
     std::shared_ptr<ExecSession> session;
     std::uint64_t deadline_ms;
     unsigned long max_output_tokens;
+    std::uint64_t from_offset;
+    std::uint64_t start_offset;
     BoundedTranscript output;
     std::uint64_t original_bytes;
     std::vector<ExecSessionWarning> warnings;
+    EventLoop::TimerId timer;
+    bool timer_armed;
     ExecCallback done;
 };
 
@@ -289,7 +294,10 @@ void ExecService::retire_finished(const std::string& id) {
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
-        session_loop_->post([this, captured]() { detach_output(captured); });
+        session_loop_->post([this, captured]() {
+            detach_output(captured);
+            complete_waiters_for_session(captured);
+        });
     }
 }
 
@@ -525,6 +533,43 @@ void ExecService::release_poll_slot(const std::shared_ptr<ExecSession>& session)
     session->poll_cond.broadcast();
 }
 
+std::shared_ptr<ExecWaiter> ExecService::make_waiter(
+    const std::shared_ptr<ExecSession>& session,
+    unsigned long max_output_tokens,
+    unsigned long yield_ms,
+    const ExecCallback& done
+) {
+    std::shared_ptr<ExecWaiter> waiter(new ExecWaiter());
+    waiter->session = session;
+    waiter->deadline_ms = platform::monotonic_ms() + static_cast<std::uint64_t>(yield_ms);
+    waiter->max_output_tokens = max_output_tokens;
+    waiter->start_offset = session->poll_offset;
+    waiter->from_offset = waiter->start_offset;
+    waiter->done = done;
+    return waiter;
+}
+
+void ExecService::enqueue_waiter(const std::shared_ptr<ExecWaiter>& waiter) {
+    if (waiter->session->output) {
+        waiter->session->output->set_retention_floor(waiter->from_offset);
+    }
+    const std::uint64_t waiter_id = next_waiter_id_++;
+    if (session_loop_ != nullptr) {
+        waiter->timer = session_loop_->add_timer(waiter->deadline_ms, [this, waiter_id]() {
+            const std::map<std::uint64_t, std::shared_ptr<ExecWaiter>>::iterator it =
+                waiters_.find(waiter_id);
+            if (it == waiters_.end()) {
+                return;
+            }
+            std::shared_ptr<ExecWaiter> due = it->second;
+            waiters_.erase(it);
+            complete_waiter(due);
+        });
+        waiter->timer_armed = true;
+    }
+    waiters_[waiter_id] = waiter;
+}
+
 void ExecService::register_start(
     const std::shared_ptr<ExecSession>& session,
     unsigned long max_output_tokens,
@@ -533,13 +578,9 @@ void ExecService::register_start(
     const ExecCallback& done
 ) {
     attach_output(session);
-    std::shared_ptr<ExecWaiter> waiter(new ExecWaiter());
-    waiter->session = session;
-    waiter->deadline_ms = platform::monotonic_ms() + static_cast<std::uint64_t>(yield_ms);
-    waiter->max_output_tokens = max_output_tokens;
+    std::shared_ptr<ExecWaiter> waiter = make_waiter(session, max_output_tokens, yield_ms, done);
     waiter->warnings = warnings;
-    waiter->done = done;
-    waiters_[next_waiter_id_++] = waiter;
+    enqueue_waiter(waiter);
 }
 
 void ExecService::register_write(
@@ -549,46 +590,62 @@ void ExecService::register_write(
     const ExecCallback& done
 ) {
     attach_output(session);
-    std::shared_ptr<ExecWaiter> waiter(new ExecWaiter());
-    waiter->session = session;
-    waiter->deadline_ms = platform::monotonic_ms() + static_cast<std::uint64_t>(yield_ms);
-    waiter->max_output_tokens = max_output_tokens;
-    waiter->done = done;
-
+    std::shared_ptr<ExecWaiter> waiter = make_waiter(session, max_output_tokens, yield_ms, done);
     if (session->retired.load() || session->completed.load()) {
         complete_waiter(waiter);
         return;
     }
-    waiters_[next_waiter_id_++] = waiter;
+    enqueue_waiter(waiter);
 }
 
 void ExecService::tick() {
+    // Output is delivered by the output descriptor callback and pollers read
+    // the replay store when their deadline timer fires. The periodic tick only
+    // advances process exit and descendant cleanup state.
     drain_all();
+}
 
-    std::vector<std::uint64_t> due;
-    const std::uint64_t now = platform::monotonic_ms();
-    for (std::map<std::uint64_t, std::shared_ptr<ExecWaiter>>::iterator it = waiters_.begin();
-         it != waiters_.end();
-         ++it) {
-        const std::shared_ptr<ExecSession>& session = it->second->session;
-        if (!session->transcript.empty()) {
-            it->second->original_bytes += session->transcript.total_bytes();
-            it->second->output.append(session->transcript.take());
+void ExecService::sync_waiter_output(const std::shared_ptr<ExecWaiter>& waiter) {
+    const std::shared_ptr<ExecSession>& session = waiter->session;
+    if (!session->output) {
+        return;
+    }
+    const std::uint64_t total = session->output->total_bytes();
+    const std::uint64_t earliest = session->output->earliest_offset();
+    if (waiter->from_offset < earliest) {
+        waiter->from_offset = earliest;
+    }
+    while (waiter->output.total_bytes() < EXEC_OUTPUT_LIMIT && waiter->from_offset < total) {
+        std::size_t remaining =
+            static_cast<std::size_t>(EXEC_OUTPUT_LIMIT - waiter->output.total_bytes());
+        // Leave room for a complete UTF-8 sequence at the preview boundary.
+        if (remaining < 4U) {
+            remaining = 4U;
         }
-        if (session->completed.load() || session->retired.load()
-            || now >= it->second->deadline_ms) {
-            due.push_back(it->first);
+        const ExecOutputStore::ReadResult chunk =
+            session->output->read(waiter->from_offset, remaining);
+        if (chunk.bytes.empty()) {
+            break;
+        }
+        waiter->output.append(chunk.bytes);
+        waiter->from_offset = chunk.from_offset + static_cast<std::uint64_t>(chunk.bytes.size());
+    }
+    waiter->original_bytes = total > waiter->start_offset ? total - waiter->start_offset : 0U;
+}
+
+void ExecService::complete_waiters_for_session(const std::shared_ptr<ExecSession>& session) {
+    std::vector<std::shared_ptr<ExecWaiter>> due;
+    for (std::map<std::uint64_t, std::shared_ptr<ExecWaiter>>::iterator it = waiters_.begin();
+         it != waiters_.end();) {
+        if (it->second->session == session) {
+            due.push_back(it->second);
+            it = waiters_.erase(it);
+        } else {
+            ++it;
         }
     }
-
     for (std::size_t i = 0; i < due.size(); ++i) {
-        std::map<std::uint64_t, std::shared_ptr<ExecWaiter>>::iterator it = waiters_.find(due[i]);
-        if (it == waiters_.end()) {
-            continue;
-        }
-        std::shared_ptr<ExecWaiter> waiter = it->second;
-        waiters_.erase(it);
-        complete_waiter(waiter);
+        complete_waiter(due[i]);
     }
 }
 
@@ -628,19 +685,13 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
         bool eof = false;
         const std::string chunk =
             session->process->read_output(false, &eof, &session->decode_carry);
-        if (!chunk.empty()) {
-            session->transcript.append(chunk);
-            if (session->output) {
-                session->output->append(chunk);
-            }
+        if (!chunk.empty() && session->output) {
+            session->output->append(chunk);
         }
         if (eof) {
             const std::string flushed = session->process->flush_carry(&session->decode_carry);
-            if (!flushed.empty()) {
-                session->transcript.append(flushed);
-                if (session->output) {
-                    session->output->append(flushed);
-                }
+            if (!flushed.empty() && session->output) {
+                session->output->append(flushed);
             }
             session->eof = true;
             detach_output(session);
@@ -674,13 +725,22 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
         session->output->finish(session->exit_code, false, now - session->started_at_ms);
         session->output_finished = true;
     }
+    if (session->completed.load() || session->retired.load()) {
+        complete_waiters_for_session(session);
+    }
 }
 
 void ExecService::complete_waiter(const std::shared_ptr<ExecWaiter>& waiter) {
+    if (waiter->timer_armed && session_loop_ != nullptr) {
+        session_loop_->cancel_timer(waiter->timer);
+        waiter->timer_armed = false;
+    }
+
     const std::shared_ptr<ExecSession>& session = waiter->session;
-    if (!session->transcript.empty()) {
-        waiter->original_bytes += session->transcript.total_bytes();
-        waiter->output.append(session->transcript.take());
+    sync_waiter_output(waiter);
+    if (session->output) {
+        session->poll_offset = session->output->total_bytes();
+        session->output->clear_retention_floor();
     }
 
     const bool completed = session->completed.load() || session->retired.load();
@@ -771,7 +831,10 @@ void ExecService::retire_session(const std::shared_ptr<ExecSession>& session) {
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
-        session_loop_->post([this, captured]() { detach_output(captured); });
+        session_loop_->post([this, captured]() {
+            detach_output(captured);
+            complete_waiters_for_session(captured);
+        });
     }
 
     std::shared_ptr<ExecSession> captured = session;
@@ -801,11 +864,22 @@ void ExecService::cancel_all() {
         sessions_.clear();
         pending_starts_ = 0UL;
     }
+    for (std::map<std::uint64_t, std::shared_ptr<ExecWaiter>>::iterator it = waiters_.begin();
+         it != waiters_.end();
+         ++it) {
+        if (it->second->timer_armed && session_loop_ != nullptr) {
+            session_loop_->cancel_timer(it->second->timer);
+            it->second->timer_armed = false;
+        }
+    }
     waiters_.clear();
 
     for (std::size_t i = 0; i < sessions.size(); ++i) {
         sessions[i]->retired.store(true);
         sessions[i]->completed.store(true);
+        if (sessions[i]->output) {
+            sessions[i]->output->clear_retention_floor();
+        }
         release_poll_slot(sessions[i]);
         detach_output(sessions[i]);
         if (sessions[i]->process) {

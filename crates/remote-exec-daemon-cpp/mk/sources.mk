@@ -209,7 +209,6 @@ REACTOR_SRCS = \
 	$(EXEC_OUTPUT_STORE_SRCS) \
 	$(TRANSCRIPT_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
-	$(SOURCE_PREFIX)src/exec/terminal_output_filter.cpp \
 	$(SOURCE_PREFIX)src/http/reactor_http_conn.cpp \
 	$(SOURCE_PREFIX)src/port_forward/tunnel_service.cpp \
 	$(SOURCE_PREFIX)src/rpc/reactor_router.cpp \
@@ -347,6 +346,11 @@ HOST_EXEC_OUTPUT_SRCS = \
 	$(SOURCE_PREFIX)tests/test_exec_output_store.cpp \
 	$(EXEC_OUTPUT_STORE_SRCS) \
 	$(BASIC_MUTEX_POSIX_SRCS)
+
+WINDOWS_EXEC_OUTPUT_TEST_SRCS = \
+	$(SOURCE_PREFIX)tests/test_exec_output_store.cpp \
+	$(EXEC_OUTPUT_STORE_SRCS) \
+	$(BASIC_MUTEX_WINDOWS_SRCS)
 
 HOST_REACTOR_CORE_SRCS = \
 	$(SOURCE_PREFIX)tests/test_reactor_core.cpp \
