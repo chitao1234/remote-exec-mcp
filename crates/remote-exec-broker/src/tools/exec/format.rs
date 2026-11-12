@@ -92,12 +92,15 @@ mod tests {
     fn prepend_warning_text_prefixes_single_warning() {
         let text = prepend_warning_text(
             "Process exited with code 0".to_string(),
-            &[ExecWarning::from_raw_code("example", "Visible warning")],
+            &[ExecWarning::apply_patch_via_exec_command()],
         );
 
         assert_eq!(
             text,
-            "Warning: Visible warning\n\nProcess exited with code 0"
+            format!(
+                "Warning: {}\n\nProcess exited with code 0",
+                ExecWarning::apply_patch_via_exec_command().message
+            )
         );
     }
 

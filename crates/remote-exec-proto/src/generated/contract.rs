@@ -282,20 +282,6 @@ impl ErrorKind {
             Self::Internal => "internal",
         }
     }
-
-    pub fn status(self) -> u16 {
-        match self {
-            Self::InvalidInput => 400,
-            Self::NotFound => 404,
-            Self::PermissionDenied => 403,
-            Self::Conflict => 409,
-            Self::Unavailable => 503,
-            Self::Timeout => 408,
-            Self::ResourceExhausted => 429,
-            Self::Unsupported => 501,
-            Self::Internal => 500,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

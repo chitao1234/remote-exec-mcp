@@ -39,14 +39,12 @@ mod tests {
     #[test]
     fn request_error_stays_bad_request() {
         let error = request_error(RpcErrorCode::InvalidPortTunnel, "bad tunnel");
-        assert_eq!(error.status(), 400);
         assert_eq!(error.code.as_str(), "invalid_port_tunnel");
     }
 
     #[test]
-    fn operational_error_uses_server_side_status() {
+    fn operational_error_keeps_its_code() {
         let error = operational_error(RpcErrorCode::PortConnectFailed, "connect failed");
-        assert_eq!(error.status(), 503);
         assert_eq!(error.code.as_str(), "port_connect_failed");
     }
 }

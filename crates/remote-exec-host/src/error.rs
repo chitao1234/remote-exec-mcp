@@ -202,60 +202,46 @@ impl From<std::string::FromUtf8Error> for PatchError {
 #[cfg(test)]
 mod tests {
     use remote_exec_proto::generated::contract::ErrorKind;
-    use remote_exec_proto::rpc::RpcErrorCode;
 
     use super::{FileError, HostRpcError, ImageError, PatchError, TransferError};
 
     #[test]
-    fn transfer_internal_maps_to_internal_error_server_response() {
+    fn transfer_internal_maps_to_internal_error() {
         let err: HostRpcError = TransferError::internal("transfer boom").into();
         assert_eq!(err.kind, ErrorKind::Internal);
         assert_eq!(err.code.as_str(), "internal_error");
         assert_eq!(err.message, "transfer boom");
-        assert_eq!(err.status(), 500);
     }
 
     #[test]
-    fn image_internal_maps_to_internal_error_server_response() {
+    fn image_internal_maps_to_internal_error() {
         let err: HostRpcError = ImageError::internal("image boom").into();
         assert_eq!(err.kind, ErrorKind::Internal);
         assert_eq!(err.code.as_str(), "internal_error");
         assert_eq!(err.message, "image boom");
-        assert_eq!(err.status(), 500);
     }
 
     #[test]
-    fn image_decode_failed_stays_a_client_error() {
+    fn image_decode_failed_maps_to_invalid_input() {
         let err: HostRpcError = ImageError::decode_failed("bad image bytes").into();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert_eq!(err.code.as_str(), "image_decode_failed");
         assert_eq!(err.message, "bad image bytes");
-        assert_eq!(err.status(), 400);
     }
 
     #[test]
-    fn patch_failed_stays_a_client_error() {
+    fn patch_failed_maps_to_invalid_input() {
         let err: HostRpcError = PatchError::failed("patch boom").into();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert_eq!(err.code.as_str(), "patch_failed");
         assert_eq!(err.message, "patch boom");
-        assert_eq!(err.status(), 400);
     }
 
     #[test]
-    fn file_decode_failed_stays_a_client_error() {
+    fn file_decode_failed_maps_to_invalid_input() {
         let err: HostRpcError = FileError::decode_failed("not text").into();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert_eq!(err.code.as_str(), "file_decode_failed");
         assert_eq!(err.message, "not text");
-        assert_eq!(err.status(), 400);
-    }
-
-    #[test]
-    fn error_kind_drives_status() {
-        let internal = HostRpcError::internal(RpcErrorCode::Internal, "boom");
-        let denied = HostRpcError::new(RpcErrorCode::SandboxDenied, "no");
-        assert_eq!(internal.status(), 500);
-        assert_eq!(denied.status(), 403);
     }
 }

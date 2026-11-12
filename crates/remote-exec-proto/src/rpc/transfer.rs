@@ -15,7 +15,7 @@ impl TransferWarning {
         &self.code
     }
 
-    pub fn from_raw_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn from_wire(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),

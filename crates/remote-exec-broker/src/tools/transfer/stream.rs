@@ -239,10 +239,7 @@ pub(super) async fn execute_stream_transfer(
         warnings: warnings
             .into_iter()
             .map(|warning| {
-                remote_exec_proto::rpc::TransferWarning::from_raw_code(
-                    warning.code,
-                    warning.message,
-                )
+                remote_exec_proto::rpc::TransferWarning::from_wire(warning.code, warning.message)
             })
             .collect(),
     };

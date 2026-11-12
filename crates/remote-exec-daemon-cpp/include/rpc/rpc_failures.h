@@ -46,5 +46,3 @@ const char* transfer_error_code_name(TransferRpcCode code);
 const char* image_error_code_name(ImageRpcCode code);
 remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code);
 remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code);
-int transfer_error_status(TransferRpcCode code);
-int image_error_status(ImageRpcCode code);

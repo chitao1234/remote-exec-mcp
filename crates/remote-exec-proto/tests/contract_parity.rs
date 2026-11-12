@@ -14,7 +14,6 @@ fn error_catalogue_matches_the_contract() {
             .unwrap_or_else(|| panic!("missing contract spec for {}", code.wire_value()));
         assert_eq!(spec.variant, format!("{code:?}"));
         assert_eq!(RpcErrorCode::from_wire_value(spec.wire), Some(*code));
-        assert!(spec.kind.status() > 0);
     }
 }
 

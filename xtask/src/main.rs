@@ -43,7 +43,6 @@ struct Ids {
 #[derive(Debug, Deserialize)]
 struct ErrorKindSpec {
     name: String,
-    status: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,14 +127,7 @@ fn validate(contract: &Contract) -> Result<()> {
         if !valid_ident(&kind.name) {
             bail!("invalid error kind name `{}`", kind.name);
         }
-        if !(100..=599).contains(&kind.status) {
-            bail!(
-                "error kind `{}` has invalid status {}",
-                kind.name,
-                kind.status
-            );
-        }
-        if kinds.insert(kind.name.as_str(), kind.status).is_some() {
+        if kinds.insert(kind.name.as_str(), ()).is_some() {
             bail!("duplicate error kind `{}`", kind.name);
         }
     }
@@ -291,15 +283,7 @@ fn render_rust(contract: &Contract) -> String {
         ));
     }
     out.push_str("        }\n    }\n\n");
-    out.push_str("    pub fn status(self) -> u16 {\n        match self {\n");
-    for kind in &contract.error_kind {
-        out.push_str(&format!(
-            "            Self::{} => {},\n",
-            pascal(&kind.name),
-            kind.status
-        ));
-    }
-    out.push_str("        }\n    }\n}\n\n");
+    out.push_str("}\n\n");
 
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
     out.push_str("pub struct ErrorSpec {\n");
@@ -427,17 +411,6 @@ fn render_cpp(contract: &Contract) -> String {
         ));
     }
     out.push_str("    }\n    return \"internal\";\n}\n\n");
-
-    out.push_str("inline std::uint16_t error_kind_status(ErrorKind kind) {\n");
-    out.push_str("    switch (kind) {\n");
-    for kind in &contract.error_kind {
-        out.push_str(&format!(
-            "        case ErrorKind::{}:\n            return {};\n",
-            pascal(&kind.name),
-            kind.status
-        ));
-    }
-    out.push_str("    }\n    return 500;\n}\n\n");
 
     out.push_str("struct ErrorSpec {\n");
     out.push_str("    const char* variant;\n");

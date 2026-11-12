@@ -101,11 +101,3 @@ remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code) {
 remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code) {
     return image_spec(code)->kind;
 }
-
-int transfer_error_status(TransferRpcCode code) {
-    return static_cast<int>(remote_exec::contract::error_kind_status(transfer_error_kind(code)));
-}
-
-int image_error_status(ImageRpcCode code) {
-    return static_cast<int>(remote_exec::contract::error_kind_status(image_error_kind(code)));
-}

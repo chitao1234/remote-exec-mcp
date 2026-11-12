@@ -19,13 +19,6 @@ impl ExecWarning {
         &self.code
     }
 
-    pub fn from_raw_code(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-
     pub fn apply_patch_via_exec_command() -> Self {
         Self::new(
             WarningCode::ApplyPatchViaExecCommand,

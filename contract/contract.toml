@@ -24,39 +24,30 @@ max_envelope_bytes = 8388608
 
 [[error_kind]]
 name = "invalid_input"
-status = 400
 
 [[error_kind]]
 name = "not_found"
-status = 404
 
 [[error_kind]]
 name = "permission_denied"
-status = 403
 
 [[error_kind]]
 name = "conflict"
-status = 409
 
 [[error_kind]]
 name = "unavailable"
-status = 503
 
 [[error_kind]]
 name = "timeout"
-status = 408
 
 [[error_kind]]
 name = "resource_exhausted"
-status = 429
 
 [[error_kind]]
 name = "unsupported"
-status = 501
 
 [[error_kind]]
 name = "internal"
-status = 500
 
 [[error]]
 variant = "BadRequest"

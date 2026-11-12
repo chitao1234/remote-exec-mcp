@@ -508,30 +508,6 @@ inline const char* error_kind_name(ErrorKind kind) {
     return "internal";
 }
 
-inline std::uint16_t error_kind_status(ErrorKind kind) {
-    switch (kind) {
-    case ErrorKind::InvalidInput:
-        return 400;
-    case ErrorKind::NotFound:
-        return 404;
-    case ErrorKind::PermissionDenied:
-        return 403;
-    case ErrorKind::Conflict:
-        return 409;
-    case ErrorKind::Unavailable:
-        return 503;
-    case ErrorKind::Timeout:
-        return 408;
-    case ErrorKind::ResourceExhausted:
-        return 429;
-    case ErrorKind::Unsupported:
-        return 501;
-    case ErrorKind::Internal:
-        return 500;
-    }
-    return 500;
-}
-
 struct ErrorSpec {
     const char* variant;
     const char* wire;

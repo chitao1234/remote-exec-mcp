@@ -167,11 +167,6 @@ impl Error {
         self
     }
 
-    /// HTTP status derived from the kind at the daemon edge.
-    pub fn status(&self) -> u16 {
-        self.kind.status()
-    }
-
     /// Stable wire code.
     pub fn wire_code(&self) -> &str {
         self.code.as_str()
