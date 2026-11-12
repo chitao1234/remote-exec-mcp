@@ -280,6 +280,10 @@ impl DaemonLink {
         self.handle.state()
     }
 
+    pub(crate) fn read_bytes(&self) -> u64 {
+        self.handle.read_bytes()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }
@@ -411,12 +415,19 @@ impl DaemonLink {
     }
 
     pub(crate) async fn ping(&self) -> Result<(), DaemonClientError> {
+        self.ping_with_timeout(CONTROL_TIMEOUT).await
+    }
+
+    pub(crate) async fn ping_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), DaemonClientError> {
         let sequence = self.next_ping.fetch_add(1, Ordering::Relaxed);
         let mut control = self.control.lock().await;
         write_json(&mut *control, MessageKind::Ping, &ControlPing { sequence })
             .await
             .map_err(|error| transport_error("daemon", error.into()))?;
-        let result = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        let result = tokio::time::timeout(timeout, async {
             loop {
                 let (kind, body) = remote_exec_mux::read_frame(&mut *control)
                     .await
@@ -459,9 +470,11 @@ impl DaemonLink {
 
     pub(crate) async fn target_info(
         &self,
+        timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::TargetInfoResponse, DaemonClientError> {
-        let info: remote_exec_proto::rpc::TargetInfoResponse =
-            self.rpc(RpcOperation::TargetInfo, &()).await?;
+        let info: remote_exec_proto::rpc::TargetInfoResponse = self
+            .rpc_with_timeout(RpcOperation::TargetInfo, &(), timeout)
+            .await?;
         *self.cached_info.lock().await = Some(info.clone());
         Ok(info)
     }
@@ -577,54 +590,7 @@ impl DaemonLink {
             .await
     }
 
-    pub(crate) async fn patch_apply(
-        &self,
-        request: &remote_exec_proto::rpc::PatchApplyRequest,
-    ) -> Result<remote_exec_proto::rpc::PatchApplyResponse, DaemonClientError> {
-        self.rpc(RpcOperation::PatchApply, request).await
-    }
-
-    pub(crate) async fn image_read(
-        &self,
-        request: &remote_exec_proto::rpc::ImageReadRequest,
-    ) -> Result<remote_exec_proto::rpc::ImageReadResponse, DaemonClientError> {
-        self.rpc(RpcOperation::ImageRead, request).await
-    }
-
-    pub(crate) async fn file_read(
-        &self,
-        request: &remote_exec_proto::rpc::FileReadRequest,
-    ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
-        self.rpc(RpcOperation::FileRead, request).await
-    }
-
-    pub(crate) async fn file_write(
-        &self,
-        request: &remote_exec_proto::rpc::FileWriteRequest,
-    ) -> Result<remote_exec_proto::rpc::FileWriteResponse, DaemonClientError> {
-        self.rpc(RpcOperation::FileWrite, request).await
-    }
-
-    pub(crate) async fn file_edit(
-        &self,
-        request: &remote_exec_proto::rpc::FileEditRequest,
-    ) -> Result<remote_exec_proto::rpc::FileEditResponse, DaemonClientError> {
-        self.rpc(RpcOperation::FileEdit, request).await
-    }
-
-    async fn rpc<Req, Resp>(
-        &self,
-        operation: RpcOperation,
-        request: &Req,
-    ) -> Result<Resp, DaemonClientError>
-    where
-        Req: Serialize,
-        Resp: DeserializeOwned,
-    {
-        self.rpc_inner(operation, request).await
-    }
-
-    async fn rpc_with_timeout<Req, Resp>(
+    pub(crate) async fn rpc_with_timeout<Req, Resp>(
         &self,
         operation: RpcOperation,
         request: &Req,
@@ -819,6 +785,7 @@ fn remote_wire_error(body: &[u8]) -> DaemonClientError {
 mod tests {
     use super::DaemonLink;
     use crate::config::{TargetConfig, TargetTimeoutConfig};
+    use remote_exec_mux::RpcOperation;
 
     #[tokio::test]
     async fn silent_peer_cannot_hold_mux_handshake_open() {
@@ -847,6 +814,56 @@ mod tests {
         .expect("timed-out handshake must release its socket")
         .unwrap();
         assert!(!sent.is_empty(), "broker must have attempted Hello");
+    }
+
+    #[tokio::test]
+    async fn bounded_rpc_times_out_without_a_daemon_response() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (_handle, mut inbound, _state) =
+            remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
+        tokio::spawn(async move {
+            let Some(mut control) = inbound.recv().await else {
+                return;
+            };
+            let _ = remote_exec_mux::read_hello(&mut control).await;
+            let welcome = remote_exec_proto::wire_contract::Welcome {
+                protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                daemon_id: "slow-daemon".to_string(),
+                instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
+                connection_id: "slow-connection".to_string(),
+                capabilities: vec!["rpc".to_string()],
+                max_sessions: 1,
+                max_forward_streams: 0,
+                max_streams_per_forward: 0,
+                max_forward_queued_bytes: 0,
+            };
+            let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
+            while let Some(mut stream) = inbound.recv().await {
+                let _ = remote_exec_mux::read_frame(&mut stream).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let link = DaemonLink::connect_io("slow-daemon", Box::new(client_io), "broker")
+            .await
+            .unwrap();
+        let result = link
+            .rpc_with_timeout::<_, remote_exec_proto::rpc::FileReadResponse>(
+                RpcOperation::FileRead,
+                &remote_exec_proto::rpc::FileReadRequest {
+                    path: "slow.txt".to_string(),
+                    offset: None,
+                    limit: 1,
+                    max_bytes: 1024,
+                },
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+        let error = match result {
+            Ok(_) => panic!("stalled daemon must not complete the RPC"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 
     async fn spawn_daemon() -> (
@@ -888,6 +905,7 @@ mod tests {
                 ..Default::default()
             },
             port_forward_limits: remote_exec_host::config::HostPortForwardLimits::default(),
+            request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_host::config::ProcessEnvironment::capture_current(),
             tls: None,
@@ -926,7 +944,10 @@ mod tests {
         assert_eq!(link.welcome().daemon_id, "daemon-a");
 
         link.ping().await.unwrap();
-        let info = link.target_info().await.unwrap();
+        let info = link
+            .target_info(std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(info.target, "builder-a");
         assert!(!info.identity.daemon_version.is_empty());
 

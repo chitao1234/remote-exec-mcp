@@ -548,13 +548,18 @@ for normal Rust targets. Plain transport requires explicit opt-in.
   `unhealthy`. Both states use the shorter unhealthy interval, and any successful
   probe restores `healthy`.
 - Timed-out broker-daemon requests are never replayed.
-- After repeated direct-target timeouts without a successful health response,
+- Bounded daemon RPCs use `timeouts.request_ms`. `remote_exec_command` and
+  `remote_write_stdin` extend that to at least `yield_time_ms` plus a small
+  slow-host margin. Long-lived exec, forwarding, and transfer streams are not
+  subject to `request_ms`.
+- `[liveness]` controls mux ping interval, ping timeout, and the consecutive
+  missed-pong threshold. `timeouts.transport_idle_ms` additionally detects a
+  silent transport; pings count as reads, so healthy quiet links stay alive.
+- After repeated health probe failures without a successful health response,
   the broker rotates the target's mux connection. Connection resets remain
   warning-level while the target is healthy or `maybe_unhealthy`, but are
   debug-level once repeated probes have marked it `unhealthy`; a successful
   daemon response restores warning-level reset logging.
-- `remote_exec_command` and `remote_write_stdin` use at least `yield_time_ms` plus a small
-  slow-host margin for their daemon RPC timeout.
 - Live exec sessions are capped by `max_open_sessions`; new sessions are
   rejected with `exec_session_limit_exceeded` when the limit is reached.
 - `forward_ports open` is all-or-nothing for a single tool call.

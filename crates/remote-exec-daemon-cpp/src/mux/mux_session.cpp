@@ -1,6 +1,8 @@
 #include "mux/mux_session.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -273,6 +275,7 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
+    cancel_rpc_timer(stream_id);
     if (stream_id == control_stream_id_) {
         request_close();
         return;
@@ -302,6 +305,14 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
 
 void MuxSession::on_connection_closed() {
     closed_ = true;
+    if (options_.loop != nullptr) {
+        for (std::map<std::uint32_t, EventLoop::TimerId>::const_iterator it = rpc_timers_.begin();
+             it != rpc_timers_.end();
+             ++it) {
+            options_.loop->cancel_timer(it->second);
+        }
+    }
+    rpc_timers_.clear();
     if (forward_) {
         forward_->close();
     }
@@ -664,18 +675,7 @@ void MuxSession::dispatch_request(
             streams_.erase(stream_id);
             return;
         }
-        const MuxRpc::Result result = options_.mux_rpc->dispatch(kind, parsed);
-        if (!result.ok) {
-            send_error(stream_id, result.error_kind, result.code, result.message, result.retryable);
-        } else {
-            send_stream(
-                typed_mux_response_kind(kind),
-                stream_id,
-                string_to_bytes(result.body.dump()),
-                true
-            );
-        }
-        streams_.erase(stream_id);
+        dispatch_typed_rpc(stream_id, kind, parsed);
         return;
     }
 
@@ -693,6 +693,107 @@ void MuxSession::dispatch_request(
         false
     );
     streams_.erase(stream_id);
+}
+
+void MuxSession::dispatch_typed_rpc(
+    std::uint32_t stream_id,
+    remote_exec::contract::MessageKind kind,
+    const Json& parsed
+) {
+    if (options_.pool == nullptr || options_.loop == nullptr || options_.config == nullptr) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "mux RPC dispatch is unavailable",
+            true
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+
+    const std::uint64_t timeout_ms =
+        static_cast<std::uint64_t>(options_.config->request_timeout_ms);
+    std::weak_ptr<MuxSession> weak = shared_from_this();
+    const EventLoop::TimerId timer =
+        options_.loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+            std::shared_ptr<MuxSession> self = weak.lock();
+            if (self) {
+                self->on_rpc_timeout(stream_id);
+            }
+        });
+    rpc_timers_[stream_id] = timer;
+
+    std::shared_ptr<MuxSession> keep_alive = shared_from_this();
+    const bool posted = options_.pool->post([this, stream_id, kind, parsed, keep_alive]() {
+        const MuxRpc::Result result = options_.mux_rpc->dispatch(kind, parsed);
+        EventLoop* loop = options_.loop;
+        loop->post([this, stream_id, kind, result, keep_alive]() {
+            std::map<std::uint32_t, EventLoop::TimerId>::iterator timer_it =
+                rpc_timers_.find(stream_id);
+            if (timer_it != rpc_timers_.end()) {
+                options_.loop->cancel_timer(timer_it->second);
+                rpc_timers_.erase(timer_it);
+            }
+            if (closed_ || streams_.find(stream_id) == streams_.end()) {
+                return;
+            }
+            if (!result.ok) {
+                send_error(
+                    stream_id,
+                    result.error_kind,
+                    result.code,
+                    result.message,
+                    result.retryable
+                );
+            } else {
+                send_stream(
+                    typed_mux_response_kind(kind),
+                    stream_id,
+                    string_to_bytes(result.body.dump()),
+                    true
+                );
+            }
+            streams_.erase(stream_id);
+        });
+    });
+    if (!posted) {
+        cancel_rpc_timer(stream_id);
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "mux RPC worker queue is full",
+            true
+        );
+        streams_.erase(stream_id);
+    }
+}
+
+void MuxSession::on_rpc_timeout(std::uint32_t stream_id) {
+    rpc_timers_.erase(stream_id);
+    if (closed_ || streams_.find(stream_id) == streams_.end()) {
+        return;
+    }
+    send_error(
+        stream_id,
+        remote_exec::contract::ErrorKind::Timeout,
+        "request_timeout",
+        "RPC request exceeded the daemon timeout",
+        true
+    );
+    streams_.erase(stream_id);
+}
+
+void MuxSession::cancel_rpc_timer(std::uint32_t stream_id) {
+    std::map<std::uint32_t, EventLoop::TimerId>::iterator it = rpc_timers_.find(stream_id);
+    if (it == rpc_timers_.end()) {
+        return;
+    }
+    if (options_.loop != nullptr) {
+        options_.loop->cancel_timer(it->second);
+    }
+    rpc_timers_.erase(it);
 }
 
 void MuxSession::dispatch_transcript_open(
@@ -1244,13 +1345,35 @@ void MuxSession::dispatch_exec(
     const remote_exec::contract::MessageKind response_kind =
         start_request ? remote_exec::contract::MessageKind::ExecStartResponse
                       : remote_exec::contract::MessageKind::ExecWriteResponse;
+    std::uint64_t timeout_ms =
+        options_.config != nullptr ? options_.config->request_timeout_ms : 300000UL;
+    const remote_exec::wire::Optional<std::uint64_t>& yield_time =
+        start_request ? start.yield_time_ms : write.yield_time_ms;
+    if (yield_time.has) {
+        const std::uint64_t margin_ms = 5000U;
+        timeout_ms = yield_time.value > UINT64_MAX - margin_ms
+                         ? UINT64_MAX
+                         : std::max(timeout_ms, yield_time.value + margin_ms);
+    }
     std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
+    const EventLoop::TimerId timer =
+        loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+            std::shared_ptr<MuxSession> self = weak.lock();
+            if (self) {
+                self->on_rpc_timeout(stream_id);
+            }
+        });
+    rpc_timers_[stream_id] = timer;
     ExecCallback done = [weak, loop, stream_id, response_kind](const ExecRpcOutcome& outcome) {
         ExecRpcOutcome held = outcome;
         loop->post([weak, stream_id, response_kind, held]() {
             std::shared_ptr<MuxSession> self = weak.lock();
             if (!self) {
+                return;
+            }
+            self->cancel_rpc_timer(stream_id);
+            if (self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
                 return;
             }
             if (held.has_error) {

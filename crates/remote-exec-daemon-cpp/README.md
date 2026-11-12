@@ -169,8 +169,9 @@ Optional settings cover:
 - `max_connections` (socket capacity, 256 by default), `io_threads` (minimum
   reactor shards), and `blocking_workers` (file, archive, patch, and image
   workers);
-- request, session, transfer, forwarding, yield-time limits, and
-  `stdin_write_timeout_ms` (30 seconds by default);
+- request, session, transfer, forwarding, yield-time limits,
+  `stdin_write_timeout_ms` (30 seconds by default), and `request_timeout_ms`
+  (5 minutes by default for bounded RPC handlers);
 - static `sandbox_*_allow` and `sandbox_*_deny` path rules.
 
 On Winsock 1.1 a `select()` set holds at most `FD_SETSIZE` sockets, so the

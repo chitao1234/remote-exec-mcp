@@ -60,6 +60,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         &config.targets,
         reverse_transport.as_ref(),
         &config.broker_id,
+        config.liveness,
         &mut targets,
     )
     .await?;
@@ -203,6 +204,7 @@ async fn insert_remote_targets(
     target_configs: &BTreeMap<String, config::TargetConfig>,
     reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
+    liveness: config::LivenessConfig,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
     let probes = target_configs
@@ -210,7 +212,14 @@ async fn insert_remote_targets(
         .map(|(name, target_config)| async move {
             (
                 name.clone(),
-                build_remote_target_handle(name, target_config, reverse_transport, broker_id).await,
+                build_remote_target_handle(
+                    name,
+                    target_config,
+                    reverse_transport,
+                    broker_id,
+                    liveness,
+                )
+                .await,
             )
         });
 
@@ -226,6 +235,7 @@ async fn build_remote_target_handle(
     target_config: &config::TargetConfig,
     reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
+    liveness: config::LivenessConfig,
 ) -> anyhow::Result<TargetHandle> {
     let expected_name = target_config.expected_daemon_name.clone();
     let reverse_connection =
@@ -235,6 +245,7 @@ async fn build_remote_target_handle(
         target_config,
         reverse_connection,
         broker_id,
+        liveness,
     )
     .await?;
     match tokio::time::timeout(
@@ -429,6 +440,7 @@ mod tests {
             BrokerConfig {
                 broker_id: "broker".to_string(),
                 connection_rotate_after_ms: 0,
+                liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -530,6 +542,7 @@ mod tests {
             BrokerConfig {
                 broker_id: "broker".to_string(),
                 connection_rotate_after_ms: 0,
+                liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -579,6 +592,7 @@ mod tests {
             BrokerConfig {
                 broker_id: "broker".to_string(),
                 connection_rotate_after_ms: 0,
+                liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -622,6 +636,7 @@ mod tests {
             BrokerConfig {
                 broker_id: "broker".to_string(),
                 connection_rotate_after_ms: 0,
+                liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
@@ -687,6 +702,7 @@ mod tests {
             BrokerConfig {
                 broker_id: "broker".to_string(),
                 connection_rotate_after_ms: 0,
+                liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,

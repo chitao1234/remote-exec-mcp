@@ -1,6 +1,7 @@
 //! One-request RPC dispatch over a yamux stream.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use remote_exec_mux::{RpcOperation, write_error, write_response};
 use remote_exec_proto::error::Error as DomainError;
@@ -9,10 +10,12 @@ use remote_exec_proto::rpc::{
     ImageReadRequest, PatchApplyRequest, RpcErrorCode,
 };
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+
+const EXEC_RPC_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
 pub(crate) async fn handle_frame(
     mut stream: remote_exec_mux::MuxStream,
@@ -20,6 +23,7 @@ pub(crate) async fn handle_frame(
     body: Vec<u8>,
     state: Arc<AppState>,
     cancel: CancellationToken,
+    request_timeout: Duration,
 ) {
     let operation = match RpcOperation::from_request_kind(kind) {
         Some(operation) => operation,
@@ -33,15 +37,56 @@ pub(crate) async fn handle_frame(
         }
     };
     let _ = cancel;
-    match dispatch(&state, operation, &body).await {
-        Ok(value) => {
+    let timeout = operation_timeout(operation, &body, request_timeout);
+    let dispatch = dispatch(&state, operation, &body);
+    tokio::pin!(dispatch);
+    let mut probe = [0u8; 1];
+    let outcome = tokio::time::timeout(timeout, async {
+        tokio::select! {
+            result = &mut dispatch => Some(result),
+            read = stream.read(&mut probe) => {
+                let _ = read;
+                None
+            }
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(Some(Ok(value))) => {
             let _ = write_response(&mut stream, operation, &value).await;
         }
-        Err(error) => {
+        Ok(Some(Err(error))) => {
+            let _ = write_error(&mut stream, &error).await;
+        }
+        Ok(None) => return,
+        Err(_) => {
+            let error = DomainError::new(
+                RpcErrorCode::RequestTimeout,
+                format!("{operation:?} request exceeded {timeout:?}"),
+            );
             let _ = write_error(&mut stream, &error).await;
         }
     }
     let _ = stream.shutdown().await;
+}
+
+fn operation_timeout(operation: RpcOperation, body: &[u8], base: Duration) -> Duration {
+    if !matches!(operation, RpcOperation::ExecStart | RpcOperation::ExecWrite) {
+        return base;
+    }
+    #[derive(serde::Deserialize)]
+    struct YieldTime {
+        #[serde(default)]
+        yield_time_ms: Option<u64>,
+    }
+    let Ok(yield_time) = serde_json::from_slice::<YieldTime>(body) else {
+        return base;
+    };
+    let Some(yield_time_ms) = yield_time.yield_time_ms else {
+        return base;
+    };
+    base.max(Duration::from_millis(yield_time_ms).saturating_add(EXEC_RPC_TIMEOUT_MARGIN))
 }
 
 async fn dispatch(
@@ -101,4 +146,33 @@ fn to_value<T: Serialize>(value: T) -> Result<serde_json::Value, DomainError> {
             format!("failed to encode RPC response: {error}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXEC_RPC_TIMEOUT_MARGIN, operation_timeout};
+    use remote_exec_mux::RpcOperation;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_rpc_timeout_uses_the_daemon_cap() {
+        let body = br#"{"path":"x","limit":1,"max_bytes":1024}"#;
+        assert_eq!(
+            operation_timeout(RpcOperation::FileRead, body, Duration::from_millis(300_000)),
+            Duration::from_millis(300_000)
+        );
+    }
+
+    #[test]
+    fn exec_timeout_extends_for_long_yields() {
+        let body = br#"{"cmd":"x","yield_time_ms":600000}"#;
+        assert_eq!(
+            operation_timeout(
+                RpcOperation::ExecStart,
+                body,
+                Duration::from_millis(300_000)
+            ),
+            Duration::from_millis(600_000) + EXEC_RPC_TIMEOUT_MARGIN
+        );
+    }
 }

@@ -49,6 +49,11 @@ allow_login_shell = true
 # "winpty" also requires the daemon to be built with the default `winpty` Cargo feature.
 #pty = "none"
 
+# Optional. Maximum time the daemon allows a bounded RPC handler to run.
+# Long-lived streams (exec output, forwarding, transfer data) are not subject
+# to this limit. Defaults to 300000 (5 minutes).
+#request_timeout_ms = 300000
+
 # Optional. When false, the daemon rejects transfer streams that request
 # `compression = "zstd"` and only accepts uncompressed tar payloads.
 #enable_transfer_compression = true

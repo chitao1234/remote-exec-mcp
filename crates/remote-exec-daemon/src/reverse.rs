@@ -107,6 +107,7 @@ async fn run_mux_lane(
         registry,
         cancel.clone(),
         daemon_config.daemon_id.clone(),
+        daemon_config.request_timeout(),
     )
     .await;
     Ok(())

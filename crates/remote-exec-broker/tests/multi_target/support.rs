@@ -471,6 +471,7 @@ expected_daemon_name = {expected_daemon_name}
                 ..Default::default()
             },
             port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
+            request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
             tls: None,

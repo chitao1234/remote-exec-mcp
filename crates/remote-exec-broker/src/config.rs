@@ -49,6 +49,8 @@ pub struct BrokerConfig {
     #[serde(default)]
     pub health_refresh: BrokerHealthRefreshConfig,
     #[serde(default)]
+    pub liveness: LivenessConfig,
+    #[serde(default)]
     pub reverse: Option<ReverseListenerConfig>,
 }
 
@@ -150,6 +152,72 @@ impl<'de> Deserialize<'de> for BrokerHealthRefreshConfig {
                 .unwrap_or_else(default_target_unhealthy_health_refresh_interval_ms),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct LivenessConfig {
+    #[serde(default = "default_liveness_interval_ms")]
+    pub interval_ms: u64,
+    #[serde(default = "default_liveness_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_liveness_missed_pongs")]
+    pub missed_pongs: u32,
+}
+
+impl Default for LivenessConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: default_liveness_interval_ms(),
+            timeout_ms: default_liveness_timeout_ms(),
+            missed_pongs: default_liveness_missed_pongs(),
+        }
+    }
+}
+
+impl LivenessConfig {
+    pub(crate) fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.interval_ms > 0,
+            "liveness.interval_ms must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.timeout_ms > 0,
+            "liveness.timeout_ms must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.missed_pongs > 0,
+            "liveness.missed_pongs must be greater than zero"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn interval(self) -> Duration {
+        Duration::from_millis(self.interval_ms)
+    }
+
+    pub(crate) fn timeout(self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
+    }
+
+    pub(crate) fn max_silence(self) -> Duration {
+        Duration::from_millis(
+            self.interval_ms
+                .saturating_mul(u64::from(self.missed_pongs) + 1)
+                .saturating_add(self.timeout_ms),
+        )
+    }
+}
+
+const fn default_liveness_interval_ms() -> u64 {
+    10_000
+}
+
+const fn default_liveness_timeout_ms() -> u64 {
+    10_000
+}
+
+const fn default_liveness_missed_pongs() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -299,7 +367,7 @@ pub(crate) enum TargetTransportKind {
 }
 
 const DEFAULT_TARGET_CONNECT_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_TARGET_READ_TIMEOUT_MS: u64 = 310_000;
+const DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_TARGET_REQUEST_TIMEOUT_MS: u64 = 310_000;
 const DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS: u64 = 10_000;
 
@@ -307,8 +375,8 @@ const DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS: u64 = 10_000;
 pub struct TargetTimeoutConfig {
     #[serde(default = "default_target_connect_timeout_ms")]
     pub connect_ms: u64,
-    #[serde(default = "default_target_read_timeout_ms")]
-    pub read_ms: u64,
+    #[serde(default = "default_target_transport_idle_timeout_ms")]
+    pub transport_idle_ms: u64,
     #[serde(default = "default_target_request_timeout_ms")]
     pub request_ms: u64,
     #[serde(default = "default_target_startup_probe_timeout_ms")]
@@ -319,7 +387,7 @@ impl Default for TargetTimeoutConfig {
     fn default() -> Self {
         Self {
             connect_ms: DEFAULT_TARGET_CONNECT_TIMEOUT_MS,
-            read_ms: DEFAULT_TARGET_READ_TIMEOUT_MS,
+            transport_idle_ms: DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS,
             request_ms: DEFAULT_TARGET_REQUEST_TIMEOUT_MS,
             startup_probe_ms: DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS,
         }
@@ -329,7 +397,6 @@ impl Default for TargetTimeoutConfig {
 impl TargetTimeoutConfig {
     pub(crate) fn validate(&self, target_name: &str) -> anyhow::Result<()> {
         validate_timeout_ms(target_name, "connect_ms", self.connect_ms)?;
-        validate_timeout_ms(target_name, "read_ms", self.read_ms)?;
         validate_timeout_ms(target_name, "request_ms", self.request_ms)?;
         validate_timeout_ms(target_name, "startup_probe_ms", self.startup_probe_ms)?;
         Ok(())
@@ -345,6 +412,10 @@ impl TargetTimeoutConfig {
 
     pub(crate) fn startup_probe_timeout(self) -> Duration {
         Duration::from_millis(self.startup_probe_ms)
+    }
+
+    pub(crate) fn transport_idle_timeout(self) -> Option<Duration> {
+        (self.transport_idle_ms > 0).then(|| Duration::from_millis(self.transport_idle_ms))
     }
 }
 
@@ -559,6 +630,16 @@ impl BrokerConfig {
         }
         self.tools.validate()?;
         self.health_refresh.validate()?;
+        self.liveness.validate()?;
+        for (name, target) in &self.targets {
+            if target.timeouts.transport_idle_ms > 0 {
+                anyhow::ensure!(
+                    target.timeouts.transport_idle_ms
+                        > self.liveness.max_silence().as_millis() as u64,
+                    "target `{name}` transport_idle_ms must exceed the liveness silence window"
+                );
+            }
+        }
         if let Some(reverse) = &self.reverse {
             anyhow::ensure!(
                 reverse.registration_timeout_ms > 0,
@@ -701,8 +782,8 @@ fn default_target_connect_timeout_ms() -> u64 {
     DEFAULT_TARGET_CONNECT_TIMEOUT_MS
 }
 
-fn default_target_read_timeout_ms() -> u64 {
-    DEFAULT_TARGET_READ_TIMEOUT_MS
+fn default_target_transport_idle_timeout_ms() -> u64 {
+    DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS
 }
 
 fn default_target_request_timeout_ms() -> u64 {

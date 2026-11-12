@@ -23,6 +23,7 @@ where
         mux_registry,
         mux_shutdown.clone(),
         daemon_config.daemon_id.clone(),
+        daemon_config.request_timeout(),
     );
     let shutdown = {
         let mux_shutdown = mux_shutdown.clone();

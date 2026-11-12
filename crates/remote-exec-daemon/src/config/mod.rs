@@ -74,6 +74,8 @@ pub struct DaemonConfig {
     pub exec_replay: ExecReplayConfig,
     #[serde(default)]
     pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
     #[serde(default)]
     pub port_forward_limits: HostPortForwardLimits,
     #[serde(default)]
@@ -166,6 +168,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             yield_time,
             exec_replay,
             exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig::default(),
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
@@ -210,6 +213,10 @@ impl DaemonConfig {
             .into_normalized_validated()
             .map(|_| ())?;
         self.exec_output.validate()?;
+        anyhow::ensure!(
+            self.request_timeout_ms > 0,
+            "request_timeout_ms must be greater than zero"
+        );
         if let Some(daemon_id) = &self.daemon_id {
             anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
         }
@@ -255,6 +262,10 @@ impl DaemonConfig {
         }
         crate::tls::validate_config(self)?;
         Ok(())
+    }
+
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.request_timeout_ms)
     }
 
     pub fn into_validated(mut self) -> anyhow::Result<ValidatedDaemonConfig> {
@@ -338,4 +349,10 @@ fn default_enable_transfer_compression() -> bool {
 
 fn default_max_open_sessions() -> usize {
     remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS
+}
+
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 300_000;
+
+fn default_request_timeout_ms() -> u64 {
+    DEFAULT_REQUEST_TIMEOUT_MS
 }

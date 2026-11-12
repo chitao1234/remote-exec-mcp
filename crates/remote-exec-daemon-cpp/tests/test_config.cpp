@@ -39,6 +39,7 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.daemon_id.empty());
     TEST_ASSERT(config.windows_posix_root.empty());
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
+    TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
     TEST_ASSERT(
         config.port_forward_limits.max_worker_threads == DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS
     );
@@ -132,6 +133,7 @@ int main() {
               "allow_exec = false\n"
               "allow_apply_patch = false\n"
               "stdin_write_timeout_ms = 4321\n"
+              "request_timeout_ms = 5432\n"
               "transfer_max_archive_bytes = 4096\n"
               "transfer_max_entry_bytes = 1024\n"
               "max_open_sessions = 12\n"
@@ -220,6 +222,7 @@ int main() {
     TEST_ASSERT(!config.allow_exec);
     TEST_ASSERT(!config.allow_apply_patch);
     TEST_ASSERT(config.stdin_write_timeout_ms == 4321UL);
+    TEST_ASSERT(config.request_timeout_ms == 5432UL);
     TEST_ASSERT(config.transfer_limits.max_archive_bytes == 4096ULL);
     TEST_ASSERT(config.transfer_limits.max_entry_bytes == 1024ULL);
     TEST_ASSERT(config.max_open_sessions == 12UL);

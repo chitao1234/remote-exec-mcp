@@ -73,6 +73,9 @@ impl LocalDaemonClient {
                 (*server_state).clone(),
                 Some(daemon_id),
                 server_cancel,
+                std::time::Duration::from_millis(
+                    remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+                ),
             )
             .await;
         });

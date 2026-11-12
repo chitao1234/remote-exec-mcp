@@ -143,11 +143,12 @@ void test_handshake_control_and_target_info() {
 
     std::vector<EventLoop*> loops;
     loops.push_back(&loop);
+    BlockingPool pool(4U, 64U);
     MuxService service(
         config,
         metadata,
         nullptr,
-        nullptr,
+        &pool,
         loops,
         std::function<void(std::size_t)>(),
         std::shared_ptr<TranscriptStore>(),
@@ -386,11 +387,12 @@ void test_transcript_sink_over_mux() {
     TEST_ASSERT(loop.valid());
     std::vector<EventLoop*> loops;
     loops.push_back(&loop);
+    BlockingPool pool(4U, 64U);
     MuxService service(
         config,
         metadata,
         nullptr,
-        nullptr,
+        &pool,
         loops,
         std::function<void(std::size_t)>(),
         store,

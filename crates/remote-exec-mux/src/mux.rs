@@ -1,7 +1,12 @@
 //! A small command-driven wrapper around `yamux::Connection`.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+
 use futures_util::FutureExt;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
@@ -29,6 +34,7 @@ pub enum MuxState {
 pub struct MuxHandle {
     command_tx: mpsc::Sender<Command>,
     state: watch::Receiver<MuxState>,
+    read_bytes: Arc<AtomicU64>,
 }
 
 impl MuxHandle {
@@ -50,6 +56,11 @@ impl MuxHandle {
     /// Whether the connection has already closed.
     pub fn is_closed(&self) -> bool {
         matches!(&*self.state.borrow(), MuxState::Closed(_))
+    }
+
+    /// Total bytes read from the transport socket.
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -95,21 +106,73 @@ fn start(
     let (command_tx, command_rx) = mpsc::channel(32);
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (state_tx, state_rx) = watch::channel(MuxState::Open);
+    let read_bytes = Arc::new(AtomicU64::new(0));
     tokio::spawn(run_connection(
-        socket, config, mode, command_rx, inbound_tx, state_tx,
+        ActivityIo {
+            inner: socket,
+            read_bytes: read_bytes.clone(),
+        },
+        config,
+        mode,
+        command_rx,
+        inbound_tx,
+        state_tx,
     ));
     (
         MuxHandle {
             command_tx,
             state: state_rx.clone(),
+            read_bytes,
         },
         inbound_rx,
         state_rx,
     )
 }
 
+struct ActivityIo {
+    inner: BoxedIo,
+    read_bytes: Arc<AtomicU64>,
+}
+
+impl AsyncRead for ActivityIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let read = buf.filled().len().saturating_sub(before);
+            if read > 0 {
+                this.read_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for ActivityIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 async fn run_connection(
-    socket: BoxedIo,
+    socket: ActivityIo,
     config: Config,
     mode: Mode,
     mut command_rx: mpsc::Receiver<Command>,
@@ -160,4 +223,32 @@ async fn run_connection(
         let _ = reply.send(Err(MuxError::Closed));
     }
     let _ = state_tx.send(MuxState::Closed(reason));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActivityIo;
+    use crate::mux::BoxedIo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn activity_io_counts_transport_reads_only() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let mut io = ActivityIo {
+            inner: Box::new(client) as BoxedIo,
+            read_bytes: read_bytes.clone(),
+        };
+
+        io.write_all(b"outbound").await.unwrap();
+        assert_eq!(read_bytes.load(Ordering::Relaxed), 0);
+
+        peer.write_all(b"inbound").await.unwrap();
+        let mut buffer = [0u8; 7];
+        io.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"inbound");
+        assert_eq!(read_bytes.load(Ordering::Relaxed), 7);
+    }
 }

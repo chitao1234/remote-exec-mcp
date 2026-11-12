@@ -112,7 +112,7 @@ async fn load_defaults_remote_request_timeout_for_long_operations() {
     let timeouts = config.targets[DEFAULT_TEST_TARGET].timeouts;
 
     assert_eq!(timeouts.request_ms, 310_000);
-    assert_eq!(timeouts.read_ms, 310_000);
+    assert_eq!(timeouts.transport_idle_ms, 120_000);
     assert_eq!(timeouts.startup_probe_ms, 10_000);
 }
 
@@ -127,7 +127,7 @@ allow_insecure_http = true
 
 [targets.builder-a.timeouts]
 connect_ms = 1234
-read_ms = 2345
+transport_idle_ms = 234500
 request_ms = 3456
 startup_probe_ms = 4567
 "#,
@@ -136,12 +136,107 @@ startup_probe_ms = 4567
     .unwrap();
     let timeouts = config.targets[DEFAULT_TEST_TARGET].timeouts;
     assert_eq!(timeouts.connect_ms, 1234);
-    assert_eq!(timeouts.read_ms, 2345);
+    assert_eq!(timeouts.transport_idle_ms, 234500);
     assert_eq!(timeouts.request_ms, 3456);
     assert_eq!(timeouts.startup_probe_ms, 4567);
     assert_eq!(
         timeouts.request_timeout(),
         std::time::Duration::from_millis(3456)
+    );
+}
+
+#[tokio::test]
+async fn load_defaults_liveness_and_transport_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(&dir, valid_target_config(DEFAULT_TEST_TARGET))
+        .await
+        .unwrap();
+    assert_eq!(config.liveness.interval_ms, 10_000);
+    assert_eq!(config.liveness.timeout_ms, 10_000);
+    assert_eq!(config.liveness.missed_pongs, 3);
+    assert_eq!(
+        config.targets[DEFAULT_TEST_TARGET]
+            .timeouts
+            .transport_idle_ms,
+        120_000
+    );
+}
+
+#[tokio::test]
+async fn load_accepts_liveness_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(
+        &dir,
+        format!(
+            "{}\n[liveness]\ninterval_ms = 2000\ntimeout_ms = 3000\nmissed_pongs = 4\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(config.liveness.interval_ms, 2000);
+    assert_eq!(config.liveness.timeout_ms, 3000);
+    assert_eq!(config.liveness.missed_pongs, 4);
+}
+
+#[tokio::test]
+async fn load_rejects_invalid_liveness_config() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("interval_ms", "0"),
+        ("timeout_ms", "0"),
+        ("missed_pongs", "0"),
+    ] {
+        let err = load_config(
+            &dir,
+            format!(
+                "{}\n[liveness]\n{key} = {value}\n",
+                valid_target_config(DEFAULT_TEST_TARGET)
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(key), "unexpected error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn load_rejects_transport_idle_inside_liveness_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = DEFAULT_TEST_TARGET;
+    let err = load_config(
+        &dir,
+        format!(
+            "{}\n[targets.{target}.timeouts]\ntransport_idle_ms = 40000\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("transport_idle_ms"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn load_accepts_disabled_transport_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = DEFAULT_TEST_TARGET;
+    let config = load_config(
+        &dir,
+        format!(
+            "{}\n[targets.{target}.timeouts]\ntransport_idle_ms = 0\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        config.targets[DEFAULT_TEST_TARGET]
+            .timeouts
+            .transport_idle_ms,
+        0
     );
 }
 

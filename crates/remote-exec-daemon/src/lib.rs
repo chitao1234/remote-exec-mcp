@@ -42,9 +42,18 @@ pub async fn serve_mux_connection(
     state: AppState,
     daemon_id: Option<String>,
     cancel: tokio_util::sync::CancellationToken,
+    request_timeout: std::time::Duration,
 ) {
     let registry = std::sync::Arc::new(mux::MuxRegistry::default());
-    mux::serve_stream(io, std::sync::Arc::new(state), registry, cancel, daemon_id).await;
+    mux::serve_stream(
+        io,
+        std::sync::Arc::new(state),
+        registry,
+        cancel,
+        daemon_id,
+        request_timeout,
+    )
+    .await;
 }
 
 pub fn target_info_response(state: &AppState) -> TargetInfoResponse {

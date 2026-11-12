@@ -29,6 +29,14 @@
 # offset. Set to 0 to disable. Defaults to 600000 (10 minutes).
 #connection_rotate_after_ms = 600000
 
+# Optional. Broker-global liveness policy for direct and reverse mux links.
+# A link is treated as dead after `missed_pongs` consecutive ping failures.
+# Defaults are shown.
+#[liveness]
+#interval_ms = 10000
+#timeout_ms = 10000
+#missed_pongs = 3
+
 # Optional. When false, the broker keeps all transfer payloads uncompressed.
 # When enabled, the broker negotiates Zstandard with each transfer's endpoints and
 # uses it only when both the source and destination support compression.
@@ -90,7 +98,10 @@ expected_daemon_name = "builder-a"
 # Optional remote-daemon timeout policy. Defaults are shown.
 #[targets.builder-a.timeouts]
 #connect_ms = 5000
-#read_ms = 310000
+# Maximum time with zero bytes read from the mux transport before the broker
+# treats it as dead. Must exceed the liveness silence window. Set to 0 to
+# disable. Defaults to 120000 (2 minutes).
+#transport_idle_ms = 120000
 # Bounds the total duration of normal daemon RPCs. The long default avoids
 # aborting legitimate patch, file, and image operations on slower targets.
 # exec_command and write_stdin extend this further when yield_time_ms asks the

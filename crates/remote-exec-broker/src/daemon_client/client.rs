@@ -4,13 +4,14 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use remote_exec_mux::RpcOperation;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, HealthCheckResponse,
     ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
 
-use crate::config::TargetConfig;
+use crate::config::{LivenessConfig, TargetConfig};
 use crate::reverse_transport::ReverseTargetConnection;
 
 use super::DaemonClientError;
@@ -37,6 +38,7 @@ impl DaemonClient {
         config: &TargetConfig,
         reverse_connection: Option<ReverseTargetConnection>,
         broker_id: &str,
+        liveness: LivenessConfig,
     ) -> anyhow::Result<Self> {
         let target_name = target_name.into();
         crate::install_crypto_provider()?;
@@ -55,6 +57,8 @@ impl DaemonClient {
                         target_name.clone(),
                         config.clone(),
                         broker_id.to_string(),
+                        liveness,
+                        timeouts.transport_idle_timeout(),
                     );
                 }
                 Err(error) => {
@@ -68,9 +72,18 @@ impl DaemonClient {
                         target_name.clone(),
                         config.clone(),
                         broker_id.to_string(),
+                        liveness,
+                        timeouts.transport_idle_timeout(),
                     );
                 }
             }
+        } else {
+            spawn_reverse_link_supervisor(
+                link.clone(),
+                target_name.clone(),
+                liveness,
+                timeouts.transport_idle_timeout(),
+            );
         }
 
         Ok(Self {
@@ -146,7 +159,7 @@ impl DaemonClient {
     }
 
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        self.rpc_link()?.target_info().await
+        self.rpc_link()?.target_info(self.request_timeout).await
     }
 
     pub async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
@@ -184,35 +197,45 @@ impl DaemonClient {
         &self,
         req: &PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
-        self.rpc_link()?.patch_apply(req).await
+        self.rpc_link()?
+            .rpc_with_timeout(RpcOperation::PatchApply, req, self.request_timeout)
+            .await
     }
 
     pub async fn image_read(
         &self,
         req: &ImageReadRequest,
     ) -> Result<ImageReadResponse, DaemonClientError> {
-        self.rpc_link()?.image_read(req).await
+        self.rpc_link()?
+            .rpc_with_timeout(RpcOperation::ImageRead, req, self.request_timeout)
+            .await
     }
 
     pub async fn file_read(
         &self,
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
-        self.rpc_link()?.file_read(req).await
+        self.rpc_link()?
+            .rpc_with_timeout(RpcOperation::FileRead, req, self.request_timeout)
+            .await
     }
 
     pub async fn file_write(
         &self,
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
-        self.rpc_link()?.file_write(req).await
+        self.rpc_link()?
+            .rpc_with_timeout(RpcOperation::FileWrite, req, self.request_timeout)
+            .await
     }
 
     pub async fn file_edit(
         &self,
         req: &FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
-        self.rpc_link()?.file_edit(req).await
+        self.rpc_link()?
+            .rpc_with_timeout(RpcOperation::FileEdit, req, self.request_timeout)
+            .await
     }
 
     /// Legacy HTTP port tunnels are not supported. Forwarding uses yamux
@@ -262,53 +285,18 @@ fn spawn_forward_reconnect(
     target_name: String,
     config: TargetConfig,
     broker_id: String,
+    liveness: LivenessConfig,
+    transport_idle: Option<Duration>,
 ) {
     const MIN_BACKOFF: Duration = Duration::from_millis(200);
     const MAX_BACKOFF: Duration = Duration::from_secs(10);
-    const PING_INTERVAL: Duration = Duration::from_secs(10);
-    const MISSED_PONGS_BEFORE_DEAD: u8 = 3;
 
     tokio::spawn(async move {
         let mut backoff = MIN_BACKOFF;
         loop {
             let link = slot.read().expect("daemon link lock poisoned").clone();
             if let Some(link) = link {
-                let mut state = link.state();
-                let mut interval = tokio::time::interval(PING_INTERVAL);
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                interval.tick().await;
-                let mut missed = 0u8;
-                loop {
-                    tokio::select! {
-                        _ = link.rotation_requested() => {
-                            tracing::info!(target = %target_name, "rotating daemon mux connection");
-                            *slot.write().expect("daemon link lock poisoned") = None;
-                            break;
-                        }
-                        changed = state.changed() => {
-                            if changed.is_err()
-                                || matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_))
-                            {
-                                break;
-                            }
-                        }
-                        _ = interval.tick() => {
-                            if link.ping().await.is_err() {
-                                missed = missed.saturating_add(1);
-                                if missed >= MISSED_PONGS_BEFORE_DEAD {
-                                    tracing::warn!(
-                                        target = %target_name,
-                                        "daemon mux missed control pongs; reconnecting"
-                                    );
-                                    *slot.write().expect("daemon link lock poisoned") = None;
-                                    break;
-                                }
-                            } else {
-                                missed = 0;
-                            }
-                        }
-                    }
-                }
+                supervise_link(&slot, &link, &target_name, liveness, transport_idle, true).await;
             }
 
             let pause = jittered(backoff);
@@ -329,6 +317,98 @@ fn spawn_forward_reconnect(
                     );
                 }
             }
+        }
+    });
+}
+
+async fn supervise_link(
+    slot: &DaemonLinkSlot,
+    link: &Arc<crate::daemon_link::DaemonLink>,
+    target_name: &str,
+    liveness: LivenessConfig,
+    transport_idle: Option<Duration>,
+    allow_rotation: bool,
+) {
+    let mut state = link.state();
+    let mut interval = tokio::time::interval(liveness.interval());
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    let mut missed = 0u32;
+    let mut last_read = link.read_bytes();
+    let mut last_read_at = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = link.rotation_requested(), if allow_rotation => {
+                tracing::info!(target = %target_name, "rotating daemon mux connection");
+                clear_link(slot, link);
+                return;
+            }
+            changed = state.changed() => {
+                if changed.is_err()
+                    || matches!(&*state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                {
+                    return;
+                }
+            }
+            _ = interval.tick() => {
+                let read = link.read_bytes();
+                if read != last_read {
+                    last_read = read;
+                    last_read_at = std::time::Instant::now();
+                } else if let Some(idle) = transport_idle {
+                    if last_read_at.elapsed() >= idle {
+                        tracing::warn!(
+                            target = %target_name,
+                            idle_ms = idle.as_millis(),
+                            "daemon mux transport was idle; reconnecting"
+                        );
+                        clear_link(slot, link);
+                        return;
+                    }
+                }
+                match link.ping_with_timeout(liveness.timeout()).await {
+                    Ok(()) => missed = 0,
+                    Err(_) => {
+                        missed = missed.saturating_add(1);
+                        if missed >= liveness.missed_pongs {
+                            tracing::warn!(
+                                target = %target_name,
+                                missed,
+                                "daemon mux missed control pongs; reconnecting"
+                            );
+                            clear_link(slot, link);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clear_link(slot: &DaemonLinkSlot, link: &Arc<crate::daemon_link::DaemonLink>) {
+    let mut guard = slot.write().expect("daemon link lock poisoned");
+    if guard
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, link))
+    {
+        *guard = None;
+    }
+}
+
+fn spawn_reverse_link_supervisor(
+    slot: DaemonLinkSlot,
+    target_name: String,
+    liveness: LivenessConfig,
+    transport_idle: Option<Duration>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let link = slot.read().expect("daemon link lock poisoned").clone();
+            if let Some(link) = link {
+                supervise_link(&slot, &link, &target_name, liveness, transport_idle, false).await;
+            }
+            tokio::time::sleep(liveness.interval()).await;
         }
     });
 }

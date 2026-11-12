@@ -11,6 +11,7 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
+#include "core/json_value.h"
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
@@ -81,6 +82,13 @@ private:
     void handle_forward_register(const std::vector<std::uint8_t>& body);
     void handle_forward_remove(const std::vector<std::uint8_t>& body);
     void process_request_stream(std::uint32_t stream_id);
+    void dispatch_typed_rpc(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind kind,
+        const Json& parsed
+    );
+    void on_rpc_timeout(std::uint32_t stream_id);
+    void cancel_rpc_timer(std::uint32_t stream_id);
     bool is_raw_stream(std::uint32_t stream_id) const;
     void mark_raw_stream(std::uint32_t stream_id);
     void forget_raw_stream(std::uint32_t stream_id);
@@ -146,6 +154,7 @@ private:
     std::vector<std::uint8_t> control_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
+    std::map<std::uint32_t, EventLoop::TimerId> rpc_timers_;
     std::set<std::uint32_t> raw_streams_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;

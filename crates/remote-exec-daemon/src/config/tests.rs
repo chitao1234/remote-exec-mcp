@@ -558,3 +558,28 @@ async fn exec_output_rejects_an_oversubscribed_store() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn request_timeout_defaults_and_accepts_an_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(&dir, "").await.unwrap();
+    assert_eq!(
+        config.request_timeout_ms,
+        crate::config::DEFAULT_REQUEST_TIMEOUT_MS
+    );
+
+    let config = load_http_config_with_extra(&dir, "request_timeout_ms = 12345\n")
+        .await
+        .unwrap();
+    assert_eq!(config.request_timeout_ms, 12345);
+}
+
+#[tokio::test]
+async fn request_timeout_rejects_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(&dir, "request_timeout_ms = 0\n").await;
+    assert!(
+        error.contains("request_timeout_ms must be greater than zero"),
+        "{error}"
+    );
+}

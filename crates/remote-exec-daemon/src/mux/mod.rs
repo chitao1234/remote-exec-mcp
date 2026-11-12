@@ -7,6 +7,7 @@ mod transcript;
 mod transfer;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
@@ -30,6 +31,7 @@ pub(crate) fn accept_handler(
     registry: Arc<MuxRegistry>,
     shutdown: CancellationToken,
     daemon_id: Option<String>,
+    request_timeout: Duration,
 ) -> MuxAcceptHandler {
     Arc::new(move |stream| {
         let state = state.clone();
@@ -37,7 +39,15 @@ pub(crate) fn accept_handler(
         let shutdown = shutdown.clone();
         let daemon_id = daemon_id.clone();
         Box::pin(async move {
-            serve_connection(stream, state, registry, shutdown, daemon_id).await;
+            serve_connection(
+                stream,
+                state,
+                registry,
+                shutdown,
+                daemon_id,
+                request_timeout,
+            )
+            .await;
         })
     })
 }
@@ -48,8 +58,17 @@ async fn serve_connection(
     registry: Arc<MuxRegistry>,
     shutdown: CancellationToken,
     daemon_id: Option<String>,
+    request_timeout: Duration,
 ) {
-    serve_stream(Box::new(stream), state, registry, shutdown, daemon_id).await;
+    serve_stream(
+        Box::new(stream),
+        state,
+        registry,
+        shutdown,
+        daemon_id,
+        request_timeout,
+    )
+    .await;
 }
 
 pub(crate) async fn serve_stream(
@@ -58,6 +77,7 @@ pub(crate) async fn serve_stream(
     registry: Arc<MuxRegistry>,
     shutdown: CancellationToken,
     daemon_id: Option<String>,
+    request_timeout: Duration,
 ) {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
     let Some(mut control) = inbound.recv().await else {
@@ -168,7 +188,15 @@ pub(crate) async fn serve_stream(
                                 }
                             }
                             Ok((kind, body)) => {
-                                rpc::handle_frame(stream, kind, body, state, cancel).await;
+                                rpc::handle_frame(
+                                    stream,
+                                    kind,
+                                    body,
+                                    state,
+                                    cancel,
+                                    request_timeout,
+                                )
+                                .await;
                             }
                             Err(error) => {
                                 tracing::debug!(%error, "mux request stream read failed");

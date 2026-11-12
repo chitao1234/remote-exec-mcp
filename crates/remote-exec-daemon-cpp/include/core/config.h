@@ -25,6 +25,7 @@ constexpr unsigned long DEFAULT_PORT_FORWARD_TUNNEL_IO_TIMEOUT_MS = 30000UL;
 constexpr unsigned long DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_STDIN_WRITE_TIMEOUT_MS = 30000UL;
+constexpr unsigned long DEFAULT_REQUEST_TIMEOUT_MS = 300000UL;
 constexpr unsigned long DEFAULT_REVERSE_RECONNECT_MS = 1000UL;
 constexpr unsigned long DEFAULT_MAX_OPEN_SESSIONS = 64UL;
 constexpr unsigned long DEFAULT_EXEC_REPLAY_WINDOW_BYTES = 16UL * 1024UL * 1024UL;
@@ -136,6 +137,7 @@ struct DaemonConfig {
     std::string reverse_tls_server_name;
     unsigned long reverse_reconnect_ms = DEFAULT_REVERSE_RECONNECT_MS;
     unsigned long stdin_write_timeout_ms = DEFAULT_STDIN_WRITE_TIMEOUT_MS;
+    unsigned long request_timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS;
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
     ExecReplayConfig exec_replay = default_exec_replay_config();
