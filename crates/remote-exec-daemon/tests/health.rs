@@ -3,12 +3,8 @@ mod support;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use remote_exec_daemon::config::{DaemonConfig, ProcessEnvironment, PtyMode};
-use remote_exec_proto::request_id::{REQUEST_ID_HEADER, RequestId};
 use remote_exec_proto::rpc::TargetInfoResponse;
-use reqwest::StatusCode;
-use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
-use support::test_helpers::{DEFAULT_TEST_TARGET, TEST_BEARER_SECRET};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use support::test_helpers::DEFAULT_TEST_TARGET;
 
 fn startup_validation_config() -> DaemonConfig {
     support::spawn::base_daemon_config(
@@ -20,74 +16,13 @@ fn startup_validation_config() -> DaemonConfig {
     )
 }
 
-async fn raw_http_request(addr: SocketAddr, request: &str) -> String {
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    stream.shutdown().await.unwrap();
-
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
-    String::from_utf8(response).unwrap()
-}
-
 #[tokio::test]
-async fn daemon_echoes_or_generates_request_id_header() {
+async fn target_info_is_available_over_the_mux_connection() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-
-    let echoed = fixture
-        .client
-        .post(fixture.url("/v1/health"))
-        .header(REQUEST_ID_HEADER, "client-req-123")
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        echoed
-            .headers()
-            .get(REQUEST_ID_HEADER)
-            .and_then(|value| value.to_str().ok()),
-        Some("client-req-123")
-    );
-
-    let generated = fixture
-        .client
-        .post(fixture.url("/v1/health"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    let request_id = generated
-        .headers()
-        .get(REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .expect("request id should be present");
-    assert!(RequestId::from_header_value(request_id).is_some());
-}
-
-#[tokio::test]
-async fn target_info_is_available_over_plain_http() {
-    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-
-    let health = fixture
-        .client
-        .post(fixture.url("/v1/health"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(health.status(), StatusCode::OK);
 
     let info = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json::<TargetInfoResponse>()
-        .await
-        .unwrap();
+        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
+        .await;
 
     assert_eq!(info.target, DEFAULT_TEST_TARGET);
     assert_eq!(
@@ -121,90 +56,6 @@ async fn target_info_reports_disabled_exec_and_apply_patch_capabilities() {
 
     assert!(!info.capabilities.supports_exec);
     assert!(!info.capabilities.supports_apply_patch);
-}
-
-#[tokio::test]
-async fn daemon_rejects_http_1_0_rpc_requests() {
-    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-
-    let response = raw_http_request(
-        fixture.addr,
-        "POST /v1/target-info HTTP/1.0\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
-    )
-    .await;
-
-    if !response.is_empty() {
-        assert!(
-            response.starts_with("HTTP/1.0 400 Bad Request\r\n")
-                || response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
-            "{response}"
-        );
-        assert!(response.contains("\"code\":\"bad_request\""), "{response}");
-    }
-}
-
-#[tokio::test]
-async fn plain_http_bearer_auth_rejects_missing_or_invalid_tokens() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config(
-        DEFAULT_TEST_TARGET,
-        r#"
-[http_auth]
-bearer_token = "shared-secret"
-"#,
-    )
-    .await;
-
-    let missing = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        missing
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|value| value.to_str().ok()),
-        Some("Bearer")
-    );
-
-    let wrong = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .header(AUTHORIZATION, "Bearer wrong-secret")
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn plain_http_bearer_auth_accepts_matching_token() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config(
-        DEFAULT_TEST_TARGET,
-        r#"
-[http_auth]
-bearer_token = "shared-secret"
-"#,
-    )
-    .await;
-
-    let info = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .header(AUTHORIZATION, format!("Bearer {TEST_BEARER_SECRET}"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json::<TargetInfoResponse>()
-        .await
-        .unwrap();
-
-    assert_eq!(info.target, DEFAULT_TEST_TARGET);
 }
 
 #[tokio::test]

@@ -1,8 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
-use reqwest::Identity;
-use reqwest::tls::Certificate;
 use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -34,47 +32,6 @@ pub(crate) fn install_crypto_provider() -> anyhow::Result<()> {
 
 pub(crate) fn ensure_broker_url_supported(_: &str) -> anyhow::Result<()> {
     Ok(())
-}
-
-pub(crate) async fn build_daemon_https_client(
-    config: &TargetConfig,
-) -> anyhow::Result<reqwest::Client> {
-    let ca_pem = config
-        .ca_pem
-        .as_ref()
-        .context("ca_pem is required for https targets")?;
-    let client_cert_pem = config
-        .client_cert_pem
-        .as_ref()
-        .context("client_cert_pem is required for https targets")?;
-    let client_key_pem = config
-        .client_key_pem
-        .as_ref()
-        .context("client_key_pem is required for https targets")?;
-    let (ca_pem, client_cert_pem, client_key_pem) = tokio::try_join!(
-        tokio::fs::read(ca_pem),
-        tokio::fs::read(client_cert_pem),
-        tokio::fs::read(client_key_pem),
-    )?;
-
-    if config.pinned_server_cert_pem.is_none() {
-        let ca = Certificate::from_pem(&ca_pem)?;
-        let identity =
-            Identity::from_pem(&[client_cert_pem.as_slice(), client_key_pem.as_slice()].concat())?;
-        let mut builder = crate::daemon_client::apply_daemon_client_timeouts(
-            reqwest::Client::builder(),
-            config.timeouts,
-        )
-        .use_rustls_tls()
-        .tls_certs_only([ca])
-        .identity(identity);
-        if config.skip_server_name_verification {
-            builder = builder.danger_accept_invalid_hostnames(true);
-        }
-        return builder.build().context("building daemon client");
-    }
-
-    build_pinned_https_client(config, &ca_pem, &client_cert_pem, &client_key_pem).await
 }
 
 pub(crate) async fn build_daemon_tls_connector(
@@ -122,38 +79,6 @@ pub(crate) async fn build_daemon_tls_connector(
             .with_client_auth_cert(cert_chain, key)?
     };
     Ok(tokio_rustls::TlsConnector::from(Arc::new(tls)))
-}
-
-async fn build_pinned_https_client(
-    config: &TargetConfig,
-    ca_pem: &[u8],
-    client_cert_pem: &[u8],
-    client_key_pem: &[u8],
-) -> anyhow::Result<reqwest::Client> {
-    let roots = load_roots(ca_pem)?;
-    let pinned_server_cert_pem = tokio::fs::read(
-        config
-            .pinned_server_cert_pem
-            .as_ref()
-            .context("pinned_server_cert_pem is required when pinning is enabled")?,
-    )
-    .await?;
-    let verifier = Arc::new(PinnedServerCertificateVerifier::new(
-        roots,
-        config.skip_server_name_verification,
-        load_pinned_certs(&pinned_server_cert_pem)?,
-    )?);
-    let cert_chain = load_certs(client_cert_pem)?;
-    let key = load_key(client_key_pem)?;
-    let tls = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(cert_chain, key)?;
-
-    crate::daemon_client::apply_daemon_client_timeouts(reqwest::Client::builder(), config.timeouts)
-        .use_preconfigured_tls(tls)
-        .build()
-        .context("building pinned daemon client")
 }
 
 #[derive(Debug)]

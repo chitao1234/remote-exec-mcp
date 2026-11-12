@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use remote_exec_mux::BoxedIo;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
@@ -12,10 +13,22 @@ use crate::exec_stream::ExecStream;
 #[derive(Clone)]
 pub struct LocalDaemonClient {
     state: Arc<remote_exec_host::HostRuntimeState>,
+    loopback: Arc<LocalLoopback>,
+}
+
+struct LocalLoopback {
+    link: Arc<crate::daemon_link::DaemonLink>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for LocalLoopback {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl LocalDaemonClient {
-    pub fn new(
+    pub async fn new(
         broker_id: &str,
         config: &crate::config::LocalTargetConfig,
         sandbox: Option<remote_exec_proto::sandbox::FilesystemSandbox>,
@@ -29,9 +42,10 @@ impl LocalDaemonClient {
             true,
             true,
         )
+        .await
     }
 
-    pub fn new_with_capabilities(
+    pub async fn new_with_capabilities(
         broker_id: &str,
         config: &crate::config::LocalTargetConfig,
         sandbox: Option<remote_exec_proto::sandbox::FilesystemSandbox>,
@@ -47,9 +61,33 @@ impl LocalDaemonClient {
             host_config.allow_login_shell = false;
             host_config.pty = remote_exec_host::PtyMode::None;
         }
-        let state = remote_exec_host::build_runtime_state(host_config)?;
+        let state = Arc::new(remote_exec_host::build_runtime_state(host_config)?);
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_state = state.clone();
+        let server_cancel = cancel.clone();
+        let daemon_id = crate::local::TARGET_NAME.to_string();
+        tokio::spawn(async move {
+            remote_exec_daemon::serve_mux_connection(
+                Box::new(server_io) as BoxedIo,
+                (*server_state).clone(),
+                Some(daemon_id),
+                server_cancel,
+            )
+            .await;
+        });
+        let link = crate::daemon_link::DaemonLink::connect_io(
+            crate::local::TARGET_NAME,
+            Box::new(client_io) as BoxedIo,
+            broker_id,
+        )
+        .await?;
         Ok(Self {
-            state: Arc::new(state),
+            state,
+            loopback: Arc::new(LocalLoopback {
+                link: Arc::new(link),
+                cancel,
+            }),
         })
     }
 
@@ -62,6 +100,10 @@ impl LocalDaemonClient {
 
     pub fn port_tunnel_state(&self) -> Arc<remote_exec_host::HostRuntimeState> {
         self.state.clone()
+    }
+
+    pub fn daemon_link(&self) -> Arc<crate::daemon_link::DaemonLink> {
+        self.loopback.link.clone()
     }
 
     pub async fn exec_start(

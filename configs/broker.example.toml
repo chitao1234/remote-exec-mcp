@@ -16,8 +16,8 @@
 # broker drops existing `session_id` and `forward_id` state. Listed forwards
 # expose a derived `phase`; `status = "open"` can still have
 # `phase = "reconnecting"` while one side recovers. Remote daemon port-forward
-# resources are reclaimed when their internal HTTP/1.1 Upgrade tunnels close or
-# their reconnect grace window expires.
+# resources are reclaimed when their yamux forward streams close or their
+# reconnect grace window expires.
 
 # Optional. Stable broker identity used by the daemon mux handshake and
 # per-broker connection fencing. Defaults to "broker".
@@ -77,11 +77,9 @@ ca_pem = "/etc/remote-exec/ca.pem"
 client_cert_pem = "/etc/remote-exec/broker.pem"
 client_key_pem = "/etc/remote-exec/broker.key"
 expected_daemon_name = "builder-a"
-# Optional. Use the yamux control/RPC transport for this target. Defaults to
-# true; set false to disable the mux transport for this target.
-# An unavailable mux connection reports a reconnecting transport error; RPCs
-# do not fall back to HTTP while its Hello/Welcome handshake is pending.
-# mux = true
+# Every target uses yamux for RPC, transfer, and forwarding streams. An
+# unavailable connection reports a reconnecting transport error while its
+# Hello/Welcome handshake is pending.
 # Optional. When true, TLS still validates the certificate chain and expiry but
 # skips matching the URL host against the daemon certificate SANs.
 # skip_server_name_verification = true
@@ -113,13 +111,10 @@ expected_daemon_name = "builder-b"
 [targets.builder-xp]
 base_url = "http://builder-xp.example.com:8181"
 # Any Rust daemon configured with `transport = "http"` uses the same broker-side
-# `http://` + `allow_insecure_http = true` pattern.
+# `http://` + `allow_insecure_http = true` pattern. Plain transport carries
+# yamux directly and has no additional request authentication.
 allow_insecure_http = true
 expected_daemon_name = "builder-xp"
-# Optional HTTP bearer auth. Useful for plain-HTTP targets and also supported
-# for HTTPS targets when you want an extra shared-secret check on top of TLS.
-#[targets.builder-xp.http_auth]
-#bearer_token = "replace-me"
 
 # Transfer limits for the local endpoint are configured under
 # `[local.transfer_limits]`. Remote daemon limits apply in relay mode.

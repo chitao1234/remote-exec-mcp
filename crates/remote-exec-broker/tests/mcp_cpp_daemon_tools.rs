@@ -472,11 +472,9 @@ max_read_bytes = 1048576\n";
 /// read/write/edit semantics.
 #[tokio::test]
 async fn hidden_file_tools_work_against_real_cpp_daemon() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_with_daemon_and_broker_config(
-        "",
-        CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG,
-    )
-    .await
+    let Some(fixture) =
+        CppDaemonBrokerFixture::spawn_mux_with_broker_config(CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG)
+            .await
     else {
         return;
     };
@@ -497,7 +495,7 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
         .expect("C++ daemon target should be listed");
     assert_eq!(
         target["daemon_info"]["supports_file_tools"], true,
-        "C++ daemon should advertise file tool support"
+        "C++ daemon should advertise file tool support: {target}"
     );
 
     let write = fixture

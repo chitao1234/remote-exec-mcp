@@ -1,8 +1,8 @@
 # remote-exec-daemon-cpp
 
 `remote-exec-daemon-cpp` is the C++11 daemon for `remote-exec-mcp`. It speaks
-the broker-daemon HTTP/1.1 JSON protocol and supports POSIX, GNU Windows, and
-MSVC builds.
+the broker-daemon yamux protocol over TLS or an explicit plain transport and
+supports POSIX, GNU Windows, and MSVC builds.
 
 The repository root [README](../../README.md) documents the complete
 `remote-exec-mcp` system. This file covers the C++ daemon's build and runtime
@@ -15,26 +15,22 @@ small fixed blocking pool. Loop shards own their sockets; process output and
 tunnel expiry are timer-driven; no per-connection, per-stream, or TLS pump
 threads are created.
 
-The production entrypoint handles all routes and modes:
+The production entrypoint serves one protocol on every supported mode:
 
-- `health` and `target-info`;
-- `exec/start` and `exec/write` (non-blocking sessions, bounded output ring);
-- `file/read`, `file/write`, and `file/edit`;
-- `image/read`;
-- `patch/apply`;
-- the v4 port-forward upgrade tunnel, including retained listen sessions,
-  resume, TCP, and UDP;
-- direct and reverse mode over plain HTTP or TLS.
+- yamux control, RPC, transfer, and forwarding streams;
+- `target-info`, `exec/start`, and `exec/write` RPC;
+- `file/read`, `file/write`, and `file/edit` RPC;
+- `image/read` and `patch/apply` RPC;
+- TCP and UDP port forwarding via yamux forward streams;
+- direct and reverse mode over TLS or an explicit plain transport.
 
 `target-info` advertises the reactor's actual capabilities. The build uses one
-reactor entrypoint for every supported mode. File transfer runs on yamux
-streams (`ExportOpen`/`ImportOpen`) rather than HTTP routes.
+reactor entrypoint for every supported mode. File transfer and port forwarding
+both run on yamux streams.
 
-The reactor core bounds HTTP input and connection count, uses timers instead of
-polling ticks, and shards `select()` sets on Winsock 1.1 so `max_connections`
-is not limited by `FD_SETSIZE`. The port-forward tunnel runs on its own loop,
-and that loop chunks its sockets across multiple `select()` sets, so forwarded
-streams are not capped by a single shard's `FD_SETSIZE` either.
+The reactor core bounds connection count, uses timers instead of polling ticks,
+and shards `select()` sets on Winsock 1.1 so `max_connections` is not limited by
+`FD_SETSIZE`.
 
 ## Capabilities
 
@@ -61,9 +57,8 @@ budget when a process has exited but final output has not finished draining.
 They report completion once both process exit and output completion are observed.
 
 OpenSSL- or LibreSSL-backed builds and POSIX BoringSSL-backed builds support
-direct and reverse mutual TLS. Plain HTTP is available only when explicitly
-selected. Bearer authentication can authenticate plain HTTP requests, but it
-does not encrypt them.
+direct and reverse mutual TLS. An explicit plain transport is available for
+isolated networks; it carries yamux without additional authentication.
 
 ## Text encoding
 
@@ -155,19 +150,17 @@ default_workdir = /work
 # allow_exec = false
 # allow_apply_patch = false
 
-# Optional plain-HTTP bearer authentication.
-# http_auth_bearer_token = replace-me
 ```
 
 For TLS, set `transport = tls` and provide the daemon certificate, private key,
 and CA paths. The broker target must use `https://`, with matching client
-credentials. For plain HTTP, leave TLS disabled and set
+credentials. For a plain transport, leave TLS disabled and set
 `allow_insecure_http = true` on the broker target.
 
 Reverse mode is exclusive with a direct listener. Set `connection_mode=reverse`
-and the broker connection, transport, and authentication settings shown in
+and the broker connection and transport settings shown in
 `config/daemon-cpp.example.ini`. Reverse TLS requires a TLS-enabled build;
-plain reverse mode requires `reverse_bearer_token`.
+plain reverse mode requires `reverse_allow_insecure_http = true`.
 
 Optional settings cover:
 
@@ -301,7 +294,7 @@ source-tree development.
 - Windows XP and newer GNU/MSVC paths resolve `auto` to OpenSSL;
 - older Windows compatibility paths resolve `auto` to TLS off.
 
-Use `TLS=off` when plain HTTP is intentional. For OpenSSL-backed TLS builds
+Use `TLS=off` when an explicit plain transport is intentional. For OpenSSL-backed TLS builds
 without a system OpenSSL installation, prepare the matching dependency and pass
 its install directory:
 

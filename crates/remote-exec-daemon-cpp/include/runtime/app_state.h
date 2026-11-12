@@ -8,8 +8,6 @@
 #include "core/config.h"
 #include "policy/filesystem_sandbox.h"
 
-class PortTunnelService;
-
 struct AppMetadata {
     std::string daemon_instance_id;
     std::string hostname;

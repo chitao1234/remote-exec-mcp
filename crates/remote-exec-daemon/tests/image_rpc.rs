@@ -448,8 +448,8 @@ async fn image_read_reports_permission_denied_as_internal_error() {
     blocked_perms.set_mode(0o000);
     std::fs::set_permissions(&hidden, blocked_perms).unwrap();
 
-    let response = fixture
-        .raw_post_json(
+    let err = fixture
+        .rpc_error(
             "/v1/image/read",
             &ImageReadRequest {
                 path: "hidden/blocked.png".to_string(),
@@ -463,14 +463,6 @@ async fn image_read_reports_permission_denied_as_internal_error() {
     restored_perms.set_mode(original_mode);
     std::fs::set_permissions(&hidden, restored_perms).unwrap();
 
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
-    let err = response
-        .json::<remote_exec_proto::rpc::RpcErrorBody>()
-        .await
-        .unwrap();
     assert_eq!(err.wire_code(), "internal_error");
     assert!(err.message.contains("blocked.png") || err.message.contains("Permission denied"));
 }

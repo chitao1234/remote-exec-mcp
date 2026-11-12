@@ -186,6 +186,50 @@ pub async fn wait_until_ready_http(
     });
 }
 
+/// Polls a daemon's yamux listener until a handshake completes or `timeout` elapses.
+pub async fn wait_until_ready_mux(
+    addr: std::net::SocketAddr,
+    timeout: Duration,
+    poll: Duration,
+    description: &str,
+) {
+    remote_exec_broker::install_crypto_provider().unwrap();
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                let io: remote_exec_mux::BoxedIo = Box::new(stream);
+                let (handle, _inbound, _) =
+                    remote_exec_mux::start_client(io, yamux::Config::default());
+                let hello = async {
+                    let mut control = handle.open_stream().await?;
+                    remote_exec_mux::write_hello(
+                        &mut control,
+                        &remote_exec_proto::wire_contract::Hello {
+                            protocol_version:
+                                remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                            broker_id: "readiness-probe".to_string(),
+                            capabilities: vec!["mux".to_string()],
+                        },
+                    )
+                    .await?;
+                    remote_exec_mux::read_welcome(&mut control).await
+                };
+                if tokio::time::timeout(Duration::from_millis(500), hello)
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(poll).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("{description} at {addr} did not complete a mux handshake within {timeout:?}")
+    });
+}
+
 /// Polls a streamable HTTP MCP broker's initialize endpoint until it responds
 /// successfully or `timeout` elapses.
 pub async fn wait_until_ready_mcp_http(

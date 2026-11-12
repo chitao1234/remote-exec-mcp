@@ -239,9 +239,6 @@ ${HOST_TEST_OBJ_DIR}/${src:S|.cpp|.o|}: ${src} ${POSIX_CONFIG_HEADER}
 	${HOST_CXX} ${HOST_TEST_CPPFLAGS} ${HOST_TEST_CXXFLAGS} ${DEPFLAGS} -c -o ${.TARGET} ${src}
 .endfor
 
-${HOST_PROD_OBJ_DIR}/src/rpc/server_route_common.o \
-${HOST_TEST_OBJ_DIR}/src/rpc/server_route_common.o: ${BUILD_VERSION_HEADER}
-
 ${BUILD_VERSION_HEADER}: ${BUILD_VERSION_SCRIPT} force-build-version
 	sh ${BUILD_VERSION_SCRIPT} ${.TARGET}
 

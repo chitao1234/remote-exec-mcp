@@ -40,8 +40,8 @@ allow_login_shell = true
 #ttl = "24h"
 
 # Optional. Defaults to "tls" when the daemon is built with the default `tls`
-# Cargo feature. Set to "http" to serve the Rust daemon over plain HTTP
-# without TLS or client-certificate authentication.
+# Cargo feature. Set to "http" to carry yamux over plain TCP without TLS or
+# client-certificate authentication.
 #transport = "http"
 
 # Optional. Omit to auto-detect PTY support, or set to "none" to disable TTY.
@@ -72,12 +72,6 @@ allow_login_shell = true
 # existing target file's text encoding instead of requiring UTF-8.
 #experimental_apply_patch_target_encoding_autodetect = true
 
-# Optional HTTP bearer auth. Supported on both `http` and `tls` transports.
-# This authenticates broker requests but does not add encryption or integrity
-# protection when you use plain HTTP.
-#[http_auth]
-#bearer_token = "replace-me"
-
 # Optional. Per-operation yield-time policy overrides. `min_ms` silently raises
 # smaller caller-provided values, `default_ms` applies when the caller omits
 # `yield_time_ms`, and `max_ms` caps larger values.
@@ -95,11 +89,6 @@ allow_login_shell = true
 #default_ms = 250
 #max_ms = 30000
 #min_ms = 250
-
-# Optional. Maximum time in milliseconds the daemon allows a single RPC request
-# to run before returning HTTP 408. Does not apply to port tunnel connections
-# (which are long-lived). Defaults to 300000 (5 minutes).
-#request_timeout_ms = 300000
 
 # Optional daemon-side forwarding limits.
 # Daemons enforce all values below daemon-wide. C++ builds expose equivalent flat

@@ -34,11 +34,11 @@ pub struct CppDaemonBrokerFixture {
 
 impl CppDaemonBrokerFixture {
     pub async fn spawn() -> Option<Self> {
-        Self::spawn_with_daemon_config("").await
+        Self::spawn_mux().await
     }
 
     pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, "", false, None).await
+        Self::spawn_mux_with_daemon_config(extra_daemon_config).await
     }
 
     /// Spawns with extra broker config appended after `[local]`, which is where
@@ -47,7 +47,7 @@ impl CppDaemonBrokerFixture {
         extra_daemon_config: &str,
         extra_broker_config: &str,
     ) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, false, None).await
+        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, true, None).await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -145,15 +145,9 @@ impl CppDaemonBrokerFixture {
             true,
         )
         .await;
-        #[cfg(feature = "broker-tls")]
-        let raw_stream = mux || certs.is_some();
-        #[cfg(not(feature = "broker-tls"))]
-        let raw_stream = mux;
         let proxy = TunnelDropProxy::spawn(
             backend_addr,
             TunnelDropProxyOptions {
-                raw_stream,
-                rewrite_plain_requests: false,
                 panic_context: "C++ tunnel-drop proxy",
             },
         )
@@ -284,11 +278,6 @@ pty = "none"
             .await
             .unwrap()
     }
-
-    pub async fn drop_port_tunnels(&self) {
-        self.proxy.drop_port_tunnels().await;
-        self.proxy.assert_no_task_panics().await;
-    }
 }
 
 impl Drop for CppDaemonBrokerFixture {
@@ -351,8 +340,6 @@ impl CppMuxPairBrokerFixture {
             let proxy = TunnelDropProxy::spawn(
                 backend_addr,
                 TunnelDropProxyOptions {
-                    raw_stream: true,
-                    rewrite_plain_requests: false,
                     panic_context: "C++ mux pair tunnel-drop proxy",
                 },
             )
@@ -659,17 +646,12 @@ impl CppReverseBrokerFixture {
         let daemon_config = tempdir.path().join("daemon-cpp.ini");
         let daemon_workdir = tempdir.path().join("daemon-workdir");
         std::fs::create_dir_all(&daemon_workdir).unwrap();
-        let bearer_token = "cpp-reverse-secret";
-
         std::fs::write(
             &broker_config,
             format!(
                 r#"[targets.{CPP_TARGET}]
 base_url = "reverse://"
 expected_daemon_name = "{CPP_TARGET}"
-
-[targets.{CPP_TARGET}.http_auth]
-bearer_token = "{bearer_token}"
 
 [reverse]
 listen = "{reverse_addr}"
@@ -682,7 +664,7 @@ allow_insecure_http = true
 
         let replay_dir = tempdir.path().join("daemon-replay");
         let daemon_body = format!(
-            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_bearer_token = {bearer_token}\nreverse_min_idle_connections = 1\nreverse_max_connections = 2\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\n",
+            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),
@@ -843,13 +825,13 @@ async fn spawn_cpp_daemon_with_bound_addr(
     let child = spawn_cpp_daemon_process(&mut daemon).await;
     let daemon_addr = wait_for_bound_addr_file(bound_addr_file, "C++ daemon").await;
     if wait_for_http_ready {
-        wait_until_ready_http(daemon_addr).await;
+        wait_until_ready_mux(daemon_addr).await;
     }
     (child, daemon_addr)
 }
 
-async fn wait_until_ready_http(addr: std::net::SocketAddr) {
-    super::wait_until_ready_http(addr, CPP_READY_TIMEOUT, CPP_READY_POLL, "real C++ daemon").await;
+async fn wait_until_ready_mux(addr: std::net::SocketAddr) {
+    super::wait_until_ready_mux(addr, CPP_READY_TIMEOUT, CPP_READY_POLL, "real C++ daemon").await;
 }
 
 async fn wait_until_ready_mcp_http(url: &str) {

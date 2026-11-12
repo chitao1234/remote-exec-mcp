@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "http/http_helpers.h"
+#include "core/json_value.h"
 #include "test_assert.h"
 #include "test_filesystem.h"
 

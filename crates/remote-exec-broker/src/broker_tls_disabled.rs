@@ -3,7 +3,9 @@ use crate::config::TargetConfig;
 pub(crate) const BROKER_TLS_FEATURE_REQUIRED_MESSAGE: &str =
     "https:// support requires the remote-exec-broker `broker-tls` Cargo feature";
 
-pub(crate) async fn build_daemon_https_client(_: &TargetConfig) -> anyhow::Result<reqwest::Client> {
+pub(crate) async fn build_daemon_tls_connector(
+    _: &TargetConfig,
+) -> anyhow::Result<tokio_rustls::TlsConnector> {
     anyhow::bail!(BROKER_TLS_FEATURE_REQUIRED_MESSAGE);
 }
 

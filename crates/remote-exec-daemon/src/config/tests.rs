@@ -67,7 +67,6 @@ async fn load_accepts_http_transport_without_tls_block() {
     let dir = tempfile::tempdir().unwrap();
     let config = load_http_config_with_extra(&dir, "").await.unwrap();
     assert!(matches!(config.transport, DaemonTransport::Http));
-    assert!(config.http_auth.is_none());
     assert!(config.tls.is_none());
     assert_eq!(config.yield_time, YieldTimeConfig::default());
     assert_eq!(
@@ -398,51 +397,6 @@ async fn load_accepts_experimental_apply_patch_target_encoding_autodetect() {
     .await
     .unwrap();
     assert!(config.experimental_apply_patch_target_encoding_autodetect);
-}
-
-#[tokio::test]
-async fn load_accepts_http_bearer_auth() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = load_http_config_with_extra(
-        &dir,
-        r#"
-[http_auth]
-bearer_token = "shared-secret"
-"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        config
-            .http_auth
-            .as_ref()
-            .map(|auth| auth.bearer_token.as_str()),
-        Some("shared-secret")
-    );
-    assert_eq!(
-        config
-            .http_auth
-            .as_ref()
-            .map(|auth| auth.authorization_header_value()),
-        Some("Bearer shared-secret".to_string())
-    );
-}
-
-#[tokio::test]
-async fn load_rejects_empty_http_bearer_auth() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = load_http_config_error(
-        &dir,
-        r#"
-[http_auth]
-bearer_token = ""
-"#,
-    )
-    .await;
-    assert!(
-        err.contains("http_auth.bearer_token must not be empty"),
-        "unexpected error: {err}"
-    );
 }
 
 #[tokio::test]

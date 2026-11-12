@@ -2,17 +2,36 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
+use remote_exec_mux::{BoxedIo, read_response_json};
 use remote_exec_proto::rpc::RpcErrorBody;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
+#[derive(Clone)]
+pub struct TlsClientConfig {
+    pub cert_pem: PathBuf,
+    pub key_pem: PathBuf,
+    pub ca_pem: PathBuf,
+    pub server_name: String,
+}
+
+impl TlsClientConfig {
+    pub fn from_certs(certs: &super::certs::TestCerts, server_name: impl Into<String>) -> Self {
+        Self {
+            cert_pem: certs.client_cert.clone(),
+            key_pem: certs.client_key.clone(),
+            ca_pem: certs.ca_cert.clone(),
+            server_name: server_name.into(),
+        }
+    }
+}
+
 pub struct DaemonFixture {
     pub _tempdir: TempDir,
-    pub client: reqwest::Client,
     pub addr: SocketAddr,
-    scheme: &'static str,
+    tls: Option<TlsClientConfig>,
     #[allow(dead_code, reason = "Shared across daemon integration test crates")]
     pub workdir: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
@@ -23,85 +42,138 @@ pub struct DaemonFixture {
 impl DaemonFixture {
     pub(crate) fn new(
         tempdir: TempDir,
-        client: reqwest::Client,
         addr: SocketAddr,
-        scheme: &'static str,
+        tls: Option<TlsClientConfig>,
         workdir: PathBuf,
         shutdown: oneshot::Sender<()>,
         server_thread: JoinHandle<anyhow::Result<()>>,
     ) -> Self {
         Self {
             _tempdir: tempdir,
-            client,
             addr,
-            scheme,
+            tls,
             workdir,
             shutdown: Some(shutdown),
             server_thread: Some(server_thread),
         }
     }
 
-    pub fn url(&self, path: &str) -> String {
-        format!("{}://{}{}", self.scheme, self.addr, path)
-    }
-
-    pub async fn raw_post_json<Req>(&self, path: &str, body: &Req) -> reqwest::Response
-    where
-        Req: Serialize + ?Sized,
-    {
-        self.client
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .unwrap()
-    }
-
-    pub async fn raw_post_bytes(
-        &self,
-        path: &str,
-        headers: &[(&str, String)],
-        body: Vec<u8>,
-    ) -> reqwest::Response {
-        let mut request = self.client.post(self.url(path));
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        request.body(body).send().await.unwrap()
+    pub async fn connect_mux(&self) -> super::mux_client::TestMux {
+        let io = connect_io(self.addr, self.tls.as_ref()).await.unwrap();
+        super::mux_client::connect_io(io, &unique_broker_id()).await
     }
 
     pub async fn rpc<Req, Resp>(&self, path: &str, body: &Req) -> Resp
     where
-        Req: Serialize + ?Sized,
+        Req: Serialize,
         Resp: DeserializeOwned,
     {
-        self.client
-            .post(self.url(path))
-            .json(body)
-            .send()
+        self.rpc_result(path, body).await.unwrap()
+    }
+
+    pub async fn rpc_result<Req, Resp>(&self, path: &str, body: &Req) -> anyhow::Result<Resp>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let operation = operation_for_path(path);
+        let io = connect_io(self.addr, self.tls.as_ref()).await?;
+        let mux = super::mux_client::try_connect_io(io, &unique_broker_id()).await?;
+        let mut stream = mux.write_request(operation, body).await;
+        read_response_json(&mut stream, operation)
             .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json::<Resp>()
-            .await
-            .unwrap()
+            .map_err(|error| anyhow::anyhow!(error))
     }
 
     pub async fn rpc_error<Req>(&self, path: &str, body: &Req) -> RpcErrorBody
     where
-        Req: Serialize + ?Sized,
+        Req: Serialize,
     {
-        let response = self
-            .client
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        assert!(!response.status().is_success());
-        response.json::<RpcErrorBody>().await.unwrap()
+        let operation = operation_for_path(path);
+        let mux = super::mux_client::connect_io(
+            connect_io(self.addr, self.tls.as_ref()).await.unwrap(),
+            &unique_broker_id(),
+        )
+        .await;
+        let mut stream = mux.write_request(operation, body).await;
+        match read_response_json::<serde_json::Value>(&mut stream, operation).await {
+            Ok(value) => panic!("expected an RPC error, got {value}"),
+            Err(error) => match error {
+                remote_exec_mux::RpcError::Remote(error) => {
+                    RpcErrorBody::new_raw(error.code.as_str().to_string(), error.message)
+                }
+                other => panic!("unexpected RPC failure: {other}"),
+            },
+        }
     }
+}
+
+fn unique_broker_id() -> String {
+    format!("daemon-test-{}", uuid::Uuid::new_v4())
+}
+
+fn operation_for_path(path: &str) -> remote_exec_mux::RpcOperation {
+    match path {
+        "/v1/target-info" => remote_exec_mux::RpcOperation::TargetInfo,
+        "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecStart,
+        "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
+        "/v1/patch/apply" => remote_exec_mux::RpcOperation::PatchApply,
+        "/v1/image/read" => remote_exec_mux::RpcOperation::ImageRead,
+        "/v1/file/read" => remote_exec_mux::RpcOperation::FileRead,
+        "/v1/file/write" => remote_exec_mux::RpcOperation::FileWrite,
+        "/v1/file/edit" => remote_exec_mux::RpcOperation::FileEdit,
+        other => panic!("unsupported daemon test RPC path `{other}`"),
+    }
+}
+
+pub async fn connect_io(
+    addr: SocketAddr,
+    tls: Option<&TlsClientConfig>,
+) -> anyhow::Result<BoxedIo> {
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
+    match tls {
+        None => Ok(Box::new(stream)),
+        Some(tls) => connect_tls(stream, tls).await,
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn connect_tls(
+    stream: tokio::net::TcpStream,
+    tls: &TlsClientConfig,
+) -> anyhow::Result<BoxedIo> {
+    use rustls::RootCertStore;
+    use rustls::pki_types::ServerName;
+
+    let (cert_pem, key_pem, ca_pem) = tokio::try_join!(
+        tokio::fs::read(&tls.cert_pem),
+        tokio::fs::read(&tls.key_pem),
+        tokio::fs::read(&tls.ca_pem),
+    )?;
+    let mut cert_reader = cert_pem.as_slice();
+    let certs = rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    let mut key_reader = key_pem.as_slice();
+    let key = rustls_pemfile::private_key(&mut key_reader)?.expect("missing client key");
+    let mut roots = RootCertStore::empty();
+    let mut ca_reader = ca_pem.as_slice();
+    for cert in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(cert?)?;
+    }
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)?;
+    let server_name = ServerName::try_from(tls.server_name.clone())?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
+    Ok(Box::new(connector.connect(server_name, stream).await?))
+}
+
+#[cfg(not(feature = "tls"))]
+async fn connect_tls(
+    _stream: tokio::net::TcpStream,
+    _tls: &TlsClientConfig,
+) -> anyhow::Result<BoxedIo> {
+    anyhow::bail!("TLS daemon tests require the daemon `tls` feature")
 }
 
 impl Drop for DaemonFixture {

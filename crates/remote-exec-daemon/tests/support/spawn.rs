@@ -66,7 +66,6 @@ pub(crate) fn base_daemon_config(
         default_workdir: default_workdir.to_path_buf(),
         windows_posix_root: None,
         transport: DaemonTransport::Http,
-        http_auth: None,
         sandbox: None,
         enable_transfer_compression: true,
         transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
@@ -95,7 +94,6 @@ pub(crate) fn base_daemon_config(
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,
         tls: None,
-        request_timeout_ms: 300_000,
     }
 }
 
@@ -125,21 +123,23 @@ pub(super) enum StartupWaitOutcome {
 }
 
 pub(super) async fn wait_until_ready(
-    client: &reqwest::Client,
-    url: &str,
+    addr: SocketAddr,
+    tls: Option<&super::fixture::TlsClientConfig>,
     server_thread: &JoinHandle<anyhow::Result<()>>,
 ) -> StartupWaitOutcome {
     match poll_until_ready(
         STARTUP_POLL_ATTEMPTS,
         STARTUP_POLL_INTERVAL,
         || async {
-            client
-                .post(url)
-                .header(reqwest::header::CONNECTION, "close")
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .is_ok()
+            let Ok(io) = super::fixture::connect_io(addr, tls).await else {
+                return false;
+            };
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                super::mux_client::try_connect_io(io, "daemon-test"),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok())
         },
         || server_thread.is_finished(),
     )
@@ -274,20 +274,10 @@ async fn spawn_daemon_with_pty_mode(
     let config = base_daemon_config(target, addr, &workdir, pty, process_environment);
 
     let (shutdown, server_thread) = spawn_background_daemon(config, listener);
-    let client = reqwest::Client::builder().build().unwrap();
-    let startup =
-        wait_until_ready(&client, &format!("http://{addr}/v1/health"), &server_thread).await;
+    let startup = wait_until_ready(addr, None, &server_thread).await;
 
     if startup == StartupWaitOutcome::Ready {
-        return DaemonFixture::new(
-            tempdir,
-            client,
-            addr,
-            "http",
-            workdir,
-            shutdown,
-            server_thread,
-        );
+        return DaemonFixture::new(tempdir, addr, None, workdir, shutdown, server_thread);
     }
 
     let err = startup_failure_error(
@@ -442,20 +432,10 @@ exec_output = {{ dir = {exec_output_dir} }}
     config.process_environment = process_environment;
 
     let (shutdown, server_thread) = spawn_background_daemon(config, listener);
-    let client = reqwest::Client::builder().build().unwrap();
-    let startup =
-        wait_until_ready(&client, &format!("http://{addr}/v1/health"), &server_thread).await;
+    let startup = wait_until_ready(addr, None, &server_thread).await;
 
     if startup == StartupWaitOutcome::Ready {
-        return DaemonFixture::new(
-            tempdir,
-            client,
-            addr,
-            "http",
-            workdir,
-            shutdown,
-            server_thread,
-        );
+        return DaemonFixture::new(tempdir, addr, None, workdir, shutdown, server_thread);
     }
 
     let err = startup_failure_error(

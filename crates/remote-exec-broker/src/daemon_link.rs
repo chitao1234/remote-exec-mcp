@@ -869,7 +869,6 @@ mod tests {
             default_workdir: workdir,
             windows_posix_root: None,
             transport: remote_exec_daemon::config::DaemonTransport::Http,
-            http_auth: None,
             sandbox: None,
             enable_transfer_compression: true,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
@@ -892,7 +891,6 @@ mod tests {
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_host::config::ProcessEnvironment::capture_current(),
             tls: None,
-            request_timeout_ms: 300_000,
         };
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(remote_exec_daemon::test_support::run_until_on_listener(
@@ -908,7 +906,6 @@ mod tests {
     fn target_config(addr: std::net::SocketAddr) -> TargetConfig {
         TargetConfig {
             base_url: format!("http://{addr}"),
-            http_auth: None,
             timeouts: TargetTimeoutConfig::default(),
             ca_pem: None,
             client_cert_pem: None,
@@ -917,7 +914,6 @@ mod tests {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
-            mux: true,
         }
     }
 

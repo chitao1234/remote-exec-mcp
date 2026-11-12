@@ -415,4 +415,8 @@ impl TargetBackendClient for LocalDaemonClient {
     ) -> BoxFuture<'_, Result<PortTunnel, DaemonClientError>> {
         Box::pin(async move { PortTunnel::local(self.port_tunnel_state(), max_queued_bytes).await })
     }
+
+    fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        Some(LocalDaemonClient::daemon_link(self))
+    }
 }

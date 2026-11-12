@@ -102,13 +102,14 @@ The architecture is intentionally split:
 - `remote-exec-host`: shared Rust host runtime used by the Rust daemon and
   broker-host `local` behavior. It owns transport-neutral exec, patch, text
   file, image, transfer, path, sandbox, and port-forward host logic.
-- `remote-exec-daemon`: per-machine Rust HTTP/1.1 JSON daemon. It supports mTLS
-  by default, optional plain HTTP, command sessions, patching, text file
-  reads/writes/edits, image reads, streamed transfer, sandbox checks, and
-  v4 port-forward upgrade tunnels.
+- `remote-exec-daemon`: per-machine Rust daemon. It serves yamux control, RPC,
+  transfer, and forwarding streams over mTLS by default or an explicit plain
+  transport, with command sessions, patching, text file reads/writes/edits,
+  image reads, streamed transfer, and sandbox checks.
 - `remote-exec-daemon-cpp`: C++11 daemon. It implements the broker-daemon
-  protocol and supports optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL
-  mTLS, explicit plain HTTP, and native POSIX and Windows builds.
+  yamux protocol and supports optional OpenSSL or LibreSSL mTLS, POSIX
+  BoringSSL mTLS, an explicit plain transport, and native POSIX and Windows
+  builds.
 - `remote-exec-proto`: shared MCP tool schemas, broker-daemon RPC payloads,
   path helpers, sandbox helpers, and port-forward protocol types.
 - `remote-exec-admin`: operator CLI for certificate/bootstrap workflows.
@@ -129,8 +130,8 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `crates/remote-exec-broker/src/tools/`: MCP tool handlers.
 - `crates/remote-exec-broker/src/port_forward/`: broker-owned forward store,
   supervision, TCP/UDP bridges, reconnect state, and limits.
-- `crates/remote-exec-broker/tests/`: MCP/broker, CLI, transfer, TLS, HTTP,
-  port-forward, and multi-target coverage.
+- `crates/remote-exec-broker/tests/`: MCP/broker, CLI, transfer, TLS, plain
+  transport, port-forward, and multi-target coverage.
 - `crates/remote-exec-host/src/`: shared host runtime.
 - `crates/remote-exec-host/src/exec/`: host-local command/session backends.
 - `crates/remote-exec-host/src/transfer/`: streamed transfer source/destination
@@ -138,7 +139,7 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `crates/remote-exec-host/src/file.rs`: host-local hidden file tool logic.
 - `crates/remote-exec-host/src/port_forward/`: daemon-side v4 tunnel session
   and TCP/UDP endpoint runtime.
-- `crates/remote-exec-daemon/src/`: Rust daemon config, TLS, HTTP routes, and
+- `crates/remote-exec-daemon/src/`: Rust daemon config, TLS, mux serving, and
   RPC handler glue around `remote-exec-host`.
 - `crates/remote-exec-daemon/tests/`: Rust daemon RPC coverage.
 - `crates/remote-exec-daemon-cpp/`: C++ daemon source and headers, config
@@ -227,9 +228,9 @@ When changing broker-daemon RPC contracts:
 
 - update `crates/remote-exec-proto/src/rpc.rs` or `src/rpc/`
 - update `crates/remote-exec-broker/src/daemon_client.rs`
-- update Rust daemon HTTP route/handler paths
+- update Rust daemon mux route/handler paths
 - update `remote-exec-host` if the host runtime owns the behavior
-- update `remote-exec-daemon-cpp` for routes implemented by the C++ daemon
+- update `remote-exec-daemon-cpp` for RPC implemented by the C++ daemon
 - keep typed RPC error codes stable where retry, normalization, or tests depend
   on them
 - protocol changes are allowed when they simplify a bad design or satisfy a new
@@ -242,9 +243,9 @@ When changing `remote_forward_ports`:
 - update `crates/remote-exec-broker/src/tools/port_forward.rs`
 - update `crates/remote-exec-broker/src/port_forward/`
 - update `crates/remote-exec-host/src/port_forward/`
-- update `crates/remote-exec-daemon/src/port_forward.rs`
-- update `crates/remote-exec-daemon-cpp/include/port_tunnel*.h` and
-  `crates/remote-exec-daemon-cpp/src/port_tunnel*.cpp` for port-forward behavior
+- update `crates/remote-exec-daemon/src/mux/` for daemon-side forwarding
+- update `crates/remote-exec-daemon-cpp/include/mux/` and
+  `crates/remote-exec-daemon-cpp/src/mux/` for C++ daemon forwarding behavior
 - update broker, daemon, C++ tests, README, and config examples; update the skill
   only for caller-visible workflow changes that qualify under its content
   boundary

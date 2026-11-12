@@ -15,14 +15,10 @@
 #include "core/logging.h"
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
-#include "http/reactor_http_conn.h"
 #include "mux/mux_service.h"
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
-#include "port_forward/tunnel_service.h"
 #include "rpc/mux_rpc.h"
-#include "rpc/reactor_router.h"
-#include "runtime/connection_dispatch.h"
 #include "runtime/route_context.h"
 #include "tls/tls_connection_transport.h"
 
@@ -117,25 +113,6 @@ SOCKET create_listener_socket(const DaemonConfig& config) {
     return listener;
 }
 
-std::size_t tunnel_socket_capacity(const DaemonConfig& config) {
-    const std::size_t max = std::numeric_limits<std::size_t>::max();
-    std::size_t total = 64U;
-    const unsigned long limits[] = {
-        config.port_forward_limits.max_active_tcp_streams,
-        config.port_forward_limits.max_retained_listeners,
-        config.port_forward_limits.max_udp_binds,
-        config.port_forward_limits.max_retained_sessions,
-    };
-    for (std::size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
-        const std::size_t value = static_cast<std::size_t>(limits[i]);
-        total = value > max - total ? max : total + value;
-    }
-    // Tunnel control connections are not part of these resource limits, so
-    // keep the loop at least as large as the POSIX backend's normal ceiling.
-    const std::size_t minimum = 4096U;
-    return total < minimum ? minimum : total;
-}
-
 std::size_t required_shards(const DaemonConfig& config) {
     const std::size_t per_shard = EventLoop::max_watched_sockets();
     const std::size_t configured = config.io_threads == 0UL ? 1U : config.io_threads;
@@ -162,8 +139,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         Done,
     };
 
-    ReverseConn(ReactorServer* server_value, std::uint64_t id_value, bool mux_value)
-        : server(server_value), id(id_value), mux(mux_value), socket(), stream(), state(Connecting),
+    ReverseConn(ReactorServer* server_value, std::uint64_t id_value)
+        : server(server_value), id(id_value), socket(), stream(), state(Connecting),
           registration_offset(0U), timer(0U), timer_armed(false), finished(false) {}
 
     ~ReverseConn() {
@@ -353,12 +330,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->loops_[0]->remove(stream->native_fd());
         std::shared_ptr<Stream> handed = stream;
         stream.reset();
-        server->reverse_attempt_finished(true, mux);
-        if (mux) {
-            server->serve_reverse_mux(handed);
-        } else {
-            server->serve_reverse_connection(handed);
-        }
+        server->reverse_attempt_finished(true);
+        server->serve_reverse_mux(handed);
     }
 
     void fail() {
@@ -375,7 +348,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             socket.reset();
         }
         log_message(LOG_WARN, "server", "reverse connection attempt failed");
-        server->reverse_attempt_finished(false, mux);
+        server->reverse_attempt_finished(false);
     }
 
     void arm_timer() {
@@ -406,7 +379,6 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     ReactorServer* server;
     std::uint64_t id;
-    bool mux;
     UniqueSocket socket;
     std::shared_ptr<Stream> stream;
     State state;
@@ -420,14 +392,11 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
 ReactorServer::ReactorServer(const DaemonConfig& config)
     : config_(config), metadata_(), sandbox_(), shutting_down_(false), loops_(), loop_threads_(),
-      tunnel_loop_(), tunnel_thread_(),
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
-      router_(), mux_(), listener_(), connections_mutex_(), connections_(), shard_connections_(),
-      next_shard_(0U), next_connection_id_(1U), bound_port_(0U), listener_paused_(false),
-      finalized_(false), reverse_live_(0UL), reverse_busy_(0UL), reverse_max_(0UL),
-      reverse_connect_in_progress_(false), reverse_next_attempt_ms_(0U), reverse_mux_active_(false),
-      reverse_mux_connect_in_progress_(false), reverse_mux_next_attempt_ms_(0U),
-      next_reverse_id_(1U) {
+      mux_rpc_(), mux_(), listener_(), connections_mutex_(), shard_connections_(), next_shard_(0U),
+      next_connection_id_(1U), bound_port_(0U), listener_paused_(false), finalized_(false),
+      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false),
+      reverse_mux_next_attempt_ms_(0U), next_reverse_id_(1U) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -478,14 +447,6 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         config_.exec_replay,
         config_.daemon_id.empty() ? config_.target : config_.daemon_id
     ));
-    tunnel_loop_.reset(new EventLoop(tunnel_socket_capacity(config_)));
-    tunnel_.reset(new TunnelService(
-        config_.port_forward_limits,
-        config_.http_auth_bearer_token,
-        tunnel_loop_.get(),
-        pool_.get()
-    ));
-    router_.reset(new ReactorRouter(config_, metadata_, sandbox_));
     mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
     std::vector<EventLoop*> mux_loops;
     mux_loops.reserve(loops_.size());
@@ -569,31 +530,13 @@ bool ReactorServer::start(std::string* error) {
             return false;
         }
     }
-    if (!tunnel_loop_ || !tunnel_loop_->valid()) {
-        if (error != nullptr) {
-            *error = "tunnel event loop initialization failed";
-        }
-        return false;
-    }
-
     std::size_t capacity = 0U;
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         capacity += shard_capacity(i);
     }
 
     if (config_.connection_mode == ConnectionMode::Reverse) {
-        reverse_max_ = std::min<unsigned long>(
-            config_.reverse_max_connections,
-            static_cast<unsigned long>(capacity)
-        );
-        if (reverse_max_ == 0UL) {
-            if (error != nullptr) {
-                *error = "reverse_max_connections exceeds the event loop shard capacity";
-            }
-            return false;
-        }
         schedule_exec_tick();
-        schedule_tunnel_tick();
         return true;
     }
 
@@ -623,7 +566,6 @@ bool ReactorServer::start(std::string* error) {
 
     bound_port_ = socket_bound_port_or_zero(listener_.get());
     schedule_exec_tick();
-    schedule_tunnel_tick();
     return true;
 }
 
@@ -634,9 +576,6 @@ void ReactorServer::run() {
     for (std::size_t i = 1; i < loops_.size(); ++i) {
         loop_threads_.push_back(std::thread([this, i]() { loops_[i]->run(); }));
     }
-    if (tunnel_loop_) {
-        tunnel_thread_ = std::thread([this]() { tunnel_loop_->run(); });
-    }
     loops_[0]->run();
     stop_loops();
     for (std::size_t i = 0; i < loop_threads_.size(); ++i) {
@@ -645,9 +584,6 @@ void ReactorServer::run() {
         }
     }
     loop_threads_.clear();
-    if (tunnel_thread_.joinable()) {
-        tunnel_thread_.join();
-    }
     finalize();
 }
 
@@ -664,9 +600,6 @@ void ReactorServer::request_stop() {
     });
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         loops_[i]->post([this, i]() { loops_[i]->stop(); });
-    }
-    if (tunnel_loop_) {
-        tunnel_loop_->post([this]() { tunnel_loop_->stop(); });
     }
 }
 
@@ -685,52 +618,23 @@ void ReactorServer::exec_tick() {
     schedule_exec_tick();
 }
 
-void ReactorServer::schedule_tunnel_tick() {
-    if (shutting_down_.load() || !tunnel_loop_) {
-        return;
-    }
-    tunnel_loop_->add_timer(platform::monotonic_ms() + 20U, [this]() { tunnel_tick(); });
-}
-
-void ReactorServer::tunnel_tick() {
-    if (tunnel_) {
-        tunnel_->tick();
-    }
-    schedule_tunnel_tick();
-}
-
 void ReactorServer::reverse_tick() {
     if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()) {
         return;
     }
     const std::uint64_t now = platform::monotonic_ms();
-    if (reverse_connect_in_progress_ || now < reverse_next_attempt_ms_) {
+    if (reverse_mux_active_ || reverse_mux_connect_in_progress_
+        || now < reverse_mux_next_attempt_ms_) {
         return;
     }
-    const unsigned long live = reverse_live_.load();
-    const unsigned long busy = reverse_busy_.load();
-    if (!reverse_mux_active_ && !reverse_mux_connect_in_progress_
-        && now >= reverse_mux_next_attempt_ms_) {
-        start_reverse_connect(true);
-    }
-    if (live >= reverse_max_) {
-        return;
-    }
-    if (live - std::min(live, busy) >= config_.reverse_min_idle_connections) {
-        return;
-    }
-    start_reverse_connect(false);
+    start_reverse_connect();
 }
 
-void ReactorServer::start_reverse_connect(bool mux) {
-    if (mux) {
-        reverse_mux_connect_in_progress_ = true;
-    } else {
-        reverse_connect_in_progress_ = true;
-    }
+void ReactorServer::start_reverse_connect() {
+    reverse_mux_connect_in_progress_ = true;
     const std::string host = config_.reverse_broker_host;
     const std::string service = std::to_string(config_.reverse_broker_port);
-    const bool posted = pool_->post([this, host, service, mux]() {
+    const bool posted = pool_->post([this, host, service]() {
         SocketAddressQuery query;
         query.family = AF_UNSPEC;
         query.socktype = SOCK_STREAM;
@@ -745,31 +649,30 @@ void ReactorServer::start_reverse_connect(bool mux) {
             &addresses,
             &resolve_error
         );
-        loops_[0]->post([this, addresses, resolved, resolve_error, mux]() {
+        loops_[0]->post([this, addresses, resolved, resolve_error]() {
             if (!resolved || addresses.empty()) {
                 log_message(LOG_WARN, "server", "reverse broker resolve failed: " + resolve_error);
-                reverse_attempt_finished(false, mux);
+                reverse_attempt_finished(false);
                 return;
             }
-            begin_reverse_connect(addresses, mux);
+            begin_reverse_connect(addresses);
         });
     });
     if (!posted) {
-        reverse_attempt_finished(false, mux);
+        reverse_attempt_finished(false);
     }
 }
 
-void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addresses, bool mux) {
+void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addresses) {
     if (shutting_down_.load() || addresses.empty()) {
-        reverse_attempt_finished(false, mux);
+        reverse_attempt_finished(false);
         return;
     }
-    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++, mux));
+    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
     const std::string payload = "{\"protocol_version\":1,\"target\":\""
                                 + json_escape(config_.target) + "\",\"daemon_instance_id\":\""
-                                + json_escape(metadata_.daemon_instance_id) + "\",\"protocol\":\""
-                                + (mux ? "mux" : "http") + "\",\"bearer_token\":\""
-                                + json_escape(config_.reverse_bearer_token) + "\"}";
+                                + json_escape(metadata_.daemon_instance_id)
+                                + "\",\"protocol\":\"mux\"}";
     const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
     conn->registration.assign(REVERSE_MAGIC, 8U);
     conn->registration.push_back(static_cast<char>((payload_size >> 24U) & 0xffU));
@@ -790,51 +693,6 @@ void ReactorServer::begin_reverse_connect(const std::vector<SocketAddress>& addr
         reverse_connections_.push_back(conn);
     }
     conn->start(addresses[0]);
-}
-
-void ReactorServer::serve_reverse_connection(const std::shared_ptr<Stream>& stream) {
-    std::size_t shard = 0U;
-    if (!assign_shard(&shard)) {
-        stream->close();
-        return;
-    }
-    reverse_live_.fetch_add(1UL);
-
-    std::shared_ptr<std::atomic<bool>> busy(new std::atomic<bool>(false));
-    HttpConn::Options options;
-    options.loop = loops_[shard].get();
-    options.pool = pool_.get();
-    options.router = router_.get();
-    options.tunnel = tunnel_.get();
-    options.max_header_bytes = config_.max_request_header_bytes;
-    options.max_body_bytes = config_.max_request_body_bytes;
-    options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
-    options.shutting_down = &shutting_down_;
-    options.on_first_request = [this, busy]() {
-        if (!busy->exchange(true)) {
-            reverse_busy_.fetch_add(1UL);
-        }
-    };
-    const std::uint64_t id = next_connection_id_++;
-    options.on_closed = [this, busy](std::uint64_t closed_id) {
-        on_conn_closed(closed_id);
-        if (busy->load()) {
-            reverse_busy_.fetch_sub(1UL);
-        }
-        reverse_live_.fetch_sub(1UL);
-    };
-
-    std::shared_ptr<HttpConn> connection(new HttpConn(id, shard, stream, options));
-    {
-        BasicLockGuard lock(connections_mutex_);
-        connections_[id] = connection;
-        ++shard_connections_[shard];
-    }
-    if (shard == 0U) {
-        connection->start();
-    } else {
-        loops_[shard]->post([connection]() { connection->start(); });
-    }
 }
 
 void ReactorServer::serve_reverse_mux(const std::shared_ptr<Stream>& stream) {
@@ -860,33 +718,20 @@ void ReactorServer::serve_reverse_mux(const std::shared_ptr<Stream>& stream) {
     });
 }
 
-void ReactorServer::reverse_attempt_finished(bool success, bool mux) {
-    if (mux) {
-        reverse_mux_connect_in_progress_ = false;
-        if (success) {
-            reverse_mux_active_ = true;
-            reverse_mux_next_attempt_ms_ = 0U;
-        } else {
-            reverse_mux_next_attempt_ms_ =
-                platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
-        }
-        return;
-    }
-    reverse_connect_in_progress_ = false;
-    if (!success) {
-        reverse_next_attempt_ms_ =
-            platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
+void ReactorServer::reverse_attempt_finished(bool success) {
+    reverse_mux_connect_in_progress_ = false;
+    if (success) {
+        reverse_mux_active_ = true;
+        reverse_mux_next_attempt_ms_ = 0U;
     } else {
-        reverse_next_attempt_ms_ = 0U;
+        reverse_mux_next_attempt_ms_ =
+            platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
     }
 }
 
 void ReactorServer::stop_loops() {
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         loops_[i]->stop();
-    }
-    if (tunnel_loop_) {
-        tunnel_loop_->stop();
     }
 }
 
@@ -960,63 +805,21 @@ void ReactorServer::accept_ready() {
             BasicLockGuard lock(connections_mutex_);
             ++shard_connections_[shard];
         }
-        std::shared_ptr<ConnectionDispatch> dispatch(new ConnectionDispatch(
-            stream,
-            loops_[shard].get(),
-            [this, id, shard](
-                const std::shared_ptr<Stream>& detected_stream,
-                const std::string& initial_input
-            ) { on_detected_connection(id, shard, detected_stream, initial_input); },
-            [this, shard]() { on_mux_conn_closed(shard); }
-        ));
+        std::shared_ptr<Stream> connection_stream = stream;
+        auto adopt = [this, id, shard, connection_stream]() {
+            if (mux_ != nullptr && mux_->adopt(id, shard, connection_stream, std::string())) {
+                return;
+            }
+            if (connection_stream) {
+                connection_stream->close();
+            }
+            on_mux_conn_closed(shard);
+        };
         if (shard == 0U) {
-            dispatch->start();
+            adopt();
         } else {
-            loops_[shard]->post([dispatch]() { dispatch->start(); });
+            loops_[shard]->post(adopt);
         }
-    }
-}
-
-void ReactorServer::on_detected_connection(
-    std::uint64_t id,
-    std::size_t shard,
-    const std::shared_ptr<Stream>& stream,
-    const std::string& initial_input
-) {
-    if (!stream) {
-        on_mux_conn_closed(shard);
-        return;
-    }
-    if (!initial_input.empty() && static_cast<unsigned char>(initial_input[0]) == 0U) {
-        if (mux_ != nullptr && mux_->adopt(id, shard, stream, initial_input)) {
-            return;
-        }
-        stream->close();
-        on_mux_conn_closed(shard);
-        return;
-    }
-
-    HttpConn::Options options;
-    options.loop = loops_[shard].get();
-    options.pool = pool_.get();
-    options.router = router_.get();
-    options.tunnel = tunnel_.get();
-    options.max_header_bytes = config_.max_request_header_bytes;
-    options.max_body_bytes = config_.max_request_body_bytes;
-    options.idle_timeout_ms = config_.http_connection_idle_timeout_ms;
-    options.shutting_down = &shutting_down_;
-    options.on_closed = [this](std::uint64_t closed_id) { on_conn_closed(closed_id); };
-    options.initial_input = initial_input;
-
-    std::shared_ptr<HttpConn> connection(new HttpConn(id, shard, stream, options));
-    {
-        BasicLockGuard lock(connections_mutex_);
-        connections_[id] = connection;
-    }
-    if (shard == 0U) {
-        connection->start();
-    } else {
-        loops_[shard]->post([connection]() { connection->start(); });
     }
 }
 
@@ -1037,29 +840,6 @@ void ReactorServer::on_mux_conn_closed(std::size_t shard) {
     }
 }
 
-void ReactorServer::on_conn_closed(std::uint64_t id) {
-    bool resume = false;
-    {
-        BasicLockGuard lock(connections_mutex_);
-        std::map<std::uint64_t, std::shared_ptr<HttpConn>>::iterator it = connections_.find(id);
-        if (it == connections_.end()) {
-            return;
-        }
-        const std::size_t shard = it->second->shard_index();
-        connections_.erase(it);
-        if (shard < shard_connections_.size() && shard_connections_[shard] > 0U) {
-            --shard_connections_[shard];
-        }
-        if (listener_paused_) {
-            listener_paused_ = false;
-            resume = true;
-        }
-    }
-    if (resume && !loops_.empty()) {
-        loops_[0]->post([this]() { resume_listener(); });
-    }
-}
-
 void ReactorServer::finalize() {
     if (finalized_) {
         return;
@@ -1068,9 +848,6 @@ void ReactorServer::finalize() {
     shutting_down_.store(true);
     if (exec_) {
         exec_->cancel_all();
-    }
-    if (tunnel_) {
-        tunnel_->shutdown();
     }
     if (mux_) {
         mux_->close_all();
@@ -1097,23 +874,11 @@ void ReactorServer::finalize() {
         reverse_connections[i]->cancel();
     }
 
-    std::vector<std::shared_ptr<HttpConn>> connections;
     {
         BasicLockGuard lock(connections_mutex_);
-        connections.reserve(connections_.size());
-        for (std::map<std::uint64_t, std::shared_ptr<HttpConn>>::const_iterator it =
-                 connections_.begin();
-             it != connections_.end();
-             ++it) {
-            connections.push_back(it->second);
-        }
-        connections_.clear();
         for (std::size_t i = 0; i < shard_connections_.size(); ++i) {
             shard_connections_[i] = 0U;
         }
-    }
-    for (std::size_t i = 0; i < connections.size(); ++i) {
-        connections[i]->close();
     }
     if (listener_.valid()) {
         listener_.reset();

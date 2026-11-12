@@ -76,12 +76,6 @@ where
     CURRENT_REQUEST_CONTEXT.scope(context, future).await
 }
 
-pub(crate) fn current_request_id() -> Option<RequestId> {
-    CURRENT_REQUEST_CONTEXT
-        .try_with(|context| context.request_id.clone())
-        .ok()
-}
-
 pub(crate) fn current() -> Option<RequestContextSnapshot> {
     CURRENT_REQUEST_CONTEXT
         .try_with(RequestContext::snapshot)

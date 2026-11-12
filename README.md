@@ -51,7 +51,7 @@ cargo run -p remote-exec-broker --bin remote-exec -- \
 ```
 
 The C++ daemon provides a native C++11 runtime with optional OpenSSL or LibreSSL
-mutual TLS, POSIX BoringSSL mutual TLS, and explicit plain HTTP:
+mutual TLS, POSIX BoringSSL mutual TLS, and an explicit plain transport:
 
 ```bash
 make -C crates/remote-exec-daemon-cpp check-posix
@@ -87,9 +87,9 @@ Default-hidden file tools are available only when explicitly enabled under
 | `remote-exec-broker` | Public MCP server over stdio or streamable HTTP. It validates targets, routes calls, owns public `session_id` and `forward_id` namespaces, and can expose `local` as the broker host or as a relay to one configured remote. |
 | `remote-exec` | CLI client built from the broker crate. It can run against a config in-process or a streamable-HTTP broker. |
 | `apply_patch` | Standalone local CLI built by both the Rust host crate and C++ daemon build. It reads a Codex-style patch from standard input. `--help` prints built-in usage; `--help --help-file PATH` prints the supplied help file instead. Without `--help`, `--help-file PATH` is ignored. |
-| `remote-exec-daemon` | Rust per-machine daemon. It supports mutual TLS by default, optional plain HTTP, yamux RPC and forwarding, exec, patch, image, transfer, sandbox checks, and legacy v4 port-forward tunnels for non-mux clients. |
+| `remote-exec-daemon` | Rust per-machine daemon. It carries yamux RPC, transfer, and forwarding streams over mutual TLS by default or an explicit plain transport, and provides exec, patch, image, transfer, and sandbox checks. |
 | `remote-exec-host` | Shared Rust host runtime reused by the Rust daemon and broker-host `local` behavior. |
-| `remote-exec-daemon-cpp` | C++11 daemon with optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL mTLS, explicit plain HTTP, and native POSIX and Windows build paths. |
+| `remote-exec-daemon-cpp` | C++11 daemon with optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL mTLS, an explicit plain transport, and native POSIX and Windows build paths. |
 | `remote-exec-proto` | Public MCP schemas, broker-daemon RPC schemas, path and sandbox helpers, and port-forward protocol types. |
 | `remote-exec-admin` | Certificate/bootstrap CLI. |
 | `remote-exec-pki` | Reusable certificate generation, manifest, and private-key write helpers. |
@@ -122,10 +122,10 @@ Important invariants:
   both operations are supported for compatibility.
 - Temporarily unreachable targets can remain configured. Broker startup may
   succeed and verify a target before the first forwarded call.
-- Broker-daemon RPC uses a yamux connection over each target's existing TLS or
-  plain transport when `mux = true` (the default). Transfer and non-mux targets
-  continue to use HTTP/1.1 JSON. Port forwarding uses yamux streams on mux
-  targets and daemon-private HTTP/1.1 Upgrade tunnels on non-mux targets.
+- Broker-daemon RPC, transfer, and port forwarding all use yamux streams over
+  each target's TLS or plain transport. The transport layer provides
+  encryption and authentication; yamux provides multiplexing and stream
+  lifecycle.
 - Direct targets and daemon-initiated reverse targets preserve the same public
   MCP behavior and broker-owned ID namespaces.
 - `remote_forward_ports` v4 uses `X-Remote-Exec-Port-Tunnel-Version: 4`. Frame numbers
@@ -143,15 +143,15 @@ Use the example configs as the canonical shape:
 | File | Covers |
 | --- | --- |
 | `configs/broker.example.toml` | MCP transport, targets, TLS client credentials, reverse listener, embedded or relay `local`, host sandbox, hidden file tools, transfer limits, exec replay and transcripts, and forwarding limits. |
-| `configs/daemon.example.toml` | Rust daemon target name, listen/reverse mode, default workdir, TLS or HTTP transport, bearer auth, shell/PTY policy, sandbox, transfer, yield-time, exec replay, and forwarding limits. |
-| `crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini` | C++ daemon listen address, direct/reverse TLS or HTTP transport, default workdir, bearer auth, request/session/forwarding limits, yield-time limits, and sandbox. |
+| `configs/daemon.example.toml` | Rust daemon target name, listen/reverse mode, default workdir, TLS or plain transport, shell/PTY policy, sandbox, transfer, yield-time, exec replay, and forwarding limits. |
+| `crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini` | C++ daemon listen address, direct/reverse TLS or plain transport, default workdir, session/forwarding limits, yield-time limits, and sandbox. |
 
 Common rules:
 
 - `default_workdir` must already exist when a broker `[local]` target or daemon
   starts.
 - Target connections use TLS by default when the build supports it.
-- Plain HTTP targets must be configured with `allow_insecure_http = true` in the
+- Plain targets must be configured with `allow_insecure_http = true` in the
   broker.
 - The C++ daemon provides `exec_stream` pushed output and hosts the broker's
   `local` `transcript_sink`.
@@ -160,17 +160,16 @@ Common rules:
   the detected compatible library is used automatically. Windows XP and newer
   targets enable TLS automatically, while older Windows targets default to TLS
   off.
-- Plain daemon targets require `allow_insecure_http = true` and should usually
-  use bearer auth when they are not isolated by another trusted transport.
-- Reverse mode keeps one yamux connection plus a bounded adaptive HTTP lane pool
-  for non-mux operations. Daemons without a mux connection report a
-  reconnecting transport error instead of falling back to HTTP for transfers.
-- Targets configured with `mux = true` become healthy after the Hello/Welcome
-  handshake completes. While that connection is unavailable, RPC calls report a
-  reconnecting transport error instead of falling back to HTTP. The mux
-  handshake has a 10-second deadline.
-- Both daemons support reverse TLS and explicit insecure HTTP. C++ TLS builds
-  use OpenSSL, LibreSSL, or POSIX BoringSSL.
+- Plain daemon targets require `allow_insecure_http = true` and have no
+  additional request authentication; isolate them with another trusted
+  transport when that matters.
+- Reverse mode keeps one yamux connection. A daemon whose reverse connection is
+  unavailable reports a reconnecting transport error.
+- Targets become healthy after the yamux Hello/Welcome handshake completes.
+  While that connection is unavailable, RPC calls report a reconnecting
+  transport error. The handshake has a 10-second deadline.
+- Both daemons support reverse TLS and an explicit plain transport. C++ TLS
+  builds use OpenSSL, LibreSSL, or POSIX BoringSSL.
 - Direct mux connections rotate after `connection_rotate_after_ms` (default 10
   minutes) when idle. Open forwards and running transfers defer rotation; live
   exec sessions reattach at the archived offset, so rotation is invisible to
@@ -213,9 +212,9 @@ Generated broker and daemon leaf certificates are usable for both direct and
 reverse TLS. The broker leaf has client-auth usage for direct daemon requests
 and server-auth usage for the reverse listener, with a DNS SAN matching the
 broker common name. Each daemon leaf has server-auth usage for direct mode and
-client-auth usage for reverse lane registration, with its common name matching
-the configured target. Plain reverse mode requires the configured bearer token
-for lane registration and normal RPC authentication.
+client-auth usage for reverse registration, with its common name matching the
+configured target. Plain reverse mode carries yamux directly and is
+unauthenticated; enable TLS or isolate the listener when that matters.
 
 Development bootstrap:
 
@@ -260,8 +259,6 @@ Certificate notes:
   expiry, but skips URL host to certificate SAN matching.
 - `pinned_server_cert_pem` and `tls.pinned_client_cert_pem` add exact leaf
   certificate pins on top of normal CA validation.
-- Bearer auth authenticates requests but does not add confidentiality or
-  integrity on plain HTTP.
 
 ## Running
 
@@ -540,7 +537,7 @@ Sandbox rules are static allow/deny lists:
   endpoints reachable from each side, subject to configured forwarding limits
 
 Security is based on explicit target selection plus broker-to-daemon mutual TLS
-for normal Rust targets. Plain HTTP requires explicit opt-in.
+for normal Rust targets. Plain transport requires explicit opt-in.
 
 ## Reliability Notes
 
@@ -551,10 +548,9 @@ for normal Rust targets. Plain HTTP requires explicit opt-in.
   `unhealthy`. Both states use the shorter unhealthy interval, and any successful
   probe restores `healthy`.
 - Timed-out broker-daemon requests are never replayed.
-- After repeated direct-target timeouts without a successful HTTP response, the
-  broker replaces the target's HTTP client pool. Reverse targets additionally
-  discard queued idle lanes so the daemon replenishes them. Connection resets
-  remain warning-level while the target is healthy or `maybe_unhealthy`, but are
+- After repeated direct-target timeouts without a successful health response,
+  the broker rotates the target's mux connection. Connection resets remain
+  warning-level while the target is healthy or `maybe_unhealthy`, but are
   debug-level once repeated probes have marked it `unhealthy`; a successful
   daemon response restores warning-level reset logging.
 - `remote_exec_command` and `remote_write_stdin` use at least `yield_time_ms` plus a small
@@ -588,13 +584,13 @@ The C++ daemon implements the remote-exec daemon surface:
 
 | Area | C++ daemon behavior |
 | --- | --- |
-| Transport | Optional OpenSSL or LibreSSL direct/reverse mTLS, BoringSSL direct/reverse mTLS on POSIX, or explicit plain HTTP. TLS builds use `https://...`; plain targets use `http://...` and `allow_insecure_http = true`. |
-| Security | Mutual TLS with OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL on POSIX, optional bearer auth, certificate pinning, and static path sandboxing. |
+| Transport | Optional OpenSSL or LibreSSL direct/reverse mTLS, BoringSSL direct/reverse mTLS on POSIX, or explicit plain transport. TLS builds use `https://...`; plain targets use `http://...` and `allow_insecure_http = true`. All transports carry yamux. |
+| Security | Mutual TLS with OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL on POSIX, certificate pinning, and static path sandboxing. |
 | Exec | C++11 implementation for POSIX and Windows hosts. POSIX PTY is supported when the host can allocate one. GNU/MSVC Windows PTY support depends on vendored `winpty`. |
 | Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, streamed transfers over yamux, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. With `experimental_apply_patch_target_encoding_autodetect`, the file tools and `apply_patch` decode and rewrite a target file's detected encoding instead of requiring UTF-8. Can be omitted from the binary with `TEXT_ENCODING=off`. |
 | Transfers | File, directory, and multi-source transfers over yamux with destination-owned placement. No transfer compression. |
-| Forwarding | v4 TCP/UDP port-forward tunnel support with daemon-local worker and queue limits. |
+| Forwarding | yamux-stream TCP/UDP port forwarding with daemon-local worker and queue limits. |
 | Windows compatibility | GNU paths cover NT 3.x Winsock 1.1, NT 4.0 Winsock 1.1/2, Windows 2000, XP, XP x64, x64 NT-family, and ANSI Windows 9x/Me variants. MSVC covers native, x86 `v141_xp`, and x64 XP-compatible paths. |
 
 The daemon builds as C++11 on every supported build path. In this repository,

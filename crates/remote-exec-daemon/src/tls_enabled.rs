@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use anyhow::Context;
-use axum::Router;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -14,7 +13,7 @@ use rustls::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{DaemonConfig, DaemonConnectionMode, DaemonTransport};
-use crate::http_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_http1_connections};
+use crate::mux_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_mux_connections};
 
 pub(crate) const TLS_CONFIG_REQUIRED_MESSAGE: &str =
     "tls config is required when transport = \"tls\"";
@@ -49,28 +48,11 @@ pub(crate) fn validate_config(config: &DaemonConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve_tls(app: Router, daemon_config: Arc<DaemonConfig>) -> anyhow::Result<()> {
-    serve_tls_with_shutdown(app, daemon_config, std::future::pending::<()>()).await
-}
-
-pub async fn serve_tls_with_shutdown<F>(
-    app: Router,
-    daemon_config: Arc<DaemonConfig>,
-    shutdown: F,
-) -> anyhow::Result<()>
-where
-    F: Future<Output = ()> + Send,
-{
-    let listener = crate::server_transport::bind_listener(daemon_config.listen)?;
-    serve_tls_with_shutdown_on_listener(app, daemon_config, listener, shutdown, None).await
-}
-
 pub(crate) async fn serve_tls_with_shutdown_on_listener<F>(
-    app: Router,
     daemon_config: Arc<DaemonConfig>,
     listener: tokio::net::TcpListener,
     shutdown: F,
-    mux_handler: Option<MuxAcceptHandler>,
+    mux_handler: MuxAcceptHandler,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
@@ -90,7 +72,7 @@ where
             }
         })
     });
-    serve_http1_connections(listener, app, shutdown, accept_stream, "tls", mux_handler).await
+    serve_mux_connections(listener, shutdown, accept_stream, "tls", mux_handler).await
 }
 
 async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerConfig> {

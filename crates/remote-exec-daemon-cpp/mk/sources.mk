@@ -117,24 +117,14 @@ RUNTIME_SRCS = \
 
 PLATFORM_SRCS = $(SOURCE_PREFIX)src/platform/platform.cpp
 
-HTTP_SRCS = \
-	$(SOURCE_PREFIX)src/http/http_codec.cpp \
-	$(SOURCE_PREFIX)src/http/http_helpers.cpp \
-	$(SOURCE_PREFIX)src/http/http_request.cpp
-
 TLS_SRCS = \
 	$(SOURCE_PREFIX)src/tls/openssl_compat.cpp \
 	$(SOURCE_PREFIX)src/tls/tls_connection_transport.cpp
 
 ROUTE_SRCS = \
-	$(SOURCE_PREFIX)src/rpc/capabilities_http_codec.cpp \
 	$(SOURCE_PREFIX)src/rpc/exec_request_utils.cpp \
 	$(IMAGE_SRCS) \
-	$(SOURCE_PREFIX)src/rpc/server_contract.cpp \
 	$(SOURCE_PREFIX)src/rpc/server_request_utils.cpp \
-	$(SOURCE_PREFIX)src/rpc/server_route_common.cpp \
-	$(SOURCE_PREFIX)src/rpc/server_route_file.cpp \
-	$(SOURCE_PREFIX)src/rpc/server_route_image.cpp \
 	$(SOURCE_PREFIX)src/rpc/file_request_utils.cpp \
 	$(SOURCE_PREFIX)src/rpc/transfer_request_utils.cpp
 
@@ -197,10 +187,6 @@ REACTOR_SRCS = \
 	$(TRANSCRIPT_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
 	$(SOURCE_PREFIX)src/exec/control_sequence_filter.cpp \
-	$(SOURCE_PREFIX)src/http/reactor_http_conn.cpp \
-	$(SOURCE_PREFIX)src/port_forward/tunnel_service.cpp \
-	$(SOURCE_PREFIX)src/rpc/reactor_router.cpp \
-	$(SOURCE_PREFIX)src/runtime/connection_dispatch.cpp \
 	$(SOURCE_PREFIX)src/runtime/reactor_server.cpp
 
 JSON_SRCS = $(SOURCE_PREFIX)src/core/json_value.cpp
@@ -208,7 +194,6 @@ JSON_SRCS = $(SOURCE_PREFIX)src/core/json_value.cpp
 BASE_COMMON_SRCS_NO_MAIN = \
 	$(CONFIG_SRCS) \
 	$(TLS_SRCS) \
-	$(HTTP_SRCS) \
 	$(LOGGING_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
@@ -305,15 +290,6 @@ WINDOWS_WINSOCK1_SOCKET_BACKEND_TEST_SRCS = \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(WIN32_ERROR_SRCS)
-
-HOST_HTTP_REQUEST_SRCS = \
-	$(SOURCE_PREFIX)tests/test_http_request.cpp \
-	$(SOURCE_PREFIX)src/http/http_codec.cpp \
-	$(SOURCE_PREFIX)src/http/http_request.cpp \
-	$(SOURCE_PREFIX)src/http/http_helpers.cpp \
-	$(JSON_SRCS) \
-	$(TEXT_UTILS_SRCS) \
-	$(TEXT_ENCODING_ACTIVE_SRCS)
 
 HOST_SANDBOX_SRCS = \
 	$(SOURCE_PREFIX)tests/test_sandbox.cpp \

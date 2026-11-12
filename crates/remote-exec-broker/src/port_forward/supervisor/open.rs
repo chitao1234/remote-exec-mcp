@@ -105,7 +105,10 @@ pub async fn open_forward(
                 .iter()
                 .any(|capability| capability == "forward")
         };
-        if supports_forward(&listen_link) && supports_forward(&connect_link) {
+        if listen_side.name() != connect_side.name()
+            && supports_forward(&listen_link)
+            && supports_forward(&connect_link)
+        {
             return super::mux::open_mux_forward(
                 reservation,
                 limits,

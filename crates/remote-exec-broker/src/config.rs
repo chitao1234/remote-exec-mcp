@@ -11,7 +11,6 @@ use remote_exec_host::config::{
 use remote_exec_host::{
     HostPortForwardLimits, HostRuntimeConfig, ProcessEnvironment, PtyMode, YieldTimeConfig,
 };
-pub use remote_exec_proto::auth::HttpAuthConfig;
 use remote_exec_proto::sandbox::FilesystemSandbox;
 use remote_exec_proto::transfer::TransferLimits;
 use serde::Deserialize;
@@ -104,10 +103,6 @@ fn default_broker_id() -> String {
 
 const fn default_connection_rotate_after_ms() -> u64 {
     600_000
-}
-
-const fn default_mux_enabled() -> bool {
-    true
 }
 
 const DEFAULT_TARGET_HEALTHY_REFRESH_INTERVAL_MS: u64 = 60_000;
@@ -281,8 +276,6 @@ impl SseInterval {
 pub struct TargetConfig {
     pub base_url: String,
     #[serde(default)]
-    pub http_auth: Option<HttpAuthConfig>,
-    #[serde(default)]
     pub timeouts: TargetTimeoutConfig,
     #[serde(default)]
     pub ca_pem: Option<PathBuf>,
@@ -297,9 +290,6 @@ pub struct TargetConfig {
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
     pub expected_daemon_name: Option<String>,
-    /// Use the yamux control/RPC transport for this target.
-    #[serde(default = "default_mux_enabled")]
-    pub mux: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,10 +337,6 @@ impl TargetTimeoutConfig {
 
     pub(crate) fn connect_timeout(self) -> Duration {
         Duration::from_millis(self.connect_ms)
-    }
-
-    pub(crate) fn read_timeout(self) -> Duration {
-        Duration::from_millis(self.read_ms)
     }
 
     pub(crate) fn request_timeout(self) -> Duration {
@@ -408,10 +394,6 @@ impl TargetConfig {
 
     pub(crate) fn validate(&self, name: &str) -> anyhow::Result<()> {
         self.timeouts.validate(name)?;
-
-        if let Some(http_auth) = &self.http_auth {
-            http_auth.validate(&format!("target `{name}`"))?;
-        }
 
         if self.is_reverse() {
             anyhow::ensure!(
@@ -643,16 +625,6 @@ impl BrokerConfig {
                     self.reverse.is_some(),
                     "target `{name}` uses reverse mode but broker reverse listener is not configured"
                 );
-                if self
-                    .reverse
-                    .as_ref()
-                    .is_some_and(|reverse| reverse.transport == ReverseTransport::Http)
-                {
-                    anyhow::ensure!(
-                        target.http_auth.is_some(),
-                        "reverse HTTP target `{name}` requires http_auth for lane registration"
-                    );
-                }
             }
         }
         Ok(())

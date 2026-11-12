@@ -157,10 +157,6 @@ static std::size_t read_optional_size_t(
     return static_cast<std::size_t>(value);
 }
 
-static bool contains_ascii_whitespace(const std::string& value) {
-    return value.find_first_of(" \t\r\n") != std::string::npos;
-}
-
 static std::vector<std::string> split_semicolon_list(const std::string& raw) {
     std::vector<std::string> values;
     std::size_t start = 0;
@@ -287,20 +283,6 @@ static int read_listen_port(const ConfigValues& values) {
         throw std::runtime_error("listen_port must be between 1 and 65535");
     }
     return static_cast<int>(listen_port);
-}
-
-static std::string read_http_auth_bearer_token(const ConfigValues& values) {
-    const ConfigValues::const_iterator it = values.find("http_auth_bearer_token");
-    if (it == values.end()) {
-        return "";
-    }
-    if (it->second.empty()) {
-        throw std::runtime_error("http_auth_bearer_token must not be empty");
-    }
-    if (contains_ascii_whitespace(it->second)) {
-        throw std::runtime_error("http_auth_bearer_token must not contain whitespace");
-    }
-    return it->second;
 }
 
 static Transport parse_transport(const std::string& value, const std::string& key) {
@@ -499,15 +481,6 @@ static void validate_daemon_config(const DaemonConfig& config) {
         && config.test_bound_addr_file.empty()) {
         throw std::runtime_error("listen_port = 0 requires test_bound_addr_file");
     }
-    if (config.max_request_header_bytes == 0) {
-        throw std::runtime_error("max_request_header_bytes must be greater than zero");
-    }
-    if (config.max_request_body_bytes == 0) {
-        throw std::runtime_error("max_request_body_bytes must be greater than zero");
-    }
-    if (config.http_connection_idle_timeout_ms == 0) {
-        throw std::runtime_error("http_connection_idle_timeout_ms must be greater than zero");
-    }
     if (config.stdin_write_timeout_ms == 0UL) {
         throw std::runtime_error("stdin_write_timeout_ms must be greater than zero");
     }
@@ -602,20 +575,13 @@ DaemonConfig load_config(const std::string& path) {
             "reverse_broker_port"
         ));
         read_reverse_tls_config(values, &config);
-        config.reverse_bearer_token = read_optional_string(values, "reverse_bearer_token", "");
-        if (config.reverse_transport == Transport::Http && config.reverse_bearer_token.empty()) {
-            throw std::runtime_error("missing required config key: reverse_bearer_token");
+        config.reverse_allow_insecure_http =
+            read_optional_bool(values, "reverse_allow_insecure_http", false);
+        if (config.reverse_transport == Transport::Http && !config.reverse_allow_insecure_http) {
+            throw std::runtime_error(
+                "reverse plain transport requires reverse_allow_insecure_http = true"
+            );
         }
-        config.reverse_min_idle_connections = read_optional_unsigned_long(
-            values,
-            "reverse_min_idle_connections",
-            DEFAULT_REVERSE_MIN_IDLE_CONNECTIONS
-        );
-        config.reverse_max_connections = read_optional_unsigned_long(
-            values,
-            "reverse_max_connections",
-            DEFAULT_REVERSE_MAX_CONNECTIONS
-        );
         config.reverse_reconnect_ms = read_optional_unsigned_long(
             values,
             "reverse_reconnect_ms",
@@ -623,10 +589,6 @@ DaemonConfig load_config(const std::string& path) {
         );
         if (config.reverse_broker_port <= 0 || config.reverse_broker_port > 65535) {
             throw std::runtime_error("reverse_broker_port must be between 1 and 65535");
-        }
-        if (config.reverse_min_idle_connections == 0UL
-            || config.reverse_min_idle_connections > config.reverse_max_connections) {
-            throw std::runtime_error("invalid reverse connection limits");
         }
     }
     config.test_bound_addr_file = read_optional_string(values, "test_bound_addr_file", "");
@@ -649,16 +611,6 @@ DaemonConfig load_config(const std::string& path) {
     config.allow_apply_patch = read_optional_bool(values, "allow_apply_patch", true);
     config.experimental_apply_patch_target_encoding_autodetect =
         read_optional_bool(values, "experimental_apply_patch_target_encoding_autodetect", false);
-    config.http_auth_bearer_token = read_http_auth_bearer_token(values);
-    config.max_request_header_bytes =
-        read_optional_size_t(values, "max_request_header_bytes", DEFAULT_MAX_REQUEST_HEADER_BYTES);
-    config.max_request_body_bytes =
-        read_optional_size_t(values, "max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES);
-    config.http_connection_idle_timeout_ms = read_optional_unsigned_long(
-        values,
-        "http_connection_idle_timeout_ms",
-        DEFAULT_HTTP_CONNECTION_IDLE_TIMEOUT_MS
-    );
     config.stdin_write_timeout_ms = read_optional_unsigned_long(
         values,
         "stdin_write_timeout_ms",

@@ -216,7 +216,6 @@ int run_server(const DaemonConfig& config) {
         .raw(log_host)
         .field("port", log_port)
         .quoted_field("target", server.config().target)
-        .bool_field("http_auth_enabled", !server.config().http_auth_bearer_token.empty())
         .quoted_field("platform", platform::platform_name())
         .quoted_field("arch", platform::arch_name())
         .quoted_field("default_shell", server.metadata().default_shell)

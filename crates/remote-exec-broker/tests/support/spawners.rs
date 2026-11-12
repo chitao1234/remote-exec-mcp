@@ -6,19 +6,17 @@ use tempfile::TempDir;
 
 use super::blocking_child_process::BlockingChildProcess;
 #[cfg(feature = "broker-tls")]
-use super::certs::{TestCerts, write_test_certs_for_daemon_spec};
+use super::certs::TestCerts;
 use super::fixture::{BrokerFixture, DummyClientHandler};
 use super::streamable_http_child::{
     configure_streamable_http_broker_child, wait_for_streamable_http_bound_addr,
 };
-#[cfg(feature = "broker-tls")]
-use super::stub_daemon::spawn_stub_daemon;
 use super::stub_daemon::{
     ExecWriteBehavior, StubDaemonState, set_file_tool_support, set_port_forward_support,
-    set_required_bearer_token, set_transfer_compression_support,
-    spawn_plain_http_daemon_with_platform, spawn_plain_http_retryable_exec_write_daemon,
-    spawn_plain_http_stub_daemon, spawn_plain_http_stub_on_listener,
-    spawn_plain_http_unknown_session_exec_write_daemon, stub_daemon_state,
+    set_transfer_compression_support, spawn_plain_http_daemon_with_platform,
+    spawn_plain_http_retryable_exec_write_daemon, spawn_plain_http_stub_daemon,
+    spawn_plain_http_stub_on_listener, spawn_plain_http_unknown_session_exec_write_daemon,
+    stub_daemon_state,
 };
 use super::test_helpers::{DEFAULT_TEST_TARGET, XP_TEST_TARGET, toml_string};
 
@@ -329,57 +327,6 @@ async fn serve_broker_child_stdio(
     DummyClientHandler.serve(transport).await.unwrap()
 }
 
-#[cfg(feature = "broker-tls")]
-pub async fn spawn_broker_with_tls_stub_daemon_and_extra_target_config(
-    certs: TestCerts,
-    extra_target_config: &str,
-) -> BrokerFixture {
-    remote_exec_daemon::install_crypto_provider().unwrap();
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let (addr, stub_state) = spawn_stub_daemon(&certs).await;
-    spawn_broker_fixture_from_config(
-        tempdir,
-        &[BrokerConfigTarget {
-            name: DEFAULT_TEST_TARGET,
-            addr,
-            transport: BrokerTargetTransport::Https(&certs),
-            extra_config: Some(extra_target_config),
-        }],
-        None,
-        None,
-        None,
-        stub_state,
-    )
-    .await
-}
-
-#[cfg(feature = "broker-tls")]
-pub async fn spawn_broker_with_tls_stub_daemon_and_daemon_spec(
-    daemon_spec: remote_exec_pki::DaemonCertSpec,
-    extra_target_config: &str,
-) -> BrokerFixture {
-    remote_exec_daemon::install_crypto_provider().unwrap();
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let certs = write_test_certs_for_daemon_spec(tempdir.path(), daemon_spec);
-    let (addr, stub_state) = spawn_stub_daemon(&certs).await;
-    spawn_broker_fixture_from_config(
-        tempdir,
-        &[BrokerConfigTarget {
-            name: DEFAULT_TEST_TARGET,
-            addr,
-            transport: BrokerTargetTransport::Https(&certs),
-            extra_config: Some(extra_target_config),
-        }],
-        None,
-        None,
-        None,
-        stub_state,
-    )
-    .await
-}
-
 pub async fn spawn_broker_with_stub_daemon() -> BrokerFixture {
     let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
@@ -420,26 +367,6 @@ pub async fn spawn_broker_with_stub_daemon_without_file_tool_support(
     set_file_tool_support(&mut stub_state, false);
     spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, Some(extra_top_level)).await
-}
-
-pub async fn spawn_broker_with_stub_daemon_http_auth(bearer_token: &str) -> BrokerFixture {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut stub_state = stub_daemon_state(
-        DEFAULT_TEST_TARGET,
-        ExecWriteBehavior::Success,
-        "linux",
-        true,
-    );
-    set_transfer_compression_support(&mut stub_state, false);
-    set_required_bearer_token(&mut stub_state, bearer_token);
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
-    let auth_config = format!(
-        r#"[targets.builder-a.http_auth]
-bearer_token = {}"#,
-        toml_string(bearer_token)
-    );
-    spawn_broker_fixture_with_stub_target(addr, stub_state, Some(&auth_config), None).await
 }
 
 pub async fn spawn_broker_config_with_stub_daemon() -> BrokerConfigFixture {

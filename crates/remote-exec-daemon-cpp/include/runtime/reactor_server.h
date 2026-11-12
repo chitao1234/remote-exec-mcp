@@ -19,16 +19,12 @@ class EventLoop;
 class BlockingPool;
 class ExecService;
 class MuxService;
-class ReactorRouter;
-class TunnelService;
 class TlsContext;
-class HttpConn;
 struct ReverseConn;
 
 // Reactor-based daemon core. The listener lives on shard 0 and hands accepted
 // connections to the shard that will own them. On Winsock 1.1 each shard uses
-// select() sets, and the tunnel runs on a dedicated loop so forwarded sockets
-// do not compete with HTTP connections for a shard.
+// select() sets. Every accepted connection speaks yamux directly.
 class MuxRpc;
 
 class ReactorServer {
@@ -50,26 +46,16 @@ public:
 
 private:
     void accept_ready();
-    void on_conn_closed(std::uint64_t id);
-    void on_detected_connection(
-        std::uint64_t id,
-        std::size_t shard,
-        const std::shared_ptr<Stream>& stream,
-        const std::string& initial_input
-    );
     void on_mux_conn_closed(std::size_t shard);
     void stop_loops();
     void finalize();
     void schedule_exec_tick();
     void exec_tick();
-    void schedule_tunnel_tick();
-    void tunnel_tick();
     void reverse_tick();
-    void start_reverse_connect(bool mux);
-    void begin_reverse_connect(const std::vector<SocketAddress>& addresses, bool mux);
-    void serve_reverse_connection(const std::shared_ptr<Stream>& stream);
+    void start_reverse_connect();
+    void begin_reverse_connect(const std::vector<SocketAddress>& addresses);
     void serve_reverse_mux(const std::shared_ptr<Stream>& stream);
-    void reverse_attempt_finished(bool success, bool mux);
+    void reverse_attempt_finished(bool success);
     bool assign_shard(std::size_t* shard);
     std::size_t shard_capacity(std::size_t shard) const;
     void resume_listener();
@@ -81,8 +67,6 @@ private:
     std::atomic<bool> shutting_down_;
     std::vector<std::unique_ptr<EventLoop>> loops_;
     std::vector<std::thread> loop_threads_;
-    std::unique_ptr<EventLoop> tunnel_loop_;
-    std::thread tunnel_thread_;
     std::unique_ptr<BlockingPool> pool_;
     friend struct ReverseConn;
 
@@ -90,24 +74,16 @@ private:
     std::shared_ptr<TlsContext> tls_client_context_;
     std::unique_ptr<ExecService> exec_;
     std::shared_ptr<TranscriptStore> transcript_store_;
-    std::unique_ptr<TunnelService> tunnel_;
-    std::unique_ptr<ReactorRouter> router_;
     std::unique_ptr<MuxRpc> mux_rpc_;
     std::unique_ptr<MuxService> mux_;
     UniqueSocket listener_;
     BasicMutex connections_mutex_;
-    std::map<std::uint64_t, std::shared_ptr<HttpConn>> connections_;
     std::vector<std::size_t> shard_connections_;
     std::size_t next_shard_;
     std::uint64_t next_connection_id_;
     unsigned short bound_port_;
     bool listener_paused_;
     bool finalized_;
-    std::atomic<unsigned long> reverse_live_;
-    std::atomic<unsigned long> reverse_busy_;
-    unsigned long reverse_max_;
-    bool reverse_connect_in_progress_;
-    std::uint64_t reverse_next_attempt_ms_;
     bool reverse_mux_active_;
     bool reverse_mux_connect_in_progress_;
     std::uint64_t reverse_mux_next_attempt_ms_;

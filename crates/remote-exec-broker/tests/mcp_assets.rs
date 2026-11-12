@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use image::{ImageBuffer, Rgba};
 use remote_exec_proto::rpc::{RpcErrorBody, RpcErrorCode};
 use remote_exec_test_support::test_helpers::{
-    DEFAULT_TEST_TARGET, TEST_BEARER_SECRET, XP_TEST_TARGET, utf16le_bom_bytes,
+    DEFAULT_TEST_TARGET, XP_TEST_TARGET, utf16le_bom_bytes,
 };
 use rmcp::model::PaginatedRequestParams;
 
@@ -56,35 +56,6 @@ async fn apply_patch_forwards_to_explicitly_enabled_insecure_http_target() {
             .expect("patch request")
             .patch,
         "*** Begin Patch\n*** Add File: hello.txt\n+hello xp\n*** End Patch\n"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_forwards_to_http_target_with_bearer_auth() {
-    let fixture =
-        support::spawners::spawn_broker_with_stub_daemon_http_auth(TEST_BEARER_SECRET).await;
-    let result = fixture
-        .call_tool(
-            "apply_patch",
-            serde_json::json!({
-                "target": DEFAULT_TEST_TARGET,
-                "input": "*** Begin Patch\n*** Add File: hello.txt\n+hello auth\n*** End Patch\n",
-            }),
-        )
-        .await;
-
-    assert!(
-        result
-            .text_output
-            .contains("Success. Updated the following files:")
-    );
-    assert_eq!(
-        fixture
-            .last_patch_request()
-            .await
-            .expect("patch request")
-            .patch,
-        "*** Begin Patch\n*** Add File: hello.txt\n+hello auth\n*** End Patch\n"
     );
 }
 

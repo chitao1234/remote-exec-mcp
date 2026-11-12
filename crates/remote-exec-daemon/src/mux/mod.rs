@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use yamux::Config;
 
 use crate::AppState;
-use crate::http_serve::{AcceptedStream, MuxAcceptHandler};
+use crate::mux_serve::{AcceptedStream, MuxAcceptHandler};
 use forward::ForwardManager;
 
 pub(crate) use registry::MuxRegistry;

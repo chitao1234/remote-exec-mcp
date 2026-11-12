@@ -637,59 +637,11 @@ impl RemoteTargetHandle<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use remote_exec_proto::rpc::{
         DaemonIdentity, HealthCheckResponse, HealthStatus, TargetCapabilities, TargetInfoResponse,
     };
 
-    use crate::{daemon_client::DaemonClient, target::TargetBackend};
-
-    use super::{
-        TargetAvailabilityTransition, TargetHandle, TargetRuntimeSnapshot, TargetRuntimeState,
-    };
-
-    #[tokio::test]
-    async fn connection_reset_warning_tracks_confirmed_target_health() {
-        crate::install_crypto_provider().unwrap();
-        let timeout = Duration::from_secs(1);
-        let client = DaemonClient::from_test_client(
-            reqwest::Client::builder().build().unwrap(),
-            "http://127.0.0.1:9".to_string(),
-            None,
-            timeout,
-            timeout,
-        );
-        let info = target_info("daemon-old", "1.0.0");
-        let handle = TargetHandle::verified(
-            TargetBackend::remote(client.clone()),
-            Some("target-a".to_string()),
-            &info,
-        );
-
-        assert!(client.connection_reset_warnings_enabled());
-
-        handle
-            .mark_health_probe_timed_out("target-a", "first failure".to_string())
-            .await;
-        assert!(client.connection_reset_warnings_enabled());
-
-        handle
-            .mark_health_probe_timed_out("target-a", "second failure".to_string())
-            .await;
-        assert!(!client.connection_reset_warnings_enabled());
-
-        let previous_snapshot = handle.runtime_snapshot().await;
-        handle
-            .runtime
-            .lock()
-            .await
-            .update_healthy(&health("daemon-old", "1.0.0"));
-        handle
-            .log_availability_transition_since("target-a", &previous_snapshot, None)
-            .await;
-        assert!(client.connection_reset_warnings_enabled());
-    }
+    use super::{TargetAvailabilityTransition, TargetRuntimeSnapshot, TargetRuntimeState};
 
     #[test]
     fn healthy_refresh_for_new_instance_clears_stale_daemon_info_in_same_snapshot() {

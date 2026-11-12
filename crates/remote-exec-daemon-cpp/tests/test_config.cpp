@@ -33,14 +33,11 @@ static bool config_rejected(const fs::path& path) {
 }
 
 static void assert_default_config_values(const DaemonConfig& config) {
-    TEST_ASSERT(config.max_request_header_bytes == DEFAULT_MAX_REQUEST_HEADER_BYTES);
-    TEST_ASSERT(config.max_request_body_bytes == DEFAULT_MAX_REQUEST_BODY_BYTES);
     TEST_ASSERT(config.max_open_sessions == DEFAULT_MAX_OPEN_SESSIONS);
     TEST_ASSERT(config.allow_exec);
     TEST_ASSERT(config.allow_apply_patch);
     TEST_ASSERT(config.daemon_id.empty());
     TEST_ASSERT(config.windows_posix_root.empty());
-    TEST_ASSERT(config.http_connection_idle_timeout_ms == DEFAULT_HTTP_CONNECTION_IDLE_TIMEOUT_MS);
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
     TEST_ASSERT(
         config.port_forward_limits.max_worker_threads == DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS
@@ -134,10 +131,6 @@ int main() {
               "allow_login_shell = false\n"
               "allow_exec = false\n"
               "allow_apply_patch = false\n"
-              "http_auth_bearer_token = shared-secret\n"
-              "max_request_header_bytes = 32768\n"
-              "max_request_body_bytes = 1048576\n"
-              "http_connection_idle_timeout_ms = 9000\n"
               "stdin_write_timeout_ms = 4321\n"
               "transfer_max_archive_bytes = 4096\n"
               "transfer_max_entry_bytes = 1024\n"
@@ -170,9 +163,7 @@ int main() {
         "connection_mode = reverse\n"
         "reverse_broker_host = broker.example.com\n"
         "reverse_broker_port = 9555\n"
-        "reverse_bearer_token = shared-secret\n"
-        "reverse_min_idle_connections = 3\n"
-        "reverse_max_connections = 12\n"
+        "reverse_allow_insecure_http = true\n"
         "default_workdir = "
             + quote_config_value(default_workdir.string()) + "\n"
     );
@@ -180,8 +171,6 @@ int main() {
     TEST_ASSERT(reverse_config.connection_mode == ConnectionMode::Reverse);
     TEST_ASSERT(reverse_config.reverse_broker_host == "broker.example.com");
     TEST_ASSERT(reverse_config.reverse_broker_port == 9555);
-    TEST_ASSERT(reverse_config.reverse_min_idle_connections == 3UL);
-    TEST_ASSERT(reverse_config.reverse_max_connections == 12UL);
 
     const fs::path tls_config_path = root / "daemon-cpp-tls.ini";
     write_text(
@@ -222,7 +211,6 @@ int main() {
     );
     const DaemonConfig reverse_tls_config = load_config(reverse_tls_config_path.string());
     TEST_ASSERT(reverse_tls_config.reverse_transport == Transport::Tls);
-    TEST_ASSERT(reverse_tls_config.reverse_bearer_token.empty());
     TEST_ASSERT(reverse_tls_config.reverse_tls_server_name == "broker.example.com");
     TEST_ASSERT(reverse_tls_config.tls_handshake_timeout_ms == 5678UL);
     TEST_ASSERT(config.default_workdir == spaced_workdir.string());
@@ -231,10 +219,6 @@ int main() {
     TEST_ASSERT(!config.allow_login_shell);
     TEST_ASSERT(!config.allow_exec);
     TEST_ASSERT(!config.allow_apply_patch);
-    TEST_ASSERT(config.http_auth_bearer_token == "shared-secret");
-    TEST_ASSERT(config.max_request_header_bytes == 32768UL);
-    TEST_ASSERT(config.max_request_body_bytes == 1048576UL);
-    TEST_ASSERT(config.http_connection_idle_timeout_ms == 9000UL);
     TEST_ASSERT(config.stdin_write_timeout_ms == 4321UL);
     TEST_ASSERT(config.transfer_limits.max_archive_bytes == 4096ULL);
     TEST_ASSERT(config.transfer_limits.max_entry_bytes == 1024ULL);
@@ -416,7 +400,6 @@ int main() {
     TEST_ASSERT(config_rejected(invalid_transfer_bounds_path));
 
     const char* invalid_limit_keys[] = {
-        "http_connection_idle_timeout_ms",
         "stdin_write_timeout_ms",
         "port_forward_max_retained_sessions",
         "port_forward_max_retained_listeners",
@@ -450,19 +433,6 @@ int main() {
               "yield_time_exec_command_min_ms = 20\n"
     );
     TEST_ASSERT(config_rejected(invalid_yield_path));
-
-    const fs::path invalid_auth_path = root / "invalid-auth.ini";
-    write_text(
-        invalid_auth_path,
-        "target = builder-cpp\n"
-        "listen_host = 0.0.0.0\n"
-        "listen_port = 8181\n"
-        "default_workdir = "
-            + quote_config_value(default_workdir.string())
-            + "\n"
-              "http_auth_bearer_token = bad token\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_auth_path));
 
     const fs::path empty_daemon_id_path = root / "empty-daemon-id.ini";
     write_text(empty_daemon_id_path, minimal_config_text(default_workdir) + "daemon_id =\n");

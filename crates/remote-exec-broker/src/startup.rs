@@ -135,7 +135,8 @@ async fn insert_local_target(
                 local_config,
                 config.host_sandbox.clone(),
                 config.enable_transfer_compression,
-            )?,
+            )
+            .await?,
             true,
         ),
         Some(config::LocalConfig::Remote(_)) => unreachable!("local relay handled above"),
@@ -147,7 +148,8 @@ async fn insert_local_target(
                 config.enable_transfer_compression,
                 false,
                 false,
-            )?,
+            )
+            .await?,
             false,
         ),
     };
@@ -296,7 +298,6 @@ fn log_remote_target_available(
     tracing::info!(
         target = %name,
         base_url = %target_config.base_url,
-        http_auth_enabled = target_config.http_auth.is_some(),
         daemon_name = %info.target,
         daemon_instance_id = %info.daemon_instance_id,
         platform = %info.identity.platform,
@@ -316,7 +317,6 @@ fn log_remote_target_unavailable(
     tracing::warn!(
         target = %name,
         base_url = %target_config.base_url,
-        http_auth_enabled = target_config.http_auth.is_some(),
         ?err,
         "target unavailable during broker startup"
     );
@@ -326,7 +326,6 @@ fn log_remote_target_startup_probe_timeout(name: &str, target_config: &config::T
     tracing::warn!(
         target = %name,
         base_url = %target_config.base_url,
-        http_auth_enabled = target_config.http_auth.is_some(),
         timeout_ms = target_config.timeouts.startup_probe_ms,
         "target unavailable during broker startup: startup probe timed out"
     );
@@ -407,8 +406,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use remote_exec_proto::rpc::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     use crate::config::{
         BrokerConfig, BrokerHealthRefreshConfig, LocalConfig, LocalTargetConfig, TargetConfig,
@@ -504,61 +502,9 @@ mod tests {
         (addr, request_rx)
     }
 
-    async fn spawn_gated_http_server() -> (
-        std::net::SocketAddr,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).await;
-            let _ = request_tx.send(());
-            let _ = release_rx.await;
-            let body = serde_json::to_string(&TargetInfoResponse {
-                target: "startup-test".to_string(),
-                daemon_instance_id: "startup-daemon".to_string(),
-                identity: DaemonIdentity {
-                    daemon_version: "test".to_string(),
-                    hostname: "host".to_string(),
-                    platform: "windows".to_string(),
-                    arch: "x86_64".to_string(),
-                },
-                capabilities: TargetCapabilities {
-                    supports_pty: false,
-                    supports_port_forward: false,
-                    supports_exec: true,
-                    supports_apply_patch: true,
-                    supports_file_tools: false,
-                },
-                supports_image_read: false,
-                supports_transfer_compression: false,
-            })
-            .unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        });
-        (addr, request_rx, release_tx)
-    }
-
     fn remote_http_target(addr: std::net::SocketAddr, startup_probe_ms: u64) -> TargetConfig {
         TargetConfig {
-            mux: false,
             base_url: format!("http://{addr}"),
-            http_auth: None,
             timeouts: TargetTimeoutConfig {
                 startup_probe_ms,
                 request_ms: 5_000,
@@ -571,72 +517,6 @@ mod tests {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn remote_startup_probes_are_parallel_and_bounded() {
-        // Gates prove concurrency; allow extra scheduling time on loaded CI VMs.
-        let test_timeout = Duration::from_secs(10);
-        let mut targets = BTreeMap::new();
-        let mut requests = Vec::new();
-        let mut releases = Vec::new();
-        for index in 0..4 {
-            let (addr, request, release) = spawn_gated_http_server().await;
-            // Keep requests alive throughout both gated test phases.
-            let mut target = remote_http_target(addr, 30_000);
-            target.timeouts.request_ms = 30_000;
-            targets.insert(format!("slow-{index}"), target);
-            requests.push(request);
-            releases.push(release);
-        }
-
-        let build = tokio::spawn(build_state(
-            BrokerConfig {
-                broker_id: "broker".to_string(),
-                connection_rotate_after_ms: 0,
-                mcp: Default::default(),
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                health_refresh: Default::default(),
-                reverse: None,
-                targets,
-                local: None,
-            }
-            .into_validated()
-            .unwrap(),
-        ));
-
-        tokio::time::timeout(test_timeout, async {
-            for request in requests {
-                request
-                    .await
-                    .expect("startup probe server should receive request");
-            }
-        })
-        .await
-        .expect("all startup probes should be in flight concurrently");
-        for release in releases {
-            let _ = release.send(());
-        }
-
-        let state = tokio::time::timeout(test_timeout, build)
-            .await
-            .expect("startup should finish after releasing probes")
-            .unwrap()
-            .unwrap();
-        assert_eq!(state.configured_target_count(), 5);
-        for snapshot in state.target_status_snapshots().await {
-            assert!(snapshot.daemon_info.is_some());
         }
     }
 
@@ -784,472 +664,6 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn reverse_http_target_recovers_after_daemon_restart() {
-        use crate::config::{HttpAuthConfig, ReverseListenerConfig, ReverseTransport};
-        use remote_exec_daemon::config::{
-            DaemonConfig, DaemonConnectionMode, DaemonTransport, ReverseConnectionConfig,
-        };
-
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let reverse_addr = probe.local_addr().unwrap();
-        drop(probe);
-        let token = "reverse-test-secret".to_string();
-        let auth = HttpAuthConfig {
-            bearer_token: token.clone(),
-        };
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            "reverse-target".to_string(),
-            TargetConfig {
-                mux: false,
-                base_url: "reverse://".to_string(),
-                http_auth: Some(auth.clone()),
-                timeouts: TargetTimeoutConfig {
-                    startup_probe_ms: 50,
-                    ..Default::default()
-                },
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                allow_insecure_http: false,
-                skip_server_name_verification: false,
-                pinned_server_cert_pem: None,
-                expected_daemon_name: Some("reverse-target".to_string()),
-            },
-        );
-        let state = build_state(
-            BrokerConfig {
-                broker_id: "broker".to_string(),
-                connection_rotate_after_ms: 0,
-                mcp: Default::default(),
-                targets,
-                local: None,
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                health_refresh: Default::default(),
-                reverse: Some(ReverseListenerConfig {
-                    listen: reverse_addr,
-                    transport: ReverseTransport::Http,
-                    allow_insecure_http: true,
-                    tls: None,
-                    registration_timeout_ms: 1_000,
-                    lane_wait_timeout_ms: 1_000,
-                    max_connections: 16,
-                }),
-            }
-            .into_validated()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let workdir = tempfile::tempdir().unwrap();
-        let daemon = DaemonConfig {
-            daemon_id: None,
-            target: "reverse-target".to_string(),
-            listen: "127.0.0.1:0".parse().unwrap(),
-            connection_mode: DaemonConnectionMode::Reverse,
-            reverse: Some(ReverseConnectionConfig {
-                broker_addr: reverse_addr.to_string(),
-                transport: DaemonTransport::Http,
-                allow_insecure_http: true,
-                bearer_token: Some(token),
-                min_idle_connections: 2,
-                max_connections: 8,
-                reconnect_min_ms: 10,
-                reconnect_max_ms: 100,
-                registration_timeout_ms: 1_000,
-                tls: None,
-            }),
-            default_workdir: workdir.path().to_path_buf(),
-            windows_posix_root: None,
-            transport: DaemonTransport::Http,
-            http_auth: Some(auth),
-            sandbox: None,
-            enable_transfer_compression: true,
-            transfer_limits: Default::default(),
-            max_open_sessions: remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
-            allow_exec: true,
-            allow_apply_patch: true,
-            allow_login_shell: true,
-            pty: remote_exec_daemon::config::PtyMode::None,
-            default_shell: None,
-            yield_time: Default::default(),
-            exec_replay: remote_exec_host::ExecReplayConfig {
-                dir: workdir.path().join("exec-replay"),
-                ..Default::default()
-            },
-            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                dir: workdir.path().join("transcripts"),
-                ..Default::default()
-            },
-            port_forward_limits: Default::default(),
-            experimental_apply_patch_target_encoding_autodetect: false,
-            process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
-            tls: None,
-            request_timeout_ms: 30_000,
-        }
-        .into_validated()
-        .unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let daemon_cancel = cancel.clone();
-        let first_daemon = daemon.clone();
-        let daemon_task = tokio::spawn(async move {
-            remote_exec_daemon::run_until(first_daemon, daemon_cancel.cancelled()).await
-        });
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if state
-                    .refresh_remote_target_health("reverse-target")
-                    .await
-                    .is_ok()
-                    && state
-                        .target_status_snapshots()
-                        .await
-                        .into_iter()
-                        .any(|target| target.name == "reverse-target" && target.healthy)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("reverse target should become healthy");
-        let first_daemon_instance_id = state
-            .target_status_snapshots()
-            .await
-            .into_iter()
-            .find(|target| target.name == "reverse-target")
-            .and_then(|target| target.daemon_info)
-            .expect("reverse target info should be cached")
-            .daemon_instance_id;
-
-        cancel.cancel();
-        daemon_task.await.unwrap().unwrap();
-
-        let restart_cancel = tokio_util::sync::CancellationToken::new();
-        let restarted_daemon_cancel = restart_cancel.clone();
-        let restarted_daemon_task = tokio::spawn(async move {
-            remote_exec_daemon::run_until(daemon, restarted_daemon_cancel.cancelled()).await
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let refreshed = state
-                    .refresh_remote_target_health_and_dependents("reverse-target")
-                    .await
-                    .is_ok();
-                let restarted = state
-                    .target_status_snapshots()
-                    .await
-                    .into_iter()
-                    .find(|target| target.name == "reverse-target")
-                    .is_some_and(|target| {
-                        target.healthy
-                            && target.daemon_info.is_some_and(|info| {
-                                info.daemon_instance_id != first_daemon_instance_id
-                            })
-                    });
-                if refreshed && restarted {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("reverse target should recover after daemon restart");
-        restart_cancel.cancel();
-        restarted_daemon_task.await.unwrap().unwrap();
-    }
-
-    #[cfg(feature = "broker-tls")]
-    #[tokio::test]
-    async fn reverse_tls_target_uses_dev_init_certificates() {
-        use crate::config::{ReverseListenerConfig, ReverseListenerTlsConfig, ReverseTransport};
-        use remote_exec_daemon::config::{
-            DaemonConfig, DaemonConnectionMode, DaemonTransport, ReverseClientTlsConfig,
-            ReverseConnectionConfig,
-        };
-        use remote_exec_pki::{DaemonCertSpec, DevInitSpec};
-
-        let tempdir = tempfile::tempdir().unwrap();
-        let bundle = remote_exec_pki::build_dev_init_bundle(&DevInitSpec {
-            ca_common_name: "reverse-test-ca".to_string(),
-            broker_common_name: "localhost".to_string(),
-            daemon_specs: vec![DaemonCertSpec::localhost("reverse-tls")],
-        })
-        .unwrap();
-        let manifest = remote_exec_pki::write_dev_init_bundle(
-            &DevInitSpec {
-                ca_common_name: "reverse-test-ca".to_string(),
-                broker_common_name: "localhost".to_string(),
-                daemon_specs: vec![DaemonCertSpec::localhost("reverse-tls")],
-            },
-            &bundle,
-            tempdir.path(),
-            true,
-        )
-        .unwrap();
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let reverse_addr = probe.local_addr().unwrap();
-        drop(probe);
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            "reverse-tls".to_string(),
-            TargetConfig {
-                mux: false,
-                base_url: "reverse://".to_string(),
-                http_auth: None,
-                timeouts: TargetTimeoutConfig {
-                    startup_probe_ms: 50,
-                    ..Default::default()
-                },
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                allow_insecure_http: false,
-                skip_server_name_verification: false,
-                pinned_server_cert_pem: None,
-                expected_daemon_name: Some("reverse-tls".to_string()),
-            },
-        );
-        let state = build_state(
-            BrokerConfig {
-                broker_id: "broker".to_string(),
-                connection_rotate_after_ms: 0,
-                mcp: Default::default(),
-                targets,
-                local: None,
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                health_refresh: Default::default(),
-                reverse: Some(ReverseListenerConfig {
-                    listen: reverse_addr,
-                    transport: ReverseTransport::Tls,
-                    allow_insecure_http: false,
-                    tls: Some(ReverseListenerTlsConfig {
-                        cert_pem: manifest.broker.cert_pem.clone(),
-                        key_pem: manifest.broker.key_pem.clone(),
-                        ca_pem: manifest.ca.cert_pem.clone(),
-                    }),
-                    registration_timeout_ms: 2_000,
-                    lane_wait_timeout_ms: 2_000,
-                    max_connections: 16,
-                }),
-            }
-            .into_validated()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let reverse_daemon = &manifest.daemons["reverse-tls"];
-        let daemon = DaemonConfig {
-            daemon_id: None,
-            target: "reverse-tls".to_string(),
-            listen: "127.0.0.1:0".parse().unwrap(),
-            connection_mode: DaemonConnectionMode::Reverse,
-            reverse: Some(ReverseConnectionConfig {
-                broker_addr: reverse_addr.to_string(),
-                transport: DaemonTransport::Tls,
-                allow_insecure_http: false,
-                bearer_token: None,
-                min_idle_connections: 2,
-                max_connections: 8,
-                reconnect_min_ms: 10,
-                reconnect_max_ms: 100,
-                registration_timeout_ms: 2_000,
-                tls: Some(ReverseClientTlsConfig {
-                    cert_pem: reverse_daemon.cert_pem().to_path_buf(),
-                    key_pem: reverse_daemon.key_pem().to_path_buf(),
-                    ca_pem: manifest.ca.cert_pem.clone(),
-                    server_name: "localhost".to_string(),
-                    pinned_server_cert_pem: None,
-                }),
-            }),
-            default_workdir: tempdir.path().to_path_buf(),
-            windows_posix_root: None,
-            transport: DaemonTransport::Http,
-            http_auth: None,
-            sandbox: None,
-            enable_transfer_compression: true,
-            transfer_limits: Default::default(),
-            max_open_sessions: remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
-            allow_exec: true,
-            allow_apply_patch: true,
-            allow_login_shell: true,
-            pty: remote_exec_daemon::config::PtyMode::None,
-            default_shell: None,
-            yield_time: Default::default(),
-            exec_replay: remote_exec_host::ExecReplayConfig {
-                dir: tempdir.path().join("exec-replay"),
-                ..Default::default()
-            },
-            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                dir: tempdir.path().join("transcripts"),
-                ..Default::default()
-            },
-            port_forward_limits: Default::default(),
-            experimental_apply_patch_target_encoding_autodetect: false,
-            process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
-            tls: None,
-            request_timeout_ms: 30_000,
-        }
-        .into_validated()
-        .unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let daemon_cancel = cancel.clone();
-        let daemon_task = tokio::spawn(async move {
-            remote_exec_daemon::run_until(daemon, daemon_cancel.cancelled()).await
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if state
-                    .refresh_remote_target_health("reverse-tls")
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("reverse TLS target should become healthy");
-        cancel.cancel();
-        daemon_task.await.unwrap().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cpp_reverse_http_target_connects_after_broker_startup() {
-        use crate::config::{HttpAuthConfig, ReverseListenerConfig, ReverseTransport};
-
-        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../remote-exec-daemon-cpp/build/remote-exec-daemon-cpp");
-        if !binary.exists() {
-            return;
-        }
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let reverse_addr = probe.local_addr().unwrap();
-        drop(probe);
-        let token = "cpp-reverse-secret".to_string();
-        let auth = HttpAuthConfig {
-            bearer_token: token.clone(),
-        };
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            "cpp-reverse".to_string(),
-            TargetConfig {
-                mux: false,
-                base_url: "reverse://".to_string(),
-                http_auth: Some(auth),
-                timeouts: TargetTimeoutConfig {
-                    startup_probe_ms: 50,
-                    ..Default::default()
-                },
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                allow_insecure_http: false,
-                skip_server_name_verification: false,
-                pinned_server_cert_pem: None,
-                expected_daemon_name: Some("cpp-reverse".to_string()),
-            },
-        );
-        let state = build_state(
-            BrokerConfig {
-                broker_id: "broker".to_string(),
-                connection_rotate_after_ms: 0,
-                mcp: Default::default(),
-                targets,
-                local: None,
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                health_refresh: Default::default(),
-                reverse: Some(ReverseListenerConfig {
-                    listen: reverse_addr,
-                    transport: ReverseTransport::Http,
-                    allow_insecure_http: true,
-                    tls: None,
-                    registration_timeout_ms: 1_000,
-                    lane_wait_timeout_ms: 1_000,
-                    max_connections: 16,
-                }),
-            }
-            .into_validated()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let tempdir = tempfile::tempdir().unwrap();
-        let config_path = tempdir.path().join("daemon.ini");
-        std::fs::write(
-            &config_path,
-            format!(
-                "target=cpp-reverse\nconnection_mode=reverse\nreverse_broker_host=127.0.0.1\nreverse_broker_port={}\nreverse_bearer_token={}\nreverse_min_idle_connections=2\nreverse_max_connections=8\nreverse_reconnect_ms=20\ndefault_workdir={}\nhttp_auth_bearer_token={}\n",
-                reverse_addr.port(),
-                token,
-                tempdir.path().display(),
-                token,
-            ),
-        )
-        .unwrap();
-        let mut child = tokio::process::Command::new(binary)
-            .arg(&config_path)
-            .env("REMOTE_EXEC_LOG", "off")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if state
-                    .refresh_remote_target_health("cpp-reverse")
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("C++ reverse target should become healthy");
-        child.kill().await.unwrap();
-        let _ = child.wait().await;
-    }
-
     #[cfg(not(feature = "broker-tls"))]
     #[tokio::test]
     async fn build_state_rejects_https_targets_when_broker_tls_feature_disabled() {
@@ -1257,9 +671,7 @@ mod tests {
         targets.insert(
             DEFAULT_TEST_TARGET.to_string(),
             TargetConfig {
-                mux: false,
                 base_url: "https://127.0.0.1:9443".to_string(),
-                http_auth: None,
                 timeouts: TargetTimeoutConfig::default(),
                 ca_pem: Some("/tmp/ca.pem".into()),
                 client_cert_pem: Some("/tmp/broker.pem".into()),

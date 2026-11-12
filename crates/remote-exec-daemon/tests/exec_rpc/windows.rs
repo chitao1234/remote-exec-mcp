@@ -944,27 +944,27 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
             )
             .await;
 
-        let slow_client = fixture.client.clone();
-        let slow_url = fixture.url("/v1/exec/write");
+        let slow_mux = fixture.connect_mux().await;
         let slow_session_id = slow.daemon_session_id().expect("slow session").to_string();
         let slow_poll = tokio::spawn(async move {
-            slow_client
-                .post(slow_url)
-                .json(&ExecWriteRequest {
-                    daemon_session_id: slow_session_id,
-                    chars: String::new(),
-                    yield_time_ms: Some(5_000),
-                    max_output_tokens: None,
-                    pty_size: None,
-                })
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json::<ExecResponse>()
-                .await
-                .unwrap()
+            let mut stream = slow_mux
+                .write_request(
+                    remote_exec_mux::RpcOperation::ExecWrite,
+                    &ExecWriteRequest {
+                        daemon_session_id: slow_session_id,
+                        chars: String::new(),
+                        yield_time_ms: Some(5_000),
+                        max_output_tokens: None,
+                        pty_size: None,
+                    },
+                )
+                .await;
+            remote_exec_mux::read_response_json::<ExecResponse>(
+                &mut stream,
+                remote_exec_mux::RpcOperation::ExecWrite,
+            )
+            .await
+            .unwrap()
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
 

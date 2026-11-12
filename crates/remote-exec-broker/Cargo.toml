@@ -29,6 +29,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 remote-exec-host = { path = "../remote-exec-host", default-features = false }
+remote-exec-daemon = { path = "../remote-exec-daemon", default-features = false }
 remote-exec-mux = { path = "../remote-exec-mux" }
 remote-exec-proto = { path = "../remote-exec-proto" }
 remote-exec-util = { path = "../remote-exec-util" }

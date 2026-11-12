@@ -1,4 +1,3 @@
-pub mod auth;
 pub mod envelope;
 pub mod error;
 pub mod generated;

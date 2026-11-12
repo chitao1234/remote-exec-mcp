@@ -20,10 +20,6 @@ pub mod test_helpers {
     pub use remote_exec_test_support::test_helpers::*;
 }
 
-#[allow(
-    unused_imports,
-    reason = "Different daemon integration tests use different shared helper subsets"
-)]
 #[cfg(windows)]
 #[allow(
     unused_imports,

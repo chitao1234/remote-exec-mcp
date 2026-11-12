@@ -24,9 +24,19 @@ pub struct TestMux {
 
 pub async fn connect(addr: SocketAddr, broker_id: &str) -> TestMux {
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let io: BoxedIo = Box::new(tcp) as Box<dyn BoxedIoStream>;
+    connect_io(Box::new(tcp) as Box<dyn BoxedIoStream>, broker_id).await
+}
+
+pub async fn connect_io(io: BoxedIo, broker_id: &str) -> TestMux {
+    try_connect_io(io, broker_id).await.unwrap()
+}
+
+pub async fn try_connect_io(
+    io: BoxedIo,
+    broker_id: &str,
+) -> Result<TestMux, remote_exec_mux::MuxError> {
     let (client, inbound, _) = start_client(io, Config::default());
-    let mut control = client.open_stream().await.unwrap();
+    let mut control = client.open_stream().await?;
     write_hello(
         &mut control,
         &Hello {
@@ -35,15 +45,14 @@ pub async fn connect(addr: SocketAddr, broker_id: &str) -> TestMux {
             capabilities: vec!["rpc".to_string(), "forward".to_string()],
         },
     )
-    .await
-    .unwrap();
-    let welcome = read_welcome(&mut control).await.unwrap();
-    TestMux {
+    .await?;
+    let welcome = read_welcome(&mut control).await?;
+    Ok(TestMux {
         client,
         control,
         inbound,
         welcome,
-    }
+    })
 }
 
 impl TestMux {

@@ -1,20 +1,16 @@
 use std::future::Future;
-#[cfg(feature = "broker-tls")]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::Request;
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
 use futures_util::FutureExt;
+use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecWarning, ExecWriteRequest, HealthCheckResponse, HealthStatus,
+    DaemonIdentity, ExecStartRequest, ExecWarning, ExecWriteRequest, FileEditRequest,
+    FileReadRequest, FileWriteRequest, HealthCheckResponse, HealthStatus, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorBody, RpcErrorCode,
     TargetCapabilities, TargetInfoResponse,
 };
@@ -75,7 +71,6 @@ pub(crate) struct StubDaemonState {
     pub(super) target_supports_transfer_compression: bool,
     target_supports_port_forward: bool,
     target_supports_file_tools: bool,
-    required_bearer_token: Option<String>,
     pub(super) exec_write_behavior: Arc<Mutex<ExecWriteBehavior>>,
     pub(super) exec_start_behavior: Arc<Mutex<ExecStartBehavior>>,
     pub(super) exec_start_warnings: Arc<Mutex<Vec<ExecWarning>>>,
@@ -125,7 +120,6 @@ pub(super) fn stub_daemon_state(
         target_supports_transfer_compression: true,
         target_supports_port_forward: false,
         target_supports_file_tools: true,
-        required_bearer_token: None,
         exec_write_behavior: Arc::new(Mutex::new(exec_write_behavior)),
         exec_start_behavior: Arc::new(Mutex::new(ExecStartBehavior::Success)),
         exec_start_warnings: Arc::new(Mutex::new(Vec::new())),
@@ -180,10 +174,6 @@ pub(super) fn set_file_tool_support(state: &mut StubDaemonState, enabled: bool) 
     state.target_supports_file_tools = enabled;
 }
 
-pub(super) fn set_required_bearer_token(state: &mut StubDaemonState, token: &str) {
-    state.required_bearer_token = Some(token.to_string());
-}
-
 pub(crate) async fn set_health_response(state: &StubDaemonState, response: StubHealthResponse) {
     *state.health_response.lock().await = response;
 }
@@ -211,23 +201,8 @@ pub(crate) async fn assert_no_stub_task_panics(state: &StubDaemonState) {
     .await;
 }
 
-#[cfg(feature = "broker-tls")]
-pub(super) async fn spawn_stub_daemon(
-    certs: &TestCerts,
-) -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_daemon(certs, ExecWriteBehavior::Success).await
-}
-
 pub(super) async fn spawn_plain_http_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
     spawn_plain_http_daemon(ExecWriteBehavior::Success).await
-}
-
-#[allow(dead_code, reason = "Shared across broker integration test crates")]
-#[cfg(feature = "broker-tls")]
-pub(super) async fn spawn_retryable_exec_write_daemon(
-    certs: &TestCerts,
-) -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_daemon(certs, ExecWriteBehavior::TemporaryFailureOnce).await
 }
 
 pub(super) async fn spawn_plain_http_retryable_exec_write_daemon()
@@ -235,52 +210,15 @@ pub(super) async fn spawn_plain_http_retryable_exec_write_daemon()
     spawn_plain_http_daemon(ExecWriteBehavior::TemporaryFailureOnce).await
 }
 
-#[allow(dead_code, reason = "Shared across broker integration test crates")]
-#[cfg(feature = "broker-tls")]
-pub(super) async fn spawn_unknown_session_exec_write_daemon(
-    certs: &TestCerts,
-) -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_daemon(certs, ExecWriteBehavior::UnknownSession).await
-}
-
 pub(super) async fn spawn_plain_http_unknown_session_exec_write_daemon()
 -> (std::net::SocketAddr, StubDaemonState) {
     spawn_plain_http_daemon(ExecWriteBehavior::UnknownSession).await
-}
-
-#[cfg(feature = "broker-tls")]
-async fn spawn_daemon(
-    certs: &TestCerts,
-    exec_write_behavior: ExecWriteBehavior,
-) -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_daemon_with_platform(certs, exec_write_behavior, "linux", true).await
 }
 
 async fn spawn_plain_http_daemon(
     exec_write_behavior: ExecWriteBehavior,
 ) -> (std::net::SocketAddr, StubDaemonState) {
     spawn_plain_http_daemon_with_platform(exec_write_behavior, "linux", true).await
-}
-
-#[cfg(feature = "broker-tls")]
-pub(super) async fn spawn_daemon_with_platform(
-    certs: &TestCerts,
-    exec_write_behavior: ExecWriteBehavior,
-    platform: &str,
-    supports_pty: bool,
-) -> (std::net::SocketAddr, StubDaemonState) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind TLS stub daemon listener");
-    let addr = listener.local_addr().expect("read TLS stub daemon addr");
-    let state = stub_daemon_state(
-        DEFAULT_TEST_TARGET,
-        exec_write_behavior,
-        platform,
-        supports_pty,
-    );
-    spawn_named_daemon_on_listener(certs, listener, state.clone()).await;
-    (addr, state)
 }
 
 pub(super) async fn spawn_plain_http_daemon_with_platform(
@@ -300,74 +238,6 @@ pub(super) async fn spawn_plain_http_daemon_with_platform(
     (addr, state)
 }
 
-#[cfg(feature = "broker-tls")]
-pub(super) async fn spawn_named_daemon_on_listener(
-    certs: &TestCerts,
-    listener: tokio::net::TcpListener,
-    state: StubDaemonState,
-) {
-    let addr = listener.local_addr().expect("read TLS stub daemon addr");
-    let app = stub_router(state.clone());
-
-    let daemon_config = remote_exec_daemon::config::DaemonConfig {
-        target: state.target.clone(),
-        daemon_id: None,
-        listen: addr,
-        connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
-        reverse: None,
-        default_workdir: PathBuf::from("."),
-        windows_posix_root: None,
-        transport: remote_exec_daemon::config::DaemonTransport::Tls,
-        http_auth: None,
-        sandbox: None,
-        enable_transfer_compression: state.target_supports_transfer_compression,
-        transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
-        max_open_sessions: remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
-        allow_exec: true,
-        allow_apply_patch: true,
-        allow_login_shell: true,
-        pty: remote_exec_daemon::config::PtyMode::Auto,
-        default_shell: None,
-        yield_time: remote_exec_daemon::config::YieldTimeConfig::default(),
-        exec_replay: remote_exec_host::ExecReplayConfig {
-            dir: std::env::temp_dir()
-                .join("remote-exec-stub-replay")
-                .join(&state.target),
-            ..Default::default()
-        },
-        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-            dir: std::env::temp_dir()
-                .join("remote-exec-stub-transcripts")
-                .join(&state.target),
-            ..Default::default()
-        },
-        port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
-        experimental_apply_patch_target_encoding_autodetect: false,
-        process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
-        tls: Some(remote_exec_daemon::config::TlsConfig {
-            cert_pem: certs.daemon_cert.clone(),
-            key_pem: certs.daemon_key.clone(),
-            ca_pem: certs.ca_cert.clone(),
-            pinned_client_cert_pem: None,
-        }),
-        request_timeout_ms: 300_000,
-    };
-
-    let task_state = state.clone();
-    spawn_stub_task(&state, "tls-server", async move {
-        remote_exec_daemon::test_support::serve_tls_on_listener(
-            app,
-            Arc::new(daemon_config),
-            listener,
-            std::future::pending::<()>(),
-        )
-        .await
-    })
-    .await;
-    wait_until_ready(certs, addr).await;
-    assert_no_stub_task_panics(&task_state).await;
-}
-
 pub(super) async fn spawn_named_plain_http_daemon_on_addr(
     addr: std::net::SocketAddr,
     state: StubDaemonState,
@@ -380,15 +250,22 @@ pub(super) async fn spawn_named_plain_http_daemon_on_listener(
     listener: tokio::net::TcpListener,
     state: StubDaemonState,
 ) {
-    let addr = listener.local_addr().unwrap();
-    let app = stub_router(state.clone());
-
     let task_state = state.clone();
-    spawn_stub_task(&state, "plain-http-server", async move {
-        axum::serve(listener, app).await.map_err(Into::into)
+    let server_state = state.clone();
+    spawn_stub_task(&task_state, "mux-server", async move {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let connection_state = server_state.clone();
+            tokio::spawn(async move {
+                if let Err(error) = serve_mux_connection(stream, connection_state).await {
+                    tracing::debug!(%error, "stub mux connection ended");
+                }
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
     })
     .await;
-    wait_until_ready_http(addr).await;
     assert_no_stub_task_panics(&task_state).await;
 }
 
@@ -397,57 +274,6 @@ pub(crate) async fn spawn_plain_http_stub_on_listener(
     state: StubDaemonState,
 ) {
     spawn_named_plain_http_daemon_on_listener(listener, state).await;
-}
-
-pub(super) fn stub_router(state: StubDaemonState) -> Router {
-    Router::new()
-        .route("/v1/health", post(health))
-        .route("/v1/target-info", post(target_info))
-        .route(
-            "/v1/port/tunnel",
-            post(stub_daemon_port_forward::port_tunnel),
-        )
-        .route("/v1/exec/start", post(stub_daemon_exec::exec_start))
-        .route("/v1/exec/write", post(stub_daemon_exec::exec_write))
-        .route("/v1/patch/apply", post(patch_apply))
-        .route("/v1/file/read", post(stub_daemon_file::file_read))
-        .route("/v1/file/write", post(stub_daemon_file::file_write))
-        .route("/v1/file/edit", post(stub_daemon_file::file_edit))
-        .route("/v1/image/read", post(stub_daemon_image::image_read))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_bearer_auth,
-        ))
-        .with_state(state)
-}
-
-async fn require_bearer_auth(
-    State(state): State<StubDaemonState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(expected_token) = state.required_bearer_token.as_deref() else {
-        return next.run(request).await;
-    };
-
-    let actual = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let expected = format!("Bearer {expected_token}");
-    if actual == Some(expected.as_str()) {
-        return next.run(request).await;
-    }
-
-    (
-        StatusCode::UNAUTHORIZED,
-        [(WWW_AUTHENTICATE, "Bearer")],
-        Json(RpcErrorBody::new(
-            RpcErrorCode::Unauthorized,
-            "missing or invalid bearer token",
-        )),
-    )
-        .into_response()
 }
 
 async fn health(State(state): State<StubDaemonState>) -> Response {
@@ -584,4 +410,213 @@ async fn wait_until_ready_http(addr: std::net::SocketAddr) {
         "plain HTTP stub daemon",
     )
     .await;
+}
+
+async fn serve_mux_connection(
+    stream: tokio::net::TcpStream,
+    state: StubDaemonState,
+) -> anyhow::Result<()> {
+    let (_handle, mut inbound, mut connection_state) =
+        remote_exec_mux::start_server(Box::new(stream), yamux::Config::default());
+    let Some(mut control) = inbound.recv().await else {
+        return Ok(());
+    };
+    let _hello = remote_exec_mux::read_hello(&mut control).await?;
+    remote_exec_mux::write_welcome(&mut control, &stub_welcome(&state).await).await?;
+
+    loop {
+        tokio::select! {
+            changed = connection_state.changed() => {
+                if changed.is_err()
+                    || matches!(&*connection_state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                {
+                    break;
+                }
+            }
+            frame = remote_exec_mux::read_frame(&mut control) => {
+                match frame {
+                    Ok((MessageKind::Ping, body)) => {
+                        *state.health_calls.lock().await += 1;
+                        let ping: remote_exec_proto::wire_contract::ControlPing =
+                            serde_json::from_slice(&body)?;
+                        remote_exec_mux::write_json(&mut control, MessageKind::Pong, &ping).await?;
+                    }
+                    Ok((MessageKind::Pong | MessageKind::Error, _)) => {}
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            stream = inbound.recv() => {
+                let Some(mut stream) = stream else { break };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_stub_stream(&mut stream, state).await {
+                        tracing::debug!(%error, "stub mux stream ended");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contract::Welcome {
+    let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
+    let mut capabilities = vec!["mux".to_string(), "rpc".to_string()];
+    if state.target_supports_file_tools {
+        capabilities.push("file".to_string());
+    }
+    capabilities.push("exec".to_string());
+    capabilities.push("apply_patch".to_string());
+    capabilities.push("image".to_string());
+    if state.target_supports_pty {
+        capabilities.push("pty".to_string());
+    }
+    remote_exec_proto::wire_contract::Welcome {
+        protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+        daemon_id: state.target.clone(),
+        instance_id: remote_exec_proto::wire_contract::InstanceId(parse_instance_id_from_string(
+            &daemon_instance_id,
+        )),
+        connection_id: format!("stub-{}", daemon_instance_id),
+        capabilities,
+        max_sessions: 64,
+        max_forward_streams: 0,
+        max_streams_per_forward: 0,
+        max_forward_queued_bytes: 0,
+    }
+}
+
+fn parse_instance_id_from_string(value: &str) -> [u8; 16] {
+    let raw = value.strip_prefix("inst_").unwrap_or(value).as_bytes();
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = hex_nibble(raw.get(index * 2).copied().unwrap_or(b'0'));
+        let low = hex_nibble(raw.get(index * 2 + 1).copied().unwrap_or(b'0'));
+        *byte = (high << 4) | low;
+    }
+    bytes
+}
+
+fn hex_nibble(value: u8) -> u8 {
+    match value {
+        b'0'..=b'9' => value - b'0',
+        b'a'..=b'f' => value - b'a' + 10,
+        b'A'..=b'F' => value - b'A' + 10,
+        _ => 0,
+    }
+}
+
+async fn handle_stub_stream(
+    stream: &mut remote_exec_mux::MuxStream,
+    state: StubDaemonState,
+) -> anyhow::Result<()> {
+    let (kind, body) = remote_exec_mux::read_frame(stream).await?;
+    let Some(operation) = remote_exec_mux::RpcOperation::from_request_kind(kind) else {
+        let error = remote_exec_proto::error::Error::new(
+            remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+            format!("unexpected request kind {}", kind.name()),
+        );
+        remote_exec_mux::write_error(stream, &error).await?;
+        return Ok(());
+    };
+    let response_kind = operation.response_kind();
+    match operation {
+        remote_exec_mux::RpcOperation::TargetInfo => {
+            let Json(response) = target_info(State(state)).await;
+            remote_exec_mux::write_json(stream, response_kind, &response).await?;
+        }
+        remote_exec_mux::RpcOperation::ExecStart => {
+            let request: ExecStartRequest = serde_json::from_slice(&body)?;
+            let response = stub_daemon_exec::exec_start(State(state), Json(request)).await;
+            write_stub_response(stream, response_kind, response).await?;
+        }
+        remote_exec_mux::RpcOperation::ExecWrite => {
+            let request: ExecWriteRequest = serde_json::from_slice(&body)?;
+            match stub_daemon_exec::exec_write(State(state), Json(request)).await {
+                Ok(response) => {
+                    write_stub_response(stream, response_kind, response).await?;
+                }
+                Err((_, Json(body))) => {
+                    write_stub_error(stream, body).await?;
+                }
+            }
+        }
+        remote_exec_mux::RpcOperation::PatchApply => {
+            let request: PatchApplyRequest = serde_json::from_slice(&body)?;
+            match patch_apply(State(state), Json(request)).await {
+                Ok(Json(response)) => {
+                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
+                }
+                Err((_, Json(body))) => write_stub_error(stream, body).await?,
+            }
+        }
+        remote_exec_mux::RpcOperation::ImageRead => {
+            let request: ImageReadRequest = serde_json::from_slice(&body)?;
+            match stub_daemon_image::image_read(State(state), Json(request)).await {
+                Ok(Json(response)) => {
+                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
+                }
+                Err((_, Json(body))) => write_stub_error(stream, body).await?,
+            }
+        }
+        remote_exec_mux::RpcOperation::FileRead => {
+            let request: FileReadRequest = serde_json::from_slice(&body)?;
+            match stub_daemon_file::file_read(State(state), Json(request)).await {
+                Ok(Json(response)) => {
+                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
+                }
+                Err((_, Json(body))) => write_stub_error(stream, body).await?,
+            }
+        }
+        remote_exec_mux::RpcOperation::FileWrite => {
+            let request: FileWriteRequest = serde_json::from_slice(&body)?;
+            match stub_daemon_file::file_write(State(state), Json(request)).await {
+                Ok(Json(response)) => {
+                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
+                }
+                Err((_, Json(body))) => write_stub_error(stream, body).await?,
+            }
+        }
+        remote_exec_mux::RpcOperation::FileEdit => {
+            let request: FileEditRequest = serde_json::from_slice(&body)?;
+            match stub_daemon_file::file_edit(State(state), Json(request)).await {
+                Ok(Json(response)) => {
+                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
+                }
+                Err((_, Json(body))) => write_stub_error(stream, body).await?,
+            }
+        }
+    }
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+    Ok(())
+}
+
+async fn write_stub_response(
+    stream: &mut remote_exec_mux::MuxStream,
+    kind: MessageKind,
+    response: axum::response::Response,
+) -> anyhow::Result<()> {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    if status.is_success() {
+        remote_exec_mux::write_frame(stream, kind, &bytes).await?;
+        Ok(())
+    } else {
+        let body: RpcErrorBody = serde_json::from_slice(&bytes)?;
+        write_stub_error(stream, body).await
+    }
+}
+
+async fn write_stub_error(
+    stream: &mut remote_exec_mux::MuxStream,
+    body: RpcErrorBody,
+) -> anyhow::Result<()> {
+    let wire_code = body.wire_code().to_string();
+    let error = match body.code() {
+        Some(code) => remote_exec_proto::error::Error::new(code, body.message),
+        None => remote_exec_proto::error::Error::unknown(wire_code, body.message),
+    };
+    remote_exec_mux::write_error(stream, &error).await?;
+    Ok(())
 }

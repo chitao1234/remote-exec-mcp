@@ -6,9 +6,6 @@
 
 #include "generated/contract.h"
 
-struct HttpRequest;
-struct PathResolutionContext;
-
 // Wire error codes for the file tools. Names match remote-exec-proto's
 // RpcErrorCode wire values.
 enum class FileRpcCode {
@@ -33,8 +30,6 @@ public:
 };
 
 const char* file_error_code_name(FileRpcCode code);
-remote_exec::contract::ErrorKind file_error_kind(FileRpcCode code);
-int file_error_status(FileRpcCode code);
 
 // Byte limits and line windows arrive as JSON numbers that are parsed as u64.
 // Parse them without narrowing to the platform long width.
@@ -59,7 +54,3 @@ struct FileEditRequestSpec {
     bool replace_all;
     std::uint64_t max_bytes;
 };
-
-FileReadRequestSpec prepare_file_read_request(const HttpRequest& request);
-FileWriteRequestSpec prepare_file_write_request(const HttpRequest& request);
-FileEditRequestSpec prepare_file_edit_request(const HttpRequest& request);

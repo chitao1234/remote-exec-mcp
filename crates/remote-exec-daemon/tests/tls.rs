@@ -9,15 +9,8 @@ async fn target_info_is_available_over_mutual_tls() {
     let fixture = support::spawn::spawn_daemon_over_tls("builder-a").await;
 
     let info = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json::<TargetInfoResponse>()
-        .await
-        .unwrap();
+        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
+        .await;
 
     assert_eq!(info.target, "builder-a");
 }
@@ -31,15 +24,8 @@ async fn target_info_is_available_with_matching_pinned_client_certificate() {
     .await;
 
     let info = fixture
-        .client
-        .post(fixture.url("/v1/target-info"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json::<TargetInfoResponse>()
-        .await
-        .unwrap();
+        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
+        .await;
 
     assert_eq!(info.target, "builder-a");
 }
@@ -53,12 +39,11 @@ async fn daemon_rejects_mismatched_pinned_client_certificate() {
     .await;
 
     let err = fixture
-        .client
-        .post(fixture.url("/v1/health"))
-        .json(&serde_json::json!({}))
-        .send()
+        .rpc_result::<serde_json::Value, TargetInfoResponse>(
+            "/v1/target-info",
+            &serde_json::json!({}),
+        )
         .await
-        .unwrap_err();
-
-    assert!(err.is_request(), "unexpected error: {err:#}");
+        .expect_err("mismatched pinned client certificate should fail the TLS handshake");
+    assert!(!err.to_string().is_empty());
 }

@@ -1,15 +1,9 @@
 pub mod config;
 pub mod exec;
-pub mod file;
-pub mod http;
-pub(crate) mod http_serve;
-pub mod image;
 pub mod logging;
 pub(crate) mod mux;
-pub mod patch;
-pub mod port_forward;
+pub(crate) mod mux_serve;
 mod reverse;
-pub(crate) mod rpc_error;
 pub mod server;
 pub(crate) mod server_transport;
 #[cfg(feature = "test-support")]
@@ -39,6 +33,18 @@ pub fn build_app_state(config: ValidatedDaemonConfig) -> Result<AppState> {
     let state = remote_exec_host::build_runtime_state((&daemon_config).into())?;
     state.set_transcript_config(daemon_config.exec_output.clone());
     Ok(state)
+}
+
+/// Serve one in-process mux connection. Used by the broker's embedded local
+/// endpoint so local and remote endpoints share the same forwarding model.
+pub async fn serve_mux_connection(
+    io: remote_exec_mux::BoxedIo,
+    state: AppState,
+    daemon_id: Option<String>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let registry = std::sync::Arc::new(mux::MuxRegistry::default());
+    mux::serve_stream(io, std::sync::Arc::new(state), registry, cancel, daemon_id).await;
 }
 
 pub fn target_info_response(state: &AppState) -> TargetInfoResponse {
@@ -107,7 +113,6 @@ where
         target = %daemon_config.target,
         listen = %listen,
         transport = ?daemon_config.transport,
-        http_auth_enabled = daemon_config.http_auth.is_some(),
         default_workdir = %daemon_config.default_workdir.display(),
         default_shell = %state.default_shell(),
         supports_pty = state.supports_pty(),

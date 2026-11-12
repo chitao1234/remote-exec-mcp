@@ -2,7 +2,6 @@
 
 #include "core/config.h"
 #include "exec/process_session.h"
-#include "rpc/server_contract.h"
 
 DaemonCapabilities::DaemonCapabilities()
     : supports_exec(true), supports_apply_patch(true), supports_pty(false),

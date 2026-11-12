@@ -1,34 +1,13 @@
 use remote_exec_daemon::config::{DaemonConfig, DaemonTransport, ProcessEnvironment, PtyMode};
 
 use super::super::certs::write_test_certs;
-use super::super::fixture::DaemonFixture;
+use super::super::fixture::{DaemonFixture, TlsClientConfig};
 
 #[allow(dead_code, reason = "Shared across daemon integration test crates")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinnedClientCert {
     MatchingBrokerLeaf,
     MismatchedDaemonLeaf,
-}
-
-fn build_tls_client(certs: &super::super::certs::TestCerts) -> reqwest::Client {
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .pool_max_idle_per_host(0)
-        .add_root_certificate(
-            reqwest::Certificate::from_pem(&std::fs::read(&certs.ca_cert).unwrap()).unwrap(),
-        )
-        .identity(
-            reqwest::Identity::from_pem(
-                &[
-                    std::fs::read(&certs.client_cert).unwrap(),
-                    std::fs::read(&certs.client_key).unwrap(),
-                ]
-                .concat(),
-            )
-            .unwrap(),
-        )
-        .build()
-        .unwrap()
 }
 
 async fn spawn_daemon_with_tls_pty_mode(
@@ -52,7 +31,6 @@ async fn spawn_daemon_with_tls_pty_mode(
         default_workdir: workdir.clone(),
         windows_posix_root: None,
         transport: DaemonTransport::Tls,
-        http_auth: None,
         sandbox: None,
         enable_transfer_compression: true,
         transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
@@ -80,28 +58,14 @@ async fn spawn_daemon_with_tls_pty_mode(
             ca_pem: certs.ca_cert.clone(),
             pinned_client_cert_pem: None,
         }),
-        request_timeout_ms: 300_000,
     };
 
     let (shutdown, server_thread) = super::spawn_background_daemon(config, listener);
-    let client = build_tls_client(&certs);
-    let startup = super::wait_until_ready(
-        &client,
-        &format!("https://{addr}/v1/health"),
-        &server_thread,
-    )
-    .await;
+    let tls = TlsClientConfig::from_certs(&certs, "localhost");
+    let startup = super::wait_until_ready(addr, Some(&tls), &server_thread).await;
 
     if startup == super::StartupWaitOutcome::Ready {
-        return DaemonFixture::new(
-            tempdir,
-            client,
-            addr,
-            "https",
-            workdir,
-            shutdown,
-            server_thread,
-        );
+        return DaemonFixture::new(tempdir, addr, Some(tls), workdir, shutdown, server_thread);
     }
 
     let err = super::startup_failure_error(
@@ -146,7 +110,6 @@ pub async fn spawn_daemon_with_pinned_client_cert(
         default_workdir: workdir.clone(),
         windows_posix_root: None,
         transport: DaemonTransport::Tls,
-        http_auth: None,
         sandbox: None,
         enable_transfer_compression: true,
         transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
@@ -174,20 +137,14 @@ pub async fn spawn_daemon_with_pinned_client_cert(
             ca_pem: certs.ca_cert.clone(),
             pinned_client_cert_pem: Some(pinned_client_cert_pem),
         }),
-        request_timeout_ms: 300_000,
     };
 
     let (shutdown, server_thread) = super::spawn_background_daemon(config, listener);
-    let client = build_tls_client(&certs);
+    let tls = TlsClientConfig::from_certs(&certs, "localhost");
 
     let startup = match pinned_client_cert {
         PinnedClientCert::MatchingBrokerLeaf => {
-            super::wait_until_ready(
-                &client,
-                &format!("https://{addr}/v1/health"),
-                &server_thread,
-            )
-            .await
+            super::wait_until_ready(addr, Some(&tls), &server_thread).await
         }
         PinnedClientCert::MismatchedDaemonLeaf => {
             super::wait_until_listener_ready(addr, &server_thread).await
@@ -195,15 +152,7 @@ pub async fn spawn_daemon_with_pinned_client_cert(
     };
 
     if startup == super::StartupWaitOutcome::Ready {
-        return DaemonFixture::new(
-            tempdir,
-            client,
-            addr,
-            "https",
-            workdir,
-            shutdown,
-            server_thread,
-        );
+        return DaemonFixture::new(tempdir, addr, Some(tls), workdir, shutdown, server_thread);
     }
 
     let readiness_target = match pinned_client_cert {

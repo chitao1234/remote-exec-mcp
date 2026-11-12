@@ -60,6 +60,7 @@ pub async fn spawn_mux_cluster_with_extra_config(extra_top_level: &str) -> Clust
     }
 }
 
+#[allow(dead_code, reason = "Used by Unix-only outage replay test")]
 pub async fn spawn_mux_cluster_with_replay_window(
     extra_top_level: &str,
     replay_window_bytes: u64,
@@ -115,9 +116,6 @@ pub fn long_running_tty_exec_input(target: &str) -> serde_json::Value {
 
     arguments
 }
-
-pub use shared::assert_correlated_tool_error;
-pub use shared::assert_stream_closed;
 
 pub struct BrokerFixture {
     pub _tempdir: TempDir,
@@ -336,13 +334,14 @@ pub struct DaemonFixture {
 
 impl DaemonFixture {
     pub async fn spawn(target: &str) -> Self {
-        Self::spawn_with_mux(target, false).await
+        Self::spawn_with_mux(target, true).await
     }
 
     pub async fn spawn_mux(target: &str) -> Self {
         Self::spawn_with_mux(target, true).await
     }
 
+    #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn spawn_mux_with_replay_window(target: &str, window_bytes: u64) -> Self {
         Self::spawn_with_options(target, true, Some(window_bytes)).await
     }
@@ -361,8 +360,6 @@ impl DaemonFixture {
         let proxy = TunnelDropProxy::spawn(
             backend_addr,
             shared::tunnel_drop_proxy::TunnelDropProxyOptions {
-                raw_stream: mux,
-                rewrite_plain_requests: !mux,
                 panic_context: "multi-target tunnel-drop proxy",
             },
         )
@@ -397,17 +394,17 @@ impl DaemonFixture {
             .join("transcripts")
     }
 
+    #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub fn stop_proxy(&mut self) {
         self.proxy.stop();
     }
 
+    #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn start_proxy(&mut self) {
         self.proxy = TunnelDropProxy::spawn_on(
             self.addr,
             self.backend_addr,
             shared::tunnel_drop_proxy::TunnelDropProxyOptions {
-                raw_stream: self.mux,
-                rewrite_plain_requests: !self.mux,
                 panic_context: "multi-target tunnel-drop proxy",
             },
         )
@@ -416,16 +413,6 @@ impl DaemonFixture {
 
     pub async fn drop_connections(&self) {
         self.proxy.drop_connections().await;
-        self.proxy.assert_no_task_panics().await;
-    }
-
-    pub async fn drop_port_tunnels(&self) {
-        self.proxy.drop_port_tunnels().await;
-        self.proxy.assert_no_task_panics().await;
-    }
-
-    pub async fn corrupt_port_tunnels(&self) {
-        self.proxy.corrupt_port_tunnels().await;
         self.proxy.assert_no_task_panics().await;
     }
 
@@ -454,7 +441,6 @@ expected_daemon_name = {expected_daemon_name}
             default_workdir: self.workdir.clone(),
             windows_posix_root: None,
             transport: remote_exec_daemon::config::DaemonTransport::Http,
-            http_auth: None,
             sandbox: None,
             enable_transfer_compression: true,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
@@ -488,7 +474,6 @@ expected_daemon_name = {expected_daemon_name}
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
             tls: None,
-            request_timeout_ms: 300_000,
         }
     }
 
@@ -501,7 +486,13 @@ expected_daemon_name = {expected_daemon_name}
                 let _ = shutdown_rx.await;
             }),
         ));
-        wait_until_ready_http(self.addr).await;
+        shared::wait_until_ready_mux(
+            self.addr,
+            MULTI_TARGET_READY_TIMEOUT,
+            MULTI_TARGET_READY_POLL,
+            "daemon mux endpoint",
+        )
+        .await;
     }
 
     async fn start(&mut self) {
@@ -543,16 +534,6 @@ pub async fn write_png(path: &Path, width: u32, height: u32) {
 
 pub use shared::{spawn_tcp_echo, spawn_udp_echo};
 
-async fn wait_until_ready_http(addr: std::net::SocketAddr) {
-    shared::wait_until_ready_http(
-        addr,
-        MULTI_TARGET_READY_TIMEOUT,
-        MULTI_TARGET_READY_POLL,
-        "daemon HTTP endpoint",
-    )
-    .await;
-}
-
 async fn wait_until_ready_mcp_http(url: &str) {
     shared::wait_until_ready_mcp_http(
         url,
@@ -574,72 +555,6 @@ fn bind_reusable_daemon_test_listener(
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(1024)
-}
-
-pub async fn wait_for_forward_status_timeout(
-    broker: &BrokerFixture,
-    forward_id: &str,
-    status: &str,
-    timeout: Duration,
-) -> Option<serde_json::Value> {
-    let started = std::time::Instant::now();
-    while started.elapsed() < timeout {
-        let list = broker
-            .call_tool(
-                "forward_ports",
-                serde_json::json!({
-                    "action": "list",
-                    "forward_ids": [forward_id]
-                }),
-            )
-            .await;
-        let entry = list.structured_content["forwards"][0].clone();
-        if entry["status"] == status {
-            return Some(entry);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    None
-}
-
-pub async fn wait_for_forward_ready_after_reconnect(
-    broker: &BrokerFixture,
-    forward_id: &str,
-    timeout: Duration,
-) -> serde_json::Value {
-    let started = std::time::Instant::now();
-    let mut last_entry = serde_json::Value::Null;
-    while started.elapsed() < timeout {
-        let list = broker
-            .call_tool(
-                "forward_ports",
-                serde_json::json!({
-                    "action": "list",
-                    "forward_ids": [forward_id]
-                }),
-            )
-            .await;
-        let entry = list.structured_content["forwards"][0].clone();
-        if entry["phase"] == "ready" && entry["reconnect_attempts"].as_u64().unwrap_or_default() > 0
-        {
-            return entry;
-        }
-        last_entry = entry;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    panic!(
-        "forward `{}` did not return to ready after reconnect within {:?}; last_status={} last_phase={} reconnect_attempts={} last_error={}",
-        forward_id,
-        timeout,
-        last_entry["status"].as_str().unwrap_or("<missing>"),
-        last_entry["phase"].as_str().unwrap_or("<missing>"),
-        last_entry["reconnect_attempts"]
-            .as_u64()
-            .unwrap_or_default(),
-        last_entry["last_error"].as_str().unwrap_or("<none>")
-    );
 }
 
 pub async fn wait_for_daemon_listener_rebind(endpoint: &str, timeout: Duration) {
@@ -680,7 +595,6 @@ mod tests {
             proxy: TunnelDropProxy {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),
-                active_port_tunnels: Arc::new(Mutex::new(Vec::new())),
                 active_connections: Arc::new(Mutex::new(Vec::new())),
                 background_tasks: Arc::new(Mutex::new(Vec::new())),
                 shutdown: None,

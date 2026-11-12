@@ -2,9 +2,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-use remote_exec_test_support::test_helpers::{
-    DEFAULT_TEST_TARGET, TEST_BEARER_SECRET, XP_TEST_TARGET,
-};
+use remote_exec_test_support::test_helpers::{DEFAULT_TEST_TARGET, XP_TEST_TARGET};
 
 use crate::local::TARGET_NAME;
 
@@ -573,59 +571,6 @@ expected_daemon_name = "builder-xp"
             .expected_daemon_name
             .as_deref(),
         Some(XP_TEST_TARGET)
-    );
-}
-
-#[tokio::test]
-async fn load_accepts_http_bearer_auth_for_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("broker.toml");
-    tokio::fs::write(
-        &config_path,
-        r#"[targets.builder-xp]
-base_url = "http://127.0.0.1:8181"
-allow_insecure_http = true
-expected_daemon_name = "builder-xp"
-
-[targets.builder-xp.http_auth]
-bearer_token = "shared-secret"
-"#,
-    )
-    .await
-    .unwrap();
-
-    let config = BrokerConfig::load(&config_path).await.unwrap();
-    assert_eq!(
-        config.targets[XP_TEST_TARGET]
-            .http_auth
-            .as_ref()
-            .map(|auth| auth.bearer_token.as_str()),
-        Some(TEST_BEARER_SECRET)
-    );
-}
-
-#[tokio::test]
-async fn load_rejects_empty_http_bearer_auth_for_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("broker.toml");
-    tokio::fs::write(
-        &config_path,
-        r#"[targets.builder-xp]
-base_url = "http://127.0.0.1:8181"
-allow_insecure_http = true
-
-[targets.builder-xp.http_auth]
-bearer_token = ""
-"#,
-    )
-    .await
-    .unwrap();
-
-    let err = BrokerConfig::load(&config_path).await.unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("http_auth.bearer_token must not be empty"),
-        "unexpected error: {err}"
     );
 }
 

@@ -1699,15 +1699,11 @@ name = "remote-exec-daemon"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "axum",
  "base64",
  "bytes",
  "encoding_rs",
  "futures-util",
  "gethostname",
- "http-body-util",
- "hyper",
- "hyper-util",
  "image",
  "portable-pty",
  "remote-exec-host",
@@ -1727,7 +1723,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "tower",
  "tracing",
  "uuid",
  "yamux",

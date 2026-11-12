@@ -7,7 +7,7 @@ use remote_exec_proto::public::{ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::public::{ForwardPortProtocol, ForwardPortsInput};
 use support::cpp_daemon::{
     CPP_MUX_TARGET_A, CPP_MUX_TARGET_B, CppDaemonBrokerFixture, CppMuxPairBrokerFixture,
-    CrashableCppDaemonBrokerFixture, wait_for_forward_ready,
+    CrashableCppDaemonBrokerFixture,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -79,10 +79,11 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
     assert!(
         occupied_open
             .text_output
-            .contains("opening tcp listener on `builder-cpp`")
-            && occupied_open
-                .text_output
-                .contains(&occupied_addr.to_string()),
+            .contains(&occupied_addr.to_string())
+            && (occupied_open.text_output.contains("Address already in use")
+                || occupied_open
+                    .text_output
+                    .contains("opening tcp listener on `builder-cpp`")),
         "unexpected occupied port error: {}",
         occupied_open.text_output
     );
@@ -291,145 +292,6 @@ async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
         .expect("client b should receive udp reply")
         .unwrap();
     assert_eq!(&buf[..read_b], b"cpp-udp-b");
-
-    let close = fixture.close_forward(forward_id).await;
-    assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
-}
-
-#[tokio::test]
-async fn cpp_forward_ports_reconnect_after_tunnel_drop() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
-    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = match echo_listener.accept().await {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                loop {
-                    let read = match stream.read(&mut buf).await {
-                        Ok(0) => return,
-                        Ok(read) => read,
-                        Err(_) => return,
-                    };
-                    if stream.write_all(&buf[..read]).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-
-    let open = fixture.open_tcp_forward(&echo_addr.to_string()).await;
-    let forward_id = open.structured_content["forwards"][0]["forward_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    fixture.drop_port_tunnels().await;
-
-    let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
-        .await
-        .unwrap();
-    stream.write_all(b"after").await.unwrap();
-    let mut echoed = [0u8; 5];
-    stream.read_exact(&mut echoed).await.unwrap();
-    assert_eq!(&echoed, b"after");
-    let forward =
-        wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(5)).await;
-    assert_eq!(forward["status"], "open");
-    assert_eq!(forward["phase"], "ready");
-
-    let close = fixture.close_forward(forward_id).await;
-    assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
-}
-
-#[tokio::test]
-async fn cpp_forward_ports_reconnect_after_connect_tunnel_drop() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
-    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = match echo_listener.accept().await {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).await.unwrap();
-                stream.write_all(&buf).await.unwrap();
-            });
-        }
-    });
-
-    let open = fixture
-        .open_tcp_forward_local_to_cpp(&echo_addr.to_string())
-        .await;
-    assert!(!open.is_error, "open failed: {}", open.text_output);
-    let forward_id = open.structured_content["forwards"][0]["forward_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    fixture.drop_port_tunnels().await;
-
-    let mut trigger = tokio::net::TcpStream::connect(&listen_endpoint)
-        .await
-        .unwrap();
-    trigger.write_all(b"trigger").await.unwrap();
-    trigger.shutdown().await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_millis(250), async {
-        let mut ignored = Vec::new();
-        let _ = trigger.read_to_end(&mut ignored).await;
-    })
-    .await;
-
-    let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
-        .await
-        .unwrap();
-    stream.write_all(b"after").await.unwrap();
-    stream.shutdown().await.unwrap();
-    let mut echoed = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut echoed))
-        .await
-        .expect("future tcp connection should succeed after connect-side reconnect")
-        .unwrap();
-    assert_eq!(echoed, b"after");
-
-    let forward =
-        wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(5)).await;
-    assert_eq!(forward["status"], "open");
-    assert_eq!(forward["phase"], "ready");
-
-    let mut later = tokio::net::TcpStream::connect(&listen_endpoint)
-        .await
-        .unwrap();
-    later.write_all(b"later").await.unwrap();
-    later.shutdown().await.unwrap();
-    let mut echoed_later = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), later.read_to_end(&mut echoed_later))
-        .await
-        .expect("forward should stay usable after connect-side reconnect settles")
-        .unwrap();
-    assert_eq!(echoed_later, b"later");
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
