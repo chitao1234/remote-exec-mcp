@@ -19,6 +19,10 @@ std::string PathAuthority::resolve_from(
 }
 
 void PathAuthority::authorize(SandboxAccess access, const std::string& path) const {
+    // No sandbox means allow all. The CLI relies on this and runs relative.
+    if (context_.active_sandbox == nullptr) {
+        return;
+    }
     authorize_path(context_.active_sandbox, access, path);
 }
 

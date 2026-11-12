@@ -11,6 +11,7 @@
 #include "patch/patch_engine.h"
 #include "platform/platform.h"
 #include "policy/file_ops.h"
+#include "policy/path_authority.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
@@ -201,7 +202,7 @@ MuxRpc::Result MuxRpc::image_read(const remote_exec::wire::ImageReadRequest& req
     try {
         const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
         const std::string path = resolve_typed_input_path(paths_, workdir, request.path);
-        authorize_sandbox_path(paths_, SANDBOX_READ, path);
+        PathAuthority(paths_).authorize(SANDBOX_READ, path);
         const ImageReadResult image = read_image_original(path);
 
         remote_exec::wire::ImageReadResponse response;
@@ -231,10 +232,11 @@ MuxRpc::Result MuxRpc::patch_apply(const remote_exec::wire::PatchApplyRequest& r
     try {
         const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
         const std::string resolved_workdir = resolve_typed_workdir(paths_, workdir);
+        const PathAuthority authority(paths_);
         const PatchApplyResult applied = apply_patch_with_options(
             resolved_workdir,
             request.patch,
-            make_patch_path_authorizer(paths_),
+            &authority,
             windows_posix_root_,
             patch_options_
         );

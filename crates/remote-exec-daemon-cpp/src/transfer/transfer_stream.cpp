@@ -8,6 +8,7 @@
 
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
+#include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 #include "rpc/transfer_request_utils.h"
@@ -240,8 +241,9 @@ PreparedExport prepare_export(
     result.symlink_mode = static_cast<TransferSymlinkMode>(open.symlink_mode);
     result.exclude = open.exclude;
     if (paths.active_sandbox != nullptr) {
-        result.authorizer = [paths](const std::string& path) {
-            authorize_sandbox_path(paths, SANDBOX_READ, path);
+        const PathAuthority authority(paths);
+        result.authorizer = [authority](const std::string& path) {
+            authority.authorize(SANDBOX_READ, path);
         };
     }
     for (std::size_t i = 0U; i < open.sources.size(); ++i) {
@@ -635,8 +637,9 @@ PreparedImport prepare_import(
     plan.create_parent = open.create_parent;
     plan.limits = config.transfer_limits;
     if (paths.active_sandbox != nullptr) {
-        plan.authorizer = [paths](const std::string& path) {
-            authorize_sandbox_path(paths, SANDBOX_WRITE, path);
+        const PathAuthority authority(paths);
+        plan.authorizer = [authority](const std::string& path) {
+            authority.authorize(SANDBOX_WRITE, path);
         };
     }
 

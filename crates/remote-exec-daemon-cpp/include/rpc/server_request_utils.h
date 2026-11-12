@@ -15,9 +15,3 @@ std::string resolve_typed_input_path(
     const std::string& raw_workdir,
     const std::string& raw_path
 );
-void authorize_sandbox_path(
-    const PathResolutionContext& context,
-    SandboxAccess access,
-    const std::string& path
-);
-PatchPathAuthorizer make_patch_path_authorizer(const PathResolutionContext& context);

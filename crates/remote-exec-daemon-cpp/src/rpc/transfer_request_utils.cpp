@@ -1,5 +1,6 @@
 #include "rpc/transfer_request_utils.h"
 
+#include "policy/path_authority.h"
 #include "policy/path_policy.h"
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
@@ -22,23 +23,6 @@ std::string resolve_authorized_transfer_path(
     SandboxAccess access
 ) {
     const std::string resolved = resolve_absolute_transfer_path(path, context.windows_posix_root);
-    authorize_sandbox_path(context, access, resolved);
+    PathAuthority(context).authorize(access, resolved);
     return resolved;
-}
-
-TransferPathAuthorizer make_transfer_read_authorizer(const PathResolutionContext& context) {
-    if (context.active_sandbox == nullptr) {
-        return TransferPathAuthorizer();
-    }
-    return
-        [context](const std::string& path) { authorize_sandbox_path(context, SANDBOX_READ, path); };
-}
-
-TransferPathAuthorizer make_transfer_write_authorizer(const PathResolutionContext& context) {
-    if (context.active_sandbox == nullptr) {
-        return TransferPathAuthorizer();
-    }
-    return [context](const std::string& path) {
-        authorize_sandbox_path(context, SANDBOX_WRITE, path);
-    };
 }

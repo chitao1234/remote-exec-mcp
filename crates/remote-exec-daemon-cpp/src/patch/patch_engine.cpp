@@ -22,6 +22,7 @@
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
 #include "policy/filesystem_sandbox.h"
+#include "policy/path_authority.h"
 #include "policy/path_policy.h"
 
 namespace {
@@ -237,13 +238,6 @@ std::string normalize_patch_path(const std::string& raw, const std::string& wind
         throw std::runtime_error("drive-relative patch paths are not supported");
     }
     return normalize_relative_path(normalized);
-}
-
-std::string resolve_patch_path(const std::string& root, const std::string& path) {
-    if (is_absolute_for_policy(host_path_policy(), path)) {
-        return path;
-    }
-    return path_utils::join_path(root, path);
 }
 
 bool file_exists(const std::string& path) {
@@ -938,14 +932,11 @@ void require_deletable_file_target(const std::string& path, const PathOverlay& o
 PlannedAction plan_add_action(
     const std::string& root,
     const PatchAction& action,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority& authority,
     const PatchApplyOptions& options,
     PathOverlay* overlay
 ) {
-    const std::string source_path = resolve_patch_path(root, action.path);
-    if (authorizer) {
-        authorizer(source_path);
-    }
+    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
     ensure_writable_file_target(source_path, *overlay);
 
     const std::string content = render_added_content(action.lines);
@@ -985,13 +976,10 @@ PlannedAction plan_add_action(
 PlannedAction plan_delete_action(
     const std::string& root,
     const PatchAction& action,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority& authority,
     PathOverlay* overlay
 ) {
-    const std::string source_path = resolve_patch_path(root, action.path);
-    if (authorizer) {
-        authorizer(source_path);
-    }
+    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
     require_deletable_file_target(source_path, *overlay);
     set_overlay_state(overlay, source_path, planned_deleted_state());
 
@@ -1007,23 +995,18 @@ PlannedAction plan_delete_action(
 PlannedAction plan_update_action(
     const std::string& root,
     const PatchAction& action,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority& authority,
     const PatchApplyOptions& options,
     PathOverlay* overlay
 ) {
-    const std::string source_path = resolve_patch_path(root, action.path);
-    if (authorizer) {
-        authorizer(source_path);
-    }
+    const std::string source_path = authority.resolve_from(root, action.path, SANDBOX_WRITE);
     const PlannedFile current = require_planned_file(source_path, *overlay, options);
     const std::string destination_path =
-        action.move_to.empty() ? source_path : resolve_patch_path(root, action.move_to);
+        action.move_to.empty() ? source_path
+                               : authority.resolve_from(root, action.move_to, SANDBOX_WRITE);
     const bool remove_source =
         !action.move_to.empty() && !paths_equal(source_path, destination_path);
     if (remove_source) {
-        if (authorizer) {
-            authorizer(destination_path);
-        }
         ensure_writable_file_target(destination_path, *overlay);
     }
 
@@ -1057,18 +1040,18 @@ PlannedAction plan_update_action(
 std::vector<PlannedAction> plan_patch_action(
     const std::string& root,
     const PatchAction& action,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority& authority,
     const PatchApplyOptions& options
 ) {
     PathOverlay overlay;
     std::vector<PlannedAction> planned;
     try {
         if (action.kind == PatchKind::Add) {
-            planned.push_back(plan_add_action(root, action, authorizer, options, &overlay));
+            planned.push_back(plan_add_action(root, action, authority, options, &overlay));
         } else if (action.kind == PatchKind::Delete) {
-            planned.push_back(plan_delete_action(root, action, authorizer, &overlay));
+            planned.push_back(plan_delete_action(root, action, authority, &overlay));
         } else {
-            planned.push_back(plan_update_action(root, action, authorizer, options, &overlay));
+            planned.push_back(plan_update_action(root, action, authority, options, &overlay));
         }
     } catch (const SandboxError& error) {
         throw SandboxError(action_failure_message(action, error.what()));
@@ -1130,13 +1113,13 @@ std::vector<std::string> execute_planned_actions(const std::vector<PlannedAction
 PatchApplyResult apply_patch(
     const std::string& root,
     const std::string& patch_text,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority* authority,
     const std::string& windows_posix_root
 ) {
     return apply_patch_with_options(
         root,
         patch_text,
-        authorizer,
+        authority,
         windows_posix_root,
         PatchApplyOptions()
     );
@@ -1145,10 +1128,16 @@ PatchApplyResult apply_patch(
 PatchApplyResult apply_patch_with_options(
     const std::string& root,
     const std::string& patch_text,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority* authority,
     const std::string& windows_posix_root,
     const PatchApplyOptions& options
 ) {
+    // The CLI has no sandbox, so it uses the same authority with an allow-all
+    // policy. The daemon passes its real authority.
+    PathResolutionContext context(root, windows_posix_root, nullptr);
+    const PathAuthority local_authority(context);
+    const PathAuthority& resolved_authority = authority != nullptr ? *authority : local_authority;
+
     const ParsedPatch parsed = parse_patch(patch_text, windows_posix_root);
     std::vector<std::string> summary;
     summary.reserve(parsed.actions.size());
@@ -1156,7 +1145,7 @@ PatchApplyResult apply_patch_with_options(
     for (std::size_t i = 0; i < parsed.actions.size(); ++i) {
         try {
             const std::vector<PlannedAction> planned =
-                plan_patch_action(root, parsed.actions[i], authorizer, options);
+                plan_patch_action(root, parsed.actions[i], resolved_authority, options);
             const std::vector<std::string> updated = execute_planned_actions(planned);
             summary.insert(summary.end(), updated.begin(), updated.end());
         } catch (const std::exception& error) {

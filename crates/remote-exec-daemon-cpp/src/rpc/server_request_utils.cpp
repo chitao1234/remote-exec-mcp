@@ -6,10 +6,6 @@
 
 namespace {
 
-const CompiledFilesystemSandbox* active_sandbox(const PathResolutionContext& context) {
-    return context.active_sandbox;
-}
-
 std::string resolve_path_from_base(
     const PathResolutionContext& context,
     const std::string& base,
@@ -36,21 +32,4 @@ std::string resolve_typed_input_path(
     const std::string& raw_path
 ) {
     return resolve_path_from_base(context, resolve_typed_workdir(context, raw_workdir), raw_path);
-}
-
-void authorize_sandbox_path(
-    const PathResolutionContext& context,
-    SandboxAccess access,
-    const std::string& path
-) {
-    authorize_path(active_sandbox(context), access, path);
-}
-
-PatchPathAuthorizer make_patch_path_authorizer(const PathResolutionContext& context) {
-    if (context.active_sandbox == nullptr) {
-        return PatchPathAuthorizer();
-    }
-    return [context](const std::string& path) {
-        authorize_sandbox_path(context, SANDBOX_WRITE, path);
-    };
 }

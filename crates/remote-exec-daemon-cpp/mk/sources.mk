@@ -35,6 +35,10 @@ APPLY_PATCH_CLI_SRCS = \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(PATH_UTILS_SRCS) \
+	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
+	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
+	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
+	$(LOGGING_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp
 
 WINDOWS_APPLY_PATCH_CLI_SRCS = \
@@ -239,6 +243,10 @@ HOST_PATCH_SRCS = \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(PATH_UTILS_SRCS) \
+	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
+	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
+	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
+	$(LOGGING_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp
 
 WINDOWS_PATCH_TEST_SRCS = \

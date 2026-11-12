@@ -358,6 +358,36 @@ async fn assert_apply_patch_smoke(fixture: &CppDaemonBrokerFixture) {
     );
 }
 
+#[tokio::test]
+async fn cpp_patch_applies_the_daemon_write_sandbox() {
+    let allowed = tempfile::tempdir().unwrap();
+    let extra = format!("sandbox_write_allow = {}\n", allowed.path().display());
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(&extra).await else {
+        return;
+    };
+
+    let result = fixture
+        .client
+        .call_tool(
+            "apply_patch",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "input": "*** Begin Patch\n*** Add File: denied.txt\n+x\n*** End Patch\n",
+                "workdir": fixture.daemon_workdir().display().to_string()
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_error, "expected a sandbox denial");
+    assert!(
+        result.text_output.contains("sandbox_denied"),
+        "unexpected apply_patch output: {}",
+        result.text_output
+    );
+    assert!(!fixture.daemon_workdir().join("denied.txt").exists());
+}
+
 async fn assert_view_image_smoke(fixture: &CppDaemonBrokerFixture) {
     let image_path = fixture.daemon_workdir().join("chart.png");
     let image = ImageBuffer::<Rgba<u8>, _>::from_pixel(2, 2, Rgba([0, 128, 255, 255]));

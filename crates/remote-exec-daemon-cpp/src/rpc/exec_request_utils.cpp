@@ -2,6 +2,7 @@
 
 #include "exec/exec_types.h"
 #include "platform/platform.h"
+#include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"
@@ -82,7 +83,7 @@ ExecStartRequestSpec prepare_exec_start_request(
     parsed.windows_posix_root = context.paths.windows_posix_root;
     const std::string raw_workdir = request.workdir.has ? request.workdir.value : std::string();
     parsed.workdir = resolve_typed_workdir(context.paths, raw_workdir);
-    authorize_sandbox_path(context.paths, SANDBOX_EXEC_CWD, parsed.workdir);
+    PathAuthority(context.paths).authorize(SANDBOX_EXEC_CWD, parsed.workdir);
     return parsed;
 }
 

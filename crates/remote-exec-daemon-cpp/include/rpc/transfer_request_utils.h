@@ -15,5 +15,3 @@ std::string resolve_authorized_transfer_path(
     const std::string& path,
     SandboxAccess access
 );
-TransferPathAuthorizer make_transfer_read_authorizer(const PathResolutionContext& context);
-TransferPathAuthorizer make_transfer_write_authorizer(const PathResolutionContext& context);

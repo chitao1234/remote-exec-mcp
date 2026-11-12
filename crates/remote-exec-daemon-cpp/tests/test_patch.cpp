@@ -225,7 +225,7 @@ int main() {
     PatchApplyResult windows_posix_result = apply_patch(
         windows_posix_workdir.string(),
         windows_posix_patch,
-        PatchPathAuthorizer(),
+        nullptr,
         windows_posix_root.string()
     );
     TEST_ASSERT(windows_posix_result.output.find("A ") != std::string::npos);
@@ -516,7 +516,7 @@ int main() {
     PatchApplyResult legacy_result = apply_patch_with_options(
         root.string(),
         legacy_patch,
-        PatchPathAuthorizer(),
+        nullptr,
         std::string(),
         autodetect_options
     );

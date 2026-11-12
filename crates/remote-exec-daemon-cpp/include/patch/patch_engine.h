@@ -1,17 +1,16 @@
 #pragma once
 
-#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+class PathAuthority;
 
 struct PatchApplyResult {
     std::string output;
     std::vector<std::string> updated_paths;
     std::string environment_id;
 };
-
-typedef std::function<void(const std::string&)> PatchPathAuthorizer;
 
 class PatchApplyPartialError : public std::runtime_error {
 public:
@@ -40,14 +39,14 @@ struct PatchApplyOptions {
 PatchApplyResult apply_patch(
     const std::string& root,
     const std::string& patch_text,
-    const PatchPathAuthorizer& authorizer = PatchPathAuthorizer(),
+    const PathAuthority* authority = nullptr,
     const std::string& windows_posix_root = std::string()
 );
 
 PatchApplyResult apply_patch_with_options(
     const std::string& root,
     const std::string& patch_text,
-    const PatchPathAuthorizer& authorizer,
+    const PathAuthority* authority,
     const std::string& windows_posix_root,
     const PatchApplyOptions& options
 );
