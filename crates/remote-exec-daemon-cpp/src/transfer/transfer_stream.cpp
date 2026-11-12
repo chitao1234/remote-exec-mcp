@@ -794,6 +794,12 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             "transfer entry exceeds transfer_limits.max_entry_bytes"
         );
     }
+    if (transfer_filesystem::is_absolute_path(entry.rel_path)) {
+        throw TransferFailure(
+            TransferRpcCode::TransferFailed,
+            "transfer entry path must be relative"
+        );
+    }
     const std::string rel = path_key(entry.rel_path);
     std::set<std::string>& written = written_[index];
     if (written.find(rel) != written.end()) {

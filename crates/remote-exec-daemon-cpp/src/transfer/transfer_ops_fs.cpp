@@ -92,11 +92,6 @@ void remove_existing_path(const std::string& path) {
 
 } // namespace
 
-bool is_symlink_path(const std::string& path) {
-    path_utils::PathMetadata metadata;
-    return path_utils::path_metadata_no_follow(path, &metadata) && metadata.is_symlink;
-}
-
 bool path_exists(const std::string& path) {
     path_utils::PathMetadata metadata;
     return path_utils::path_metadata_no_follow(path, &metadata);
@@ -131,59 +126,6 @@ void make_directory_if_missing(const std::string& path) {
         return;
     }
     path_utils::make_directory_if_missing(path);
-}
-
-void ensure_parent_directory(const std::string& path, bool create_parent) {
-    const std::string parent = path_utils::parent_directory(path);
-    if (parent.empty()) {
-        return;
-    }
-    if (!create_parent) {
-        if (!is_directory(parent)) {
-            throw TransferFailure(
-                TransferRpcCode::ParentMissing,
-                "destination parent does not exist"
-            );
-        }
-        return;
-    }
-
-    path_utils::create_parent_directories(path);
-}
-
-void ensure_not_existing_symlink(const std::string& path) {
-    if (path_exists(path) && is_symlink_path(path)) {
-        throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
-            "destination path contains unsupported symlink"
-        );
-    }
-}
-
-void write_symlink(const std::string& target, const std::string& path) {
-#ifdef _WIN32
-    (void)target;
-    throw TransferFailure(
-        TransferRpcCode::SourceUnsupported,
-        "archive contains unsupported symlink " + path
-    );
-#else
-    ensure_parent_directory(path, true);
-    if (path_exists(path)) {
-        if (is_directory(path)) {
-            throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
-                "destination path is a directory"
-            );
-        }
-        if (!path_utils::remove_path(path)) {
-            throw std::runtime_error("unable to remove existing file " + path);
-        }
-    }
-    if (!path_utils::create_symlink(target, path)) {
-        throw std::runtime_error("unable to create symlink " + path);
-    }
-#endif
 }
 
 std::vector<DirectoryEntry> list_directory_entries(const std::string& path) {
