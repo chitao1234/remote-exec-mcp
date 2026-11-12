@@ -21,7 +21,7 @@ use crate::{
 
 use super::TransferContext;
 
-use crate::transfer::archive::host_path;
+use crate::transfer::path::host_path;
 use crate::transfer::transfer_error_from_sandbox_error;
 
 const WRITER_COMMAND_DEPTH: usize = 4;
@@ -33,6 +33,7 @@ pub struct ImportPlan {
     overwrite: TransferOverwrite,
     create_parent: bool,
     destination_existed: bool,
+    compression: TransferCompression,
     limits: TransferLimits,
 }
 
@@ -54,6 +55,9 @@ pub enum WriterCommand {
         ack: oneshot::Sender<Result<(), TransferError>>,
     },
     Finish {
+        ack: oneshot::Sender<Result<TransferComplete, TransferError>>,
+    },
+    Abort {
         ack: oneshot::Sender<Result<TransferComplete, TransferError>>,
     },
 }
@@ -95,6 +99,13 @@ impl ImportWriter {
     pub async fn finish(&self) -> Result<TransferComplete, TransferError> {
         let (ack, rx) = oneshot::channel();
         self.send(WriterCommand::Finish { ack }).await?;
+        receive(rx).await
+    }
+
+    /// Finalize with a `partial` destination state after a failure.
+    pub async fn abort(&self) -> Result<TransferComplete, TransferError> {
+        let (ack, rx) = oneshot::channel();
+        self.send(WriterCommand::Abort { ack }).await?;
         receive(rx).await
     }
 
@@ -177,6 +188,7 @@ pub async fn prepare_import(
         overwrite: request.overwrite,
         create_parent: request.create_parent,
         destination_existed,
+        compression: request.compression,
         limits: context.limits,
     };
     let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
@@ -320,6 +332,7 @@ struct Writer {
     directories: u64,
     bytes: u64,
     committed_roots: Vec<String>,
+    current_root: Option<usize>,
     entry_open: bool,
 }
 
@@ -329,6 +342,7 @@ struct CurrentEntry {
     size: u64,
     written: u64,
     file: fs::File,
+    mode: Option<u32>,
 }
 
 impl Writer {
@@ -344,6 +358,7 @@ impl Writer {
             directories: 0,
             bytes: 0,
             committed_roots: Vec::new(),
+            current_root: None,
             entry_open: false,
         }
     }
@@ -371,6 +386,10 @@ impl Writer {
                     let _ = ack.send(self.finish());
                     return;
                 }
+                WriterCommand::Abort { ack } => {
+                    let _ = ack.send(Ok(self.abort()));
+                    return;
+                }
             }
         }
     }
@@ -388,7 +407,9 @@ impl Writer {
                 "transfer root name does not match the plan",
             ));
         }
+        self.commit_current_root();
         self.roots_started[index] = true;
+        self.current_root = Some(index);
         Ok(())
     }
 
@@ -438,6 +459,7 @@ impl Writer {
                         path.display()
                     ))
                 })?;
+                set_path_mode(&path, entry.mode)?;
             }
             EntryKind::File => {
                 self.files += 1;
@@ -466,6 +488,7 @@ impl Writer {
                     size: entry.size,
                     written: 0,
                     file,
+                    mode: entry.mode,
                 });
             }
             EntryKind::Symlink => {
@@ -490,29 +513,35 @@ impl Writer {
     }
 
     fn write_data(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
+        let data = match self.plan.compression {
+            TransferCompression::None => bytes.to_vec(),
+            TransferCompression::Zstd => zstd::stream::decode_all(bytes).map_err(|error| {
+                TransferError::failed(format!("transfer decompression failed: {error}"))
+            })?,
+        };
         let Some(current) = self.current.as_mut() else {
             return Err(TransferError::failed(
                 "transfer data arrived without an entry",
             ));
         };
-        if current.written + bytes.len() as u64 > current.size {
+        if current.written + data.len() as u64 > current.size {
             return Err(TransferError::failed(
                 "transfer entry received more bytes than declared",
             ));
         }
-        if self.bytes + bytes.len() as u64 > self.plan.limits.max_archive_bytes {
+        if self.bytes + data.len() as u64 > self.plan.limits.max_archive_bytes {
             return Err(TransferError::limit_exceeded(
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        current.file.write_all(bytes).map_err(|err| {
+        current.file.write_all(&data).map_err(|err| {
             TransferError::internal(format!(
                 "unable to write destination file `{}`: {err}",
                 current.path.display()
             ))
         })?;
-        current.written += bytes.len() as u64;
-        self.bytes += bytes.len() as u64;
+        current.written += data.len() as u64;
+        self.bytes += data.len() as u64;
         Ok(())
     }
 
@@ -537,13 +566,15 @@ impl Writer {
                 "unable to flush destination file `{}`: {err}",
                 current.path.display()
             ))
-        })
+        })?;
+        set_path_mode(&current.path, current.mode)
     }
 
     fn finish(&mut self) -> Result<TransferComplete, TransferError> {
         if self.current.is_some() || self.entry_open {
             return Err(TransferError::failed("transfer ended during an open entry"));
         }
+        self.commit_current_root();
         for index in 0..self.plan.root_paths.len() {
             if !self.roots_started[index] {
                 continue;
@@ -551,13 +582,6 @@ impl Writer {
             if self.plan.overwrite == TransferOverwrite::Replace {
                 remove_unwritten(&self.plan.root_paths[index], &self.written[index])?;
             }
-            self.committed_roots.push(
-                self.plan
-                    .roots
-                    .get(index)
-                    .map(|root| root.name.clone())
-                    .unwrap_or_default(),
-            );
         }
         let destination_state = if !self.plan.destination_existed {
             DestinationState::Created
@@ -576,6 +600,31 @@ impl Writer {
             committed_roots: std::mem::take(&mut self.committed_roots),
             warnings: Vec::new(),
         })
+    }
+
+    fn commit_current_root(&mut self) {
+        if let Some(index) = self.current_root.take() {
+            self.committed_roots.push(
+                self.plan
+                    .roots
+                    .get(index)
+                    .map(|root| root.name.clone())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+
+    fn abort(&mut self) -> TransferComplete {
+        let directories = self.directories + u64::from(self.plan.root_paths.len() > 1);
+        TransferComplete {
+            entries: self.entries,
+            files: self.files,
+            directories,
+            bytes: self.bytes,
+            destination_state: DestinationState::Partial,
+            committed_roots: std::mem::take(&mut self.committed_roots),
+            warnings: Vec::new(),
+        }
     }
 
     fn ensure_parent(&self, path: &Path) -> Result<(), TransferError> {
@@ -694,6 +743,25 @@ fn remove_unwritten_children(
             remove_unwritten_children(root, &path, written)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_path_mode(path: &Path, mode: Option<u32>) -> Result<(), TransferError> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777)).map_err(|err| {
+            TransferError::internal(format!(
+                "unable to set destination permissions `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_path_mode(_path: &Path, _mode: Option<u32>) -> Result<(), TransferError> {
     Ok(())
 }
 

@@ -40,6 +40,12 @@ Json encode(TransferMode value);
 bool decode(const Json& value, TransferCompression* out, std::string* error);
 Json encode(TransferCompression value);
 
+bool decode(const Json& value, TransferOverwrite* out, std::string* error);
+Json encode(TransferOverwrite value);
+
+bool decode(const Json& value, TransferSymlinkMode* out, std::string* error);
+Json encode(TransferSymlinkMode value);
+
 bool decode(const Json& value, EntryKind* out, std::string* error);
 Json encode(EntryKind value);
 
@@ -231,6 +237,9 @@ Json encode(const EntryStart& value);
 
 bool decode(const Json& value, EntryEnd* out, std::string* error);
 Json encode(const EntryEnd& value);
+
+bool decode(const Json& value, TransferWarning* out, std::string* error);
+Json encode(const TransferWarning& value);
 
 bool decode(const Json& value, TransferComplete* out, std::string* error);
 Json encode(const TransferComplete& value);

@@ -1,0 +1,293 @@
+#![allow(dead_code, unused_imports)]
+
+#[path = "multi_target/support.rs"]
+mod support;
+
+use support::spawn_mux_cluster;
+
+#[tokio::test]
+async fn transfer_files_streams_from_local_to_remote_daemon() {
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.broker._tempdir.path().join("local.txt");
+    let destination = cluster.daemon_b.workdir.join("remote.txt");
+    std::fs::write(&source, "local payload\n").unwrap();
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {
+                    "target": "local",
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "local payload\n"
+    );
+    assert_eq!(result.structured_content["files_copied"], 1);
+}
+
+#[tokio::test]
+async fn transfer_files_streams_from_remote_daemon_to_local() {
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.daemon_a.workdir.join("remote.txt");
+    let destination = cluster.broker._tempdir.path().join("local.txt");
+    std::fs::write(&source, "remote payload\n").unwrap();
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {
+                    "target": cluster.daemon_a.target,
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": "local",
+                    "path": destination.display().to_string()
+                },
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "remote payload\n"
+    );
+    assert_eq!(result.structured_content["files_copied"], 1);
+}
+
+#[tokio::test]
+async fn transfer_files_streams_directory_between_rust_daemons() {
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.daemon_a.workdir.join("source");
+    let destination = cluster.daemon_b.workdir.join("dest");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("top.txt"), "top\n").unwrap();
+    std::fs::write(source.join("nested/child.txt"), "child\n").unwrap();
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {
+                    "target": cluster.daemon_a.target,
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "create_parent": false
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(destination.join("top.txt")).unwrap(),
+        "top\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("nested/child.txt")).unwrap(),
+        "child\n"
+    );
+    assert_eq!(result.structured_content["files_copied"], 2);
+    assert_eq!(result.structured_content["directories_copied"], 2);
+    assert_eq!(result.structured_content["source_type"], "directory");
+    assert_eq!(
+        result.structured_content["resolved_destination"]["path"],
+        destination.display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn transfer_files_places_multiple_remote_sources_into_destination_directory() {
+    let cluster = spawn_mux_cluster().await;
+    let first = cluster.daemon_a.workdir.join("first.txt");
+    let second = cluster.daemon_a.workdir.join("second.txt");
+    let destination = cluster.daemon_b.workdir.join("bundle");
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "sources": [
+                    {
+                        "target": cluster.daemon_a.target,
+                        "path": first.display().to_string()
+                    },
+                    {
+                        "target": cluster.daemon_a.target,
+                        "path": second.display().to_string()
+                    }
+                ],
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "overwrite": "fail",
+                "create_parent": false
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(destination.join("first.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("second.txt")).unwrap(),
+        "second\n"
+    );
+    assert_eq!(result.structured_content["source_type"], "multiple");
+    assert_eq!(result.structured_content["files_copied"], 2);
+}
+
+#[tokio::test]
+async fn transfer_files_rejects_mixed_source_targets() {
+    let cluster = spawn_mux_cluster().await;
+    let first = cluster.daemon_a.workdir.join("first.txt");
+    let second = cluster.daemon_b.workdir.join("second.txt");
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    let destination = cluster.daemon_b.workdir.join("bundle");
+
+    let error = cluster
+        .broker
+        .call_tool_error(
+            "transfer_files",
+            serde_json::json!({
+                "sources": [
+                    {
+                        "target": cluster.daemon_a.target,
+                        "path": first.display().to_string()
+                    },
+                    {
+                        "target": cluster.daemon_b.target,
+                        "path": second.display().to_string()
+                    }
+                ],
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "create_parent": true
+            }),
+        )
+        .await;
+
+    assert!(error.contains("same target"), "{error}");
+}
+
+#[tokio::test]
+async fn transfer_files_fail_reports_partial_committed_roots() {
+    let cluster = spawn_mux_cluster().await;
+    let first = cluster.daemon_a.workdir.join("first.txt");
+    let second = cluster.daemon_a.workdir.join("second.txt");
+    let destination = cluster.daemon_b.workdir.join("bundle");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    std::fs::write(destination.join("second.txt"), "existing\n").unwrap();
+
+    let result = cluster
+        .broker
+        .raw_call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "sources": [
+                    {
+                        "target": cluster.daemon_a.target,
+                        "path": first.display().to_string()
+                    },
+                    {
+                        "target": cluster.daemon_a.target,
+                        "path": second.display().to_string()
+                    }
+                ],
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "overwrite": "fail",
+                "create_parent": false
+            }),
+        )
+        .await;
+
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["details"]["destination_state"],
+        "partial"
+    );
+    let committed = result.structured_content["error"]["details"]["committed_paths"]
+        .as_array()
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0], "first.txt");
+    assert_eq!(
+        std::fs::read_to_string(destination.join("first.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("second.txt")).unwrap(),
+        "existing\n"
+    );
+}
+
+#[tokio::test]
+async fn transfer_files_replace_removes_unwritten_remote_entries() {
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.daemon_a.workdir.join("source");
+    let destination = cluster.daemon_b.workdir.join("dest");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(destination.join("stale")).unwrap();
+    std::fs::write(source.join("keep.txt"), "keep\n").unwrap();
+    std::fs::write(destination.join("keep.txt"), "old\n").unwrap();
+    std::fs::write(destination.join("stale/old.txt"), "old\n").unwrap();
+
+    let result = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {
+                    "target": cluster.daemon_a.target,
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": cluster.daemon_b.target,
+                    "path": destination.display().to_string()
+                },
+                "destination_mode": "exact",
+                "overwrite": "replace",
+                "create_parent": false
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(destination.join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(!destination.join("stale").exists());
+    assert_eq!(result.structured_content["replaced"], true);
+}

@@ -31,6 +31,8 @@ public:
 
     Result dispatch(remote_exec::contract::MessageKind request_kind, const Json& body) const;
 
+    const PathResolutionContext& paths() const { return paths_; }
+
     MuxRpc(const MuxRpc&) = delete;
     MuxRpc& operator=(const MuxRpc&) = delete;
 

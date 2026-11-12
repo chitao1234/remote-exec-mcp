@@ -1,5 +1,6 @@
 {
   "destination_mode": "into_directory",
+  "resolved_destination": "/tmp/dest",
   "root_plan": ["a", "b"],
   "compression": "zstd"
 }

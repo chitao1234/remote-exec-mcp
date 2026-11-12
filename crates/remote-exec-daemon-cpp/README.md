@@ -22,13 +22,13 @@ The production entrypoint handles all routes and modes:
 - `file/read`, `file/write`, and `file/edit`;
 - `image/read`;
 - `patch/apply`;
-- `transfer/export`, `transfer/path-info`, and `transfer/import`;
 - the v4 port-forward upgrade tunnel, including retained listen sessions,
   resume, TCP, and UDP;
 - direct and reverse mode over plain HTTP or TLS.
 
 `target-info` advertises the reactor's actual capabilities. The build uses one
-reactor entrypoint for every supported mode.
+reactor entrypoint for every supported mode. File transfer runs on yamux
+streams (`ExportOpen`/`ImportOpen`) rather than HTTP routes.
 
 The reactor core bounds HTTP input and connection count, uses timers instead of
 polling ticks, and shards `select()` sets on Winsock 1.1 so `max_connections`
@@ -46,7 +46,7 @@ The table describes the wire capabilities the daemon provides.
 | PTY | POSIX PTYs when available; Windows PTYs when vendored `winpty` is enabled and usable. |
 | Patching | Codex-style `apply_patch`; the complete patch is parsed before any write, then valid actions run sequentially. Actions are not transactional across the whole patch. |
 | Images | PNG, JPEG, and WebP passthrough without resizing. `detail` is accepted for protocol compatibility and has no effect. |
-| Transfers | Regular files, directory trees, and broker-built multi-source bundles. Imports and exports stream tar bodies; transfer compression is not implemented. |
+| Transfers | Regular files, directory trees, and multi-source transfers over yamux with destination-owned placement. Transfer compression is not implemented. |
 | Port forwarding | v4 TCP/UDP upgrade tunnels, including reconnect handling and resource limits. |
 | Hidden file tools | `read`, `write`, and `edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. When built in and enabled in config, text tools decode and re-encode legacy encodings instead of requiring UTF-8. |
@@ -364,7 +364,6 @@ Useful additional checks are:
 ```sh
 make check-windows-xp
 make check-windows-x64
-make test-host-transfer
 make test-host-server-streaming
 bmake check-posix
 ```

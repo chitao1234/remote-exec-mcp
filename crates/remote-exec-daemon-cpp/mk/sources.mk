@@ -10,18 +10,10 @@
 UCHARDET_SRC_DIR = $(SOURCE_PREFIX)third_party/uchardet/src
 
 TRANSFER_SRCS = \
-	$(SOURCE_PREFIX)src/transfer/transfer_archive_io.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_ops.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_archive.cpp \
 	$(SOURCE_PREFIX)src/transfer/transfer_ops_fs.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_ops_tar.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_ops_export.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_ops_import.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_import_materializer.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_import_plan.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_options.cpp \
-	$(SOURCE_PREFIX)src/transfer/transfer_warning_codec.cpp \
 	$(SOURCE_PREFIX)src/transfer/transfer_glob.cpp
+
+TRANSFER_STREAM_SRCS = $(SOURCE_PREFIX)src/transfer/transfer_stream.cpp
 
 POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
@@ -30,8 +22,6 @@ POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp
 
 RPC_FAILURE_SRCS = $(SOURCE_PREFIX)src/rpc/rpc_failures.cpp
-
-TRANSFER_WIRE_SRCS = $(SOURCE_PREFIX)src/rpc/transfer_wire.cpp
 
 MUX_RPC_SRCS = $(SOURCE_PREFIX)src/rpc/mux_rpc.cpp
 
@@ -145,12 +135,7 @@ ROUTE_SRCS = \
 	$(SOURCE_PREFIX)src/rpc/server_route_common.cpp \
 	$(SOURCE_PREFIX)src/rpc/server_route_file.cpp \
 	$(SOURCE_PREFIX)src/rpc/server_route_image.cpp \
-	$(SOURCE_PREFIX)src/rpc/server_route_transfer.cpp \
 	$(SOURCE_PREFIX)src/rpc/file_request_utils.cpp \
-	$(SOURCE_PREFIX)src/rpc/transfer_http_codec.cpp \
-	$(SOURCE_PREFIX)src/rpc/transfer_stream_codec.cpp \
-	$(SOURCE_PREFIX)src/rpc/transfer_stream_io.cpp \
-	$(TRANSFER_WIRE_SRCS) \
 	$(SOURCE_PREFIX)src/rpc/transfer_request_utils.cpp
 
 PORT_FORWARD_SRCS = \
@@ -238,6 +223,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(MUX_SRCS) \
 	$(BASE64_SRCS) \
 	$(TRANSFER_SRCS) \
+	$(TRANSFER_STREAM_SRCS) \
 	$(POLICY_SRCS) \
 	$(RPC_FAILURE_SRCS) \
 	$(MUX_RPC_SRCS) \
@@ -272,17 +258,6 @@ HOST_PATCH_SRCS = \
 
 WINDOWS_PATCH_TEST_SRCS = \
 	$(HOST_PATCH_SRCS) \
-	$(WIN32_ERROR_SRCS)
-
-HOST_TRANSFER_SRCS = \
-	$(SOURCE_PREFIX)tests/test_transfer.cpp \
-	$(PATH_UTILS_SRCS) \
-	$(TRANSFER_SRCS) \
-	$(TRANSFER_WIRE_SRCS) \
-	$(RPC_FAILURE_SRCS)
-
-WINDOWS_TRANSFER_TEST_SRCS = \
-	$(HOST_TRANSFER_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
 HOST_CONFIG_SRCS = \

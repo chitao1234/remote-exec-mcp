@@ -199,13 +199,18 @@ pub(crate) async fn serve_import(
                         let _ =
                             write_json(&mut stream, MessageKind::TransferComplete, &summary).await;
                     }
-                    Err(error) => reject_transfer(&mut stream, error).await,
+                    Err(error) => {
+                        send_partial(&mut stream, &writer, error).await;
+                    }
                 }
                 let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                 return;
             }
             MessageKind::Error => {
                 log_remote_error(&body);
+                let error = TransferError::failed("transfer aborted by the broker");
+                send_partial(&mut stream, &writer, error).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                 return;
             }
             other => {
@@ -218,9 +223,23 @@ pub(crate) async fn serve_import(
             }
         };
         if let Err(error) = result {
-            reject_transfer(&mut stream, error).await;
+            send_partial(&mut stream, &writer, error).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
             return;
         }
+    }
+}
+
+async fn send_partial(
+    stream: &mut MuxStream,
+    writer: &remote_exec_host::transfer::stream::ImportWriter,
+    error: TransferError,
+) {
+    match writer.abort().await {
+        Ok(summary) => {
+            let _ = write_json(stream, MessageKind::TransferComplete, &summary).await;
+        }
+        Err(_) => reject_transfer(stream, error).await,
     }
 }
 

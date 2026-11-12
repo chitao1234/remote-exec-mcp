@@ -30,7 +30,6 @@
 #include "runtime/reactor_server.h"
 #include "test_filesystem.h"
 #include "test_progress.h"
-#include "test_tar_helpers.h"
 #include "tls/tls_connection_transport.h"
 namespace {
 
@@ -812,63 +811,6 @@ void test_tls() {
 }
 #endif
 
-void test_transfer(unsigned short port, const test_fs::path& root) {
-    const test_fs::path source = root / "reactor-export.txt";
-    {
-        std::ofstream out(source.string().c_str(), std::ios::binary);
-        out << "exported\n";
-    }
-
-    std::map<std::string, std::string> export_headers;
-    export_headers[server_contract::TRANSFER_STREAM_VERSION_HEADER] =
-        server_contract::TRANSFER_STREAM_VERSION_VALUE;
-    const Response exported = request_with_headers(
-        port,
-        "/v1/transfer/export",
-        Json{{"path", source.string()}}.dump(),
-        export_headers,
-        false
-    );
-    TEST_ASSERT(exported.status == 200);
-    const std::string exported_archive = test_tar::decode_framed_transfer_archive(exported.body);
-    TEST_ASSERT(exported_archive.find("exported") != std::string::npos);
-
-    const Response info =
-        request(port, "/v1/transfer/path-info", Json{{"path", root.string()}}.dump());
-    TEST_ASSERT(info.status == 200);
-    TEST_ASSERT(info.body.find("\"exists\":true") != std::string::npos);
-
-    std::string archive;
-    test_tar::append_tar_file(archive, ".remote-exec-file", "from-tar\n");
-    test_tar::finalize_tar(archive);
-    const std::string framed = test_tar::framed_transfer_body(archive);
-    const test_fs::path destination = root / "reactor-import.txt";
-
-    std::map<std::string, std::string> import_headers;
-    import_headers[server_contract::TRANSFER_STREAM_VERSION_HEADER] =
-        server_contract::TRANSFER_STREAM_VERSION_VALUE;
-    import_headers["content-type"] = server_contract::TRANSFER_STREAM_CONTENT_TYPE;
-    import_headers[server_contract::TRANSFER_SOURCE_TYPE_HEADER] = "file";
-    import_headers[server_contract::TRANSFER_DESTINATION_PATH_HEADER] =
-        base64_encode_bytes(destination.string());
-    import_headers[server_contract::TRANSFER_OVERWRITE_HEADER] = "replace";
-    import_headers[server_contract::TRANSFER_CREATE_PARENT_HEADER] = "true";
-
-    const Response imported =
-        request_with_headers(port, "/v1/transfer/import", framed, import_headers, true);
-    TEST_ASSERT(imported.status == 200);
-
-    std::ifstream in(destination.string().c_str(), std::ios::binary);
-    const std::string content(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>()
-    );
-    TEST_ASSERT(content == "from-tar\n");
-
-    std::remove(source.string().c_str());
-    std::remove(destination.string().c_str());
-}
-
 void test_reactor_server() {
     const test_fs::path root = make_reactor_test_root();
     DaemonConfig config;
@@ -949,8 +891,6 @@ void test_reactor_server() {
     TEST_ASSERT(invalid_upgrade.status == 400);
     TEST_ASSERT(invalid_upgrade.body.find("bad_request") != std::string::npos);
 
-    test_progress::mark("transfer");
-    test_transfer(port, root);
     test_progress::mark("tunnel");
     test_tunnel(port);
 

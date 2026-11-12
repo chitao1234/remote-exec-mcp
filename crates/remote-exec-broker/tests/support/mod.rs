@@ -23,14 +23,6 @@ pub mod test_helpers {
 
 #[allow(
     unused_imports,
-    reason = "Different broker integration tests use different shared helper subsets"
-)]
-pub mod transfer_archive {
-    pub use remote_exec_test_support::transfer_archive::*;
-}
-
-#[allow(
-    unused_imports,
     reason = "Some broker integration test crates use this root re-export"
 )]
 pub use spawners::spawn_broker_with_plain_http_stub_daemon;

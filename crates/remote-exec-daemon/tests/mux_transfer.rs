@@ -19,6 +19,7 @@ async fn run_transfer(
     mode: TransferMode,
     overwrite: TransferOverwrite,
     create_parent: bool,
+    compression: TransferCompression,
 ) -> TransferComplete {
     let mut export = mux.client.open_stream().await.unwrap();
     write_json(
@@ -29,7 +30,7 @@ async fn run_transfer(
             sources,
             symlink_mode: TransferSymlinkMode::Preserve,
             exclude: Vec::new(),
-            compression: TransferCompression::None,
+            compression,
         },
     )
     .await
@@ -111,6 +112,7 @@ async fn mux_transfer_merges_directory_into_exact_destination() {
         TransferMode::Exact,
         TransferOverwrite::Merge,
         false,
+        TransferCompression::None,
     )
     .await;
 
@@ -147,6 +149,7 @@ async fn mux_transfer_replace_removes_destination_entries_absent_from_source() {
         TransferMode::Exact,
         TransferOverwrite::Replace,
         false,
+        TransferCompression::None,
     )
     .await;
 
@@ -180,6 +183,7 @@ async fn mux_transfer_into_directory_places_each_source_root() {
         TransferMode::IntoDirectory,
         TransferOverwrite::Merge,
         false,
+        TransferCompression::Zstd,
     )
     .await;
 

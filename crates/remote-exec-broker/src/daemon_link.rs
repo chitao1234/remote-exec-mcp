@@ -160,6 +160,13 @@ impl DaemonLink {
             .any(|capability| capability == "transfer")
     }
 
+    pub(crate) fn supports_transfer_compression(&self) -> bool {
+        self.welcome
+            .capabilities
+            .iter()
+            .any(|capability| capability == "transfer_zstd")
+    }
+
     pub(crate) async fn open_transfer_export(
         &self,
         open: &ExportOpen,

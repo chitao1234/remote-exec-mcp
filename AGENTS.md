@@ -104,7 +104,7 @@ The architecture is intentionally split:
   file, image, transfer, path, sandbox, and port-forward host logic.
 - `remote-exec-daemon`: per-machine Rust HTTP/1.1 JSON daemon. It supports mTLS
   by default, optional plain HTTP, command sessions, patching, text file
-  reads/writes/edits, image reads, transfer import/export, sandbox checks, and
+  reads/writes/edits, image reads, streamed transfer, sandbox checks, and
   v4 port-forward upgrade tunnels.
 - `remote-exec-daemon-cpp`: C++11 daemon. It implements the broker-daemon
   protocol and supports optional OpenSSL or LibreSSL mTLS, POSIX BoringSSL
@@ -133,7 +133,8 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   port-forward, and multi-target coverage.
 - `crates/remote-exec-host/src/`: shared host runtime.
 - `crates/remote-exec-host/src/exec/`: host-local command/session backends.
-- `crates/remote-exec-host/src/transfer/`: transfer archive import/export.
+- `crates/remote-exec-host/src/transfer/`: streamed transfer source/destination
+  logic, root planning, and the yamux transfer protocol.
 - `crates/remote-exec-host/src/file.rs`: host-local hidden file tool logic.
 - `crates/remote-exec-host/src/port_forward/`: daemon-side v4 tunnel session
   and TCP/UDP endpoint runtime.
@@ -250,11 +251,12 @@ When changing `remote_forward_ports`:
 
 When changing transfer behavior or capability reporting:
 
-- update `crates/remote-exec-broker/src/tools/transfer.rs`
+- update `crates/remote-exec-broker/src/tools/transfer.rs` and `stream.rs`
 - update `crates/remote-exec-broker/src/tools/targets.rs` if metadata changes
 - update `crates/remote-exec-host/src/transfer/`
-- update `crates/remote-exec-daemon/src/transfer/` route glue if needed
-- update `crates/remote-exec-daemon-cpp/src/transfer_ops*.cpp`
+- update `crates/remote-exec-daemon/src/mux/transfer.rs`
+- update `crates/remote-exec-daemon-cpp/src/mux/mux_session.*` and
+  `crates/remote-exec-daemon-cpp/src/transfer/transfer_stream.*`
 - update README, C++ README, config comments, and transfer tests; update the
   skill only for caller-visible workflow changes that qualify under its content
   boundary
@@ -298,12 +300,14 @@ Focused Rust commands:
 - `cargo test -p remote-exec-daemon --test exec_rpc`
 - `cargo test -p remote-exec-daemon --test patch_rpc`
 - `cargo test -p remote-exec-daemon --test image_rpc`
-- `cargo test -p remote-exec-daemon --test transfer_rpc`
+- `cargo test -p remote-exec-daemon --test mux_transfer`
 - `cargo test -p remote-exec-daemon --test port_forward_rpc`
 - `cargo test -p remote-exec-daemon --test health`
 - `cargo test -p remote-exec-broker --test mcp_exec`
 - `cargo test -p remote-exec-broker --test mcp_assets`
 - `cargo test -p remote-exec-broker --test mcp_transfer`
+- `cargo test -p remote-exec-broker --test mcp_rust_daemon_transfer`
+- `cargo test -p remote-exec-broker --test mcp_cpp_daemon_transfer`
 - `cargo test -p remote-exec-broker --test mcp_forward_ports`
 - `cargo test -p remote-exec-broker --test mcp_forward_ports_cpp`
 - `cargo test -p remote-exec-broker --test mcp_cli`
@@ -317,7 +321,6 @@ Focused Rust commands:
 Focused C++ commands:
 
 - `make -C crates/remote-exec-daemon-cpp check-posix`
-- `make -C crates/remote-exec-daemon-cpp test-host-transfer`
 - `make -C crates/remote-exec-daemon-cpp test-host-server-streaming`
 - `make -C crates/remote-exec-daemon-cpp check-windows-xp`
 - `bmake -C crates/remote-exec-daemon-cpp check-posix` when validating the BSD

@@ -766,14 +766,6 @@ impl BrokerState {
             .with_context(|| format!("target `{name}` is not a remote target"))
     }
 
-    pub(crate) async fn transfer_remote_daemon_info(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<CachedDaemonInfo> {
-        let target = self.transfer_remote_target(name).await?;
-        target.cached_daemon_info_after_verification(name).await
-    }
-
     pub(crate) fn configured_local_target_enabled(&self) -> bool {
         self.targets.contains_key(local::TARGET_NAME)
     }

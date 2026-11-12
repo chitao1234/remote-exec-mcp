@@ -16,6 +16,8 @@
 #include "mux/mux_forward.h"
 #include "platform/platform.h"
 #include "rpc/mux_rpc.h"
+#include "rpc/rpc_failures.h"
+#include "transfer/transfer_stream.h"
 
 struct ExecAttachState {
     ExecAttachState()
@@ -44,6 +46,29 @@ struct TranscriptSinkState {
     bool pending_append;
     std::uint64_t pending_from;
     std::uint64_t pending_length;
+    std::vector<std::uint8_t> input;
+};
+
+struct TransferExportState {
+    TransferExportState()
+        : stream_id(0U), prepared(), root_plan(), stream(), input(), timer(0U), timer_armed(false),
+          awaiting_accept(true) {}
+
+    std::uint32_t stream_id;
+    transfer_stream::PreparedExport prepared;
+    std::vector<std::string> root_plan;
+    std::shared_ptr<transfer_stream::ExportStream> stream;
+    std::vector<std::uint8_t> input;
+    EventLoop::TimerId timer;
+    bool timer_armed;
+    bool awaiting_accept;
+};
+
+struct TransferImportState {
+    TransferImportState() : stream_id(0U), writer(), input() {}
+
+    std::uint32_t stream_id;
+    std::shared_ptr<transfer_stream::ImportWriter> writer;
     std::vector<std::uint8_t> input;
 };
 
@@ -157,6 +182,16 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         return;
     }
 
+    if (transfer_exports_.find(stream_id) != transfer_exports_.end()) {
+        handle_transfer_data(stream_id, data, true);
+        return;
+    }
+
+    if (transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+        handle_transfer_data(stream_id, data, false);
+        return;
+    }
+
     if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
         handle_transcript_sink_data(stream_id, data);
         return;
@@ -206,6 +241,11 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         }
         return;
     }
+    if (transfer_exports_.find(stream_id) != transfer_exports_.end()
+        || transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+        drop_transfer(stream_id);
+        return;
+    }
     if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
         drop_exec_attach(stream_id);
         return;
@@ -242,6 +282,11 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
         if (forward_) {
             forward_->on_stream_reset(stream_id);
         }
+        return;
+    }
+    if (transfer_exports_.find(stream_id) != transfer_exports_.end()
+        || transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+        drop_transfer(stream_id);
         return;
     }
     if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
@@ -585,6 +630,14 @@ void MuxSession::dispatch_request(
     }
     if (kind == remote_exec::contract::MessageKind::ExecAttach) {
         dispatch_exec_attach(stream_id, body);
+        return;
+    }
+    if (kind == remote_exec::contract::MessageKind::ExportOpen) {
+        dispatch_transfer_export(stream_id, body);
+        return;
+    }
+    if (kind == remote_exec::contract::MessageKind::ImportOpen) {
+        dispatch_transfer_import(stream_id, body);
         return;
     }
     if (is_typed_mux_request(kind)) {
@@ -1322,7 +1375,7 @@ std::string MuxSession::welcome_body() const {
     if (options_.transcript_store) {
         capabilities.push_back("transcript_sink");
     }
-    capabilities.push_back("transfer_http");
+    capabilities.push_back("transfer");
 
     const std::string daemon_id = config.daemon_id.empty() ? config.target : config.daemon_id;
     remote_exec::wire::Welcome welcome;
@@ -1337,4 +1390,445 @@ std::string MuxSession::welcome_body() const {
     welcome.max_forward_queued_bytes =
         static_cast<std::uint64_t>(config.port_forward_limits.max_tunnel_queued_bytes);
     return remote_exec::wire::encode(welcome).dump();
+}
+
+void MuxSession::dispatch_transfer_export(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& body
+) {
+    if (options_.mux_rpc == nullptr || options_.config == nullptr || options_.metadata == nullptr) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "mux transfer support is unavailable",
+            true
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    remote_exec::wire::ExportOpen open;
+    std::string error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &open, &error)) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid ExportOpen body: " + error,
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    try {
+        const DaemonConfig& config = *options_.config;
+        const AppMetadata& metadata = *options_.metadata;
+        const std::string daemon_id = config.daemon_id.empty() ? config.target : config.daemon_id;
+        transfer_stream::PreparedExport prepared = transfer_stream::prepare_export(
+            config,
+            options_.mux_rpc->paths(),
+            daemon_id + "/" + metadata.daemon_instance_id,
+            open
+        );
+        remote_exec::wire::Roots roots;
+        roots.source_endpoint_id = prepared.source_endpoint_id;
+        roots.roots = prepared.roots;
+        roots.compression = remote_exec::wire::TransferCompression::None;
+
+        std::shared_ptr<TransferExportState> state(new TransferExportState());
+        state->stream_id = stream_id;
+        state->prepared = prepared;
+        transfer_exports_[stream_id] = state;
+        streams_.erase(stream_id);
+        send_stream(
+            remote_exec::contract::MessageKind::Roots,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(roots).dump()),
+            false
+        );
+    } catch (const TransferFailure& failure) {
+        send_error(
+            stream_id,
+            transfer_error_kind(failure.code),
+            transfer_error_code_name(failure.code),
+            failure.what(),
+            false
+        );
+        streams_.erase(stream_id);
+    } catch (const std::exception& failure) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Internal,
+            "internal_error",
+            failure.what(),
+            false
+        );
+        streams_.erase(stream_id);
+    }
+}
+
+void MuxSession::dispatch_transfer_import(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& body
+) {
+    if (options_.mux_rpc == nullptr || options_.config == nullptr) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "mux transfer support is unavailable",
+            true
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    remote_exec::wire::ImportOpen open;
+    std::string error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &open, &error)) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid ImportOpen body: " + error,
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    try {
+        const transfer_stream::PreparedImport plan =
+            transfer_stream::prepare_import(*options_.config, options_.mux_rpc->paths(), open);
+        std::shared_ptr<TransferImportState> state(new TransferImportState());
+        state->stream_id = stream_id;
+        state->writer.reset(new transfer_stream::ImportWriter(plan));
+        transfer_imports_[stream_id] = state;
+        streams_.erase(stream_id);
+        send_stream(
+            remote_exec::contract::MessageKind::TransferAccept,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(plan.accept).dump()),
+            false
+        );
+    } catch (const TransferFailure& failure) {
+        send_error(
+            stream_id,
+            transfer_error_kind(failure.code),
+            transfer_error_code_name(failure.code),
+            failure.what(),
+            false
+        );
+        streams_.erase(stream_id);
+    } catch (const SandboxError& failure) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::PermissionDenied,
+            "sandbox_denied",
+            failure.what(),
+            false
+        );
+        streams_.erase(stream_id);
+    } catch (const std::exception& failure) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Internal,
+            "internal_error",
+            failure.what(),
+            false
+        );
+        streams_.erase(stream_id);
+    }
+}
+
+void MuxSession::handle_transfer_data(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& data,
+    bool export_role
+) {
+    std::vector<std::uint8_t>* input = nullptr;
+    std::shared_ptr<TransferExportState> export_state;
+    std::shared_ptr<TransferImportState> import_state;
+    if (export_role) {
+        const std::map<std::uint32_t, std::shared_ptr<TransferExportState>>::iterator it =
+            transfer_exports_.find(stream_id);
+        if (it == transfer_exports_.end()) {
+            return;
+        }
+        export_state = it->second;
+        input = &export_state->input;
+    } else {
+        const std::map<std::uint32_t, std::shared_ptr<TransferImportState>>::iterator it =
+            transfer_imports_.find(stream_id);
+        if (it == transfer_imports_.end()) {
+            return;
+        }
+        import_state = it->second;
+        input = &import_state->input;
+    }
+    if (input->size() > MAX_STREAM_INPUT_BYTES
+        || data.size() > MAX_STREAM_INPUT_BYTES - input->size()) {
+        drop_transfer(stream_id);
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
+        return;
+    }
+    input->insert(input->end(), data.begin(), data.end());
+    for (;;) {
+        remote_exec::contract::MessageKind kind = remote_exec::contract::MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed = 0U;
+        const remote_exec::mux::EnvelopeStatus status =
+            remote_exec::mux::decode_envelope_status(*input, &kind, &body, &consumed);
+        if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
+            return;
+        }
+        if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            drop_transfer(stream_id);
+            if (options_.reset) {
+                options_.reset(stream_id);
+            }
+            return;
+        }
+        input->erase(input->begin(), input->begin() + static_cast<std::ptrdiff_t>(consumed));
+
+        if (export_role) {
+            if (kind == remote_exec::contract::MessageKind::TransferAccept) {
+                remote_exec::wire::TransferAccept accept;
+                const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+                std::string decode_error;
+                if (parsed.is_discarded()
+                    || !remote_exec::wire::decode(parsed, &accept, &decode_error)) {
+                    send_error(
+                        stream_id,
+                        remote_exec::contract::ErrorKind::InvalidInput,
+                        "bad_request",
+                        "invalid TransferAccept body",
+                        false
+                    );
+                    drop_transfer(stream_id);
+                    return;
+                }
+                try {
+                    export_state->root_plan = accept.root_plan;
+                    std::vector<TransferWarning> warnings;
+                    export_state->stream.reset(new transfer_stream::ExportStream(
+                        export_state->prepared,
+                        accept.root_plan,
+                        warnings
+                    ));
+                    export_state->awaiting_accept = false;
+                    schedule_export(stream_id);
+                } catch (const TransferFailure& failure) {
+                    send_error(
+                        stream_id,
+                        transfer_error_kind(failure.code),
+                        transfer_error_code_name(failure.code),
+                        failure.what(),
+                        false
+                    );
+                    drop_transfer(stream_id);
+                } catch (const std::exception& failure) {
+                    send_error(
+                        stream_id,
+                        remote_exec::contract::ErrorKind::Internal,
+                        "internal_error",
+                        failure.what(),
+                        false
+                    );
+                    drop_transfer(stream_id);
+                }
+                return;
+            }
+            if (kind == remote_exec::contract::MessageKind::Error) {
+                drop_transfer(stream_id);
+                return;
+            }
+            continue;
+        }
+
+        if (!import_state || !import_state->writer) {
+            return;
+        }
+        try {
+            if (kind == remote_exec::contract::MessageKind::RootStart) {
+                remote_exec::wire::RootStart frame;
+                const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+                std::string decode_error;
+                if (parsed.is_discarded()
+                    || !remote_exec::wire::decode(parsed, &frame, &decode_error)) {
+                    throw TransferFailure(TransferRpcCode::BadRequest, "invalid RootStart body");
+                }
+                import_state->writer->begin_root(frame.root_index, frame.name);
+            } else if (kind == remote_exec::contract::MessageKind::EntryStart) {
+                remote_exec::wire::EntryStart frame;
+                const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+                std::string decode_error;
+                if (parsed.is_discarded()
+                    || !remote_exec::wire::decode(parsed, &frame, &decode_error)) {
+                    throw TransferFailure(TransferRpcCode::BadRequest, "invalid EntryStart body");
+                }
+                import_state->writer->begin_entry(frame);
+            } else if (kind == remote_exec::contract::MessageKind::RawData) {
+                import_state->writer->data(body);
+            } else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
+                import_state->writer->end_entry();
+            } else if (kind == remote_exec::contract::MessageKind::TransferComplete) {
+                const remote_exec::wire::TransferComplete complete = import_state->writer->finish();
+                send_stream(
+                    remote_exec::contract::MessageKind::TransferComplete,
+                    stream_id,
+                    string_to_bytes(remote_exec::wire::encode(complete).dump()),
+                    true
+                );
+                drop_transfer(stream_id);
+                return;
+            } else if (kind == remote_exec::contract::MessageKind::Error) {
+                const remote_exec::wire::TransferComplete complete = import_state->writer->abort();
+                send_stream(
+                    remote_exec::contract::MessageKind::TransferComplete,
+                    stream_id,
+                    string_to_bytes(remote_exec::wire::encode(complete).dump()),
+                    true
+                );
+                drop_transfer(stream_id);
+                return;
+            }
+        } catch (const TransferFailure& failure) {
+            const remote_exec::wire::TransferComplete complete = import_state->writer->abort();
+            send_stream(
+                remote_exec::contract::MessageKind::TransferComplete,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(complete).dump()),
+                true
+            );
+            log_message(LOG_WARN, "mux", "transfer import failed: " + std::string(failure.what()));
+            drop_transfer(stream_id);
+            return;
+        } catch (const SandboxError& failure) {
+            const remote_exec::wire::TransferComplete complete = import_state->writer->abort();
+            send_stream(
+                remote_exec::contract::MessageKind::TransferComplete,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(complete).dump()),
+                true
+            );
+            log_message(
+                LOG_WARN,
+                "mux",
+                "transfer import sandbox denial: " + std::string(failure.what())
+            );
+            drop_transfer(stream_id);
+            return;
+        } catch (const std::exception& failure) {
+            const remote_exec::wire::TransferComplete complete = import_state->writer->abort();
+            send_stream(
+                remote_exec::contract::MessageKind::TransferComplete,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(complete).dump()),
+                true
+            );
+            log_message(LOG_WARN, "mux", "transfer import error: " + std::string(failure.what()));
+            drop_transfer(stream_id);
+            return;
+        }
+    }
+}
+
+void MuxSession::schedule_export(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<TransferExportState>>::iterator it =
+        transfer_exports_.find(stream_id);
+    if (it == transfer_exports_.end() || options_.loop == nullptr) {
+        return;
+    }
+    const std::shared_ptr<TransferExportState> state = it->second;
+    state->timer_armed = true;
+    std::weak_ptr<MuxSession> weak = shared_from_this();
+    state->timer = options_.loop->add_timer(platform::monotonic_ms() + 5U, [weak, stream_id]() {
+        std::shared_ptr<MuxSession> self = weak.lock();
+        if (self) {
+            self->pump_export(stream_id);
+        }
+    });
+}
+
+void MuxSession::pump_export(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<TransferExportState>>::iterator it =
+        transfer_exports_.find(stream_id);
+    if (it == transfer_exports_.end()) {
+        return;
+    }
+    const std::shared_ptr<TransferExportState> state = it->second;
+    state->timer_armed = false;
+    if (!state->stream) {
+        return;
+    }
+    transfer_stream::ExportStep step;
+    std::string error;
+    if (!state->stream->next(&step, &error)) {
+        if (!error.empty()) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::Internal,
+                "transfer_failed",
+                error,
+                false
+            );
+        }
+        drop_transfer(stream_id);
+        return;
+    }
+    switch (step.kind) {
+    case transfer_stream::ExportStep::RootStart:
+        send_stream(
+            remote_exec::contract::MessageKind::RootStart,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(step.root_start).dump()),
+            false
+        );
+        break;
+    case transfer_stream::ExportStep::EntryStart:
+        send_stream(
+            remote_exec::contract::MessageKind::EntryStart,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(step.entry_start).dump()),
+            false
+        );
+        break;
+    case transfer_stream::ExportStep::Data:
+        send_stream(remote_exec::contract::MessageKind::RawData, stream_id, step.data, false);
+        break;
+    case transfer_stream::ExportStep::EntryEnd:
+        send_stream(
+            remote_exec::contract::MessageKind::EntryEnd,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(remote_exec::wire::EntryEnd()).dump()),
+            false
+        );
+        break;
+    case transfer_stream::ExportStep::Complete:
+        send_stream(
+            remote_exec::contract::MessageKind::TransferComplete,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(step.complete).dump()),
+            true
+        );
+        drop_transfer(stream_id);
+        return;
+    }
+    schedule_export(stream_id);
+}
+
+void MuxSession::drop_transfer(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<TransferExportState>>::iterator export_it =
+        transfer_exports_.find(stream_id);
+    if (export_it != transfer_exports_.end()) {
+        const std::shared_ptr<TransferExportState> state = export_it->second;
+        if (state->timer_armed && options_.loop != nullptr) {
+            options_.loop->cancel_timer(state->timer);
+        }
+        transfer_exports_.erase(export_it);
+    }
+    transfer_imports_.erase(stream_id);
 }

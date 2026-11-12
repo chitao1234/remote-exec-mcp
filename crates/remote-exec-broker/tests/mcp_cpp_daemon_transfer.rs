@@ -5,21 +5,16 @@ use remote_exec_broker::ToolResponse;
 use support::cpp_daemon::{CPP_TARGET, CppDaemonBrokerFixture};
 
 #[tokio::test]
-async fn transfer_files_streams_directory_between_real_cpp_daemon_paths() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
+async fn transfer_files_streams_directory_over_cpp_mux() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
         return;
     };
 
     let source = fixture.daemon_workdir().join("source-tree");
     let destination = fixture.daemon_workdir().join("copied-tree");
-    let tool_body = "tool payload\n";
-    let log_body = "log payload\n";
-
-    std::fs::create_dir_all(source.join("bin")).unwrap();
-    std::fs::create_dir_all(source.join("empty")).unwrap();
-    std::fs::create_dir_all(source.join("logs")).unwrap();
-    std::fs::write(source.join("bin/tool.txt"), tool_body).unwrap();
-    std::fs::write(source.join("logs/output.txt"), log_body).unwrap();
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("top.txt"), "top\n").unwrap();
+    std::fs::write(source.join("nested/child.txt"), "child\n").unwrap();
 
     let result = fixture
         .client
@@ -34,7 +29,6 @@ async fn transfer_files_streams_directory_between_real_cpp_daemon_paths() {
                     "target": CPP_TARGET,
                     "path": destination.display().to_string()
                 },
-                "overwrite": "fail",
                 "create_parent": true
             }),
         )
@@ -43,60 +37,109 @@ async fn transfer_files_streams_directory_between_real_cpp_daemon_paths() {
 
     assert_tool_ok(&result, "transfer_files");
     assert_eq!(
-        std::fs::read_to_string(destination.join("bin/tool.txt")).unwrap(),
-        tool_body
+        std::fs::read_to_string(destination.join("top.txt")).unwrap(),
+        "top\n"
     );
     assert_eq!(
-        std::fs::read_to_string(destination.join("logs/output.txt")).unwrap(),
-        log_body
+        std::fs::read_to_string(destination.join("nested/child.txt")).unwrap(),
+        "child\n"
     );
-    assert!(destination.join("empty").is_dir());
-    assert!(!destination.join("source-tree").exists());
-
-    let expected_bytes = tool_body.len() + log_body.len();
-    assert_eq!(result.structured_content["source"]["target"], CPP_TARGET);
-    assert_eq!(
-        result.structured_content["source"]["path"],
-        source.display().to_string()
-    );
-    assert_eq!(
-        result.structured_content["destination"]["target"],
-        CPP_TARGET
-    );
-    assert_eq!(
-        result.structured_content["resolved_destination"]["target"],
-        CPP_TARGET
-    );
-    assert_eq!(
-        result.structured_content["resolved_destination"]["path"],
-        destination.display().to_string()
-    );
-    assert_eq!(result.structured_content["destination_mode"], "auto");
-    assert_eq!(result.structured_content["symlink_mode"], "preserve");
-    assert_eq!(result.structured_content["source_type"], "directory");
     assert_eq!(result.structured_content["files_copied"], 2);
-    assert_eq!(result.structured_content["directories_copied"], 4);
-    assert_eq!(result.structured_content["bytes_copied"], expected_bytes);
-    assert_eq!(result.structured_content["replaced"], false);
-    assert_eq!(
-        result.structured_content["sources"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        result.text_output,
-        format!(
-            "Transfer complete.\nSource: directory `{}` on `{}`\nDestination: `{}` on `{}`\nFiles copied: 2\nDirectories copied: 4\nBytes copied: {expected_bytes}\nReplaced existing destination: no",
-            source.display(),
-            CPP_TARGET,
-            destination.display(),
-            CPP_TARGET
+    assert_eq!(result.structured_content["directories_copied"], 2);
+}
+
+#[tokio::test]
+async fn transfer_files_replaces_existing_directory_over_cpp_mux() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+
+    let source = fixture.daemon_workdir().join("source-tree");
+    let destination = fixture.daemon_workdir().join("copied-tree");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(destination.join("stale")).unwrap();
+    std::fs::write(source.join("keep.txt"), "keep\n").unwrap();
+    std::fs::write(destination.join("keep.txt"), "old\n").unwrap();
+    std::fs::write(destination.join("stale/old.txt"), "old\n").unwrap();
+
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {
+                    "target": CPP_TARGET,
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": CPP_TARGET,
+                    "path": destination.display().to_string()
+                },
+                "destination_mode": "exact",
+                "overwrite": "replace",
+                "create_parent": true
+            }),
         )
+        .await
+        .unwrap();
+
+    assert_tool_ok(&result, "transfer_files");
+    assert_eq!(
+        std::fs::read_to_string(destination.join("keep.txt")).unwrap(),
+        "keep\n"
     );
+    assert!(!destination.join("stale").exists());
+    assert_eq!(result.structured_content["replaced"], true);
 }
 
 fn assert_tool_ok(result: &ToolResponse, tool: &str) {
     assert!(!result.is_error, "{tool} failed: {}", result.text_output);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_preserves_symlinks_over_cpp_mux() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+
+    let source = fixture.daemon_workdir().join("source-tree");
+    let destination = fixture.daemon_workdir().join("copied-tree");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("top.txt"), "top\n").unwrap();
+    std::os::unix::fs::symlink("top.txt", source.join("link.txt")).unwrap();
+
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {
+                    "target": CPP_TARGET,
+                    "path": source.display().to_string()
+                },
+                "destination": {
+                    "target": CPP_TARGET,
+                    "path": destination.display().to_string()
+                },
+                "destination_mode": "exact",
+                "overwrite": "merge",
+                "create_parent": true
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_tool_ok(&result, "transfer_files");
+    assert_eq!(
+        std::fs::read_to_string(destination.join("top.txt")).unwrap(),
+        "top\n"
+    );
+    let link = std::fs::symlink_metadata(destination.join("link.txt")).unwrap();
+    assert!(link.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_link(destination.join("link.txt")).unwrap(),
+        std::path::PathBuf::from("top.txt")
+    );
+    assert_eq!(result.structured_content["files_copied"], 2);
 }

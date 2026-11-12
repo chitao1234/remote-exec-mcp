@@ -38,12 +38,24 @@
       }
     },
     "overwrite": {
-      "type": "string",
+      "description": "Existing-entry behavior for a transfer.",
       "default": "merge",
-      "enum": [
-        "fail",
-        "merge",
-        "replace"
+      "oneOf": [
+        {
+          "description": "Stop at the first collision.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Keep destination-only entries and overwrite matching ones.",
+          "type": "string",
+          "const": "merge"
+        },
+        {
+          "description": "Merge, then remove destination entries absent from the source.",
+          "type": "string",
+          "const": "replace"
+        }
       ]
     },
     "source": {
@@ -87,12 +99,24 @@
       }
     },
     "symlink_mode": {
-      "type": "string",
+      "description": "How source symlinks are handled.",
       "default": "preserve",
-      "enum": [
-        "preserve",
-        "follow",
-        "skip"
+      "oneOf": [
+        {
+          "description": "Preserve symlinks as symlinks.",
+          "type": "string",
+          "const": "preserve"
+        },
+        {
+          "description": "Follow symlinks.",
+          "type": "string",
+          "const": "follow"
+        },
+        {
+          "description": "Skip symlinks.",
+          "type": "string",
+          "const": "skip"
+        }
       ]
     }
   },

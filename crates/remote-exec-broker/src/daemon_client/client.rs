@@ -648,44 +648,6 @@ impl DaemonClient {
         self.request_timeout.max(requested)
     }
 
-    pub(super) async fn send_request_with_policy<Send, LogTransport, LogStatus>(
-        &self,
-        send: Send,
-        connection_generation: u64,
-        operation: &str,
-        decode_policy: RpcErrorDecodePolicy,
-        log_transport_error: LogTransport,
-        log_status_error: LogStatus,
-    ) -> Result<reqwest::Response, DaemonClientError>
-    where
-        Send: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
-        LogTransport: FnOnce(&reqwest::Error),
-        LogStatus: FnOnce(reqwest::StatusCode),
-    {
-        let response = match send.await {
-            Ok(response) => {
-                if !response.status().is_success() {
-                    self.connection.record_success(connection_generation);
-                }
-                response
-            }
-            Err(err) => {
-                log_transport_error(&err);
-                if err.is_timeout() {
-                    let recovery = self
-                        .recover_connection_after_timeout(operation, Some(connection_generation))
-                        .await;
-                    return Err(DaemonClientError::Transport(anyhow::anyhow!(
-                        "{operation} timed out; {recovery}"
-                    )));
-                }
-                return Err(DaemonClientError::Transport(err.into()));
-            }
-        };
-        self.ensure_success(response, decode_policy, log_status_error)
-            .await
-    }
-
     pub(super) async fn decode_json_response<Resp, LogRead, LogDecode>(
         &self,
         response: reqwest::Response,

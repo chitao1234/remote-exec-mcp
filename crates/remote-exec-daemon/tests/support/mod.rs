@@ -24,10 +24,6 @@ pub mod test_helpers {
     unused_imports,
     reason = "Different daemon integration tests use different shared helper subsets"
 )]
-pub mod transfer_archive {
-    pub use remote_exec_test_support::transfer_archive::*;
-}
-
 #[cfg(windows)]
 #[allow(
     unused_imports,

@@ -163,7 +163,8 @@ Common rules:
 - Plain daemon targets require `allow_insecure_http = true` and should usually
   use bearer auth when they are not isolated by another trusted transport.
 - Reverse mode keeps one yamux connection plus a bounded adaptive HTTP lane pool
-  for transfers. Non-mux daemons use only the HTTP lanes.
+  for non-mux operations. Daemons without a mux connection report a
+  reconnecting transport error instead of falling back to HTTP for transfers.
 - Targets configured with `mux = true` become healthy after the Hello/Welcome
   handshake completes. While that connection is unavailable, RPC calls report a
   reconnecting transport error instead of falling back to HTTP. The mux
@@ -457,10 +458,12 @@ Default-hidden file tools:
 - supports `symlink_mode = "preserve"`, `"follow"`, and `"skip"`
 - supports `exclude` glob patterns relative to each source root
 - skips unsupported special files inside directory trees with warnings
-- streams multi-source archives through the broker with bounded buffering rather than staging them on disk
-- does not expose a public compression option; compression is broker-internal
-- uses Zstandard for eligible remote transfers, but skips it when every source
-  filename has a known already-compressed/container extension such as `.zip` or `.mp4`
+- streams roots and entries directly between endpoints; the broker only routes frames
+  and never parses a source tree
+- does not expose a public compression option; compression is negotiated between
+  endpoints and uses Zstandard when both support it
+- reports `destination_state` and `committed_paths` in structured error details
+  when a transfer fails after writing part of the destination
 - is not transactional; failed transfers can leave partial destination changes
 
 `remote_forward_ports`:
@@ -588,9 +591,9 @@ The C++ daemon implements the remote-exec daemon surface:
 | Transport | Optional OpenSSL or LibreSSL direct/reverse mTLS, BoringSSL direct/reverse mTLS on POSIX, or explicit plain HTTP. TLS builds use `https://...`; plain targets use `http://...` and `allow_insecure_http = true`. |
 | Security | Mutual TLS with OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or BoringSSL on POSIX, optional bearer auth, certificate pinning, and static path sandboxing. |
 | Exec | C++11 implementation for POSIX and Windows hosts. POSIX PTY is supported when the host can allocate one. GNU/MSVC Windows PTY support depends on vendored `winpty`. |
-| Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, transfer import/export, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with shared semantics and wire error codes. |
+| Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, streamed transfers over yamux, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. With `experimental_apply_patch_target_encoding_autodetect`, the file tools and `apply_patch` decode and rewrite a target file's detected encoding instead of requiring UTF-8. Can be omitted from the binary with `TEXT_ENCODING=off`. |
-| Transfers | File, directory, and broker-built multi-source transfers. No transfer compression. |
+| Transfers | File, directory, and multi-source transfers over yamux with destination-owned placement. No transfer compression. |
 | Forwarding | v4 TCP/UDP port-forward tunnel support with daemon-local worker and queue limits. |
 | Windows compatibility | GNU paths cover NT 3.x Winsock 1.1, NT 4.0 Winsock 1.1/2, Windows 2000, XP, XP x64, x64 NT-family, and ANSI Windows 9x/Me variants. MSVC covers native, x86 `v141_xp`, and x64 XP-compatible paths. |
 
@@ -730,9 +733,8 @@ cargo test -p remote-exec-broker --test multi_target -- --nocapture
 cargo test -p remote-exec-broker --test mcp_cli
 cargo test -p remote-exec-broker --test mcp_transfer -- --nocapture
 cargo test -p remote-exec-broker --test mcp_forward_ports -- --nocapture
-cargo test -p remote-exec-daemon --test transfer_rpc -- --nocapture
+cargo test -p remote-exec-daemon --test mux_transfer -- --nocapture
 cargo test -p remote-exec-daemon --test port_forward_rpc -- --nocapture
-make -C crates/remote-exec-daemon-cpp test-host-transfer
 make -C crates/remote-exec-daemon-cpp test-host-server-runtime
 make -C crates/remote-exec-daemon-cpp test-host-server-streaming
 make -C crates/remote-exec-daemon-cpp test-windows-xp-server-runtime

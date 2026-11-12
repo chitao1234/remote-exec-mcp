@@ -105,16 +105,3 @@ struct FileRouteContext {
     PathResolutionContext paths;
     TextDecodeSettings text_decode;
 };
-
-struct TransferRouteContext {
-    TransferRouteContext(
-        const HttpGateContext& gate_value,
-        const PathResolutionContext& paths_value,
-        const TransferLimitConfig& limits_value
-    )
-        : gate(gate_value), paths(paths_value), limits(limits_value) {}
-
-    HttpGateContext gate;
-    PathResolutionContext paths;
-    const TransferLimitConfig& limits;
-};

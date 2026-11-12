@@ -30,8 +30,8 @@
 #connection_rotate_after_ms = 600000
 
 # Optional. When false, the broker keeps all transfer payloads uncompressed.
-# When enabled, the broker uses Zstandard for remote transfers unless every source
-# filename has a known already-compressed/container extension such as `.zip` or `.mp4`.
+# When enabled, the broker negotiates Zstandard with each transfer's endpoints and
+# uses it only when both the source and destination support compression.
 #enable_transfer_compression = true
 
 # Optional. Defaults to false. This example intentionally sets it to true to

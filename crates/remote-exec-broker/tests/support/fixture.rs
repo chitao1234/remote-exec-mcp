@@ -8,12 +8,8 @@ use tempfile::TempDir;
 use super::stub_daemon::{
     ExecStartBehavior, ExecWriteBehavior, StubDaemonState, StubFileEditResponse,
     StubFileReadResponse, StubFileWriteResponse, StubHealthResponse, StubImageReadResponse,
-    StubTransferExportCapture, StubTransferImportCapture,
-    set_daemon_instance_after_next_transfer_path_info, set_exec_start_behavior,
-    set_exec_write_behavior, set_file_edit_response, set_file_read_response,
-    set_file_write_response, set_health_response, set_image_read_response,
-    set_transfer_export_directory_response, set_transfer_export_file_response,
-    set_transfer_path_info_error_response, set_transfer_path_info_response,
+    set_exec_start_behavior, set_exec_write_behavior, set_file_edit_response,
+    set_file_read_response, set_file_write_response, set_health_response, set_image_read_response,
 };
 use super::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -130,45 +126,6 @@ impl BrokerFixture {
         &self,
     ) -> Option<remote_exec_proto::rpc::ExecWriteRequest> {
         self.stub_state.last_exec_write_request.lock().await.clone()
-    }
-
-    pub async fn last_transfer_import(&self) -> Option<StubTransferImportCapture> {
-        self.stub_state.last_transfer_import.lock().await.clone()
-    }
-
-    pub async fn last_transfer_export(&self) -> Option<StubTransferExportCapture> {
-        self.stub_state.last_transfer_export.lock().await.clone()
-    }
-
-    pub async fn set_daemon_instance_after_next_transfer_path_info(
-        &self,
-        daemon_instance_id: &str,
-    ) {
-        set_daemon_instance_after_next_transfer_path_info(&self.stub_state, daemon_instance_id)
-            .await;
-    }
-
-    pub async fn set_transfer_export_file_response(&self, body: &[u8]) {
-        set_transfer_export_file_response(&self.stub_state, body.to_vec()).await;
-    }
-
-    pub async fn set_transfer_export_directory_response(&self, archive_body: Vec<u8>) {
-        set_transfer_export_directory_response(&self.stub_state, archive_body).await;
-    }
-
-    pub async fn set_transfer_path_info_response(
-        &self,
-        response: remote_exec_proto::rpc::TransferPathInfoResponse,
-    ) {
-        set_transfer_path_info_response(&self.stub_state, response).await;
-    }
-
-    pub async fn set_transfer_path_info_error_response(
-        &self,
-        status: axum::http::StatusCode,
-        body: remote_exec_proto::rpc::RpcErrorBody,
-    ) {
-        set_transfer_path_info_error_response(&self.stub_state, status, body).await;
     }
 
     pub async fn set_image_read_response(&self, response: StubImageReadResponse) {

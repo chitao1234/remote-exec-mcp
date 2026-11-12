@@ -2,11 +2,14 @@
   "transfer_id": "t1",
   "destination": "/tmp/dest",
   "mode": "into_directory",
+  "overwrite": "merge",
+  "create_parent": false,
   "roots": [
     {
       "name": "a",
       "kind": "directory"
     }
   ],
-  "source_endpoint_id": "daemon-a"
+  "source_endpoint_id": "daemon-a",
+  "compression": "none"
 }

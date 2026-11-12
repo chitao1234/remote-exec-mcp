@@ -1,13 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use remote_exec_host::HostRpcError;
-use remote_exec_proto::rpc::{RpcErrorBody, RpcErrorCode};
+use remote_exec_proto::rpc::RpcErrorBody;
 
 pub(crate) type RpcError = (StatusCode, Json<RpcErrorBody>);
-
-pub(crate) fn bad_request(message: impl Into<String>) -> RpcError {
-    host_rpc_error_response(HostRpcError::new(RpcErrorCode::BadRequest, message))
-}
 
 pub(crate) fn host_rpc_error_response(err: HostRpcError) -> RpcError {
     let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -42,10 +38,6 @@ where
     E: Into<HostRpcError>,
 {
     domain_response(result).map(Json)
-}
-
-pub(crate) fn internal_response(err: anyhow::Error) -> RpcError {
-    host_rpc_error_response(remote_exec_host::exec::internal_error(err))
 }
 
 #[cfg(test)]

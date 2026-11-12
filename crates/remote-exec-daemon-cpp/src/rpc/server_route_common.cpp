@@ -25,35 +25,6 @@ HttpResponse json_request_error_response(const std::exception& ex) {
 
 } // namespace
 
-HttpResponse handle_transfer_rpc_route(const std::string& route_name, const RpcRouteBody& body) {
-    try {
-        return run_rpc_route(body);
-    } catch (const SandboxError& ex) {
-        log_message(LOG_WARN, "server", route_name + " failed: " + ex.what());
-        HttpResponse response;
-        response.status = 400;
-        write_transfer_error_response(response, ex);
-        return response;
-    } catch (const TransferFailure& failure) {
-        log_message(LOG_WARN, "server", route_name + " failed: " + failure.what());
-        HttpResponse response;
-        response.status = transfer_error_status(failure.code);
-        write_transfer_error_response(response, failure);
-        return response;
-    } catch (const JsonRequestError& ex) {
-        return json_request_error_response(ex);
-    } catch (const Json::exception& ex) {
-        return json_request_error_response(ex);
-    } catch (const std::exception& ex) {
-        const std::string message = ex.what();
-        log_message(LOG_WARN, "server", route_name + " failed: " + message);
-        HttpResponse response;
-        response.status = transfer_error_status(TransferRpcCode::Internal);
-        write_transfer_internal_error_response(response, message);
-        return response;
-    }
-}
-
 HttpResponse handle_image_rpc_route(const std::string& route_name, const RpcRouteBody& body) {
     try {
         return run_rpc_route(body);

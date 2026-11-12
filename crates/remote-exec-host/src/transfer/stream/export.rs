@@ -18,8 +18,8 @@ use crate::{
 
 use super::TransferContext;
 
-use crate::transfer::archive::exclude_matcher::{ExcludeMatcher, normalize_relative_path};
-use crate::transfer::archive::host_path;
+use crate::transfer::exclude::{ExcludeMatcher, normalize_relative_path};
+use crate::transfer::path::host_path;
 use crate::transfer::transfer_error_from_sandbox_error;
 
 const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
@@ -195,7 +195,7 @@ fn stream_entry(
             TransferSymlinkMode::Skip => {
                 counters
                     .warnings
-                    .push(skipped_symlink_warning(export, current_path));
+                    .push(skipped_symlink_warning(root_path, current_path));
                 return Ok(());
             }
             TransferSymlinkMode::Follow => {
@@ -230,7 +230,7 @@ fn stream_entry(
                 } else {
                     counters
                         .warnings
-                        .push(skipped_unsupported_warning(export, current_path));
+                        .push(skipped_unsupported_warning(root_path, current_path));
                     return Ok(());
                 }
                 return Ok(());
@@ -286,7 +286,7 @@ fn stream_entry(
     }
     counters
         .warnings
-        .push(skipped_unsupported_warning(export, current_path));
+        .push(skipped_unsupported_warning(root_path, current_path));
     Ok(())
 }
 
@@ -341,7 +341,7 @@ fn send_file(
     root_index: u32,
     rel_text: &str,
     metadata: &std::fs::Metadata,
-    _compression: &TransferCompression,
+    compression: &TransferCompression,
     sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
@@ -376,13 +376,24 @@ fn send_file(
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        send(
-            sender,
-            ExportEvent::Data(Bytes::copy_from_slice(&buffer[..read])),
-        )?;
+        let chunk = compress_chunk(compression, &buffer[..read])?;
+        send(sender, ExportEvent::Data(chunk))?;
     }
     send(sender, ExportEvent::EntryEnd)?;
     Ok(())
+}
+
+fn compress_chunk(compression: &TransferCompression, bytes: &[u8]) -> Result<Bytes, TransferError> {
+    match compression {
+        TransferCompression::None => Ok(Bytes::copy_from_slice(bytes)),
+        TransferCompression::Zstd => {
+            zstd::stream::encode_all(bytes, 3)
+                .map(Bytes::from)
+                .map_err(|error| {
+                    TransferError::internal(format!("transfer compression failed: {error}"))
+                })
+        }
+    }
 }
 
 fn send_entry_dir(
@@ -435,8 +446,8 @@ fn send(
         .map_err(|_| TransferError::internal("transfer export stream was closed"))
 }
 
-fn skipped_unsupported_warning(export: &PreparedExport, path: &Path) -> TransferWarning {
-    let display = path.strip_prefix(&export.prepared[0].path).unwrap_or(path);
+fn skipped_unsupported_warning(root_path: &Path, path: &Path) -> TransferWarning {
+    let display = path.strip_prefix(root_path).unwrap_or(path);
     TransferWarning {
         code: "transfer_skipped_unsupported_entry".to_string(),
         message: format!(
@@ -446,8 +457,8 @@ fn skipped_unsupported_warning(export: &PreparedExport, path: &Path) -> Transfer
     }
 }
 
-fn skipped_symlink_warning(export: &PreparedExport, path: &Path) -> TransferWarning {
-    let display = path.strip_prefix(&export.prepared[0].path).unwrap_or(path);
+fn skipped_symlink_warning(root_path: &Path, path: &Path) -> TransferWarning {
+    let display = path.strip_prefix(root_path).unwrap_or(path);
     TransferWarning {
         code: "transfer_skipped_symlink".to_string(),
         message: format!(

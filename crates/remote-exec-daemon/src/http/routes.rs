@@ -22,9 +22,6 @@ pub(crate) fn router(state: Arc<AppState>, daemon_config: Arc<DaemonConfig>) -> 
         .route("/v1/file/read", post(crate::file::read_file))
         .route("/v1/file/write", post(crate::file::write_file))
         .route("/v1/file/edit", post(crate::file::edit_file))
-        .route("/v1/transfer/path-info", post(crate::transfer::path_info))
-        .route("/v1/transfer/export", post(crate::transfer::export_path))
-        .route("/v1/transfer/import", post(crate::transfer::import_archive))
         .route("/v1/image/read", post(crate::image::read_image))
         .layer(
             ServiceBuilder::new()

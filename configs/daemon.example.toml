@@ -49,7 +49,7 @@ allow_login_shell = true
 # "winpty" also requires the daemon to be built with the default `winpty` Cargo feature.
 #pty = "none"
 
-# Optional. When false, the daemon rejects `transfer_files` requests that set
+# Optional. When false, the daemon rejects transfer streams that request
 # `compression = "zstd"` and only accepts uncompressed tar payloads.
 #enable_transfer_compression = true
 

@@ -2,14 +2,11 @@ mod client;
 mod error;
 mod logging;
 mod response;
-mod transfer;
-mod transfer_stream;
 mod tunnel;
 
 pub use client::DaemonClient;
 pub(crate) use client::DaemonLinkSlot;
 pub use error::DaemonClientError;
-pub use transfer::TransferExportStream;
 
 #[cfg(feature = "broker-tls")]
 pub(crate) use client::apply_daemon_client_timeouts;

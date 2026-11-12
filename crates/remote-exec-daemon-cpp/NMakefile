@@ -307,7 +307,6 @@ MSVC_APPLY_PATCH_SRCS=$(WINDOWS_APPLY_PATCH_CLI_SRCS)
 MSVC_BASIC_MUTEX_TEST_SRCS=$(WINDOWS_BASIC_MUTEX_TEST_SRCS)
 MSVC_CONSOLE_OUTPUT_TEST_SRCS=$(WINDOWS_CONSOLE_OUTPUT_TEST_SRCS)
 MSVC_PATCH_TEST_SRCS=$(WINDOWS_PATCH_TEST_SRCS)
-MSVC_TRANSFER_TEST_SRCS=$(WINDOWS_TRANSFER_TEST_SRCS)
 MSVC_CONFIG_TEST_SRCS=$(WINDOWS_CONFIG_TEST_SRCS)
 MSVC_HTTP_REQUEST_TEST_SRCS=$(HOST_HTTP_REQUEST_SRCS)
 MSVC_SANDBOX_TEST_SRCS=$(WINDOWS_SANDBOX_TEST_SRCS) $(MSVC_WINPTY_LIB_SRCS)
@@ -397,7 +396,6 @@ MSVC_BUILD_SELECTED_WINPTY_AGENT_PREFIX=$(CXX) $(MSVC_CXXFLAGS) $(MSVC_SELECTED_
 MSVC_BASIC_MUTEX_TEST=$(MSVC_SELECTED_BIN_DIR)\test_basic_mutex-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_CONSOLE_OUTPUT_TEST=$(MSVC_SELECTED_BIN_DIR)\test_console_output-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_PATCH_TEST=$(MSVC_SELECTED_BIN_DIR)\test_patch-$(MSVC_SELECTED_BINARY_TAG).exe
-MSVC_TRANSFER_TEST=$(MSVC_SELECTED_BIN_DIR)\test_transfer-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_CONFIG_TEST=$(MSVC_SELECTED_BIN_DIR)\test_config-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_HTTP_REQUEST_TEST=$(MSVC_SELECTED_BIN_DIR)\test_http_request-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_SANDBOX_TEST=$(MSVC_SELECTED_BIN_DIR)\test_sandbox-$(MSVC_SELECTED_BINARY_TAG).exe
@@ -411,7 +409,6 @@ MSVC_TEST_BINS= \
     $(MSVC_BASIC_MUTEX_TEST) \
     $(MSVC_CONSOLE_OUTPUT_TEST) \
     $(MSVC_PATCH_TEST) \
-    $(MSVC_TRANSFER_TEST) \
     $(MSVC_CONFIG_TEST) \
     $(MSVC_HTTP_REQUEST_TEST) \
     $(MSVC_SANDBOX_TEST) \
@@ -439,7 +436,6 @@ MSVC_TEST_PHONY_TARGETS= \
     test-msvc-basic-mutex \
     test-msvc-console-output \
     test-msvc-patch \
-    test-msvc-transfer \
     test-msvc-config \
     test-msvc-http-request \
     test-msvc-sandbox \
@@ -465,7 +461,6 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@copy /Y "$(MSVC_BASIC_MUTEX_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_basic_mutex.exe" >nul
 	@copy /Y "$(MSVC_CONSOLE_OUTPUT_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_console_output.exe" >nul
 	@copy /Y "$(MSVC_PATCH_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_patch.exe" >nul
-	@copy /Y "$(MSVC_TRANSFER_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_transfer.exe" >nul
 	@copy /Y "$(MSVC_CONFIG_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_config.exe" >nul
 	@copy /Y "$(MSVC_HTTP_REQUEST_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_http_request.exe" >nul
 	@copy /Y "$(MSVC_SANDBOX_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_sandbox.exe" >nul
@@ -481,7 +476,6 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@echo basic-mutex test_basic_mutex.exe>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo console-output test_console_output.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo patch test_patch.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
-	@echo transfer test_transfer.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo config test_config.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo http-request test_http_request.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo sandbox test_sandbox.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
@@ -502,9 +496,6 @@ test-msvc-console-output: $(MSVC_CONSOLE_OUTPUT_TEST)
 	$(MSVC_RUN_TEST)
 
 test-msvc-patch: $(MSVC_PATCH_TEST)
-	$(MSVC_RUN_TEST)
-
-test-msvc-transfer: $(MSVC_TRANSFER_TEST)
 	$(MSVC_RUN_TEST)
 
 test-msvc-config: $(MSVC_CONFIG_TEST)
@@ -591,9 +582,6 @@ test-msvc-native-console-output:
 test-msvc-native-patch:
 	@$(MSVC_REENTER_NATIVE) test-msvc-patch
 
-test-msvc-native-transfer:
-	@$(MSVC_REENTER_NATIVE) test-msvc-transfer
-
 test-msvc-native-config:
 	@$(MSVC_REENTER_NATIVE) test-msvc-config
 
@@ -629,9 +617,6 @@ test-msvc-xp-console-output:
 
 test-msvc-xp-patch:
 	@$(MSVC_REENTER_XP) test-msvc-patch
-
-test-msvc-xp-transfer:
-	@$(MSVC_REENTER_XP) test-msvc-transfer
 
 test-msvc-xp-config:
 	@$(MSVC_REENTER_XP) test-msvc-config
@@ -700,11 +685,6 @@ $(MSVC_PATCH_TEST): $(MSVC_PATCH_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
 	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
 	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_PATCH_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
-
-$(MSVC_TRANSFER_TEST): $(MSVC_TRANSFER_TEST_SRCS)
-	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
-	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
-	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_TRANSFER_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
 
 $(MSVC_CONFIG_TEST): $(MSVC_CONFIG_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
@@ -775,7 +755,6 @@ clean:
     test-msvc-native-basic-mutex \
     test-msvc-native-console-output \
     test-msvc-native-patch \
-    test-msvc-native-transfer \
     test-msvc-native-config \
     test-msvc-native-http-request \
     test-msvc-native-sandbox \
@@ -790,7 +769,6 @@ clean:
     test-msvc-xp-basic-mutex \
     test-msvc-xp-console-output \
     test-msvc-xp-patch \
-    test-msvc-xp-transfer \
     test-msvc-xp-config \
     test-msvc-xp-http-request \
     test-msvc-xp-sandbox \

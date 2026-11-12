@@ -1,20 +1,17 @@
+use anyhow::Context;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use anyhow::Context;
-use remote_exec_proto::path::{PathPolicy, linux_path_policy, windows_path_policy};
 use remote_exec_proto::rpc::{
     DaemonIdentity, ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest,
     FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse,
     HealthCheckResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, TargetCapabilities, TargetInfoResponse, TransferExportRequest,
-    TransferImportRequest, TransferImportResponse, TransferPathInfoRequest,
-    TransferPathInfoResponse,
+    PatchApplyResponse, TargetCapabilities, TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 
-use crate::daemon_client::{DaemonClientError, TransferExportStream};
+use crate::daemon_client::DaemonClientError;
 
 use super::{TargetBackend, ensure_expected_daemon_name};
 
@@ -25,20 +22,6 @@ pub struct CachedDaemonInfo {
     pub identity: DaemonIdentity,
     pub capabilities: TargetCapabilities,
     pub supports_transfer_compression: bool,
-}
-
-impl CachedDaemonInfo {
-    pub(crate) fn platform_is_windows(&self) -> bool {
-        self.identity.platform.eq_ignore_ascii_case("windows")
-    }
-
-    pub(crate) fn path_policy(&self) -> PathPolicy {
-        if self.platform_is_windows() {
-            windows_path_policy()
-        } else {
-            linux_path_policy()
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +205,6 @@ pub struct TargetHandle {
 #[derive(Clone, Copy)]
 pub(crate) struct RemoteTargetHandle<'a> {
     handle: &'a TargetHandle,
-    client: &'a crate::daemon_client::DaemonClient,
 }
 
 impl TargetHandle {
@@ -333,12 +315,12 @@ impl TargetHandle {
             .context("target info missing after identity verification")
     }
 
-    pub(crate) async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
-        self.backend.health().await
-    }
-
     pub(crate) async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         self.backend.target_info().await
+    }
+
+    pub(crate) async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
+        self.backend.health().await
     }
 
     pub(crate) async fn exec_start(
@@ -404,10 +386,7 @@ impl TargetHandle {
     pub(crate) fn as_remote(&self) -> Option<RemoteTargetHandle<'_>> {
         self.backend
             .remote_client()
-            .map(|client| RemoteTargetHandle {
-                handle: self,
-                client,
-            })
+            .map(|_| RemoteTargetHandle { handle: self })
     }
 
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
@@ -649,49 +628,8 @@ fn log_target_became_unavailable(
 }
 
 impl RemoteTargetHandle<'_> {
-    pub(crate) async fn cached_daemon_info_after_verification(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<CachedDaemonInfo> {
-        self.handle
-            .cached_daemon_info_after_verification(name)
-            .await
-    }
-
-    pub(crate) async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        self.handle.target_info().await
-    }
-
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         self.handle.daemon_link()
-    }
-
-    pub(crate) async fn transfer_export_stream(
-        &self,
-        req: &TransferExportRequest,
-    ) -> Result<TransferExportStream, DaemonClientError> {
-        self.client.transfer_export_stream(req).await
-    }
-
-    pub(crate) async fn transfer_path_info(
-        &self,
-        req: &TransferPathInfoRequest,
-    ) -> Result<TransferPathInfoResponse, DaemonClientError> {
-        self.client.transfer_path_info(req).await
-    }
-
-    pub(crate) async fn transfer_import_from_archive_stream<S, E>(
-        &self,
-        req: &TransferImportRequest,
-        stream: S,
-    ) -> Result<TransferImportResponse, DaemonClientError>
-    where
-        S: futures_util::TryStream<Ok = bytes::Bytes, Error = E> + Send + 'static,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.client
-            .transfer_import_from_archive_stream(req, stream)
-            .await
     }
 }
 

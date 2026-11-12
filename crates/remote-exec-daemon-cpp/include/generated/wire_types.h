@@ -105,6 +105,26 @@ enum class TransferCompression {
     Zstd,
 };
 
+// Existing-entry behavior for a transfer.
+enum class TransferOverwrite {
+    // Stop at the first collision.
+    Fail,
+    // Keep destination-only entries and overwrite matching ones.
+    Merge,
+    // Merge, then remove destination entries absent from the source.
+    Replace,
+};
+
+// How source symlinks are handled.
+enum class TransferSymlinkMode {
+    // Preserve symlinks as symlinks.
+    Preserve,
+    // Follow symlinks.
+    Follow,
+    // Skip symlinks.
+    Skip,
+};
+
 // Kind of a transferred entry.
 enum class EntryKind {
     // A regular file.
@@ -601,6 +621,12 @@ struct ExportOpen {
     std::string transfer_id{};
     // Source paths.
     std::vector<std::string> sources{};
+    // Whether the source follows, preserves, or skips symlinks.
+    TransferSymlinkMode symlink_mode{};
+    // Source-relative paths to exclude.
+    std::vector<std::string> exclude{};
+    // Compression requested by the broker.
+    TransferCompression compression{};
 };
 
 // One source root.
@@ -617,6 +643,8 @@ struct Roots {
     std::string source_endpoint_id{};
     // Source roots.
     std::vector<Root> roots{};
+    // Compression the source will apply.
+    TransferCompression compression{};
 };
 
 // Open an import on the destination daemon.
@@ -627,16 +655,24 @@ struct ImportOpen {
     std::string destination{};
     // Destination interpretation.
     TransferMode mode{};
+    // Existing-entry behavior.
+    TransferOverwrite overwrite{};
+    // Whether missing destination parents may be created.
+    bool create_parent{};
     // Source roots.
     std::vector<Root> roots{};
     // Source endpoint identity.
     std::string source_endpoint_id{};
+    // Compression the source will apply.
+    TransferCompression compression{};
 };
 
 // Destination acceptance.
 struct TransferAccept {
     // Resolved destination interpretation.
     TransferMode destination_mode{};
+    // Destination path after resolution.
+    std::string resolved_destination{};
     // Destination names for each source root.
     std::vector<std::string> root_plan{};
     // Negotiated compression.
@@ -670,14 +706,30 @@ struct EntryStart {
 // End one entry.
 struct EntryEnd {};
 
+// One non-fatal transfer warning.
+struct TransferWarning {
+    // Stable warning code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+};
+
 // Transfer completion summary.
 struct TransferComplete {
     // Number of entries written.
     std::uint64_t entries{};
+    // Number of files written.
+    std::uint64_t files{};
+    // Number of directories written.
+    std::uint64_t directories{};
     // Number of bytes written.
     std::uint64_t bytes{};
     // Final destination state.
     DestinationState destination_state{};
+    // Destination roots that were fully committed.
+    std::vector<std::string> committed_roots{};
+    // Non-fatal warnings raised while streaming.
+    std::vector<TransferWarning> warnings{};
 };
 
 } // namespace wire

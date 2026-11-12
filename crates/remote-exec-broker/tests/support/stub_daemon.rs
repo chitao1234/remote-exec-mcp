@@ -35,9 +35,6 @@ mod stub_daemon_file;
 mod stub_daemon_image;
 #[path = "stub_daemon_port_forward.rs"]
 mod stub_daemon_port_forward;
-#[path = "stub_daemon_transfer.rs"]
-mod stub_daemon_transfer;
-
 pub(crate) use stub_daemon_exec::{ExecStartBehavior, ExecWriteBehavior};
 pub(crate) use stub_daemon_exec::{set_exec_start_behavior, set_exec_write_behavior};
 pub(crate) use stub_daemon_file::{
@@ -65,15 +62,6 @@ pub(crate) use stub_daemon_port_forward::{
     wait_for_connect_port_tunnel_transports, wait_for_listen_port_tunnel_transports,
     wait_for_port_tunnel_transports, wait_for_resume_attempts,
 };
-pub(crate) use stub_daemon_transfer::{
-    StubTransferExportCapture, StubTransferImportCapture, StubTransferPathInfoResponse,
-};
-pub(crate) use stub_daemon_transfer::{
-    set_daemon_instance_after_next_transfer_path_info, set_transfer_export_directory_response,
-    set_transfer_export_file_response, set_transfer_path_info_error_response,
-    set_transfer_path_info_response,
-};
-
 const STUB_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STUB_READY_POLL: Duration = Duration::from_millis(50);
 
@@ -103,15 +91,10 @@ pub(crate) struct StubDaemonState {
     pub(super) last_file_write_request:
         Arc<Mutex<Option<remote_exec_proto::rpc::FileWriteRequest>>>,
     pub(super) last_file_edit_request: Arc<Mutex<Option<remote_exec_proto::rpc::FileEditRequest>>>,
-    pub(super) last_transfer_import: Arc<Mutex<Option<StubTransferImportCapture>>>,
-    pub(super) last_transfer_export: Arc<Mutex<Option<StubTransferExportCapture>>>,
     pub(super) image_read_response: Arc<Mutex<StubImageReadResponse>>,
     pub(super) file_read_response: Arc<Mutex<StubFileReadResponse>>,
     pub(super) file_write_response: Arc<Mutex<StubFileWriteResponse>>,
     pub(super) file_edit_response: Arc<Mutex<StubFileEditResponse>>,
-    transfer_export_response: Arc<Mutex<stub_daemon_transfer::StubTransferExportResponse>>,
-    transfer_path_info_response: Arc<Mutex<StubTransferPathInfoResponse>>,
-    pub(super) daemon_instance_after_next_transfer_path_info: Arc<Mutex<Option<String>>>,
     port_forward: StubPortForwardState,
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -158,8 +141,6 @@ pub(super) fn stub_daemon_state(
         last_file_read_request: Arc::new(Mutex::new(None)),
         last_file_write_request: Arc::new(Mutex::new(None)),
         last_file_edit_request: Arc::new(Mutex::new(None)),
-        last_transfer_import: Arc::new(Mutex::new(None)),
-        last_transfer_export: Arc::new(Mutex::new(None)),
         image_read_response: Arc::new(Mutex::new(StubImageReadResponse::Success(
             ImageReadResponse {
                 image_url: "data:image/png;base64,AAAA".to_string(),
@@ -186,13 +167,6 @@ pub(super) fn stub_daemon_state(
                 line_count: 1,
             },
         ))),
-        transfer_export_response: Arc::new(Mutex::new(
-            stub_daemon_transfer::default_transfer_export_response(),
-        )),
-        transfer_path_info_response: Arc::new(Mutex::new(
-            stub_daemon_transfer::default_transfer_path_info_response(),
-        )),
-        daemon_instance_after_next_transfer_path_info: Arc::new(Mutex::new(None)),
         port_forward: StubPortForwardState::new(target),
         background_tasks: Arc::new(Mutex::new(Vec::new())),
     }
@@ -452,18 +426,6 @@ pub(super) fn stub_router(state: StubDaemonState) -> Router {
         .route("/v1/file/read", post(stub_daemon_file::file_read))
         .route("/v1/file/write", post(stub_daemon_file::file_write))
         .route("/v1/file/edit", post(stub_daemon_file::file_edit))
-        .route(
-            "/v1/transfer/path-info",
-            post(stub_daemon_transfer::transfer_path_info),
-        )
-        .route(
-            "/v1/transfer/export",
-            post(stub_daemon_transfer::transfer_export),
-        )
-        .route(
-            "/v1/transfer/import",
-            post(stub_daemon_transfer::transfer_import),
-        )
         .route("/v1/image/read", post(stub_daemon_image::image_read))
         .layer(middleware::from_fn_with_state(
             state.clone(),

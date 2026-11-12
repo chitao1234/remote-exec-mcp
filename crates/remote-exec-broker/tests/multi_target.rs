@@ -721,7 +721,7 @@ async fn exec_command_preserves_output_after_external_pipeline_steps() {
 
 #[tokio::test]
 async fn transfer_files_copies_local_file_to_remote_exact_destination_path() {
-    let cluster = support::spawn_cluster().await;
+    let cluster = support::spawn_mux_cluster().await;
     let local_dir = tempfile::tempdir().unwrap();
     let source = local_dir.path().join("artifact.txt");
     std::fs::write(&source, "artifact\n").unwrap();
@@ -762,7 +762,7 @@ async fn transfer_files_copies_local_file_to_remote_exact_destination_path() {
 
 #[tokio::test]
 async fn transfer_files_copies_remote_file_back_to_local() {
-    let cluster = support::spawn_cluster().await;
+    let cluster = support::spawn_mux_cluster().await;
     let source = cluster.daemon_a.workdir.join("build.log");
     std::fs::write(&source, "done\n").unwrap();
     let local_dir = tempfile::tempdir().unwrap();
@@ -796,7 +796,7 @@ async fn transfer_files_copies_remote_file_back_to_local() {
 
 #[tokio::test]
 async fn transfer_files_moves_remote_directory_between_targets_without_basename_inference() {
-    let cluster = support::spawn_cluster().await;
+    let cluster = support::spawn_mux_cluster().await;
     let source_root = cluster.daemon_a.workdir.join("dist");
     std::fs::create_dir_all(source_root.join("empty")).unwrap();
     std::fs::create_dir_all(source_root.join("bin")).unwrap();
@@ -846,7 +846,7 @@ async fn transfer_files_moves_remote_directory_between_targets_without_basename_
 
 #[tokio::test]
 async fn transfer_files_bundles_multiple_local_sources_with_zstd_for_remote_destination() {
-    let cluster = support::spawn_cluster().await;
+    let cluster = support::spawn_mux_cluster().await;
     let local_dir = tempfile::tempdir().unwrap();
     let file_source = local_dir.path().join("alpha.txt");
     let directory_source = local_dir.path().join("tree");

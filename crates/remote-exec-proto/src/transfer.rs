@@ -80,33 +80,3 @@ impl TransferCompression {
         matches!(self, Self::None)
     }
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TransferExportRequest {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "TransferCompression::is_none")]
-    pub compression: TransferCompression,
-    #[serde(default)]
-    pub symlink_mode: TransferSymlinkMode,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferExportMetadata {
-    pub source_type: TransferSourceType,
-    pub compression: TransferCompression,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TransferImportRequest {
-    pub destination_path: String,
-    pub overwrite: TransferOverwrite,
-    pub create_parent: bool,
-    pub source_type: TransferSourceType,
-    pub compression: TransferCompression,
-    #[serde(default)]
-    pub symlink_mode: TransferSymlinkMode,
-}
-
-pub type TransferImportMetadata = TransferImportRequest;

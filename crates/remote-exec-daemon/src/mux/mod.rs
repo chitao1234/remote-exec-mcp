@@ -308,6 +308,9 @@ fn capabilities(state: &AppState) -> Vec<String> {
         capabilities.push("transcript_sink".to_string());
     }
     capabilities.push("transfer".to_string());
+    if config.enable_transfer_compression {
+        capabilities.push("transfer_zstd".to_string());
+    }
     capabilities
 }
 

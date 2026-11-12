@@ -226,7 +226,8 @@ unsupported format when necessary.
 - Match `exclude` patterns relative to each source root with `/` separators.
 - Choose `symlink_mode` from `preserve`, `follow`, or `skip`.
 - Treat transfer failure as potentially partial and inspect the destination
-  before retrying.
+  before retrying. Error details may include `destination_state` and
+  `committed_paths` when part of the destination was already written.
 
 Prefer this tool over shell redirection, `scp`, or temporary archives for
 cross-endpoint copies.

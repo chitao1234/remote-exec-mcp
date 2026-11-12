@@ -464,6 +464,70 @@ Json encode(TransferCompression value) {
     return "";
 }
 
+bool decode(const Json& value, TransferOverwrite* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferOverwrite must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "fail") {
+        *out = TransferOverwrite::Fail;
+        return true;
+    }
+    if (text == "merge") {
+        *out = TransferOverwrite::Merge;
+        return true;
+    }
+    if (text == "replace") {
+        *out = TransferOverwrite::Replace;
+        return true;
+    }
+    return fail("unknown TransferOverwrite value", error);
+}
+
+Json encode(TransferOverwrite value) {
+    switch (value) {
+    case TransferOverwrite::Fail:
+        return "fail";
+    case TransferOverwrite::Merge:
+        return "merge";
+    case TransferOverwrite::Replace:
+        return "replace";
+    }
+    return "";
+}
+
+bool decode(const Json& value, TransferSymlinkMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferSymlinkMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "preserve") {
+        *out = TransferSymlinkMode::Preserve;
+        return true;
+    }
+    if (text == "follow") {
+        *out = TransferSymlinkMode::Follow;
+        return true;
+    }
+    if (text == "skip") {
+        *out = TransferSymlinkMode::Skip;
+        return true;
+    }
+    return fail("unknown TransferSymlinkMode value", error);
+}
+
+Json encode(TransferSymlinkMode value) {
+    switch (value) {
+    case TransferSymlinkMode::Preserve:
+        return "preserve";
+    case TransferSymlinkMode::Follow:
+        return "follow";
+    case TransferSymlinkMode::Skip:
+        return "skip";
+    }
+    return "";
+}
+
 bool decode(const Json& value, EntryKind* out, std::string* error) {
     if (!value.is_string()) {
         return fail("EntryKind must be a string", error);
@@ -3050,6 +3114,41 @@ bool decode(const Json& value, ExportOpen* out, std::string* error) {
             out->sources.push_back(std::move(element));
         }
     }
+    {
+        const auto it = value.find("symlink_mode");
+        if (it == value.end()) {
+            return fail("ExportOpen.symlink_mode is required", error);
+        }
+        if (!decode(*it, &out->symlink_mode, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("exclude");
+        if (it == value.end()) {
+            return fail("ExportOpen.exclude is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ExportOpen.exclude must be an array", error);
+        }
+        out->exclude.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "ExportOpen.exclude", error)) {
+                return false;
+            }
+            out->exclude.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("ExportOpen.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3060,6 +3159,12 @@ Json encode(const ExportOpen& value) {
     for (const auto& item : value.sources) {
         out["sources"].push_back(item);
     }
+    out["symlink_mode"] = encode(value.symlink_mode);
+    out["exclude"] = Json::array();
+    for (const auto& item : value.exclude) {
+        out["exclude"].push_back(item);
+    }
+    out["compression"] = encode(value.compression);
     return out;
 }
 
@@ -3125,6 +3230,15 @@ bool decode(const Json& value, Roots* out, std::string* error) {
             out->roots.push_back(std::move(element));
         }
     }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("Roots.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3135,6 +3249,7 @@ Json encode(const Roots& value) {
     for (const auto& item : value.roots) {
         out["roots"].push_back(encode(item));
     }
+    out["compression"] = encode(value.compression);
     return out;
 }
 
@@ -3170,6 +3285,24 @@ bool decode(const Json& value, ImportOpen* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("overwrite");
+        if (it == value.end()) {
+            return fail("ImportOpen.overwrite is required", error);
+        }
+        if (!decode(*it, &out->overwrite, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("create_parent");
+        if (it == value.end()) {
+            return fail("ImportOpen.create_parent is required", error);
+        }
+        if (!decode_bool(*it, &out->create_parent, "ImportOpen.create_parent", error)) {
+            return false;
+        }
+    }
+    {
         const auto it = value.find("roots");
         if (it == value.end()) {
             return fail("ImportOpen.roots is required", error);
@@ -3195,6 +3328,15 @@ bool decode(const Json& value, ImportOpen* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("ImportOpen.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3203,11 +3345,14 @@ Json encode(const ImportOpen& value) {
     out["transfer_id"] = value.transfer_id;
     out["destination"] = value.destination;
     out["mode"] = encode(value.mode);
+    out["overwrite"] = encode(value.overwrite);
+    out["create_parent"] = value.create_parent;
     out["roots"] = Json::array();
     for (const auto& item : value.roots) {
         out["roots"].push_back(encode(item));
     }
     out["source_endpoint_id"] = value.source_endpoint_id;
+    out["compression"] = encode(value.compression);
     return out;
 }
 
@@ -3221,6 +3366,20 @@ bool decode(const Json& value, TransferAccept* out, std::string* error) {
             return fail("TransferAccept.destination_mode is required", error);
         }
         if (!decode(*it, &out->destination_mode, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("resolved_destination");
+        if (it == value.end()) {
+            return fail("TransferAccept.resolved_destination is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->resolved_destination,
+                "TransferAccept.resolved_destination",
+                error
+            )) {
             return false;
         }
     }
@@ -3256,6 +3415,7 @@ bool decode(const Json& value, TransferAccept* out, std::string* error) {
 Json encode(const TransferAccept& value) {
     Json out = Json::object();
     out["destination_mode"] = encode(value.destination_mode);
+    out["resolved_destination"] = value.resolved_destination;
     out["root_plan"] = Json::array();
     for (const auto& item : value.root_plan) {
         out["root_plan"].push_back(item);
@@ -3391,6 +3551,38 @@ Json encode(const EntryEnd& value) {
     return out;
 }
 
+bool decode(const Json& value, TransferWarning* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TransferWarning must be an object", error);
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("TransferWarning.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "TransferWarning.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("TransferWarning.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "TransferWarning.message", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const TransferWarning& value) {
+    Json out = Json::object();
+    out["code"] = value.code;
+    out["message"] = value.message;
+    return out;
+}
+
 bool decode(const Json& value, TransferComplete* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TransferComplete must be an object", error);
@@ -3401,6 +3593,24 @@ bool decode(const Json& value, TransferComplete* out, std::string* error) {
             return fail("TransferComplete.entries is required", error);
         }
         if (!decode_u64(*it, &out->entries, "TransferComplete.entries", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("files");
+        if (it == value.end()) {
+            return fail("TransferComplete.files is required", error);
+        }
+        if (!decode_u64(*it, &out->files, "TransferComplete.files", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("directories");
+        if (it == value.end()) {
+            return fail("TransferComplete.directories is required", error);
+        }
+        if (!decode_u64(*it, &out->directories, "TransferComplete.directories", error)) {
             return false;
         }
     }
@@ -3422,14 +3632,59 @@ bool decode(const Json& value, TransferComplete* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("committed_roots");
+        if (it == value.end()) {
+            return fail("TransferComplete.committed_roots is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("TransferComplete.committed_roots must be an array", error);
+        }
+        out->committed_roots.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "TransferComplete.committed_roots", error)) {
+                return false;
+            }
+            out->committed_roots.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("warnings");
+        if (it != value.end()) {
+            if (!(*it).is_array()) {
+                return fail("TransferComplete.warnings must be an array", error);
+            }
+            out->warnings.clear();
+            for (const auto& item : (*it)) {
+                TransferWarning element{};
+                if (!decode(item, &element, error)) {
+                    return false;
+                }
+                out->warnings.push_back(std::move(element));
+            }
+        }
+    }
     return true;
 }
 
 Json encode(const TransferComplete& value) {
     Json out = Json::object();
     out["entries"] = value.entries;
+    out["files"] = value.files;
+    out["directories"] = value.directories;
     out["bytes"] = value.bytes;
     out["destination_state"] = encode(value.destination_state);
+    out["committed_roots"] = Json::array();
+    for (const auto& item : value.committed_roots) {
+        out["committed_roots"].push_back(item);
+    }
+    if (!value.warnings.empty()) {
+        out["warnings"] = Json::array();
+        for (const auto& item : value.warnings) {
+            out["warnings"].push_back(encode(item));
+        }
+    }
     return out;
 }
 

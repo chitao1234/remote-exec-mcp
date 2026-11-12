@@ -1,5 +1,3 @@
-use remote_exec_proto::public::TransferEndpoint;
-
 pub(crate) const TARGET_NAME: &str = "local";
 
 pub(crate) fn is_target_name(name: &str) -> bool {
@@ -25,9 +23,5 @@ impl<'a> BrokerHostOrTarget<'a> {
         } else {
             Self::Target(name)
         }
-    }
-
-    pub(crate) fn from_transfer_endpoint(endpoint: &'a TransferEndpoint) -> Self {
-        Self::from_name(&endpoint.target)
     }
 }

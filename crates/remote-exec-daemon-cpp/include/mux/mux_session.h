@@ -27,6 +27,8 @@ class MuxRpc;
 // carries one request envelope and one response envelope.
 struct ExecAttachState;
 struct TranscriptSinkState;
+struct TransferExportState;
+struct TransferImportState;
 
 class MuxSession : public std::enable_shared_from_this<MuxSession> {
 public:
@@ -105,6 +107,16 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
+    void dispatch_transfer_export(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void dispatch_transfer_import(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void handle_transfer_data(
+        std::uint32_t stream_id,
+        const std::vector<std::uint8_t>& data,
+        bool export_role
+    );
+    void pump_export(std::uint32_t stream_id);
+    void schedule_export(std::uint32_t stream_id);
+    void drop_transfer(std::uint32_t stream_id);
     void send_error(
         std::uint32_t stream_id,
         remote_exec::contract::ErrorKind kind,
@@ -137,5 +149,7 @@ private:
     std::set<std::uint32_t> raw_streams_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
+    std::map<std::uint32_t, std::shared_ptr<TransferExportState>> transfer_exports_;
+    std::map<std::uint32_t, std::shared_ptr<TransferImportState>> transfer_imports_;
     std::shared_ptr<MuxForwardManager> forward_;
 };

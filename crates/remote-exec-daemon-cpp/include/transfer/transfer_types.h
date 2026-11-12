@@ -5,12 +5,6 @@
 #include <string>
 #include <vector>
 
-enum class TransferSourceType {
-    File,
-    Directory,
-    Multiple,
-};
-
 enum class TransferSymlinkMode {
     Preserve,
     Follow,
@@ -26,20 +20,6 @@ enum class TransferOverwrite {
 struct TransferWarning {
     std::string code;
     std::string message;
-};
-
-struct ExportedPayload {
-    TransferSourceType source_type;
-    std::string bytes;
-};
-
-struct ImportSummary {
-    TransferSourceType source_type;
-    std::uint64_t bytes_copied;
-    std::uint64_t files_copied;
-    std::uint64_t directories_copied;
-    bool replaced;
-    std::vector<TransferWarning> warnings;
 };
 
 struct TransferLimitConfig {
@@ -58,8 +38,3 @@ inline TransferLimitConfig default_transfer_limit_config() {
 }
 
 typedef std::function<void(const std::string&)> TransferPathAuthorizer;
-
-struct PathInfo {
-    bool exists;
-    bool is_directory;
-};

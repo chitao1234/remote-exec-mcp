@@ -152,10 +152,6 @@ pub(crate) fn map_local_file_error(err: remote_exec_host::FileError) -> DaemonCl
     map_host_rpc_error(err.into())
 }
 
-pub(crate) fn map_local_transfer_error(err: remote_exec_host::TransferError) -> DaemonClientError {
-    map_host_rpc_error(err.into())
-}
-
 pub(crate) fn map_host_rpc_error(err: remote_exec_host::HostRpcError) -> DaemonClientError {
     DaemonClientError::Rpc { error: err }
 }

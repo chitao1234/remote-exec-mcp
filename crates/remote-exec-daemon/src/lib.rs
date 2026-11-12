@@ -15,7 +15,6 @@ pub(crate) mod server_transport;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod tls;
-pub mod transfer;
 
 use std::future::Future;
 use std::future::pending;

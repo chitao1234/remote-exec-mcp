@@ -11,7 +11,7 @@ use bytes::Bytes;
 use remote_exec_host::transfer::stream::{
     ExportEvent, ImportWriter, TransferContext, prepare_export, prepare_import, stream_export,
 };
-use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
+use remote_exec_mux::{MuxStream, read_frame, write_error, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::{RpcErrorCode, TransferImportResponse};
@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use crate::daemon_link::DaemonLink;
 use crate::local::BrokerHostOrTarget;
 
-use super::plan::TransferPlanRequest;
+use super::TransferPlanRequest;
 
 pub(super) struct StreamTransferOutcome {
     pub(super) source_type: TransferSourceType,
@@ -56,14 +56,11 @@ enum SourceFrame {
     Complete(Vec<WireTransferWarning>),
 }
 
-/// Run the yamux transfer path when every endpoint supports it.
-///
-/// Returns `Ok(None)` when a remote endpoint cannot serve the stream protocol,
-/// so the caller can fall back to the legacy path.
+/// Run the yamux transfer path.
 pub(super) async fn execute_stream_transfer(
     state: &crate::BrokerState,
     request: &TransferPlanRequest,
-) -> anyhow::Result<Option<StreamTransferOutcome>> {
+) -> anyhow::Result<StreamTransferOutcome> {
     let source_target = request
         .sources
         .first()
@@ -89,11 +86,15 @@ pub(super) async fn execute_stream_transfer(
         return Err(invalid_input("source and destination must differ"));
     }
 
-    let Some(source_endpoint) = endpoint(state, source_target).await? else {
-        return Ok(None);
-    };
-    let Some(destination_endpoint) = endpoint(state, destination_target).await? else {
-        return Ok(None);
+    let source_endpoint = endpoint(state, source_target).await?;
+    let destination_endpoint = endpoint(state, destination_target).await?;
+    let compression = if state.enable_transfer_compression
+        && source_endpoint.supports_compression()
+        && destination_endpoint.supports_compression()
+    {
+        TransferCompression::Zstd
+    } else {
+        TransferCompression::None
     };
 
     let export_open = ExportOpen {
@@ -105,7 +106,7 @@ pub(super) async fn execute_stream_transfer(
             .collect(),
         symlink_mode: request.symlink_mode,
         exclude: request.exclude.clone(),
-        compression: TransferCompression::None,
+        compression,
     };
 
     let prepared_source = match &source_endpoint {
@@ -170,20 +171,65 @@ pub(super) async fn execute_stream_transfer(
     };
 
     let mut warnings = Vec::new();
-    while let Some(frame) = source.next().await? {
-        match frame {
-            SourceFrame::RootStart(frame) => sink.begin_root(frame).await?,
-            SourceFrame::EntryStart(frame) => sink.begin_entry(frame).await?,
-            SourceFrame::Data(bytes) => sink.data(bytes).await?,
-            SourceFrame::EntryEnd => sink.end_entry().await?,
-            SourceFrame::Complete(source_warnings) => {
-                warnings = source_warnings;
+    let mut failure = None;
+    loop {
+        match source.next().await {
+            Ok(Some(frame)) => match frame {
+                SourceFrame::RootStart(frame) => {
+                    if let Err(error) = sink.begin_root(frame).await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                SourceFrame::EntryStart(frame) => {
+                    if let Err(error) = sink.begin_entry(frame).await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                SourceFrame::Data(bytes) => {
+                    if let Err(error) = sink.data(bytes).await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                SourceFrame::EntryEnd => {
+                    if let Err(error) = sink.end_entry().await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                SourceFrame::Complete(source_warnings) => {
+                    warnings = source_warnings;
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(error) => {
+                failure = Some(error);
                 break;
             }
         }
     }
 
-    let complete = sink.finish().await?;
+    if let Some(error) = failure {
+        let partial = sink.abort().await.ok();
+        return Err(partial_error(error, partial));
+    }
+
+    let complete = match sink.finish().await {
+        Ok(complete) if complete.destination_state != DestinationState::Partial => complete,
+        Ok(complete) => {
+            return Err(partial_error(
+                anyhow::anyhow!("transfer destination reported a partial result"),
+                Some(complete),
+            ));
+        }
+        Err(error) => {
+            let partial = sink.abort().await.ok();
+            return Err(partial_error(error, partial));
+        }
+    };
     let source_type = source_type(&request.sources, &roots.roots);
     let summary = TransferImportResponse {
         source_type,
@@ -205,11 +251,11 @@ pub(super) async fn execute_stream_transfer(
         target: request.requested_destination.target.clone(),
         path: accept.resolved_destination,
     };
-    Ok(Some(StreamTransferOutcome {
+    Ok(StreamTransferOutcome {
         source_type,
         summary,
         resolved_destination,
-    }))
+    })
 }
 
 enum OpenedSource {
@@ -221,6 +267,15 @@ enum OpenedSource {
         prepared: Box<remote_exec_host::transfer::stream::PreparedExport>,
         roots: Roots,
     },
+}
+
+impl Endpoint {
+    fn supports_compression(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Remote(link) => link.supports_transfer_compression(),
+        }
+    }
 }
 
 impl OpenedSource {
@@ -324,9 +379,31 @@ impl DestinationSink {
         Ok(())
     }
 
-    async fn finish(self) -> anyhow::Result<TransferComplete> {
+    async fn abort(&mut self) -> anyhow::Result<TransferComplete> {
         match self {
-            Self::Remote(mut stream) => {
+            Self::Remote(stream) => {
+                let error = remote_exec_proto::error::Error::new(
+                    RpcErrorCode::TransferFailed,
+                    "transfer aborted by the broker",
+                );
+                write_error(stream, &error).await?;
+                let (kind, body) = read_frame(stream).await?;
+                match kind {
+                    MessageKind::TransferComplete => Ok(serde_json::from_slice(&body)?),
+                    MessageKind::Error => Err(decode_wire_error(&body)),
+                    other => Err(anyhow::anyhow!(
+                        "unexpected transfer destination frame {}",
+                        other.name()
+                    )),
+                }
+            }
+            Self::Local(writer) => Ok(writer.abort().await?),
+        }
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<TransferComplete> {
+        match self {
+            Self::Remote(stream) => {
                 let marker = TransferComplete {
                     entries: 0,
                     files: 0,
@@ -336,8 +413,8 @@ impl DestinationSink {
                     committed_roots: Vec::new(),
                     warnings: Vec::new(),
                 };
-                write_json(&mut stream, MessageKind::TransferComplete, &marker).await?;
-                let (kind, body) = read_frame(&mut stream).await?;
+                write_json(stream, MessageKind::TransferComplete, &marker).await?;
+                let (kind, body) = read_frame(stream).await?;
                 match kind {
                     MessageKind::TransferComplete => Ok(serde_json::from_slice(&body)?),
                     MessageKind::Error => Err(decode_wire_error(&body)),
@@ -352,17 +429,54 @@ impl DestinationSink {
     }
 }
 
-async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Option<Endpoint>> {
+fn partial_error(error: anyhow::Error, partial: Option<TransferComplete>) -> anyhow::Error {
+    let mut domain = match error.downcast::<remote_exec_proto::error::Error>() {
+        Ok(domain) => domain,
+        Err(error) => {
+            remote_exec_proto::error::Error::new(RpcErrorCode::TransferFailed, format!("{error:#}"))
+        }
+    };
+    if let Some(complete) = partial {
+        domain.details = serde_json::json!({
+            "destination_state": destination_state_name(complete.destination_state),
+            "committed_paths": complete.committed_roots,
+            "bytes_copied": complete.bytes,
+            "files_copied": complete.files,
+            "directories_copied": complete.directories,
+        });
+    }
+    domain.into()
+}
+
+fn destination_state_name(state: DestinationState) -> &'static str {
+    match state {
+        DestinationState::Created => "created",
+        DestinationState::Merged => "merged",
+        DestinationState::Replaced => "replaced",
+        DestinationState::Partial => "partial",
+    }
+}
+
+async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
     match BrokerHostOrTarget::from_name(target) {
-        BrokerHostOrTarget::BrokerHost if !state.local_is_remote() => Ok(Some(Endpoint::Local)),
+        BrokerHostOrTarget::BrokerHost if !state.local_is_remote() => Ok(Endpoint::Local),
         BrokerHostOrTarget::BrokerHost | BrokerHostOrTarget::Target(_) => {
             let handle = state.transfer_remote_target(target).await?;
-            match handle.daemon_link() {
-                Some(link) if link.supports_transfer() => Ok(Some(Endpoint::Remote(link))),
-                _ => Ok(None),
+            let Some(link) = handle.daemon_link() else {
+                return Err(unsupported(
+                    "target does not expose a mux connection for transfer",
+                ));
+            };
+            if !link.supports_transfer() {
+                return Err(unsupported("target does not support streamed transfer"));
             }
+            Ok(Endpoint::Remote(link))
         }
     }
+}
+
+fn unsupported(message: &str) -> anyhow::Error {
+    remote_exec_proto::error::Error::new(RpcErrorCode::UnknownEndpoint, message).into()
 }
 
 fn local_context(state: &crate::BrokerState) -> TransferContext {
