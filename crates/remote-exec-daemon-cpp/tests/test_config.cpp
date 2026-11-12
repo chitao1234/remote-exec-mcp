@@ -505,5 +505,22 @@ int main() {
     );
     TEST_ASSERT(config_rejected(zero_tls_timeout_path));
 
+    const fs::path zero_replay_window_path = root / "zero-replay-window.ini";
+    write_text(
+        zero_replay_window_path,
+        minimal_config_text(default_workdir) + "exec_replay_window_bytes = 0\n"
+    );
+    TEST_ASSERT(config_rejected(zero_replay_window_path));
+
+    const fs::path oversubscribed_replay_path = root / "oversubscribed-replay.ini";
+    write_text(
+        oversubscribed_replay_path,
+        minimal_config_text(default_workdir)
+            + "max_open_sessions = 2\n"
+              "exec_replay_window_bytes = 1024\n"
+              "exec_replay_total_bytes = 1024\n"
+    );
+    TEST_ASSERT(config_rejected(oversubscribed_replay_path));
+
     return 0;
 }

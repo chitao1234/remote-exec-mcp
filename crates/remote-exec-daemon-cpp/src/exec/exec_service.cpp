@@ -167,9 +167,9 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 struct ExecSession {
     ExecSession()
         : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false), output(),
-          output_finished(false), poll_offset(0U), exited(false), exit_code(0), exited_at_ms(0U),
-          eof(false), descendant_cleanup_requested(false), completed(false), retired(false),
-          stdin_open(false), poll_active(false) {}
+          output_finished(false), poll_offset(0U), exited(false), exit_code(0), exit_signal(0),
+          exited_at_ms(0U), eof(false), descendant_cleanup_requested(false), completed(false),
+          retired(false), stdin_open(false), poll_active(false) {}
 
     std::string id;
     std::unique_ptr<ProcessSession> process;
@@ -177,12 +177,13 @@ struct ExecSession {
     std::atomic<std::uint64_t> last_touched;
     int output_fd;
     bool output_registered;
-    std::shared_ptr<ExecOutputStore> output;
+    std::shared_ptr<ExecReplayLog> output;
     bool output_finished;
     std::uint64_t poll_offset;
     std::string decode_carry;
     std::atomic<bool> exited;
     int exit_code;
+    int exit_signal;
     std::uint64_t exited_at_ms;
     bool eof;
     bool descendant_cleanup_requested;
@@ -249,13 +250,14 @@ ExecService::ExecService(
     bool allow_exec,
     EventLoop* session_loop,
     BlockingPool* pool,
-    std::size_t exec_replay_window_bytes
+    const ExecReplayConfig& exec_replay,
+    const std::string& replay_daemon_id
 )
     : request_(request_context), target_(target), daemon_instance_id_(daemon_instance_id),
       yield_time_(yield_time), stdin_write_timeout_ms_(stdin_write_timeout_ms),
-      max_open_sessions_(max_open_sessions), exec_replay_window_bytes_(exec_replay_window_bytes),
-      allow_exec_(allow_exec), session_loop_(session_loop), pool_(pool), pending_starts_(0UL),
-      next_waiter_id_(1U), cancelled_(false) {
+      max_open_sessions_(max_open_sessions), allow_exec_(allow_exec), session_loop_(session_loop),
+      pool_(pool), replay_root_(exec_replay, replay_daemon_id, daemon_instance_id),
+      pending_starts_(0UL), next_waiter_id_(1U), cancelled_(false) {
 }
 
 ExecService::~ExecService() {
@@ -266,12 +268,12 @@ bool ExecService::supports_pty() const {
     return process_session_supports_pty();
 }
 
-std::shared_ptr<ExecOutputStore> ExecService::find_output(const std::string& id) const {
+std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) const {
     BasicLockGuard lock(mutex_);
     const std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
         sessions_.find(id);
     if (it == sessions_.end()) {
-        return std::shared_ptr<ExecOutputStore>();
+        return std::shared_ptr<ExecReplayLog>();
     }
     return it->second->output;
 }
@@ -291,6 +293,9 @@ void ExecService::retire_finished(const std::string& id) {
         sessions_.erase(it);
     }
     session->retired.store(true);
+    if (session->output) {
+        session->output->mark_discard();
+    }
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
@@ -380,7 +385,7 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
         spec.tty_requested,
         stdin_write_timeout_ms_
     );
-    session->output = std::make_shared<ExecOutputStore>(exec_replay_window_bytes_);
+    session->output = replay_root_.open(session->id);
     session->started_at_ms = platform::monotonic_ms();
     session->output_fd = session->process->output_fd();
     session->stdin_open = spec.tty_requested;
@@ -622,7 +627,7 @@ void ExecService::sync_waiter_output(const std::shared_ptr<ExecWaiter>& waiter) 
         if (remaining < 4U) {
             remaining = 4U;
         }
-        const ExecOutputStore::ReadResult chunk =
+        const ExecReplayLog::ReadResult chunk =
             session->output->read(waiter->from_offset, remaining);
         if (chunk.bytes.empty()) {
             break;
@@ -674,8 +679,10 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
     const std::uint64_t now = platform::monotonic_ms();
     if (!session->exited.load()) {
         int exit_code = 0;
-        if (session->process->has_exited(&exit_code)) {
+        int exit_signal = 0;
+        if (session->process->has_exited(&exit_code, &exit_signal)) {
             session->exit_code = exit_code;
+            session->exit_signal = exit_signal;
             session->exited_at_ms = now;
             session->exited.store(true);
         }
@@ -722,7 +729,8 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
     }
 
     if (session->completed.load() && !session->output_finished && session->output) {
-        session->output->finish(session->exit_code, false, now - session->started_at_ms);
+        session->output
+            ->finish(session->exit_code, session->exit_signal, now - session->started_at_ms);
         session->output_finished = true;
     }
     if (session->completed.load() || session->retired.load()) {
@@ -807,8 +815,14 @@ void ExecService::remove_session(const std::shared_ptr<ExecSession>& session) {
         return;
     }
     if (session->output && !session->output->finished()) {
-        session->output
-            ->finish(session->exit_code, false, platform::monotonic_ms() - session->started_at_ms);
+        session->output->finish(
+            session->exit_code,
+            session->exit_signal,
+            platform::monotonic_ms() - session->started_at_ms
+        );
+    }
+    if (session->output) {
+        session->output->mark_discard();
     }
     detach_output(session);
     session->retired.store(true);
@@ -828,6 +842,9 @@ void ExecService::remove_session(const std::shared_ptr<ExecSession>& session) {
 
 void ExecService::retire_session(const std::shared_ptr<ExecSession>& session) {
     session->retired.store(true);
+    if (session->output) {
+        session->output->mark_discard();
+    }
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
@@ -879,6 +896,7 @@ void ExecService::cancel_all() {
         sessions[i]->completed.store(true);
         if (sessions[i]->output) {
             sessions[i]->output->clear_retention_floor();
+            sessions[i]->output->mark_discard();
         }
         release_poll_slot(sessions[i]);
         detach_output(sessions[i]);

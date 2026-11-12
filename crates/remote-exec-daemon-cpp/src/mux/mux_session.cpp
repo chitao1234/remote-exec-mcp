@@ -24,7 +24,7 @@ struct ExecAttachState {
 
     std::uint32_t stream_id;
     std::string daemon_session_id;
-    std::shared_ptr<ExecOutputStore> output;
+    std::shared_ptr<ExecReplayLog> output;
     std::uint64_t next_offset;
     std::uint64_t seq;
     EventLoop::TimerId timer;
@@ -954,7 +954,7 @@ void MuxSession::dispatch_exec_attach(
         return;
     }
 
-    std::shared_ptr<ExecOutputStore> output = options_.exec->find_output(attach.daemon_session_id);
+    std::shared_ptr<ExecReplayLog> output = options_.exec->find_output(attach.daemon_session_id);
     if (!output) {
         send_error(
             stream_id,
@@ -976,7 +976,7 @@ void MuxSession::dispatch_exec_attach(
     streams_.erase(stream_id);
     exec_attaches_[stream_id] = state;
 
-    const ExecOutputStore::Snapshot snapshot = output->snapshot();
+    const ExecReplayLog::Snapshot snapshot = output->snapshot();
     remote_exec::wire::ReplayInfo replay;
     replay.earliest_offset = snapshot.earliest_offset;
     replay.total_bytes = snapshot.total_bytes;
@@ -1020,7 +1020,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
     }
     const std::shared_ptr<ExecAttachState> state = it->second;
     state->timer_armed = false;
-    const ExecOutputStore::Snapshot snapshot = state->output->snapshot();
+    const ExecReplayLog::Snapshot snapshot = state->output->snapshot();
 
     if (state->next_offset < snapshot.earliest_offset) {
         remote_exec::wire::GapInfo gap;
@@ -1037,8 +1037,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
     }
 
     if (state->next_offset < snapshot.total_bytes) {
-        const ExecOutputStore::ReadResult read =
-            state->output->read(state->next_offset, 64U * 1024U);
+        const ExecReplayLog::ReadResult read = state->output->read(state->next_offset, 64U * 1024U);
         if (!read.bytes.empty()) {
             remote_exec::wire::ExecOutputChunk chunk;
             chunk.seq = state->seq++;
@@ -1122,7 +1121,7 @@ void MuxSession::handle_exec_attach_data(
             const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
             std::string decode_error;
             if (!parsed.is_discarded() && remote_exec::wire::decode(parsed, &ack, &decode_error)) {
-                state->output->trim_to(ack.through_offset);
+                state->output->trim_to(ack.through_offset, false);
             }
         }
     }

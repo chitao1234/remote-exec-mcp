@@ -10,7 +10,7 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
-#include "exec/exec_output_store.h"
+#include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
@@ -53,7 +53,8 @@ public:
         bool allow_exec,
         EventLoop* session_loop,
         BlockingPool* pool,
-        std::size_t exec_replay_window_bytes = 16U * 1024U * 1024U
+        const ExecReplayConfig& exec_replay,
+        const std::string& replay_daemon_id
     );
     ~ExecService();
 
@@ -67,7 +68,7 @@ public:
 
     // Pushed-output access used by mux attach streams. Both are safe to call
     // from a connection loop.
-    std::shared_ptr<ExecOutputStore> find_output(const std::string& id) const;
+    std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
     void retire_finished(const std::string& id);
 
     ExecService(const ExecService&) = delete;
@@ -125,10 +126,10 @@ private:
     YieldTimeConfig yield_time_;
     unsigned long stdin_write_timeout_ms_;
     unsigned long max_open_sessions_;
-    std::size_t exec_replay_window_bytes_;
     bool allow_exec_;
     EventLoop* session_loop_;
     BlockingPool* pool_;
+    ExecReplayRoot replay_root_;
 
     mutable BasicMutex mutex_;
     std::map<std::string, std::shared_ptr<ExecSession>> sessions_;

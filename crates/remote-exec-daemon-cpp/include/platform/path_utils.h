@@ -65,6 +65,7 @@ bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
 bool file_identity(const std::string& path, FileIdentity* identity);
 bool remove_path(const std::string& path);
 bool remove_directory(const std::string& path);
+bool remove_tree(const std::string& path);
 bool rename_path(const std::string& source, const std::string& destination);
 bool set_path_mode(const std::string& path, unsigned int mode);
 bool add_executable_bits(FILE* file);

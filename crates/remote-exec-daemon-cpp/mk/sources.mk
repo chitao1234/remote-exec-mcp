@@ -178,7 +178,9 @@ WIN32_ERROR_SRCS = $(SOURCE_PREFIX)src/platform/win32_error.cpp
 
 OUTPUT_RENDERER_SRCS = $(SOURCE_PREFIX)src/exec/output_renderer.cpp
 
-EXEC_OUTPUT_STORE_SRCS = $(SOURCE_PREFIX)src/exec/exec_output_store.cpp
+EXEC_REPLAY_SRCS = \
+	$(SOURCE_PREFIX)src/exec/exec_replay_log.cpp \
+	$(SOURCE_PREFIX)src/exec/exec_replay_root.cpp
 
 TRANSCRIPT_STORE_SRCS = $(SOURCE_PREFIX)src/exec/transcript_store.cpp
 
@@ -206,7 +208,7 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
 	$(SOURCE_PREFIX)src/core/json_value.cpp \
 	$(SOURCE_PREFIX)src/exec/bounded_transcript.cpp \
-	$(EXEC_OUTPUT_STORE_SRCS) \
+	$(EXEC_REPLAY_SRCS) \
 	$(TRANSCRIPT_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
 	$(SOURCE_PREFIX)src/exec/control_sequence_filter.cpp \
@@ -343,14 +345,25 @@ HOST_SANDBOX_SRCS = \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
 
-HOST_EXEC_OUTPUT_SRCS = \
-	$(SOURCE_PREFIX)tests/test_exec_output_store.cpp \
-	$(EXEC_OUTPUT_STORE_SRCS) \
+HOST_EXEC_REPLAY_SRCS = \
+	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
+	$(EXEC_REPLAY_SRCS) \
+	$(PATH_UTILS_SRCS) \
+	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
+	$(TEXT_UTILS_SRCS) \
+	$(TEXT_ENCODING_ACTIVE_SRCS) \
+	$(LOGGING_SRCS) \
 	$(BASIC_MUTEX_POSIX_SRCS)
 
-WINDOWS_EXEC_OUTPUT_TEST_SRCS = \
-	$(SOURCE_PREFIX)tests/test_exec_output_store.cpp \
-	$(EXEC_OUTPUT_STORE_SRCS) \
+WINDOWS_EXEC_REPLAY_TEST_SRCS = \
+	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
+	$(EXEC_REPLAY_SRCS) \
+	$(PATH_UTILS_SRCS) \
+	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
+	$(TEXT_UTILS_SRCS) \
+	$(TEXT_ENCODING_ACTIVE_SRCS) \
+	$(LOGGING_SRCS) \
+	$(WIN32_ERROR_SRCS) \
 	$(BASIC_MUTEX_WINDOWS_SRCS)
 
 HOST_REACTOR_CORE_SRCS = \

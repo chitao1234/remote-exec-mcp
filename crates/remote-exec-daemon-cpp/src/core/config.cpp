@@ -17,6 +17,44 @@
 
 typedef std::map<std::string, std::string> ConfigValues;
 
+ExecReplayConfig default_exec_replay_config() {
+    ExecReplayConfig config;
+    std::string root;
+#ifdef _WIN32
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (local == nullptr) {
+        local = std::getenv("APPDATA");
+    }
+    if (local != nullptr && local[0] != '\0') {
+        root = path_utils::join_path(local, "remote-exec");
+    } else {
+        const char* temp = std::getenv("TEMP");
+        if (temp == nullptr) {
+            temp = std::getenv("TMP");
+        }
+        root = temp != nullptr && temp[0] != '\0' ? temp : ".";
+    }
+#else
+    const char* state = std::getenv("XDG_STATE_HOME");
+    if (state != nullptr && state[0] != '\0') {
+        root = path_utils::join_path(state, "remote-exec");
+    } else {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && home[0] != '\0') {
+            root = path_utils::join_path(home, ".local/state/remote-exec");
+        } else {
+            const char* temp = std::getenv("TMPDIR");
+            root = path_utils::join_path(
+                temp != nullptr && temp[0] != '\0' ? temp : "/tmp",
+                "remote-exec"
+            );
+        }
+    }
+#endif
+    config.dir = path_utils::join_path(root, "exec-replay");
+    return config;
+}
+
 static std::string unquote(const std::string& raw) {
     if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
         return raw.substr(1, raw.size() - 2);
@@ -476,8 +514,25 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.max_open_sessions == 0) {
         throw std::runtime_error("max_open_sessions must be greater than zero");
     }
-    if (config.exec_replay_window_bytes == 0UL) {
+    if (config.exec_replay.dir.empty()) {
+        throw std::runtime_error("exec_replay_dir must not be empty");
+    }
+    if (config.exec_replay.window_bytes == 0UL) {
         throw std::runtime_error("exec_replay_window_bytes must be greater than zero");
+    }
+    if (config.exec_replay.window_bytes > static_cast<unsigned long>(LONG_MAX)) {
+        throw std::runtime_error("exec_replay_window_bytes is too large for file offsets");
+    }
+    if (config.exec_replay.total_bytes == 0UL) {
+        throw std::runtime_error("exec_replay_total_bytes must be greater than zero");
+    }
+    if (static_cast<std::uint64_t>(config.exec_replay.window_bytes)
+            * static_cast<std::uint64_t>(config.max_open_sessions)
+        > static_cast<std::uint64_t>(config.exec_replay.total_bytes)) {
+        throw std::runtime_error(
+            "exec_replay_window_bytes * max_open_sessions must not exceed "
+            "exec_replay_total_bytes"
+        );
     }
     if (!config.exec_output_dir.empty()) {
         if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
@@ -612,10 +667,18 @@ DaemonConfig load_config(const std::string& path) {
     config.transfer_limits = read_transfer_limits(values);
     config.max_open_sessions =
         read_optional_unsigned_long(values, "max_open_sessions", DEFAULT_MAX_OPEN_SESSIONS);
-    config.exec_replay_window_bytes = read_optional_unsigned_long(
+    config.exec_replay = default_exec_replay_config();
+    config.exec_replay.dir =
+        read_optional_string(values, "exec_replay_dir", config.exec_replay.dir);
+    config.exec_replay.window_bytes = read_optional_unsigned_long(
         values,
         "exec_replay_window_bytes",
         DEFAULT_EXEC_REPLAY_WINDOW_BYTES
+    );
+    config.exec_replay.total_bytes = read_optional_unsigned_long(
+        values,
+        "exec_replay_total_bytes",
+        DEFAULT_EXEC_REPLAY_TOTAL_BYTES
     );
     config.exec_output_dir = read_optional_string(values, "exec_output_dir", "");
     config.exec_output_per_session_bytes = read_optional_unsigned_long(

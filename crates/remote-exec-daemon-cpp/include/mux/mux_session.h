@@ -11,7 +11,7 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
-#include "exec/exec_output_store.h"
+#include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
 #include "runtime/app_state.h"

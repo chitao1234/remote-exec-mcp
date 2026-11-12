@@ -316,7 +316,7 @@ MSVC_REACTOR_CORE_TEST_SRCS=$(WINDOWS_REACTOR_CORE_TEST_SRCS) $(MSVC_WINPTY_LIB_
 MSVC_YAMUX_TEST_SRCS=$(HOST_MUX_SRCS)
 MSVC_CANONICAL_TEXT_TEST_SRCS=$(HOST_CANONICAL_TEXT_SRCS)
 MSVC_CONTROL_SEQUENCE_FILTER_TEST_SRCS=$(HOST_CONTROL_SEQUENCE_FILTER_SRCS)
-MSVC_EXEC_OUTPUT_TEST_SRCS=$(WINDOWS_EXEC_OUTPUT_TEST_SRCS)
+MSVC_EXEC_REPLAY_TEST_SRCS=$(WINDOWS_EXEC_REPLAY_TEST_SRCS)
 MSVC_WINPTY_AGENT_LEGACY_OUTPUTS= \
     "$(DAEMON_CPP_DIR)\Agent.obj" \
     "$(DAEMON_CPP_DIR)\AgentCreateDesktop.obj" \
@@ -406,7 +406,7 @@ MSVC_REACTOR_CORE_TEST=$(MSVC_SELECTED_BIN_DIR)\test_reactor_core-$(MSVC_SELECTE
 MSVC_YAMUX_TEST=$(MSVC_SELECTED_BIN_DIR)\test_yamux-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_CANONICAL_TEXT_TEST=$(MSVC_SELECTED_BIN_DIR)\test_canonical_text-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_CONTROL_SEQUENCE_FILTER_TEST=$(MSVC_SELECTED_BIN_DIR)\test_control_sequence_filter-$(MSVC_SELECTED_BINARY_TAG).exe
-MSVC_EXEC_OUTPUT_TEST=$(MSVC_SELECTED_BIN_DIR)\test_exec_output_store-$(MSVC_SELECTED_BINARY_TAG).exe
+MSVC_EXEC_REPLAY_TEST=$(MSVC_SELECTED_BIN_DIR)\test_exec_replay_log-$(MSVC_SELECTED_BINARY_TAG).exe
 MSVC_TEST_BINS= \
     $(MSVC_BASIC_MUTEX_TEST) \
     $(MSVC_CONSOLE_OUTPUT_TEST) \
@@ -420,7 +420,7 @@ MSVC_TEST_BINS= \
     $(MSVC_YAMUX_TEST) \
     $(MSVC_CANONICAL_TEXT_TEST) \
     $(MSVC_CONTROL_SEQUENCE_FILTER_TEST) \
-    $(MSVC_EXEC_OUTPUT_TEST)
+    $(MSVC_EXEC_REPLAY_TEST)
 !IF "$(TEST_BUNDLE_DIR)" != ""
 MSVC_TEST_BUNDLE_DIR=$(TEST_BUNDLE_DIR)
 !ELSE
@@ -448,7 +448,7 @@ MSVC_TEST_PHONY_TARGETS= \
     test-msvc-yamux \
     test-msvc-canonical-text \
     test-msvc-control-sequence-filter \
-    test-msvc-exec-output
+    test-msvc-exec-replay
 
 all: all-msvc-native
 
@@ -474,7 +474,7 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@copy /Y "$(MSVC_YAMUX_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_yamux.exe" >nul
 	@copy /Y "$(MSVC_CANONICAL_TEXT_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_canonical_text.exe" >nul
 	@copy /Y "$(MSVC_CONTROL_SEQUENCE_FILTER_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_control_sequence_filter.exe" >nul
-	@copy /Y "$(MSVC_EXEC_OUTPUT_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_exec_output_store.exe" >nul
+	@copy /Y "$(MSVC_EXEC_REPLAY_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_exec_replay_log.exe" >nul
 	@copy /Y "$(DAEMON_CPP_DIR)\config\daemon-cpp.example.ini" "$(MSVC_TEST_BUNDLE_DIR)\config\" >nul
 	@xcopy /E /I /Y "$(DAEMON_CPP_DIR)\tests\fixtures" "$(MSVC_TEST_BUNDLE_DIR)\tests\fixtures" >nul
 	@xcopy /E /I /Y "$(DAEMON_CPP_DIR)\..\..\tests\contracts" "$(MSVC_TEST_BUNDLE_DIR)\tests\contracts" >nul
@@ -490,7 +490,7 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@echo mux test_yamux.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo canonical-text test_canonical_text.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo control-sequence-filter test_control_sequence_filter.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
-	@echo exec-output test_exec_output_store.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
+	@echo exec-replay test_exec_replay_log.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo C++ MSVC test bundle: $(MSVC_TEST_BUNDLE_DIR)
 
 test-msvc: $(MSVC_TEST_PHONY_TARGETS)
@@ -531,7 +531,7 @@ test-msvc-canonical-text: $(MSVC_CANONICAL_TEXT_TEST)
 test-msvc-control-sequence-filter: $(MSVC_CONTROL_SEQUENCE_FILTER_TEST)
 	$(MSVC_RUN_TEST)
 
-test-msvc-exec-output: $(MSVC_EXEC_OUTPUT_TEST)
+test-msvc-exec-replay: $(MSVC_EXEC_REPLAY_TEST)
 	$(MSVC_RUN_TEST)
 
 check-msvc: $(MSVC_SELECTED_WINPTY_AGENT) all-msvc test-msvc test-bundle-msvc
@@ -618,8 +618,8 @@ test-msvc-native-canonical-text:
 test-msvc-native-control-sequence-filter:
 	@$(MSVC_REENTER_NATIVE) test-msvc-control-sequence-filter
 
-test-msvc-native-exec-output:
-	@$(MSVC_REENTER_NATIVE) test-msvc-exec-output
+test-msvc-native-exec-replay:
+	@$(MSVC_REENTER_NATIVE) test-msvc-exec-replay
 
 test-msvc-xp-basic-mutex:
 	@$(MSVC_REENTER_XP) test-msvc-basic-mutex
@@ -657,8 +657,8 @@ test-msvc-xp-canonical-text:
 test-msvc-xp-control-sequence-filter:
 	@$(MSVC_REENTER_XP) test-msvc-control-sequence-filter
 
-test-msvc-xp-exec-output:
-	@$(MSVC_REENTER_XP) test-msvc-exec-output
+test-msvc-xp-exec-replay:
+	@$(MSVC_REENTER_XP) test-msvc-exec-replay
 
 $(MSVC_SELECTED_TARGET) $(MSVC_TEST_BINS): $(MSVC_BUILD_VERSION_HEADER)
 
@@ -746,10 +746,10 @@ $(MSVC_CONTROL_SEQUENCE_FILTER_TEST): $(MSVC_CONTROL_SEQUENCE_FILTER_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
 	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_CONTROL_SEQUENCE_FILTER_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
 
-$(MSVC_EXEC_OUTPUT_TEST): $(MSVC_EXEC_OUTPUT_TEST_SRCS)
+$(MSVC_EXEC_REPLAY_TEST): $(MSVC_EXEC_REPLAY_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
 	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
-	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_EXEC_OUTPUT_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
+	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_EXEC_REPLAY_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
 
 clean:
 	@if exist "$(BUILD_DIR)" rmdir /S /Q "$(BUILD_DIR)"
@@ -784,7 +784,7 @@ clean:
     test-msvc-native-yamux \
     test-msvc-native-canonical-text \
     test-msvc-native-control-sequence-filter \
-    test-msvc-native-exec-output \
+    test-msvc-native-exec-replay \
     test-msvc-xp \
     test-msvc-xp-x64 \
     test-msvc-xp-basic-mutex \
@@ -799,7 +799,7 @@ clean:
     test-msvc-xp-yamux \
     test-msvc-xp-canonical-text \
     test-msvc-xp-control-sequence-filter \
-    test-msvc-xp-exec-output \
+    test-msvc-xp-exec-replay \
     check-msvc \
     check-msvc-native \
     check-msvc-xp \

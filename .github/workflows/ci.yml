@@ -144,7 +144,7 @@ jobs:
           rust_status=0
 
           set +e
-          make -k -C crates/remote-exec-daemon-cpp all-posix TLS=openssl
+          make -k -C crates/remote-exec-daemon-cpp all-posix test-host-mux-connection TLS=openssl
           cpp_status=$?
 
           cargo test --workspace --locked --no-fail-fast

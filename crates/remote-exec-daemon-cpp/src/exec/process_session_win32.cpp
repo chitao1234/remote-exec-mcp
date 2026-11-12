@@ -519,7 +519,8 @@ public:
         return output;
     }
 
-    bool has_exited(int* exit_code) override {
+    bool has_exited(int* exit_code, int* signal) override {
+        *signal = 0;
         return process_has_exited(process_handle_, exit_code);
     }
 
@@ -909,7 +910,8 @@ public:
         return output_filter_.filter_chunk(decoded) + output_filter_.drain_pending();
     }
 
-    bool has_exited(int* exit_code) override {
+    bool has_exited(int* exit_code, int* signal) override {
+        *signal = 0;
         return process_has_exited(process_handle_, exit_code);
     }
 

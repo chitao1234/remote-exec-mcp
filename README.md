@@ -179,9 +179,9 @@ Common rules:
   broker host when `local` is embedded and on the relayed target when `local`
   names one, so `output_path` always names the filesystem the agent shares.
 - Execution hosts keep a bounded per-session output replay window
-  (`[exec_replay]` for Rust, `exec_replay_window_bytes` for C++; default 16 MiB
-  per session and 1 GiB total) so output produced while no client is attached
-  is not lost. The window is trimmed from
+  (`[exec_replay]` for Rust; `exec_replay_dir`, `exec_replay_window_bytes`, and
+  `exec_replay_total_bytes` for C++; default 16 MiB per session and 1 GiB total)
+  so output produced while no client is attached is not lost. The window is trimmed from
   the oldest bytes and is not durable across a daemon restart. On a host that
   shares a replay directory, each daemon needs a unique `daemon_id`.
 

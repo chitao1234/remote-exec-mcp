@@ -311,11 +311,13 @@ void exec_shell_child(
     _exit(127);
 }
 
-void record_exit_status(int status, int* exit_code) {
+void record_exit_status(int status, int* exit_code, int* signal) {
+    *signal = 0;
     if (WIFEXITED(status)) {
         *exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
-        *exit_code = 128 + WTERMSIG(status);
+        *signal = WTERMSIG(status);
+        *exit_code = 128 + *signal;
     } else {
         *exit_code = 1;
     }
@@ -325,7 +327,7 @@ class PosixProcessSession : public ProcessSession {
 public:
     PosixProcessSession(pid_t pid, bool tty, UniqueFd input_write, UniqueFd output_read)
         : pid_(pid), tty_(tty), input_write_(std::move(input_write)),
-          output_read_(std::move(output_read)), reaped_(false), exit_code_(0) {
+          output_read_(std::move(output_read)), reaped_(false), exit_code_(0), signal_(0) {
         register_posix_child(pid_);
     }
 
@@ -484,10 +486,10 @@ public:
         return output;
     }
 
-    bool has_exited(int* exit_code) override {
+    bool has_exited(int* exit_code, int* signal) override {
         maybe_apply_test_exit_poll_delay();
         BasicLockGuard lock(exit_status_mutex_);
-        return poll_exit_locked(exit_code);
+        return poll_exit_locked(exit_code, signal);
     }
 
     void terminate() override {
@@ -498,7 +500,7 @@ public:
         kill_process_group(pid_);
         int status = 0;
         if (wait_posix_child_exit(pid_, &status)) {
-            record_exit_status(status, &exit_code_);
+            record_exit_status(status, &exit_code_, &signal_);
             reaped_ = true;
         }
         return;
@@ -544,24 +546,27 @@ private:
     bool output_may_resume() {
         BasicLockGuard lock(exit_status_mutex_);
         int ignored_exit_code = 0;
-        return !poll_exit_locked(&ignored_exit_code);
+        int ignored_signal = 0;
+        return !poll_exit_locked(&ignored_exit_code, &ignored_signal);
     }
 
-    bool poll_exit_locked(int* exit_code) {
+    bool poll_exit_locked(int* exit_code, int* signal) {
         // Consuming wait status and publishing the cache must be one operation.
         // A competing PTY reader must not replace a real status with ECHILD's
         // fallback after another observer has already reaped this process.
         if (reaped_) {
             *exit_code = exit_code_;
+            *signal = signal_;
             return true;
         }
         int status = 0;
         if (!poll_posix_child_exit(pid_, &status)) {
             return false;
         }
-        record_exit_status(status, &exit_code_);
+        record_exit_status(status, &exit_code_, &signal_);
         reaped_ = true;
         *exit_code = exit_code_;
+        *signal = signal_;
         return true;
     }
 
@@ -575,6 +580,7 @@ private:
     std::string pending_terminal_response_;
     bool reaped_;
     int exit_code_;
+    int signal_;
 };
 
 } // namespace

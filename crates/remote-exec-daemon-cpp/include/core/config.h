@@ -33,6 +33,7 @@ constexpr std::size_t DEFAULT_MAX_REQUEST_HEADER_BYTES = 64UL * 1024UL;
 constexpr std::size_t DEFAULT_MAX_REQUEST_BODY_BYTES = 512UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_MAX_OPEN_SESSIONS = 64UL;
 constexpr unsigned long DEFAULT_EXEC_REPLAY_WINDOW_BYTES = 16UL * 1024UL * 1024UL;
+constexpr unsigned long DEFAULT_EXEC_REPLAY_TOTAL_BYTES = 1024UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES = 16UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_MAX_ENTRIES = 64UL;
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_TOTAL_BYTES = 1024UL * 1024UL * 1024UL;
@@ -103,6 +104,14 @@ struct PortForwardLimitConfig {
     unsigned long connect_timeout_ms;
 };
 
+struct ExecReplayConfig {
+    std::string dir;
+    unsigned long window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
+    unsigned long total_bytes = DEFAULT_EXEC_REPLAY_TOTAL_BYTES;
+};
+
+ExecReplayConfig default_exec_replay_config();
+
 struct DaemonConfig {
     ConnectionMode connection_mode = ConnectionMode::Listen;
     Transport transport = Transport::Http;
@@ -140,7 +149,7 @@ struct DaemonConfig {
     unsigned long stdin_write_timeout_ms = DEFAULT_STDIN_WRITE_TIMEOUT_MS;
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
-    unsigned long exec_replay_window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
+    ExecReplayConfig exec_replay = default_exec_replay_config();
     // Empty disables the agent-facing transcript sink on this daemon.
     std::string exec_output_dir;
     unsigned long exec_output_per_session_bytes = DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES;

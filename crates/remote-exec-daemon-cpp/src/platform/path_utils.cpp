@@ -402,6 +402,24 @@ bool remove_directory(const std::string& path) {
 #endif
 }
 
+bool remove_tree(const std::string& path) {
+    PathMetadata metadata;
+    if (!path_metadata_no_follow(path, &metadata)) {
+        return errno == ENOENT;
+    }
+    if (!metadata.is_directory || metadata.is_symlink) {
+        return remove_path(path);
+    }
+    const std::vector<DirectoryEntryInfo> entries = read_directory_entries(path);
+    bool removed = true;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!remove_tree(join_path(path, entries[i].name))) {
+            removed = false;
+        }
+    }
+    return remove_directory(path) && removed;
+}
+
 bool rename_path(const std::string& source, const std::string& destination) {
 #ifdef _WIN32
     const remote_exec_win32::NativeString native_source = remote_exec_win32::native_from_utf8(

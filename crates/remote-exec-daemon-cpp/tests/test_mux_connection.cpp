@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -10,6 +12,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -523,6 +527,7 @@ void test_exec_rpc_over_mux() {
     config.max_open_sessions = 4UL;
     config.allow_exec = true;
     config.allow_apply_patch = false;
+    config.exec_replay.dir = (root / "exec-replay").string();
 
     AppMetadata metadata;
     metadata.daemon_instance_id = "cpp-mux-exec-instance";
@@ -556,7 +561,8 @@ void test_exec_rpc_over_mux() {
         config.allow_exec,
         &loop,
         &pool,
-        static_cast<std::size_t>(config.exec_replay_window_bytes)
+        config.exec_replay,
+        config.daemon_id
     );
 
     MuxService service(
@@ -821,11 +827,125 @@ void test_exec_rpc_over_mux() {
     ::close(client_fd);
 }
 
+SOCKET connect_mux_client(const std::string& endpoint) {
+    const std::string::size_type colon = endpoint.rfind(':');
+    TEST_ASSERT(colon != std::string::npos);
+    const std::string host = endpoint.substr(0U, colon);
+    const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
+    TEST_ASSERT(port > 0);
+
+    const SOCKET fd = create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(fd != INVALID_SOCKET);
+    sockaddr_in address;
+    std::memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    TEST_ASSERT(inet_pton(AF_INET, host.c_str(), &address.sin_addr) == 1);
+    if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        close_socket(fd);
+        TEST_FAIL_MESSAGE("connect to mux server failed");
+    }
+    return fd;
+}
+
+int run_mux_client(const std::string& endpoint, const std::string& expected_target) {
+    const int fd = connect_mux_client(endpoint);
+    Connection client(Mode::Client);
+
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, fd);
+
+    remote_exec::wire::Hello hello;
+    hello.protocol_version = 2U;
+    hello.broker_id = "cpp-mux-interop-client";
+    hello.capabilities.push_back("mux");
+    send_json(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    remote_exec::wire::Welcome welcome;
+    std::string decode_error;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &welcome,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(welcome.protocol_version == 2U);
+    TEST_ASSERT(welcome.daemon_id == expected_target);
+
+    send_json(client, fd, control, MessageKind::Ping, "{\"sequence\":7}");
+    TEST_ASSERT(read_one(client, fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Pong);
+
+    std::uint32_t target_stream = 0U;
+    TEST_ASSERT(client.open_stream(&target_stream));
+    pump(client, fd);
+    send_json(client, fd, target_stream, MessageKind::TargetInfoRequest, "null");
+    TEST_ASSERT(read_one(client, fd, target_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TargetInfoResponse);
+    remote_exec::wire::TargetInfoResponse target;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &target,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(target.target == expected_target);
+
+    remote_exec::wire::ExecStartRequest start;
+    start.cmd = "printf cpp-mux-interop";
+    start.tty = false;
+    start.yield_time_ms.has = true;
+    start.yield_time_ms.value = 5000UL;
+    std::uint32_t exec_stream = 0U;
+    TEST_ASSERT(client.open_stream(&exec_stream));
+    pump(client, fd);
+    send_json(
+        client,
+        fd,
+        exec_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(start).dump()
+    );
+    TEST_ASSERT(read_one(client, fd, exec_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    remote_exec::wire::ExecResponseEnvelope response;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &response,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(!response.output.running);
+    TEST_ASSERT(response.output.exit_code.has);
+    TEST_ASSERT(response.output.exit_code.value == 0);
+    TEST_ASSERT(response.output.output.find("cpp-mux-interop") != std::string::npos);
+
+    close_socket(fd);
+    return 0;
+}
+
 } // namespace
 
 #endif
 
-int main() {
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc == 4 && std::string(argv[1]) == "--client") {
+        return run_mux_client(argv[2], argv[3]);
+    }
+#endif
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: %s [--client <host:port> <target>]\n", argv[0]);
+        return 2;
+    }
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();

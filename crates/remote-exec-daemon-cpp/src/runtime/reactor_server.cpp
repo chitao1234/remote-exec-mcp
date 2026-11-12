@@ -477,7 +477,8 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         config_.allow_exec,
         loops_[0].get(),
         pool_.get(),
-        static_cast<std::size_t>(config_.exec_replay_window_bytes)
+        config_.exec_replay,
+        config_.daemon_id.empty() ? config_.target : config_.daemon_id
     ));
     tunnel_loop_.reset(new EventLoop(tunnel_socket_capacity(config_)));
     tunnel_.reset(new TunnelService(
