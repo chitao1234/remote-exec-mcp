@@ -135,11 +135,6 @@ inline const Json& port_tunnel_contract() {
     return fixture;
 }
 
-inline const Json& transfer_headers_contract() {
-    static const Json fixture = load_contract_fixture("transfer_headers/contract.json");
-    return fixture;
-}
-
 inline const Json& path_policy_cases() {
     static const Json fixture = load_contract_fixture("path_policy_cases.json");
     return fixture;
@@ -152,11 +147,6 @@ inline const Json& path_compare_cases() {
 
 inline const Json& sandbox_cases() {
     static const Json fixture = load_contract_fixture("sandbox_cases.json");
-    return fixture;
-}
-
-inline const Json& transfer_semantics_contract() {
-    static const Json fixture = load_contract_fixture("transfer_semantics/contract.json");
     return fixture;
 }
 

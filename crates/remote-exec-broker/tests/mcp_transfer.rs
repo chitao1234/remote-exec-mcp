@@ -492,3 +492,24 @@ allow = {allow}
     assert_eq!(std::fs::read_to_string(&blocked_source).unwrap(), "hello\n");
     assert!(!allowed_destination.exists());
 }
+
+#[tokio::test]
+async fn transfer_files_round_trips_a_large_file() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let source = local_dir(&fixture).join("large.bin");
+    let destination = local_dir(&fixture).join("large-copy.bin");
+    let contents: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+    std::fs::write(&source, &contents).unwrap();
+
+    let result = transfer(&fixture, &source, &destination, Some("fail"), false).await;
+
+    assert_eq!(std::fs::read(&destination).unwrap(), contents);
+    assert_eq!(
+        result.structured_content["bytes_copied"],
+        contents.len() as u64
+    );
+    assert_eq!(
+        result.structured_content["resolved_destination"]["path"],
+        authorized_path(&destination)
+    );
+}

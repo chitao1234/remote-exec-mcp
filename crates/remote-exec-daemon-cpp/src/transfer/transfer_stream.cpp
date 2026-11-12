@@ -356,6 +356,12 @@ PreparedExport prepare_export(
     const std::string& source_endpoint_id,
     const remote_exec::wire::ExportOpen& open
 ) {
+    if (open.compression != remote_exec::wire::TransferCompression::None) {
+        throw TransferFailure(
+            TransferRpcCode::CompressionUnsupported,
+            "this daemon does not support transfer compression"
+        );
+    }
     if (open.sources.empty()) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer has no source roots");
     }
