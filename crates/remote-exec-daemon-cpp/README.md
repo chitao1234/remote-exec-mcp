@@ -10,10 +10,12 @@ workflow.
 
 ## Reactor status
 
-The daemon uses a readiness-driven reactor with non-blocking streams and a
-small fixed blocking pool. Loop shards own their sockets; process output and
-tunnel expiry are timer-driven; no per-connection, per-stream, or TLS pump
-threads are created.
+The daemon uses a readiness-driven reactor with non-blocking sockets and a
+fixed-size blocking pool. Loop shards own their sockets and all protocol state;
+blocking filesystem, transfer, transcript, process, DNS, and connect work is
+posted to the pool and returns to the owning loop. Process output and tunnel
+expiry are timer-driven; no per-connection, per-stream, or TLS pump threads are
+created.
 
 The production entrypoint serves one protocol on every supported mode:
 
@@ -167,8 +169,8 @@ Optional settings cover:
 - `default_shell`, `allow_login_shell`, and Windows `windows_posix_root` for
   command execution and single-slash POSIX path translation;
 - `max_connections` (socket capacity, 256 by default), `io_threads` (minimum
-  reactor shards), and `blocking_workers` (file, archive, patch, and image
-  workers);
+  reactor shards), and `blocking_workers` (blocking file, transfer, transcript,
+  process, DNS, and connect work; 16 by default);
 - request, session, transfer, forwarding, yield-time limits,
   `stdin_write_timeout_ms` (30 seconds by default), and `request_timeout_ms`
   (5 minutes by default for bounded RPC handlers);

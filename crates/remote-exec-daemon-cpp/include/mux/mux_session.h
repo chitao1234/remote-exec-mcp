@@ -104,9 +104,12 @@ private:
         const std::vector<std::uint8_t>& data
     );
     void process_transcript_sink(std::uint32_t stream_id);
+    void process_transfer_import_input(std::uint32_t stream_id);
+    void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
     void dispatch_exec_attach(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void pump_exec_attach(std::uint32_t stream_id);
+    void process_exec_attach_input(std::uint32_t stream_id);
     void schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void drop_exec_attach(std::uint32_t stream_id);

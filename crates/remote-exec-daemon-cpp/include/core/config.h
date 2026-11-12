@@ -36,7 +36,7 @@ constexpr unsigned long DEFAULT_EXEC_OUTPUT_TOTAL_BYTES = 1024UL * 1024UL * 1024
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_TTL_SECONDS = 24UL * 60UL * 60UL;
 constexpr std::size_t DEFAULT_MAX_CONNECTIONS = 256UL;
 constexpr unsigned long DEFAULT_IO_THREADS = 1UL;
-constexpr unsigned long DEFAULT_BLOCKING_WORKERS = 4UL;
+constexpr unsigned long DEFAULT_BLOCKING_WORKERS = 16UL;
 
 enum class ConnectionMode { Listen, Reverse };
 enum class Transport { Http, Tls };

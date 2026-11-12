@@ -121,8 +121,27 @@ std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& bod
     return remote_exec::mux::encode_envelope(kind, string_bytes(body));
 }
 
+bool read_one(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+);
+
+void send_json(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const std::string& body
+);
+
 void test_handshake_control_and_target_info() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-mux-file-rpc");
+    test_fs::create_directories(root);
     DaemonConfig config;
+    config.default_workdir = root.string();
     config.target = "cpp-mux-test";
     config.daemon_id = "cpp-mux-daemon";
     config.max_open_sessions = 8UL;
@@ -247,6 +266,43 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(!target.is_discarded());
     TEST_ASSERT(target.value("target", std::string()) == "cpp-mux-test");
     TEST_ASSERT(target.value("daemon_instance_id", std::string()) == "cpp-mux-instance");
+
+    std::uint32_t write_stream = 0U;
+    TEST_ASSERT(client.open_stream(&write_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        write_stream,
+        MessageKind::FileWriteRequest,
+        "{\"path\":\"mux-file.txt\",\"content\":\"alpha\\nbeta\\n\","
+        "\"max_bytes\":1024}"
+    );
+    MessageKind write_kind = MessageKind::Error;
+    std::vector<std::uint8_t> write_body;
+    TEST_ASSERT(read_one(client, client_fd, write_stream, &write_kind, &write_body));
+    TEST_ASSERT(write_kind == MessageKind::FileWriteResponse);
+    Json write = Json::parse(bytes_string(write_body), nullptr, false);
+    TEST_ASSERT(!write.is_discarded());
+    TEST_ASSERT(write.value("line_count", 0UL) == 2UL);
+
+    std::uint32_t read_stream = 0U;
+    TEST_ASSERT(client.open_stream(&read_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        read_stream,
+        MessageKind::FileReadRequest,
+        "{\"path\":\"mux-file.txt\",\"limit\":10,\"max_bytes\":1024}"
+    );
+    MessageKind read_kind = MessageKind::Error;
+    std::vector<std::uint8_t> read_body;
+    TEST_ASSERT(read_one(client, client_fd, read_stream, &read_kind, &read_body));
+    TEST_ASSERT(read_kind == MessageKind::FileReadResponse);
+    Json read = Json::parse(bytes_string(read_body), nullptr, false);
+    TEST_ASSERT(!read.is_discarded());
+    TEST_ASSERT(read.value("output", std::string()).find("alpha") != std::string::npos);
 
     std::uint32_t bad_stream = 0U;
     TEST_ASSERT(client.open_stream(&bad_stream));
@@ -516,6 +572,224 @@ void test_transcript_sink_over_mux() {
     });
     loop_thread.join();
     ::close(client_fd);
+}
+
+void test_transfer_roundtrip_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-mux-transfer");
+    test_fs::create_directories(root);
+    const test_fs::path source = root / "source.txt";
+    test_fs::write_file_bytes(source, "hello");
+    const test_fs::path destination = root / "destination";
+    test_fs::create_directories(destination);
+
+    DaemonConfig config;
+    config.target = "cpp-mux-transfer";
+    config.daemon_id = "cpp-mux-transfer-daemon";
+    config.default_workdir = root.string();
+    config.allow_exec = false;
+    config.allow_apply_patch = false;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-mux-transfer-instance";
+    metadata.hostname = "cpp-mux-transfer-host";
+    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities.supports_pty = false;
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+    BlockingPool pool(4U, 64U);
+    MuxService service(
+        config,
+        metadata,
+        nullptr,
+        &pool,
+        loops,
+        std::function<void(std::size_t)>(),
+        std::shared_ptr<TranscriptStore>(),
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    service.adopt(1U, 0U, server_stream, std::string());
+
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"transfer-broker\",\"capabilities\":[\"mux\"]}"
+    );
+    MessageKind welcome_kind = MessageKind::Error;
+    std::vector<std::uint8_t> welcome_body;
+    TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
+    TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+
+    remote_exec::wire::ExportOpen export_open;
+    export_open.transfer_id = "transfer-1";
+    export_open.sources.push_back(source.string());
+    export_open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
+    export_open.compression = remote_exec::wire::TransferCompression::None;
+
+    std::uint32_t export_stream = 0U;
+    TEST_ASSERT(client.open_stream(&export_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        export_stream,
+        MessageKind::ExportOpen,
+        remote_exec::wire::encode(export_open).dump()
+    );
+
+    std::vector<std::uint8_t> pending;
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_buffered(client, client_fd, export_stream, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Roots);
+    remote_exec::wire::Roots roots;
+    std::string decode_error;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &roots,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(roots.roots.size() == 1U);
+
+    remote_exec::wire::TransferAccept accept;
+    accept.compression = remote_exec::wire::TransferCompression::None;
+    accept.destination_mode = remote_exec::wire::TransferMode::Exact;
+    for (std::size_t i = 0; i < roots.roots.size(); ++i) {
+        accept.root_plan.push_back(roots.roots[i].name);
+    }
+    send_json(
+        client,
+        client_fd,
+        export_stream,
+        MessageKind::TransferAccept,
+        remote_exec::wire::encode(accept).dump()
+    );
+
+    std::string exported;
+    bool export_complete = false;
+    for (int frame_index = 0; frame_index < 20 && !export_complete; ++frame_index) {
+        TEST_ASSERT(read_buffered(client, client_fd, export_stream, &pending, &kind, &body));
+        if (kind == MessageKind::RawData) {
+            exported += bytes_string(body);
+        } else if (kind == MessageKind::TransferComplete) {
+            export_complete = true;
+        } else {
+            TEST_ASSERT(
+                kind == MessageKind::RootStart || kind == MessageKind::EntryStart
+                || kind == MessageKind::EntryEnd
+            );
+        }
+    }
+    TEST_ASSERT(export_complete);
+    TEST_ASSERT(exported == "hello");
+
+    remote_exec::wire::ImportOpen import_open;
+    import_open.transfer_id = "transfer-1";
+    import_open.destination = destination.string();
+    import_open.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    import_open.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    import_open.create_parent = true;
+    import_open.source_endpoint_id = roots.source_endpoint_id;
+    import_open.compression = remote_exec::wire::TransferCompression::None;
+    remote_exec::wire::Root root_entry;
+    root_entry.name = "source.txt";
+    root_entry.kind = remote_exec::wire::RootKind::File;
+    import_open.roots.push_back(root_entry);
+
+    std::uint32_t import_stream = 0U;
+    TEST_ASSERT(client.open_stream(&import_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        import_stream,
+        MessageKind::ImportOpen,
+        remote_exec::wire::encode(import_open).dump()
+    );
+    TEST_ASSERT(read_buffered(client, client_fd, import_stream, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TransferAccept);
+
+    remote_exec::wire::RootStart root_start;
+    root_start.root_index = 0U;
+    root_start.name = "source.txt";
+    send_json(
+        client,
+        client_fd,
+        import_stream,
+        MessageKind::RootStart,
+        remote_exec::wire::encode(root_start).dump()
+    );
+
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.rel_path = "";
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.size = 5U;
+    send_json(
+        client,
+        client_fd,
+        import_stream,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    const std::vector<std::uint8_t> data = string_bytes("hello");
+    const std::vector<std::uint8_t> data_frame =
+        remote_exec::mux::encode_envelope(MessageKind::RawData, data);
+    TEST_ASSERT(client.write_stream(import_stream, data_frame.data(), data_frame.size()));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        import_stream,
+        MessageKind::EntryEnd,
+        remote_exec::wire::encode(remote_exec::wire::EntryEnd()).dump()
+    );
+    send_json(
+        client,
+        client_fd,
+        import_stream,
+        MessageKind::TransferComplete,
+        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+    );
+
+    bool import_complete = false;
+    for (int frame_index = 0; frame_index < 20 && !import_complete; ++frame_index) {
+        TEST_ASSERT(read_buffered(client, client_fd, import_stream, &pending, &kind, &body));
+        if (kind == MessageKind::TransferComplete) {
+            import_complete = true;
+        }
+    }
+    TEST_ASSERT(import_complete);
+    TEST_ASSERT(read_text_file(destination / "source.txt") == "hello");
+
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+    test_fs::remove_all(root);
 }
 
 void test_exec_rpc_over_mux() {
@@ -951,6 +1225,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
+    test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
 #endif
     return 0;

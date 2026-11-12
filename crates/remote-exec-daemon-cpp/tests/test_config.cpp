@@ -40,6 +40,8 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.windows_posix_root.empty());
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
     TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
+    TEST_ASSERT(config.blocking_workers == DEFAULT_BLOCKING_WORKERS);
+    TEST_ASSERT(DEFAULT_BLOCKING_WORKERS == 16UL);
     TEST_ASSERT(
         config.port_forward_limits.max_worker_threads == DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS
     );
