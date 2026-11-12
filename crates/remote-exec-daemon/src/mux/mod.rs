@@ -3,6 +3,7 @@ mod exec;
 mod forward;
 mod registry;
 mod rpc;
+mod transcript;
 
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
     ExecAttach, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck,
-    Welcome,
+    TranscriptOpen, Welcome,
 };
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -130,6 +131,14 @@ pub(crate) async fn serve_stream(
                                     Ok(dial) => forwards.handle_dial(stream, dial).await,
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid ForwardDial preface");
+                                    }
+                                }
+                            }
+                            Ok((MessageKind::TranscriptOpen, body)) => {
+                                match serde_json::from_slice::<TranscriptOpen>(&body) {
+                                    Ok(open) => transcript::serve(stream, open, state, cancel).await,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "invalid TranscriptOpen preface");
                                     }
                                 }
                             }
@@ -277,6 +286,9 @@ fn capabilities(state: &AppState) -> Vec<String> {
     }
     if config.allow_exec {
         capabilities.push("image".to_string());
+    }
+    if state.has_transcript_config() {
+        capabilities.push("transcript_sink".to_string());
     }
     capabilities.push("transfer_http".to_string());
     capabilities

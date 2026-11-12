@@ -67,6 +67,10 @@ async fn spawn_daemon_with_tls_pty_mode(
             dir: tempdir.path().join("exec-replay"),
             ..Default::default()
         },
+        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+            dir: tempdir.path().join("transcripts"),
+            ..Default::default()
+        },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,
@@ -155,6 +159,10 @@ pub async fn spawn_daemon_with_pinned_client_cert(
         yield_time: remote_exec_daemon::config::YieldTimeConfig::default(),
         exec_replay: remote_exec_host::ExecReplayConfig {
             dir: tempdir.path().join("exec-replay"),
+            ..Default::default()
+        },
+        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+            dir: tempdir.path().join("transcripts"),
             ..Default::default()
         },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),

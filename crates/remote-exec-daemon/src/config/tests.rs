@@ -571,3 +571,36 @@ async fn exec_replay_rejects_a_zero_window() {
     let error = load_http_config_error(&dir, "[exec_replay]\nwindow_bytes = 0\n").await;
     assert!(error.contains("exec_replay.window_bytes"), "{error}");
 }
+
+#[tokio::test]
+async fn exec_output_defaults_bound_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(&dir, "").await.unwrap();
+    assert_eq!(
+        config.exec_output.per_session_bytes,
+        remote_exec_host::config::DEFAULT_TRANSCRIPT_PER_SESSION_BYTES
+    );
+    assert_eq!(
+        config.exec_output.max_entries,
+        remote_exec_host::config::DEFAULT_TRANSCRIPT_MAX_ENTRIES
+    );
+    assert_eq!(
+        config.exec_output.total_bytes,
+        remote_exec_host::config::DEFAULT_TRANSCRIPT_TOTAL_BYTES
+    );
+    config.exec_output.validate().unwrap();
+}
+
+#[tokio::test]
+async fn exec_output_rejects_an_oversubscribed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(
+        &dir,
+        "[exec_output]\nper_session_bytes = 1024\nmax_entries = 64\ntotal_bytes = 1024\n",
+    )
+    .await;
+    assert!(
+        error.contains("exec_output.per_session_bytes * max_entries"),
+        "{error}"
+    );
+}

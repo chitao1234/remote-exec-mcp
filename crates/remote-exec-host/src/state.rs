@@ -4,7 +4,7 @@ use remote_exec_proto::rpc::{
     DaemonIdentity, FileToolProtocolVersion, PortForwardProtocolVersion, TargetCapabilities,
     TargetInfoResponse, TransferStreamProtocolVersion,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +60,9 @@ pub struct HostRuntimeState {
     pub(crate) port_forward_sessions: crate::port_forward::TunnelSessionStore,
     pub(crate) port_forward_limiter: Arc<crate::port_forward::PortForwardLimiter>,
     pub(crate) background_tasks: BackgroundTasks,
+    transcript_store: std::sync::Arc<OnceCell<crate::exec::transcript_store::TranscriptStore>>,
+    transcript_config:
+        std::sync::Arc<std::sync::Mutex<Option<crate::exec::transcript_store::TranscriptConfig>>>,
 }
 
 impl HostRuntimeState {
@@ -89,6 +92,38 @@ impl HostRuntimeState {
         session_id: &str,
     ) -> Option<crate::exec::session::SessionOutput> {
         self.sessions.output(session_id).await
+    }
+
+    /// Configure the daemon-side transcript sink store.
+    pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {
+        *self
+            .transcript_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config);
+    }
+
+    pub fn has_transcript_config(&self) -> bool {
+        self.transcript_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Lazily open the daemon-side transcript sink store.
+    pub async fn transcript_store(
+        &self,
+    ) -> std::io::Result<&crate::exec::transcript_store::TranscriptStore> {
+        let config = self
+            .transcript_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| std::io::Error::other("exec transcript store is not configured"))?;
+        self.transcript_store
+            .get_or_try_init(|| async move {
+                crate::exec::transcript_store::TranscriptStore::open(config).await
+            })
+            .await
     }
 
     /// Release a finished session after its last consumer has detached.
@@ -161,6 +196,8 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
             port_forward_limits,
         )),
         background_tasks: BackgroundTasks::default(),
+        transcript_store: std::sync::Arc::new(OnceCell::new()),
+        transcript_config: std::sync::Arc::new(std::sync::Mutex::new(None)),
     })
 }
 

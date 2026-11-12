@@ -1,0 +1,237 @@
+//! Daemon-side transcript sink.
+//!
+//! The broker relays pushed exec output here when the local endpoint is this
+//! daemon. Appends are offset-addressed and acknowledged after they are
+//! durable.
+
+use std::sync::Arc;
+
+use remote_exec_mux::{MuxStream, read_frame, write_error, write_json};
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::wire_contract::{
+    TerminalReason, TranscriptAck, TranscriptAppendHeader, TranscriptClose, TranscriptOpen,
+    TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus, TranscriptTrim,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+
+/// Serve one `TranscriptOpen` stream for the lifetime of a transcript.
+pub(crate) async fn serve(
+    mut stream: MuxStream,
+    open: TranscriptOpen,
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+) {
+    let session_id = open.public_session_id;
+    let store = match state.transcript_store().await {
+        Ok(store) => store,
+        Err(error) => {
+            reject(
+                &mut stream,
+                RpcErrorCode::Internal,
+                &format!("exec transcript store is unavailable: {error}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let opened = match store.open_session(&session_id, "running").await {
+        Ok(opened) => opened,
+        Err(error) => {
+            reject(
+                &mut stream,
+                RpcErrorCode::Internal,
+                &format!("failed to open transcript: {error}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let result = TranscriptOpenResult {
+        path: opened.path.display().to_string(),
+        received_offset: opened.received_offset,
+        total_bytes: opened.total_bytes,
+        earliest_offset: opened.earliest_offset,
+        status: TranscriptStatus::Running,
+    };
+    if write_json(&mut stream, MessageKind::TranscriptOpenResult, &result)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        let frame = tokio::select! {
+            _ = cancel.cancelled() => break,
+            frame = read_frame(&mut stream) => frame,
+        };
+        let Ok((kind, body)) = frame else {
+            break;
+        };
+        match kind {
+            MessageKind::TranscriptAppendHeader => {
+                let header: TranscriptAppendHeader = match serde_json::from_slice(&body) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        reject_invalid(&mut stream, &format!("invalid append header: {error}"))
+                            .await;
+                        break;
+                    }
+                };
+                let payload = match read_frame(&mut stream).await {
+                    Ok((MessageKind::RawData, payload)) => payload,
+                    Ok((other, _)) => {
+                        reject_invalid(
+                            &mut stream,
+                            &format!("expected append payload, received {}", other.name()),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "transcript append payload read failed");
+                        break;
+                    }
+                };
+                if payload.len() as u64 != header.length {
+                    reject_invalid(
+                        &mut stream,
+                        &format!(
+                            "append payload length {} does not match declared {}",
+                            payload.len(),
+                            header.length
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                if let Err(error) = store
+                    .append(&session_id, header.from_offset, &payload)
+                    .await
+                {
+                    reject(
+                        &mut stream,
+                        RpcErrorCode::Internal,
+                        &format!("failed to append transcript output: {error}"),
+                    )
+                    .await;
+                    break;
+                }
+                let total = match store.offsets(&session_id).await {
+                    Ok((_, total)) => total,
+                    Err(error) => {
+                        reject(
+                            &mut stream,
+                            RpcErrorCode::Internal,
+                            &format!("failed to read transcript offsets: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                if write_json(
+                    &mut stream,
+                    MessageKind::TranscriptAck,
+                    &TranscriptAck {
+                        through_offset: total,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            MessageKind::TranscriptTrim => {
+                if let Ok(trim) = serde_json::from_slice::<TranscriptTrim>(&body) {
+                    if let Err(error) = store.trim_to(&session_id, trim.through_offset).await {
+                        tracing::debug!(%error, "transcript trim failed");
+                    }
+                }
+            }
+            MessageKind::TranscriptRead => {
+                let Ok(read) = serde_json::from_slice::<TranscriptRead>(&body) else {
+                    reject_invalid(&mut stream, "invalid transcript read").await;
+                    break;
+                };
+                let (earliest, total) = match store.offsets(&session_id).await {
+                    Ok(offsets) => offsets,
+                    Err(error) => {
+                        reject(
+                            &mut stream,
+                            RpcErrorCode::Internal,
+                            &format!("failed to read transcript offsets: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                let from = read.from_offset.max(earliest).min(total);
+                let bytes = match store.read(&session_id, from, read.max_bytes as usize).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        reject(
+                            &mut stream,
+                            RpcErrorCode::Internal,
+                            &format!("failed to read transcript: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                let length = bytes.len() as u64;
+                if write_json(
+                    &mut stream,
+                    MessageKind::TranscriptReadResult,
+                    &TranscriptReadResult {
+                        from_offset: from,
+                        file_offset: from.saturating_sub(earliest),
+                        length,
+                        total_bytes: total,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+                if remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, &bytes)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            MessageKind::TranscriptClose => {
+                if let Ok(close) = serde_json::from_slice::<TranscriptClose>(&body) {
+                    let status = match close.terminal_reason {
+                        TerminalReason::Exited => "exited",
+                        TerminalReason::DaemonRestarted
+                        | TerminalReason::BrokerLost
+                        | TerminalReason::Abandoned => "lost",
+                    };
+                    if let Err(error) = store.close(&session_id, status).await {
+                        tracing::debug!(%error, "transcript close failed");
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+}
+
+async fn reject(stream: &mut MuxStream, code: RpcErrorCode, message: &str) {
+    let error = DomainError::new(code, message);
+    let _ = write_error(stream, &error).await;
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+}
+
+async fn reject_invalid(stream: &mut MuxStream, message: &str) {
+    reject(stream, RpcErrorCode::BadRequest, message).await;
+}

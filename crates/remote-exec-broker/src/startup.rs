@@ -850,6 +850,10 @@ mod tests {
                 dir: workdir.path().join("exec-replay"),
                 ..Default::default()
             },
+            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                dir: workdir.path().join("transcripts"),
+                ..Default::default()
+            },
             port_forward_limits: Default::default(),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
@@ -1061,6 +1065,10 @@ mod tests {
             yield_time: Default::default(),
             exec_replay: remote_exec_host::ExecReplayConfig {
                 dir: tempdir.path().join("exec-replay"),
+                ..Default::default()
+            },
+            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                dir: tempdir.path().join("transcripts"),
                 ..Default::default()
             },
             port_forward_limits: Default::default(),

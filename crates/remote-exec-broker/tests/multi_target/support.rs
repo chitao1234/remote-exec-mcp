@@ -469,6 +469,14 @@ expected_daemon_name = {expected_daemon_name}
                     .unwrap_or(remote_exec_host::config::DEFAULT_EXEC_REPLAY_WINDOW_BYTES),
                 ..Default::default()
             },
+            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+                dir: self
+                    .workdir
+                    .parent()
+                    .unwrap_or(&self.workdir)
+                    .join("transcripts"),
+                ..Default::default()
+            },
             port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),

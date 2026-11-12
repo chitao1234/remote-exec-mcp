@@ -1331,7 +1331,12 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
         if (it == value.end()) {
             return fail("TranscriptOpen.public_session_id is required", error);
         }
-        if (!decode(*it, &out->public_session_id, error)) {
+        if (!decode_string(
+                *it,
+                &out->public_session_id,
+                "TranscriptOpen.public_session_id",
+                error
+            )) {
             return false;
         }
     }
@@ -1340,7 +1345,7 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
 
 Json encode(const TranscriptOpen& value) {
     Json out = Json::object();
-    out["public_session_id"] = encode(value.public_session_id);
+    out["public_session_id"] = value.public_session_id;
     return out;
 }
 

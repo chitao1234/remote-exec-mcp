@@ -84,6 +84,13 @@ pub(crate) fn base_daemon_config(
                 .unwrap_or_else(|| default_workdir.join(".exec-replay")),
             ..Default::default()
         },
+        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+            dir: default_workdir
+                .parent()
+                .map(|parent| parent.join("transcripts"))
+                .unwrap_or_else(|| default_workdir.join(".transcripts")),
+            ..Default::default()
+        },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,
@@ -415,6 +422,7 @@ listen = {listen}
 default_workdir = {default_workdir}
 transport = "http"
 exec_replay = {{ dir = {exec_replay_dir} }}
+exec_output = {{ dir = {exec_output_dir} }}
 {extra_config}
 "#,
             target = toml_string(target),
@@ -422,6 +430,8 @@ exec_replay = {{ dir = {exec_replay_dir} }}
             default_workdir = toml_string(&workdir.display().to_string()),
             exec_replay_dir =
                 toml_string(&tempdir.path().join("exec-replay").display().to_string()),
+            exec_output_dir =
+                toml_string(&tempdir.path().join("transcripts").display().to_string()),
         ),
     )
     .unwrap();

@@ -76,6 +76,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub exec_replay: ExecReplayConfig,
     #[serde(default)]
+    pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
+    #[serde(default)]
     pub port_forward_limits: HostPortForwardLimits,
     #[serde(default)]
     pub experimental_apply_patch_target_encoding_autodetect: bool,
@@ -175,6 +177,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             default_shell,
             yield_time,
             exec_replay,
+            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig::default(),
             port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
@@ -227,6 +230,7 @@ impl DaemonConfig {
         HostRuntimeConfig::from(self)
             .into_normalized_validated()
             .map(|_| ())?;
+        self.exec_output.validate()?;
         self.validate_http_auth()?;
         if let Some(daemon_id) = &self.daemon_id {
             anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");

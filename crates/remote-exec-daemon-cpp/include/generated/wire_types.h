@@ -315,7 +315,7 @@ struct Warning {
 // Open or resume a transcript.
 struct TranscriptOpen {
     // Public session identifier.
-    ObjectId public_session_id{};
+    std::string public_session_id{};
 };
 
 // Result of opening a transcript.

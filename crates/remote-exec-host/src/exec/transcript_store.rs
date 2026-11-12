@@ -234,6 +234,15 @@ impl TranscriptStore {
         Ok(buffer)
     }
 
+    /// Current `(earliest_offset, total_bytes)` for a transcript.
+    pub async fn offsets(&self, id: &str) -> std::io::Result<(u64, u64)> {
+        let entries = self.entries.lock().await;
+        let entry = entries.get(id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
+        })?;
+        Ok((entry.earliest_offset, entry.total_bytes))
+    }
+
     pub async fn close(&self, id: &str, status: &str) -> std::io::Result<()> {
         let mut entries = self.entries.lock().await;
         if let Some(entry) = entries.get_mut(id) {

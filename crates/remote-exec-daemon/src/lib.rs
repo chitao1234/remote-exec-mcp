@@ -36,7 +36,10 @@ pub fn install_crypto_provider() -> Result<()> {
 }
 
 pub fn build_app_state(config: ValidatedDaemonConfig) -> Result<AppState> {
-    remote_exec_host::build_runtime_state(config.into_inner().into())
+    let daemon_config = config.into_inner();
+    let state = remote_exec_host::build_runtime_state((&daemon_config).into())?;
+    state.set_transcript_config(daemon_config.exec_output.clone());
+    Ok(state)
 }
 
 pub fn target_info_response(state: &AppState) -> TargetInfoResponse {
@@ -63,6 +66,7 @@ where
 {
     tls::install_crypto_provider()?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
+    state.set_transcript_config(daemon_config.exec_output.clone());
     tracing::info!(
         target = %daemon_config.target,
         transport = ?daemon_config.reverse.as_ref().map(|reverse| reverse.transport),
@@ -98,6 +102,7 @@ where
 {
     tls::install_crypto_provider()?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
+    state.set_transcript_config(daemon_config.exec_output.clone());
     let listen = listener.local_addr().unwrap_or(daemon_config.listen);
     tracing::info!(
         target = %daemon_config.target,

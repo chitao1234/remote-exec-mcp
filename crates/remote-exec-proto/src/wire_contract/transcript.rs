@@ -9,7 +9,7 @@ use super::ExecExit;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptOpen {
     /// Public session identifier.
-    pub public_session_id: super::ObjectId,
+    pub public_session_id: String,
 }
 
 /// Current state of a transcript.

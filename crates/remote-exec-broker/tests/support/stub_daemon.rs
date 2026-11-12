@@ -374,6 +374,12 @@ pub(super) async fn spawn_named_daemon_on_listener(
                 .join(&state.target),
             ..Default::default()
         },
+        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+            dir: std::env::temp_dir()
+                .join("remote-exec-stub-transcripts")
+                .join(&state.target),
+            ..Default::default()
+        },
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
