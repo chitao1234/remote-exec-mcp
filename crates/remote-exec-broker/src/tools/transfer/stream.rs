@@ -11,7 +11,7 @@ use bytes::Bytes;
 use remote_exec_host::transfer::stream::{
     ExportEvent, ImportWriter, TransferContext, prepare_export, prepare_import, stream_export,
 };
-use remote_exec_mux::{MuxStream, read_frame, write_error, write_frame, write_json};
+use remote_exec_mux::{read_frame, write_error, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::{RpcErrorCode, TransferImportResponse};
@@ -22,7 +22,7 @@ use remote_exec_proto::wire_contract::{
 };
 use tokio::sync::mpsc;
 
-use crate::daemon_link::DaemonLink;
+use crate::daemon_link::{DaemonLink, TrackedMuxStream};
 
 use super::TransferPlanRequest;
 
@@ -38,12 +38,12 @@ enum Endpoint {
 }
 
 enum SourceSession {
-    Remote(MuxStream),
+    Remote(TrackedMuxStream),
     Local(mpsc::Receiver<Result<ExportEvent, remote_exec_host::TransferError>>),
 }
 
 enum DestinationSink {
-    Remote(MuxStream),
+    Remote(TrackedMuxStream),
     Local(ImportWriter),
 }
 
@@ -259,7 +259,7 @@ pub(super) async fn execute_stream_transfer(
 
 enum OpenedSource {
     Remote {
-        stream: MuxStream,
+        stream: TrackedMuxStream,
         roots: Roots,
     },
     Local {

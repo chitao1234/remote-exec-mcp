@@ -34,6 +34,8 @@ struct TranscriptStart {
     received: u64,
     total: u64,
     earliest: u64,
+    backlog: Vec<u8>,
+    backlog_missing: bool,
 }
 
 #[derive(Clone)]
@@ -120,12 +122,23 @@ impl ExecView {
         session_command: String,
         transcript: ViewTranscript,
         start: TranscriptStart,
+        initial_delivered: Option<u64>,
     ) -> Self {
         let (progress, _) = watch::channel(Progress {
             received: start.received,
             finished: false,
             ready: false,
         });
+        let delivered = initial_delivered.unwrap_or(start.received);
+        let effective_delivered = if start.backlog_missing {
+            start.received
+        } else {
+            delivered
+        };
+        let mut delta = DeltaBuffer::new(effective_delivered);
+        if !start.backlog.is_empty() {
+            delta.push(&start.backlog);
+        }
         Self {
             public_session_id,
             target,
@@ -136,12 +149,12 @@ impl ExecView {
             received: AtomicU64::new(start.received),
             total: AtomicU64::new(start.total.max(start.received)),
             earliest: AtomicU64::new(start.earliest),
-            delivered: AtomicU64::new(start.received),
+            delivered: AtomicU64::new(effective_delivered),
             wall_time_ms: AtomicU64::new(0),
             status: StdMutex::new(ExecViewStatus::Running),
             exit_code: StdMutex::new(None),
-            delta: StdMutex::new(DeltaBuffer::new(start.received)),
-            gap: AtomicBool::new(false),
+            delta: StdMutex::new(delta),
+            gap: AtomicBool::new(start.backlog_missing),
             seen_replay: AtomicBool::new(false),
             progress,
             cancel: CancellationToken::new(),
@@ -506,24 +519,49 @@ impl ExecTranscripts {
         target: &str,
         session_command: &str,
         transcript: ViewTranscript,
+        initial_delivered: Option<u64>,
     ) -> std::io::Result<Arc<ExecView>> {
         let start = match &transcript {
             ViewTranscript::Local(store) => {
                 let opened = store.open_session(public_session_id, "running").await?;
+                let mut backlog = Vec::new();
+                let mut backlog_missing = false;
+                if let Some(delivered) = initial_delivered {
+                    if delivered < opened.received_offset {
+                        let wanted = max_head_bytes() + max_tail_bytes();
+                        match store.read(public_session_id, delivered, wanted).await {
+                            Ok(bytes) => {
+                                backlog = bytes;
+                                if (backlog.len() as u64)
+                                    < opened.received_offset.saturating_sub(delivered)
+                                {
+                                    backlog_missing = true;
+                                }
+                            }
+                            Err(_) => backlog_missing = true,
+                        }
+                    }
+                }
                 TranscriptStart {
                     path: opened.path.display().to_string(),
                     received: opened.received_offset,
                     total: opened.total_bytes,
                     earliest: opened.earliest_offset,
+                    backlog,
+                    backlog_missing,
                 }
             }
             ViewTranscript::Remote(sink) => {
                 let location = sink.open().await.map_err(std::io::Error::other)?;
+                let backlog_missing =
+                    initial_delivered.is_some_and(|delivered| delivered < location.received_offset);
                 TranscriptStart {
                     path: location.path,
                     received: location.received_offset,
                     total: location.total_bytes,
                     earliest: location.earliest_offset,
+                    backlog: Vec::new(),
+                    backlog_missing,
                 }
             }
         };
@@ -533,6 +571,7 @@ impl ExecTranscripts {
             session_command.to_string(),
             transcript,
             start,
+            initial_delivered,
         ));
         self.inner
             .views
@@ -707,6 +746,7 @@ mod tests {
                 "builder-a",
                 "echo hi",
                 ViewTranscript::Local(transcripts.local_store()),
+                None,
             )
             .await
             .unwrap();

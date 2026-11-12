@@ -748,6 +748,84 @@ async fn exec_stream_reattaches_after_transport_loss() {
 }
 
 #[tokio::test]
+async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "sleep 1; printf first; sleep 1; printf second; sleep 300",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first = remote_exec_test_support::test_helpers::poll_until_ready(
+        50,
+        Duration::from_millis(100),
+        || async {
+            let result = cluster
+                .broker
+                .call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "target": DEFAULT_TEST_TARGET,
+                        "session_id": session_id,
+                        "chars": "",
+                        "yield_time_ms": 1000
+                    }),
+                )
+                .await;
+            result.structured_content["output"]
+                .as_str()
+                .is_some_and(|output| output.contains("first"))
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        first,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+
+    cluster.broker.restart().await;
+
+    let second = remote_exec_test_support::test_helpers::poll_until_ready(
+        50,
+        Duration::from_millis(100),
+        || async {
+            let result = cluster
+                .broker
+                .call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "target": DEFAULT_TEST_TARGET,
+                        "session_id": session_id,
+                        "chars": "",
+                        "yield_time_ms": 1000
+                    }),
+                )
+                .await;
+            result.structured_content["output"]
+                .as_str()
+                .is_some_and(|output| output.contains("second"))
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        second,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+}
+
+#[tokio::test]
 async fn exec_stream_survives_connection_rotation() {
     let cluster = support::spawn_mux_cluster_with_extra_config(
         "connection_rotate_after_ms = 100\n[health_refresh]\nhealthy_interval_ms = 100\nunhealthy_interval_ms = 100\n",
@@ -851,9 +929,10 @@ async fn rotation_defers_while_a_forward_is_open() {
         )
         .await;
     assert_eq!(listed.structured_content["forwards"][0]["phase"], "ready");
-    assert_eq!(
-        listed.structured_content["forwards"][0]["listen_state"]["generation"],
-        1
+    assert!(
+        listed.structured_content["forwards"][0]["listen_state"]
+            .get("generation")
+            .is_none()
     );
 }
 

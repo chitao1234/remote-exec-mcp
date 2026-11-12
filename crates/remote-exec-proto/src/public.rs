@@ -110,7 +110,10 @@ mod tests {
         let value = serde_json::to_value(entry).unwrap();
         assert_eq!(value["phase"], "reconnecting");
         assert_eq!(value["connect_state"]["health"], "reconnecting");
-        assert_eq!(value["dropped_tcp_streams"], 2);
+        assert!(value.get("dropped_tcp_streams").is_none());
+        assert!(value.get("dropped_udp_datagrams").is_none());
+        assert!(value["listen_state"].get("generation").is_none());
+        assert!(value["connect_state"].get("generation").is_none());
         assert_eq!(value["limits"]["max_tunnel_queued_bytes"], 8388608);
         assert_eq!(value["limits"]["max_reconnecting_forwards"], 16);
     }

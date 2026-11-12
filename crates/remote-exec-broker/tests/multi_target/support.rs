@@ -239,6 +239,15 @@ impl BrokerFixture {
         );
     }
 
+    pub async fn restart(&mut self) {
+        self.stop().await;
+        let config_path = self._tempdir.path().join("broker.toml");
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"));
+        command.arg(&config_path);
+        apply_quiet_test_logging(&mut command);
+        self.client = serve_broker_child_stdio(command).await;
+    }
+
     pub async fn raw_call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
         let mcp_name = mcp_tool_name(name);
         let params = CallToolRequestParams::new(mcp_name)

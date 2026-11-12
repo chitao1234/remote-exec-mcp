@@ -517,6 +517,7 @@ impl BrokerState {
         &self,
         name: &str,
         daemon_session_id: &str,
+        from_offset: u64,
     ) -> anyhow::Result<Option<crate::exec_stream::ExecStream>> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
@@ -529,10 +530,34 @@ impl BrokerState {
         }
         let attach = remote_exec_proto::wire_contract::ExecAttach {
             daemon_session_id: daemon_session_id.to_string(),
-            from_offset: 0,
+            from_offset,
         };
         let stream = self.normalize_target_result(name, target.attach_exec(&attach).await)?;
         Ok(stream)
+    }
+
+    async fn view_transcript_for(
+        &self,
+        record: &crate::session_store::SessionRecord,
+    ) -> anyhow::Result<crate::exec_transcripts::ViewTranscript> {
+        let transcripts = self
+            .exec_transcripts
+            .as_ref()
+            .context("exec transcripts are disabled")?;
+        match &self.local_endpoint {
+            LocalEndpoint::Relay(_) => {
+                let local = self.verified_target("local").await?;
+                Ok(crate::exec_transcripts::ViewTranscript::Remote(
+                    crate::transcript_sink::RemoteTranscriptSink::spawn(
+                        local.backend(),
+                        record.session_id.clone(),
+                    ),
+                ))
+            }
+            LocalEndpoint::None | LocalEndpoint::Embedded => Ok(
+                crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store()),
+            ),
+        }
     }
 
     /// Register a public session and start relaying its pushed output.
@@ -557,22 +582,15 @@ impl BrokerState {
                 session_command.to_string(),
             )
             .await;
-        let transcript = match &self.local_endpoint {
-            LocalEndpoint::Relay(_) => {
-                let local = self.verified_target("local").await?;
-                crate::exec_transcripts::ViewTranscript::Remote(
-                    crate::transcript_sink::RemoteTranscriptSink::spawn(
-                        local.backend(),
-                        record.session_id.clone(),
-                    ),
-                )
-            }
-            LocalEndpoint::None | LocalEndpoint::Embedded => {
-                crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store())
-            }
-        };
+        let transcript = self.view_transcript_for(&record).await?;
         let view = match transcripts
-            .open_view(&record.session_id, target, session_command, transcript)
+            .open_view(
+                &record.session_id,
+                target,
+                session_command,
+                transcript,
+                None,
+            )
             .await
         {
             Ok(view) => view,
@@ -598,10 +616,90 @@ impl BrokerState {
         &self,
         public_session_id: &str,
     ) -> Option<std::sync::Arc<crate::exec_transcripts::ExecView>> {
-        self.exec_transcripts
-            .as_ref()?
-            .view(public_session_id)
+        let transcripts = self.exec_transcripts.as_ref()?;
+        if let Some(view) = transcripts.view(public_session_id).await {
+            return Some(view);
+        }
+        let record = self.sessions.get(public_session_id).await?;
+        let transcript = match self.view_transcript_for(&record).await {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %public_session_id,
+                    target = %record.target,
+                    %error,
+                    "failed to open transcript while resuming exec stream"
+                );
+                return None;
+            }
+        };
+        let view = match transcripts
+            .open_view(
+                &record.session_id,
+                &record.target,
+                &record.session_command,
+                transcript,
+                Some(record.delivered_offset),
+            )
             .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %public_session_id,
+                    target = %record.target,
+                    %error,
+                    "failed to resume exec transcript view"
+                );
+                return None;
+            }
+        };
+        let stream = match self
+            .attach_exec(&record.target, &record.daemon_session_id, view.received())
+            .await
+        {
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                transcripts.remove(public_session_id).await;
+                return None;
+            }
+            Err(error) => {
+                transcripts.remove(public_session_id).await;
+                tracing::debug!(
+                    session_id = %public_session_id,
+                    target = %record.target,
+                    %error,
+                    "failed to resume exec stream after broker restart"
+                );
+                return None;
+            }
+        };
+        let backend = match self.verified_target(&record.target).await {
+            Ok(target) => target.backend(),
+            Err(error) => {
+                transcripts.remove(public_session_id).await;
+                tracing::debug!(
+                    session_id = %public_session_id,
+                    target = %record.target,
+                    %error,
+                    "failed to resolve target while resuming exec stream"
+                );
+                return None;
+            }
+        };
+        crate::exec_transcripts::spawn_relay(
+            backend,
+            view.clone(),
+            record.daemon_session_id.clone(),
+            stream,
+        );
+        Some(view)
+    }
+
+    pub(crate) async fn record_exec_delivered(&self, public_session_id: &str, offset: u64) {
+        self.sessions
+            .set_delivered_offset(public_session_id, offset)
+            .await;
     }
 
     pub(crate) async fn remove_exec_session(&self, public_session_id: &str) {

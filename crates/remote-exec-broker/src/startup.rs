@@ -69,6 +69,9 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         crate::exec_transcripts::ExecTranscripts::open(config.exec_output.clone())
             .await
             .context("failed to open exec transcript store")?;
+    let sessions = SessionStore::load(config.exec_output.dir.join("broker-sessions.json"))
+        .await
+        .context("failed to load broker session state")?;
 
     Ok(BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
@@ -95,7 +98,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         host_filesystem: crate::state::BrokerHostFilesystemConfig::from_local_config(
             config.local.as_ref(),
         ),
-        sessions: SessionStore::default(),
+        sessions,
         port_forwards: port_forward::PortForwardStore::default(),
         targets,
         reverse_transport,

@@ -146,7 +146,10 @@ where
 }
 
 /// Write a structured error frame.
-pub async fn write_error(stream: &mut MuxStream, error: &DomainError) -> Result<(), MuxError> {
+pub async fn write_error<W>(stream: &mut W, error: &DomainError) -> Result<(), MuxError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let wire = domain_to_wire(error);
     write_json(stream, MessageKind::Error, &wire).await?;
     Ok(())

@@ -61,7 +61,7 @@ pub async fn exec_command(
         let daemon_instance_id = start.response.output().daemon_instance_id.clone();
         let warnings = start.response.output().warnings.clone();
         if let Some(stream) = state
-            .attach_exec(&input.target, &start.daemon_session_id)
+            .attach_exec(&input.target, &start.daemon_session_id, 0)
             .await?
         {
             if let Some(started) = state
@@ -229,6 +229,9 @@ async fn write_stdin_streamed(
     }
 
     let fetch = view.fetch(input.max_output_tokens).await;
+    state
+        .record_exec_delivered(&input.session_id, fetch.to_offset)
+        .await;
     let running = fetch.running;
     let output = push_output(
         view.target.clone(),

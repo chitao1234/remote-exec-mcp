@@ -1,8 +1,11 @@
 //! Broker-side yamux connection to one daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,6 +23,7 @@ use remote_exec_proto::wire_contract::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use yamux::Config;
@@ -35,6 +39,55 @@ pub(crate) struct InboundForward {
     pub(crate) accept: ForwardAccept,
 }
 
+pub(crate) struct TrackedMuxStream {
+    inner: MuxStream,
+    active_streams: Arc<AtomicU64>,
+}
+
+impl TrackedMuxStream {
+    fn new(inner: MuxStream, active_streams: Arc<AtomicU64>) -> Self {
+        active_streams.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner,
+            active_streams,
+        }
+    }
+}
+
+impl Drop for TrackedMuxStream {
+    fn drop(&mut self) {
+        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl AsyncRead for TrackedMuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrackedMuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
     control: Mutex<MuxStream>,
@@ -44,6 +97,8 @@ pub(crate) struct DaemonLink {
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
     connected_at: std::time::Instant,
     in_flight: AtomicU64,
+    active_streams: Arc<AtomicU64>,
+    active_forwards: Arc<StdMutex<HashSet<String>>>,
     rotate: tokio::sync::Notify,
 }
 
@@ -114,6 +169,8 @@ impl DaemonLink {
             forward_routes,
             connected_at: std::time::Instant::now(),
             in_flight: AtomicU64::new(0),
+            active_streams: Arc::new(AtomicU64::new(0)),
+            active_forwards: Arc::new(StdMutex::new(HashSet::new())),
             rotate: tokio::sync::Notify::new(),
         })
     }
@@ -129,6 +186,12 @@ impl DaemonLink {
 
     pub(crate) fn is_idle(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
+            && self.active_streams.load(Ordering::Acquire) == 0
+            && self
+                .active_forwards
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty()
     }
 
     /// Ask the reconnect loop to replace this connection.
@@ -170,12 +233,8 @@ impl DaemonLink {
     pub(crate) async fn open_transfer_export(
         &self,
         open: &ExportOpen,
-    ) -> Result<(MuxStream, Roots), DaemonClientError> {
-        let mut stream = self
-            .handle
-            .open_stream()
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+    ) -> Result<(TrackedMuxStream, Roots), DaemonClientError> {
+        let mut stream = self.open_stream().await?;
         write_json(&mut stream, MessageKind::ExportOpen, open)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
@@ -199,12 +258,8 @@ impl DaemonLink {
     pub(crate) async fn open_transfer_import(
         &self,
         open: &ImportOpen,
-    ) -> Result<(MuxStream, TransferAccept), DaemonClientError> {
-        let mut stream = self
-            .handle
-            .open_stream()
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+    ) -> Result<(TrackedMuxStream, TransferAccept), DaemonClientError> {
+        let mut stream = self.open_stream().await?;
         write_json(&mut stream, MessageKind::ImportOpen, open)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
@@ -269,11 +324,13 @@ impl DaemonLink {
         }
     }
 
-    pub(crate) async fn open_stream(&self) -> Result<MuxStream, DaemonClientError> {
-        self.handle
+    pub(crate) async fn open_stream(&self) -> Result<TrackedMuxStream, DaemonClientError> {
+        let stream = self
+            .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        Ok(TrackedMuxStream::new(stream, self.active_streams.clone()))
     }
 
     pub(crate) fn state(&self) -> tokio::sync::watch::Receiver<remote_exec_mux::MuxState> {
@@ -316,6 +373,10 @@ impl DaemonLink {
                 error: remote_exec_mux::wire_to_domain(&error),
             });
         }
+        self.active_forwards
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(registration.forward_id.clone());
         Ok(ack.listen_endpoint)
     }
 
@@ -330,6 +391,10 @@ impl DaemonLink {
                 MessageKind::ForwardRemoveAck,
             )
             .await?;
+        self.active_forwards
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(forward_id);
         Ok(())
     }
 
@@ -786,6 +851,7 @@ mod tests {
     use super::DaemonLink;
     use crate::config::{TargetConfig, TargetTimeoutConfig};
     use remote_exec_mux::RpcOperation;
+    use remote_exec_proto::wire_contract::{ForwardProtocol, ForwardRegister, ForwardRole};
 
     #[tokio::test]
     async fn silent_peer_cannot_hold_mux_handshake_open() {
@@ -933,6 +999,36 @@ mod tests {
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn rotation_waits_for_active_streams_and_forward_registrations() {
+        let (addr, _tempdir, shutdown, handle) = spawn_daemon().await;
+        let link = DaemonLink::connect("builder-a", &target_config(addr), "broker-test")
+            .await
+            .unwrap();
+        assert!(link.is_idle());
+
+        let stream = link.open_stream().await.unwrap();
+        assert!(!link.is_idle());
+        drop(stream);
+        assert!(link.is_idle());
+
+        let registration = ForwardRegister {
+            forward_id: "fwd-rotation-test".to_string(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: "127.0.0.1:0".to_string(),
+            connect_endpoint: "127.0.0.1:9".to_string(),
+            max_streams: Some(1),
+        };
+        link.register_forward(&registration).await.unwrap();
+        assert!(!link.is_idle());
+        link.remove_forward("fwd-rotation-test").await.unwrap();
+        assert!(link.is_idle());
+
+        let _ = shutdown.send(());
+        let _ = handle.await;
     }
 
     #[tokio::test]

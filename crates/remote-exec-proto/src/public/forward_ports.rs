@@ -144,7 +144,11 @@ pub struct ForwardPortEntry {
     pub listen_state: ForwardPortSideState,
     pub connect_state: ForwardPortSideState,
     pub active_tcp_streams: u64,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub dropped_tcp_streams: u64,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub dropped_udp_datagrams: u64,
     pub reconnect_attempts: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,6 +218,8 @@ pub enum ForwardPortSideHealth {
 pub struct ForwardPortSideState {
     pub side: String,
     pub role: ForwardPortSideRole,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub generation: u64,
     pub health: ForwardPortSideHealth,
     #[serde(skip_serializing_if = "Option::is_none")]

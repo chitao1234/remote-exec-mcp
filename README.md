@@ -474,8 +474,7 @@ Default-hidden file tools:
 - allows non-loopback listen binds such as `"0.0.0.0:8080"`
 - allows `listen_endpoint` port `0`; read the result for the actual bound port
 - requires nonzero `connect_endpoint` ports
-- reports `phase`, side health, generation, reconnect counters, drop counters,
-  and effective limits
+- reports `phase`, side health, reconnect counters, and effective limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`
 - can recover future listen-side traffic after broker-daemon transport loss
