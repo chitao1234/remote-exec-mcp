@@ -17,6 +17,7 @@
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "rpc/exec_request_utils.h"
+#include "rpc/rpc_failures.h"
 
 namespace {
 
@@ -82,6 +83,11 @@ ExecRpcOutcome error_outcome(
     return outcome;
 }
 
+ExecRpcOutcome catalog_error(const char* wire, const std::string& message) {
+    const remote_exec::contract::ErrorSpec* spec = rpc_error_spec(wire);
+    return error_outcome(spec->kind, spec->wire, message, spec->retryable);
+}
+
 ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr error) {
     try {
         if (error) {
@@ -89,57 +95,25 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         }
     } catch (const SessionLimitError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " rejected: " + ex.what());
-        return error_outcome(
-            remote_exec::contract::ErrorKind::ResourceExhausted,
-            "exec_session_limit_exceeded",
-            ex.what()
-        );
+        return catalog_error("exec_session_limit_exceeded", ex.what());
     } catch (const SandboxError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " denied: " + ex.what());
-        return error_outcome(
-            remote_exec::contract::ErrorKind::PermissionDenied,
-            "sandbox_denied",
-            ex.what()
-        );
+        return catalog_error("sandbox_denied", ex.what());
     } catch (const UnknownSessionError& ex) {
-        return error_outcome(
-            remote_exec::contract::ErrorKind::NotFound,
-            "unknown_session",
-            ex.what()
-        );
+        return catalog_error("unknown_session", ex.what());
     } catch (const StdinClosedError& ex) {
-        return error_outcome(
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "stdin_closed",
-            ex.what()
-        );
+        return catalog_error("stdin_closed", ex.what());
     } catch (const StdinWriteTimeoutError& ex) {
-        return error_outcome(
-            remote_exec::contract::ErrorKind::Timeout,
-            "stdin_write_timeout",
-            ex.what()
-        );
+        return catalog_error("stdin_write_timeout", ex.what());
     } catch (const ProcessPtyResizeUnsupportedError& ex) {
-        return error_outcome(
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "tty_unsupported",
-            ex.what()
-        );
+        return catalog_error("tty_unsupported", ex.what());
     } catch (const ExecRequestFailure& ex) {
         return error_outcome(ex.kind, ex.code, ex.message);
     } catch (const std::exception& ex) {
         log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + ex.what());
-        return error_outcome(
-            remote_exec::contract::ErrorKind::Internal,
-            "internal_error",
-            ex.what()
-        );
+        return catalog_error("internal_error", ex.what());
     }
-    return error_outcome(
-        remote_exec::contract::ErrorKind::Internal,
-        "internal_error",
-        "exec request failed"
-    );
+    return catalog_error("internal_error", "exec request failed");
 }
 
 } // namespace
@@ -922,18 +896,9 @@ ExecRpcOutcome ExecService::make_response(
 }
 
 ExecRpcOutcome ExecService::disabled_response() const {
-    return error_outcome(
-        remote_exec::contract::ErrorKind::InvalidInput,
-        "exec_disabled",
-        "command execution is disabled by daemon config"
-    );
+    return catalog_error("exec_disabled", "command execution is disabled by daemon config");
 }
 
 ExecRpcOutcome ExecService::busy_response() const {
-    return error_outcome(
-        remote_exec::contract::ErrorKind::Unavailable,
-        "busy",
-        "exec service is busy",
-        true
-    );
+    return catalog_error("busy", "exec service is busy");
 }

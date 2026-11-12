@@ -2,6 +2,7 @@
 
 #include "exec/exec_types.h"
 #include "platform/platform.h"
+#include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"
 
@@ -21,7 +22,7 @@ ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecP
     }
     if (size.rows == 0U || size.cols == 0U) {
         throw ExecRequestFailure(
-            remote_exec::contract::ErrorKind::InvalidInput,
+            rpc_error_spec("invalid_pty_size")->kind,
             "invalid_pty_size",
             "PTY rows and cols must be between 1 and 65535"
         );
@@ -57,7 +58,7 @@ ExecStartRequestSpec prepare_exec_start_request(
     parsed.tty_requested = request.tty;
     if (parsed.tty_requested && !context.capabilities.supports_pty) {
         throw ExecRequestFailure(
-            remote_exec::contract::ErrorKind::InvalidInput,
+            rpc_error_spec("tty_unsupported")->kind,
             "tty_unsupported",
             "tty is not supported on this host"
         );
@@ -66,7 +67,7 @@ ExecStartRequestSpec prepare_exec_start_request(
     parsed.login_requested = request.login.has ? request.login.value : context.allow_login_shell;
     if (parsed.login_requested && !context.allow_login_shell) {
         throw ExecRequestFailure(
-            remote_exec::contract::ErrorKind::InvalidInput,
+            rpc_error_spec("login_shell_disabled")->kind,
             "login_shell_disabled",
             "login shells are disabled by daemon config"
         );

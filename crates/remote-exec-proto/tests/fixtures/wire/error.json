@@ -2,6 +2,13 @@
   "kind": "invalid_input",
   "code": "bad_request",
   "message": "nope",
-  "details": null,
-  "retryable": false
+  "details": {
+    "field": "path"
+  },
+  "retryable": true,
+  "retry_after_ms": 25,
+  "target": "builder-a",
+  "instance_id": "00112233445566778899aabbccddeeff",
+  "operation": "exec_command",
+  "request_id": "req_1"
 }

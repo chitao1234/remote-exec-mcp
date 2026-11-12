@@ -521,11 +521,12 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
         ack.listen_endpoint.value = bound_endpoint;
     }
     if (!registered) {
+        const remote_exec::contract::ErrorSpec* spec = rpc_error_spec("port_bind_failed");
         ack.error.has = true;
-        ack.error.value.kind = "internal";
-        ack.error.value.code = "port_bind_failed";
+        ack.error.value.kind = remote_exec::contract::error_kind_name(spec->kind);
+        ack.error.value.code = spec->wire;
         ack.error.value.message = error.empty() ? "forward registration failed" : error;
-        ack.error.value.retryable = false;
+        ack.error.value.retryable = spec->retryable;
     }
     send_control(
         remote_exec::contract::MessageKind::ForwardRegisterAck,

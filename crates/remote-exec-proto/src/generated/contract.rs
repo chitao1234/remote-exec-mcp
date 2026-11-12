@@ -330,6 +330,24 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: true,
     },
     ErrorSpec {
+        variant: "DaemonBusy",
+        wire: "busy",
+        kind: ErrorKind::Unavailable,
+        retryable: true,
+    },
+    ErrorSpec {
+        variant: "DaemonUnavailable",
+        wire: "unavailable",
+        kind: ErrorKind::Unavailable,
+        retryable: true,
+    },
+    ErrorSpec {
+        variant: "ResponseTooLarge",
+        wire: "response_too_large",
+        kind: ErrorKind::ResourceExhausted,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "NotFound",
         wire: "not_found",
         kind: ErrorKind::NotFound,

@@ -102,10 +102,16 @@ bool check_id(const Json& fixture, const char* key, std::size_t expected_bytes) 
         std::fprintf(stderr, "id fixture %s has the wrong length\n", key);
         return false;
     }
-    for (std::size_t index = 0U; index < value.size(); ++index) {
-        std::uint8_t digit = 0U;
-        if (!hex_digit(value[index], &digit)) {
+    for (std::size_t index = 0U; index < value.size(); index += 2U) {
+        std::uint8_t high = 0U;
+        std::uint8_t low = 0U;
+        if (!hex_digit(value[index], &high) || !hex_digit(value[index + 1U], &low)) {
             std::fprintf(stderr, "id fixture %s is not lowercase hex\n", key);
+            return false;
+        }
+        const std::uint8_t byte = static_cast<std::uint8_t>((high << 4U) | low);
+        if (byte != static_cast<std::uint8_t>((index / 2U) % 256U)) {
+            std::fprintf(stderr, "id fixture %s does not match the shared vector\n", key);
             return false;
         }
     }

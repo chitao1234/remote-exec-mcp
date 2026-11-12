@@ -106,6 +106,12 @@ fn ids_fixture_matches_generated_id_sizes() {
         let value = fixture[key].as_str().unwrap();
         assert_eq!(value.len(), 32);
         assert!(value.chars().all(|ch| ch.is_ascii_hexdigit()));
+        let expected = (0..TARGET_ID_BYTES).fold(String::new(), |mut text, byte| {
+            use std::fmt::Write;
+            write!(&mut text, "{byte:02x}").unwrap();
+            text
+        });
+        assert_eq!(value, expected);
     }
 }
 

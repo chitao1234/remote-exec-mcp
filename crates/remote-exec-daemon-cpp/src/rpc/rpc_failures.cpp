@@ -101,3 +101,11 @@ remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code) {
 remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code) {
     return image_spec(code)->kind;
 }
+
+const remote_exec::contract::ErrorSpec* rpc_error_spec(const char* wire) {
+    const remote_exec::contract::ErrorSpec* spec = remote_exec::contract::error_spec_by_wire(wire);
+    if (spec == nullptr) {
+        spec = remote_exec::contract::error_spec_by_wire("internal_error");
+    }
+    return spec;
+}

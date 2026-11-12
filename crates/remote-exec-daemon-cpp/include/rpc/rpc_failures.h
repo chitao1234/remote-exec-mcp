@@ -46,3 +46,7 @@ const char* transfer_error_code_name(TransferRpcCode code);
 const char* image_error_code_name(ImageRpcCode code);
 remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code);
 remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code);
+
+// Catalog entry for a wire code, or the internal entry when the code is not
+// catalogued.
+const remote_exec::contract::ErrorSpec* rpc_error_spec(const char* wire);

@@ -1105,6 +1105,53 @@ async fn update_then_delete_same_file_runs_sequentially() {
 }
 
 #[tokio::test]
+async fn move_only_update_renames_source_to_destination() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let source = fixture.workdir.join("old.txt");
+    let destination = fixture.workdir.join("new.txt");
+    tokio::fs::write(&source, "unchanged\n").await.unwrap();
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        tokio::fs::metadata(&source).await.unwrap().ino()
+    };
+
+    let response = fixture
+        .rpc::<PatchApplyRequest, PatchApplyResponse>(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: concat!(
+                    "*** Begin Patch\n",
+                    "*** Update File: old.txt\n",
+                    "*** Move to: new.txt\n",
+                    "@@\n",
+                    "-unchanged\n",
+                    "+unchanged\n",
+                    "*** End Patch\n",
+                )
+                .to_string(),
+                workdir: Some(".".to_string()),
+            },
+        )
+        .await;
+
+    assert!(response.output.contains("M new.txt"));
+    assert!(tokio::fs::metadata(&source).await.is_err());
+    assert_eq!(
+        tokio::fs::read_to_string(&destination).await.unwrap(),
+        "unchanged\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            tokio::fs::metadata(&destination).await.unwrap().ino(),
+            inode
+        );
+    }
+}
+
+#[tokio::test]
 async fn move_then_update_destination_uses_planned_destination_content() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     tokio::fs::write(fixture.workdir.join("old.txt"), "before\n")

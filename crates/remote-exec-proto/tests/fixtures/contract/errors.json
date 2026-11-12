@@ -37,6 +37,24 @@
       "wire": "request_timeout"
     },
     {
+      "kind": "unavailable",
+      "retryable": true,
+      "variant": "DaemonBusy",
+      "wire": "busy"
+    },
+    {
+      "kind": "unavailable",
+      "retryable": true,
+      "variant": "DaemonUnavailable",
+      "wire": "unavailable"
+    },
+    {
+      "kind": "resource_exhausted",
+      "retryable": false,
+      "variant": "ResponseTooLarge",
+      "wire": "response_too_large"
+    },
+    {
       "kind": "not_found",
       "retryable": false,
       "variant": "NotFound",

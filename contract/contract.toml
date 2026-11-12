@@ -82,6 +82,23 @@ kind = "timeout"
 retryable = true
 
 [[error]]
+variant = "DaemonBusy"
+wire = "busy"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "DaemonUnavailable"
+wire = "unavailable"
+kind = "unavailable"
+retryable = true
+
+[[error]]
+variant = "ResponseTooLarge"
+wire = "response_too_large"
+kind = "resource_exhausted"
+
+[[error]]
 variant = "NotFound"
 wire = "not_found"
 kind = "not_found"
