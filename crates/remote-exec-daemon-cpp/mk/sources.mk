@@ -16,6 +16,7 @@ TRANSFER_SRCS = \
 TRANSFER_STREAM_SRCS = $(SOURCE_PREFIX)src/transfer/transfer_stream.cpp
 
 POLICY_SRCS = \
+	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(SOURCE_PREFIX)src/policy/file_ops.cpp \
@@ -292,6 +293,11 @@ WINDOWS_WINSOCK1_SOCKET_BACKEND_TEST_SRCS = \
 
 HOST_SANDBOX_SRCS = \
 	$(SOURCE_PREFIX)tests/test_sandbox.cpp \
+	$(POSIX_BASE_SRCS_NO_MAIN) \
+	$(POSIX_PROCESS_SESSION_SRCS)
+
+HOST_PATH_AUTHORITY_SRCS = \
+	$(SOURCE_PREFIX)tests/test_path_authority.cpp \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
 

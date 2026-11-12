@@ -7,7 +7,7 @@ set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 repo_root=$(CDPATH= cd -- "$project_root/../.." && pwd)
-fixture_dir="$repo_root/crates/remote-exec-proto/tests/fixtures/wire"
+fixture_dir="$repo_root/crates/remote-exec-proto/tests/fixtures"
 
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT INT TERM
@@ -17,6 +17,7 @@ trap 'rm -rf "$tmp_dir"' EXIT INT TERM
     -I "$project_root/include" \
     -I "$project_root/third_party" \
     "$project_root/src/generated/wire_codecs.cpp" \
+    "$project_root/src/mux/envelope.cpp" \
     "$project_root/tests/generated_wire_smoke.cpp" \
     -o "$tmp_dir/wire_smoke"
 

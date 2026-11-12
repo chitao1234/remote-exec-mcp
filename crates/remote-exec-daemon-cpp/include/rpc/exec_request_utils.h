@@ -3,15 +3,20 @@
 #include <stdexcept>
 #include <string>
 
+#include "generated/contract.h"
 #include "generated/wire_types.h"
 
 struct ExecRequestContext;
 
 class ExecRequestFailure : public std::runtime_error {
 public:
-    ExecRequestFailure(int status, const std::string& code, const std::string& message);
+    ExecRequestFailure(
+        remote_exec::contract::ErrorKind kind,
+        const std::string& code,
+        const std::string& message
+    );
 
-    int status;
+    remote_exec::contract::ErrorKind kind;
     std::string code;
     std::string message;
 };

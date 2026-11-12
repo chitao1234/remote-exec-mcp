@@ -80,8 +80,15 @@ pub fn tool_error(error: Error) -> CallToolResult {
     result
 }
 
-fn format_tool_error_without_logging(err: anyhow::Error) -> CallToolResult {
-    tool_error(extract_error(&err))
+fn format_tool_error_without_logging(
+    err: anyhow::Error,
+    include_structured_content: bool,
+) -> CallToolResult {
+    let mut result = tool_error(extract_error(&err));
+    if !include_structured_content {
+        result.structured_content = None;
+    }
+    result
 }
 
 fn extract_error(err: &anyhow::Error) -> Error {
@@ -205,7 +212,7 @@ pub(crate) async fn finish_scoped_tool_call_named(
 
         match result {
             Ok(output) => output.into_call_tool_result(include_structured_content),
-            Err(err) => format_tool_error_without_logging(err),
+            Err(err) => format_tool_error_without_logging(err, include_structured_content),
         }
     })
     .await
@@ -424,9 +431,10 @@ mod tests {
         context.set_target(DEFAULT_TEST_TARGET);
 
         let text = crate::request_context::scope(context, async {
-            error_text(format_tool_error_without_logging(anyhow::anyhow!(
-                "daemon unavailable"
-            )))
+            error_text(format_tool_error_without_logging(
+                anyhow::anyhow!("daemon unavailable"),
+                true,
+            ))
         })
         .await;
 
@@ -444,9 +452,10 @@ mod tests {
         let context = RequestContext::new("list_targets");
 
         let text = crate::request_context::scope(context, async {
-            error_text(format_tool_error_without_logging(anyhow::anyhow!(
-                "bad list"
-            )))
+            error_text(format_tool_error_without_logging(
+                anyhow::anyhow!("bad list"),
+                true,
+            ))
         })
         .await;
 
@@ -478,5 +487,21 @@ mod tests {
                 .expect("request id")
                 .starts_with("req_")
         );
+    }
+
+    #[tokio::test]
+    async fn tool_errors_omit_structured_content_when_disabled() {
+        let result = super::finish_scoped_tool_call_named(
+            "read".to_string(),
+            false,
+            Box::pin(async { Err(anyhow::anyhow!("boom")) }),
+        )
+        .await;
+
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let text = error_text(result);
+        assert!(text.contains("request_id=req_"), "{text}");
+        assert!(text.contains("boom"), "{text}");
     }
 }

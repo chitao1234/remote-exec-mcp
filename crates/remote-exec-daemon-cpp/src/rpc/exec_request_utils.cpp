@@ -21,7 +21,7 @@ ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecP
     }
     if (size.rows == 0U || size.cols == 0U) {
         throw ExecRequestFailure(
-            400,
+            remote_exec::contract::ErrorKind::InvalidInput,
             "invalid_pty_size",
             "PTY rows and cols must be between 1 and 65535"
         );
@@ -35,11 +35,11 @@ ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecP
 } // namespace
 
 ExecRequestFailure::ExecRequestFailure(
-    int status_value,
+    remote_exec::contract::ErrorKind kind_value,
     const std::string& code_value,
     const std::string& message_value
 )
-    : std::runtime_error(message_value), status(status_value), code(code_value),
+    : std::runtime_error(message_value), kind(kind_value), code(code_value),
       message(message_value) {
 }
 
@@ -56,13 +56,17 @@ ExecStartRequestSpec prepare_exec_start_request(
     parsed.cmd = request.cmd;
     parsed.tty_requested = request.tty;
     if (parsed.tty_requested && !context.capabilities.supports_pty) {
-        throw ExecRequestFailure(400, "tty_unsupported", "tty is not supported on this host");
+        throw ExecRequestFailure(
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "tty_unsupported",
+            "tty is not supported on this host"
+        );
     }
 
     parsed.login_requested = request.login.has ? request.login.value : context.allow_login_shell;
     if (parsed.login_requested && !context.allow_login_shell) {
         throw ExecRequestFailure(
-            400,
+            remote_exec::contract::ErrorKind::InvalidInput,
             "login_shell_disabled",
             "login shells are disabled by daemon config"
         );

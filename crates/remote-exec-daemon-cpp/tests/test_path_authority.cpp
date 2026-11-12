@@ -1,0 +1,83 @@
+#include <cstdio>
+#include <string>
+
+#include "policy/path_authority.h"
+#include "test_assert.h"
+#include "test_filesystem.h"
+
+namespace fs = test_fs;
+
+namespace {
+
+fs::path make_test_root() {
+    const fs::path root = fs::unique_test_root("remote-exec-cpp-path-authority-test");
+    fs::remove_all(root);
+    fs::create_directories(root);
+    return root;
+}
+
+std::string read_all(const ScopedFile& file) {
+    std::string text;
+    char buffer[64];
+    while (true) {
+        const std::size_t received = std::fread(buffer, 1, sizeof(buffer), file.get());
+        if (received > 0U) {
+            text.append(buffer, received);
+        }
+        if (received < sizeof(buffer)) {
+            break;
+        }
+    }
+    return text;
+}
+
+} // namespace
+
+int main() {
+    const fs::path root = make_test_root();
+    const std::string default_workdir = root.string();
+    const std::string empty_root;
+    const PathResolutionContext context(default_workdir, empty_root, nullptr);
+    const PathAuthority authority(context);
+
+    const std::string source = authority.resolve("nested/one.txt", SANDBOX_WRITE);
+    {
+        ScopedFile output = authority.open_write(source, true);
+        TEST_ASSERT(output.valid());
+        TEST_ASSERT(std::fwrite("hello", 1, 5, output.get()) == 5U);
+        TEST_ASSERT(output.close() == 0);
+    }
+
+    path_utils::PathMetadata metadata;
+    TEST_ASSERT(authority.stat(source, &metadata));
+    TEST_ASSERT(metadata.is_regular_file);
+    TEST_ASSERT(metadata.size == 5U);
+
+    {
+        ScopedFile input = authority.open_read(source);
+        TEST_ASSERT(input.valid());
+        TEST_ASSERT(read_all(input) == "hello");
+    }
+
+    const std::string destination = authority.resolve("nested/two.txt", SANDBOX_WRITE);
+    TEST_ASSERT(authority.rename(source, destination));
+    TEST_ASSERT(!authority.open_read(source).valid());
+    TEST_ASSERT(authority.stat(destination, &metadata));
+    TEST_ASSERT(metadata.size == 5U);
+
+    FilesystemSandbox sandbox;
+    sandbox.write.allow.push_back((root / "allowed").string());
+    const CompiledFilesystemSandbox compiled = compile_filesystem_sandbox(sandbox);
+    const PathResolutionContext sandboxed_context(default_workdir, empty_root, &compiled);
+    const PathAuthority sandboxed(sandboxed_context);
+    bool denied = false;
+    try {
+        (void)sandboxed.resolve("../escape.txt", SANDBOX_WRITE);
+    } catch (const SandboxError&) {
+        denied = true;
+    }
+    TEST_ASSERT(denied);
+
+    fs::remove_all(root);
+    return 0;
+}

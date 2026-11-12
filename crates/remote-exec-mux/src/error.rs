@@ -54,16 +54,17 @@ pub fn domain_to_wire(error: &DomainError) -> WireError {
         kind: error.kind.as_str().to_string(),
         code: error.code.as_str().to_string(),
         message: error.message.clone(),
+        details: error.details.clone(),
         retryable: error.retryable,
+        retry_after_ms: error.retry_after_ms,
+        target: error.target.clone(),
+        instance_id: error.instance_id.clone(),
+        operation: error.operation.clone(),
+        request_id: error.request_id.clone(),
     }
 }
 
 /// Convert a wire error back to the rich host error.
 pub fn wire_to_domain(error: &WireError) -> DomainError {
-    DomainError::from_wire(
-        &error.kind,
-        &error.code,
-        error.message.clone(),
-        error.retryable,
-    )
+    DomainError::from_wire(error)
 }

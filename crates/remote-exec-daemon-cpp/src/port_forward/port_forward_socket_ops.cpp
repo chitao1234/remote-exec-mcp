@@ -31,11 +31,7 @@ int protocol_to_socktype(const std::string& protocol) {
     if (protocol == "udp") {
         return SOCK_DGRAM;
     }
-    throw PortForwardError(
-        400,
-        "bad_request",
-        "unsupported port forward protocol `" + protocol + "`"
-    );
+    throw PortForwardError("bad_request", "unsupported port forward protocol `" + protocol + "`");
 }
 
 int protocol_to_ipproto(const std::string& protocol) {
@@ -45,17 +41,13 @@ int protocol_to_ipproto(const std::string& protocol) {
     if (protocol == "udp") {
         return IPPROTO_UDP;
     }
-    throw PortForwardError(
-        400,
-        "bad_request",
-        "unsupported port forward protocol `" + protocol + "`"
-    );
+    throw PortForwardError("bad_request", "unsupported port forward protocol `" + protocol + "`");
 }
 
 ParsedPortForwardEndpoint endpoint_to_host_port(const std::string& endpoint) {
     const ParsedPortForwardEndpoint parsed = parse_port_forward_endpoint(endpoint);
     if (parsed.host.empty()) {
-        throw PortForwardError(400, "invalid_endpoint", "endpoint host must not be empty");
+        throw PortForwardError("invalid_endpoint", "endpoint host must not be empty");
     }
     parse_port_number(parsed.port);
     return parsed;
@@ -71,7 +63,6 @@ std::vector<SocketAddress> resolve_endpoint(
 #ifdef REMOTE_EXEC_CPP_WINSOCK1
     if (parsed.host.find(':') != std::string::npos) {
         throw PortForwardError(
-            400,
             error_code,
             "IPv6 endpoint `" + endpoint
                 + "` is not supported by the Winsock 1 Windows build; use an IPv4 endpoint"
@@ -100,7 +91,7 @@ std::vector<SocketAddress> resolve_endpoint(
         if (!resolve_error.empty()) {
             message << ": " << resolve_error;
         }
-        throw PortForwardError(400, error_code, message.str());
+        throw PortForwardError(error_code, message.str());
     }
     return addresses;
 }
@@ -111,11 +102,11 @@ void set_socket_nonblocking(SOCKET socket, bool enabled) {
 #ifdef _WIN32
     u_long mode = enabled ? 1UL : 0UL;
     if (ioctlsocket(socket, FIONBIO, &mode) != 0) {
-        throw PortForwardError(400, "port_connect_failed", socket_error_message("ioctlsocket"));
+        throw PortForwardError("port_connect_failed", socket_error_message("ioctlsocket"));
     }
 #else
     if (!posix_fd::set_nonblocking(socket, enabled)) {
-        throw PortForwardError(400, "port_connect_failed", socket_error_message("fcntl"));
+        throw PortForwardError("port_connect_failed", socket_error_message("fcntl"));
     }
 #endif
 }
@@ -124,7 +115,7 @@ namespace {
 bool wait_for_connect(SOCKET socket, unsigned long timeout_ms) {
     const int selected = wait_socket_writable(socket, timeout_ms);
     if (selected < 0) {
-        throw PortForwardError(400, "port_connect_failed", socket_error_message("poll"));
+        throw PortForwardError("port_connect_failed", socket_error_message("poll"));
     }
     return selected > 0;
 }
@@ -149,13 +140,13 @@ bool tcp_connect_with_timeout(
 
     if (!wait_for_connect(socket, timeout_ms)) {
         set_socket_nonblocking(socket, false);
-        throw PortForwardError(400, "port_connect_failed", "tcp connect timed out");
+        throw PortForwardError("port_connect_failed", "tcp connect timed out");
     }
 
     int socket_error = 0;
     if (socket_error_option(socket, &socket_error) != 0) {
         set_socket_nonblocking(socket, false);
-        throw PortForwardError(400, "port_connect_failed", socket_error_message("getsockopt"));
+        throw PortForwardError("port_connect_failed", socket_error_message("getsockopt"));
     }
     set_socket_nonblocking(socket, false);
     if (socket_error != 0) {
@@ -208,7 +199,7 @@ std::string socket_local_endpoint(SOCKET socket) {
     std::memset(&address, 0, sizeof(address));
     socklen_t address_len = sizeof(address);
     if (socket_name(socket, reinterpret_cast<sockaddr*>(&address), &address_len) != 0) {
-        throw PortForwardError(400, "port_bind_failed", socket_error_message("getsockname"));
+        throw PortForwardError("port_bind_failed", socket_error_message("getsockname"));
     }
     return printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&address), address_len);
 }
@@ -230,13 +221,13 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
     );
 
     if (bound_socket == INVALID_SOCKET) {
-        throw PortForwardError(400, "port_bind_failed", socket_error_message("bind"));
+        throw PortForwardError("port_bind_failed", socket_error_message("bind"));
     }
 
     if (protocol == "tcp" && listen_socket(bound_socket, SOMAXCONN) != 0) {
         const std::string message = socket_error_message("listen");
         close_socket(bound_socket);
-        throw PortForwardError(400, "port_bind_failed", message);
+        throw PortForwardError("port_bind_failed", message);
     }
 
     return bound_socket;
@@ -265,7 +256,7 @@ SOCKET connect_port_forward_socket(
     );
 
     if (connected_socket == INVALID_SOCKET) {
-        throw PortForwardError(400, "port_connect_failed", socket_error_message("connect"));
+        throw PortForwardError("port_connect_failed", socket_error_message("connect"));
     }
 
     return connected_socket;
@@ -276,7 +267,7 @@ void send_all_socket(SOCKET socket, const char* data, std::size_t size) {
     while (offset < size) {
         const int sent = send_bounded(socket, data + offset, size - offset, 0);
         if (sent <= 0) {
-            throw PortForwardError(400, "port_write_failed", socket_error_message("send"));
+            throw PortForwardError("port_write_failed", socket_error_message("send"));
         }
         offset += static_cast<std::size_t>(sent);
     }
@@ -290,11 +281,7 @@ SocketAddress parse_port_forward_peer(const std::string& peer) {
     const std::vector<SocketAddress> addresses =
         resolve_endpoint(peer, "udp", false, "invalid_endpoint");
     if (addresses.empty()) {
-        throw PortForwardError(
-            400,
-            "invalid_endpoint",
-            "unable to resolve UDP peer `" + peer + "`"
-        );
+        throw PortForwardError("invalid_endpoint", "unable to resolve UDP peer `" + peer + "`");
     }
     return addresses.front();
 }

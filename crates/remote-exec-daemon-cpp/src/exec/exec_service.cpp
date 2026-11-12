@@ -67,30 +67,6 @@ double wall_time_seconds(std::uint64_t started_at_ms) {
     return static_cast<double>(now - started_at_ms) / 1000.0;
 }
 
-remote_exec::contract::ErrorKind kind_for_status(int status) {
-    using remote_exec::contract::ErrorKind;
-    switch (status) {
-    case 400:
-        return ErrorKind::InvalidInput;
-    case 403:
-        return ErrorKind::PermissionDenied;
-    case 404:
-        return ErrorKind::NotFound;
-    case 408:
-        return ErrorKind::Timeout;
-    case 409:
-        return ErrorKind::Conflict;
-    case 429:
-        return ErrorKind::ResourceExhausted;
-    case 501:
-        return ErrorKind::Unsupported;
-    case 503:
-        return ErrorKind::Unavailable;
-    default:
-        return ErrorKind::Internal;
-    }
-}
-
 ExecRpcOutcome error_outcome(
     remote_exec::contract::ErrorKind kind,
     const std::string& code,
@@ -150,14 +126,18 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
             ex.what()
         );
     } catch (const ExecRequestFailure& ex) {
-        return error_outcome(kind_for_status(ex.status), ex.code, ex.message);
+        return error_outcome(ex.kind, ex.code, ex.message);
     } catch (const std::exception& ex) {
         log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + ex.what());
-        return error_outcome(remote_exec::contract::ErrorKind::Internal, "internal", ex.what());
+        return error_outcome(
+            remote_exec::contract::ErrorKind::Internal,
+            "internal_error",
+            ex.what()
+        );
     }
     return error_outcome(
         remote_exec::contract::ErrorKind::Internal,
-        "internal",
+        "internal_error",
         "exec request failed"
     );
 }

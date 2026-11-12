@@ -8,6 +8,7 @@ HOST_POSIX_TESTS = \
 	PATCH \
 	CONFIG \
 	SANDBOX \
+	PATH_AUTHORITY \
 	MUX \
 	MUX_CONNECTION \
 	CANONICAL_TEXT \
@@ -19,6 +20,7 @@ HOST_BASIC_MUTEX_BIN = test_basic_mutex
 HOST_PATCH_BIN = test_patch
 HOST_CONFIG_BIN = test_config
 HOST_SANDBOX_BIN = test_sandbox
+HOST_PATH_AUTHORITY_BIN = test_path_authority
 HOST_MUX_BIN = test_yamux
 HOST_MUX_CONNECTION_BIN = test_mux_connection
 HOST_CANONICAL_TEXT_BIN = test_canonical_text
@@ -30,6 +32,7 @@ HOST_BASIC_MUTEX_NAME = basic-mutex
 HOST_PATCH_NAME = patch
 HOST_CONFIG_NAME = config
 HOST_SANDBOX_NAME = sandbox
+HOST_PATH_AUTHORITY_NAME = path-authority
 HOST_MUX_NAME = mux
 HOST_MUX_CONNECTION_NAME = mux-connection
 HOST_CANONICAL_TEXT_NAME = canonical-text
@@ -41,6 +44,7 @@ HOST_BASIC_MUTEX_TEST_TARGET = test-host-basic-mutex
 HOST_PATCH_TEST_TARGET = test-host-patch
 HOST_CONFIG_TEST_TARGET = test-host-config
 HOST_SANDBOX_TEST_TARGET = test-host-sandbox
+HOST_PATH_AUTHORITY_TEST_TARGET = test-host-path-authority
 HOST_MUX_TEST_TARGET = test-host-mux
 HOST_MUX_CONNECTION_TEST_TARGET = test-host-mux-connection
 HOST_CANONICAL_TEXT_TEST_TARGET = test-host-canonical-text

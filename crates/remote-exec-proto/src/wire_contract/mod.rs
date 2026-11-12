@@ -138,8 +138,26 @@ pub struct Error {
     pub code: String,
     /// Human-readable message.
     pub message: String,
+    /// Structured detail for callers and logs.
+    #[serde(default)]
+    pub details: serde_json::Value,
     /// Whether a retry may succeed.
     pub retryable: bool,
+    /// Optional retry delay hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u32>,
+    /// Target selected by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Daemon instance that produced the error, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Operation name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Request correlation id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// First message on a broker-daemon connection.

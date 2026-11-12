@@ -6,11 +6,14 @@ mod verify;
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::io::AsyncWriteExt;
+
 use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode};
 
 use crate::{
     AppState, HostRpcError,
     error::{PatchError, logged_bad_request},
+    path_authority::PathAuthority,
 };
 
 const LF: &str = "\n";
@@ -176,10 +179,8 @@ async fn add_file(
         Err(error) => return Err(error.into()),
     };
 
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(path, content).await?;
+    let authority = PathAuthority::for_state(state);
+    write_patch_file(&authority, &resolved_path, true, &content).await?;
     Ok(format!("A {summary_path}"))
 }
 
@@ -228,16 +229,36 @@ async fn update_file(
     let summary_path = verify::display_relative(cwd, &destination_path);
 
     if !remove_source {
-        tokio::fs::write(destination_path, content).await?;
+        let authority = PathAuthority::for_state(state);
+        write_patch_file(&authority, &resolved_destination_path, false, &content).await?;
         return Ok(format!("M {summary_path}"));
     }
 
-    if let Some(parent) = destination_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    let authority = PathAuthority::for_state(state);
+    if content == current.encode(&current.text)? {
+        if let Some(parent) = destination_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        authority
+            .rename(&resolved_source_path, &resolved_destination_path)
+            .await?;
+        return Ok(format!("M {summary_path}"));
     }
-    tokio::fs::write(&destination_path, content).await?;
+
+    write_patch_file(&authority, &resolved_destination_path, true, &content).await?;
     tokio::fs::remove_file(&source_path).await?;
     Ok(format!("M {summary_path}"))
+}
+
+async fn write_patch_file(
+    authority: &PathAuthority<'_>,
+    path: &crate::host_path::ResolvedHostPath,
+    create_parent: bool,
+    content: &[u8],
+) -> Result<(), std::io::Error> {
+    let mut file = authority.open_write(path, create_parent).await?;
+    file.write_all(content).await?;
+    file.flush().await
 }
 
 fn detect_line_ending(text: &str) -> &'static str {

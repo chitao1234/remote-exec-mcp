@@ -115,3 +115,76 @@ impl<'a> PathAuthority<'a> {
         tokio::fs::metadata(path.path()).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::PathAuthority;
+    use crate::HostRuntimeConfig;
+    use crate::config::DEFAULT_MAX_OPEN_SESSIONS;
+    use crate::sandbox::SandboxAccess;
+    use crate::state::build_runtime_state;
+
+    fn test_state(workdir: &std::path::Path) -> crate::HostRuntimeState {
+        build_runtime_state(HostRuntimeConfig {
+            target: "path-authority-test".to_string(),
+            daemon_id: "path-authority-test".to_string(),
+            default_workdir: workdir.to_path_buf(),
+            windows_posix_root: None,
+            sandbox: None,
+            enable_transfer_compression: false,
+            transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
+            max_open_sessions: DEFAULT_MAX_OPEN_SESSIONS,
+            allow_login_shell: false,
+            allow_exec: false,
+            allow_apply_patch: false,
+            pty: crate::PtyMode::None,
+            default_shell: None,
+            yield_time: crate::YieldTimeConfig::default(),
+            exec_replay: crate::ExecReplayConfig {
+                dir: workdir.join("exec-replay"),
+                ..Default::default()
+            },
+            port_forward_limits: Default::default(),
+            experimental_apply_patch_target_encoding_autodetect: false,
+            process_environment: crate::ProcessEnvironment::capture_current(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_write_read_stat_and_rename_round_trip() {
+        let workdir = std::env::temp_dir().join(format!(
+            "remote-exec-path-authority-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workdir).unwrap();
+        let state = test_state(&workdir);
+        let authority = PathAuthority::for_state(&state);
+
+        let source = authority
+            .resolve("nested/one.txt", SandboxAccess::Write)
+            .unwrap();
+        let mut file = authority.open_write(&source, true).await.unwrap();
+        file.write_all(b"hello").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        assert_eq!(authority.stat(&source).await.unwrap().len(), 5);
+        let mut file = authority.open_read(&source).await.unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).await.unwrap();
+        assert_eq!(text, "hello");
+        assert!(authority.stat(&source).await.unwrap().is_file());
+
+        let destination = authority
+            .resolve("nested/two.txt", SandboxAccess::Write)
+            .unwrap();
+        authority.rename(&source, &destination).await.unwrap();
+        assert!(authority.open_read(&source).await.is_err());
+        assert_eq!(authority.stat(&destination).await.unwrap().len(), 5);
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+}

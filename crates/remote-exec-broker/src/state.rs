@@ -439,7 +439,7 @@ impl BrokerState {
     async fn verified_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
         let handle = self.configured_target(name)?;
         if let Err(err) = handle.ensure_daemon_info_cached(name).await {
-            self.trigger_remote_target_health_recheck(name);
+            self.trigger_remote_target_health_recheck_if_daemon_error(name, &err);
             return Err(err);
         }
         Ok(handle)
@@ -947,5 +947,36 @@ mod tests {
         };
 
         assert!(intervals.is_due(Some(&health), now));
+    }
+
+    #[test]
+    fn health_recheck_ignores_client_side_error_kinds() {
+        use super::anyhow_error_is_unavailable;
+        use remote_exec_proto::error::Error;
+        use remote_exec_proto::rpc::RpcErrorCode;
+
+        for code in [
+            RpcErrorCode::NotFound,
+            RpcErrorCode::BadRequest,
+            RpcErrorCode::SandboxDenied,
+            RpcErrorCode::StdinClosed,
+        ] {
+            let err = anyhow::Error::new(Error::new(code, "nope"));
+            assert!(
+                !anyhow_error_is_unavailable(&err),
+                "{code:?} must not trigger a health probe"
+            );
+        }
+
+        for code in [
+            RpcErrorCode::RequestTimeout,
+            RpcErrorCode::PortTunnelUnavailable,
+        ] {
+            let err = anyhow::Error::new(Error::new(code, "retry"));
+            assert!(
+                anyhow_error_is_unavailable(&err),
+                "{code:?} must trigger a health probe"
+            );
+        }
     }
 }

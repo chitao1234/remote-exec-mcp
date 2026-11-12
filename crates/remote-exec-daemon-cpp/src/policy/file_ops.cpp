@@ -12,6 +12,7 @@
 #include "core/text_file.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
+#include "policy/path_authority.h"
 #include "policy/path_policy.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/server_request_utils.h"
@@ -37,8 +38,8 @@ std::string system_error_detail() {
 #endif
 }
 
-std::string read_file_bytes(const std::string& path) {
-    ScopedFile input(path_utils::open_file(path, "rb"));
+std::string read_file_bytes(const PathAuthority& authority, const std::string& path) {
+    ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
         throw FileFailure(
             FileRpcCode::ReadFailed,
@@ -66,8 +67,13 @@ std::string read_file_bytes(const std::string& path) {
     return bytes;
 }
 
-void write_file_bytes(const std::string& path, const std::string& content) {
-    ScopedFile output(path_utils::open_file(path, "wb"));
+void write_file_bytes(
+    const PathAuthority& authority,
+    const std::string& path,
+    const std::string& content,
+    bool create_parent
+) {
+    ScopedFile output = authority.open_write(path, create_parent);
     if (!output.valid()) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
@@ -145,18 +151,6 @@ std::string encode_text(const TextFile& file, const std::string& text, const std
     }
 }
 
-std::string resolve_relative_to_workdir(
-    const PathResolutionContext& paths,
-    const std::string& raw_path
-) {
-    return resolve_input_path_for_policy(
-        host_path_policy(),
-        paths.default_workdir,
-        raw_path,
-        paths.windows_posix_root
-    );
-}
-
 std::string read_and_check(
     const PathResolutionContext& paths,
     const TextDecodeSettings& settings,
@@ -164,11 +158,11 @@ std::string read_and_check(
     std::uint64_t max_bytes,
     SandboxAccess access
 ) {
-    const std::string path = resolve_relative_to_workdir(paths, raw_path);
-    authorize_sandbox_path(paths, access, path);
+    const PathAuthority authority(paths);
+    const std::string path = authority.resolve(raw_path, access);
     require_regular_file(path);
 
-    const std::string bytes = read_file_bytes(path);
+    const std::string bytes = read_file_bytes(authority, path);
     enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()), max_bytes);
     (void)settings;
     return bytes;
@@ -356,12 +350,12 @@ FileWriteOutcome write_file_text(
         throw FileFailure(FileRpcCode::InvalidRequest, "write.max_bytes must be greater than zero");
     }
 
-    const std::string path = resolve_relative_to_workdir(paths, request.path);
-    authorize_sandbox_path(paths, SANDBOX_WRITE, path);
+    const PathAuthority authority(paths);
+    const std::string path = authority.resolve(request.path, SANDBOX_WRITE);
 
     path_utils::PathMetadata metadata;
     bool exists = false;
-    if (path_utils::path_metadata(path, &metadata)) {
+    if (authority.stat(path, &metadata)) {
         if (!metadata.is_regular_file) {
             throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
         }
@@ -372,11 +366,13 @@ FileWriteOutcome write_file_text(
     // An existing file keeps its detected encoding; a new file is written as
     // UTF-8.
     const std::string content =
-        exists
-            ? encode_text(decode_text(read_file_bytes(path), settings, path), request.content, path)
-            : request.content;
-    path_utils::create_parent_directories(path);
-    write_file_bytes(path, content);
+        exists ? encode_text(
+                     decode_text(read_file_bytes(authority, path), settings, path),
+                     request.content,
+                     path
+                 )
+               : request.content;
+    write_file_bytes(authority, path, content, true);
 
     const std::uint64_t line_count = count_lines(request.content);
     LogMessageBuilder summary("file/write");
@@ -403,11 +399,11 @@ FileEditOutcome edit_file_text(
         throw FileFailure(FileRpcCode::InvalidRequest, "edit.old_string must not be empty");
     }
 
-    const std::string path = resolve_relative_to_workdir(paths, request.path);
-    authorize_sandbox_path(paths, SANDBOX_WRITE, path);
+    const PathAuthority authority(paths);
+    const std::string path = authority.resolve(request.path, SANDBOX_WRITE);
     require_regular_file(path);
 
-    const std::string bytes = read_file_bytes(path);
+    const std::string bytes = read_file_bytes(authority, path);
     enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()), request.max_bytes);
 
     const TextFile file = decode_text(bytes, settings, path);
@@ -433,7 +429,7 @@ FileEditOutcome edit_file_text(
         updated.replace(position, request.old_string.size(), request.new_string);
     }
 
-    write_file_bytes(path, encode_text(file, updated, path));
+    write_file_bytes(authority, path, encode_text(file, updated, path), false);
 
     const std::uint64_t line_count = count_lines(updated);
     LogMessageBuilder summary("file/edit");

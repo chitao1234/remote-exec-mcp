@@ -11,6 +11,8 @@ mod wire;
 
 const RUST_OUT: &str = "crates/remote-exec-proto/src/generated/contract.rs";
 const CPP_OUT: &str = "crates/remote-exec-daemon-cpp/include/generated/contract.h";
+const IDS_FIXTURE: &str = "crates/remote-exec-proto/tests/fixtures/contract/ids.json";
+const ERRORS_FIXTURE: &str = "crates/remote-exec-proto/tests/fixtures/contract/errors.json";
 
 #[derive(Debug, Deserialize)]
 struct Contract {
@@ -109,13 +111,48 @@ fn main() -> Result<()> {
     let ok_cpp = emit(&root, CPP_OUT, &cpp, check)?;
     let ok_wire = wire::generate(&root, check)?;
     let ok_schemas = schemas::generate(&root, check)?;
-    if !ok_rust || !ok_cpp || !ok_wire || !ok_schemas {
+    let ok_fixtures = emit_fixtures(&root, &contract, check)?;
+    if !ok_rust || !ok_cpp || !ok_wire || !ok_schemas || !ok_fixtures {
         bail!("generated contract is out of date; run `cargo run -p xtask -- gen`");
     }
     if check {
         println!("contract is up to date");
     }
     Ok(())
+}
+
+fn emit_fixtures(root: &Path, contract: &Contract, check: bool) -> Result<bool> {
+    let ids = serde_json::json!({
+        "target_id": hex_id(contract.ids.target_id_bytes),
+        "instance_id": hex_id(contract.ids.instance_id_bytes),
+        "object_id": hex_id(contract.ids.object_id_bytes),
+        "target_id_bytes": contract.ids.target_id_bytes,
+        "instance_id_bytes": contract.ids.instance_id_bytes,
+        "object_id_bytes": contract.ids.object_id_bytes,
+    });
+    let errors = serde_json::json!({
+        "kinds": contract.error_kind.iter().map(|kind| kind.name.clone()).collect::<Vec<_>>(),
+        "errors": contract.error.iter().map(|error| serde_json::json!({
+            "variant": error.variant,
+            "wire": error.wire,
+            "kind": error.kind,
+            "retryable": error.retryable,
+        })).collect::<Vec<_>>(),
+    });
+    let ids_text = serde_json::to_string_pretty(&ids)? + "\n";
+    let errors_text = serde_json::to_string_pretty(&errors)? + "\n";
+    let mut ok = true;
+    ok &= emit(root, IDS_FIXTURE, &ids_text, check)?;
+    ok &= emit(root, ERRORS_FIXTURE, &errors_text, check)?;
+    Ok(ok)
+}
+
+fn hex_id(bytes: usize) -> String {
+    let mut value = String::with_capacity(bytes * 2);
+    for index in 0..bytes {
+        value.push_str(&format!("{:02x}", index % 256));
+    }
+    value
 }
 
 fn validate(contract: &Contract) -> Result<()> {

@@ -1,5 +1,8 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
+use remote_exec_proto::generated::contract::{
+    ERROR_SPECS, INSTANCE_ID_BYTES, OBJECT_ID_BYTES, TARGET_ID_BYTES,
+};
 use remote_exec_proto::port_tunnel::{
     FrameType, HEADER_LEN, MAX_DATA_LEN, MAX_META_LEN, PREFACE, TUNNEL_PROTOCOL_VERSION,
     TUNNEL_PROTOCOL_VERSION_HEADER, UPGRADE_TOKEN,
@@ -90,4 +93,32 @@ fn port_tunnel_frame_type_mapping_matches_shared_contract_fixture() {
     ]);
 
     assert_eq!(port_tunnel_contract().frame_types, expected);
+}
+
+#[test]
+fn ids_fixture_matches_generated_id_sizes() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/contract/ids.json")).unwrap();
+    assert_eq!(fixture["target_id_bytes"], TARGET_ID_BYTES);
+    assert_eq!(fixture["instance_id_bytes"], INSTANCE_ID_BYTES);
+    assert_eq!(fixture["object_id_bytes"], OBJECT_ID_BYTES);
+    for key in ["target_id", "instance_id", "object_id"] {
+        let value = fixture[key].as_str().unwrap();
+        assert_eq!(value.len(), 32);
+        assert!(value.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+}
+
+#[test]
+fn error_catalogue_fixture_matches_generated_catalogue() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/contract/errors.json")).unwrap();
+    let errors = fixture["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), ERROR_SPECS.len());
+    for (expected, actual) in errors.iter().zip(ERROR_SPECS) {
+        assert_eq!(expected["variant"], actual.variant);
+        assert_eq!(expected["wire"], actual.wire);
+        assert_eq!(expected["kind"], actual.kind.as_str());
+        assert_eq!(expected["retryable"], actual.retryable);
+    }
 }

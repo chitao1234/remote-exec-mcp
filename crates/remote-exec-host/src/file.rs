@@ -2,6 +2,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::io::AsyncWriteExt;
+
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
     FileWriteResponse,
@@ -104,7 +106,7 @@ pub async fn write_file_local(
     let content =
         encode_for_existing_file(&state, path, &req.content, !target.created, req.max_bytes)
             .await?;
-    tokio::fs::write(path, content)
+    write_all(&authority, &resolved_path, false, &content)
         .await
         .map_err(|err| write_error(path, err))?;
     let line_count = count_lines(&req.content);
@@ -189,7 +191,7 @@ pub async fn edit_file_local(
     let content = text
         .encode(&updated)
         .map_err(|err| text_write_encoding_error(path, err))?;
-    tokio::fs::write(path, content)
+    write_all(&authority, &resolved_path, false, &content)
         .await
         .map_err(|err| write_error(path, err))?;
     let line_count = count_lines(&updated);
@@ -224,6 +226,17 @@ fn resolve_file_path(
     access: SandboxAccess,
 ) -> Result<ResolvedHostPath, FileError> {
     authority.resolve(raw, access).map_err(FileError::from)
+}
+
+async fn write_all(
+    authority: &PathAuthority<'_>,
+    path: &ResolvedHostPath,
+    create_parent: bool,
+    content: &[u8],
+) -> std::io::Result<()> {
+    let mut file = authority.open_write(path, create_parent).await?;
+    file.write_all(content).await?;
+    file.flush().await
 }
 
 async fn ensure_writable_file_target(

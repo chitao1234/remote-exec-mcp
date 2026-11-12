@@ -111,29 +111,46 @@ impl Error {
     }
 
     /// Decode the transport-neutral wire error into the richer host error.
-    pub fn from_wire(kind: &str, code: &str, message: impl Into<String>, retryable: bool) -> Self {
-        let kind = match kind {
-            "invalid_input" => ErrorKind::InvalidInput,
-            "not_found" => ErrorKind::NotFound,
-            "permission_denied" => ErrorKind::PermissionDenied,
-            "conflict" => ErrorKind::Conflict,
-            "unavailable" => ErrorKind::Unavailable,
-            "timeout" => ErrorKind::Timeout,
-            "resource_exhausted" => ErrorKind::ResourceExhausted,
-            "unsupported" => ErrorKind::Unsupported,
-            _ => ErrorKind::Internal,
-        };
+    pub fn from_wire(wire: &crate::wire_contract::Error) -> Self {
+        let code = DomainCode::raw(wire.code.clone());
+        let known = RpcErrorCode::from_wire_value(&wire.code);
+        if known.is_none() {
+            let details = if wire.details.is_null() {
+                serde_json::json!({ "raw_code": wire.code })
+            } else {
+                let mut details = wire.details.clone();
+                if let serde_json::Value::Object(object) = &mut details {
+                    object.insert(
+                        "raw_code".to_string(),
+                        serde_json::Value::String(wire.code.clone()),
+                    );
+                }
+                details
+            };
+            return Self {
+                kind: ErrorKind::Internal,
+                code,
+                message: wire.message.clone(),
+                details,
+                retryable: wire.retryable,
+                retry_after_ms: wire.retry_after_ms,
+                target: wire.target.clone(),
+                instance_id: wire.instance_id.clone(),
+                operation: wire.operation.clone(),
+                request_id: wire.request_id.clone(),
+            };
+        }
         Self {
-            kind,
-            code: DomainCode::raw(code),
-            message: message.into(),
-            details: serde_json::Value::Null,
-            retryable,
-            retry_after_ms: None,
-            target: None,
-            instance_id: None,
-            operation: None,
-            request_id: None,
+            kind: known.map(RpcErrorCode::kind).unwrap_or(ErrorKind::Internal),
+            code,
+            message: wire.message.clone(),
+            details: wire.details.clone(),
+            retryable: wire.retryable,
+            retry_after_ms: wire.retry_after_ms,
+            target: wire.target.clone(),
+            instance_id: wire.instance_id.clone(),
+            operation: wire.operation.clone(),
+            request_id: wire.request_id.clone(),
         }
     }
 
@@ -190,3 +207,61 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use crate::generated::contract::ErrorKind;
+    use crate::wire_contract::Error as WireError;
+
+    fn wire_error(code: &str, details: serde_json::Value) -> WireError {
+        WireError {
+            kind: "invalid_input".to_string(),
+            code: code.to_string(),
+            message: "boom".to_string(),
+            details,
+            retryable: true,
+            retry_after_ms: Some(25),
+            target: Some("builder".to_string()),
+            instance_id: Some("instance".to_string()),
+            operation: Some("exec_command".to_string()),
+            request_id: Some("req_1".to_string()),
+        }
+    }
+
+    #[test]
+    fn known_wire_errors_preserve_structured_fields() {
+        let decoded = Error::from_wire(&wire_error(
+            "bad_request",
+            serde_json::json!({"field": "x"}),
+        ));
+        assert_eq!(decoded.kind, ErrorKind::InvalidInput);
+        assert_eq!(decoded.code.as_str(), "bad_request");
+        assert_eq!(decoded.details, serde_json::json!({"field": "x"}));
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_ms, Some(25));
+        assert_eq!(decoded.target.as_deref(), Some("builder"));
+        assert_eq!(decoded.instance_id.as_deref(), Some("instance"));
+        assert_eq!(decoded.operation.as_deref(), Some("exec_command"));
+        assert_eq!(decoded.request_id.as_deref(), Some("req_1"));
+    }
+
+    #[test]
+    fn unknown_wire_errors_become_internal_with_raw_code() {
+        let decoded = Error::from_wire(&wire_error("mystery", serde_json::json!({"field": "x"})));
+        assert_eq!(decoded.kind, ErrorKind::Internal);
+        assert_eq!(decoded.code.as_str(), "mystery");
+        assert_eq!(
+            decoded.details,
+            serde_json::json!({"field": "x", "raw_code": "mystery"})
+        );
+        assert_eq!(decoded.operation.as_deref(), Some("exec_command"));
+    }
+
+    #[test]
+    fn unknown_wire_errors_without_details_keep_raw_code() {
+        let decoded = Error::from_wire(&wire_error("mystery", serde_json::Value::Null));
+        assert_eq!(decoded.kind, ErrorKind::Internal);
+        assert_eq!(decoded.details, serde_json::json!({"raw_code": "mystery"}));
+    }
+}

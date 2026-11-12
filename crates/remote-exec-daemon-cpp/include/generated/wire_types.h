@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "core/json_value.h"
+
 namespace remote_exec {
 namespace wire {
 
@@ -366,8 +368,20 @@ struct Error {
     std::string code{};
     // Human-readable message.
     std::string message{};
+    // Structured detail for callers and logs.
+    Json details{};
     // Whether a retry may succeed.
     bool retryable{};
+    // Optional retry delay hint.
+    Optional<std::uint32_t> retry_after_ms{};
+    // Target selected by the caller.
+    Optional<std::string> target{};
+    // Daemon instance that produced the error, when known.
+    Optional<std::string> instance_id{};
+    // Operation name.
+    Optional<std::string> operation{};
+    // Request correlation id.
+    Optional<std::string> request_id{};
 };
 
 // Result of registering a forward.

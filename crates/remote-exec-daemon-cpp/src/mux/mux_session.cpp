@@ -891,7 +891,7 @@ void MuxSession::dispatch_transcript_open(
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::Internal,
-                "internal",
+                "internal_error",
                 error.empty() ? "failed to open transcript" : error,
                 false
             );
@@ -953,7 +953,7 @@ void MuxSession::dispatch_transcript_open(
                     owner->send_error(
                         captured_stream,
                         remote_exec::contract::ErrorKind::Internal,
-                        "internal",
+                        "internal_error",
                         result->error.empty() ? "failed to open transcript" : result->error,
                         false
                     );
@@ -1106,7 +1106,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                     if (!store->append(state->session_id, state->pending_from, bytes, &error)) {
                         result->has_error = true;
                         result->error_kind = remote_exec::contract::ErrorKind::Internal;
-                        result->code = "internal";
+                        result->code = "internal_error";
                         result->message = error.empty() ? "failed to append transcript" : error;
                         result->reset_stream = true;
                         break;
@@ -1176,7 +1176,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                         )) {
                         result->has_error = true;
                         result->error_kind = remote_exec::contract::ErrorKind::Internal;
-                        result->code = "internal";
+                        result->code = "internal_error";
                         result->message = error.empty() ? "failed to read transcript" : error;
                         break;
                     }

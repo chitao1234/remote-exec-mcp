@@ -2010,12 +2010,65 @@ bool decode(const Json& value, Error* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("details");
+        if (it != value.end()) {
+            out->details = *it;
+        } else {
+            out->details = {};
+        }
+    }
+    {
         const auto it = value.find("retryable");
         if (it == value.end()) {
             return fail("Error.retryable is required", error);
         }
         if (!decode_bool(*it, &out->retryable, "Error.retryable", error)) {
             return false;
+        }
+    }
+    {
+        const auto it = value.find("retry_after_ms");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(*it, &out->retry_after_ms.value, "Error.retry_after_ms", error)) {
+                return false;
+            }
+            out->retry_after_ms.has = true;
+        }
+    }
+    {
+        const auto it = value.find("target");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->target.value, "Error.target", error)) {
+                return false;
+            }
+            out->target.has = true;
+        }
+    }
+    {
+        const auto it = value.find("instance_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->instance_id.value, "Error.instance_id", error)) {
+                return false;
+            }
+            out->instance_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("operation");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->operation.value, "Error.operation", error)) {
+                return false;
+            }
+            out->operation.has = true;
+        }
+    }
+    {
+        const auto it = value.find("request_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->request_id.value, "Error.request_id", error)) {
+                return false;
+            }
+            out->request_id.has = true;
         }
     }
     return true;
@@ -2026,7 +2079,23 @@ Json encode(const Error& value) {
     out["kind"] = value.kind;
     out["code"] = value.code;
     out["message"] = value.message;
+    out["details"] = value.details;
     out["retryable"] = value.retryable;
+    if (value.retry_after_ms.has) {
+        out["retry_after_ms"] = value.retry_after_ms.value;
+    }
+    if (value.target.has) {
+        out["target"] = value.target.value;
+    }
+    if (value.instance_id.has) {
+        out["instance_id"] = value.instance_id.value;
+    }
+    if (value.operation.has) {
+        out["operation"] = value.operation.value;
+    }
+    if (value.request_id.has) {
+        out["request_id"] = value.request_id.value;
+    }
     return out;
 }
 
