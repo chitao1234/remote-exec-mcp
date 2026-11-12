@@ -10,6 +10,12 @@ pub struct ExportOpen {
     pub transfer_id: String,
     /// Source paths.
     pub sources: Vec<String>,
+    /// Whether the source follows, preserves, or skips symlinks.
+    pub symlink_mode: TransferSymlinkMode,
+    /// Source-relative paths to exclude.
+    pub exclude: Vec<String>,
+    /// Compression requested by the broker.
+    pub compression: TransferCompression,
 }
 
 /// Kind of a source or entry root.
@@ -43,6 +49,8 @@ pub struct Roots {
     pub source_endpoint_id: String,
     /// Source roots.
     pub roots: Vec<Root>,
+    /// Compression the source will apply.
+    pub compression: TransferCompression,
 }
 
 /// How the destination interprets its path.
@@ -67,21 +75,56 @@ pub struct ImportOpen {
     pub destination: String,
     /// Destination interpretation.
     pub mode: TransferMode,
+    /// Existing-entry behavior.
+    pub overwrite: TransferOverwrite,
+    /// Whether missing destination parents may be created.
+    pub create_parent: bool,
     /// Source roots.
     pub roots: Vec<Root>,
     /// Source endpoint identity.
     pub source_endpoint_id: String,
+    /// Compression the source will apply.
+    pub compression: TransferCompression,
 }
 
 /// Compression chosen for a transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename_all = "snake_case")]
 pub enum TransferCompression {
     /// No compression.
+    #[default]
     None,
     /// Zstandard.
     Zstd,
+}
+
+/// Existing-entry behavior for a transfer.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+pub enum TransferOverwrite {
+    /// Stop at the first collision.
+    Fail,
+    /// Keep destination-only entries and overwrite matching ones.
+    #[default]
+    Merge,
+    /// Merge, then remove destination entries absent from the source.
+    Replace,
+}
+
+/// How source symlinks are handled.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+pub enum TransferSymlinkMode {
+    /// Preserve symlinks as symlinks.
+    #[default]
+    Preserve,
+    /// Follow symlinks.
+    Follow,
+    /// Skip symlinks.
+    Skip,
 }
 
 /// Destination acceptance.
@@ -89,6 +132,8 @@ pub enum TransferCompression {
 pub struct TransferAccept {
     /// Resolved destination interpretation.
     pub destination_mode: TransferMode,
+    /// Destination path after resolution.
+    pub resolved_destination: String,
     /// Destination names for each source root.
     pub root_plan: Vec<String>,
     /// Negotiated compression.
@@ -155,13 +200,31 @@ pub enum DestinationState {
     Partial,
 }
 
+/// One non-fatal transfer warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TransferWarning {
+    /// Stable warning code.
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+}
+
 /// Transfer completion summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TransferComplete {
     /// Number of entries written.
     pub entries: u64,
+    /// Number of files written.
+    pub files: u64,
+    /// Number of directories written.
+    pub directories: u64,
     /// Number of bytes written.
     pub bytes: u64,
     /// Final destination state.
     pub destination_state: DestinationState,
+    /// Destination roots that were fully committed.
+    pub committed_roots: Vec<String>,
+    /// Non-fatal warnings raised while streaming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<TransferWarning>,
 }

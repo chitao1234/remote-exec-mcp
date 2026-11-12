@@ -14,9 +14,9 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ForwardAccept, ForwardRegister,
-    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello, ReplayInfo,
-    TranscriptOpen, TranscriptOpenResult, Welcome,
+    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExportOpen, ForwardAccept,
+    ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello,
+    ImportOpen, ReplayInfo, Roots, TranscriptOpen, TranscriptOpenResult, TransferAccept, Welcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -152,6 +152,70 @@ impl DaemonLink {
             .capabilities
             .iter()
             .any(|capability| capability == "transcript_sink")
+    }
+    pub(crate) fn supports_transfer(&self) -> bool {
+        self.welcome
+            .capabilities
+            .iter()
+            .any(|capability| capability == "transfer")
+    }
+
+    pub(crate) async fn open_transfer_export(
+        &self,
+        open: &ExportOpen,
+    ) -> Result<(MuxStream, Roots), DaemonClientError> {
+        let mut stream = self
+            .handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        write_json(&mut stream, MessageKind::ExportOpen, open)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let (kind, body) = read_frame(&mut stream)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        match kind {
+            MessageKind::Roots => {
+                let roots = serde_json::from_slice(&body)
+                    .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                Ok((stream, roots))
+            }
+            MessageKind::Error => Err(remote_wire_error(&body)),
+            other => Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "unexpected transfer export response {}",
+                other.name()
+            ))),
+        }
+    }
+
+    pub(crate) async fn open_transfer_import(
+        &self,
+        open: &ImportOpen,
+    ) -> Result<(MuxStream, TransferAccept), DaemonClientError> {
+        let mut stream = self
+            .handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        write_json(&mut stream, MessageKind::ImportOpen, open)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let (kind, body) = read_frame(&mut stream)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        match kind {
+            MessageKind::TransferAccept => {
+                let accept = serde_json::from_slice(&body)
+                    .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                Ok((stream, accept))
+            }
+            MessageKind::Error => Err(remote_wire_error(&body)),
+            other => Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "unexpected transfer import response {}",
+                other.name()
+            ))),
+        }
     }
 
     pub(crate) async fn open_transcript_sink(
@@ -733,6 +797,15 @@ fn hex_id(bytes: &[u8; 16]) -> String {
         text.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     text
+}
+
+fn remote_wire_error(body: &[u8]) -> DaemonClientError {
+    match serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
+        Ok(error) => DaemonClientError::Rpc {
+            error: remote_exec_mux::wire_to_domain(&error),
+        },
+        Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
+    }
 }
 
 #[cfg(test)]

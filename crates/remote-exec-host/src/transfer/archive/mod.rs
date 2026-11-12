@@ -8,7 +8,7 @@ use remote_exec_proto::{rpc::TransferWarning, transfer::TransferSourceType};
 
 mod codec;
 mod entry;
-mod exclude_matcher;
+pub(crate) mod exclude_matcher;
 mod export;
 mod import;
 mod summary;

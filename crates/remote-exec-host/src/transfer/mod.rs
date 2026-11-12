@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod stream;
 
 use std::path::Path;
 use std::sync::Arc;

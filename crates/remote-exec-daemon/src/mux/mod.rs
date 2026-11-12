@@ -4,14 +4,15 @@ mod forward;
 mod registry;
 mod rpc;
 mod transcript;
+mod transfer;
 
 use std::sync::Arc;
 
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ExecAttach, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck,
-    TranscriptOpen, Welcome,
+    ExecAttach, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove,
+    ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -147,6 +148,22 @@ pub(crate) async fn serve_stream(
                                     Ok(attach) => exec::serve_attach(stream, attach, state, cancel).await,
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid ExecAttach preface");
+                                    }
+                                }
+                            }
+                            Ok((MessageKind::ExportOpen, body)) => {
+                                match serde_json::from_slice::<ExportOpen>(&body) {
+                                    Ok(open) => transfer::serve_export(stream, open, state, cancel).await,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "invalid ExportOpen preface");
+                                    }
+                                }
+                            }
+                            Ok((MessageKind::ImportOpen, body)) => {
+                                match serde_json::from_slice::<ImportOpen>(&body) {
+                                    Ok(open) => transfer::serve_import(stream, open, state, cancel).await,
+                                    Err(error) => {
+                                        tracing::debug!(%error, "invalid ImportOpen preface");
                                     }
                                 }
                             }
@@ -290,7 +307,7 @@ fn capabilities(state: &AppState) -> Vec<String> {
     if state.has_transcript_config() {
         capabilities.push("transcript_sink".to_string());
     }
-    capabilities.push("transfer_http".to_string());
+    capabilities.push("transfer".to_string());
     capabilities
 }
 

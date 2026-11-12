@@ -54,14 +54,14 @@ wire::wire_value_mappings!(TransferSourceType {
     Multiple => "multiple",
 });
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferOverwrite {
-    Fail,
-    #[default]
-    Merge,
-    Replace,
-}
+pub use crate::wire_contract::{TransferOverwrite, TransferSymlinkMode};
+
+pub use crate::wire_contract::TransferCompression;
+
+wire::wire_value_mappings!(TransferCompression {
+    None => "none",
+    Zstd => "zstd",
+});
 
 wire::wire_value_mappings!(TransferOverwrite {
     Fail => "fail",
@@ -69,32 +69,10 @@ wire::wire_value_mappings!(TransferOverwrite {
     Replace => "replace",
 });
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferSymlinkMode {
-    #[default]
-    Preserve,
-    Follow,
-    Skip,
-}
-
 wire::wire_value_mappings!(TransferSymlinkMode {
     Preserve => "preserve",
     Follow => "follow",
     Skip => "skip",
-});
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferCompression {
-    #[default]
-    None,
-    Zstd,
-}
-
-wire::wire_value_mappings!(TransferCompression {
-    None => "none",
-    Zstd => "zstd",
 });
 
 impl TransferCompression {

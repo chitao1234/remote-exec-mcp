@@ -4,6 +4,7 @@ mod endpoints;
 mod format;
 mod operations;
 mod plan;
+mod stream;
 
 use remote_exec_proto::public::TransferFilesInput;
 
@@ -19,6 +20,19 @@ pub async fn transfer_files(
     let _transfer = state.begin_transfer();
     let request = TransferPlanRequest::from_input(input)?;
     crate::request_context::set_current_targets(request.input_targets());
+    if let Some(outcome) = stream::execute_stream_transfer(state, &request).await? {
+        return finish_transfer(
+            &request.sources,
+            CompletedTransfer {
+                requested_destination: request.requested_destination,
+                destination: outcome.resolved_destination,
+                destination_mode: request.destination_mode,
+                symlink_mode: request.symlink_mode,
+                source_type: outcome.source_type,
+                summary: outcome.summary,
+            },
+        );
+    }
     let plan = plan_transfer(state, request).await?;
 
     tracing::info!(

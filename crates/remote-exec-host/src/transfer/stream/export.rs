@@ -1,0 +1,531 @@
+//! Streaming export for the yamux transfer protocol.
+//!
+//! The source exposes only root metadata up front. Entry bytes are streamed
+//! after the destination accepts the transfer.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use remote_exec_proto::transfer::{TransferCompression, TransferSymlinkMode};
+use remote_exec_proto::wire_contract::{EntryKind, EntryStart, Root, RootKind, TransferWarning};
+use tokio::sync::mpsc;
+
+use crate::{
+    error::TransferError,
+    sandbox::{CompiledFilesystemSandbox, SandboxAccess, authorize_path},
+};
+
+use super::TransferContext;
+
+use crate::transfer::archive::exclude_matcher::{ExcludeMatcher, normalize_relative_path};
+use crate::transfer::archive::host_path;
+use crate::transfer::transfer_error_from_sandbox_error;
+
+const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
+const EXPORT_CHANNEL_DEPTH: usize = 8;
+
+pub struct PreparedExportRoot {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: RootKind,
+}
+
+pub struct PreparedExport {
+    pub source_endpoint_id: String,
+    pub roots: Vec<Root>,
+    pub prepared: Vec<PreparedExportRoot>,
+    pub symlink_mode: TransferSymlinkMode,
+    pub(crate) exclude: ExcludeMatcher,
+    pub(crate) max_archive_bytes: u64,
+    pub(crate) max_entry_bytes: u64,
+    pub(crate) sandbox: Option<CompiledFilesystemSandbox>,
+}
+
+pub enum ExportEvent {
+    RootStart {
+        root_index: u32,
+        name: String,
+    },
+    EntryStart(EntryStart),
+    Data(Bytes),
+    EntryEnd,
+    Complete {
+        entries: u64,
+        bytes: u64,
+        warnings: Vec<TransferWarning>,
+    },
+}
+
+pub async fn prepare_export(
+    context: &TransferContext,
+    sources: Vec<String>,
+    symlink_mode: TransferSymlinkMode,
+    exclude: Vec<String>,
+) -> Result<PreparedExport, TransferError> {
+    let mut prepared = Vec::with_capacity(sources.len());
+    let mut roots = Vec::with_capacity(sources.len());
+    for source in &sources {
+        let resolved = host_path(source, context.windows_posix_root.as_deref())
+            .map_err(|err| TransferError::internal(err.to_string()))?;
+        authorize_path(
+            context.sandbox.as_ref(),
+            SandboxAccess::Read,
+            resolved.path(),
+        )
+        .map_err(|err| transfer_error_from_sandbox_error("transfer source path", source, err))?;
+        let path = resolved.into_path_buf();
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|err| map_source_error(&path, err))?;
+        let kind = root_kind(&path, &metadata, &symlink_mode)?;
+        let name = root_name(&path);
+        roots.push(Root {
+            name: name.clone(),
+            kind,
+        });
+        prepared.push(PreparedExportRoot { path, name, kind });
+    }
+
+    Ok(PreparedExport {
+        source_endpoint_id: format!("{}/{}", context.daemon_id, context.daemon_instance_id),
+        roots,
+        prepared,
+        symlink_mode,
+        exclude: ExcludeMatcher::compile(&exclude)
+            .map_err(|err| TransferError::failed(err.to_string()))?,
+        max_archive_bytes: context.limits.max_archive_bytes,
+        max_entry_bytes: context.limits.max_entry_bytes,
+        sandbox: context.sandbox.clone(),
+    })
+}
+
+pub fn stream_export(
+    export: PreparedExport,
+    root_plan: Vec<String>,
+    compression: TransferCompression,
+) -> mpsc::Receiver<Result<ExportEvent, TransferError>> {
+    let (sender, receiver) = mpsc::channel(EXPORT_CHANNEL_DEPTH);
+    tokio::task::spawn_blocking(move || {
+        let mut counters = Counters {
+            entries: 0,
+            bytes: 0,
+            max_bytes: export.max_archive_bytes,
+            max_entry_bytes: export.max_entry_bytes,
+            warnings: Vec::new(),
+        };
+        let result = stream_prepared(&export, &root_plan, &compression, &sender, &mut counters);
+        let terminal = match result {
+            Ok(()) => Ok(ExportEvent::Complete {
+                entries: counters.entries,
+                bytes: counters.bytes,
+                warnings: std::mem::take(&mut counters.warnings),
+            }),
+            Err(err) => Err(err),
+        };
+        let _ = sender.blocking_send(terminal);
+    });
+    receiver
+}
+
+fn stream_prepared(
+    export: &PreparedExport,
+    root_plan: &[String],
+    compression: &TransferCompression,
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    counters: &mut Counters,
+) -> Result<(), TransferError> {
+    if root_plan.len() != export.prepared.len() {
+        return Err(TransferError::internal(
+            "destination root plan does not match source roots",
+        ));
+    }
+    for (index, root) in export.prepared.iter().enumerate() {
+        send(
+            sender,
+            ExportEvent::RootStart {
+                root_index: index as u32,
+                name: root_plan[index].clone(),
+            },
+        )?;
+        let mut visited = HashSet::new();
+        stream_entry(
+            export,
+            &root.path,
+            index as u32,
+            &root.path,
+            Path::new(""),
+            compression,
+            sender,
+            counters,
+            &mut visited,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_entry(
+    export: &PreparedExport,
+    root_path: &Path,
+    root_index: u32,
+    current_path: &Path,
+    rel_path: &Path,
+    compression: &TransferCompression,
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    counters: &mut Counters,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), TransferError> {
+    let metadata = std::fs::symlink_metadata(current_path)
+        .map_err(|err| map_source_error(current_path, err))?;
+    let rel_text = normalize_relative_path(rel_path);
+    if !rel_path.as_os_str().is_empty() && export.exclude.is_excluded_path(&rel_text) {
+        return Ok(());
+    }
+    authorize_path(export.sandbox.as_ref(), SandboxAccess::Read, current_path).map_err(|err| {
+        transfer_error_from_sandbox_error(
+            "transfer source path",
+            &current_path.display().to_string(),
+            err,
+        )
+    })?;
+
+    if metadata.file_type().is_symlink() {
+        match export.symlink_mode {
+            TransferSymlinkMode::Skip => {
+                counters
+                    .warnings
+                    .push(skipped_symlink_warning(export, current_path));
+                return Ok(());
+            }
+            TransferSymlinkMode::Follow => {
+                let target = std::fs::metadata(current_path)
+                    .map_err(|err| map_source_error(current_path, err))?;
+                if target.is_dir() {
+                    if !mark_visited(current_path, visited) {
+                        return Ok(());
+                    }
+                    send_entry_dir(sender, root_index, &rel_text, &target, counters)?;
+                    stream_directory(
+                        export,
+                        root_path,
+                        root_index,
+                        current_path,
+                        compression,
+                        sender,
+                        counters,
+                        visited,
+                    )?;
+                } else if target.is_file() {
+                    send_file(
+                        export,
+                        current_path,
+                        root_index,
+                        &rel_text,
+                        &target,
+                        compression,
+                        sender,
+                        counters,
+                    )?;
+                } else {
+                    counters
+                        .warnings
+                        .push(skipped_unsupported_warning(export, current_path));
+                    return Ok(());
+                }
+                return Ok(());
+            }
+            TransferSymlinkMode::Preserve => {
+                let target = std::fs::read_link(current_path)
+                    .map_err(|err| map_source_error(current_path, err))?;
+                let mut entry = EntryStart {
+                    root_index,
+                    rel_path: rel_text,
+                    kind: EntryKind::Symlink,
+                    size: 0,
+                    mode: mode_bits(&metadata),
+                    symlink_target: Some(target.to_string_lossy().into_owned()),
+                };
+                counters.start_entry(&mut entry)?;
+                send(sender, ExportEvent::EntryStart(entry))?;
+                send(sender, ExportEvent::EntryEnd)?;
+                return Ok(());
+            }
+        }
+    }
+
+    if metadata.is_dir() {
+        if !mark_visited(current_path, visited) {
+            return Ok(());
+        }
+        send_entry_dir(sender, root_index, &rel_text, &metadata, counters)?;
+        stream_directory(
+            export,
+            root_path,
+            root_index,
+            current_path,
+            compression,
+            sender,
+            counters,
+            visited,
+        )?;
+        return Ok(());
+    }
+    if metadata.is_file() {
+        send_file(
+            export,
+            current_path,
+            root_index,
+            &rel_text,
+            &metadata,
+            compression,
+            sender,
+            counters,
+        )?;
+        return Ok(());
+    }
+    counters
+        .warnings
+        .push(skipped_unsupported_warning(export, current_path));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_directory(
+    export: &PreparedExport,
+    root_path: &Path,
+    root_index: u32,
+    directory_path: &Path,
+    compression: &TransferCompression,
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    counters: &mut Counters,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), TransferError> {
+    let entries =
+        std::fs::read_dir(directory_path).map_err(|err| map_source_error(directory_path, err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| map_source_error(directory_path, err))?;
+        let path = entry.path();
+        let child_rel = path
+            .strip_prefix(root_path)
+            .map_err(|_| TransferError::internal("source path escaped its root"))?;
+        let rel_text = normalize_relative_path(child_rel);
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|err| map_source_error(&path, err))?;
+        if metadata.is_dir() {
+            if export.exclude.is_excluded_directory(&rel_text) {
+                continue;
+            }
+        } else if export.exclude.is_excluded_path(&rel_text) {
+            continue;
+        }
+        stream_entry(
+            export,
+            root_path,
+            root_index,
+            &path,
+            child_rel,
+            compression,
+            sender,
+            counters,
+            visited,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_file(
+    export: &PreparedExport,
+    path: &Path,
+    root_index: u32,
+    rel_text: &str,
+    metadata: &std::fs::Metadata,
+    _compression: &TransferCompression,
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    counters: &mut Counters,
+) -> Result<(), TransferError> {
+    let size = metadata.len();
+    if size > export.max_entry_bytes {
+        return Err(TransferError::limit_exceeded(
+            "transfer entry exceeds transfer_limits.max_entry_bytes",
+        ));
+    }
+    let mut entry = EntryStart {
+        root_index,
+        rel_path: rel_text.to_string(),
+        kind: EntryKind::File,
+        size,
+        mode: mode_bits(metadata),
+        symlink_target: None,
+    };
+    counters.start_entry(&mut entry)?;
+    send(sender, ExportEvent::EntryStart(entry))?;
+
+    let mut file = std::fs::File::open(path).map_err(|err| map_source_error(path, err))?;
+    let mut buffer = vec![0u8; EXPORT_CHUNK_BYTES];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|err| map_source_error(path, err))?;
+        if read == 0 {
+            break;
+        }
+        counters.bytes += read as u64;
+        if counters.bytes > counters.max_bytes {
+            return Err(TransferError::limit_exceeded(
+                "transfer exceeds transfer_limits.max_archive_bytes",
+            ));
+        }
+        send(
+            sender,
+            ExportEvent::Data(Bytes::copy_from_slice(&buffer[..read])),
+        )?;
+    }
+    send(sender, ExportEvent::EntryEnd)?;
+    Ok(())
+}
+
+fn send_entry_dir(
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    root_index: u32,
+    rel_text: &str,
+    metadata: &std::fs::Metadata,
+    counters: &mut Counters,
+) -> Result<(), TransferError> {
+    let mut entry = EntryStart {
+        root_index,
+        rel_path: rel_text.to_string(),
+        kind: EntryKind::Directory,
+        size: 0,
+        mode: mode_bits(metadata),
+        symlink_target: None,
+    };
+    counters.start_entry(&mut entry)?;
+    send(sender, ExportEvent::EntryStart(entry))?;
+    send(sender, ExportEvent::EntryEnd)?;
+    Ok(())
+}
+
+struct Counters {
+    entries: u64,
+    bytes: u64,
+    max_bytes: u64,
+    max_entry_bytes: u64,
+    warnings: Vec<TransferWarning>,
+}
+
+impl Counters {
+    fn start_entry(&mut self, entry: &mut EntryStart) -> Result<(), TransferError> {
+        self.entries += 1;
+        if entry.size > self.max_entry_bytes {
+            return Err(TransferError::limit_exceeded(
+                "transfer entry exceeds transfer_limits.max_entry_bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn send(
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+    event: ExportEvent,
+) -> Result<(), TransferError> {
+    sender
+        .blocking_send(Ok(event))
+        .map_err(|_| TransferError::internal("transfer export stream was closed"))
+}
+
+fn skipped_unsupported_warning(export: &PreparedExport, path: &Path) -> TransferWarning {
+    let display = path.strip_prefix(&export.prepared[0].path).unwrap_or(path);
+    TransferWarning {
+        code: "transfer_skipped_unsupported_entry".to_string(),
+        message: format!(
+            "Skipped unsupported transfer source entry `{}`.",
+            display.display()
+        ),
+    }
+}
+
+fn skipped_symlink_warning(export: &PreparedExport, path: &Path) -> TransferWarning {
+    let display = path.strip_prefix(&export.prepared[0].path).unwrap_or(path);
+    TransferWarning {
+        code: "transfer_skipped_symlink".to_string(),
+        message: format!(
+            "Skipped symlink transfer source entry `{}`.",
+            display.display()
+        ),
+    }
+}
+
+fn root_kind(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    symlink_mode: &TransferSymlinkMode,
+) -> Result<RootKind, TransferError> {
+    if metadata.file_type().is_symlink() {
+        match symlink_mode {
+            TransferSymlinkMode::Preserve => Ok(RootKind::Symlink),
+            TransferSymlinkMode::Skip => Err(TransferError::source_unsupported(format!(
+                "transfer source contains skipped symlink `{}`",
+                path.display()
+            ))),
+            TransferSymlinkMode::Follow => {
+                let target = std::fs::metadata(path).map_err(|err| map_source_error(path, err))?;
+                if target.is_dir() {
+                    Ok(RootKind::Directory)
+                } else if target.is_file() {
+                    Ok(RootKind::File)
+                } else {
+                    Err(TransferError::source_unsupported(format!(
+                        "transfer source symlink target `{}` is not a regular file or directory",
+                        path.display()
+                    )))
+                }
+            }
+        }
+    } else if metadata.is_dir() {
+        Ok(RootKind::Directory)
+    } else if metadata.is_file() {
+        Ok(RootKind::File)
+    } else {
+        Err(TransferError::source_unsupported(format!(
+            "transfer source path `{}` is not a regular file or directory",
+            path.display()
+        )))
+    }
+}
+
+fn root_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn mark_visited(path: &Path, visited: &mut HashSet<PathBuf>) -> bool {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    visited.insert(key)
+}
+
+#[cfg(unix)]
+fn mode_bits(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+fn map_source_error(path: &Path, error: std::io::Error) -> TransferError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        TransferError::source_missing(format!(
+            "transfer source path `{}` does not exist",
+            path.display()
+        ))
+    } else {
+        TransferError::internal(error.to_string())
+    }
+}

@@ -662,6 +662,10 @@ impl RemoteTargetHandle<'_> {
         self.handle.target_info().await
     }
 
+    pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
+        self.handle.daemon_link()
+    }
+
     pub(crate) async fn transfer_export_stream(
         &self,
         req: &TransferExportRequest,

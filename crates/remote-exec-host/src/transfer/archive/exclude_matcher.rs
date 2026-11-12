@@ -4,12 +4,12 @@ use anyhow::Context;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 #[derive(Debug)]
-pub(super) struct ExcludeMatcher {
+pub(crate) struct ExcludeMatcher {
     set: GlobSet,
 }
 
 impl ExcludeMatcher {
-    pub(super) fn compile(patterns: &[String]) -> anyhow::Result<Self> {
+    pub(crate) fn compile(patterns: &[String]) -> anyhow::Result<Self> {
         let mut builder = GlobSetBuilder::new();
         for pattern in patterns {
             let glob = GlobBuilder::new(pattern)
@@ -25,11 +25,11 @@ impl ExcludeMatcher {
         })
     }
 
-    pub(super) fn is_excluded_path(&self, relative_path: &str) -> bool {
+    pub(crate) fn is_excluded_path(&self, relative_path: &str) -> bool {
         !relative_path.is_empty() && self.set.is_match(relative_path)
     }
 
-    pub(super) fn is_excluded_directory(&self, relative_path: &str) -> bool {
+    pub(crate) fn is_excluded_directory(&self, relative_path: &str) -> bool {
         if self.is_excluded_path(relative_path) {
             return true;
         }
@@ -44,7 +44,7 @@ impl ExcludeMatcher {
     }
 }
 
-pub(super) fn normalize_relative_path(path: &Path) -> String {
+pub(crate) fn normalize_relative_path(path: &Path) -> String {
     let mut normalized = String::new();
     for component in path.components() {
         match component {
