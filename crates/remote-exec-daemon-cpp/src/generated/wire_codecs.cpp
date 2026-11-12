@@ -1179,17 +1179,6 @@ Json encode(const PortForwardProtocolVersion& value) {
     return value.value;
 }
 
-bool decode(const Json& value, TransferStreamProtocolVersion* out, std::string* error) {
-    if (!decode_u32(value, &out->value, "TransferStreamProtocolVersion", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const TransferStreamProtocolVersion& value) {
-    return value.value;
-}
-
 bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error) {
     if (!decode_u32(value, &out->value, "FileToolProtocolVersion", error)) {
         return false;
@@ -1261,15 +1250,6 @@ bool decode(const Json& value, TargetCapabilities* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("transfer_stream_protocol_version");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->transfer_stream_protocol_version.value, error)) {
-                return false;
-            }
-            out->transfer_stream_protocol_version.has = true;
-        }
-    }
-    {
         const auto it = value.find("file_tool_protocol_version");
         if (it != value.end() && !it->is_null()) {
             if (!decode(*it, &out->file_tool_protocol_version.value, error)) {
@@ -1289,10 +1269,6 @@ Json encode(const TargetCapabilities& value) {
     out["supports_port_forward"] = value.supports_port_forward;
     if (value.port_forward_protocol_version.has) {
         out["port_forward_protocol_version"] = encode(value.port_forward_protocol_version.value);
-    }
-    if (value.transfer_stream_protocol_version.has) {
-        out["transfer_stream_protocol_version"] =
-            encode(value.transfer_stream_protocol_version.value);
     }
     if (value.file_tool_protocol_version.has) {
         out["file_tool_protocol_version"] = encode(value.file_tool_protocol_version.value);

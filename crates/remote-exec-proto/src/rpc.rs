@@ -21,7 +21,6 @@ pub use patch::{PatchApplyRequest, PatchApplyResponse};
 pub use target::{
     DaemonIdentity, FileToolProtocolVersion, HealthCheckResponse, HealthStatus,
     PortForwardProtocolVersion, TargetCapabilities, TargetInfoResponse,
-    TransferStreamProtocolVersion,
 };
 pub use transfer::{TransferImportResponse, TransferWarning};
 pub use warning::WarningCode;

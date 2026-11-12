@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::{
     DaemonIdentity, ExecPtySize, ExecWarning, FileToolProtocolVersion, TargetCapabilities,
-    TransferStreamProtocolVersion,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -81,8 +80,6 @@ pub struct ListTargetDaemonInfo {
     pub supports_pty: bool,
     pub supports_port_forward: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transfer_stream_protocol_version: Option<TransferStreamProtocolVersion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_tool_protocol_version: Option<FileToolProtocolVersion>,
 }
 
@@ -97,7 +94,6 @@ impl ListTargetDaemonInfo {
             supports_apply_patch: capabilities.supports_apply_patch,
             supports_pty: capabilities.supports_pty,
             supports_port_forward: capabilities.supports_compatible_port_forward(),
-            transfer_stream_protocol_version: capabilities.transfer_stream_protocol_version,
             file_tool_protocol_version: capabilities.file_tool_protocol_version,
         }
     }

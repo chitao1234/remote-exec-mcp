@@ -59,7 +59,6 @@ async fn assert_list_targets_smoke(fixture: &CppDaemonBrokerFixture) -> bool {
     assert!(daemon_info["supports_pty"].as_bool().is_some());
     assert_eq!(daemon_info["supports_port_forward"], true);
     assert!(daemon_info.get("port_forward_protocol_version").is_none());
-    assert_eq!(daemon_info["transfer_stream_protocol_version"], 2);
     daemon_info["supports_pty"].as_bool().unwrap()
 }
 

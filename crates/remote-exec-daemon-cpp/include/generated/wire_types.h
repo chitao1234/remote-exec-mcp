@@ -225,10 +225,6 @@ struct PortForwardProtocolVersion {
     std::uint32_t value{};
 };
 
-struct TransferStreamProtocolVersion {
-    std::uint32_t value{};
-};
-
 struct FileToolProtocolVersion {
     std::uint32_t value{};
 };
@@ -239,7 +235,6 @@ struct TargetCapabilities {
     bool supports_pty{};
     bool supports_port_forward{};
     Optional<PortForwardProtocolVersion> port_forward_protocol_version{};
-    Optional<TransferStreamProtocolVersion> transfer_stream_protocol_version{};
     Optional<FileToolProtocolVersion> file_tool_protocol_version{};
 };
 

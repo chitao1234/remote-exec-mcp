@@ -23,7 +23,6 @@ mod tests {
     use remote_exec_proto::rpc::{
         DaemonIdentity, ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecStartRequest,
         ExecWriteRequest, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
-        TransferStreamProtocolVersion,
     };
     use reqwest::header::HeaderValue;
 
@@ -149,7 +148,6 @@ mod tests {
                 supports_exec: true,
                 supports_apply_patch: true,
                 port_forward_protocol_version: None,
-                transfer_stream_protocol_version: Some(TransferStreamProtocolVersion::v2()),
                 file_tool_protocol_version: None,
             },
             supports_image_read: true,

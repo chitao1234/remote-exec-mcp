@@ -91,9 +91,6 @@ Json encode(const DaemonIdentity& value);
 bool decode(const Json& value, PortForwardProtocolVersion* out, std::string* error);
 Json encode(const PortForwardProtocolVersion& value);
 
-bool decode(const Json& value, TransferStreamProtocolVersion* out, std::string* error);
-Json encode(const TransferStreamProtocolVersion& value);
-
 bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error);
 Json encode(const FileToolProtocolVersion& value);
 

@@ -140,7 +140,6 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
                     "supports_apply_patch": true,
                     "supports_pty": true,
                     "supports_port_forward": false,
-                    "transfer_stream_protocol_version": 2,
                     "file_tool_protocol_version": 1
                 }
             },

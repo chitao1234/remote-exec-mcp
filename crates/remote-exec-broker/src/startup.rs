@@ -407,9 +407,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use remote_exec_proto::rpc::{
-        DaemonIdentity, TargetCapabilities, TargetInfoResponse, TransferStreamProtocolVersion,
-    };
+    use remote_exec_proto::rpc::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::config::{
@@ -536,7 +534,6 @@ mod tests {
                     supports_exec: true,
                     supports_apply_patch: true,
                     port_forward_protocol_version: None,
-                    transfer_stream_protocol_version: Some(TransferStreamProtocolVersion::v2()),
                     file_tool_protocol_version: None,
                 },
                 supports_image_read: false,

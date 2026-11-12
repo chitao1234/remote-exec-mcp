@@ -116,12 +116,6 @@ MuxRpc::Result MuxRpc::target_info() const {
         info.capabilities.port_forward_protocol_version.has = true;
         info.capabilities.port_forward_protocol_version.value = version;
     }
-    if (capabilities_.transfer_stream_protocol_version > 0U) {
-        remote_exec::wire::TransferStreamProtocolVersion version;
-        version.value = capabilities_.transfer_stream_protocol_version;
-        info.capabilities.transfer_stream_protocol_version.has = true;
-        info.capabilities.transfer_stream_protocol_version.value = version;
-    }
     if (capabilities_.file_tool_protocol_version > 0U) {
         remote_exec::wire::FileToolProtocolVersion version;
         version.value = capabilities_.file_tool_protocol_version;

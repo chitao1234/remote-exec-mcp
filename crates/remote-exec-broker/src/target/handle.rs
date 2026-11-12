@@ -642,7 +642,6 @@ mod tests {
     use remote_exec_proto::rpc::{
         DaemonIdentity, FileToolProtocolVersion, HealthCheckResponse, HealthStatus,
         PortForwardProtocolVersion, TargetCapabilities, TargetInfoResponse,
-        TransferStreamProtocolVersion,
     };
 
     use crate::{daemon_client::DaemonClient, target::TargetBackend};
@@ -872,7 +871,6 @@ mod tests {
                 supports_exec: true,
                 supports_apply_patch: true,
                 port_forward_protocol_version: Some(PortForwardProtocolVersion::v4()),
-                transfer_stream_protocol_version: Some(TransferStreamProtocolVersion::v2()),
                 file_tool_protocol_version: Some(FileToolProtocolVersion::v1()),
             },
             supports_image_read: true,

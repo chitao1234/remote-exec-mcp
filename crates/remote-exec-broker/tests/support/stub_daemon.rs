@@ -18,7 +18,6 @@ use remote_exec_proto::rpc::{
     DaemonIdentity, ExecWarning, ExecWriteRequest, FileToolProtocolVersion, HealthCheckResponse,
     HealthStatus, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
     PortForwardProtocolVersion, RpcErrorBody, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
-    TransferStreamProtocolVersion,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -503,7 +502,6 @@ async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoRes
             supports_exec: true,
             supports_apply_patch: true,
             port_forward_protocol_version: state.target_port_forward_protocol_version,
-            transfer_stream_protocol_version: Some(TransferStreamProtocolVersion::v2()),
             file_tool_protocol_version: state.target_file_tool_protocol_version,
         },
         supports_image_read: true,
