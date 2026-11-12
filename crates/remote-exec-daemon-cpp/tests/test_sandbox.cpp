@@ -114,23 +114,16 @@ bool denied(
 #ifdef _WIN32
 std::string short_path_for_test(const fs::path& path) {
     const remote_exec_win32::NativeString native = test_fs::native_from_utf8(path.string());
-    DWORD length = remote_exec_win32::get_short_path_name_native(native.c_str(), NULL, 0);
-    if (length == 0U) {
+    remote_exec_win32::NativeFindData data;
+    HANDLE find = remote_exec_win32::find_first_file_native(native.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
         return "";
     }
-    std::vector<remote_exec_win32::NativeChar> buffer(length + 1U);
-    length = remote_exec_win32::get_short_path_name_native(
-        native.c_str(),
-        &buffer[0],
-        static_cast<DWORD>(buffer.size())
-    );
-    if (length == 0U || length >= buffer.size()) {
+    FindClose(find);
+    if (data.cAlternateFileName[0] == 0) {
         return "";
     }
-    return remote_exec_win32::utf8_from_native(
-        remote_exec_win32::NativeString(&buffer[0], length),
-        "GetShortPathName"
-    );
+    return remote_exec_win32::utf8_from_native(data.cAlternateFileName, "cAlternateName");
 }
 
 bool distinct_short_path_for_test(const fs::path& path, std::string* short_path) {

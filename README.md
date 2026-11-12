@@ -611,6 +611,7 @@ make -C crates/remote-exec-daemon-cpp check-windows-xp OPENSSL_ROOT=/path/to/dep
 make -C crates/remote-exec-daemon-cpp check-windows-x64 OPENSSL_ROOT=/path/to/openssl-mingw64
 make -C crates/remote-exec-daemon-cpp check-windows-xp-x64 TLS=off
 make -C crates/remote-exec-daemon-cpp check-windows-nt3x-ws1
+make -C crates/remote-exec-daemon-cpp check-windows-nt31-ws1
 make -C crates/remote-exec-daemon-cpp check-windows-nt4-ws1
 make -C crates/remote-exec-daemon-cpp check-windows-nt4-ws2
 bmake -C crates/remote-exec-daemon-cpp check-posix
@@ -713,6 +714,7 @@ make -C crates/remote-exec-daemon-cpp check-windows-xp
 make -C crates/remote-exec-daemon-cpp check-windows-x64
 make -C crates/remote-exec-daemon-cpp check-windows-xp-x64 TLS=off
 make -C crates/remote-exec-daemon-cpp check-windows-nt3x-ws1
+make -C crates/remote-exec-daemon-cpp check-windows-nt31-ws1
 make -C crates/remote-exec-daemon-cpp check-windows-nt4-ws1
 make -C crates/remote-exec-daemon-cpp check-windows-nt4-ws2
 ```

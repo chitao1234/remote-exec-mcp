@@ -199,7 +199,7 @@ paths.
 | GNU Windows XP (x86) | `make check-windows-xp` | Winsock 2, Unicode Win32 APIs. |
 | GNU Windows XP (x64) | `make check-windows-x64` | NT-family x64 target. |
 | GNU Windows 2000 | `make check-windows-2000` | Winsock 2, Unicode Win32 APIs. |
-| GNU NT 3.x/NT 4.0 | `make check-windows-nt3x-ws1` or `make check-windows-nt4-ws1` | Winsock 1.1 compatibility paths. |
+| GNU NT 3.x/NT 4.0 | `make check-windows-nt31-ws1`, `make check-windows-nt3x-ws1`, or `make check-windows-nt4-ws1` | Winsock 1.1 compatibility paths. `nt31-ws1` imports the unsuffixed NT 3.1 environment block. |
 | GNU Windows 9x/Me | `make check-windows-9x-ws1-ansi` or `make check-windows-9x-ws2-ansi` | x86 ANSI Win32 paths. |
 | MSVC native | `nmake /f NMakefile check-msvc-native` | Run from a Visual Studio developer prompt. |
 | MSVC XP-compatible x86 | `nmake /f NMakefile check-msvc-xp` | Requires an XP-capable C++11 toolset, such as `v141_xp`. |

@@ -95,7 +95,7 @@ template <typename String> bool environment_entry_less(const String& left, const
 
 template <typename String>
 std::vector<typename String::value_type> environment_block_with_overrides(
-    typename String::value_type* inherited,
+    const typename String::value_type* inherited,
     const std::vector<ProcessEnvironmentPair>& overrides
 ) {
     std::vector<String> entries;
@@ -111,7 +111,8 @@ std::vector<typename String::value_type> environment_block_with_overrides(
             + ascii_env_string<String>(overrides[i].second.c_str())
         );
     }
-    for (typename String::value_type* current = inherited; current != nullptr && *current != 0;) {
+    for (const typename String::value_type* current = inherited;
+         current != nullptr && *current != 0;) {
         const String entry(current);
         bool overridden = false;
         for (std::size_t i = 0; i < override_keys.size(); ++i) {
@@ -160,21 +161,13 @@ struct NativeEnvironmentBlock {
 };
 
 NativeEnvironmentBlock native_environment_block(bool set_chere_invoking) {
-    remote_exec_win32::NativeChar* inherited = remote_exec_win32::get_environment_strings_native();
-    if (inherited == nullptr) {
-        throw std::runtime_error(last_error_message("GetEnvironmentStrings"));
-    }
+    const std::vector<remote_exec_win32::NativeChar> inherited =
+        remote_exec_win32::environment_strings_block_native();
     NativeEnvironmentBlock result;
-    try {
-        result.data = environment_block_with_overrides<remote_exec_win32::NativeString>(
-            inherited,
-            windows_process_environment_overrides(set_chere_invoking)
-        );
-    } catch (...) {
-        remote_exec_win32::free_environment_strings_native(inherited);
-        throw;
-    }
-    remote_exec_win32::free_environment_strings_native(inherited);
+    result.data = environment_block_with_overrides<remote_exec_win32::NativeString>(
+        inherited.data(),
+        windows_process_environment_overrides(set_chere_invoking)
+    );
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
     result.creation_flags = 0;
 #else

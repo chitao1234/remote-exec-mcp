@@ -3,12 +3,20 @@
 #ifdef _WIN32
 
 #include <cstring>
+#include <cwchar>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <windows.h>
 
 #include "platform/win32_utf8.h"
+
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+// NT 3.1 exports the unsuffixed ANSI GetEnvironmentStrings only.
+#undef GetEnvironmentStrings
+#undef GetEnvironmentStringsA
+#endif
 
 namespace remote_exec_win32 {
 
@@ -238,18 +246,6 @@ inline DWORD get_full_path_name_native(
 #endif
 }
 
-inline DWORD get_short_path_name_native(
-    const NativeChar* path,
-    NativeChar* buffer,
-    DWORD buffer_length
-) {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return GetShortPathNameA(path, buffer, buffer_length);
-#else
-    return GetShortPathNameW(path, buffer, buffer_length);
-#endif
-}
-
 inline DWORD get_module_file_name_native(HMODULE module, NativeChar* buffer, DWORD buffer_length) {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
     return GetModuleFileNameA(module, buffer, buffer_length);
@@ -331,19 +327,86 @@ inline BOOL create_process_native(
 #endif
 }
 
-inline NativeChar* get_environment_strings_native() {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return GetEnvironmentStringsA();
-#else
-    return GetEnvironmentStringsW();
-#endif
-}
+inline std::vector<NativeChar> environment_strings_block_native() {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+    // NT 3.1 exports the unsuffixed ANSI GetEnvironmentStrings, not the A/W
+    // pair, and has no FreeEnvironmentStrings. Import the block statically and
+    // free it only when the OS provides a matching free entry point.
+    LPSTR block = GetEnvironmentStrings();
+    if (block == nullptr) {
+        throw std::runtime_error("GetEnvironmentStrings failed");
+    }
+    HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    typedef BOOL(WINAPI * FreeEnvironmentStringsAFn)(LPSTR);
+    FreeEnvironmentStringsAFn free_a = reinterpret_cast<FreeEnvironmentStringsAFn>(
+        GetProcAddress(kernel, "FreeEnvironmentStrings")
+    );
+    if (free_a == nullptr) {
+        free_a = reinterpret_cast<FreeEnvironmentStringsAFn>(
+            GetProcAddress(kernel, "FreeEnvironmentStringsA")
+        );
+    }
 
-inline BOOL free_environment_strings_native(NativeChar* environment) {
+    std::vector<NativeChar> result;
+    try {
+        for (const char* current = block; *current != 0;) {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return FreeEnvironmentStringsA(environment);
+            const std::size_t length = std::strlen(current);
+            result.insert(result.end(), current, current + length);
+            result.push_back(0);
+            current += length + 1U;
 #else
-    return FreeEnvironmentStringsW(environment);
+            const int length = MultiByteToWideChar(CP_ACP, 0, current, -1, nullptr, 0);
+            if (length <= 0) {
+                throw std::runtime_error("unable to convert GetEnvironmentStrings");
+            }
+            const std::size_t offset = result.size();
+            result.resize(offset + static_cast<std::size_t>(length));
+            MultiByteToWideChar(CP_ACP, 0, current, -1, &result[offset], length);
+            current += std::strlen(current) + 1U;
+#endif
+        }
+    } catch (...) {
+        if (free_a != nullptr) {
+            free_a(block);
+        }
+        throw;
+    }
+    if (free_a != nullptr) {
+        free_a(block);
+    }
+    result.push_back(0);
+    if (result.size() == 1U) {
+        result.push_back(0);
+    }
+    return result;
+#else
+    NativeChar* block = nullptr;
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    block = GetEnvironmentStringsA();
+#else
+    block = GetEnvironmentStringsW();
+#endif
+    if (block == nullptr) {
+        throw std::runtime_error("GetEnvironmentStrings failed");
+    }
+    std::vector<NativeChar> result;
+    for (const NativeChar* current = block; *current != 0;) {
+        const NativeString entry(current);
+        result.insert(result.end(), entry.begin(), entry.end());
+        result.push_back(0);
+        current += entry.size() + 1U;
+    }
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    FreeEnvironmentStringsA(block);
+#else
+    FreeEnvironmentStringsW(block);
+#endif
+    result.push_back(0);
+    if (result.size() == 1U) {
+        result.push_back(0);
+    }
+    return result;
 #endif
 }
 
