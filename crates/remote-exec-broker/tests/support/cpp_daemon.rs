@@ -73,6 +73,14 @@ impl CppDaemonBrokerFixture {
         Self::spawn_with_transport("", "", true, None).await
     }
 
+    pub async fn spawn_mux_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
+        Self::spawn_with_transport(extra_daemon_config, "", true, None).await
+    }
+
+    pub async fn spawn_mux_with_broker_config(extra_broker_config: &str) -> Option<Self> {
+        Self::spawn_with_transport("", extra_broker_config, true, None).await
+    }
+
     async fn spawn_with_transport(
         extra_daemon_config: &str,
         extra_broker_config: &str,

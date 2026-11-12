@@ -47,6 +47,31 @@ std::string resolve_workdir(const PathResolutionContext& context, const Json& bo
     return resolve_path_from_base(context, context.default_workdir, raw);
 }
 
+std::string resolve_typed_workdir(
+    const PathResolutionContext& context,
+    const std::string& raw_workdir
+) {
+    if (raw_workdir.empty()) {
+        return context.default_workdir;
+    }
+    return resolve_path_from_base(context, context.default_workdir, raw_workdir);
+}
+
+std::string resolve_typed_input_path(
+    const PathResolutionContext& context,
+    const std::string& raw_workdir,
+    const std::string& raw_path
+) {
+    return resolve_path_from_base(context, resolve_typed_workdir(context, raw_workdir), raw_path);
+}
+
+std::string resolve_default_input_path(
+    const PathResolutionContext& context,
+    const std::string& raw_path
+) {
+    return resolve_path_from_base(context, context.default_workdir, raw_path);
+}
+
 std::string resolve_authorized_workdir(
     const PathResolutionContext& context,
     const Json& body,

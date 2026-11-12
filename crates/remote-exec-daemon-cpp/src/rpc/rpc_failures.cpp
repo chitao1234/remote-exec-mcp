@@ -8,60 +8,104 @@ ImageFailure::ImageFailure(ImageRpcCode code, const std::string& message)
     : std::runtime_error(message), code(code) {
 }
 
-const char* transfer_error_code_name(TransferRpcCode code) {
+namespace {
+
+const remote_exec::contract::ErrorSpec* spec_for_variant(const char* variant) {
+    const remote_exec::contract::ErrorSpec* spec =
+        remote_exec::contract::error_spec_by_variant(variant);
+    if (spec == nullptr) {
+        spec = remote_exec::contract::error_spec_by_variant("Internal");
+    }
+    return spec;
+}
+
+const remote_exec::contract::ErrorSpec* transfer_spec(TransferRpcCode code) {
+    const char* variant = "Internal";
     switch (code) {
     case TransferRpcCode::BadRequest:
-        return "bad_request";
+        variant = "BadRequest";
+        break;
     case TransferRpcCode::SandboxDenied:
-        return "sandbox_denied";
+        variant = "SandboxDenied";
+        break;
     case TransferRpcCode::PathNotAbsolute:
-        return "transfer_path_not_absolute";
+        variant = "TransferPathNotAbsolute";
+        break;
     case TransferRpcCode::DestinationExists:
-        return "transfer_destination_exists";
+        variant = "TransferDestinationExists";
+        break;
     case TransferRpcCode::ParentMissing:
-        return "transfer_parent_missing";
+        variant = "TransferParentMissing";
+        break;
     case TransferRpcCode::DestinationUnsupported:
-        return "transfer_destination_unsupported";
+        variant = "TransferDestinationUnsupported";
+        break;
     case TransferRpcCode::CompressionUnsupported:
-        return "transfer_compression_unsupported";
+        variant = "TransferCompressionUnsupported";
+        break;
     case TransferRpcCode::SourceUnsupported:
-        return "transfer_source_unsupported";
+        variant = "TransferSourceUnsupported";
+        break;
     case TransferRpcCode::SourceMissing:
-        return "transfer_source_missing";
+        variant = "TransferSourceMissing";
+        break;
     case TransferRpcCode::Internal:
-        return "internal_error";
+        variant = "Internal";
+        break;
     case TransferRpcCode::TransferFailed:
-        return "transfer_failed";
+        variant = "TransferFailed";
+        break;
     }
-    return "transfer_failed";
+    return spec_for_variant(variant);
+}
+
+const remote_exec::contract::ErrorSpec* image_spec(ImageRpcCode code) {
+    const char* variant = "Internal";
+    switch (code) {
+    case ImageRpcCode::SandboxDenied:
+        variant = "SandboxDenied";
+        break;
+    case ImageRpcCode::InvalidDetail:
+        variant = "InvalidDetail";
+        break;
+    case ImageRpcCode::Missing:
+        variant = "ImageMissing";
+        break;
+    case ImageRpcCode::NotFile:
+        variant = "ImageNotFile";
+        break;
+    case ImageRpcCode::DecodeFailed:
+        variant = "ImageDecodeFailed";
+        break;
+    case ImageRpcCode::Internal:
+        variant = "Internal";
+        break;
+    }
+    return spec_for_variant(variant);
+}
+
+} // namespace
+
+const char* transfer_error_code_name(TransferRpcCode code) {
+    return transfer_spec(code)->wire;
 }
 
 const char* image_error_code_name(ImageRpcCode code) {
-    switch (code) {
-    case ImageRpcCode::SandboxDenied:
-        return "sandbox_denied";
-    case ImageRpcCode::InvalidDetail:
-        return "invalid_detail";
-    case ImageRpcCode::Missing:
-        return "image_missing";
-    case ImageRpcCode::NotFile:
-        return "image_not_file";
-    case ImageRpcCode::DecodeFailed:
-        return "image_decode_failed";
-    case ImageRpcCode::Internal:
-        return "internal_error";
-    }
-    return "image_decode_failed";
+    return image_spec(code)->wire;
 }
 
-static int rpc_error_status(bool is_internal) {
-    return is_internal ? 500 : 400;
+remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code) {
+    return transfer_spec(code)->kind;
+}
+
+remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code) {
+    return image_spec(code)->kind;
 }
 
 int transfer_error_status(TransferRpcCode code) {
-    return rpc_error_status(code == TransferRpcCode::Internal);
+    return static_cast<int>(remote_exec::contract::error_kind_status(transfer_error_kind(code)));
 }
 
 int image_error_status(ImageRpcCode code) {
-    return rpc_error_status(code == ImageRpcCode::Internal);
+    return static_cast<int>(remote_exec::contract::error_kind_status(image_error_kind(code)));
 }

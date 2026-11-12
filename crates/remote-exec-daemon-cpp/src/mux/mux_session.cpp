@@ -15,7 +15,37 @@
 #include "mux/envelope.h"
 #include "mux/mux_forward.h"
 #include "platform/platform.h"
-#include "rpc/reactor_router.h"
+#include "rpc/mux_rpc.h"
+
+struct ExecAttachState {
+    ExecAttachState()
+        : stream_id(0U), daemon_session_id(), output(), next_offset(0U), seq(0U), timer(0U),
+          timer_armed(false), input() {}
+
+    std::uint32_t stream_id;
+    std::string daemon_session_id;
+    std::shared_ptr<ExecOutputStore> output;
+    std::uint64_t next_offset;
+    std::uint64_t seq;
+    EventLoop::TimerId timer;
+    bool timer_armed;
+    std::vector<std::uint8_t> input;
+};
+
+struct TranscriptSinkState {
+    TranscriptSinkState()
+        : stream_id(0U), session_id(), earliest_offset(0U), total_bytes(0U), pending_append(false),
+          pending_from(0U), pending_length(0U), input() {}
+
+    std::uint32_t stream_id;
+    std::string session_id;
+    std::uint64_t earliest_offset;
+    std::uint64_t total_bytes;
+    bool pending_append;
+    std::uint64_t pending_from;
+    std::uint64_t pending_length;
+    std::vector<std::uint8_t> input;
+};
 
 namespace {
 
@@ -30,16 +60,12 @@ std::vector<std::uint8_t> string_to_bytes(const std::string& value) {
     return std::vector<std::uint8_t>(value.begin(), value.end());
 }
 
-std::string hex_instance_id(const std::string& value) {
-    static const char* const digits = "0123456789abcdef";
-    std::string output;
-    output.reserve(32U);
-    for (std::size_t i = 0U; i < 16U; ++i) {
-        const unsigned char byte = i < value.size() ? static_cast<unsigned char>(value[i]) : 0U;
-        output.push_back(digits[byte >> 4U]);
-        output.push_back(digits[byte & 0x0fU]);
+remote_exec::wire::InstanceId instance_id_from_string(const std::string& value) {
+    remote_exec::wire::InstanceId id;
+    for (std::size_t i = 0U; i < id.value.size(); ++i) {
+        id.value[i] = i < value.size() ? static_cast<std::uint8_t>(value[i]) : 0U;
     }
-    return output;
+    return id;
 }
 
 std::string make_connection_id(std::uint64_t connection_id) {
@@ -52,95 +78,11 @@ std::uint32_t clamp_u32(unsigned long value) {
     return value > 0xffffffffUL ? 0xffffffffU : static_cast<std::uint32_t>(value);
 }
 
-bool is_success_status(int status) {
-    return status >= 200 && status < 300;
-}
-
-remote_exec::contract::ErrorKind error_kind_for_status(int status) {
-    using remote_exec::contract::ErrorKind;
-    if (status == 400 || status == 405 || status == 413 || status == 422 || status == 431) {
-        return ErrorKind::InvalidInput;
-    }
-    if (status == 401 || status == 403) {
-        return ErrorKind::PermissionDenied;
-    }
-    if (status == 404) {
-        return ErrorKind::NotFound;
-    }
-    if (status == 408) {
-        return ErrorKind::Timeout;
-    }
-    if (status == 409) {
-        return ErrorKind::Conflict;
-    }
-    if (status == 429) {
-        return ErrorKind::ResourceExhausted;
-    }
-    if (status == 501) {
-        return ErrorKind::Unsupported;
-    }
-    if (status == 503) {
-        return ErrorKind::Unavailable;
-    }
-    return ErrorKind::Internal;
-}
-
-bool kind_is_retryable(remote_exec::contract::ErrorKind kind) {
-    using remote_exec::contract::ErrorKind;
-    return kind == ErrorKind::Unavailable || kind == ErrorKind::Timeout
-           || kind == ErrorKind::ResourceExhausted;
-}
-
-bool route_for_request(
-    remote_exec::contract::MessageKind kind,
-    remote_exec::contract::MessageKind* response_kind,
-    server_contract::RouteId* route
-) {
-    using remote_exec::contract::MessageKind;
-    switch (kind) {
-    case MessageKind::TargetInfoRequest:
-        *response_kind = MessageKind::TargetInfoResponse;
-        *route = server_contract::ROUTE_TARGET_INFO;
-        return true;
-    case MessageKind::ExecStartRequest:
-        *response_kind = MessageKind::ExecStartResponse;
-        *route = server_contract::ROUTE_EXEC_START;
-        return true;
-    case MessageKind::ExecWriteRequest:
-        *response_kind = MessageKind::ExecWriteResponse;
-        *route = server_contract::ROUTE_EXEC_WRITE;
-        return true;
-    case MessageKind::PatchApplyRequest:
-        *response_kind = MessageKind::PatchApplyResponse;
-        *route = server_contract::ROUTE_PATCH_APPLY;
-        return true;
-    case MessageKind::ImageReadRequest:
-        *response_kind = MessageKind::ImageReadResponse;
-        *route = server_contract::ROUTE_IMAGE_READ;
-        return true;
-    case MessageKind::FileReadRequest:
-        *response_kind = MessageKind::FileReadResponse;
-        *route = server_contract::ROUTE_FILE_READ;
-        return true;
-    case MessageKind::FileWriteRequest:
-        *response_kind = MessageKind::FileWriteResponse;
-        *route = server_contract::ROUTE_FILE_WRITE;
-        return true;
-    case MessageKind::FileEditRequest:
-        *response_kind = MessageKind::FileEditResponse;
-        *route = server_contract::ROUTE_FILE_EDIT;
-        return true;
-    default:
-        return false;
-    }
-}
-
 } // namespace
 
 MuxSession::Options::Options()
-    : config(nullptr), metadata(nullptr), router(nullptr), exec(nullptr), pool(nullptr),
-      loop(nullptr), connection_id(0U), send(), reset(), open_stream(), queued_bytes(), hello(),
-      close() {
+    : config(nullptr), metadata(nullptr), exec(nullptr), pool(nullptr), loop(nullptr),
+      connection_id(0U), send(), reset(), open_stream(), queued_bytes(), hello(), close() {
 }
 
 MuxSession::MuxSession(const Options& options)
@@ -215,6 +157,16 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         return;
     }
 
+    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+        handle_transcript_sink_data(stream_id, data);
+        return;
+    }
+
+    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
+        handle_exec_attach_data(stream_id, data);
+        return;
+    }
+
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
     if (it == streams_.end()) {
         it = streams_.insert(std::make_pair(stream_id, StreamState())).first;
@@ -254,6 +206,14 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         }
         return;
     }
+    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
+        drop_exec_attach(stream_id);
+        return;
+    }
+    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+        drop_transcript_sink(stream_id);
+        return;
+    }
     // A request stream may half-close after writing its request; the response is
     // still sent on the same stream.
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
@@ -282,6 +242,14 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
         if (forward_) {
             forward_->on_stream_reset(stream_id);
         }
+        return;
+    }
+    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
+        drop_exec_attach(stream_id);
+        return;
+    }
+    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+        drop_transcript_sink(stream_id);
         return;
     }
     streams_.erase(stream_id);
@@ -343,48 +311,33 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
         return false;
     }
 
-    Json hello = Json::parse(bytes_to_string(body), nullptr, false);
-    if (hello.is_discarded() || !hello.is_object()) {
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    remote_exec::wire::Hello hello;
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &hello, &decode_error)) {
         send_error(
             control_stream_id_,
             remote_exec::contract::ErrorKind::InvalidInput,
             "bad_request",
-            "invalid mux hello body",
+            decode_error.empty() ? "invalid mux hello body" : decode_error,
             false
         );
         request_close();
         return false;
     }
 
-    unsigned long protocol_version = 0UL;
-    std::string broker_id;
-    try {
-        protocol_version = hello.value("protocol_version", 0UL);
-        broker_id = hello.value("broker_id", std::string());
-    } catch (const Json::exception&) {
-        send_error(
-            control_stream_id_,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "invalid mux hello fields",
-            false
-        );
-        request_close();
-        return false;
-    }
-
-    if (protocol_version != remote_exec::contract::kProtocolVersion) {
+    if (hello.protocol_version != remote_exec::contract::kProtocolVersion) {
         log_message(LOG_WARN, "mux", "mux hello protocol version mismatch");
         request_close();
         return false;
     }
-    if (broker_id.empty()) {
+    if (hello.broker_id.empty()) {
         log_message(LOG_WARN, "mux", "mux hello used an empty broker id");
         request_close();
         return false;
     }
 
-    broker_id_ = broker_id;
+    broker_id_ = hello.broker_id;
     hello_complete_ = true;
     if (options_.hello) {
         options_.hello(broker_id_);
@@ -580,65 +533,398 @@ void MuxSession::send_raw(
     options_.send(stream_id, bytes, finish);
 }
 
+namespace {
+
+bool is_typed_mux_request(remote_exec::contract::MessageKind kind) {
+    using remote_exec::contract::MessageKind;
+    switch (kind) {
+    case MessageKind::TargetInfoRequest:
+    case MessageKind::FileReadRequest:
+    case MessageKind::FileWriteRequest:
+    case MessageKind::FileEditRequest:
+    case MessageKind::ImageReadRequest:
+    case MessageKind::PatchApplyRequest:
+        return true;
+    default:
+        return false;
+    }
+}
+
+remote_exec::contract::MessageKind typed_mux_response_kind(
+    remote_exec::contract::MessageKind kind
+) {
+    using remote_exec::contract::MessageKind;
+    switch (kind) {
+    case MessageKind::TargetInfoRequest:
+        return MessageKind::TargetInfoResponse;
+    case MessageKind::FileReadRequest:
+        return MessageKind::FileReadResponse;
+    case MessageKind::FileWriteRequest:
+        return MessageKind::FileWriteResponse;
+    case MessageKind::FileEditRequest:
+        return MessageKind::FileEditResponse;
+    case MessageKind::ImageReadRequest:
+        return MessageKind::ImageReadResponse;
+    case MessageKind::PatchApplyRequest:
+        return MessageKind::PatchApplyResponse;
+    default:
+        return MessageKind::Error;
+    }
+}
+
+} // namespace
+
 void MuxSession::dispatch_request(
     std::uint32_t stream_id,
     remote_exec::contract::MessageKind kind,
     const std::vector<std::uint8_t>& body
 ) {
-    remote_exec::contract::MessageKind response_kind = remote_exec::contract::MessageKind::Error;
-    server_contract::RouteId route = server_contract::ROUTE_UNKNOWN;
-    if (!route_for_request(kind, &response_kind, &route)) {
-        send_error(
-            stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "unexpected mux request kind",
-            false
-        );
-        streams_.erase(stream_id);
+    if (kind == remote_exec::contract::MessageKind::TranscriptOpen) {
+        dispatch_transcript_open(stream_id, body);
         return;
     }
-
-    if (route == server_contract::ROUTE_TARGET_INFO) {
-        if (options_.router == nullptr) {
+    if (kind == remote_exec::contract::MessageKind::ExecAttach) {
+        dispatch_exec_attach(stream_id, body);
+        return;
+    }
+    if (is_typed_mux_request(kind)) {
+        if (options_.mux_rpc == nullptr) {
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::Unavailable,
                 "unavailable",
-                "router unavailable",
+                "mux RPC dispatcher unavailable",
                 true
             );
             streams_.erase(stream_id);
             return;
         }
-        HttpRequest request;
-        request.method = "POST";
-        request.path = server_contract::route_path(route);
-        request.body = bytes_to_string(body);
-        request.headers["content-type"] = "application/json";
-        if (options_.config != nullptr && !options_.config->http_auth_bearer_token.empty()) {
-            request.headers["authorization"] = "Bearer " + options_.config->http_auth_bearer_token;
+        const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+        if (parsed.is_discarded()) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::InvalidInput,
+                "bad_request",
+                "invalid RPC request body",
+                false
+            );
+            streams_.erase(stream_id);
+            return;
         }
-        const HttpResponse response = options_.router->dispatch(route, request);
-        respond(stream_id, response_kind, response);
+        const MuxRpc::Result result = options_.mux_rpc->dispatch(kind, parsed);
+        if (!result.ok) {
+            send_error(stream_id, result.error_kind, result.code, result.message, result.retryable);
+        } else {
+            send_stream(
+                typed_mux_response_kind(kind),
+                stream_id,
+                string_to_bytes(result.body.dump()),
+                true
+            );
+        }
         streams_.erase(stream_id);
         return;
     }
 
     if (kind == remote_exec::contract::MessageKind::ExecStartRequest
         || kind == remote_exec::contract::MessageKind::ExecWriteRequest) {
-        dispatch_exec(stream_id, kind, response_kind, route, body);
+        dispatch_exec(stream_id, kind, body);
         return;
     }
 
-    dispatch_blocking(stream_id, response_kind, route, body);
+    send_error(
+        stream_id,
+        remote_exec::contract::ErrorKind::InvalidInput,
+        "bad_request",
+        "unexpected mux request kind",
+        false
+    );
+    streams_.erase(stream_id);
 }
 
-void MuxSession::dispatch_exec(
+void MuxSession::dispatch_transcript_open(
     std::uint32_t stream_id,
-    remote_exec::contract::MessageKind kind,
-    remote_exec::contract::MessageKind response_kind,
-    server_contract::RouteId route,
+    const std::vector<std::uint8_t>& body
+) {
+    if (!options_.transcript_store) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "transcript sink is not configured",
+            true
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    remote_exec::wire::TranscriptOpen open;
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &open, &decode_error)
+        || open.public_session_id.empty()) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid TranscriptOpen body",
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+
+    TranscriptOpenResult opened;
+    std::string error;
+    if (!options_.transcript_store
+             ->open_session(open.public_session_id, "running", &opened, &error)) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Internal,
+            "internal",
+            error.empty() ? "failed to open transcript" : error,
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+
+    remote_exec::wire::TranscriptOpenResult wire_result;
+    wire_result.path = opened.path;
+    wire_result.received_offset = opened.received_offset;
+    wire_result.total_bytes = opened.total_bytes;
+    wire_result.earliest_offset = opened.earliest_offset;
+    wire_result.status = remote_exec::wire::TranscriptStatus::Running;
+    streams_.erase(stream_id);
+    std::shared_ptr<TranscriptSinkState> state(new TranscriptSinkState());
+    state->stream_id = stream_id;
+    state->session_id = open.public_session_id;
+    state->earliest_offset = opened.earliest_offset;
+    state->total_bytes = opened.total_bytes;
+    transcript_sinks_[stream_id] = state;
+    send_stream(
+        remote_exec::contract::MessageKind::TranscriptOpenResult,
+        stream_id,
+        string_to_bytes(remote_exec::wire::encode(wire_result).dump()),
+        false
+    );
+}
+
+void MuxSession::handle_transcript_sink_data(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& data
+) {
+    const std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>>::iterator it =
+        transcript_sinks_.find(stream_id);
+    if (it == transcript_sinks_.end()) {
+        return;
+    }
+    std::shared_ptr<TranscriptSinkState> state = it->second;
+    if (state->input.size() > MAX_STREAM_INPUT_BYTES
+        || data.size() > MAX_STREAM_INPUT_BYTES - state->input.size()) {
+        drop_transcript_sink(stream_id);
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
+        return;
+    }
+    state->input.insert(state->input.end(), data.begin(), data.end());
+    process_transcript_sink(stream_id);
+}
+
+void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>>::iterator it =
+        transcript_sinks_.find(stream_id);
+    if (it == transcript_sinks_.end()) {
+        return;
+    }
+    std::shared_ptr<TranscriptSinkState> state = it->second;
+    for (;;) {
+        remote_exec::contract::MessageKind kind = remote_exec::contract::MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed = 0U;
+        const remote_exec::mux::EnvelopeStatus status =
+            remote_exec::mux::decode_envelope_status(state->input, &kind, &body, &consumed);
+        if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
+            return;
+        }
+        if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::InvalidInput,
+                "bad_request",
+                "invalid transcript sink envelope",
+                false
+            );
+            drop_transcript_sink(stream_id);
+            if (options_.reset) {
+                options_.reset(stream_id);
+            }
+            return;
+        }
+        state->input.erase(
+            state->input.begin(),
+            state->input.begin() + static_cast<std::ptrdiff_t>(consumed)
+        );
+        const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+        std::string decode_error;
+
+        if (state->pending_append) {
+            if (kind != remote_exec::contract::MessageKind::RawData
+                || body.size() != static_cast<std::size_t>(state->pending_length)) {
+                send_error(
+                    stream_id,
+                    remote_exec::contract::ErrorKind::InvalidInput,
+                    "bad_request",
+                    "transcript append payload does not match its header",
+                    false
+                );
+                drop_transcript_sink(stream_id);
+                if (options_.reset) {
+                    options_.reset(stream_id);
+                }
+                return;
+            }
+            std::string error;
+            const std::string bytes = bytes_to_string(body);
+            if (!options_.transcript_store
+                     ->append(state->session_id, state->pending_from, bytes, &error)) {
+                send_error(
+                    stream_id,
+                    remote_exec::contract::ErrorKind::Internal,
+                    "internal",
+                    error.empty() ? "failed to append transcript" : error,
+                    false
+                );
+                drop_transcript_sink(stream_id);
+                if (options_.reset) {
+                    options_.reset(stream_id);
+                }
+                return;
+            }
+            state->pending_append = false;
+            std::uint64_t earliest = 0U;
+            std::uint64_t total = 0U;
+            (void)options_.transcript_store->offsets(state->session_id, &earliest, &total, nullptr);
+            state->earliest_offset = earliest;
+            state->total_bytes = total;
+            remote_exec::wire::TranscriptAck ack;
+            ack.through_offset = total;
+            send_stream(
+                remote_exec::contract::MessageKind::TranscriptAck,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(ack).dump()),
+                false
+            );
+            continue;
+        }
+
+        if (kind == remote_exec::contract::MessageKind::TranscriptAppendHeader) {
+            remote_exec::wire::TranscriptAppendHeader header;
+            if (parsed.is_discarded()
+                || !remote_exec::wire::decode(parsed, &header, &decode_error)) {
+                send_error(
+                    stream_id,
+                    remote_exec::contract::ErrorKind::InvalidInput,
+                    "bad_request",
+                    "invalid transcript append header",
+                    false
+                );
+                drop_transcript_sink(stream_id);
+                return;
+            }
+            state->pending_append = true;
+            state->pending_from = header.from_offset;
+            state->pending_length = header.length;
+            continue;
+        }
+        if (kind == remote_exec::contract::MessageKind::TranscriptTrim) {
+            remote_exec::wire::TranscriptTrim trim;
+            if (!parsed.is_discarded() && remote_exec::wire::decode(parsed, &trim, &decode_error)) {
+                (void)options_.transcript_store
+                    ->trim_to(state->session_id, trim.through_offset, nullptr);
+            }
+            continue;
+        }
+        if (kind == remote_exec::contract::MessageKind::TranscriptRead) {
+            remote_exec::wire::TranscriptRead read;
+            if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &read, &decode_error)) {
+                send_error(
+                    stream_id,
+                    remote_exec::contract::ErrorKind::InvalidInput,
+                    "bad_request",
+                    "invalid transcript read",
+                    false
+                );
+                drop_transcript_sink(stream_id);
+                return;
+            }
+            std::string bytes;
+            std::uint64_t actual_from = 0U;
+            std::uint64_t total = 0U;
+            std::uint64_t earliest = 0U;
+            std::string error;
+            if (!options_.transcript_store->read(
+                    state->session_id,
+                    read.from_offset,
+                    static_cast<std::size_t>(read.max_bytes),
+                    &bytes,
+                    &actual_from,
+                    &total,
+                    &earliest,
+                    &error
+                )) {
+                send_error(
+                    stream_id,
+                    remote_exec::contract::ErrorKind::Internal,
+                    "internal",
+                    error.empty() ? "failed to read transcript" : error,
+                    false
+                );
+                drop_transcript_sink(stream_id);
+                return;
+            }
+            remote_exec::wire::TranscriptReadResult result;
+            result.from_offset = actual_from;
+            result.file_offset = actual_from - earliest;
+            result.length = static_cast<std::uint64_t>(bytes.size());
+            result.total_bytes = total;
+            send_stream(
+                remote_exec::contract::MessageKind::TranscriptReadResult,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(result).dump()),
+                false
+            );
+            send_stream(
+                remote_exec::contract::MessageKind::RawData,
+                stream_id,
+                string_to_bytes(bytes),
+                false
+            );
+            continue;
+        }
+        if (kind == remote_exec::contract::MessageKind::TranscriptClose) {
+            remote_exec::wire::TranscriptClose close;
+            std::string status = "exited";
+            if (!parsed.is_discarded() && remote_exec::wire::decode(parsed, &close, &decode_error)
+                && close.terminal_reason != remote_exec::wire::TerminalReason::Exited) {
+                status = "lost";
+            }
+            (void)options_.transcript_store->close(state->session_id, status, nullptr);
+            drop_transcript_sink(stream_id);
+            if (options_.send) {
+                options_.send(stream_id, std::vector<std::uint8_t>(), true);
+            }
+            return;
+        }
+    }
+}
+
+void MuxSession::drop_transcript_sink(std::uint32_t stream_id) {
+    transcript_sinks_.erase(stream_id);
+}
+
+void MuxSession::dispatch_exec_attach(
+    std::uint32_t stream_id,
     const std::vector<std::uint8_t>& body
 ) {
     if (options_.exec == nullptr || options_.loop == nullptr) {
@@ -653,120 +939,293 @@ void MuxSession::dispatch_exec(
         return;
     }
 
-    std::shared_ptr<HttpRequest> request(new HttpRequest());
-    request->method = "POST";
-    request->path = server_contract::route_path(route);
-    request->body = bytes_to_string(body);
-    request->headers["content-type"] = "application/json";
-    if (options_.config != nullptr && !options_.config->http_auth_bearer_token.empty()) {
-        request->headers["authorization"] = "Bearer " + options_.config->http_auth_bearer_token;
+    remote_exec::wire::ExecAttach attach;
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &attach, &decode_error)) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid ExecAttach body",
+            false
+        );
+        streams_.erase(stream_id);
+        return;
     }
 
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    EventLoop* loop = options_.loop;
-    std::function<void(HttpResponse)> done =
-        [weak, loop, stream_id, response_kind](HttpResponse response) {
-            std::shared_ptr<HttpResponse> held(new HttpResponse(response));
-            loop->post([weak, stream_id, response_kind, held]() {
-                std::shared_ptr<MuxSession> self = weak.lock();
-                if (self) {
-                    self->respond(stream_id, response_kind, *held);
-                    self->streams_.erase(stream_id);
-                }
-            });
-        };
+    std::shared_ptr<ExecOutputStore> output = options_.exec->find_output(attach.daemon_session_id);
+    if (!output) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::NotFound,
+            "unknown_session",
+            "Unknown daemon session",
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
 
-    if (kind == remote_exec::contract::MessageKind::ExecStartRequest) {
-        options_.exec->start_async(request, done);
-    } else {
-        options_.exec->write_async(request, done);
+    std::shared_ptr<ExecAttachState> state(new ExecAttachState());
+    state->stream_id = stream_id;
+    state->daemon_session_id = attach.daemon_session_id;
+    state->output = output;
+    state->next_offset = attach.from_offset;
+    state->seq = 0U;
+    streams_.erase(stream_id);
+    exec_attaches_[stream_id] = state;
+
+    const ExecOutputStore::Snapshot snapshot = output->snapshot();
+    remote_exec::wire::ReplayInfo replay;
+    replay.earliest_offset = snapshot.earliest_offset;
+    replay.total_bytes = snapshot.total_bytes;
+    for (std::size_t i = 0U; i < snapshot.gaps.size(); ++i) {
+        remote_exec::wire::GapInfo gap;
+        gap.from_offset = snapshot.gaps[i].from_offset;
+        gap.to_offset = snapshot.gaps[i].to_offset;
+        gap.reason = remote_exec::wire::GapReason::ReplayOverflow;
+        replay.gaps.push_back(gap);
+    }
+    send_stream(
+        remote_exec::contract::MessageKind::ReplayInfo,
+        stream_id,
+        string_to_bytes(remote_exec::wire::encode(replay).dump()),
+        false
+    );
+    pump_exec_attach(stream_id);
+}
+
+void MuxSession::schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state) {
+    if (options_.loop == nullptr || !state) {
+        return;
+    }
+    std::weak_ptr<MuxSession> weak = shared_from_this();
+    const std::uint32_t stream_id = state->stream_id;
+    EventLoop* loop = options_.loop;
+    state->timer = loop->add_timer(platform::monotonic_ms() + 10U, [weak, stream_id]() {
+        std::shared_ptr<MuxSession> self = weak.lock();
+        if (self) {
+            self->pump_exec_attach(stream_id);
+        }
+    });
+    state->timer_armed = true;
+}
+
+void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<ExecAttachState>>::iterator it =
+        exec_attaches_.find(stream_id);
+    if (it == exec_attaches_.end()) {
+        return;
+    }
+    const std::shared_ptr<ExecAttachState> state = it->second;
+    state->timer_armed = false;
+    const ExecOutputStore::Snapshot snapshot = state->output->snapshot();
+
+    if (state->next_offset < snapshot.earliest_offset) {
+        remote_exec::wire::GapInfo gap;
+        gap.from_offset = state->next_offset;
+        gap.to_offset = snapshot.earliest_offset;
+        gap.reason = remote_exec::wire::GapReason::ReplayOverflow;
+        send_stream(
+            remote_exec::contract::MessageKind::ExecGap,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(gap).dump()),
+            false
+        );
+        state->next_offset = snapshot.earliest_offset;
+    }
+
+    if (state->next_offset < snapshot.total_bytes) {
+        const ExecOutputStore::ReadResult read =
+            state->output->read(state->next_offset, 64U * 1024U);
+        if (!read.bytes.empty()) {
+            remote_exec::wire::ExecOutputChunk chunk;
+            chunk.seq = state->seq++;
+            chunk.stream = remote_exec::wire::OutputStream::Stdout;
+            chunk.text = read.bytes;
+            send_stream(
+                remote_exec::contract::MessageKind::ExecOutputChunk,
+                stream_id,
+                string_to_bytes(remote_exec::wire::encode(chunk).dump()),
+                false
+            );
+            state->next_offset = read.from_offset + static_cast<std::uint64_t>(read.bytes.size());
+        }
+    }
+
+    if (snapshot.finished && state->next_offset >= snapshot.total_bytes) {
+        remote_exec::wire::ExecExit exit;
+        exit.code = snapshot.exit_code;
+        if (snapshot.signaled) {
+            exit.signal.has = true;
+            exit.signal.value = snapshot.exit_code;
+        }
+        exit.wall_time_ms = snapshot.wall_time_ms;
+        send_stream(
+            remote_exec::contract::MessageKind::ExecExit,
+            stream_id,
+            string_to_bytes(remote_exec::wire::encode(exit).dump()),
+            true
+        );
+        exec_attaches_.erase(it);
+        if (options_.exec != nullptr) {
+            options_.exec->retire_finished(state->daemon_session_id);
+        }
+        return;
+    }
+
+    schedule_exec_attach(state);
+}
+
+void MuxSession::handle_exec_attach_data(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& data
+) {
+    const std::map<std::uint32_t, std::shared_ptr<ExecAttachState>>::iterator it =
+        exec_attaches_.find(stream_id);
+    if (it == exec_attaches_.end()) {
+        return;
+    }
+    std::shared_ptr<ExecAttachState> state = it->second;
+    if (state->input.size() > MAX_STREAM_INPUT_BYTES
+        || data.size() > MAX_STREAM_INPUT_BYTES - state->input.size()) {
+        drop_exec_attach(stream_id);
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
+        return;
+    }
+    state->input.insert(state->input.end(), data.begin(), data.end());
+    for (;;) {
+        remote_exec::contract::MessageKind kind = remote_exec::contract::MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed = 0U;
+        const remote_exec::mux::EnvelopeStatus status =
+            remote_exec::mux::decode_envelope_status(state->input, &kind, &body, &consumed);
+        if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
+            return;
+        }
+        if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            drop_exec_attach(stream_id);
+            if (options_.reset) {
+                options_.reset(stream_id);
+            }
+            return;
+        }
+        state->input.erase(
+            state->input.begin(),
+            state->input.begin() + static_cast<std::ptrdiff_t>(consumed)
+        );
+        if (kind == remote_exec::contract::MessageKind::ExecAck) {
+            remote_exec::wire::ExecAck ack;
+            const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+            std::string decode_error;
+            if (!parsed.is_discarded() && remote_exec::wire::decode(parsed, &ack, &decode_error)) {
+                state->output->trim_to(ack.through_offset);
+            }
+        }
     }
 }
 
-void MuxSession::dispatch_blocking(
+void MuxSession::drop_exec_attach(std::uint32_t stream_id) {
+    const std::map<std::uint32_t, std::shared_ptr<ExecAttachState>>::iterator it =
+        exec_attaches_.find(stream_id);
+    if (it == exec_attaches_.end()) {
+        return;
+    }
+    const std::shared_ptr<ExecAttachState> state = it->second;
+    if (state->timer_armed && options_.loop != nullptr) {
+        options_.loop->cancel_timer(state->timer);
+    }
+    exec_attaches_.erase(it);
+}
+
+void MuxSession::dispatch_exec(
     std::uint32_t stream_id,
-    remote_exec::contract::MessageKind response_kind,
-    server_contract::RouteId route,
+    remote_exec::contract::MessageKind kind,
     const std::vector<std::uint8_t>& body
 ) {
-    if (options_.pool == nullptr || options_.router == nullptr || options_.loop == nullptr) {
+    if (options_.exec == nullptr || options_.loop == nullptr) {
         send_error(
             stream_id,
             remote_exec::contract::ErrorKind::Unavailable,
             "unavailable",
-            "route worker unavailable",
+            "exec service unavailable",
             true
         );
         streams_.erase(stream_id);
         return;
     }
 
-    std::shared_ptr<HttpRequest> request(new HttpRequest());
-    request->method = "POST";
-    request->path = server_contract::route_path(route);
-    request->body = bytes_to_string(body);
-    request->headers["content-type"] = "application/json";
-    if (options_.config != nullptr && !options_.config->http_auth_bearer_token.empty()) {
-        request->headers["authorization"] = "Bearer " + options_.config->http_auth_bearer_token;
-    }
-
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    EventLoop* loop = options_.loop;
-    const ReactorRouter* router = options_.router;
-    const bool posted =
-        options_.pool->post([weak, loop, router, route, request, stream_id, response_kind]() {
-            std::shared_ptr<HttpResponse> response(
-                new HttpResponse(router->dispatch(route, *request))
-            );
-            loop->post([weak, stream_id, response_kind, response]() {
-                std::shared_ptr<MuxSession> self = weak.lock();
-                if (self) {
-                    self->respond(stream_id, response_kind, *response);
-                    self->streams_.erase(stream_id);
-                }
-            });
-        });
-    if (!posted) {
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    if (parsed.is_discarded()) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "busy",
-            "blocking worker pool is full",
-            true
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "invalid exec request body",
+            false
         );
         streams_.erase(stream_id);
-    }
-}
-
-void MuxSession::respond(
-    std::uint32_t stream_id,
-    remote_exec::contract::MessageKind response_kind,
-    const HttpResponse& response
-) {
-    if (closed_ || streams_.find(stream_id) == streams_.end()) {
-        return;
-    }
-    if (is_success_status(response.status)) {
-        send_stream(response_kind, stream_id, string_to_bytes(response.body), true);
         return;
     }
 
-    std::string code = "http_error";
-    std::string message = "daemon request failed";
-    Json parsed = Json::parse(response.body, nullptr, false);
-    if (!parsed.is_discarded() && parsed.is_object()) {
-        const Json::const_iterator code_it = parsed.find("code");
-        if (code_it != parsed.end() && code_it->is_string()) {
-            code = code_it->get<std::string>();
-        }
-        const Json::const_iterator message_it = parsed.find("message");
-        if (message_it != parsed.end() && message_it->is_string()) {
-            message = message_it->get<std::string>();
-        }
+    std::string decode_error;
+    const bool start_request = kind == remote_exec::contract::MessageKind::ExecStartRequest;
+    remote_exec::wire::ExecStartRequest start;
+    remote_exec::wire::ExecWriteRequest write;
+    const bool decoded = start_request ? remote_exec::wire::decode(parsed, &start, &decode_error)
+                                       : remote_exec::wire::decode(parsed, &write, &decode_error);
+    if (!decoded) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            decode_error,
+            false
+        );
+        streams_.erase(stream_id);
+        return;
     }
 
-    const remote_exec::contract::ErrorKind kind = error_kind_for_status(response.status);
-    send_error(stream_id, kind, code, message, kind_is_retryable(kind));
+    const remote_exec::contract::MessageKind response_kind =
+        start_request ? remote_exec::contract::MessageKind::ExecStartResponse
+                      : remote_exec::contract::MessageKind::ExecWriteResponse;
+    std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    ExecCallback done = [weak, loop, stream_id, response_kind](const ExecRpcOutcome& outcome) {
+        ExecRpcOutcome held = outcome;
+        loop->post([weak, stream_id, response_kind, held]() {
+            std::shared_ptr<MuxSession> self = weak.lock();
+            if (!self) {
+                return;
+            }
+            if (held.has_error) {
+                self->send_error(
+                    stream_id,
+                    held.error_kind,
+                    held.code,
+                    held.message,
+                    held.retryable
+                );
+            } else {
+                self->send_stream(
+                    response_kind,
+                    stream_id,
+                    string_to_bytes(remote_exec::wire::encode(held.response).dump()),
+                    true
+                );
+            }
+            self->streams_.erase(stream_id);
+        });
+    };
+
+    if (start_request) {
+        options_.exec->start_async(start, done);
+    } else {
+        options_.exec->write_async(write, done);
+    }
 }
 
 void MuxSession::send_error(
@@ -779,15 +1238,15 @@ void MuxSession::send_error(
     if (closed_) {
         return;
     }
-    Json wire;
-    wire["kind"] = remote_exec::contract::error_kind_name(kind);
-    wire["code"] = code;
-    wire["message"] = message;
-    wire["retryable"] = retryable;
+    remote_exec::wire::Error error;
+    error.kind = remote_exec::contract::error_kind_name(kind);
+    error.code = code;
+    error.message = message;
+    error.retryable = retryable;
     send_stream(
         remote_exec::contract::MessageKind::Error,
         stream_id,
-        string_to_bytes(wire.dump()),
+        string_to_bytes(remote_exec::wire::encode(error).dump()),
         true
     );
 }
@@ -850,6 +1309,7 @@ std::string MuxSession::welcome_body() const {
     capabilities.push_back("forward");
     if (config.allow_exec) {
         capabilities.push_back("exec");
+        capabilities.push_back("exec_stream");
     }
     if (config.allow_apply_patch) {
         capabilities.push_back("apply_patch");
@@ -860,20 +1320,22 @@ std::string MuxSession::welcome_body() const {
     if (config.allow_exec) {
         capabilities.push_back("image");
     }
+    if (options_.transcript_store) {
+        capabilities.push_back("transcript_sink");
+    }
     capabilities.push_back("transfer_http");
 
     const std::string daemon_id = config.daemon_id.empty() ? config.target : config.daemon_id;
-    Json welcome;
-    welcome["protocol_version"] = remote_exec::contract::kProtocolVersion;
-    welcome["daemon_id"] = daemon_id;
-    welcome["instance_id"] = hex_instance_id(metadata.daemon_instance_id);
-    welcome["connection_id"] = make_connection_id(options_.connection_id);
-    welcome["capabilities"] = capabilities;
-    welcome["max_sessions"] = clamp_u32(config.max_open_sessions);
-    welcome["max_forward_streams"] = clamp_u32(config.port_forward_limits.max_active_tcp_streams);
-    welcome["max_streams_per_forward"] =
-        clamp_u32(config.port_forward_limits.max_active_tcp_streams);
-    welcome["max_forward_queued_bytes"] =
+    remote_exec::wire::Welcome welcome;
+    welcome.protocol_version = remote_exec::contract::kProtocolVersion;
+    welcome.daemon_id = daemon_id;
+    welcome.instance_id = instance_id_from_string(metadata.daemon_instance_id);
+    welcome.connection_id = make_connection_id(options_.connection_id);
+    welcome.capabilities = capabilities;
+    welcome.max_sessions = clamp_u32(config.max_open_sessions);
+    welcome.max_forward_streams = clamp_u32(config.port_forward_limits.max_active_tcp_streams);
+    welcome.max_streams_per_forward = clamp_u32(config.port_forward_limits.max_active_tcp_streams);
+    welcome.max_forward_queued_bytes =
         static_cast<std::uint64_t>(config.port_forward_limits.max_tunnel_queued_bytes);
-    return welcome.dump();
+    return remote_exec::wire::encode(welcome).dump();
 }

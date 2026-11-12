@@ -14,6 +14,19 @@ bool reject_before_route(
     HttpResponse* response
 );
 std::string resolve_workdir(const PathResolutionContext& context, const Json& body);
+std::string resolve_typed_workdir(
+    const PathResolutionContext& context,
+    const std::string& raw_workdir
+);
+std::string resolve_typed_input_path(
+    const PathResolutionContext& context,
+    const std::string& raw_workdir,
+    const std::string& raw_path
+);
+std::string resolve_default_input_path(
+    const PathResolutionContext& context,
+    const std::string& raw_path
+);
 std::string resolve_authorized_workdir(
     const PathResolutionContext& context,
     const Json& body,

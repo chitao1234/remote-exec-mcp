@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -475,6 +476,23 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.max_open_sessions == 0) {
         throw std::runtime_error("max_open_sessions must be greater than zero");
     }
+    if (config.exec_replay_window_bytes == 0UL) {
+        throw std::runtime_error("exec_replay_window_bytes must be greater than zero");
+    }
+    if (!config.exec_output_dir.empty()) {
+        if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
+            || config.exec_output_total_bytes == 0UL || config.exec_output_ttl_seconds == 0UL) {
+            throw std::runtime_error("exec_output limits must be greater than zero");
+        }
+        if (static_cast<std::uint64_t>(config.exec_output_per_session_bytes)
+                * static_cast<std::uint64_t>(config.exec_output_max_entries)
+            > static_cast<std::uint64_t>(config.exec_output_total_bytes)) {
+            throw std::runtime_error(
+                "exec_output_per_session_bytes * exec_output_max_entries must not exceed "
+                "exec_output_total_bytes"
+            );
+        }
+    }
     if (config.max_connections == 0) {
         throw std::runtime_error("max_connections must be greater than zero");
     }
@@ -594,6 +612,32 @@ DaemonConfig load_config(const std::string& path) {
     config.transfer_limits = read_transfer_limits(values);
     config.max_open_sessions =
         read_optional_unsigned_long(values, "max_open_sessions", DEFAULT_MAX_OPEN_SESSIONS);
+    config.exec_replay_window_bytes = read_optional_unsigned_long(
+        values,
+        "exec_replay_window_bytes",
+        DEFAULT_EXEC_REPLAY_WINDOW_BYTES
+    );
+    config.exec_output_dir = read_optional_string(values, "exec_output_dir", "");
+    config.exec_output_per_session_bytes = read_optional_unsigned_long(
+        values,
+        "exec_output_per_session_bytes",
+        DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES
+    );
+    config.exec_output_max_entries = read_optional_unsigned_long(
+        values,
+        "exec_output_max_entries",
+        DEFAULT_EXEC_OUTPUT_MAX_ENTRIES
+    );
+    config.exec_output_total_bytes = read_optional_unsigned_long(
+        values,
+        "exec_output_total_bytes",
+        DEFAULT_EXEC_OUTPUT_TOTAL_BYTES
+    );
+    config.exec_output_ttl_seconds = read_optional_unsigned_long(
+        values,
+        "exec_output_ttl_seconds",
+        DEFAULT_EXEC_OUTPUT_TTL_SECONDS
+    );
     config.max_connections =
         read_optional_size_t(values, "max_connections", DEFAULT_MAX_CONNECTIONS);
     config.io_threads = read_optional_unsigned_long(values, "io_threads", DEFAULT_IO_THREADS);

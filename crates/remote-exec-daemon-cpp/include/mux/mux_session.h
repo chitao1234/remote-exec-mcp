@@ -10,20 +10,24 @@
 #include <vector>
 
 #include "core/config.h"
+#include "core/event_loop.h"
+#include "exec/exec_output_store.h"
+#include "exec/transcript_store.h"
 #include "generated/contract.h"
-#include "http/http_helpers.h"
-#include "rpc/server_contract.h"
 #include "runtime/app_state.h"
 
 class BlockingPool;
 class EventLoop;
 class ExecService;
 class MuxForwardManager;
-class ReactorRouter;
+class MuxRpc;
 
 // One listener-side yamux session. The first inbound stream carries the
 // Hello/Welcome handshake and control ping/pong; every other inbound stream
 // carries one request envelope and one response envelope.
+struct ExecAttachState;
+struct TranscriptSinkState;
+
 class MuxSession : public std::enable_shared_from_this<MuxSession> {
 public:
     struct Options {
@@ -31,8 +35,9 @@ public:
 
         const DaemonConfig* config;
         const AppMetadata* metadata;
-        const ReactorRouter* router;
+        const MuxRpc* mux_rpc;
         ExecService* exec;
+        std::shared_ptr<TranscriptStore> transcript_store;
         BlockingPool* pool;
         EventLoop* loop;
         std::uint64_t connection_id;
@@ -83,23 +88,22 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
-    void dispatch_blocking(
+    void dispatch_transcript_open(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void handle_transcript_sink_data(
         std::uint32_t stream_id,
-        remote_exec::contract::MessageKind response_kind,
-        server_contract::RouteId route,
-        const std::vector<std::uint8_t>& body
+        const std::vector<std::uint8_t>& data
     );
+    void process_transcript_sink(std::uint32_t stream_id);
+    void drop_transcript_sink(std::uint32_t stream_id);
+    void dispatch_exec_attach(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void pump_exec_attach(std::uint32_t stream_id);
+    void schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state);
+    void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void drop_exec_attach(std::uint32_t stream_id);
     void dispatch_exec(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        remote_exec::contract::MessageKind response_kind,
-        server_contract::RouteId route,
         const std::vector<std::uint8_t>& body
-    );
-    void respond(
-        std::uint32_t stream_id,
-        remote_exec::contract::MessageKind response_kind,
-        const HttpResponse& response
     );
     void send_error(
         std::uint32_t stream_id,
@@ -131,5 +135,7 @@ private:
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
     std::set<std::uint32_t> raw_streams_;
+    std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
+    std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
     std::shared_ptr<MuxForwardManager> forward_;
 };

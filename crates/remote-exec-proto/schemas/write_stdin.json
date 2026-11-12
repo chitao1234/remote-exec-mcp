@@ -26,12 +26,14 @@
       ],
       "properties": {
         "cols": {
+          "description": "Terminal columns.",
           "type": "integer",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0
         },
         "rows": {
+          "description": "Terminal rows.",
           "type": "integer",
           "format": "uint16",
           "maximum": 65535,

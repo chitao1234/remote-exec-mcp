@@ -20,7 +20,7 @@ yield_time_write_stdin_input_min_ms = 1\n";
 #[tokio::test]
 async fn public_tools_smoke_against_real_cpp_daemon() {
     let Some(fixture) =
-        CppDaemonBrokerFixture::spawn_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
+        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
     else {
         return;
     };
@@ -118,7 +118,7 @@ async fn assert_exec_command_smoke(fixture: &CppDaemonBrokerFixture) {
 #[tokio::test]
 async fn exec_drains_late_output_before_reporting_exit() {
     let Some(fixture) =
-        CppDaemonBrokerFixture::spawn_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
+        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
     else {
         return;
     };
@@ -170,7 +170,7 @@ async fn exec_drains_late_output_before_reporting_exit() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn exec_completes_when_output_closes_before_process_exit() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
         return;
     };
     let result = fixture
@@ -197,7 +197,7 @@ async fn exec_completes_when_output_closes_before_process_exit() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn cpp_pty_preserves_nonzero_exit_status() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
         return;
     };
     let result = fixture
@@ -229,7 +229,7 @@ async fn cpp_pty_preserves_nonzero_exit_status() {
 #[cfg(windows)]
 #[tokio::test]
 async fn exec_accepts_a_custom_windows_shell_executable_name() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
         return;
     };
     let source = std::env::var_os("COMSPEC").expect("Windows test host should provide COMSPEC");
@@ -704,5 +704,76 @@ async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
         result.text_output.contains("reverse-mux-ok"),
         "unexpected response: {}",
         result.text_output
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn mux_cpp_daemon_streams_running_exec_output() {
+    let transcript_dir = tempfile::tempdir().unwrap();
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_broker_config(&format!(
+        "[exec_output]\ndir = \"{}\"\n",
+        transcript_dir.path().display()
+    ))
+    .await
+    else {
+        return;
+    };
+
+    let started = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "cmd": "printf first; sleep 1; printf second",
+                "shell": test_shell(),
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 250
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&started, "exec_command");
+    assert_eq!(started.structured_content["status"], "running");
+    assert!(
+        started.structured_content["output_path"].is_string(),
+        "C++ daemon did not take the push path: {:?}",
+        started.structured_content
+    );
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running session")
+        .to_string();
+
+    let mut last = started;
+    for _ in 0..20 {
+        last = fixture
+            .client
+            .call_tool(
+                "write_stdin",
+                &serde_json::json!({
+                    "session_id": session_id,
+                    "chars": "",
+                    "yield_time_ms": 500
+                }),
+            )
+            .await
+            .unwrap();
+        if last.structured_content["exit_code"].as_i64() == Some(0) {
+            break;
+        }
+    }
+
+    assert_eq!(last.structured_content["exit_code"], 0);
+    let transcript = std::fs::read_to_string(&output_path).unwrap();
+    assert!(
+        transcript.contains("first") && transcript.contains("second"),
+        "unexpected transcript: {transcript}"
     );
 }

@@ -165,9 +165,12 @@ mod tests {
             "hostname": "h",
             "platform": "linux",
             "arch": "x86_64",
+            "supports_exec": true,
+            "supports_apply_patch": true,
             "supports_pty": false,
+            "supports_port_forward": true,
             "supports_image_read": false,
-            "supports_port_forward": true
+            "supports_transfer_compression": false
         }))
         .unwrap();
 
@@ -183,9 +186,12 @@ mod tests {
             "hostname": "host",
             "platform": "linux",
             "arch": "x86_64",
+            "supports_exec": true,
+            "supports_apply_patch": true,
             "supports_pty": true,
-            "supports_image_read": true,
             "supports_port_forward": true,
+            "supports_image_read": true,
+            "supports_transfer_compression": false,
             "port_forward_protocol_version": 4
         }))
         .unwrap();

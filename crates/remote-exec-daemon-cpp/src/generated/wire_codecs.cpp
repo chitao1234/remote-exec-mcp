@@ -35,10 +35,38 @@ bool decode_bool(const Json& value, bool* out, const char* field, std::string* e
     return true;
 }
 
+bool decode_f64(const Json& value, double* out, const char* field, std::string* error) {
+    if (!value.is_number()) {
+        return fail(std::string(field) + " must be a number", error);
+    }
+    *out = value.get<double>();
+    return true;
+}
+
 bool require_integer(const Json& value, const char* field, std::string* error) {
     if (!value.is_number_integer() && !value.is_number_unsigned()) {
         return fail(std::string(field) + " must be an integer", error);
     }
+    return true;
+}
+
+bool decode_u16(const Json& value, std::uint16_t* out, const char* field, std::string* error) {
+    if (!require_integer(value, field, error)) {
+        return false;
+    }
+    if (value.is_number_integer()) {
+        const auto raw = value.get<std::int64_t>();
+        if (raw < 0) {
+            return fail(std::string(field) + " must not be negative", error);
+        }
+        *out = static_cast<std::uint16_t>(raw);
+        return true;
+    }
+    const auto raw = value.get<std::uint64_t>();
+    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint16_t>::max())) {
+        return fail(std::string(field) + " is out of range", error);
+    }
+    *out = static_cast<std::uint16_t>(raw);
     return true;
 }
 
@@ -139,6 +167,26 @@ template <std::size_t N> std::string encode_hex(const std::array<std::uint8_t, N
 }
 
 } // namespace
+
+bool decode(const Json& value, HealthStatus* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("HealthStatus must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "ok") {
+        *out = HealthStatus::Ok;
+        return true;
+    }
+    return fail("unknown HealthStatus value", error);
+}
+
+Json encode(HealthStatus value) {
+    switch (value) {
+    case HealthStatus::Ok:
+        return "ok";
+    }
+    return "";
+}
 
 bool decode(const Json& value, ForwardProtocol* out, std::string* error) {
     if (!value.is_string()) {
@@ -484,6 +532,1206 @@ Json encode(DestinationState value) {
         return "partial";
     }
     return "";
+}
+
+bool decode(const Json& value, FileReadRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileReadRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("FileReadRequest.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "FileReadRequest.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("offset");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(*it, &out->offset.value, "FileReadRequest.offset", error)) {
+                return false;
+            }
+            out->offset.has = true;
+        }
+    }
+    {
+        const auto it = value.find("limit");
+        if (it == value.end()) {
+            return fail("FileReadRequest.limit is required", error);
+        }
+        if (!decode_u64(*it, &out->limit, "FileReadRequest.limit", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_bytes");
+        if (it == value.end()) {
+            return fail("FileReadRequest.max_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->max_bytes, "FileReadRequest.max_bytes", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileReadRequest& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    if (value.offset.has) {
+        out["offset"] = value.offset.value;
+    }
+    out["limit"] = value.limit;
+    out["max_bytes"] = value.max_bytes;
+    return out;
+}
+
+bool decode(const Json& value, FileReadResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileReadResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("output");
+        if (it == value.end()) {
+            return fail("FileReadResponse.output is required", error);
+        }
+        if (!decode_string(*it, &out->output, "FileReadResponse.output", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("lines_returned");
+        if (it == value.end()) {
+            return fail("FileReadResponse.lines_returned is required", error);
+        }
+        if (!decode_u64(*it, &out->lines_returned, "FileReadResponse.lines_returned", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("total_lines");
+        if (it == value.end()) {
+            return fail("FileReadResponse.total_lines is required", error);
+        }
+        if (!decode_u64(*it, &out->total_lines, "FileReadResponse.total_lines", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("eof");
+        if (it == value.end()) {
+            return fail("FileReadResponse.eof is required", error);
+        }
+        if (!decode_bool(*it, &out->eof, "FileReadResponse.eof", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileReadResponse& value) {
+    Json out = Json::object();
+    out["output"] = value.output;
+    out["lines_returned"] = value.lines_returned;
+    out["total_lines"] = value.total_lines;
+    out["eof"] = value.eof;
+    return out;
+}
+
+bool decode(const Json& value, FileWriteRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileWriteRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("FileWriteRequest.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "FileWriteRequest.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("content");
+        if (it == value.end()) {
+            return fail("FileWriteRequest.content is required", error);
+        }
+        if (!decode_string(*it, &out->content, "FileWriteRequest.content", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_bytes");
+        if (it == value.end()) {
+            return fail("FileWriteRequest.max_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->max_bytes, "FileWriteRequest.max_bytes", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileWriteRequest& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    out["content"] = value.content;
+    out["max_bytes"] = value.max_bytes;
+    return out;
+}
+
+bool decode(const Json& value, FileWriteResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileWriteResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("created");
+        if (it == value.end()) {
+            return fail("FileWriteResponse.created is required", error);
+        }
+        if (!decode_bool(*it, &out->created, "FileWriteResponse.created", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("line_count");
+        if (it == value.end()) {
+            return fail("FileWriteResponse.line_count is required", error);
+        }
+        if (!decode_u64(*it, &out->line_count, "FileWriteResponse.line_count", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileWriteResponse& value) {
+    Json out = Json::object();
+    out["created"] = value.created;
+    out["line_count"] = value.line_count;
+    return out;
+}
+
+bool decode(const Json& value, FileEditRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileEditRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("FileEditRequest.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "FileEditRequest.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("old_string");
+        if (it == value.end()) {
+            return fail("FileEditRequest.old_string is required", error);
+        }
+        if (!decode_string(*it, &out->old_string, "FileEditRequest.old_string", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("new_string");
+        if (it == value.end()) {
+            return fail("FileEditRequest.new_string is required", error);
+        }
+        if (!decode_string(*it, &out->new_string, "FileEditRequest.new_string", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("replace_all");
+        if (it == value.end()) {
+            return fail("FileEditRequest.replace_all is required", error);
+        }
+        if (!decode_bool(*it, &out->replace_all, "FileEditRequest.replace_all", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_bytes");
+        if (it == value.end()) {
+            return fail("FileEditRequest.max_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->max_bytes, "FileEditRequest.max_bytes", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileEditRequest& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    out["old_string"] = value.old_string;
+    out["new_string"] = value.new_string;
+    out["replace_all"] = value.replace_all;
+    out["max_bytes"] = value.max_bytes;
+    return out;
+}
+
+bool decode(const Json& value, FileEditResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileEditResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("replacements");
+        if (it == value.end()) {
+            return fail("FileEditResponse.replacements is required", error);
+        }
+        if (!decode_u64(*it, &out->replacements, "FileEditResponse.replacements", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("line_count");
+        if (it == value.end()) {
+            return fail("FileEditResponse.line_count is required", error);
+        }
+        if (!decode_u64(*it, &out->line_count, "FileEditResponse.line_count", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileEditResponse& value) {
+    Json out = Json::object();
+    out["replacements"] = value.replacements;
+    out["line_count"] = value.line_count;
+    return out;
+}
+
+bool decode(const Json& value, ImageReadRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ImageReadRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("ImageReadRequest.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "ImageReadRequest.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("workdir");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->workdir.value, "ImageReadRequest.workdir", error)) {
+                return false;
+            }
+            out->workdir.has = true;
+        }
+    }
+    {
+        const auto it = value.find("detail");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->detail.value, "ImageReadRequest.detail", error)) {
+                return false;
+            }
+            out->detail.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ImageReadRequest& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    if (value.workdir.has) {
+        out["workdir"] = value.workdir.value;
+    }
+    if (value.detail.has) {
+        out["detail"] = value.detail.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, ImageReadResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ImageReadResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("image_url");
+        if (it == value.end()) {
+            return fail("ImageReadResponse.image_url is required", error);
+        }
+        if (!decode_string(*it, &out->image_url, "ImageReadResponse.image_url", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("detail");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->detail.value, "ImageReadResponse.detail", error)) {
+                return false;
+            }
+            out->detail.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ImageReadResponse& value) {
+    Json out = Json::object();
+    out["image_url"] = value.image_url;
+    if (value.detail.has) {
+        out["detail"] = value.detail.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, PatchApplyRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("PatchApplyRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("patch");
+        if (it == value.end()) {
+            return fail("PatchApplyRequest.patch is required", error);
+        }
+        if (!decode_string(*it, &out->patch, "PatchApplyRequest.patch", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("workdir");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->workdir.value, "PatchApplyRequest.workdir", error)) {
+                return false;
+            }
+            out->workdir.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const PatchApplyRequest& value) {
+    Json out = Json::object();
+    out["patch"] = value.patch;
+    if (value.workdir.has) {
+        out["workdir"] = value.workdir.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, PatchApplyResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("PatchApplyResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("output");
+        if (it == value.end()) {
+            return fail("PatchApplyResponse.output is required", error);
+        }
+        if (!decode_string(*it, &out->output, "PatchApplyResponse.output", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->daemon_instance_id.value,
+                    "PatchApplyResponse.daemon_instance_id",
+                    error
+                )) {
+                return false;
+            }
+            out->daemon_instance_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("updated_paths");
+        if (it != value.end()) {
+            if (!(*it).is_array()) {
+                return fail("PatchApplyResponse.updated_paths must be an array", error);
+            }
+            out->updated_paths.clear();
+            for (const auto& item : (*it)) {
+                std::string element{};
+                if (!decode_string(item, &element, "PatchApplyResponse.updated_paths", error)) {
+                    return false;
+                }
+                out->updated_paths.push_back(std::move(element));
+            }
+        }
+    }
+    {
+        const auto it = value.find("environment_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->environment_id.value,
+                    "PatchApplyResponse.environment_id",
+                    error
+                )) {
+                return false;
+            }
+            out->environment_id.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const PatchApplyResponse& value) {
+    Json out = Json::object();
+    out["output"] = value.output;
+    if (value.daemon_instance_id.has) {
+        out["daemon_instance_id"] = value.daemon_instance_id.value;
+    }
+    if (!value.updated_paths.empty()) {
+        out["updated_paths"] = Json::array();
+        for (const auto& item : value.updated_paths) {
+            out["updated_paths"].push_back(item);
+        }
+    }
+    if (value.environment_id.has) {
+        out["environment_id"] = value.environment_id.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, HealthCheckResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("HealthCheckResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("status");
+        if (it == value.end()) {
+            return fail("HealthCheckResponse.status is required", error);
+        }
+        if (!decode(*it, &out->status, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_version");
+        if (it == value.end()) {
+            return fail("HealthCheckResponse.daemon_version is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_version,
+                "HealthCheckResponse.daemon_version",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it == value.end()) {
+            return fail("HealthCheckResponse.daemon_instance_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_instance_id,
+                "HealthCheckResponse.daemon_instance_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const HealthCheckResponse& value) {
+    Json out = Json::object();
+    out["status"] = encode(value.status);
+    out["daemon_version"] = value.daemon_version;
+    out["daemon_instance_id"] = value.daemon_instance_id;
+    return out;
+}
+
+bool decode(const Json& value, DaemonIdentity* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("DaemonIdentity must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_version");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.daemon_version is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_version, "DaemonIdentity.daemon_version", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("hostname");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.hostname is required", error);
+        }
+        if (!decode_string(*it, &out->hostname, "DaemonIdentity.hostname", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("platform");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.platform is required", error);
+        }
+        if (!decode_string(*it, &out->platform, "DaemonIdentity.platform", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("arch");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.arch is required", error);
+        }
+        if (!decode_string(*it, &out->arch, "DaemonIdentity.arch", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const DaemonIdentity& value) {
+    Json out = Json::object();
+    out["daemon_version"] = value.daemon_version;
+    out["hostname"] = value.hostname;
+    out["platform"] = value.platform;
+    out["arch"] = value.arch;
+    return out;
+}
+
+bool decode(const Json& value, PortForwardProtocolVersion* out, std::string* error) {
+    if (!decode_u32(value, &out->value, "PortForwardProtocolVersion", error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const PortForwardProtocolVersion& value) {
+    return value.value;
+}
+
+bool decode(const Json& value, TransferStreamProtocolVersion* out, std::string* error) {
+    if (!decode_u32(value, &out->value, "TransferStreamProtocolVersion", error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const TransferStreamProtocolVersion& value) {
+    return value.value;
+}
+
+bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error) {
+    if (!decode_u32(value, &out->value, "FileToolProtocolVersion", error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const FileToolProtocolVersion& value) {
+    return value.value;
+}
+
+bool decode(const Json& value, TargetCapabilities* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TargetCapabilities must be an object", error);
+    }
+    {
+        const auto it = value.find("supports_exec");
+        if (it == value.end()) {
+            return fail("TargetCapabilities.supports_exec is required", error);
+        }
+        if (!decode_bool(*it, &out->supports_exec, "TargetCapabilities.supports_exec", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("supports_apply_patch");
+        if (it == value.end()) {
+            return fail("TargetCapabilities.supports_apply_patch is required", error);
+        }
+        if (!decode_bool(
+                *it,
+                &out->supports_apply_patch,
+                "TargetCapabilities.supports_apply_patch",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("supports_pty");
+        if (it == value.end()) {
+            return fail("TargetCapabilities.supports_pty is required", error);
+        }
+        if (!decode_bool(*it, &out->supports_pty, "TargetCapabilities.supports_pty", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("supports_port_forward");
+        if (it == value.end()) {
+            return fail("TargetCapabilities.supports_port_forward is required", error);
+        }
+        if (!decode_bool(
+                *it,
+                &out->supports_port_forward,
+                "TargetCapabilities.supports_port_forward",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("port_forward_protocol_version");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->port_forward_protocol_version.value, error)) {
+                return false;
+            }
+            out->port_forward_protocol_version.has = true;
+        }
+    }
+    {
+        const auto it = value.find("transfer_stream_protocol_version");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->transfer_stream_protocol_version.value, error)) {
+                return false;
+            }
+            out->transfer_stream_protocol_version.has = true;
+        }
+    }
+    {
+        const auto it = value.find("file_tool_protocol_version");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->file_tool_protocol_version.value, error)) {
+                return false;
+            }
+            out->file_tool_protocol_version.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const TargetCapabilities& value) {
+    Json out = Json::object();
+    out["supports_exec"] = value.supports_exec;
+    out["supports_apply_patch"] = value.supports_apply_patch;
+    out["supports_pty"] = value.supports_pty;
+    out["supports_port_forward"] = value.supports_port_forward;
+    if (value.port_forward_protocol_version.has) {
+        out["port_forward_protocol_version"] = encode(value.port_forward_protocol_version.value);
+    }
+    if (value.transfer_stream_protocol_version.has) {
+        out["transfer_stream_protocol_version"] =
+            encode(value.transfer_stream_protocol_version.value);
+    }
+    if (value.file_tool_protocol_version.has) {
+        out["file_tool_protocol_version"] = encode(value.file_tool_protocol_version.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TargetInfoResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("target");
+        if (it == value.end()) {
+            return fail("TargetInfoResponse.target is required", error);
+        }
+        if (!decode_string(*it, &out->target, "TargetInfoResponse.target", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it == value.end()) {
+            return fail("TargetInfoResponse.daemon_instance_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_instance_id,
+                "TargetInfoResponse.daemon_instance_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    if (!decode(value, &out->identity, error)) {
+        return false;
+    }
+    if (!decode(value, &out->capabilities, error)) {
+        return false;
+    }
+    {
+        const auto it = value.find("supports_image_read");
+        if (it == value.end()) {
+            return fail("TargetInfoResponse.supports_image_read is required", error);
+        }
+        if (!decode_bool(
+                *it,
+                &out->supports_image_read,
+                "TargetInfoResponse.supports_image_read",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("supports_transfer_compression");
+        if (it != value.end()) {
+            if (!decode_bool(
+                    *it,
+                    &out->supports_transfer_compression,
+                    "TargetInfoResponse.supports_transfer_compression",
+                    error
+                )) {
+                return false;
+            }
+        } else {
+            out->supports_transfer_compression = {};
+        }
+    }
+    return true;
+}
+
+Json encode(const TargetInfoResponse& value) {
+    Json out = Json::object();
+    out["target"] = value.target;
+    out["daemon_instance_id"] = value.daemon_instance_id;
+    {
+        const Json flat = encode(value.identity);
+        for (auto it = flat.begin(); it != flat.end(); ++it) {
+            out[it.key()] = it.value();
+        }
+    }
+    {
+        const Json flat = encode(value.capabilities);
+        for (auto it = flat.begin(); it != flat.end(); ++it) {
+            out[it.key()] = it.value();
+        }
+    }
+    out["supports_image_read"] = value.supports_image_read;
+    out["supports_transfer_compression"] = value.supports_transfer_compression;
+    return out;
+}
+
+bool decode(const Json& value, ExecPtySize* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecPtySize must be an object", error);
+    }
+    {
+        const auto it = value.find("rows");
+        if (it == value.end()) {
+            return fail("ExecPtySize.rows is required", error);
+        }
+        if (!decode_u16(*it, &out->rows, "ExecPtySize.rows", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("cols");
+        if (it == value.end()) {
+            return fail("ExecPtySize.cols is required", error);
+        }
+        if (!decode_u16(*it, &out->cols, "ExecPtySize.cols", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecPtySize& value) {
+    Json out = Json::object();
+    out["rows"] = value.rows;
+    out["cols"] = value.cols;
+    return out;
+}
+
+bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecStartRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("cmd");
+        if (it == value.end()) {
+            return fail("ExecStartRequest.cmd is required", error);
+        }
+        if (!decode_string(*it, &out->cmd, "ExecStartRequest.cmd", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("workdir");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->workdir.value, "ExecStartRequest.workdir", error)) {
+                return false;
+            }
+            out->workdir.has = true;
+        }
+    }
+    {
+        const auto it = value.find("shell");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->shell.value, "ExecStartRequest.shell", error)) {
+                return false;
+            }
+            out->shell.has = true;
+        }
+    }
+    {
+        const auto it = value.find("tty");
+        if (it == value.end()) {
+            return fail("ExecStartRequest.tty is required", error);
+        }
+        if (!decode_bool(*it, &out->tty, "ExecStartRequest.tty", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("yield_time_ms");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->yield_time_ms.value,
+                    "ExecStartRequest.yield_time_ms",
+                    error
+                )) {
+                return false;
+            }
+            out->yield_time_ms.has = true;
+        }
+    }
+    {
+        const auto it = value.find("max_output_tokens");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(
+                    *it,
+                    &out->max_output_tokens.value,
+                    "ExecStartRequest.max_output_tokens",
+                    error
+                )) {
+                return false;
+            }
+            out->max_output_tokens.has = true;
+        }
+    }
+    {
+        const auto it = value.find("login");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_bool(*it, &out->login.value, "ExecStartRequest.login", error)) {
+                return false;
+            }
+            out->login.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecStartRequest& value) {
+    Json out = Json::object();
+    out["cmd"] = value.cmd;
+    if (value.workdir.has) {
+        out["workdir"] = value.workdir.value;
+    }
+    if (value.shell.has) {
+        out["shell"] = value.shell.value;
+    }
+    out["tty"] = value.tty;
+    if (value.yield_time_ms.has) {
+        out["yield_time_ms"] = value.yield_time_ms.value;
+    }
+    if (value.max_output_tokens.has) {
+        out["max_output_tokens"] = value.max_output_tokens.value;
+    }
+    if (value.login.has) {
+        out["login"] = value.login.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecWriteRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecWriteRequest.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecWriteRequest.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("chars");
+        if (it == value.end()) {
+            return fail("ExecWriteRequest.chars is required", error);
+        }
+        if (!decode_string(*it, &out->chars, "ExecWriteRequest.chars", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("yield_time_ms");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->yield_time_ms.value,
+                    "ExecWriteRequest.yield_time_ms",
+                    error
+                )) {
+                return false;
+            }
+            out->yield_time_ms.has = true;
+        }
+    }
+    {
+        const auto it = value.find("max_output_tokens");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(
+                    *it,
+                    &out->max_output_tokens.value,
+                    "ExecWriteRequest.max_output_tokens",
+                    error
+                )) {
+                return false;
+            }
+            out->max_output_tokens.has = true;
+        }
+    }
+    {
+        const auto it = value.find("pty_size");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->pty_size.value, error)) {
+                return false;
+            }
+            out->pty_size.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecWriteRequest& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["chars"] = value.chars;
+    if (value.yield_time_ms.has) {
+        out["yield_time_ms"] = value.yield_time_ms.value;
+    }
+    if (value.max_output_tokens.has) {
+        out["max_output_tokens"] = value.max_output_tokens.value;
+    }
+    if (value.pty_size.has) {
+        out["pty_size"] = encode(value.pty_size.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecWarning* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecWarning must be an object", error);
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("ExecWarning.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "ExecWarning.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("ExecWarning.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "ExecWarning.message", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecWarning& value) {
+    Json out = Json::object();
+    out["code"] = value.code;
+    out["message"] = value.message;
+    return out;
+}
+
+bool decode(const Json& value, ExecOutputResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecOutputResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it == value.end()) {
+            return fail("ExecOutputResponse.daemon_instance_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_instance_id,
+                "ExecOutputResponse.daemon_instance_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("running");
+        if (it == value.end()) {
+            return fail("ExecOutputResponse.running is required", error);
+        }
+        if (!decode_bool(*it, &out->running, "ExecOutputResponse.running", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("chunk_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->chunk_id.value, "ExecOutputResponse.chunk_id", error)) {
+                return false;
+            }
+            out->chunk_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("wall_time_seconds");
+        if (it == value.end()) {
+            return fail("ExecOutputResponse.wall_time_seconds is required", error);
+        }
+        if (!decode_f64(
+                *it,
+                &out->wall_time_seconds,
+                "ExecOutputResponse.wall_time_seconds",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("exit_code");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_i32(*it, &out->exit_code.value, "ExecOutputResponse.exit_code", error)) {
+                return false;
+            }
+            out->exit_code.has = true;
+        }
+    }
+    {
+        const auto it = value.find("original_token_count");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(
+                    *it,
+                    &out->original_token_count.value,
+                    "ExecOutputResponse.original_token_count",
+                    error
+                )) {
+                return false;
+            }
+            out->original_token_count.has = true;
+        }
+    }
+    {
+        const auto it = value.find("output");
+        if (it == value.end()) {
+            return fail("ExecOutputResponse.output is required", error);
+        }
+        if (!decode_string(*it, &out->output, "ExecOutputResponse.output", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("warnings");
+        if (it != value.end()) {
+            if (!(*it).is_array()) {
+                return fail("ExecOutputResponse.warnings must be an array", error);
+            }
+            out->warnings.clear();
+            for (const auto& item : (*it)) {
+                ExecWarning element{};
+                if (!decode(item, &element, error)) {
+                    return false;
+                }
+                out->warnings.push_back(std::move(element));
+            }
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecOutputResponse& value) {
+    Json out = Json::object();
+    out["daemon_instance_id"] = value.daemon_instance_id;
+    out["running"] = value.running;
+    if (value.chunk_id.has) {
+        out["chunk_id"] = value.chunk_id.value;
+    }
+    out["wall_time_seconds"] = value.wall_time_seconds;
+    if (value.exit_code.has) {
+        out["exit_code"] = value.exit_code.value;
+    }
+    if (value.original_token_count.has) {
+        out["original_token_count"] = value.original_token_count.value;
+    }
+    out["output"] = value.output;
+    if (!value.warnings.empty()) {
+        out["warnings"] = Json::array();
+        for (const auto& item : value.warnings) {
+            out["warnings"].push_back(encode(item));
+        }
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecResponseEnvelope* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecResponseEnvelope must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->daemon_session_id.value,
+                    "ExecResponseEnvelope.daemon_session_id",
+                    error
+                )) {
+                return false;
+            }
+            out->daemon_session_id.has = true;
+        }
+    }
+    if (!decode(value, &out->output, error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const ExecResponseEnvelope& value) {
+    Json out = Json::object();
+    if (value.daemon_session_id.has) {
+        out["daemon_session_id"] = value.daemon_session_id.value;
+    }
+    {
+        const Json flat = encode(value.output);
+        for (auto it = flat.begin(); it != flat.end(); ++it) {
+            out[it.key()] = it.value();
+        }
+    }
+    return out;
 }
 
 bool decode(const Json& value, FetchRequest* out, std::string* error) {

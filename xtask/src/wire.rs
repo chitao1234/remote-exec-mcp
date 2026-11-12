@@ -8,6 +8,12 @@ use syn::{
 };
 
 const SOURCE_DIR: &str = "crates/remote-exec-proto/src/wire_contract";
+const RPC_SOURCE_FILES: &[&str] = &[
+    "crates/remote-exec-proto/src/rpc/target.rs",
+    "crates/remote-exec-proto/src/rpc/file.rs",
+    "crates/remote-exec-proto/src/rpc/image.rs",
+    "crates/remote-exec-proto/src/rpc/patch.rs",
+];
 const TYPES_OUT: &str = "crates/remote-exec-daemon-cpp/include/generated/wire_types.h";
 const CODECS_H_OUT: &str = "crates/remote-exec-daemon-cpp/include/generated/wire_codecs.h";
 const CODECS_CPP_OUT: &str = "crates/remote-exec-daemon-cpp/src/generated/wire_codecs.cpp";
@@ -32,6 +38,9 @@ struct FieldDef {
     wire: String,
     ty: TypeRef,
     optional: bool,
+    flatten: bool,
+    empty_default: bool,
+    zero_default: bool,
     docs: Vec<String>,
 }
 
@@ -59,6 +68,7 @@ enum TypeRef {
     U64,
     I32,
     I64,
+    F64,
     Bytes(usize),
     Vec(Box<TypeRef>),
     Named(String),
@@ -106,6 +116,9 @@ fn collect(root: &Path) -> Result<Model> {
     let dir = root.join(SOURCE_DIR);
     let mut files = Vec::new();
     collect_rs(&dir, &mut files)?;
+    for rel in RPC_SOURCE_FILES {
+        files.push(root.join(rel));
+    }
     files.sort();
 
     let mut model = Model::default();
@@ -171,7 +184,8 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
                     .context("named field without ident")?
                     .to_string();
                 let field_attrs = serde_attrs(&field.attrs)?;
-                reject_field_attrs(&name, &field_name, &field_attrs)?;
+                let flatten = field_attrs.contains_key("flatten");
+                reject_field_attrs(&name, &field_name, &field_attrs, flatten)?;
                 let wire = field_attrs
                     .get("rename")
                     .cloned()
@@ -189,18 +203,43 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
                     Some(inner) => (true, parse_type(inner)?),
                     None => (false, parse_type(&field.ty)?),
                 };
+                if flatten && (optional || !matches!(ty, TypeRef::Named(_))) {
+                    bail!("{name}.{field_name}: flatten requires a named struct field");
+                }
                 let skip = field_attrs
                     .get("skip_serializing_if")
                     .and_then(|value| value.as_deref());
+                let has_default = field_attrs.contains_key("default");
+                let empty_default = has_default && !optional && matches!(ty, TypeRef::Vec(_));
+                let zero_default = has_default && !optional && !empty_default;
                 match (optional, skip) {
                     (true, Some("Option::is_none")) => {}
                     (true, _) => bail!(
                         "{name}.{field_name}: optional fields need #[serde(skip_serializing_if = \"Option::is_none\")]"
                     ),
+                    (false, Some("Vec::is_empty")) if empty_default => {}
                     (false, Some(_)) => bail!(
-                        "{name}.{field_name}: skip_serializing_if is only supported on Option fields"
+                        "{name}.{field_name}: skip_serializing_if is only supported on Option fields or defaulted Vec fields"
                     ),
                     (false, None) => {}
+                }
+                if zero_default
+                    && !matches!(
+                        ty,
+                        TypeRef::String
+                            | TypeRef::Bool
+                            | TypeRef::U8
+                            | TypeRef::U16
+                            | TypeRef::U32
+                            | TypeRef::U64
+                            | TypeRef::I32
+                            | TypeRef::I64
+                            | TypeRef::F64
+                    )
+                {
+                    bail!(
+                        "{name}.{field_name}: serde(default) is only supported on Option, Vec, and scalar fields"
+                    );
                 }
                 if contains_option(&ty) {
                     bail!("{name}.{field_name}: nested Option is not supported");
@@ -210,6 +249,9 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
                     wire,
                     ty,
                     optional,
+                    flatten,
+                    empty_default,
+                    zero_default,
                     docs: docs(&field.attrs),
                 });
             }
@@ -237,6 +279,9 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
                     wire: "value".to_string(),
                     ty,
                     optional: false,
+                    flatten: false,
+                    empty_default: false,
+                    zero_default: false,
                     docs: Vec::new(),
                 }],
                 newtype: true,
@@ -309,9 +354,25 @@ fn validate(model: &Model) -> Result<()> {
             bail!("{}: enum has no variants", item.name);
         }
     }
+    let struct_names: BTreeSet<&str> = model
+        .structs
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
     for item in &model.structs {
         for field in &item.fields {
             validate_type(&field.ty, &names)?;
+            if field.flatten {
+                if let TypeRef::Named(name) = &field.ty {
+                    if !struct_names.contains(name.as_str()) {
+                        bail!(
+                            "{}.{}: flatten requires a struct type",
+                            item.name,
+                            field.name
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -492,6 +553,7 @@ struct Usage {
     u64: bool,
     i32: bool,
     i64: bool,
+    f64: bool,
     bytes: bool,
 }
 
@@ -518,6 +580,7 @@ impl Usage {
             TypeRef::U64 => self.u64 = true,
             TypeRef::I32 => self.i32 = true,
             TypeRef::I64 => self.i64 = true,
+            TypeRef::F64 => self.f64 = true,
             TypeRef::Bytes(_) => self.bytes = true,
             TypeRef::Vec(inner) => self.scan_type(inner),
             TypeRef::Named(_) => {}
@@ -551,6 +614,11 @@ fn render_codecs_cpp(items: &[OrderedItem<'_>]) -> String {
         out.push_str("bool decode_bool(const Json& value, bool* out, const char* field, std::string* error) {\n");
         out.push_str("    if (!value.is_boolean()) {\n        return fail(std::string(field) + \" must be a boolean\", error);\n    }\n");
         out.push_str("    *out = value.get<bool>();\n    return true;\n}\n\n");
+    }
+    if usage.f64 {
+        out.push_str("bool decode_f64(const Json& value, double* out, const char* field, std::string* error) {\n");
+        out.push_str("    if (!value.is_number()) {\n        return fail(std::string(field) + \" must be a number\", error);\n    }\n");
+        out.push_str("    *out = value.get<double>();\n    return true;\n}\n\n");
     }
     if usage.any_integer() {
         out.push_str(
@@ -709,6 +777,13 @@ fn render_struct_codec(out: &mut String, item: &StructDef) {
 }
 
 fn render_decode_field(out: &mut String, item: &StructDef, field: &FieldDef) {
+    if field.flatten {
+        out.push_str(&format!(
+            "    if (!decode(value, &out->{}, error)) {{\n        return false;\n    }}\n",
+            field.name
+        ));
+        return;
+    }
     let label = format!("{}.{}", item.name, field.wire);
     out.push_str("    {\n");
     out.push_str(&format!(
@@ -738,6 +813,38 @@ fn render_decode_field(out: &mut String, item: &StructDef, field: &FieldDef) {
             ));
         }
         out.push_str(&format!("            out->{}.has = true;\n", field.name));
+        out.push_str("        }\n    }\n");
+        return;
+    }
+    if field.zero_default {
+        out.push_str("        if (it != value.end()) {\n");
+        out.push_str(&format!(
+            "            {}\n",
+            decode_scalar(&field.ty, "*it", &format!("out->{}", field.name), &label)
+        ));
+        out.push_str(&format!(
+            "        }} else {{\n            out->{} = {{}};\n        }}\n    }}\n",
+            field.name
+        ));
+        return;
+    }
+    if field.empty_default {
+        out.push_str("        if (it != value.end()) {\n");
+        if let TypeRef::Vec(inner) = &field.ty {
+            render_decode_vec(
+                out,
+                inner,
+                "(*it)",
+                &format!("out->{}", field.name),
+                &label,
+                3,
+            );
+        } else {
+            out.push_str(&format!(
+                "            {}\n",
+                decode_scalar(&field.ty, "*it", &format!("out->{}", field.name), &label)
+            ));
+        }
         out.push_str("        }\n    }\n");
         return;
     }
@@ -788,6 +895,25 @@ fn render_decode_vec(
 }
 
 fn render_encode_field(out: &mut String, item: &StructDef, field: &FieldDef) {
+    if field.flatten {
+        out.push_str(&format!(
+            "    {{\n        const Json flat = encode(value.{});\n        for (auto it = flat.begin(); it != flat.end(); ++it) {{\n            out[it.key()] = it.value();\n        }}\n    }}\n",
+            field.name
+        ));
+        return;
+    }
+    if field.empty_default {
+        out.push_str(&format!("    if (!value.{}.empty()) {{\n", field.name));
+        render_encode_assignment(
+            out,
+            &field.ty,
+            &format!("value.{}", field.name),
+            &field.wire,
+            2,
+        );
+        out.push_str("    }\n");
+        return;
+    }
     if field.optional {
         out.push_str(&format!("    if (value.{}.has) {{\n", field.name));
         render_encode_assignment(
@@ -857,6 +983,9 @@ fn decode_scalar(ty: &TypeRef, value: &str, target: &str, label: &str) -> String
         TypeRef::I32 => format!(
             "if (!decode_i32({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
         ),
+        TypeRef::F64 => format!(
+            "if (!decode_f64({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
+        ),
         TypeRef::I64 => format!(
             "if (!decode_i64({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
         ),
@@ -881,7 +1010,8 @@ fn encode_scalar(ty: &TypeRef, source: &str) -> String {
         | TypeRef::U32
         | TypeRef::U64
         | TypeRef::I32
-        | TypeRef::I64 => source.to_string(),
+        | TypeRef::I64
+        | TypeRef::F64 => source.to_string(),
         TypeRef::Bytes(_) => format!("encode_hex({source})"),
         TypeRef::Named(_) => format!("encode({source})"),
         TypeRef::Vec(_) => "Json()".to_string(),
@@ -898,6 +1028,7 @@ fn cpp_type(ty: &TypeRef) -> String {
         TypeRef::U64 => "std::uint64_t".to_string(),
         TypeRef::I32 => "std::int32_t".to_string(),
         TypeRef::I64 => "std::int64_t".to_string(),
+        TypeRef::F64 => "double".to_string(),
         TypeRef::Bytes(size) => format!("std::array<std::uint8_t, {size}>"),
         TypeRef::Vec(inner) => format!("std::vector<{}>", cpp_type(inner)),
         TypeRef::Named(name) => name.clone(),
@@ -926,10 +1057,12 @@ fn parse_type(ty: &Type) -> Result<TypeRef> {
                 "u16" => TypeRef::U16,
                 "u32" => TypeRef::U32,
                 "u64" => TypeRef::U64,
+                "NonZeroU32" => TypeRef::U32,
                 "i32" => TypeRef::I32,
                 "i64" => TypeRef::I64,
+                "f64" => TypeRef::F64,
                 "usize" | "isize" => bail!("platform-sized integers are not supported"),
-                "f32" | "f64" => bail!("floating point is not supported"),
+                "f32" => bail!("f32 is not supported"),
                 _ => TypeRef::Named(ident),
             };
             Ok(ty)
@@ -1038,13 +1171,15 @@ fn reject_field_attrs(
     struct_name: &str,
     field_name: &str,
     attrs: &BTreeMap<String, Option<String>>,
+    flatten: bool,
 ) -> Result<()> {
-    for unsupported in [
-        "flatten", "skip", "default", "with", "borrow", "alias", "tag", "untagged",
-    ] {
+    for unsupported in ["skip", "with", "borrow", "alias", "tag", "untagged"] {
         if attrs.contains_key(unsupported) {
             bail!("{struct_name}.{field_name}: serde({unsupported}) is not supported");
         }
+    }
+    if flatten && attrs.contains_key("skip_serializing_if") {
+        bail!("{struct_name}.{field_name}: flattened fields cannot be optional");
     }
     Ok(())
 }

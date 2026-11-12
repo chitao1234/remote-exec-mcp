@@ -32,6 +32,11 @@ constexpr unsigned long DEFAULT_REVERSE_RECONNECT_MS = 1000UL;
 constexpr std::size_t DEFAULT_MAX_REQUEST_HEADER_BYTES = 64UL * 1024UL;
 constexpr std::size_t DEFAULT_MAX_REQUEST_BODY_BYTES = 512UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_MAX_OPEN_SESSIONS = 64UL;
+constexpr unsigned long DEFAULT_EXEC_REPLAY_WINDOW_BYTES = 16UL * 1024UL * 1024UL;
+constexpr unsigned long DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES = 16UL * 1024UL * 1024UL;
+constexpr unsigned long DEFAULT_EXEC_OUTPUT_MAX_ENTRIES = 64UL;
+constexpr unsigned long DEFAULT_EXEC_OUTPUT_TOTAL_BYTES = 1024UL * 1024UL * 1024UL;
+constexpr unsigned long DEFAULT_EXEC_OUTPUT_TTL_SECONDS = 24UL * 60UL * 60UL;
 constexpr std::size_t DEFAULT_MAX_CONNECTIONS = 256UL;
 constexpr unsigned long DEFAULT_IO_THREADS = 1UL;
 constexpr unsigned long DEFAULT_BLOCKING_WORKERS = 4UL;
@@ -135,6 +140,13 @@ struct DaemonConfig {
     unsigned long stdin_write_timeout_ms = DEFAULT_STDIN_WRITE_TIMEOUT_MS;
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
+    unsigned long exec_replay_window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
+    // Empty disables the agent-facing transcript sink on this daemon.
+    std::string exec_output_dir;
+    unsigned long exec_output_per_session_bytes = DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES;
+    unsigned long exec_output_max_entries = DEFAULT_EXEC_OUTPUT_MAX_ENTRIES;
+    unsigned long exec_output_total_bytes = DEFAULT_EXEC_OUTPUT_TOTAL_BYTES;
+    unsigned long exec_output_ttl_seconds = DEFAULT_EXEC_OUTPUT_TTL_SECONDS;
     std::size_t max_connections = DEFAULT_MAX_CONNECTIONS;
     unsigned long io_threads = DEFAULT_IO_THREADS;
     unsigned long blocking_workers = DEFAULT_BLOCKING_WORKERS;

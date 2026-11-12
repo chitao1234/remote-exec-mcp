@@ -1797,10 +1797,13 @@ int main() {
         std::string(transfer_error_code_name(TransferRpcCode::Internal)) == "internal_error"
     );
     TEST_ASSERT(transfer_error_status(TransferRpcCode::Internal) == 500);
-    TEST_ASSERT(transfer_error_status(TransferRpcCode::SourceMissing) == 400);
+    TEST_ASSERT(transfer_error_status(TransferRpcCode::SourceMissing) == 404);
+    TEST_ASSERT(transfer_error_status(TransferRpcCode::DestinationExists) == 409);
+    TEST_ASSERT(transfer_error_status(TransferRpcCode::CompressionUnsupported) == 501);
     TEST_ASSERT(std::string(image_error_code_name(ImageRpcCode::Internal)) == "internal_error");
     TEST_ASSERT(image_error_status(ImageRpcCode::Internal) == 500);
     TEST_ASSERT(image_error_status(ImageRpcCode::DecodeFailed) == 400);
+    TEST_ASSERT(image_error_status(ImageRpcCode::Missing) == 404);
 
     assert_transfer_type_wire_helpers();
     assert_file_transfer();

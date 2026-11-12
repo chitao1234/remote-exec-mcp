@@ -14,7 +14,6 @@ class BlockingPool;
 class EventLoop;
 class ExecService;
 class MuxConnection;
-class ReactorRouter;
 class Stream;
 
 // Owns listener-side yamux connections and the per-broker current connection.
@@ -24,11 +23,12 @@ public:
     MuxService(
         const DaemonConfig& config,
         const AppMetadata& metadata,
-        const ReactorRouter* router,
         ExecService* exec,
         BlockingPool* pool,
         const std::vector<EventLoop*>& loops,
-        const std::function<void(std::size_t)>& on_listener_closed
+        const std::function<void(std::size_t)>& on_listener_closed,
+        std::shared_ptr<TranscriptStore> transcript_store = std::shared_ptr<TranscriptStore>(),
+        const MuxRpc* mux_rpc = nullptr
     );
     ~MuxService();
 

@@ -7,11 +7,16 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+mod exec;
 mod fetch;
 mod forward;
 mod transcript;
 mod transfer;
 
+pub use exec::{
+    ExecOutputResponse, ExecPtySize, ExecResponseEnvelope, ExecStartRequest, ExecWarning,
+    ExecWriteRequest,
+};
 pub use fetch::{FetchRequest, FetchResponse};
 pub use forward::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,

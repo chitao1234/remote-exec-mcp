@@ -10,8 +10,10 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
+#include "exec/exec_output_store.h"
 #include "exec/exec_types.h"
-#include "http/http_helpers.h"
+#include "generated/contract.h"
+#include "generated/wire_types.h"
 #include "platform/basic_mutex.h"
 #include "runtime/route_context.h"
 
@@ -20,6 +22,21 @@ struct ExecSession;
 struct ExecWaiter;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
+
+struct ExecRpcOutcome {
+    ExecRpcOutcome()
+        : has_error(false), response(), error_kind(remote_exec::contract::ErrorKind::Internal),
+          code(), message(), retryable(false) {}
+
+    bool has_error;
+    remote_exec::wire::ExecResponseEnvelope response;
+    remote_exec::contract::ErrorKind error_kind;
+    std::string code;
+    std::string message;
+    bool retryable;
+};
+
+using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
 
 // Owns command sessions and advances them from one loop. Process spawn and
 // stdin writes run on the blocking pool; output, exit detection, and waiter
@@ -35,23 +52,23 @@ public:
         unsigned long max_open_sessions,
         bool allow_exec,
         EventLoop* session_loop,
-        BlockingPool* pool
+        BlockingPool* pool,
+        std::size_t exec_replay_window_bytes = 16U * 1024U * 1024U
     );
     ~ExecService();
 
     // Completion runs on the session loop.
-    void start_async(
-        const std::shared_ptr<HttpRequest>& request,
-        const std::function<void(HttpResponse)>& done
-    );
-    void write_async(
-        const std::shared_ptr<HttpRequest>& request,
-        const std::function<void(HttpResponse)>& done
-    );
+    void start_async(const remote_exec::wire::ExecStartRequest& request, const ExecCallback& done);
+    void write_async(const remote_exec::wire::ExecWriteRequest& request, const ExecCallback& done);
 
     void tick();
     void cancel_all();
     bool supports_pty() const;
+
+    // Pushed-output access used by mux attach streams. Both are safe to call
+    // from a connection loop.
+    std::shared_ptr<ExecOutputStore> find_output(const std::string& id) const;
+    void retire_finished(const std::string& id);
 
     ExecService(const ExecService&) = delete;
     ExecService& operator=(const ExecService&) = delete;
@@ -59,14 +76,8 @@ public:
 private:
     struct StartReservation;
 
-    void start_prologue(
-        const ExecStartRequestSpec& spec,
-        const std::function<void(HttpResponse)>& done
-    );
-    void write_prologue(
-        const ExecWriteRequestSpec& spec,
-        const std::function<void(HttpResponse)>& done
-    );
+    void start_prologue(const ExecStartRequestSpec& spec, const ExecCallback& done);
+    void write_prologue(const ExecWriteRequestSpec& spec, const ExecCallback& done);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     bool reserve_start_slot();
@@ -77,13 +88,13 @@ private:
         unsigned long max_output_tokens,
         unsigned long yield_ms,
         const std::vector<ExecSessionWarning>& warnings,
-        const std::function<void(HttpResponse)>& done
+        const ExecCallback& done
     );
     void register_write(
         const std::shared_ptr<ExecSession>& session,
         unsigned long max_output_tokens,
         unsigned long yield_ms,
-        const std::function<void(HttpResponse)>& done
+        const ExecCallback& done
     );
     void drain_all();
     void drain_session(const std::shared_ptr<ExecSession>& session);
@@ -93,12 +104,12 @@ private:
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void remove_session(const std::shared_ptr<ExecSession>& session);
     void retire_session(const std::shared_ptr<ExecSession>& session);
-    HttpResponse make_response(
+    ExecRpcOutcome make_response(
         const ExecSessionResult& result,
         unsigned long max_output_tokens
     ) const;
-    HttpResponse disabled_response() const;
-    HttpResponse busy_response() const;
+    ExecRpcOutcome disabled_response() const;
+    ExecRpcOutcome busy_response() const;
 
     ExecRequestContext request_;
     std::string target_;
@@ -106,6 +117,7 @@ private:
     YieldTimeConfig yield_time_;
     unsigned long stdin_write_timeout_ms_;
     unsigned long max_open_sessions_;
+    std::size_t exec_replay_window_bytes_;
     bool allow_exec_;
     EventLoop* session_loop_;
     BlockingPool* pool_;

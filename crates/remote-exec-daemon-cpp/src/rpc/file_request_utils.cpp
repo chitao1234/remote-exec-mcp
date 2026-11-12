@@ -43,36 +43,65 @@ FileFailure::FileFailure(FileRpcCode code_value, const std::string& message)
     : std::runtime_error(message), code(code_value) {
 }
 
-const char* file_error_code_name(FileRpcCode code) {
+namespace {
+
+const remote_exec::contract::ErrorSpec* file_spec(FileRpcCode code) {
+    const char* variant = "Internal";
     switch (code) {
     case FileRpcCode::InvalidRequest:
-        return "bad_request";
+        variant = "BadRequest";
+        break;
     case FileRpcCode::SandboxDenied:
-        return "sandbox_denied";
+        variant = "SandboxDenied";
+        break;
     case FileRpcCode::Missing:
-        return "file_missing";
+        variant = "FileMissing";
+        break;
     case FileRpcCode::NotFile:
-        return "file_not_file";
+        variant = "FileNotFile";
+        break;
     case FileRpcCode::DecodeFailed:
-        return "file_decode_failed";
+        variant = "FileDecodeFailed";
+        break;
     case FileRpcCode::TooLarge:
-        return "file_too_large";
+        variant = "FileTooLarge";
+        break;
     case FileRpcCode::OldStringNotFound:
-        return "file_old_string_not_found";
+        variant = "FileOldStringNotFound";
+        break;
     case FileRpcCode::OldStringAmbiguous:
-        return "file_old_string_ambiguous";
+        variant = "FileOldStringAmbiguous";
+        break;
     case FileRpcCode::ReadFailed:
-        return "file_read_failed";
+        variant = "FileReadFailed";
+        break;
     case FileRpcCode::WriteFailed:
-        return "file_write_failed";
+        variant = "FileWriteFailed";
+        break;
     case FileRpcCode::Internal:
-        return "internal_error";
+        variant = "Internal";
+        break;
     }
-    return "internal_error";
+    const remote_exec::contract::ErrorSpec* spec =
+        remote_exec::contract::error_spec_by_variant(variant);
+    if (spec == nullptr) {
+        spec = remote_exec::contract::error_spec_by_variant("Internal");
+    }
+    return spec;
+}
+
+} // namespace
+
+const char* file_error_code_name(FileRpcCode code) {
+    return file_spec(code)->wire;
+}
+
+remote_exec::contract::ErrorKind file_error_kind(FileRpcCode code) {
+    return file_spec(code)->kind;
 }
 
 int file_error_status(FileRpcCode code) {
-    return code == FileRpcCode::Internal ? 500 : 400;
+    return static_cast<int>(remote_exec::contract::error_kind_status(file_error_kind(code)));
 }
 
 FileReadRequestSpec prepare_file_read_request(const HttpRequest& request) {

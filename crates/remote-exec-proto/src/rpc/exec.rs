@@ -1,51 +1,44 @@
-use schemars::JsonSchema;
+pub use crate::wire_contract::{
+    ExecOutputResponse, ExecPtySize, ExecResponseEnvelope, ExecStartRequest, ExecWarning,
+    ExecWriteRequest,
+};
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecStartRequest {
-    pub cmd: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workdir: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shell: Option<String>,
-    pub tty: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yield_time_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub login: Option<bool>,
-}
+use super::WarningCode;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecPtySize {
-    pub rows: u16,
-    pub cols: u16,
-}
+impl ExecWarning {
+    pub fn new(code: WarningCode, message: impl Into<String>) -> Self {
+        Self {
+            code: code.wire_value().to_string(),
+            message: message.into(),
+        }
+    }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecWriteRequest {
-    pub daemon_session_id: String,
-    pub chars: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yield_time_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pty_size: Option<ExecPtySize>,
-}
+    pub fn wire_code(&self) -> &str {
+        &self.code
+    }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ExecOutputResponse {
-    pub daemon_instance_id: String,
-    pub running: bool,
-    pub chunk_id: Option<String>,
-    pub wall_time_seconds: f64,
-    pub exit_code: Option<i32>,
-    pub original_token_count: Option<u32>,
-    pub output: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<ExecWarning>,
+    pub fn from_raw_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn apply_patch_via_exec_command() -> Self {
+        Self::new(
+            WarningCode::ApplyPatchViaExecCommand,
+            "Use apply_patch directly rather than through exec_command.",
+        )
+    }
+
+    pub fn session_limit_approaching(target: &str, open_sessions: usize) -> Self {
+        Self::new(
+            WarningCode::ExecSessionLimitApproaching,
+            format!("Target `{target}` now has {open_sessions} open exec sessions."),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,35 +58,22 @@ pub enum ExecResponse {
     Completed(ExecCompletedResponse),
 }
 
-#[derive(Debug, Serialize)]
-struct ExecResponseEnvelope<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    daemon_session_id: Option<&'a str>,
-    #[serde(flatten)]
-    output: &'a ExecOutputResponse,
-}
-
-impl<'a> From<&'a ExecResponse> for ExecResponseEnvelope<'a> {
-    fn from(response: &'a ExecResponse) -> Self {
-        match response {
-            ExecResponse::Running(response) => Self {
-                daemon_session_id: Some(response.daemon_session_id.as_str()),
-                output: &response.output,
-            },
-            ExecResponse::Completed(response) => Self {
-                daemon_session_id: None,
-                output: &response.output,
-            },
-        }
-    }
-}
-
 impl Serialize for ExecResponse {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        ExecResponseEnvelope::from(self).serialize(serializer)
+        let envelope = match self {
+            ExecResponse::Running(response) => ExecResponseEnvelope {
+                daemon_session_id: Some(response.daemon_session_id.clone()),
+                output: response.output.clone(),
+            },
+            ExecResponse::Completed(response) => ExecResponseEnvelope {
+                daemon_session_id: None,
+                output: response.output.clone(),
+            },
+        };
+        envelope.serialize(serializer)
     }
 }
 
@@ -102,14 +82,7 @@ impl<'de> Deserialize<'de> for ExecResponse {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        struct ExecResponseEnvelopeOwned {
-            #[serde(default)]
-            daemon_session_id: Option<String>,
-            #[serde(flatten)]
-            output: ExecOutputResponse,
-        }
-        let envelope = ExecResponseEnvelopeOwned::deserialize(deserializer)?;
+        let envelope = ExecResponseEnvelope::deserialize(deserializer)?;
         let running = envelope.output.running;
         match (running, envelope.daemon_session_id) {
             (true, Some(daemon_session_id)) if !daemon_session_id.is_empty() => {
@@ -160,46 +133,6 @@ pub struct ExecStartResponse {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecWriteResponse {
     pub response: ExecResponse,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecWarning {
-    code: String,
-    pub message: String,
-}
-
-impl ExecWarning {
-    pub fn new(code: super::WarningCode, message: impl Into<String>) -> Self {
-        Self {
-            code: code.wire_value().to_string(),
-            message: message.into(),
-        }
-    }
-
-    pub fn wire_code(&self) -> &str {
-        &self.code
-    }
-
-    pub fn from_raw_code(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-
-    pub fn apply_patch_via_exec_command() -> Self {
-        Self::new(
-            super::WarningCode::ApplyPatchViaExecCommand,
-            "Use apply_patch directly rather than through exec_command.",
-        )
-    }
-
-    pub fn session_limit_approaching(target: &str, open_sessions: usize) -> Self {
-        Self::new(
-            super::WarningCode::ExecSessionLimitApproaching,
-            format!("Target `{target}` now has {open_sessions} open exec sessions."),
-        )
-    }
 }
 
 #[cfg(test)]

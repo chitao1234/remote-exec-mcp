@@ -13,18 +13,20 @@
 MuxService::MuxService(
     const DaemonConfig& config,
     const AppMetadata& metadata,
-    const ReactorRouter* router,
     ExecService* exec,
     BlockingPool* pool,
     const std::vector<EventLoop*>& loops,
-    const std::function<void(std::size_t)>& on_listener_closed
+    const std::function<void(std::size_t)>& on_listener_closed,
+    std::shared_ptr<TranscriptStore> transcript_store,
+    const MuxRpc* mux_rpc
 )
     : session_options_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
       active_(), listener_connections_(), reverse_closed_(), current_() {
     session_options_.config = &config;
     session_options_.metadata = &metadata;
-    session_options_.router = router;
+    session_options_.mux_rpc = mux_rpc;
     session_options_.exec = exec;
+    session_options_.transcript_store = transcript_store;
     session_options_.pool = pool;
 }
 

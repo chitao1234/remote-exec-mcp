@@ -13,10 +13,10 @@
 #include "exec/bounded_transcript.h"
 #include "exec/exec_types.h"
 #include "exec/process_session.h"
+#include "output_renderer.h"
 #include "platform/platform.h"
-#include "rpc/exec_http_codec.h"
+#include "policy/filesystem_sandbox.h"
 #include "rpc/exec_request_utils.h"
-#include "rpc/server_route_common.h"
 
 namespace {
 
@@ -28,6 +28,7 @@ const unsigned long WARNING_THRESHOLD_HEADROOM = 4UL;
 const unsigned long POLL_SLOT_WAIT_SLICE_MS = 1000UL;
 
 std::atomic<unsigned long> g_next_session_id(1UL);
+std::atomic<unsigned long> g_next_chunk_id(1UL);
 std::atomic<std::uint64_t> g_next_touch_order(1ULL);
 
 std::string make_session_id() {
@@ -52,14 +53,123 @@ bool crosses_warning_threshold(std::size_t open_sessions, unsigned long max_open
     return open_sessions < threshold && next_open_sessions >= threshold;
 }
 
+std::string make_chunk_id() {
+    std::ostringstream out;
+    out << platform::monotonic_ms() << '-' << g_next_chunk_id.fetch_add(1UL);
+    return out.str();
+}
+
+double wall_time_seconds(std::uint64_t started_at_ms) {
+    const std::uint64_t now = platform::monotonic_ms();
+    if (now < started_at_ms) {
+        return 0.0;
+    }
+    return static_cast<double>(now - started_at_ms) / 1000.0;
+}
+
+remote_exec::contract::ErrorKind kind_for_status(int status) {
+    using remote_exec::contract::ErrorKind;
+    switch (status) {
+    case 400:
+        return ErrorKind::InvalidInput;
+    case 403:
+        return ErrorKind::PermissionDenied;
+    case 404:
+        return ErrorKind::NotFound;
+    case 408:
+        return ErrorKind::Timeout;
+    case 409:
+        return ErrorKind::Conflict;
+    case 429:
+        return ErrorKind::ResourceExhausted;
+    case 501:
+        return ErrorKind::Unsupported;
+    case 503:
+        return ErrorKind::Unavailable;
+    default:
+        return ErrorKind::Internal;
+    }
+}
+
+ExecRpcOutcome error_outcome(
+    remote_exec::contract::ErrorKind kind,
+    const std::string& code,
+    const std::string& message,
+    bool retryable = false
+) {
+    ExecRpcOutcome outcome;
+    outcome.has_error = true;
+    outcome.error_kind = kind;
+    outcome.code = code;
+    outcome.message = message;
+    outcome.retryable = retryable;
+    return outcome;
+}
+
+ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr error) {
+    try {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    } catch (const SessionLimitError& ex) {
+        log_message(LOG_WARN, "exec_service", std::string(route) + " rejected: " + ex.what());
+        return error_outcome(
+            remote_exec::contract::ErrorKind::ResourceExhausted,
+            "exec_session_limit_exceeded",
+            ex.what()
+        );
+    } catch (const SandboxError& ex) {
+        log_message(LOG_WARN, "exec_service", std::string(route) + " denied: " + ex.what());
+        return error_outcome(
+            remote_exec::contract::ErrorKind::PermissionDenied,
+            "sandbox_denied",
+            ex.what()
+        );
+    } catch (const UnknownSessionError& ex) {
+        return error_outcome(
+            remote_exec::contract::ErrorKind::NotFound,
+            "unknown_session",
+            ex.what()
+        );
+    } catch (const StdinClosedError& ex) {
+        return error_outcome(
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "stdin_closed",
+            ex.what()
+        );
+    } catch (const StdinWriteTimeoutError& ex) {
+        return error_outcome(
+            remote_exec::contract::ErrorKind::Timeout,
+            "stdin_write_timeout",
+            ex.what()
+        );
+    } catch (const ProcessPtyResizeUnsupportedError& ex) {
+        return error_outcome(
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "tty_unsupported",
+            ex.what()
+        );
+    } catch (const ExecRequestFailure& ex) {
+        return error_outcome(kind_for_status(ex.status), ex.code, ex.message);
+    } catch (const std::exception& ex) {
+        log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + ex.what());
+        return error_outcome(remote_exec::contract::ErrorKind::Internal, "internal", ex.what());
+    }
+    return error_outcome(
+        remote_exec::contract::ErrorKind::Internal,
+        "internal",
+        "exec request failed"
+    );
+}
+
 } // namespace
 
 struct ExecSession {
     ExecSession()
         : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false),
-          transcript(EXEC_OUTPUT_LIMIT), exited(false), exit_code(0), exited_at_ms(0U), eof(false),
-          descendant_cleanup_requested(false), completed(false), retired(false), stdin_open(false),
-          poll_active(false) {}
+          transcript(EXEC_OUTPUT_LIMIT), output(), output_finished(false), exited(false),
+          exit_code(0), exited_at_ms(0U), eof(false), descendant_cleanup_requested(false),
+          completed(false), retired(false), stdin_open(false), poll_active(false) {}
 
     std::string id;
     std::unique_ptr<ProcessSession> process;
@@ -68,6 +178,8 @@ struct ExecSession {
     int output_fd;
     bool output_registered;
     BoundedTranscript transcript;
+    std::shared_ptr<ExecOutputStore> output;
+    bool output_finished;
     std::string decode_carry;
     std::atomic<bool> exited;
     int exit_code;
@@ -92,7 +204,7 @@ struct ExecWaiter {
     BoundedTranscript output;
     std::uint64_t original_bytes;
     std::vector<ExecSessionWarning> warnings;
-    std::function<void(HttpResponse)> done;
+    ExecCallback done;
 };
 
 struct ExecService::StartReservation {
@@ -131,12 +243,14 @@ ExecService::ExecService(
     unsigned long max_open_sessions,
     bool allow_exec,
     EventLoop* session_loop,
-    BlockingPool* pool
+    BlockingPool* pool,
+    std::size_t exec_replay_window_bytes
 )
     : request_(request_context), target_(target), daemon_instance_id_(daemon_instance_id),
       yield_time_(yield_time), stdin_write_timeout_ms_(stdin_write_timeout_ms),
-      max_open_sessions_(max_open_sessions), allow_exec_(allow_exec), session_loop_(session_loop),
-      pool_(pool), pending_starts_(0UL), next_waiter_id_(1U), cancelled_(false) {
+      max_open_sessions_(max_open_sessions), exec_replay_window_bytes_(exec_replay_window_bytes),
+      allow_exec_(allow_exec), session_loop_(session_loop), pool_(pool), pending_starts_(0UL),
+      next_waiter_id_(1U), cancelled_(false) {
 }
 
 ExecService::~ExecService() {
@@ -147,9 +261,41 @@ bool ExecService::supports_pty() const {
     return process_session_supports_pty();
 }
 
+std::shared_ptr<ExecOutputStore> ExecService::find_output(const std::string& id) const {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
+        sessions_.find(id);
+    if (it == sessions_.end()) {
+        return std::shared_ptr<ExecOutputStore>();
+    }
+    return it->second->output;
+}
+
+void ExecService::retire_finished(const std::string& id) {
+    std::shared_ptr<ExecSession> session;
+    {
+        BasicLockGuard lock(mutex_);
+        const std::map<std::string, std::shared_ptr<ExecSession>>::iterator it = sessions_.find(id);
+        if (it == sessions_.end()) {
+            return;
+        }
+        session = it->second;
+        if (!session->output || !session->output->finished()) {
+            return;
+        }
+        sessions_.erase(it);
+    }
+    session->retired.store(true);
+    release_poll_slot(session);
+    if (session_loop_ != nullptr) {
+        std::shared_ptr<ExecSession> captured = session;
+        session_loop_->post([this, captured]() { detach_output(captured); });
+    }
+}
+
 void ExecService::start_async(
-    const std::shared_ptr<HttpRequest>& request,
-    const std::function<void(HttpResponse)>& done
+    const remote_exec::wire::ExecStartRequest& request,
+    const ExecCallback& done
 ) {
     if (!allow_exec_) {
         done(disabled_response());
@@ -165,14 +311,10 @@ void ExecService::start_async(
             return;
         }
         try {
-            const ExecStartRequestSpec spec = prepare_exec_start_request(request_, *request);
+            const ExecStartRequestSpec spec = prepare_exec_start_request(request_, request);
             start_prologue(spec, done);
         } catch (...) {
-            done(exec_exception_response(
-                "exec/start",
-                ExecRouteKind::Start,
-                std::current_exception()
-            ));
+            done(outcome_from_exception("exec/start", std::current_exception()));
         }
     });
     if (!posted) {
@@ -181,8 +323,8 @@ void ExecService::start_async(
 }
 
 void ExecService::write_async(
-    const std::shared_ptr<HttpRequest>& request,
-    const std::function<void(HttpResponse)>& done
+    const remote_exec::wire::ExecWriteRequest& request,
+    const ExecCallback& done
 ) {
     if (!allow_exec_) {
         done(disabled_response());
@@ -198,14 +340,10 @@ void ExecService::write_async(
             return;
         }
         try {
-            const ExecWriteRequestSpec spec = prepare_exec_write_request(*request);
+            const ExecWriteRequestSpec spec = prepare_exec_write_request(request);
             write_prologue(spec, done);
         } catch (...) {
-            done(exec_exception_response(
-                "exec/write",
-                ExecRouteKind::Write,
-                std::current_exception()
-            ));
+            done(outcome_from_exception("exec/write", std::current_exception()));
         }
     });
     if (!posted) {
@@ -234,6 +372,7 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
         spec.tty_requested,
         stdin_write_timeout_ms_
     );
+    session->output = std::make_shared<ExecOutputStore>(exec_replay_window_bytes_);
     session->started_at_ms = platform::monotonic_ms();
     session->output_fd = session->process->output_fd();
     session->stdin_open = spec.tty_requested;
@@ -251,10 +390,7 @@ bool ExecService::reserve_start_slot() {
     return true;
 }
 
-void ExecService::start_prologue(
-    const ExecStartRequestSpec& spec,
-    const std::function<void(HttpResponse)>& done
-) {
+void ExecService::start_prologue(const ExecStartRequestSpec& spec, const ExecCallback& done) {
     if (!reserve_start_slot()) {
         throw SessionLimitError("too many open exec sessions");
     }
@@ -296,10 +432,7 @@ void ExecService::start_prologue(
     });
 }
 
-void ExecService::write_prologue(
-    const ExecWriteRequestSpec& spec,
-    const std::function<void(HttpResponse)>& done
-) {
+void ExecService::write_prologue(const ExecWriteRequestSpec& spec, const ExecCallback& done) {
     std::shared_ptr<ExecSession> session = find_session(spec.daemon_session_id);
     if (!session) {
         throw UnknownSessionError("Unknown daemon session");
@@ -397,7 +530,7 @@ void ExecService::register_start(
     unsigned long max_output_tokens,
     unsigned long yield_ms,
     const std::vector<ExecSessionWarning>& warnings,
-    const std::function<void(HttpResponse)>& done
+    const ExecCallback& done
 ) {
     attach_output(session);
     std::shared_ptr<ExecWaiter> waiter(new ExecWaiter());
@@ -413,7 +546,7 @@ void ExecService::register_write(
     const std::shared_ptr<ExecSession>& session,
     unsigned long max_output_tokens,
     unsigned long yield_ms,
-    const std::function<void(HttpResponse)>& done
+    const ExecCallback& done
 ) {
     attach_output(session);
     std::shared_ptr<ExecWaiter> waiter(new ExecWaiter());
@@ -497,11 +630,17 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
             session->process->read_output(false, &eof, &session->decode_carry);
         if (!chunk.empty()) {
             session->transcript.append(chunk);
+            if (session->output) {
+                session->output->append(chunk);
+            }
         }
         if (eof) {
             const std::string flushed = session->process->flush_carry(&session->decode_carry);
             if (!flushed.empty()) {
                 session->transcript.append(flushed);
+                if (session->output) {
+                    session->output->append(flushed);
+                }
             }
             session->eof = true;
             detach_output(session);
@@ -529,6 +668,11 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
 
     if (session->exited.load() && session->eof) {
         session->completed.store(true);
+    }
+
+    if (session->completed.load() && !session->output_finished && session->output) {
+        session->output->finish(session->exit_code, false, now - session->started_at_ms);
+        session->output_finished = true;
     }
 }
 
@@ -602,6 +746,10 @@ void ExecService::remove_session(const std::shared_ptr<ExecSession>& session) {
     if (!removed) {
         return;
     }
+    if (session->output && !session->output->finished()) {
+        session->output
+            ->finish(session->exit_code, false, platform::monotonic_ms() - session->started_at_ms);
+    }
     detach_output(session);
     session->retired.store(true);
     release_poll_slot(session);
@@ -666,25 +814,54 @@ void ExecService::cancel_all() {
     }
 }
 
-HttpResponse ExecService::make_response(
+ExecRpcOutcome ExecService::make_response(
     const ExecSessionResult& result,
     unsigned long max_output_tokens
 ) const {
-    HttpResponse response;
-    Json body = exec_session_result_json(result, max_output_tokens);
-    body["daemon_instance_id"] = daemon_instance_id_;
-    write_json(response, body);
-    return response;
+    ExecRpcOutcome outcome;
+    remote_exec::wire::ExecResponseEnvelope& envelope = outcome.response;
+    envelope.daemon_session_id.has = result.has_daemon_session_id;
+    envelope.daemon_session_id.value = result.daemon_session_id;
+    remote_exec::wire::ExecOutputResponse& output = envelope.output;
+    output.daemon_instance_id = daemon_instance_id_;
+    output.running = result.running;
+    output.chunk_id.has = true;
+    output.chunk_id.value = make_chunk_id();
+    output.wall_time_seconds = wall_time_seconds(result.started_at_ms);
+    output.exit_code.has = result.has_exit_code;
+    output.exit_code.value = result.exit_code;
+    output.original_token_count.has = true;
+    const std::uint64_t original_bytes = result.original_output_bytes > 0
+                                             ? result.original_output_bytes
+                                             : static_cast<std::uint64_t>(result.output.size());
+    output.original_token_count.value = approximate_output_token_count(
+        original_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+            ? std::numeric_limits<std::size_t>::max()
+            : static_cast<std::size_t>(original_bytes)
+    );
+    output.output = render_output(result.output, max_output_tokens);
+    for (std::size_t i = 0U; i < result.warnings.size(); ++i) {
+        remote_exec::wire::ExecWarning warning;
+        warning.code = result.warnings[i].code;
+        warning.message = result.warnings[i].message;
+        output.warnings.push_back(warning);
+    }
+    return outcome;
 }
 
-HttpResponse ExecService::disabled_response() const {
-    return make_rpc_error_response(
-        400,
+ExecRpcOutcome ExecService::disabled_response() const {
+    return error_outcome(
+        remote_exec::contract::ErrorKind::InvalidInput,
         "exec_disabled",
         "command execution is disabled by daemon config"
     );
 }
 
-HttpResponse ExecService::busy_response() const {
-    return make_rpc_error_response(503, "busy", "exec service is busy");
+ExecRpcOutcome ExecService::busy_response() const {
+    return error_outcome(
+        remote_exec::contract::ErrorKind::Unavailable,
+        "busy",
+        "exec service is busy",
+        true
+    );
 }

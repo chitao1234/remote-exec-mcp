@@ -10,6 +10,9 @@
 namespace remote_exec {
 namespace wire {
 
+bool decode(const Json& value, HealthStatus* out, std::string* error);
+Json encode(HealthStatus value);
+
 bool decode(const Json& value, ForwardProtocol* out, std::string* error);
 Json encode(ForwardProtocol value);
 
@@ -42,6 +45,75 @@ Json encode(EntryKind value);
 
 bool decode(const Json& value, DestinationState* out, std::string* error);
 Json encode(DestinationState value);
+
+bool decode(const Json& value, FileReadRequest* out, std::string* error);
+Json encode(const FileReadRequest& value);
+
+bool decode(const Json& value, FileReadResponse* out, std::string* error);
+Json encode(const FileReadResponse& value);
+
+bool decode(const Json& value, FileWriteRequest* out, std::string* error);
+Json encode(const FileWriteRequest& value);
+
+bool decode(const Json& value, FileWriteResponse* out, std::string* error);
+Json encode(const FileWriteResponse& value);
+
+bool decode(const Json& value, FileEditRequest* out, std::string* error);
+Json encode(const FileEditRequest& value);
+
+bool decode(const Json& value, FileEditResponse* out, std::string* error);
+Json encode(const FileEditResponse& value);
+
+bool decode(const Json& value, ImageReadRequest* out, std::string* error);
+Json encode(const ImageReadRequest& value);
+
+bool decode(const Json& value, ImageReadResponse* out, std::string* error);
+Json encode(const ImageReadResponse& value);
+
+bool decode(const Json& value, PatchApplyRequest* out, std::string* error);
+Json encode(const PatchApplyRequest& value);
+
+bool decode(const Json& value, PatchApplyResponse* out, std::string* error);
+Json encode(const PatchApplyResponse& value);
+
+bool decode(const Json& value, HealthCheckResponse* out, std::string* error);
+Json encode(const HealthCheckResponse& value);
+
+bool decode(const Json& value, DaemonIdentity* out, std::string* error);
+Json encode(const DaemonIdentity& value);
+
+bool decode(const Json& value, PortForwardProtocolVersion* out, std::string* error);
+Json encode(const PortForwardProtocolVersion& value);
+
+bool decode(const Json& value, TransferStreamProtocolVersion* out, std::string* error);
+Json encode(const TransferStreamProtocolVersion& value);
+
+bool decode(const Json& value, FileToolProtocolVersion* out, std::string* error);
+Json encode(const FileToolProtocolVersion& value);
+
+bool decode(const Json& value, TargetCapabilities* out, std::string* error);
+Json encode(const TargetCapabilities& value);
+
+bool decode(const Json& value, TargetInfoResponse* out, std::string* error);
+Json encode(const TargetInfoResponse& value);
+
+bool decode(const Json& value, ExecPtySize* out, std::string* error);
+Json encode(const ExecPtySize& value);
+
+bool decode(const Json& value, ExecStartRequest* out, std::string* error);
+Json encode(const ExecStartRequest& value);
+
+bool decode(const Json& value, ExecWriteRequest* out, std::string* error);
+Json encode(const ExecWriteRequest& value);
+
+bool decode(const Json& value, ExecWarning* out, std::string* error);
+Json encode(const ExecWarning& value);
+
+bool decode(const Json& value, ExecOutputResponse* out, std::string* error);
+Json encode(const ExecOutputResponse& value);
+
+bool decode(const Json& value, ExecResponseEnvelope* out, std::string* error);
+Json encode(const ExecResponseEnvelope& value);
 
 bool decode(const Json& value, FetchRequest* out, std::string* error);
 Json encode(const FetchRequest& value);

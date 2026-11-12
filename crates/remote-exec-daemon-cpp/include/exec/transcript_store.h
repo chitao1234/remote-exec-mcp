@@ -1,0 +1,110 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "platform/basic_mutex.h"
+
+struct TranscriptGap {
+    TranscriptGap() : from_offset(0U), to_offset(0U), reason() {}
+    TranscriptGap(std::uint64_t from, std::uint64_t to, const std::string& why)
+        : from_offset(from), to_offset(to), reason(why) {}
+
+    std::uint64_t from_offset;
+    std::uint64_t to_offset;
+    std::string reason;
+};
+
+struct TranscriptOpenResult {
+    TranscriptOpenResult()
+        : path(), received_offset(0U), total_bytes(0U), earliest_offset(0U), status() {}
+
+    std::string path;
+    std::uint64_t received_offset;
+    std::uint64_t total_bytes;
+    std::uint64_t earliest_offset;
+    std::string status;
+};
+
+// Bounded agent-facing transcript store for the daemon transcript sink.
+class TranscriptStore {
+public:
+    struct Config {
+        Config()
+            : dir(), per_session_bytes(16U * 1024U * 1024U), max_entries(64U),
+              total_bytes(1024U * 1024U * 1024U), ttl_seconds(24U * 60U * 60U) {}
+
+        std::string dir;
+        std::uint64_t per_session_bytes;
+        std::uint64_t max_entries;
+        std::uint64_t total_bytes;
+        std::uint64_t ttl_seconds;
+    };
+
+    explicit TranscriptStore(const Config& config);
+
+    TranscriptStore(const TranscriptStore&) = delete;
+    TranscriptStore& operator=(const TranscriptStore&) = delete;
+
+    bool open_session(
+        const std::string& id,
+        const std::string& status,
+        TranscriptOpenResult* result,
+        std::string* error
+    );
+    bool append(
+        const std::string& id,
+        std::uint64_t from_offset,
+        const std::string& bytes,
+        std::string* error
+    );
+    bool trim_to(const std::string& id, std::uint64_t through_offset, std::string* error);
+    bool read(
+        const std::string& id,
+        std::uint64_t from_offset,
+        std::size_t max_bytes,
+        std::string* bytes,
+        std::uint64_t* from,
+        std::uint64_t* total_bytes,
+        std::uint64_t* earliest_offset,
+        std::string* error
+    );
+    bool close(const std::string& id, const std::string& status, std::string* error);
+    bool offsets(
+        const std::string& id,
+        std::uint64_t* earliest_offset,
+        std::uint64_t* total_bytes,
+        std::string* error
+    ) const;
+
+private:
+    struct Entry {
+        Entry()
+            : id(), path(), total_bytes(0U), earliest_offset(0U), delivered_offset(0U), status(),
+              created_at_ms(0U), last_touched_ms(0U), gaps() {}
+
+        std::string id;
+        std::string path;
+        std::uint64_t total_bytes;
+        std::uint64_t earliest_offset;
+        std::uint64_t delivered_offset;
+        std::string status;
+        std::uint64_t created_at_ms;
+        std::uint64_t last_touched_ms;
+        std::vector<TranscriptGap> gaps;
+    };
+
+    void cleanup_expired();
+    void enforce_total_cap();
+    bool enforce_session_cap(Entry* entry, std::string* error);
+    bool rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error);
+    std::uint64_t aligned_offset(const Entry& entry, std::uint64_t offset) const;
+    void persist(const Entry& entry) const;
+
+    mutable BasicMutex mutex_;
+    Config config_;
+    std::map<std::string, Entry> entries_;
+};

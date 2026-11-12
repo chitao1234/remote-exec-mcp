@@ -33,6 +33,8 @@ RPC_FAILURE_SRCS = $(SOURCE_PREFIX)src/rpc/rpc_failures.cpp
 
 TRANSFER_WIRE_SRCS = $(SOURCE_PREFIX)src/rpc/transfer_wire.cpp
 
+MUX_RPC_SRCS = $(SOURCE_PREFIX)src/rpc/mux_rpc.cpp
+
 PATCH_SRCS = $(SOURCE_PREFIX)src/patch/patch_engine.cpp
 
 APPLY_PATCH_CLI_SRCS = \
@@ -136,7 +138,6 @@ TLS_SRCS = \
 
 ROUTE_SRCS = \
 	$(SOURCE_PREFIX)src/rpc/capabilities_http_codec.cpp \
-	$(SOURCE_PREFIX)src/rpc/exec_http_codec.cpp \
 	$(SOURCE_PREFIX)src/rpc/exec_request_utils.cpp \
 	$(IMAGE_SRCS) \
 	$(SOURCE_PREFIX)src/rpc/server_contract.cpp \
@@ -177,6 +178,10 @@ WIN32_ERROR_SRCS = $(SOURCE_PREFIX)src/platform/win32_error.cpp
 
 OUTPUT_RENDERER_SRCS = $(SOURCE_PREFIX)src/exec/output_renderer.cpp
 
+EXEC_OUTPUT_STORE_SRCS = $(SOURCE_PREFIX)src/exec/exec_output_store.cpp
+
+TRANSCRIPT_STORE_SRCS = $(SOURCE_PREFIX)src/exec/transcript_store.cpp
+
 BASIC_MUTEX_POSIX_SRCS = \
 	$(SOURCE_PREFIX)src/platform/basic_mutex.cpp \
 	$(SOURCE_PREFIX)src/platform/basic_mutex_posix.cpp
@@ -201,6 +206,8 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
 	$(SOURCE_PREFIX)src/core/json_value.cpp \
 	$(SOURCE_PREFIX)src/exec/bounded_transcript.cpp \
+	$(EXEC_OUTPUT_STORE_SRCS) \
+	$(TRANSCRIPT_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
 	$(SOURCE_PREFIX)src/exec/terminal_output_filter.cpp \
 	$(SOURCE_PREFIX)src/http/reactor_http_conn.cpp \
@@ -231,6 +238,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(TRANSFER_SRCS) \
 	$(POLICY_SRCS) \
 	$(RPC_FAILURE_SRCS) \
+	$(MUX_RPC_SRCS) \
 	$(OUTPUT_RENDERER_SRCS) \
 	$(REACTOR_SRCS) \
 	$(SOURCE_PREFIX)src/generated/wire_codecs.cpp
@@ -334,6 +342,11 @@ HOST_SANDBOX_SRCS = \
 	$(SOURCE_PREFIX)tests/test_sandbox.cpp \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
+
+HOST_EXEC_OUTPUT_SRCS = \
+	$(SOURCE_PREFIX)tests/test_exec_output_store.cpp \
+	$(EXEC_OUTPUT_STORE_SRCS) \
+	$(BASIC_MUTEX_POSIX_SRCS)
 
 HOST_REACTOR_CORE_SRCS = \
 	$(SOURCE_PREFIX)tests/test_reactor_core.cpp \

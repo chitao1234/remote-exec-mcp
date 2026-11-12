@@ -14,7 +14,6 @@
 #include "platform/socket.h"
 
 class BlockingPool;
-class ExecService;
 class ReactorRouter;
 class TunnelService;
 
@@ -26,7 +25,6 @@ public:
         EventLoop* loop;
         BlockingPool* pool;
         const ReactorRouter* router;
-        ExecService* exec;
         TunnelService* tunnel;
         std::size_t max_header_bytes;
         std::size_t max_body_bytes;
@@ -96,7 +94,6 @@ private:
     EventLoop* loop_;
     BlockingPool* pool_;
     const ReactorRouter* router_;
-    ExecService* exec_;
     TunnelService* tunnel_;
     std::size_t max_header_bytes_;
     std::size_t max_body_bytes_;

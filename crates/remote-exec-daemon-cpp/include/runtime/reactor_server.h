@@ -10,6 +10,7 @@
 
 #include "core/config.h"
 #include "core/stream.h"
+#include "exec/transcript_store.h"
 #include "platform/basic_mutex.h"
 #include "platform/socket.h"
 #include "runtime/app_state.h"
@@ -28,6 +29,8 @@ struct ReverseConn;
 // connections to the shard that will own them. On Winsock 1.1 each shard uses
 // select() sets, and the tunnel runs on a dedicated loop so forwarded sockets
 // do not compete with HTTP connections for a shard.
+class MuxRpc;
+
 class ReactorServer {
 public:
     explicit ReactorServer(const DaemonConfig& config);
@@ -84,8 +87,10 @@ private:
     std::shared_ptr<TlsContext> tls_server_context_;
     std::shared_ptr<TlsContext> tls_client_context_;
     std::unique_ptr<ExecService> exec_;
+    std::shared_ptr<TranscriptStore> transcript_store_;
     std::unique_ptr<TunnelService> tunnel_;
     std::unique_ptr<ReactorRouter> router_;
+    std::unique_ptr<MuxRpc> mux_rpc_;
     std::unique_ptr<MuxService> mux_;
     UniqueSocket listener_;
     BasicMutex connections_mutex_;

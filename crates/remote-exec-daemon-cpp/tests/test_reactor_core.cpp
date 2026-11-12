@@ -28,7 +28,6 @@
 #include "port_forward/port_tunnel_frame.h"
 #include "rpc/server_contract.h"
 #include "runtime/reactor_server.h"
-#include "test_commands.h"
 #include "test_filesystem.h"
 #include "test_progress.h"
 #include "test_tar_helpers.h"
@@ -842,96 +841,6 @@ void test_transfer(unsigned short port, const test_fs::path& root) {
     std::remove(destination.string().c_str());
 }
 
-void test_exec(unsigned short port, const test_fs::path& root) {
-    const std::string background_command = test_commands::echo_after_delay(root, "done", 1000UL);
-    const std::string sleep_command = test_commands::delay_command(1000UL);
-    const Response start = request(
-        port,
-        "/v1/exec/start",
-        "{\"cmd\":\"echo hello\",\"yield_time_ms\":5000,\"max_output_tokens\":1000}"
-    );
-    TEST_ASSERT(start.status == 200);
-    Json start_body = response_json(start);
-    TEST_ASSERT(!start_body.at("running").get<bool>());
-    TEST_ASSERT(start_body.at("exit_code").get<int>() == 0);
-    TEST_ASSERT(start_body.at("output").get<std::string>().find("hello") != std::string::npos);
-
-    const Response background = request(
-        port,
-        "/v1/exec/start",
-        Json{{"cmd", background_command}, {"yield_time_ms", 100}}.dump()
-    );
-    TEST_ASSERT(background.status == 200);
-    Json background_body = response_json(background);
-    TEST_ASSERT(background_body.at("running").get<bool>());
-    const std::string session_id = background_body.at("daemon_session_id").get<std::string>();
-    TEST_ASSERT(!session_id.empty());
-
-    const Response poll = request(
-        port,
-        "/v1/exec/write",
-        "{\"daemon_session_id\":\"" + session_id
-            + "\",\"chars\":\"\",\"yield_time_ms\":5000,\"max_output_tokens\":1000}"
-    );
-    TEST_ASSERT(poll.status == 200);
-    Json poll_body = response_json(poll);
-    TEST_ASSERT(!poll_body.at("running").get<bool>());
-    TEST_ASSERT(poll_body.at("exit_code").get<int>() == 0);
-    TEST_ASSERT(poll_body.at("output").get<std::string>().find("done") != std::string::npos);
-
-    const Response unknown = request(
-        port,
-        "/v1/exec/write",
-        "{\"daemon_session_id\":\"sess_missing\",\"chars\":\"\",\"yield_time_ms\":0}"
-    );
-    TEST_ASSERT(unknown.status == 400);
-    TEST_ASSERT(unknown.body.find("unknown_session") != std::string::npos);
-
-    const Response sleep_start =
-        request(port, "/v1/exec/start", Json{{"cmd", sleep_command}, {"yield_time_ms", 50}}.dump());
-    TEST_ASSERT(sleep_start.status == 200);
-    Json sleep_body = response_json(sleep_start);
-    TEST_ASSERT(sleep_body.at("running").get<bool>());
-    const std::string sleep_id = sleep_body.at("daemon_session_id").get<std::string>();
-
-    const Response closed = request(
-        port,
-        "/v1/exec/write",
-        "{\"daemon_session_id\":\"" + sleep_id + "\",\"chars\":\"x\",\"yield_time_ms\":0}"
-    );
-    TEST_ASSERT(closed.status == 400);
-    TEST_ASSERT(closed.body.find("stdin_closed") != std::string::npos);
-
-    const Response sleep_poll = request(
-        port,
-        "/v1/exec/write",
-        "{\"daemon_session_id\":\"" + sleep_id + "\",\"chars\":\"\",\"yield_time_ms\":3000}"
-    );
-    TEST_ASSERT(sleep_poll.status == 200);
-    Json sleep_poll_body = response_json(sleep_poll);
-    TEST_ASSERT(!sleep_poll_body.at("running").get<bool>());
-
-#ifndef _WIN32
-    const Response tty_start =
-        request(port, "/v1/exec/start", "{\"cmd\":\"cat\",\"tty\":true,\"yield_time_ms\":50}");
-    TEST_ASSERT(tty_start.status == 200);
-    Json tty_body = response_json(tty_start);
-    TEST_ASSERT(tty_body.at("running").get<bool>());
-    const std::string tty_id = tty_body.at("daemon_session_id").get<std::string>();
-
-    const Response tty_write = request(
-        port,
-        "/v1/exec/write",
-        "{\"daemon_session_id\":\"" + tty_id
-            + "\",\"chars\":\"hello\\n\",\"yield_time_ms\":1000,"
-              "\"pty_size\":{\"rows\":30,\"cols\":90}}"
-    );
-    TEST_ASSERT(tty_write.status == 200);
-    Json tty_write_body = response_json(tty_write);
-    TEST_ASSERT(tty_write_body.at("output").get<std::string>().find("hello") != std::string::npos);
-#endif
-}
-
 void test_reactor_server() {
     const test_fs::path root = make_reactor_test_root();
     DaemonConfig config;
@@ -1012,8 +921,6 @@ void test_reactor_server() {
     TEST_ASSERT(invalid_upgrade.status == 400);
     TEST_ASSERT(invalid_upgrade.body.find("bad_request") != std::string::npos);
 
-    test_progress::mark("exec");
-    test_exec(port, root);
     test_progress::mark("transfer");
     test_transfer(port, root);
     test_progress::mark("tunnel");

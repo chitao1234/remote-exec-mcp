@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "generated/contract.h"
+
 struct HttpRequest;
 struct PathResolutionContext;
 
@@ -31,6 +33,7 @@ public:
 };
 
 const char* file_error_code_name(FileRpcCode code);
+remote_exec::contract::ErrorKind file_error_kind(FileRpcCode code);
 int file_error_status(FileRpcCode code);
 
 // Byte limits and line windows arrive as JSON numbers that the Rust daemon

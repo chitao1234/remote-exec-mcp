@@ -1,0 +1,552 @@
+#include "exec/transcript_store.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+#include "platform/path_utils.h"
+#include "platform/platform.h"
+
+namespace {
+
+const std::string LOG_SUFFIX(".log");
+const std::string METADATA_SUFFIX(".json");
+
+std::string sanitize_component(const std::string& value) {
+    std::string output;
+    output.reserve(value.size());
+    for (std::size_t i = 0U; i < value.size(); ++i) {
+        const unsigned char byte = static_cast<unsigned char>(value[i]);
+        const bool safe = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+                          || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_'
+                          || byte == '.';
+        output.push_back(safe ? static_cast<char>(byte) : '_');
+    }
+    if (output.empty() || output == "." || output == "..") {
+        return "session";
+    }
+    return output;
+}
+
+std::string session_path(const TranscriptStore::Config& config, const std::string& id) {
+    return path_utils::join_path(config.dir, "session-" + sanitize_component(id) + LOG_SUFFIX);
+}
+
+std::string metadata_path(const TranscriptStore::Config& config, const std::string& id) {
+    return path_utils::join_path(config.dir, "session-" + sanitize_component(id) + METADATA_SUFFIX);
+}
+
+std::string json_escape(const std::string& value) {
+    std::string output;
+    output.reserve(value.size() + 8U);
+    for (std::size_t i = 0U; i < value.size(); ++i) {
+        const char ch = value[i];
+        switch (ch) {
+        case '\\':
+            output += "\\\\";
+            break;
+        case '"':
+            output += "\\\"";
+            break;
+        case '\n':
+            output += "\\n";
+            break;
+        case '\r':
+            output += "\\r";
+            break;
+        case '\t':
+            output += "\\t";
+            break;
+        default:
+            output.push_back(ch);
+            break;
+        }
+    }
+    return output;
+}
+
+bool read_file_size(const std::string& path, std::uint64_t* size) {
+    path_utils::PathMetadata metadata;
+    if (!path_utils::path_metadata(path, &metadata) || !metadata.exists) {
+        *size = 0U;
+        return true;
+    }
+    *size = metadata.is_regular_file ? metadata.size : 0U;
+    return true;
+}
+
+bool read_range(
+    const std::string& path,
+    std::uint64_t offset,
+    std::size_t length,
+    std::string* bytes
+) {
+    std::ifstream input(path.c_str(), std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!input) {
+        return false;
+    }
+    if (length == 0U) {
+        bytes->clear();
+        return true;
+    }
+    bytes->assign(length, '\0');
+    input.read(&(*bytes)[0], static_cast<std::streamsize>(length));
+    bytes->resize(static_cast<std::size_t>(input.gcount()));
+    return true;
+}
+
+std::uint64_t floor_utf8_boundary(
+    const std::string& path,
+    std::uint64_t file_offset,
+    std::uint64_t earliest_offset
+) {
+    const std::uint64_t relative =
+        file_offset > earliest_offset ? file_offset - earliest_offset : 0U;
+    if (relative == 0U) {
+        return earliest_offset;
+    }
+    std::string window;
+    const std::uint64_t start = relative > 3U ? relative - 3U : 0U;
+    if (!read_range(path, start, static_cast<std::size_t>(relative - start + 1U), &window)) {
+        return earliest_offset + start;
+    }
+    std::size_t index = window.size();
+    while (index > 0U && (static_cast<unsigned char>(window[index - 1U]) & 0xC0U) == 0x80U) {
+        --index;
+    }
+    if (index == 0U) {
+        return earliest_offset + start;
+    }
+    return earliest_offset + start + static_cast<std::uint64_t>(index - 1U);
+}
+
+} // namespace
+
+TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
+    if (!config_.dir.empty()) {
+        path_utils::make_directory_if_missing(config_.dir);
+    }
+    BasicLockGuard lock(mutex_);
+    cleanup_expired();
+}
+
+bool TranscriptStore::open_session(
+    const std::string& id,
+    const std::string& status,
+    TranscriptOpenResult* result,
+    std::string* error
+) {
+    if (config_.dir.empty()) {
+        if (error != nullptr) {
+            *error = "exec_output_dir is not configured";
+        }
+        return false;
+    }
+    BasicLockGuard lock(mutex_);
+    cleanup_expired();
+    std::map<std::string, Entry>::iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        Entry entry;
+        entry.id = id;
+        entry.path = session_path(config_, id);
+        entry.status = status;
+        entry.created_at_ms = platform::monotonic_ms();
+        entry.last_touched_ms = entry.created_at_ms;
+        std::uint64_t size = 0U;
+        if (!read_file_size(entry.path, &size)) {
+            if (error != nullptr) {
+                *error = "failed to stat transcript";
+            }
+            return false;
+        }
+        entry.total_bytes = size;
+        path_utils::create_parent_directories(entry.path);
+        std::ofstream create(entry.path.c_str(), std::ios::binary | std::ios::app);
+        if (!create) {
+            if (error != nullptr) {
+                *error = "failed to create transcript";
+            }
+            return false;
+        }
+        create.close();
+        it = entries_.insert(std::make_pair(id, entry)).first;
+        persist(it->second);
+    } else {
+        it->second.last_touched_ms = platform::monotonic_ms();
+        it->second.status = status;
+        persist(it->second);
+    }
+    if (result != nullptr) {
+        result->path = it->second.path;
+        result->received_offset = it->second.total_bytes;
+        result->total_bytes = it->second.total_bytes;
+        result->earliest_offset = it->second.earliest_offset;
+        result->status = it->second.status;
+    }
+    return true;
+}
+
+bool TranscriptStore::append(
+    const std::string& id,
+    std::uint64_t from_offset,
+    const std::string& bytes,
+    std::string* error
+) {
+    BasicLockGuard lock(mutex_);
+    std::map<std::string, Entry>::iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        if (error != nullptr) {
+            *error = "unknown transcript";
+        }
+        return false;
+    }
+    Entry& entry = it->second;
+    if (from_offset > entry.total_bytes) {
+        if (error != nullptr) {
+            *error = "transcript append starts past the current end";
+        }
+        return false;
+    }
+    const std::uint64_t skip = std::min<std::uint64_t>(
+        entry.total_bytes - from_offset,
+        static_cast<std::uint64_t>(bytes.size())
+    );
+    if (skip < static_cast<std::uint64_t>(bytes.size())) {
+        std::ofstream output(entry.path.c_str(), std::ios::binary | std::ios::app);
+        if (!output) {
+            if (error != nullptr) {
+                *error = "failed to open transcript for append";
+            }
+            return false;
+        }
+        output.write(
+            bytes.data() + static_cast<std::ptrdiff_t>(skip),
+            static_cast<std::streamsize>(bytes.size() - skip)
+        );
+        if (!output) {
+            if (error != nullptr) {
+                *error = "failed to append transcript";
+            }
+            return false;
+        }
+        entry.total_bytes += static_cast<std::uint64_t>(bytes.size()) - skip;
+    }
+    entry.last_touched_ms = platform::monotonic_ms();
+    if (!enforce_session_cap(&entry, error)) {
+        return false;
+    }
+    enforce_total_cap();
+    persist(entry);
+    return true;
+}
+
+bool TranscriptStore::trim_to(
+    const std::string& id,
+    std::uint64_t through_offset,
+    std::string* error
+) {
+    BasicLockGuard lock(mutex_);
+    std::map<std::string, Entry>::iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        if (error != nullptr) {
+            *error = "unknown transcript";
+        }
+        return false;
+    }
+    it->second.delivered_offset = std::max(it->second.delivered_offset, through_offset);
+    it->second.last_touched_ms = platform::monotonic_ms();
+    persist(it->second);
+    return true;
+}
+
+bool TranscriptStore::read(
+    const std::string& id,
+    std::uint64_t from_offset,
+    std::size_t max_bytes,
+    std::string* bytes,
+    std::uint64_t* from,
+    std::uint64_t* total_bytes,
+    std::uint64_t* earliest_offset,
+    std::string* error
+) {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, Entry>::const_iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        if (error != nullptr) {
+            *error = "unknown transcript";
+        }
+        return false;
+    }
+    const Entry& entry = it->second;
+    const std::uint64_t start =
+        std::min(std::max(from_offset, entry.earliest_offset), entry.total_bytes);
+    const std::uint64_t available =
+        std::min<std::uint64_t>(entry.total_bytes - start, static_cast<std::uint64_t>(max_bytes));
+    if (bytes != nullptr) {
+        bytes->clear();
+        if (available > 0U
+            && !read_range(
+                entry.path,
+                start - entry.earliest_offset,
+                static_cast<std::size_t>(available),
+                bytes
+            )) {
+            if (error != nullptr) {
+                *error = "failed to read transcript";
+            }
+            return false;
+        }
+    }
+    if (from != nullptr) {
+        *from = start;
+    }
+    if (total_bytes != nullptr) {
+        *total_bytes = entry.total_bytes;
+    }
+    if (earliest_offset != nullptr) {
+        *earliest_offset = entry.earliest_offset;
+    }
+    return true;
+}
+
+bool TranscriptStore::close(const std::string& id, const std::string& status, std::string* error) {
+    BasicLockGuard lock(mutex_);
+    std::map<std::string, Entry>::iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        if (error != nullptr) {
+            *error = "unknown transcript";
+        }
+        return false;
+    }
+    it->second.status = status;
+    it->second.last_touched_ms = platform::monotonic_ms();
+    enforce_total_cap();
+    persist(it->second);
+    return true;
+}
+
+bool TranscriptStore::offsets(
+    const std::string& id,
+    std::uint64_t* earliest_offset,
+    std::uint64_t* total_bytes,
+    std::string* error
+) const {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, Entry>::const_iterator it = entries_.find(id);
+    if (it == entries_.end()) {
+        if (error != nullptr) {
+            *error = "unknown transcript";
+        }
+        return false;
+    }
+    if (earliest_offset != nullptr) {
+        *earliest_offset = it->second.earliest_offset;
+    }
+    if (total_bytes != nullptr) {
+        *total_bytes = it->second.total_bytes;
+    }
+    return true;
+}
+
+void TranscriptStore::cleanup_expired() {
+    const std::uint64_t now = platform::monotonic_ms();
+    const std::uint64_t ttl_ms = config_.ttl_seconds * 1000U;
+    std::vector<std::string> expired;
+    for (std::map<std::string, Entry>::const_iterator it = entries_.begin(); it != entries_.end();
+         ++it) {
+        if (it->second.status == "running") {
+            continue;
+        }
+        if (now > it->second.last_touched_ms && now - it->second.last_touched_ms > ttl_ms) {
+            expired.push_back(it->first);
+        }
+    }
+    for (std::size_t i = 0U; i < expired.size(); ++i) {
+        std::map<std::string, Entry>::iterator it = entries_.find(expired[i]);
+        if (it == entries_.end()) {
+            continue;
+        }
+        path_utils::remove_path(it->second.path);
+        path_utils::remove_path(metadata_path(config_, it->first));
+        entries_.erase(it);
+    }
+}
+
+void TranscriptStore::enforce_total_cap() {
+    std::uint64_t total = 0U;
+    for (std::map<std::string, Entry>::const_iterator it = entries_.begin(); it != entries_.end();
+         ++it) {
+        total += it->second.total_bytes;
+    }
+    while (total > config_.total_bytes && !entries_.empty()) {
+        std::map<std::string, Entry>::iterator victim = entries_.end();
+        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
+             ++it) {
+            if (it->second.status == "running") {
+                continue;
+            }
+            if (victim == entries_.end()
+                || it->second.last_touched_ms < victim->second.last_touched_ms) {
+                victim = it;
+            }
+        }
+        if (victim != entries_.end()) {
+            total -= victim->second.total_bytes;
+            path_utils::remove_path(victim->second.path);
+            path_utils::remove_path(metadata_path(config_, victim->first));
+            entries_.erase(victim);
+            continue;
+        }
+        // Only live entries remain. Trim the oldest one rather than evicting it.
+        std::map<std::string, Entry>::iterator oldest = entries_.begin();
+        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
+             ++it) {
+            if (it->second.last_touched_ms < oldest->second.last_touched_ms) {
+                oldest = it;
+            }
+        }
+        const std::uint64_t retained = oldest->second.total_bytes - oldest->second.earliest_offset;
+        if (retained == 0U) {
+            break;
+        }
+        const std::uint64_t target =
+            oldest->second.earliest_offset + std::max<std::uint64_t>(retained / 2U, 1U);
+        const std::uint64_t aligned = aligned_offset(oldest->second, target);
+        if (aligned <= oldest->second.earliest_offset) {
+            break;
+        }
+        total -= aligned - oldest->second.earliest_offset;
+        std::string error;
+        if (!rewrite_suffix(&oldest->second, aligned, &error)) {
+            break;
+        }
+        oldest->second.gaps.push_back(
+            TranscriptGap(oldest->second.earliest_offset, aligned, "transcript_trim")
+        );
+        oldest->second.earliest_offset = aligned;
+        persist(oldest->second);
+    }
+    while (entries_.size() > config_.max_entries) {
+        std::map<std::string, Entry>::iterator victim = entries_.end();
+        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
+             ++it) {
+            if (it->second.status == "running") {
+                continue;
+            }
+            if (victim == entries_.end()
+                || it->second.last_touched_ms < victim->second.last_touched_ms) {
+                victim = it;
+            }
+        }
+        if (victim == entries_.end()) {
+            break;
+        }
+        path_utils::remove_path(victim->second.path);
+        path_utils::remove_path(metadata_path(config_, victim->first));
+        entries_.erase(victim);
+    }
+}
+
+bool TranscriptStore::enforce_session_cap(Entry* entry, std::string* error) {
+    const std::uint64_t retained = entry->total_bytes - entry->earliest_offset;
+    if (retained <= config_.per_session_bytes) {
+        return true;
+    }
+    const std::uint64_t hard_target = entry->total_bytes - config_.per_session_bytes;
+    const std::uint64_t target = std::min(hard_target, entry->delivered_offset);
+    std::uint64_t aligned = aligned_offset(*entry, target);
+    if (aligned <= entry->earliest_offset) {
+        aligned = aligned_offset(*entry, hard_target);
+    }
+    if (aligned <= entry->earliest_offset) {
+        return true;
+    }
+    if (!rewrite_suffix(entry, aligned, error)) {
+        return false;
+    }
+    entry->gaps.push_back(TranscriptGap(entry->earliest_offset, aligned, "transcript_trim"));
+    entry->earliest_offset = aligned;
+    return true;
+}
+
+bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error) {
+    const std::uint64_t file_offset = from_offset - entry->earliest_offset;
+    std::string suffix;
+    const std::uint64_t remaining = entry->total_bytes - from_offset;
+    if (remaining > 0U
+        && !read_range(entry->path, file_offset, static_cast<std::size_t>(remaining), &suffix)) {
+        if (error != nullptr) {
+            *error = "failed to read transcript suffix";
+        }
+        return false;
+    }
+    const std::string temp = entry->path + ".tmp";
+    {
+        std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
+        if (!output) {
+            if (error != nullptr) {
+                *error = "failed to create transcript temp file";
+            }
+            return false;
+        }
+        output.write(suffix.data(), static_cast<std::streamsize>(suffix.size()));
+        if (!output) {
+            if (error != nullptr) {
+                *error = "failed to write transcript temp file";
+            }
+            return false;
+        }
+    }
+    if (!path_utils::rename_path(temp, entry->path)) {
+        path_utils::remove_path(temp);
+        if (error != nullptr) {
+            *error = "failed to replace transcript";
+        }
+        return false;
+    }
+    return true;
+}
+
+std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t offset) const {
+    if (offset >= entry.total_bytes) {
+        return entry.total_bytes;
+    }
+    if (offset <= entry.earliest_offset) {
+        return entry.earliest_offset;
+    }
+    return floor_utf8_boundary(entry.path, offset, entry.earliest_offset);
+}
+
+void TranscriptStore::persist(const Entry& entry) const {
+    std::ostringstream out;
+    out << "{\"id\":\"" << json_escape(entry.id) << "\""
+        << ",\"path\":\"" << json_escape(entry.path) << "\""
+        << ",\"total_bytes\":" << entry.total_bytes
+        << ",\"earliest_offset\":" << entry.earliest_offset
+        << ",\"delivered_offset\":" << entry.delivered_offset << ",\"status\":\""
+        << json_escape(entry.status) << "\""
+        << ",\"created_at_ms\":" << entry.created_at_ms
+        << ",\"last_touched_ms\":" << entry.last_touched_ms << ",\"gaps\":[";
+    for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
+        if (i > 0U) {
+            out << ",";
+        }
+        out << "{\"from_offset\":" << entry.gaps[i].from_offset
+            << ",\"to_offset\":" << entry.gaps[i].to_offset << ",\"reason\":\""
+            << json_escape(entry.gaps[i].reason) << "\"}";
+    }
+    out << "]}";
+    const std::string text = out.str();
+    std::ofstream metadata(
+        metadata_path(config_, entry.id).c_str(),
+        std::ios::binary | std::ios::trunc
+    );
+    if (metadata) {
+        metadata.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+}

@@ -3,7 +3,8 @@
 #include <stdexcept>
 #include <string>
 
-struct HttpRequest;
+#include "generated/wire_types.h"
+
 struct ExecRequestContext;
 
 class ExecRequestFailure : public std::runtime_error {
@@ -44,6 +45,6 @@ struct ExecWriteRequestSpec {
 
 ExecStartRequestSpec prepare_exec_start_request(
     const ExecRequestContext& context,
-    const HttpRequest& request
+    const remote_exec::wire::ExecStartRequest& request
 );
-ExecWriteRequestSpec prepare_exec_write_request(const HttpRequest& request);
+ExecWriteRequestSpec prepare_exec_write_request(const remote_exec::wire::ExecWriteRequest& request);

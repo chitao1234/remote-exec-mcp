@@ -1,57 +1,35 @@
 #include "rpc/exec_request_utils.h"
 
 #include "exec/exec_types.h"
-#include "http/http_helpers.h"
 #include "platform/platform.h"
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"
 
 namespace {
 
-unsigned long requested_max_output_tokens(const Json& body) {
-    const Json::const_iterator it = body.find("max_output_tokens");
-    return it == body.end() ? DEFAULT_MAX_OUTPUT_TOKENS : it->get<unsigned long>();
+unsigned long requested_max_output_tokens(bool has_value, std::uint32_t value) {
+    return has_value ? static_cast<unsigned long>(value) : DEFAULT_MAX_OUTPUT_TOKENS;
 }
 
-ExecRequestFailure bad_request_failure(const Json::exception& ex) {
-    return ExecRequestFailure(400, "bad_request", ex.what());
-}
-
-ExecPtySizeSpec requested_pty_size(const Json& body) {
+ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecPtySize& size) {
     ExecPtySizeSpec result;
     result.present = false;
     result.rows = 0U;
     result.cols = 0U;
-
-    const Json::const_iterator pty_size_it = body.find("pty_size");
-    if (pty_size_it == body.end() || pty_size_it->is_null()) {
+    if (!has_size) {
         return result;
     }
-
-    try {
-        const Json& pty_size = *pty_size_it;
-        const unsigned long rows = pty_size.at("rows").get<unsigned long>();
-        const unsigned long cols = pty_size.at("cols").get<unsigned long>();
-        if (rows == 0UL || cols == 0UL || rows > 65535UL || cols > 65535UL) {
-            throw ExecRequestFailure(
-                400,
-                "invalid_pty_size",
-                "PTY rows and cols must be between 1 and 65535"
-            );
-        }
-        result.present = true;
-        result.rows = static_cast<unsigned short>(rows);
-        result.cols = static_cast<unsigned short>(cols);
-        return result;
-    } catch (const ExecRequestFailure&) {
-        throw;
-    } catch (const Json::exception& ex) {
+    if (size.rows == 0U || size.cols == 0U) {
         throw ExecRequestFailure(
             400,
             "invalid_pty_size",
-            std::string("invalid PTY size: ") + ex.what()
+            "PTY rows and cols must be between 1 and 65535"
         );
     }
+    result.present = true;
+    result.rows = size.rows;
+    result.cols = size.cols;
+    return result;
 }
 
 } // namespace
@@ -67,61 +45,53 @@ ExecRequestFailure::ExecRequestFailure(
 
 ExecStartRequestSpec prepare_exec_start_request(
     const ExecRequestContext& context,
-    const HttpRequest& request
+    const remote_exec::wire::ExecStartRequest& request
 ) {
-    try {
-        const Json body = parse_json_body(request);
-        ExecStartRequestSpec parsed;
-        const Json::const_iterator yield_time_it = body.find("yield_time_ms");
-        parsed.has_yield_time_ms = yield_time_it != body.end();
-        parsed.yield_time_ms = parsed.has_yield_time_ms ? yield_time_it->get<unsigned long>() : 0UL;
-        parsed.max_output_tokens = requested_max_output_tokens(body);
-        parsed.cmd = body.at("cmd").get<std::string>();
-        parsed.tty_requested = body.value("tty", false);
-        if (parsed.tty_requested && !context.capabilities.supports_pty) {
-            throw ExecRequestFailure(400, "tty_unsupported", "tty is not supported on this host");
-        }
-
-        parsed.login_requested = body.value("login", context.allow_login_shell);
-        if (parsed.login_requested && !context.allow_login_shell) {
-            throw ExecRequestFailure(
-                400,
-                "login_shell_disabled",
-                "login shells are disabled by daemon config"
-            );
-        }
-
-        const std::string shell_override = body.value("shell", std::string());
-        parsed.shell = platform::selected_shell(
-            shell_override,
-            context.default_shell,
-            context.paths.windows_posix_root
-        );
-        parsed.windows_posix_root = context.paths.windows_posix_root;
-        parsed.workdir = resolve_authorized_workdir(context.paths, body, SANDBOX_EXEC_CWD);
-        return parsed;
-    } catch (const ExecRequestFailure&) {
-        throw;
-    } catch (const Json::exception& ex) {
-        throw bad_request_failure(ex);
+    ExecStartRequestSpec parsed;
+    parsed.has_yield_time_ms = request.yield_time_ms.has;
+    parsed.yield_time_ms =
+        request.yield_time_ms.has ? static_cast<unsigned long>(request.yield_time_ms.value) : 0UL;
+    parsed.max_output_tokens =
+        requested_max_output_tokens(request.max_output_tokens.has, request.max_output_tokens.value);
+    parsed.cmd = request.cmd;
+    parsed.tty_requested = request.tty;
+    if (parsed.tty_requested && !context.capabilities.supports_pty) {
+        throw ExecRequestFailure(400, "tty_unsupported", "tty is not supported on this host");
     }
+
+    parsed.login_requested = request.login.has ? request.login.value : context.allow_login_shell;
+    if (parsed.login_requested && !context.allow_login_shell) {
+        throw ExecRequestFailure(
+            400,
+            "login_shell_disabled",
+            "login shells are disabled by daemon config"
+        );
+    }
+
+    const std::string shell_override = request.shell.has ? request.shell.value : std::string();
+    parsed.shell = platform::selected_shell(
+        shell_override,
+        context.default_shell,
+        context.paths.windows_posix_root
+    );
+    parsed.windows_posix_root = context.paths.windows_posix_root;
+    const std::string raw_workdir = request.workdir.has ? request.workdir.value : std::string();
+    parsed.workdir = resolve_typed_workdir(context.paths, raw_workdir);
+    authorize_sandbox_path(context.paths, SANDBOX_EXEC_CWD, parsed.workdir);
+    return parsed;
 }
 
-ExecWriteRequestSpec prepare_exec_write_request(const HttpRequest& request) {
-    try {
-        const Json body = parse_json_body(request);
-        ExecWriteRequestSpec parsed;
-        const Json::const_iterator yield_time_it = body.find("yield_time_ms");
-        parsed.has_yield_time_ms = yield_time_it != body.end();
-        parsed.yield_time_ms = parsed.has_yield_time_ms ? yield_time_it->get<unsigned long>() : 0UL;
-        parsed.max_output_tokens = requested_max_output_tokens(body);
-        parsed.daemon_session_id = body.at("daemon_session_id").get<std::string>();
-        parsed.chars = body.value("chars", std::string());
-        parsed.pty_size = requested_pty_size(body);
-        return parsed;
-    } catch (const ExecRequestFailure&) {
-        throw;
-    } catch (const Json::exception& ex) {
-        throw bad_request_failure(ex);
-    }
+ExecWriteRequestSpec prepare_exec_write_request(
+    const remote_exec::wire::ExecWriteRequest& request
+) {
+    ExecWriteRequestSpec parsed;
+    parsed.has_yield_time_ms = request.yield_time_ms.has;
+    parsed.yield_time_ms =
+        request.yield_time_ms.has ? static_cast<unsigned long>(request.yield_time_ms.value) : 0UL;
+    parsed.max_output_tokens =
+        requested_max_output_tokens(request.max_output_tokens.has, request.max_output_tokens.value);
+    parsed.daemon_session_id = request.daemon_session_id;
+    parsed.chars = request.chars;
+    parsed.pty_size = requested_pty_size(request.pty_size.has, request.pty_size.value);
+    return parsed;
 }

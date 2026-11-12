@@ -20,6 +20,7 @@
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/tunnel_service.h"
+#include "rpc/mux_rpc.h"
 #include "rpc/reactor_router.h"
 #include "runtime/connection_dispatch.h"
 #include "runtime/route_context.h"
@@ -463,7 +464,8 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         config_.max_open_sessions,
         config_.allow_exec,
         loops_[0].get(),
-        pool_.get()
+        pool_.get(),
+        static_cast<std::size_t>(config_.exec_replay_window_bytes)
     ));
     tunnel_loop_.reset(new EventLoop(tunnel_socket_capacity(config_)));
     tunnel_.reset(new TunnelService(
@@ -473,19 +475,30 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         pool_.get()
     ));
     router_.reset(new ReactorRouter(config_, metadata_, sandbox_));
+    mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
     std::vector<EventLoop*> mux_loops;
     mux_loops.reserve(loops_.size());
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         mux_loops.push_back(loops_[i].get());
     }
+    if (!config_.exec_output_dir.empty()) {
+        TranscriptStore::Config transcript_config;
+        transcript_config.dir = config_.exec_output_dir;
+        transcript_config.per_session_bytes = config_.exec_output_per_session_bytes;
+        transcript_config.max_entries = config_.exec_output_max_entries;
+        transcript_config.total_bytes = config_.exec_output_total_bytes;
+        transcript_config.ttl_seconds = config_.exec_output_ttl_seconds;
+        transcript_store_ = std::make_shared<TranscriptStore>(transcript_config);
+    }
     mux_.reset(new MuxService(
         config_,
         metadata_,
-        router_.get(),
         exec_.get(),
         pool_.get(),
         mux_loops,
-        [this](std::size_t shard) { on_mux_conn_closed(shard); }
+        [this](std::size_t shard) { on_mux_conn_closed(shard); },
+        transcript_store_,
+        mux_rpc_.get()
     ));
 }
 
@@ -769,7 +782,6 @@ void ReactorServer::serve_reverse_connection(const std::shared_ptr<Stream>& stre
     options.loop = loops_[shard].get();
     options.pool = pool_.get();
     options.router = router_.get();
-    options.exec = exec_.get();
     options.tunnel = tunnel_.get();
     options.max_header_bytes = config_.max_request_header_bytes;
     options.max_body_bytes = config_.max_request_body_bytes;
@@ -965,7 +977,6 @@ void ReactorServer::on_detected_connection(
     options.loop = loops_[shard].get();
     options.pool = pool_.get();
     options.router = router_.get();
-    options.exec = exec_.get();
     options.tunnel = tunnel_.get();
     options.max_header_bytes = config_.max_request_header_bytes;
     options.max_body_bytes = config_.max_request_body_bytes;

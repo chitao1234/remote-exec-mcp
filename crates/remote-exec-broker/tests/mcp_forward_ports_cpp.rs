@@ -137,7 +137,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
 
 #[tokio::test]
 async fn broker_rejects_cpp_exec_sessions_when_daemon_limit_is_reached() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_with_daemon_config(
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(
         "max_open_sessions = 2\n\
 yield_time_exec_command_default_ms = 1\n\
 yield_time_exec_command_max_ms = 1000\n\

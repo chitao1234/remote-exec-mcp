@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 namespace remote_exec {
 namespace contract {
@@ -612,6 +614,77 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"Internal", "internal_error", ErrorKind::Internal, false},
 };
 constexpr std::size_t kErrorSpecCount = sizeof(kErrorSpecs) / sizeof(kErrorSpecs[0]);
+
+inline const ErrorSpec* error_spec_by_variant(const char* variant) {
+    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {
+        if (std::strcmp(kErrorSpecs[i].variant, variant) == 0) {
+            return &kErrorSpecs[i];
+        }
+    }
+    return nullptr;
+}
+
+inline const ErrorSpec* error_spec_by_wire(const char* wire) {
+    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {
+        if (std::strcmp(kErrorSpecs[i].wire, wire) == 0) {
+            return &kErrorSpecs[i];
+        }
+    }
+    return nullptr;
+}
+
+enum class RouteId {
+    Unknown,
+    Health,
+    TargetInfo,
+    ImageRead,
+    PatchApply,
+    FileRead,
+    FileWrite,
+    FileEdit,
+    TransferExport,
+    TransferPathInfo,
+    TransferImport,
+    PortTunnel,
+};
+
+struct RouteSpec {
+    RouteId id;
+    const char* path;
+};
+
+constexpr RouteSpec kRouteSpecs[] = {
+    {RouteId::Health, "/v1/health"},
+    {RouteId::TargetInfo, "/v1/target-info"},
+    {RouteId::ImageRead, "/v1/image/read"},
+    {RouteId::PatchApply, "/v1/patch/apply"},
+    {RouteId::FileRead, "/v1/file/read"},
+    {RouteId::FileWrite, "/v1/file/write"},
+    {RouteId::FileEdit, "/v1/file/edit"},
+    {RouteId::TransferExport, "/v1/transfer/export"},
+    {RouteId::TransferPathInfo, "/v1/transfer/path-info"},
+    {RouteId::TransferImport, "/v1/transfer/import"},
+    {RouteId::PortTunnel, "/v1/port/tunnel"},
+};
+constexpr std::size_t kRouteSpecCount = sizeof(kRouteSpecs) / sizeof(kRouteSpecs[0]);
+
+inline RouteId route_id_for_path(const std::string& path) {
+    for (std::size_t i = 0; i < kRouteSpecCount; ++i) {
+        if (path == kRouteSpecs[i].path) {
+            return kRouteSpecs[i].id;
+        }
+    }
+    return RouteId::Unknown;
+}
+
+inline const char* route_path(RouteId id) {
+    for (std::size_t i = 0; i < kRouteSpecCount; ++i) {
+        if (kRouteSpecs[i].id == id) {
+            return kRouteSpecs[i].path;
+        }
+    }
+    return "";
+}
 
 struct FrameSpec {
     const char* name;

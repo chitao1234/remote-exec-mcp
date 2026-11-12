@@ -1,7 +1,10 @@
 #include "test_assert.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -11,16 +14,23 @@
 #include <unistd.h>
 #endif
 
+#include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/json_value.h"
 #include "core/stream.h"
+#include "exec/exec_service.h"
+#include "exec/transcript_store.h"
+#include "generated/wire_codecs.h"
 #include "mux/envelope.h"
 #include "mux/mux_service.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
-#include "rpc/reactor_router.h"
+#include "rpc/mux_rpc.h"
 #include "runtime/app_state.h"
+#include "runtime/route_context.h"
+#include "test_commands.h"
+#include "test_filesystem.h"
 
 #ifndef _WIN32
 
@@ -122,7 +132,7 @@ void test_handshake_control_and_target_info() {
     metadata.capabilities.supports_pty = false;
 
     AppSandboxState sandbox;
-    ReactorRouter router(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, sandbox);
 
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -132,11 +142,12 @@ void test_handshake_control_and_target_info() {
     MuxService service(
         config,
         metadata,
-        &router,
         nullptr,
         nullptr,
         loops,
-        std::function<void(std::size_t)>()
+        std::function<void(std::size_t)>(),
+        std::shared_ptr<TranscriptStore>(),
+        &mux_rpc
     );
 
     int fds[2];
@@ -264,6 +275,524 @@ void test_handshake_control_and_target_info() {
     ::close(client_fd);
 }
 
+bool read_one(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+) {
+    Event event;
+    if (!wait_event(client, fd, EventType::StreamData, stream_id, 3000UL, &event)) {
+        return false;
+    }
+    TEST_ASSERT(client.consume_stream(stream_id, event.data.size()));
+    std::size_t consumed = 0U;
+    return remote_exec::mux::decode_envelope(event.data, kind, body, &consumed)
+           && consumed == event.data.size();
+}
+
+bool read_buffered(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    std::vector<std::uint8_t>* pending,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+) {
+    for (;;) {
+        std::size_t consumed = 0U;
+        const remote_exec::mux::EnvelopeStatus status =
+            remote_exec::mux::decode_envelope_status(*pending, kind, body, &consumed);
+        if (status == remote_exec::mux::EnvelopeStatus::Ok) {
+            pending->erase(
+                pending->begin(),
+                pending->begin() + static_cast<std::ptrdiff_t>(consumed)
+            );
+            return true;
+        }
+        if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            return false;
+        }
+        const int ready = wait_socket_readable(fd, 50);
+        if (ready > 0) {
+            char buffer[4096];
+            const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+            if (received <= 0) {
+                return false;
+            }
+            client.on_input(
+                reinterpret_cast<const std::uint8_t*>(buffer),
+                static_cast<std::size_t>(received)
+            );
+        }
+        std::vector<Event> events = client.take_events();
+        for (std::size_t i = 0U; i < events.size(); ++i) {
+            if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
+                (void)client.consume_stream(stream_id, events[i].data.size());
+                pending->insert(pending->end(), events[i].data.begin(), events[i].data.end());
+            }
+        }
+    }
+}
+
+void send_json(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const std::string& body
+) {
+    const std::vector<std::uint8_t> frame = request_frame(kind, body);
+    TEST_ASSERT(client.write_stream(stream_id, frame.data(), frame.size()));
+    pump(client, fd);
+}
+
+std::string read_text_file(const test_fs::path& path) {
+    std::ifstream input(path.string().c_str(), std::ios::binary);
+    TEST_ASSERT(static_cast<bool>(input));
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    return text;
+}
+
+void test_transcript_sink_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-transcript-sink");
+    test_fs::create_directory_if_missing(root.string());
+    TranscriptStore::Config store_config;
+    store_config.dir = root.string();
+    std::shared_ptr<TranscriptStore> store(new TranscriptStore(store_config));
+
+    DaemonConfig config;
+    config.target = "cpp-sink";
+    config.daemon_id = "cpp-sink-daemon";
+    config.max_open_sessions = 4UL;
+    config.allow_exec = false;
+    config.allow_apply_patch = false;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-sink-instance";
+    metadata.hostname = "cpp-sink-host";
+    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities.supports_pty = false;
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+    MuxService service(
+        config,
+        metadata,
+        nullptr,
+        nullptr,
+        loops,
+        std::function<void(std::size_t)>(),
+        store,
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    service.adopt(1U, 0U, server_stream, std::string());
+
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
+    );
+    MessageKind welcome_kind = MessageKind::Error;
+    std::vector<std::uint8_t> welcome_body;
+    TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
+    TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+    const Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
+    TEST_ASSERT(!welcome.is_discarded());
+    bool has_sink = false;
+    const Json& capabilities = welcome["capabilities"];
+    if (capabilities.is_array()) {
+        for (std::size_t i = 0U; i < capabilities.size(); ++i) {
+            if (capabilities[i].is_string()
+                && capabilities[i].get<std::string>() == "transcript_sink") {
+                has_sink = true;
+            }
+        }
+    }
+    TEST_ASSERT(has_sink);
+
+    std::uint32_t sink = 0U;
+    TEST_ASSERT(client.open_stream(&sink));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptOpen,
+        "{\"public_session_id\":\"sess_cpp_sink\"}"
+    );
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    std::vector<std::uint8_t> pending;
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    if (kind == MessageKind::Error) {
+        const Json error = Json::parse(bytes_string(body), nullptr, false);
+        TEST_FAIL_MESSAGE(error.dump());
+    }
+    TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
+    const Json opened = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(!opened.is_discarded());
+    const std::string transcript_path = opened.value("path", std::string());
+    TEST_ASSERT(!transcript_path.empty());
+    TEST_ASSERT(opened.value("received_offset", 1UL) == 0UL);
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptAppendHeader,
+        "{\"from_offset\":0,\"length\":5}"
+    );
+    const std::vector<std::uint8_t> hello = string_bytes("hello");
+    const std::vector<std::uint8_t> hello_frame =
+        remote_exec::mux::encode_envelope(MessageKind::RawData, hello);
+    TEST_ASSERT(client.write_stream(sink, hello_frame.data(), hello_frame.size()));
+    pump(client, client_fd);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptAck);
+    Json ack = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(ack.value("through_offset", 0UL) == 5UL);
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptRead,
+        "{\"from_offset\":0,\"max_bytes\":64}"
+    );
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptReadResult);
+    Json read = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(read.value("from_offset", 1UL) == 0UL);
+    TEST_ASSERT(read.value("length", 0UL) == 5UL);
+    TEST_ASSERT(read.value("total_bytes", 0UL) == 5UL);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::RawData);
+    TEST_ASSERT(bytes_string(body) == "hello");
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptClose,
+        "{\"total_bytes\":5,\"exit\":{\"code\":0,\"wall_time_ms\":1},"
+        "\"terminal_reason\":\"exited\"}"
+    );
+    Event closed;
+    TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
+
+    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello");
+
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+}
+
+void test_exec_rpc_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-mux-exec");
+    test_fs::create_directory_if_missing(root.string());
+
+    DaemonConfig config;
+    config.target = "cpp-mux-exec";
+    config.daemon_id = "cpp-mux-exec-daemon";
+    config.default_workdir = root.string();
+    config.max_open_sessions = 4UL;
+    config.allow_exec = true;
+    config.allow_apply_patch = false;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-mux-exec-instance";
+    metadata.hostname = "cpp-mux-exec-host";
+    metadata.default_shell = "/bin/sh";
+    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities.supports_pty = true;
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+
+    BlockingPool pool(1U, 8U);
+    PathResolutionContext paths(
+        config.default_workdir,
+        config.windows_posix_root,
+        sandbox.active()
+    );
+    ExecRequestContext exec_context(paths, metadata.capabilities, metadata.default_shell, true);
+    ExecService exec(
+        exec_context,
+        config.target,
+        metadata.daemon_instance_id,
+        config.yield_time,
+        config.stdin_write_timeout_ms,
+        config.max_open_sessions,
+        config.allow_exec,
+        &loop,
+        &pool,
+        static_cast<std::size_t>(config.exec_replay_window_bytes)
+    );
+
+    MuxService service(
+        config,
+        metadata,
+        &exec,
+        &pool,
+        loops,
+        std::function<void(std::size_t)>(),
+        std::shared_ptr<TranscriptStore>(),
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    service.adopt(1U, 0U, server_stream, std::string());
+
+    std::atomic<bool> ticking(true);
+    std::function<void()> tick_fn;
+    tick_fn = [&loop, &exec, &ticking, &tick_fn]() {
+        if (!ticking.load()) {
+            return;
+        }
+        exec.tick();
+        loop.add_timer(platform::monotonic_ms() + 10U, tick_fn);
+    };
+    loop.post([&tick_fn]() { tick_fn(); });
+
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    const std::vector<std::uint8_t> hello = request_frame(
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
+    );
+    TEST_ASSERT(client.write_stream(control, hello.data(), hello.size()));
+    pump(client, client_fd);
+    Event welcome_event;
+    TEST_ASSERT(
+        wait_event(client, client_fd, EventType::StreamData, control, 3000UL, &welcome_event)
+    );
+    TEST_ASSERT(client.consume_stream(control, welcome_event.data.size()));
+    MessageKind welcome_kind = MessageKind::Error;
+    std::vector<std::uint8_t> welcome_body;
+    std::size_t welcome_consumed = 0U;
+    TEST_ASSERT(
+        remote_exec::mux::decode_envelope(
+            welcome_event.data,
+            &welcome_kind,
+            &welcome_body,
+            &welcome_consumed
+        )
+    );
+    TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+
+    remote_exec::wire::ExecStartRequest start;
+    start.cmd = "printf 'mux-exec-ok\\n'";
+    start.tty = false;
+    start.yield_time_ms.has = true;
+    start.yield_time_ms.value = 5000UL;
+
+    std::uint32_t start_stream = 0U;
+    TEST_ASSERT(client.open_stream(&start_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        start_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(start).dump()
+    );
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, start_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    remote_exec::wire::ExecResponseEnvelope envelope;
+    std::string decode_error;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(!envelope.output.running);
+    TEST_ASSERT(envelope.output.exit_code.has);
+    TEST_ASSERT(envelope.output.exit_code.value == 0);
+    TEST_ASSERT(envelope.output.output.find("mux-exec-ok") != std::string::npos);
+
+    start.cmd = test_commands::echo_after_delay(root, "mux-exec-done", 800UL);
+    start.yield_time_ms.value = 100UL;
+    std::uint32_t background_stream = 0U;
+    TEST_ASSERT(client.open_stream(&background_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        background_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(start).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, background_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(envelope.output.running);
+    TEST_ASSERT(envelope.daemon_session_id.has);
+    TEST_ASSERT(!envelope.daemon_session_id.value.empty());
+    const std::string session_id = envelope.daemon_session_id.value;
+
+    remote_exec::wire::ExecWriteRequest write;
+    write.daemon_session_id = session_id;
+    write.chars = "";
+    write.yield_time_ms.has = true;
+    write.yield_time_ms.value = 5000UL;
+
+    std::uint32_t poll_stream = 0U;
+    TEST_ASSERT(client.open_stream(&poll_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        poll_stream,
+        MessageKind::ExecWriteRequest,
+        remote_exec::wire::encode(write).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, poll_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecWriteResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(!envelope.output.running);
+    TEST_ASSERT(envelope.output.exit_code.has);
+    TEST_ASSERT(envelope.output.exit_code.value == 0);
+    TEST_ASSERT(envelope.output.output.find("mux-exec-done") != std::string::npos);
+
+    write.daemon_session_id = "sess_missing";
+    write.yield_time_ms.value = 0UL;
+    std::uint32_t unknown_stream = 0U;
+    TEST_ASSERT(client.open_stream(&unknown_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        unknown_stream,
+        MessageKind::ExecWriteRequest,
+        remote_exec::wire::encode(write).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, unknown_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    Json unknown = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(!unknown.is_discarded());
+    TEST_ASSERT(unknown.value("kind", std::string()) == "not_found");
+    TEST_ASSERT(unknown.value("code", std::string()) == "unknown_session");
+
+    remote_exec::wire::ExecStartRequest tty_start;
+    tty_start.cmd = "cat";
+    tty_start.tty = true;
+    tty_start.yield_time_ms.has = true;
+    tty_start.yield_time_ms.value = 50UL;
+    std::uint32_t tty_stream = 0U;
+    TEST_ASSERT(client.open_stream(&tty_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        tty_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(tty_start).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, tty_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(envelope.output.running);
+    TEST_ASSERT(envelope.daemon_session_id.has);
+
+    remote_exec::wire::ExecWriteRequest tty_write;
+    tty_write.daemon_session_id = envelope.daemon_session_id.value;
+    tty_write.chars = "hello\n";
+    tty_write.yield_time_ms.has = true;
+    tty_write.yield_time_ms.value = 1000UL;
+    tty_write.pty_size.has = true;
+    tty_write.pty_size.value.rows = 30U;
+    tty_write.pty_size.value.cols = 90U;
+    std::uint32_t tty_write_stream = 0U;
+    TEST_ASSERT(client.open_stream(&tty_write_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        tty_write_stream,
+        MessageKind::ExecWriteRequest,
+        remote_exec::wire::encode(tty_write).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, tty_write_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecWriteResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(envelope.output.output.find("hello") != std::string::npos);
+
+    ticking.store(false);
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+}
+
 } // namespace
 
 #endif
@@ -271,6 +800,8 @@ void test_handshake_control_and_target_info() {
 int main() {
 #ifndef _WIN32
     test_handshake_control_and_target_info();
+    test_transcript_sink_over_mux();
+    test_exec_rpc_over_mux();
 #endif
     return 0;
 }

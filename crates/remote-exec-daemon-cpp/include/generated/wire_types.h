@@ -15,6 +15,10 @@ template <typename T> struct Optional {
     T value{};
 };
 
+enum class HealthStatus {
+    Ok,
+};
+
 // Transport protocol of a forward.
 enum class ForwardProtocol {
     // Stream-oriented TCP.
@@ -121,6 +125,181 @@ enum class DestinationState {
     Replaced,
     // The transfer failed after writing something.
     Partial,
+};
+
+struct FileReadRequest {
+    std::string path{};
+    Optional<std::uint64_t> offset{};
+    std::uint64_t limit{};
+    std::uint64_t max_bytes{};
+};
+
+struct FileReadResponse {
+    std::string output{};
+    std::uint64_t lines_returned{};
+    std::uint64_t total_lines{};
+    bool eof{};
+};
+
+struct FileWriteRequest {
+    std::string path{};
+    std::string content{};
+    std::uint64_t max_bytes{};
+};
+
+struct FileWriteResponse {
+    bool created{};
+    std::uint64_t line_count{};
+};
+
+struct FileEditRequest {
+    std::string path{};
+    std::string old_string{};
+    std::string new_string{};
+    bool replace_all{};
+    std::uint64_t max_bytes{};
+};
+
+struct FileEditResponse {
+    std::uint64_t replacements{};
+    std::uint64_t line_count{};
+};
+
+struct ImageReadRequest {
+    std::string path{};
+    Optional<std::string> workdir{};
+    Optional<std::string> detail{};
+};
+
+struct ImageReadResponse {
+    std::string image_url{};
+    Optional<std::string> detail{};
+};
+
+struct PatchApplyRequest {
+    std::string patch{};
+    Optional<std::string> workdir{};
+};
+
+struct PatchApplyResponse {
+    std::string output{};
+    Optional<std::string> daemon_instance_id{};
+    std::vector<std::string> updated_paths{};
+    Optional<std::string> environment_id{};
+};
+
+struct HealthCheckResponse {
+    HealthStatus status{};
+    std::string daemon_version{};
+    std::string daemon_instance_id{};
+};
+
+struct DaemonIdentity {
+    std::string daemon_version{};
+    std::string hostname{};
+    std::string platform{};
+    std::string arch{};
+};
+
+struct PortForwardProtocolVersion {
+    std::uint32_t value{};
+};
+
+struct TransferStreamProtocolVersion {
+    std::uint32_t value{};
+};
+
+struct FileToolProtocolVersion {
+    std::uint32_t value{};
+};
+
+struct TargetCapabilities {
+    bool supports_exec{};
+    bool supports_apply_patch{};
+    bool supports_pty{};
+    bool supports_port_forward{};
+    Optional<PortForwardProtocolVersion> port_forward_protocol_version{};
+    Optional<TransferStreamProtocolVersion> transfer_stream_protocol_version{};
+    Optional<FileToolProtocolVersion> file_tool_protocol_version{};
+};
+
+struct TargetInfoResponse {
+    std::string target{};
+    std::string daemon_instance_id{};
+    DaemonIdentity identity{};
+    TargetCapabilities capabilities{};
+    bool supports_image_read{};
+    bool supports_transfer_compression{};
+};
+
+struct ExecPtySize {
+    // Terminal rows.
+    std::uint16_t rows{};
+    // Terminal columns.
+    std::uint16_t cols{};
+};
+
+struct ExecStartRequest {
+    // Shell command line.
+    std::string cmd{};
+    // Working directory override.
+    Optional<std::string> workdir{};
+    // Shell override.
+    Optional<std::string> shell{};
+    // Whether to allocate a PTY.
+    bool tty{};
+    // Initial wait in milliseconds.
+    Optional<std::uint64_t> yield_time_ms{};
+    // Preview token cap for the legacy response window.
+    Optional<std::uint32_t> max_output_tokens{};
+    // Whether to load login profiles.
+    Optional<bool> login{};
+};
+
+struct ExecWriteRequest {
+    // Daemon-local session identifier.
+    std::string daemon_session_id{};
+    // Bytes to write to stdin.
+    std::string chars{};
+    // Poll wait in milliseconds.
+    Optional<std::uint64_t> yield_time_ms{};
+    // Preview token cap for the legacy response window.
+    Optional<std::uint32_t> max_output_tokens{};
+    // Live TTY resize applied before writing or polling.
+    Optional<ExecPtySize> pty_size{};
+};
+
+struct ExecWarning {
+    // Stable warning code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+};
+
+struct ExecOutputResponse {
+    // Daemon instance that owns the session.
+    std::string daemon_instance_id{};
+    // Whether the process is still running.
+    bool running{};
+    // Response correlation hint.
+    Optional<std::string> chunk_id{};
+    // Wall-clock duration in seconds.
+    double wall_time_seconds{};
+    // Exit code when the process has exited.
+    Optional<std::int32_t> exit_code{};
+    // Approximate token count of the produced output.
+    Optional<std::uint32_t> original_token_count{};
+    // Output preview.
+    std::string output{};
+    // Non-fatal warnings.
+    std::vector<ExecWarning> warnings{};
+};
+
+struct ExecResponseEnvelope {
+    // Daemon-local session identifier when the command is still running.
+    Optional<std::string> daemon_session_id{};
+    // Response fields.
+    ExecOutputResponse output{};
 };
 
 // Request for the output delta since `delivered_offset`.
