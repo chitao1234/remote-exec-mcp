@@ -446,8 +446,9 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
         request_close();
         return false;
     }
-    if (!options_.authenticated_broker_id.empty()
-        && hello.broker_id != options_.authenticated_broker_id) {
+    const std::string authenticated_broker_id =
+        options_.authenticated_broker_id ? options_.authenticated_broker_id() : std::string();
+    if (!authenticated_broker_id.empty() && hello.broker_id != authenticated_broker_id) {
         log_message(LOG_WARN, "mux", "mux hello broker id does not match the TLS principal");
         request_close();
         return false;
@@ -1176,12 +1177,14 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                     result->error_kind = remote_exec::contract::ErrorKind::ResourceExhausted;
                     result->code = "transfer_limit_exceeded";
                     result->message = error;
+                    result->details = Json{{"limit", "broker"}, {"resource", "transcript_bytes"}};
                     result->reset_stream = true;
                     break;
                 }
                 if (!store->append(state->session_id, state->pending_from, bytes, &error)) {
                     if (ownership) {
-                        ownership->subtract_transcript_bytes(owning_broker, delta);
+                        ownership
+                            ->subtract_transcript_bytes(owning_broker, state->session_id, delta);
                     }
                     result->has_error = true;
                     result->error_kind = remote_exec::contract::ErrorKind::Internal;
@@ -1224,7 +1227,24 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 remote_exec::wire::TranscriptTrim trim;
                 if (!parsed.is_discarded()
                     && remote_exec::wire::decode(parsed, &trim, &decode_error)) {
-                    (void)store->trim_to(state->session_id, trim.through_offset, nullptr);
+                    std::uint64_t before_earliest = 0U;
+                    std::uint64_t before_total = 0U;
+                    (
+                        void
+                    )store->offsets(state->session_id, &before_earliest, &before_total, nullptr);
+                    if (store->trim_to(state->session_id, trim.through_offset, nullptr)
+                        && ownership) {
+                        std::uint64_t after_earliest = 0U;
+                        std::uint64_t after_total = 0U;
+                        (
+                            void
+                        )store->offsets(state->session_id, &after_earliest, &after_total, nullptr);
+                        ownership->subtract_transcript_bytes(
+                            owning_broker,
+                            state->session_id,
+                            before_total > after_total ? before_total - after_total : 0U
+                        );
+                    }
                 }
                 continue;
             }
@@ -1283,6 +1303,9 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                     status = "lost";
                 }
                 (void)store->close(state->session_id, status, nullptr);
+                if (ownership) {
+                    ownership->release_transcript(state->session_id);
+                }
                 result->close_stream = true;
                 break;
             }
@@ -1761,17 +1784,29 @@ void MuxSession::dispatch_exec(
             }
             reserved_slot = true;
         }
-    } else if (options_.ownership && options_.ownership->session_registered(write.daemon_session_id)
-               && !options_.ownership->check_session(broker_id_, write.daemon_session_id)) {
-        send_error(
-            stream_id,
-            remote_exec::contract::ErrorKind::PermissionDenied,
-            "unauthorized",
-            "session belongs to another broker",
-            false
-        );
-        streams_.erase(stream_id);
-        return;
+    } else if (options_.ownership) {
+        if (!options_.ownership->session_registered(write.daemon_session_id)) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::NotFound,
+                "unknown_session",
+                "Unknown daemon session",
+                false
+            );
+            streams_.erase(stream_id);
+            return;
+        }
+        if (!options_.ownership->check_session(broker_id_, write.daemon_session_id)) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::PermissionDenied,
+                "unauthorized",
+                "session belongs to another broker",
+                false
+            );
+            streams_.erase(stream_id);
+            return;
+        }
     }
 
     const remote_exec::contract::MessageKind response_kind =

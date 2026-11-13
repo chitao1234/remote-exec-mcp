@@ -46,7 +46,8 @@ pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
         .unwrap();
     }
 
-    write!(output, "\nBroker config snippets:\n").unwrap();
+    writeln!(output, "\nBroker config snippets:").unwrap();
+    writeln!(output, "broker_id = {}", toml_string(&manifest.broker_id)).unwrap();
     for target in manifest.daemons.keys() {
         write!(
             output,
@@ -103,6 +104,7 @@ ca_pem = {ca_pem}
             output,
             r#"target = {target}
 daemon_id = {daemon_id}
+allowed_brokers = [{broker_id}]
 # Set this to the daemon bind address.
 # listen = {listen}
 default_workdir = {default_workdir}
@@ -117,6 +119,7 @@ ca_pem = {ca_pem}
 # Reverse daemon config snippet for `{target}` using the same daemon cert/key:
 # connection_mode = "reverse"
 # [reverse]
+# expected_broker_id = {broker_id}
 # broker_addr = "broker.example.com:9555"
 # transport = "tls"
 # min_idle_connections = 4
@@ -134,6 +137,7 @@ ca_pem = {ca_pem}
 "#,
             target = toml_string(target),
             daemon_id = toml_string(&daemon.daemon_id),
+            broker_id = toml_string(&manifest.broker_id),
             listen = toml_string("0.0.0.0:9443"),
             default_workdir = toml_string("/srv/work"),
             daemon_cert = toml_string(daemon.cert_pem().display()),

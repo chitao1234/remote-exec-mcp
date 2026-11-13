@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -16,6 +17,13 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
+
+#ifdef _WIN32
+namespace {
+HANDLE create_exclusive_file(const std::string& path);
+HANDLE open_lock_file(const std::string& path);
+} // namespace
 #endif
 
 std::string generate_uuid() {
@@ -49,27 +57,23 @@ FileLock::FileLock(const std::string& path)
 #endif
 {
 #ifdef _WIN32
-    const remote_exec_win32::NativeString native =
-        remote_exec_win32::native_from_utf8(path, "config lock");
-    const HANDLE handle = CreateFileW(
-        native.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
+    const HANDLE handle = open_lock_file(path);
     if (handle == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("unable to lock config " + path);
+    }
+    OVERLAPPED overlapped;
+    std::memset(&overlapped, 0, sizeof(overlapped));
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+        CloseHandle(handle);
         throw std::runtime_error("unable to lock config " + path);
     }
     handle_ = handle;
 #else
-    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd_ < 0) {
         throw std::runtime_error("unable to open config lock " + path);
     }
-    if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    if (flock(fd_, LOCK_EX) != 0) {
         ::close(fd_);
         fd_ = -1;
         throw std::runtime_error("unable to lock config " + path);
@@ -89,6 +93,64 @@ FileLock::~FileLock() {
     }
 #endif
 }
+
+#ifdef _WIN32
+namespace {
+
+HANDLE create_exclusive_file(const std::string& path) {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    return CreateFileA(
+        path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+#else
+    const remote_exec_win32::NativeString native =
+        remote_exec_win32::native_from_utf8(path, "state lock");
+    return CreateFileW(
+        native.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+#endif
+}
+
+HANDLE open_lock_file(const std::string& path) {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    return CreateFileA(
+        path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+#else
+    const remote_exec_win32::NativeString native =
+        remote_exec_win32::native_from_utf8(path, "config lock");
+    return CreateFileW(
+        native.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+#endif
+}
+
+} // namespace
+#endif
 
 std::string platform_state_root() {
 #ifdef _WIN32
@@ -138,17 +200,7 @@ StateLock::StateLock(const std::string& state_dir)
     path_utils::make_directory_if_missing(state_dir);
     const std::string path = path_utils::join_path(state_dir, "state.lock");
 #ifdef _WIN32
-    const remote_exec_win32::NativeString native =
-        remote_exec_win32::native_from_utf8(path, "state lock");
-    const HANDLE handle = CreateFileW(
-        native.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
+    const HANDLE handle = create_exclusive_file(path);
     if (handle == INVALID_HANDLE_VALUE) {
         throw std::runtime_error(
             "state directory `" + state_dir + "` is already in use by another process"
@@ -156,7 +208,7 @@ StateLock::StateLock(const std::string& state_dir)
     }
     handle_ = handle;
 #else
-    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd_ < 0) {
         throw std::runtime_error("unable to open state lock " + path);
     }

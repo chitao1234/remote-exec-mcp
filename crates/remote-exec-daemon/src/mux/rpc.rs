@@ -120,16 +120,22 @@ async fn dispatch(
         }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
-            if state.config().allow_exec
-                && ownership
-                    .session_owner(&request.daemon_session_id)
-                    .is_some()
-                && !ownership.check_session(broker_id, &request.daemon_session_id)
-            {
-                return Err(DomainError::new(
-                    RpcErrorCode::Unauthorized,
-                    "session belongs to another broker",
-                ));
+            if state.config().allow_exec {
+                match ownership.session_owner(&request.daemon_session_id) {
+                    None => {
+                        return Err(DomainError::new(
+                            RpcErrorCode::UnknownSession,
+                            "Unknown daemon session",
+                        ));
+                    }
+                    Some(owner) if owner != broker_id => {
+                        return Err(DomainError::new(
+                            RpcErrorCode::Unauthorized,
+                            "session belongs to another broker",
+                        ));
+                    }
+                    Some(_) => {}
+                }
             }
             let session_id = request.daemon_session_id.clone();
             let response = remote_exec_host::exec::exec_write_local(state.clone(), request).await?;

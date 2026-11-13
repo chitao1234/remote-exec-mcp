@@ -54,12 +54,14 @@ void MuxConnection::start(const std::string& initial_input) {
         return;
     }
 
+    std::weak_ptr<MuxConnection> weak = shared_from_this();
     MuxSession::Options options = session_options_;
     options.loop = loop_;
     options.connection_id = id_;
-    options.authenticated_broker_id = stream_ ? stream_->authenticated_broker_id() : std::string();
-
-    std::weak_ptr<MuxConnection> weak = shared_from_this();
+    options.authenticated_broker_id = [weak]() {
+        std::shared_ptr<MuxConnection> self = weak.lock();
+        return self && self->stream_ ? self->stream_->authenticated_broker_id() : std::string();
+    };
     options.send =
         [weak](std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish) {
             std::shared_ptr<MuxConnection> self = weak.lock();

@@ -217,7 +217,7 @@ impl BrokerState {
                 name: name.clone(),
                 healthy: status.healthy,
                 health_status: status.health_status,
-                identity_verified: handle.identity_verified(),
+                identity_verified: handle.identity_verified() && status.daemon_info.is_some(),
                 daemon_info: status.daemon_info,
             });
         }
@@ -588,6 +588,31 @@ impl BrokerState {
         Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
     }
 
+    async fn resolve_session_target(&self, record: &SessionRecord) -> anyhow::Result<String> {
+        let name = self
+            .target_for_daemon_id(&record.daemon_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "session `{}` is bound to daemon `{}`, which is not configured",
+                    record.session_id, record.daemon_id
+                )
+            })?;
+        let (daemon_id, daemon_instance_id) = self.target_daemon_identity(&name).await?;
+        if daemon_id != record.daemon_id {
+            anyhow::bail!(
+                "session `{}` daemon binding changed from `{}` to `{daemon_id}`",
+                record.session_id,
+                record.daemon_id
+            );
+        }
+        if daemon_instance_id != record.daemon_instance_id {
+            self.remove_exec_session(&record.session_id).await?;
+            anyhow::bail!(unknown_process_id_message(&record.session_id));
+        }
+        Ok(name)
+    }
+
     pub(crate) async fn transcript_endpoint_for(&self) -> anyhow::Result<TranscriptEndpoint> {
         match &self.local_endpoint {
             LocalEndpoint::Relay(_) => {
@@ -620,7 +645,14 @@ impl BrokerState {
                 session_command,
             )
             .await?;
-        let transcript = self.view_transcript_for(&record).await?;
+        let transcript = match self.view_transcript_for(&record).await {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                tracing::warn!(%error, target, "failed to resolve exec transcript endpoint");
+                let _ = self.remove_exec_session(&record.session_id).await;
+                return Err(error);
+            }
+        };
         let view = match transcripts
             .open_view(
                 &record.session_id,
@@ -692,8 +724,21 @@ impl BrokerState {
                 return None;
             }
         };
+        let target_name = match self.resolve_session_target(&record).await {
+            Ok(name) => name,
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %public_session_id,
+                    target = %record.target,
+                    %error,
+                    "failed to resolve session daemon binding"
+                );
+                transcripts.remove(public_session_id).await;
+                return None;
+            }
+        };
         let stream = match self
-            .attach_exec(&record.target, &record.daemon_session_id, view.received())
+            .attach_exec(&target_name, &record.daemon_session_id, view.received())
             .await
         {
             Ok(Some(stream)) => stream,
@@ -712,7 +757,7 @@ impl BrokerState {
                 return None;
             }
         };
-        let backend = match self.verified_target(&record.target).await {
+        let backend = match self.verified_target(&target_name).await {
             Ok(target) => target.backend(),
             Err(error) => {
                 transcripts.remove(public_session_id).await;
@@ -787,25 +832,27 @@ impl BrokerState {
             .get(public_session_id)
             .await
             .with_context(|| unknown_process_id_message(public_session_id))?;
-        crate::request_context::set_current_target(record.target.as_str());
+        let target_name = self.resolve_session_target(&record).await?;
+        crate::request_context::set_current_target(target_name.as_str());
 
-        if let Some(target) = requested_target {
+        if let Some(requested_target) = requested_target {
+            let (requested_daemon_id, _) = self.target_daemon_identity(requested_target).await?;
             anyhow::ensure!(
-                target == record.target,
-                "session does not belong to target `{target}`"
+                requested_daemon_id == record.daemon_id,
+                "session does not belong to target `{requested_target}`"
             );
         }
 
-        let target = self.verified_target(&record.target).await?;
+        let target = self.verified_target(&target_name).await?;
         let info = target
-            .cached_daemon_info_after_verification(&record.target)
+            .cached_daemon_info_after_verification(&target_name)
             .await?;
         if !info.capabilities.supports_exec {
             return Err(Error::new(
                 RpcErrorCode::ExecDisabled,
                 format!(
                     "target `{}` does not support command execution",
-                    record.target
+                    target_name
                 ),
             )
             .into());
@@ -831,11 +878,11 @@ impl BrokerState {
                     err.error_kind(),
                     ErrorKind::Unavailable | ErrorKind::Timeout
                 ) {
-                    self.trigger_remote_target_health_recheck(&record.target);
+                    self.trigger_remote_target_health_recheck(&target_name);
                 }
                 if let Ok(info) = target.target_info().await {
                     if info.daemon_instance_id != record.daemon_instance_id {
-                        target.invalidate_cached_daemon_info(&record.target).await;
+                        target.invalidate_cached_daemon_info(&target_name).await;
                         let _ = self.remove_exec_session(&record.session_id).await;
                         return Err(anyhow::anyhow!(unknown_process_id_message(
                             &record.session_id

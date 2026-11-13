@@ -822,7 +822,9 @@ async fn connect_transport(config: &TargetConfig) -> anyhow::Result<BoxedIo> {
             }
             #[cfg(not(feature = "broker-tls"))]
             {
-                anyhow::bail!(crate::broker_tls::BROKER_TLS_FEATURE_REQUIRED_MESSAGE);
+                anyhow::bail!(
+                    "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
+                );
             }
         }
     }

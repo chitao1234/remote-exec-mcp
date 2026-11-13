@@ -15,7 +15,6 @@ winpty = ["remote-exec-host/winpty"]
 [dependencies]
 anyhow = { workspace = true }
 fs2 = { workspace = true }
-toml_edit = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 remote-exec-host = { path = "../remote-exec-host", default-features = false }

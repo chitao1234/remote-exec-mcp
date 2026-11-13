@@ -87,10 +87,7 @@ pub fn build_manifest(
         ca,
         broker,
         broker_common_name: spec.broker_common_name.clone(),
-        broker_id: spec
-            .broker_id
-            .clone()
-            .unwrap_or_else(|| spec.broker_common_name.clone()),
+        broker_id: spec.broker_id.clone().unwrap_or_default(),
         daemons: daemon_entries,
         reverse_broker,
         reverse_daemons,

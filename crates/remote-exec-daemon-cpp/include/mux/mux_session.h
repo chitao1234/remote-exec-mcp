@@ -44,7 +44,7 @@ public:
         ExecService* exec;
         std::shared_ptr<MuxOwnership> ownership;
         std::vector<std::string> allowed_brokers;
-        std::string authenticated_broker_id;
+        std::function<std::string()> authenticated_broker_id;
         std::shared_ptr<TranscriptStore> transcript_store;
         BlockingPool* pool;
         EventLoop* loop;

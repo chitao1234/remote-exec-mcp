@@ -50,26 +50,16 @@ pub fn certificate_principals(cert_der: &[u8]) -> anyhow::Result<Vec<Principal>>
     let (_, certificate) = x509_parser::parse_x509_certificate(cert_der)
         .map_err(|error| anyhow::anyhow!("parsing certificate: {error}"))?;
     let mut principals = Vec::new();
-    let sans = certificate
-        .tbs_certificate
-        .extensions()
-        .iter()
-        .find_map(|extension| {
-            if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(sans) =
-                extension.parsed_extension()
-            {
-                Some(sans)
-            } else {
-                None
-            }
-        });
-    let Some(sans) = sans else {
-        return Ok(principals);
-    };
-    for name in sans.general_names.iter() {
-        if let GeneralName::URI(uri) = name {
-            if let Some(principal) = Principal::from_uri(uri) {
-                principals.push(principal);
+    for extension in certificate.tbs_certificate.extensions().iter() {
+        if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(sans) =
+            extension.parsed_extension()
+        {
+            for name in sans.general_names.iter() {
+                if let GeneralName::URI(uri) = name {
+                    if let Some(principal) = Principal::from_uri(uri) {
+                        principals.push(principal);
+                    }
+                }
             }
         }
     }

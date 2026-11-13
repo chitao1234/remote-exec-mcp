@@ -132,19 +132,14 @@ pub(crate) async fn serve(
                     .saturating_add(payload.len() as u64)
                     .saturating_sub(existing_total);
                 if let Err(error) = ownership.add_transcript_bytes(&broker_id, &session_id, delta) {
-                    reject(
-                        &mut stream,
-                        RpcErrorCode::TransferLimitExceeded,
-                        &error.message,
-                    )
-                    .await;
+                    let _ = write_error(&mut stream, &error).await;
                     break;
                 }
                 if let Err(error) = store
                     .append(&session_id, header.from_offset, &payload)
                     .await
                 {
-                    ownership.subtract_transcript_bytes(&broker_id, delta);
+                    ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
                     reject(
                         &mut stream,
                         RpcErrorCode::Internal,
@@ -180,8 +175,21 @@ pub(crate) async fn serve(
             }
             MessageKind::TranscriptTrim => {
                 if let Ok(trim) = serde_json::from_slice::<TranscriptTrim>(&body) {
+                    let before = store
+                        .offsets(&session_id)
+                        .await
+                        .ok()
+                        .map(|(_, total)| total);
                     if let Err(error) = store.trim_to(&session_id, trim.through_offset).await {
                         tracing::debug!(%error, "transcript trim failed");
+                    } else if let Some(before) = before {
+                        if let Ok((_, after)) = store.offsets(&session_id).await {
+                            ownership.subtract_transcript_bytes(
+                                &broker_id,
+                                &session_id,
+                                before.saturating_sub(after),
+                            );
+                        }
                     }
                 }
             }
@@ -249,6 +257,7 @@ pub(crate) async fn serve(
                     if let Err(error) = store.close(&session_id, status).await {
                         tracing::debug!(%error, "transcript close failed");
                     }
+                    ownership.release_transcript(&session_id);
                 }
                 break;
             }

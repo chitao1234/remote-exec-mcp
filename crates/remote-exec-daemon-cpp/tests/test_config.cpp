@@ -1,5 +1,6 @@
 #include "test_assert.h"
 #include <cstdio>
+#include <fstream>
 #include <string>
 
 #include "core/config.h"
@@ -442,7 +443,8 @@ int main() {
 
     const fs::path empty_daemon_id_path = root / "empty-daemon-id.ini";
     write_text(empty_daemon_id_path, minimal_config_text(default_workdir) + "daemon_id =\n");
-    TEST_ASSERT(config_rejected(empty_daemon_id_path));
+    const DaemonConfig generated_empty_id = load_config(empty_daemon_id_path.string());
+    TEST_ASSERT(!generated_empty_id.daemon_id.empty());
 
     const fs::path invalid_port_path = root / "invalid-port.ini";
     write_text(
@@ -500,11 +502,18 @@ int main() {
 
     {
         const fs::path generated_path = root / "generated-id.ini";
-        write_text(generated_path, minimal_config_text(default_workdir));
+        write_text(generated_path, "# leading comment\n" + minimal_config_text(default_workdir));
         const DaemonConfig first = load_config(generated_path.string());
         TEST_ASSERT(!first.daemon_id.empty());
         const DaemonConfig second = load_config(generated_path.string());
         TEST_ASSERT(second.daemon_id == first.daemon_id);
+        std::ifstream generated_input(generated_path.string().c_str(), std::ios::binary);
+        const std::string generated_text(
+            (std::istreambuf_iterator<char>(generated_input)),
+            std::istreambuf_iterator<char>()
+        );
+        TEST_ASSERT(generated_text.find("# leading comment") != std::string::npos);
+        TEST_ASSERT(generated_text.find("daemon_id = ") != std::string::npos);
         TEST_ASSERT(daemon_state_dir(first).find(first.daemon_id) != std::string::npos);
 
         const fs::path explicit_path = root / "explicit-id.ini";

@@ -182,7 +182,7 @@ async fn insert_local_target(
             TargetBackend::local(client),
             Some(local::TARGET_NAME.to_string()),
             Some(info.daemon_id.clone()),
-            true,
+            false,
             &info,
         ),
     );
@@ -747,6 +747,7 @@ mod tests {
                 skip_server_name_verification: false,
                 pinned_server_cert_pem: None,
                 expected_daemon_name: None,
+                expected_daemon_id: None,
             },
         );
 

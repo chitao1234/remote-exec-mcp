@@ -244,12 +244,15 @@ impl DaemonConfig {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.state_dir.clone().unwrap_or_else(|| {
-            let root = remote_exec_host::config::state_root()
-                .unwrap_or_else(|| PathBuf::from(".remote-exec-state"));
-            root.join("daemon")
-                .join(self.daemon_id.as_deref().unwrap_or("uninitialized"))
-        })
+        self.state_dir
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                let root = remote_exec_host::config::state_root()
+                    .unwrap_or_else(|| PathBuf::from(".remote-exec-state"));
+                root.join("daemon")
+                    .join(self.daemon_id.as_deref().unwrap_or("uninitialized"))
+            })
     }
 
     pub fn normalize_paths(&mut self) {
@@ -374,14 +377,10 @@ impl DaemonConfig {
                 .is_none_or(str::is_empty)
             {
                 let daemon_id = uuid::Uuid::new_v4().to_string();
-                let mut document = current
-                    .parse::<toml_edit::DocumentMut>()
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                document["daemon_id"] = toml_edit::value(daemon_id.clone());
-                remote_exec_host::state_lock::write_atomic(&path, document.to_string().as_bytes())
-                    .with_context(|| {
-                        format!("writing generated daemon_id to {}", path.display())
-                    })?;
+                let updated = set_top_level_string(&current, "daemon_id", &daemon_id);
+                std::fs::write(&path, updated.as_bytes()).with_context(|| {
+                    format!("writing generated daemon_id to {}", path.display())
+                })?;
                 config.daemon_id = Some(daemon_id);
             } else {
                 config.daemon_id = current_config.daemon_id;
@@ -393,6 +392,44 @@ impl DaemonConfig {
     pub fn source_path(&self) -> Option<&std::path::Path> {
         self.source_path.as_deref()
     }
+}
+
+fn set_top_level_string(text: &str, key: &str, value: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let replacement = format!("{key} = \"{value}\"");
+    let mut output = String::with_capacity(text.len() + replacement.len() + 2);
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if !replaced
+            && trimmed.starts_with(key)
+            && trimmed[key.len()..].trim_start().starts_with('=')
+        {
+            let indent = &line[..line.len() - trimmed.len()];
+            output.push_str(indent);
+            output.push_str(&replacement);
+            output.push_str(newline);
+            replaced = true;
+        } else {
+            output.push_str(line);
+        }
+    }
+    if !replaced {
+        let mut offset = 0;
+        let mut insert_at = output.len();
+        for line in output.split_inclusive('\n') {
+            if line.trim_start().starts_with('[') {
+                insert_at = offset;
+                break;
+            }
+            offset += line.len();
+        }
+        if insert_at == output.len() && !output.ends_with('\n') {
+            output.push_str(newline);
+        }
+        output.insert_str(insert_at, &format!("{replacement}{newline}"));
+    }
+    output
 }
 
 struct ConfigIdentityLock {

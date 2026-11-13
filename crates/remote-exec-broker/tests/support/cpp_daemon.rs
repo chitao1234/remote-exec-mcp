@@ -47,7 +47,15 @@ impl CppDaemonBrokerFixture {
         extra_daemon_config: &str,
         extra_broker_config: &str,
     ) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, true, None).await
+        Self::spawn_with_transport(
+            extra_daemon_config,
+            extra_broker_config,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -66,19 +74,65 @@ impl CppDaemonBrokerFixture {
             daemon_cert: cert_dir.join("server.pem"),
             daemon_key: cert_dir.join("server.key"),
         };
-        Self::spawn_with_transport(extra_daemon_config, "", true, Some((None, certs))).await
+        Self::spawn_with_transport(
+            extra_daemon_config,
+            "",
+            true,
+            Some((None, certs)),
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_tls_with_principals(broker_id: &str, daemon_id: &str) -> Option<Self> {
+        Self::spawn_tls_with_principals_and_allowlist(broker_id, broker_id, daemon_id, broker_id)
+            .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_tls_with_principals_and_allowlist(
+        broker_id: &str,
+        certificate_broker_id: &str,
+        daemon_id: &str,
+        allowed_brokers: &str,
+    ) -> Option<Self> {
+        let cert_dir = tempfile::tempdir().ok()?;
+        let spec = remote_exec_pki::DevInitSpec {
+            broker_id: Some(certificate_broker_id.to_string()),
+            ca_common_name: "remote-exec-ca".to_string(),
+            broker_common_name: "remote-exec-broker".to_string(),
+            daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
+                daemon_id: Some(daemon_id.to_string()),
+                ..remote_exec_pki::DaemonCertSpec::localhost(CPP_TARGET)
+            }],
+        };
+        let certs =
+            remote_exec_test_support::certs::write_test_certs_for_spec(cert_dir.path(), &spec);
+        let daemon_extra =
+            format!("daemon_id = {daemon_id}\nallowed_brokers = {allowed_brokers}\n");
+        Self::spawn_with_transport(
+            &daemon_extra,
+            "",
+            true,
+            Some((Some(cert_dir), certs)),
+            Some(daemon_id),
+            Some(broker_id),
+        )
+        .await
     }
 
     pub async fn spawn_mux() -> Option<Self> {
-        Self::spawn_with_transport("", "", true, None).await
+        Self::spawn_with_transport("", "", true, None, None, None).await
     }
 
     pub async fn spawn_mux_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, "", true, None).await
+        Self::spawn_with_transport(extra_daemon_config, "", true, None, None, None).await
     }
 
     pub async fn spawn_mux_with_broker_config(extra_broker_config: &str) -> Option<Self> {
-        Self::spawn_with_transport("", extra_broker_config, true, None).await
+        Self::spawn_with_transport("", extra_broker_config, true, None, None, None).await
     }
 
     async fn spawn_with_transport(
@@ -87,6 +141,8 @@ impl CppDaemonBrokerFixture {
         mux: bool,
         #[cfg(feature = "broker-tls")] tls: Option<(Option<TempDir>, TestCerts)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
+        expected_daemon_id: Option<&str>,
+        broker_id: Option<&str>,
     ) -> Option<Self> {
         let daemon_binary = match cpp_daemon_binary() {
             Some(path) => path,
@@ -159,12 +215,15 @@ impl CppDaemonBrokerFixture {
         #[cfg(feature = "broker-tls")]
         let broker_target = if let Some(certs) = certs.as_ref() {
             format!(
-                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\nmux = {}\nexpected_daemon_name = \"{CPP_TARGET}\"",
+                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\nmux = {}\n{}",
                 daemon_addr.port(),
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_key.display().to_string()),
                 mux,
+                expected_daemon_id
+                    .map(|id| format!("expected_daemon_id = \"{id}\""))
+                    .unwrap_or_else(|| format!("expected_daemon_name = \"{CPP_TARGET}\"")),
             )
         } else {
             format!(
@@ -179,7 +238,7 @@ impl CppDaemonBrokerFixture {
         std::fs::write(
             &broker_config,
             format!(
-                r#"state_dir = {state_dir}
+                r#"{broker_id_line}state_dir = {state_dir}
 [targets.{target}]
 {broker_target}
 
@@ -196,6 +255,9 @@ pty = "none"
                 state_dir = super::test_helpers::toml_string(
                     &tempdir.path().join("broker-state").display().to_string()
                 ),
+                broker_id_line = broker_id
+                    .map(|id| format!("broker_id = \"{id}\"\n"))
+                    .unwrap_or_default(),
                 extra_broker_config = extra_broker_config,
             ),
         )

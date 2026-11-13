@@ -78,31 +78,42 @@ void configure_context_identity(
 
 std::vector<std::string> certificate_principals(X509* certificate, const std::string& prefix) {
     std::vector<std::string> principals;
-    GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
-        X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)
-    );
-    if (names == nullptr) {
-        return principals;
-    }
-    const int count = sk_GENERAL_NAME_num(names);
-    for (int i = 0; i < count; ++i) {
-        GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
-        if (name == nullptr || name->type != GEN_URI) {
+    const int extension_count = X509_get_ext_count(certificate);
+    for (int extension_index = 0; extension_index < extension_count; ++extension_index) {
+        X509_EXTENSION* extension = X509_get_ext(certificate, extension_index);
+        if (extension == nullptr
+            || OBJ_obj2nid(X509_EXTENSION_get_object(extension)) != NID_subject_alt_name) {
             continue;
         }
-        const ASN1_IA5STRING* uri = name->d.uniformResourceIdentifier;
-        if (uri == nullptr) {
+        GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(X509V3_EXT_d2i(extension));
+        if (names == nullptr) {
             continue;
         }
-        const std::string value(
-            reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)),
-            static_cast<std::size_t>(ASN1_STRING_length(uri))
-        );
-        if (value.compare(0, prefix.size(), prefix) == 0) {
-            principals.push_back(value.substr(prefix.size()));
+        const int count = sk_GENERAL_NAME_num(names);
+        for (int i = 0; i < count; ++i) {
+            GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
+            if (name == nullptr || name->type != GEN_URI) {
+                continue;
+            }
+            const ASN1_IA5STRING* uri = name->d.uniformResourceIdentifier;
+            if (uri == nullptr) {
+                continue;
+            }
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+            const unsigned char* data = ASN1_STRING_data(const_cast<ASN1_IA5STRING*>(uri));
+#else
+            const unsigned char* data = ASN1_STRING_get0_data(uri);
+#endif
+            const std::string value(
+                reinterpret_cast<const char*>(data),
+                static_cast<std::size_t>(ASN1_STRING_length(uri))
+            );
+            if (value.compare(0, prefix.size(), prefix) == 0) {
+                principals.push_back(value.substr(prefix.size()));
+            }
         }
+        GENERAL_NAMES_free(names);
     }
-    GENERAL_NAMES_free(names);
     return principals;
 }
 

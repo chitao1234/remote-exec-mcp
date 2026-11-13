@@ -38,7 +38,12 @@ public:
         std::uint64_t delta,
         std::string* error
     );
-    void subtract_transcript_bytes(const std::string& broker_id, std::uint64_t delta);
+    void subtract_transcript_bytes(
+        const std::string& broker_id,
+        const std::string& public_session_id,
+        std::uint64_t delta
+    );
+    void release_transcript(const std::string& public_session_id);
 
     MuxOwnership(const MuxOwnership&) = delete;
     MuxOwnership& operator=(const MuxOwnership&) = delete;
@@ -53,4 +58,5 @@ private:
     std::map<std::string, unsigned long> session_counts_;
     std::map<std::string, unsigned long> forward_counts_;
     std::map<std::string, std::uint64_t> transcript_bytes_;
+    std::map<std::string, std::uint64_t> session_transcript_bytes_;
 };

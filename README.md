@@ -133,8 +133,9 @@ Important invariants:
   recovery state is reported through broker-owned `forward_ports list` fields.
 
 Live exec sessions and live port forwards are in-memory runtime state. Broker
-restart drops public `session_id` and `forward_id` mappings. Daemon restart
-drops daemon-local command sessions and forwarded sockets.
+restart reloads durable public `session_id` mappings from `state_dir`; forward
+runtime is not persisted. Daemon restart drops daemon-local command sessions and
+forwarded sockets.
 
 ## Configuration
 
@@ -253,8 +254,9 @@ cargo run -p remote-exec-admin -- certs dev-init \
 ```
 
 `dev-init` writes `ca.pem`, `ca.key`, `broker.pem`, `broker.key`,
-`daemons/<target>.pem`, `daemons/<target>.key`, reverse-mode certificates under
-`reverse/`, and `certs-manifest.json`.
+`daemons/<target>.pem`, `daemons/<target>.key`, and `certs-manifest.json`.
+The same daemon certificate/key is used for reverse mode; no separate
+`reverse/` directory is written.
 
 Certificate notes:
 
@@ -273,10 +275,12 @@ Certificate notes:
   certificate principal and `Welcome.daemon_id` must match and
   `list_targets` reports `identity_verified = true`. Without it, or under
   plaintext, the id is an assertion and `identity_verified = false`.
-- Daemon `allowed_brokers` absent allows any broker; an explicitly empty list is
-  a configuration error; a non-empty list requires the certificate principal to
-  match and binds it to `Hello.broker_id`. Certificates must carry exactly one
-  principal URI SAN of the expected role.
+- Daemon `allowed_brokers` absent allows any broker and reports the connection
+  as unverified; an explicitly empty list is a configuration error; a non-empty
+  list requires the certificate principal to match and binds it to
+  `Hello.broker_id`. Under plaintext the list only checks the self-asserted
+  `Hello.broker_id`. Certificates must carry exactly one principal URI SAN of
+  the expected role.
 - `skip_server_name_verification = true` still validates CA, key usage, and
   expiry, but skips URL host to certificate SAN matching.
 - `pinned_server_cert_pem` and `tls.pinned_client_cert_pem` add exact leaf

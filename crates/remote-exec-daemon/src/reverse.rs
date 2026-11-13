@@ -100,8 +100,13 @@ async fn run_mux_lane(
 ) -> anyhow::Result<()> {
     let stream = TcpStream::connect(&reverse.broker_addr).await?;
     stream.set_nodelay(true)?;
-    let mut io =
-        connect_transport(stream, reverse, daemon_config.expected_broker_id.as_deref()).await?;
+    let (mut io, authenticated_broker_id) = connect_transport(
+        stream,
+        reverse,
+        daemon_config.expected_broker_id.as_deref(),
+        daemon_config.allowed_brokers.as_deref(),
+    )
+    .await?;
     register_lane(&mut io, &daemon_config, state.daemon_instance_id(), reverse).await?;
     tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
     let io: remote_exec_mux::BoxedIo = Box::new(io);
@@ -112,7 +117,7 @@ async fn run_mux_lane(
         cancel.clone(),
         daemon_config.daemon_id.clone(),
         daemon_config.request_timeout(),
-        daemon_config.expected_broker_id.clone(),
+        authenticated_broker_id,
     )
     .await;
     Ok(())
@@ -170,10 +175,13 @@ async fn connect_transport(
     stream: TcpStream,
     reverse: &ReverseConnectionConfig,
     expected_broker_id: Option<&str>,
-) -> anyhow::Result<BoxIo> {
+    allowed_brokers: Option<&[String]>,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
     match reverse.transport {
-        DaemonTransport::Http => Ok(Box::new(stream)),
-        DaemonTransport::Tls => connect_tls(stream, reverse, expected_broker_id).await,
+        DaemonTransport::Http => Ok((Box::new(stream), None)),
+        DaemonTransport::Tls => {
+            connect_tls(stream, reverse, expected_broker_id, allowed_brokers).await
+        }
     }
 }
 
@@ -182,7 +190,8 @@ async fn connect_tls(
     stream: TcpStream,
     reverse: &ReverseConnectionConfig,
     expected_broker_id: Option<&str>,
-) -> anyhow::Result<BoxIo> {
+    allowed_brokers: Option<&[String]>,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
     use rustls::RootCertStore;
     use rustls::pki_types::ServerName;
 
@@ -204,8 +213,14 @@ async fn connect_tls(
     for cert in rustls_pemfile::certs(&mut ca_reader) {
         roots.add(cert?)?;
     }
-    let builder = if let Some(expected_broker_id) = expected_broker_id {
-        let verifier = ExpectedBrokerPrincipalVerifier::new(roots, expected_broker_id.to_string())?;
+    let require_principal =
+        expected_broker_id.is_some() || allowed_brokers.is_some_and(|allowed| !allowed.is_empty());
+    let builder = if require_principal {
+        let verifier = ExpectedBrokerPrincipalVerifier::new(
+            roots,
+            expected_broker_id.map(str::to_string),
+            allowed_brokers.unwrap_or(&[]).to_vec(),
+        )?;
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
@@ -217,20 +232,41 @@ async fn connect_tls(
     };
     let server_name = ServerName::try_from(tls.server_name.clone())?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(builder));
-    Ok(Box::new(connector.connect(server_name, stream).await?))
+    let stream = connector.connect(server_name, stream).await?;
+    let authenticated_broker_id = if require_principal {
+        let certificate = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .ok_or_else(|| anyhow::anyhow!("reverse TLS server did not present a certificate"))?;
+        Some(remote_exec_pki::required_principal_id(
+            certificate.as_ref(),
+            remote_exec_pki::Principal::Broker(String::new()),
+            "reverse server",
+        )?)
+    } else {
+        None
+    };
+    Ok((Box::new(stream), authenticated_broker_id))
 }
 
 #[cfg(feature = "tls")]
 #[derive(Debug)]
 struct ExpectedBrokerPrincipalVerifier {
     inner: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
-    expected_broker_id: String,
+    expected_broker_id: Option<String>,
+    allowed_broker_ids: Vec<String>,
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 #[cfg(feature = "tls")]
 impl ExpectedBrokerPrincipalVerifier {
-    fn new(roots: rustls::RootCertStore, expected_broker_id: String) -> anyhow::Result<Self> {
+    fn new(
+        roots: rustls::RootCertStore,
+        expected_broker_id: Option<String>,
+        allowed_broker_ids: Vec<String>,
+    ) -> anyhow::Result<Self> {
         let inner =
             rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots)).build()?;
         let algorithms = rustls::crypto::CryptoProvider::get_default()
@@ -239,6 +275,7 @@ impl ExpectedBrokerPrincipalVerifier {
         Ok(Self {
             inner,
             expected_broker_id,
+            allowed_broker_ids,
             algorithms,
         })
     }
@@ -267,11 +304,22 @@ impl rustls::client::danger::ServerCertVerifier for ExpectedBrokerPrincipalVerif
             "server",
         )
         .map_err(|error| rustls::Error::General(error.to_string()))?;
-        if actual != self.expected_broker_id {
-            return Err(rustls::Error::General(format!(
-                "server broker principal `{actual}` does not match expected `{}`",
-                self.expected_broker_id
-            )));
+        if let Some(expected) = &self.expected_broker_id {
+            if actual != *expected {
+                return Err(rustls::Error::General(format!(
+                    "server broker principal `{actual}` does not match expected `{expected}`"
+                )));
+            }
+        }
+        if !self.allowed_broker_ids.is_empty()
+            && !self
+                .allowed_broker_ids
+                .iter()
+                .any(|allowed| allowed == &actual)
+        {
+            return Err(rustls::Error::General(
+                "server broker principal is not allowlisted".to_string(),
+            ));
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -304,6 +352,7 @@ async fn connect_tls(
     _: TcpStream,
     _: &ReverseConnectionConfig,
     _: Option<&str>,
-) -> anyhow::Result<BoxIo> {
+    _: Option<&[String]>,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
     anyhow::bail!("TLS reverse transport requires the remote-exec-daemon `tls` feature")
 }

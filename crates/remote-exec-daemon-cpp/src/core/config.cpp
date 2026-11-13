@@ -590,20 +590,38 @@ std::string daemon_id_from_text(const std::string& text) {
     return std::string();
 }
 
-void write_text_atomic(const std::string& path, const std::string& text) {
-    const std::string temp = path + ".tmp";
-    {
-        std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
-        if (!output) {
-            throw std::runtime_error("unable to write config temp file " + temp);
-        }
-        output.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!output) {
-            throw std::runtime_error("unable to write config temp file " + temp);
+std::string read_text(const std::string& path) {
+    FILE* file = path_utils::open_file(path, "rb");
+    if (file == nullptr) {
+        throw std::runtime_error("unable to read config " + path);
+    }
+    std::string text;
+    char buffer[4096];
+    for (;;) {
+        const std::size_t read = std::fread(buffer, 1U, sizeof(buffer), file);
+        text.append(buffer, read);
+        if (read < sizeof(buffer)) {
+            break;
         }
     }
-    if (!path_utils::rename_path(temp, path)) {
-        throw std::runtime_error("unable to replace config " + path);
+    const bool failed = std::ferror(file) != 0;
+    std::fclose(file);
+    if (failed) {
+        throw std::runtime_error("unable to read config " + path);
+    }
+    return text;
+}
+
+void write_text(const std::string& path, const std::string& text) {
+    FILE* file = path_utils::open_file(path, "wb");
+    if (file == nullptr) {
+        throw std::runtime_error("unable to write config " + path);
+    }
+    const std::size_t written = std::fwrite(text.data(), 1U, text.size(), file);
+    const bool failed = written != text.size() || std::ferror(file) != 0;
+    std::fclose(file);
+    if (failed) {
+        throw std::runtime_error("unable to write config " + path);
     }
 }
 
@@ -631,11 +649,7 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
         return;
     }
     FileLock lock(path + ".identity.lock");
-    std::ifstream input(path.c_str(), std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("unable to read config " + path);
-    }
-    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::string text = read_text(path);
     const std::string existing = daemon_id_from_text(text);
     if (!existing.empty()) {
         config->daemon_id = existing;
@@ -667,7 +681,7 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
     if (!replaced) {
         updated = "daemon_id = " + daemon_id + "\n" + updated;
     }
-    write_text_atomic(path, updated);
+    write_text(path, updated);
     config->daemon_id = daemon_id;
 }
 
@@ -685,9 +699,6 @@ DaemonConfig load_config(const std::string& path) {
         connection_mode_str == "reverse" ? ConnectionMode::Reverse : ConnectionMode::Listen;
     config.target = read_required_string(values, "target");
     config.daemon_id = read_optional_string(values, "daemon_id", "");
-    if (values.find("daemon_id") != values.end() && config.daemon_id.empty()) {
-        throw std::runtime_error("daemon_id must not be empty");
-    }
     ensure_daemon_id(path, &config);
     config.state_dir = read_optional_string(values, "state_dir", "");
     config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");

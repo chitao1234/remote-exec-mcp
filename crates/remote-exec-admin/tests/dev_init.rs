@@ -65,6 +65,8 @@ fn dev_init_writes_expected_files_and_config_snippets() {
     assert!(stdout.contains("client_cert_pem"));
     assert!(stdout.contains("expected_daemon_id = \""));
     assert!(stdout.contains("\ndaemon_id = \""));
+    assert!(stdout.contains("broker_id = \""));
+    assert!(stdout.contains("allowed_brokers = [\""));
     assert!(stdout.contains("cert_pem"));
     assert!(stdout.contains("builder-a.example.com"));
     assert!(stdout.contains("# base_url = \"https://builder-a.example.com:9443\""));

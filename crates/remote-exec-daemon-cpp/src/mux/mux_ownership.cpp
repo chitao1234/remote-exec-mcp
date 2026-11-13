@@ -145,18 +145,53 @@ bool MuxOwnership::add_transcript_bytes(
         return false;
     }
     current += delta;
+    session_transcript_bytes_[public_session_id] += delta;
     if (transcript_owners_.find(public_session_id) == transcript_owners_.end()) {
         transcript_owners_[public_session_id] = broker_id;
     }
     return true;
 }
 
-void MuxOwnership::subtract_transcript_bytes(const std::string& broker_id, std::uint64_t delta) {
+void MuxOwnership::subtract_transcript_bytes(
+    const std::string& broker_id,
+    const std::string& public_session_id,
+    std::uint64_t delta
+) {
     BasicLockGuard lock(mutex_);
     const std::map<std::string, std::uint64_t>::iterator current =
         transcript_bytes_.find(broker_id);
-    if (current == transcript_bytes_.end()) {
+    if (current != transcript_bytes_.end()) {
+        current->second = current->second > delta ? current->second - delta : 0U;
+    }
+    const std::map<std::string, std::uint64_t>::iterator session =
+        session_transcript_bytes_.find(public_session_id);
+    if (session != session_transcript_bytes_.end()) {
+        session->second = session->second > delta ? session->second - delta : 0U;
+    }
+}
+
+void MuxOwnership::release_transcript(const std::string& public_session_id) {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, std::string>::iterator owner =
+        transcript_owners_.find(public_session_id);
+    if (owner == transcript_owners_.end()) {
         return;
     }
-    current->second = current->second > delta ? current->second - delta : 0U;
+    const std::string broker_id = owner->second;
+    transcript_owners_.erase(owner);
+    const std::map<std::string, std::uint64_t>::iterator session =
+        session_transcript_bytes_.find(public_session_id);
+    if (session == session_transcript_bytes_.end()) {
+        return;
+    }
+    const std::uint64_t bytes = session->second;
+    session_transcript_bytes_.erase(session);
+    const std::map<std::string, std::uint64_t>::iterator current =
+        transcript_bytes_.find(broker_id);
+    if (current != transcript_bytes_.end()) {
+        current->second = current->second > bytes ? current->second - bytes : 0U;
+        if (current->second == 0U) {
+            transcript_bytes_.erase(current);
+        }
+    }
 }

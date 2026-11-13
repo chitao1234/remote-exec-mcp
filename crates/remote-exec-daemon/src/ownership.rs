@@ -30,6 +30,7 @@ struct Inner {
     session_counts: HashMap<String, usize>,
     forward_counts: HashMap<String, usize>,
     transcript_bytes: HashMap<String, u64>,
+    session_transcript_bytes: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +211,11 @@ impl Ownership {
         inner
             .transcript_bytes
             .insert(broker_id.to_string(), current.saturating_add(delta));
+        let session_bytes = inner
+            .session_transcript_bytes
+            .entry(public_session_id.to_string())
+            .or_insert(0);
+        *session_bytes = session_bytes.saturating_add(delta);
         // Keep the session association for cleanup of long-lived sessions.
         inner
             .transcript_owners
@@ -218,10 +224,35 @@ impl Ownership {
         Ok(())
     }
 
-    pub(crate) fn subtract_transcript_bytes(&self, broker_id: &str, delta: u64) {
+    pub(crate) fn subtract_transcript_bytes(
+        &self,
+        broker_id: &str,
+        public_session_id: &str,
+        delta: u64,
+    ) {
         let mut inner = self.lock();
         if let Some(current) = inner.transcript_bytes.get_mut(broker_id) {
             *current = current.saturating_sub(delta);
+        }
+        if let Some(current) = inner.session_transcript_bytes.get_mut(public_session_id) {
+            *current = current.saturating_sub(delta);
+        }
+    }
+
+    pub(crate) fn release_transcript(&self, public_session_id: &str) {
+        let mut inner = self.lock();
+        let Some(broker_id) = inner.transcript_owners.remove(public_session_id) else {
+            return;
+        };
+        let bytes = inner
+            .session_transcript_bytes
+            .remove(public_session_id)
+            .unwrap_or(0);
+        if let Some(current) = inner.transcript_bytes.get_mut(&broker_id) {
+            *current = current.saturating_sub(bytes);
+            if *current == 0 {
+                inner.transcript_bytes.remove(&broker_id);
+            }
         }
     }
 }
@@ -277,6 +308,23 @@ mod tests {
         second.commit();
         ownership.record_session("broker-b", "daemon-b");
         assert!(ownership.reserve_session("broker-a").is_err());
+    }
+
+    #[test]
+    fn transcript_bytes_are_released_with_the_transcript() {
+        let ownership = Ownership::new(limits(4));
+        ownership.claim_transcript("broker-a", "sess_a").unwrap();
+        ownership
+            .add_transcript_bytes("broker-a", "sess_a", 8)
+            .unwrap();
+        let error = ownership
+            .add_transcript_bytes("broker-a", "sess_a", 1)
+            .unwrap_err();
+        assert_eq!(error.details["limit"], "broker");
+        ownership.release_transcript("sess_a");
+        ownership
+            .add_transcript_bytes("broker-a", "sess_a", 8)
+            .unwrap();
     }
 
     #[test]

@@ -911,3 +911,28 @@ async fn explicit_state_dir_wins_over_the_id_derived_default() {
     .unwrap();
     assert_eq!(config.state_dir(), explicit);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn generated_id_preserves_header_comments_and_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    let text = format!(
+        "# leading comment\n{}",
+        valid_target_config(DEFAULT_TEST_TARGET)
+    );
+    tokio::fs::write(&path, text).await.unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let config = BrokerConfig::load(&path).await.unwrap();
+    let written = tokio::fs::read_to_string(&path).await.unwrap();
+    assert!(written.contains("# leading comment"), "{written}");
+    assert!(
+        written.contains(&format!("broker_id = \"{}\"", config.broker_id)),
+        "{written}"
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

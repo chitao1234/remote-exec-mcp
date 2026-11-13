@@ -61,9 +61,9 @@ Use `targets[].name` instead of guessing a target name. Prefer a target with
 `healthy: true`. Use `health_status` when present to distinguish `healthy`,
 `maybe_unhealthy`, `unhealthy`, and `unknown`.
 
-`identity_verified: false` means the peer's daemon id is self-asserted
-(plaintext transport); it still routes correctly but is not an authentication
-boundary. Use the reported platform to choose path syntax. Check `supports_exec`,
+`identity_verified: false` means the peer's daemon id was not authenticated
+(plaintext, or TLS without a configured `expected_daemon_id`); it still routes
+correctly but is not an authentication boundary. Use the reported platform to choose path syntax. Check `supports_exec`,
 `supports_apply_patch`, `supports_pty`, and `supports_port_forward` before
 depending on those capabilities.
 

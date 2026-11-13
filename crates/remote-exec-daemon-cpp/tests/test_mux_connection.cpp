@@ -1205,6 +1205,8 @@ static void test_ownership_quotas() {
     TEST_ASSERT(!ownership.claim_transcript("broker-b", "sess_a", &error));
     TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
     TEST_ASSERT(!ownership.add_transcript_bytes("broker-a", "sess_a", 1U, &error));
+    ownership.release_transcript("sess_a");
+    TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
 }
 
 void test_exec_global_cap_reports_daemon_details() {

@@ -58,7 +58,6 @@ serde_json = "1"
 tar = "0.4"
 tempfile = "3"
 fs2 = "0.4"
-toml_edit = "0.22"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }

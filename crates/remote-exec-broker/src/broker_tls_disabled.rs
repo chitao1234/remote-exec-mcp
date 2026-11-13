@@ -3,9 +3,8 @@ use crate::config::TargetConfig;
 pub(crate) const BROKER_TLS_FEATURE_REQUIRED_MESSAGE: &str =
     "https:// support requires the remote-exec-broker `broker-tls` Cargo feature";
 
-pub(crate) async fn build_daemon_tls_connector(
-    _: &TargetConfig,
-) -> anyhow::Result<tokio_rustls::TlsConnector> {
+#[allow(dead_code, reason = "Only referenced when broker-tls is enabled")]
+pub(crate) async fn build_daemon_tls_connector(_: &TargetConfig) -> anyhow::Result<()> {
     anyhow::bail!(BROKER_TLS_FEATURE_REQUIRED_MESSAGE);
 }
 
