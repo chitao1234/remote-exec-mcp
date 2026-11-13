@@ -24,8 +24,14 @@ pub(crate) async fn serve(
     open: TranscriptOpen,
     state: Arc<AppState>,
     cancel: CancellationToken,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
 ) {
     let session_id = open.public_session_id;
+    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
+        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
+        return;
+    }
     let store = match state.transcript_store().await {
         Ok(store) => store,
         Err(error) => {
@@ -109,10 +115,36 @@ pub(crate) async fn serve(
                     .await;
                     break;
                 }
+                let existing_total = match store.offsets(&session_id).await {
+                    Ok((_, total)) => total,
+                    Err(error) => {
+                        reject(
+                            &mut stream,
+                            RpcErrorCode::Internal,
+                            &format!("failed to read transcript offsets: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                let delta = header
+                    .from_offset
+                    .saturating_add(payload.len() as u64)
+                    .saturating_sub(existing_total);
+                if let Err(error) = ownership.add_transcript_bytes(&broker_id, &session_id, delta) {
+                    reject(
+                        &mut stream,
+                        RpcErrorCode::TransferLimitExceeded,
+                        &error.message,
+                    )
+                    .await;
+                    break;
+                }
                 if let Err(error) = store
                     .append(&session_id, header.from_offset, &payload)
                     .await
                 {
+                    ownership.subtract_transcript_bytes(&broker_id, delta);
                     reject(
                         &mut stream,
                         RpcErrorCode::Internal,

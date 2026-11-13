@@ -5,6 +5,20 @@ pub(crate) use dispatch::TargetBackend;
 pub use handle::{CachedDaemonInfo, TargetHandle};
 pub(crate) use handle::{CachedTargetHealth, CachedTargetHealthStatus, RemoteTargetHandle};
 
+pub(crate) fn ensure_expected_daemon_id(
+    target_name: &str,
+    expected_daemon_id: Option<&str>,
+    actual_daemon_id: &str,
+) -> anyhow::Result<()> {
+    if let Some(expected_daemon_id) = expected_daemon_id {
+        anyhow::ensure!(
+            actual_daemon_id == expected_daemon_id,
+            "target `{target_name}` resolved to daemon id `{actual_daemon_id}` instead of `{expected_daemon_id}`"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_expected_daemon_name(
     target_name: &str,
     expected_daemon_name: Option<&str>,

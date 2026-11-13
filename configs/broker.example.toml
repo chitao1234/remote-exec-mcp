@@ -91,7 +91,8 @@ base_url = "https://builder-a.example.com:9443"
 ca_pem = "/etc/remote-exec/ca.pem"
 client_cert_pem = "/etc/remote-exec/broker.pem"
 client_key_pem = "/etc/remote-exec/broker.key"
-expected_daemon_name = "builder-a"
+# Stable daemon principal verified against the certificate URI SAN and Welcome.
+expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
 # Every target uses yamux for RPC, transfer, and forwarding streams. An
 # unavailable connection reports a reconnecting transport error while its
 # Hello/Welcome handshake is pending.
@@ -124,7 +125,7 @@ base_url = "https://builder-b.example.com:9443"
 ca_pem = "/etc/remote-exec/ca.pem"
 client_cert_pem = "/etc/remote-exec/broker.pem"
 client_key_pem = "/etc/remote-exec/broker.key"
-expected_daemon_name = "builder-b"
+expected_daemon_id = "00000000-0000-4000-8000-0000000000b2"
 
 [targets.builder-xp]
 base_url = "http://builder-xp.example.com:8181"
@@ -132,7 +133,8 @@ base_url = "http://builder-xp.example.com:8181"
 # `http://` + `allow_insecure_http = true` pattern. Plain transport carries
 # yamux directly and has no additional request authentication.
 allow_insecure_http = true
-expected_daemon_name = "builder-xp"
+# Plaintext ids are self-asserted assertions only, not authentication.
+expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 
 # Transfer limits for the local endpoint are configured under
 # `[local.transfer_limits]`. Remote daemon limits apply in relay mode.

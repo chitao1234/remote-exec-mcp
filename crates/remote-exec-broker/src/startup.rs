@@ -70,11 +70,14 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         crate::exec_transcripts::ExecTranscripts::open(config.exec_output.clone())
             .await
             .context("failed to open exec transcript store")?;
-    let sessions = SessionStore::load(config.exec_output.dir.join("broker-sessions.json"))
-        .await
-        .context("failed to load broker session state")?;
+    let sessions = SessionStore::load(
+        config.state_dir().join("sessions.json"),
+        &identity.broker_id,
+    )
+    .await
+    .context("failed to load broker session state")?;
 
-    Ok(BrokerState::new(BrokerStateInit {
+    let state = BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
         transfer_limits: local_transfer_limits(&config),
         exec_transcripts: Some(exec_transcripts),
@@ -103,7 +106,9 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         port_forwards: port_forward::PortForwardStore::default(),
         targets,
         reverse_transport,
-    }))
+    });
+    state.recover_pending_creations().await;
+    Ok(state)
 }
 
 fn compile_host_sandbox(
@@ -173,6 +178,8 @@ async fn insert_local_target(
         TargetHandle::verified(
             TargetBackend::local(client),
             Some(local::TARGET_NAME.to_string()),
+            Some(info.daemon_id.clone()),
+            true,
             &info,
         ),
     );
@@ -243,6 +250,10 @@ async fn build_remote_target_handle(
     liveness: config::LivenessConfig,
 ) -> anyhow::Result<TargetHandle> {
     let expected_name = target_config.expected_daemon_name.clone();
+    let expected_id = target_config.expected_daemon_id.clone();
+    let identity_verified = target_config.base_url.starts_with("https://")
+        || (target_config.is_reverse()
+            && reverse_transport.is_some_and(|transport| transport.uses_tls()));
     let reverse_connection =
         reverse_transport.and_then(|transport| transport.target_connection(name));
     let client = DaemonClient::new(
@@ -267,6 +278,8 @@ async fn build_remote_target_handle(
             Ok(TargetHandle::unavailable(
                 TargetBackend::remote(client),
                 expected_name,
+                expected_id,
+                identity_verified,
             ))
         }
         Ok(Ok(info)) => {
@@ -275,10 +288,17 @@ async fn build_remote_target_handle(
                 target_config.expected_daemon_name.as_deref(),
                 &info.target,
             )?;
+            crate::target::ensure_expected_daemon_id(
+                name,
+                target_config.expected_daemon_id.as_deref(),
+                &info.daemon_id,
+            )?;
             log_remote_target_available(name, target_config, &info);
             Ok(TargetHandle::verified(
                 TargetBackend::remote(client),
                 expected_name,
+                expected_id,
+                identity_verified,
                 &info,
             ))
         }
@@ -287,6 +307,8 @@ async fn build_remote_target_handle(
             Ok(TargetHandle::unavailable(
                 TargetBackend::remote(client),
                 expected_name,
+                expected_id,
+                identity_verified,
             ))
         }
         Ok(Err(err)) => Err(err.into()),
@@ -537,7 +559,8 @@ mod tests {
             allow_insecure_http: true,
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
-            expected_daemon_name: None,
+            expected_daemon_name: Some("refresh-target".to_string()),
+            expected_daemon_id: None,
         }
     }
 

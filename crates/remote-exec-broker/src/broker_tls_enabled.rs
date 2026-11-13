@@ -63,11 +63,15 @@ pub(crate) async fn build_daemon_tls_connector(
         None => None,
     };
 
-    let tls = if config.skip_server_name_verification || pinned.is_some() {
+    let tls = if config.skip_server_name_verification
+        || pinned.is_some()
+        || config.expected_daemon_id.is_some()
+    {
         let verifier = Arc::new(PinnedServerCertificateVerifier::new(
             roots,
             config.skip_server_name_verification,
             pinned.unwrap_or_default(),
+            config.expected_daemon_id.clone(),
         )?);
         rustls::ClientConfig::builder()
             .dangerous()
@@ -91,6 +95,7 @@ struct PinnedServerCertificateVerifier {
     mode: NameVerificationMode,
     signature_algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
     pinned_leaf_certs: Vec<Vec<u8>>,
+    expected_daemon_id: Option<String>,
 }
 
 impl std::fmt::Debug for PinnedServerCertificateVerifier {
@@ -98,6 +103,7 @@ impl std::fmt::Debug for PinnedServerCertificateVerifier {
         f.debug_struct("PinnedServerCertificateVerifier")
             .field("mode", &self.mode)
             .field("pinned_leaf_cert_count", &self.pinned_leaf_certs.len())
+            .field("expected_daemon_id", &self.expected_daemon_id)
             .finish()
     }
 }
@@ -107,9 +113,12 @@ impl PinnedServerCertificateVerifier {
         roots: RootCertStore,
         skip_server_name_verification: bool,
         pinned_leaf_certs: Vec<Vec<u8>>,
+        expected_daemon_id: Option<String>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !pinned_leaf_certs.is_empty() || skip_server_name_verification,
+            !pinned_leaf_certs.is_empty()
+                || skip_server_name_verification
+                || expected_daemon_id.is_some(),
             "pinned_server_cert_pem must contain at least one certificate"
         );
 
@@ -132,6 +141,7 @@ impl PinnedServerCertificateVerifier {
             mode,
             signature_algorithms,
             pinned_leaf_certs,
+            expected_daemon_id,
         })
     }
 }
@@ -176,6 +186,19 @@ impl ServerCertVerifier for PinnedServerCertificateVerifier {
             return Err(rustls::Error::General(
                 "pinned server certificate mismatch".to_string(),
             ));
+        }
+        if let Some(expected_daemon_id) = &self.expected_daemon_id {
+            let actual = remote_exec_pki::required_principal_id(
+                end_entity.as_ref(),
+                remote_exec_pki::Principal::Daemon(String::new()),
+                "server",
+            )
+            .map_err(|error| rustls::Error::General(error.to_string()))?;
+            if actual != *expected_daemon_id {
+                return Err(rustls::Error::General(format!(
+                    "server daemon principal `{actual}` does not match expected `{expected_daemon_id}`"
+                )));
+            }
         }
 
         Ok(ServerCertVerified::assertion())
@@ -227,4 +250,78 @@ fn load_pinned_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
         .into_iter()
         .map(|cert| cert.as_ref().to_vec())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustls::RootCertStore;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    use super::PinnedServerCertificateVerifier;
+
+    fn daemon_certificate(daemon_id: &str) -> (CertificateDer<'static>, RootCertStore) {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
+        let spec = remote_exec_pki::DaemonCertSpec {
+            target: "builder-a".to_string(),
+            daemon_id: Some(daemon_id.to_string()),
+            sans: remote_exec_pki::DaemonCertSpec::localhost("builder-a").sans,
+        };
+        let pair = ca.issue_daemon_cert(&spec).unwrap();
+        let mut reader = std::io::Cursor::new(pair.cert_pem.as_bytes());
+        let cert = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
+        let mut roots = RootCertStore::empty();
+        let mut ca_reader = std::io::Cursor::new(ca.cert_pem().as_bytes());
+        for root in rustls_pemfile::certs(&mut ca_reader) {
+            roots.add(root.unwrap()).unwrap();
+        }
+        (cert, roots)
+    }
+
+    #[test]
+    fn expected_daemon_principal_matches_the_certificate_uri_san() {
+        let (cert, roots) = daemon_certificate("daemon-a");
+        let verifier = PinnedServerCertificateVerifier::new(
+            roots,
+            true,
+            Vec::new(),
+            Some("daemon-a".to_string()),
+        )
+        .unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &ServerName::try_from("localhost").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("matching daemon principal should verify");
+    }
+
+    #[test]
+    fn mismatched_daemon_principal_is_rejected() {
+        let (cert, roots) = daemon_certificate("daemon-a");
+        let verifier = PinnedServerCertificateVerifier::new(
+            roots,
+            true,
+            Vec::new(),
+            Some("daemon-b".to_string()),
+        )
+        .unwrap();
+        let error = verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &ServerName::try_from("localhost").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("does not match expected"));
+        let _ = Arc::new(verifier);
+    }
 }

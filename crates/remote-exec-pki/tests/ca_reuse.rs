@@ -36,6 +36,7 @@ fn load_ca_from_pem_accepts_generated_material_and_reuses_it_in_bundle_output() 
     let ca = generate_ca("remote-exec-ca").expect("generate CA");
     let loaded = load_ca_from_pem(ca.cert_pem(), ca.key_pem().as_str()).expect("load CA");
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],

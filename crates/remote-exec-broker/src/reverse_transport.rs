@@ -20,11 +20,13 @@ type BoxIo = Box<dyn ReverseIo>;
 
 struct ReverseTarget {
     mux_link: crate::daemon_client::DaemonLinkSlot,
+    expected_daemon_id: Option<String>,
 }
 
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
     broker_id: String,
+    tls: bool,
     cancel: CancellationToken,
 }
 
@@ -70,11 +72,12 @@ impl ReverseTransportManager {
             .clone();
         let cancel = CancellationToken::new();
         let mut targets = BTreeMap::new();
-        for (name, _) in reverse_targets {
+        for (name, target) in reverse_targets {
             targets.insert(
                 name.clone(),
                 ReverseTarget {
                     mux_link: Arc::new(std::sync::RwLock::new(None)),
+                    expected_daemon_id: target.expected_daemon_id.clone(),
                 },
             );
         }
@@ -82,11 +85,16 @@ impl ReverseTransportManager {
         let inner = Arc::new(ReverseTransportInner {
             targets,
             broker_id: broker_id.to_string(),
+            tls: listener_config.transport == ReverseTransport::Tls,
             cancel,
         });
         let manager = Self { inner };
         manager.spawn_acceptor(listener_config).await?;
         Ok(Some(manager))
+    }
+
+    pub(crate) fn uses_tls(&self) -> bool {
+        self.inner.tls
     }
 
     pub(crate) fn target_connection(&self, target: &str) -> Option<ReverseTargetConnection> {
@@ -206,15 +214,15 @@ async fn accept_reverse_connection(
     stream: TcpStream,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    let (mut io, authenticated_target): (BoxIo, Option<String>) = match acceptor {
+    let (mut io, authenticated_principal): (BoxIo, Option<(String, String)>) = match acceptor {
         ReverseAcceptor::Plain => (Box::new(stream), None),
         #[cfg(feature = "broker-tls")]
         ReverseAcceptor::Tls(acceptor) => {
             let tls = tokio::time::timeout(timeout, acceptor.accept(stream))
                 .await
                 .context("timed out waiting for reverse TLS handshake")??;
-            let target = reverse_tls_client_common_name(&tls)?;
-            (Box::new(tls), Some(target))
+            let (target, principal) = reverse_tls_client_identity(&tls)?;
+            (Box::new(tls), Some((target, principal)))
         }
     };
     let registration = tokio::time::timeout(timeout, read_registration(&mut io)).await??;
@@ -227,11 +235,18 @@ async fn accept_reverse_connection(
         .targets
         .get(&registration.target)
         .context("reverse connection registered an unknown target")?;
-    if let Some(authenticated_target) = authenticated_target {
+    #[cfg(feature = "broker-tls")]
+    if let Some((authenticated_target, daemon_principal)) = &authenticated_principal {
         anyhow::ensure!(
-            authenticated_target == registration.target,
+            authenticated_target == &registration.target,
             "reverse TLS client certificate identity does not match registered target"
         );
+        if let Some(expected) = &target.expected_daemon_id {
+            anyhow::ensure!(
+                daemon_principal == expected,
+                "reverse TLS daemon principal `{daemon_principal}` does not match expected `{expected}`"
+            );
+        }
     }
     anyhow::ensure!(
         matches!(registration.protocol, ReverseConnectionProtocol::Mux),
@@ -258,9 +273,9 @@ async fn accept_reverse_connection(
 }
 
 #[cfg(feature = "broker-tls")]
-fn reverse_tls_client_common_name(
+fn reverse_tls_client_identity(
     stream: &tokio_rustls::server::TlsStream<TcpStream>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, String)> {
     use x509_parser::prelude::FromDer;
 
     let cert = stream
@@ -271,14 +286,20 @@ fn reverse_tls_client_common_name(
         .context("reverse TLS client did not present a certificate")?;
     let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
         .map_err(|err| anyhow::anyhow!("parsing reverse TLS client certificate: {err}"))?;
-    parsed
+    let common_name = parsed
         .subject()
         .iter_common_name()
         .next()
         .context("reverse TLS client certificate is missing a common name")?
         .as_str()
         .map(str::to_string)
-        .map_err(anyhow::Error::from)
+        .map_err(anyhow::Error::from)?;
+    let daemon_id = remote_exec_pki::required_principal_id(
+        cert.as_ref(),
+        remote_exec_pki::Principal::Daemon(String::new()),
+        "reverse client",
+    )?;
+    Ok((common_name, daemon_id))
 }
 
 async fn read_registration(io: &mut BoxIo) -> anyhow::Result<ReverseRegistration> {

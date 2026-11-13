@@ -45,6 +45,7 @@ private:
     Result patch_apply(const remote_exec::wire::PatchApplyRequest& request) const;
 
     std::string target_;
+    std::string daemon_id_;
     std::string daemon_instance_id_;
     std::string hostname_;
     const DaemonCapabilities& capabilities_;

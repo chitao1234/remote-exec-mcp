@@ -21,7 +21,20 @@ pub(crate) async fn serve_attach(
     attach: ExecAttach,
     state: Arc<AppState>,
     cancel: CancellationToken,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
 ) {
+    if ownership.session_owner(&attach.daemon_session_id).is_some()
+        && !ownership.check_session(&broker_id, &attach.daemon_session_id)
+    {
+        reject(
+            &mut stream,
+            RpcErrorCode::Unauthorized,
+            "session belongs to another broker",
+        )
+        .await;
+        return;
+    }
     let Some(output) = state.session_output(&attach.daemon_session_id).await else {
         reject(
             &mut stream,
@@ -59,7 +72,10 @@ pub(crate) async fn serve_attach(
     let _ = writer.shutdown().await;
     drop(tail);
     match result {
-        Ok(true) => state.retire_exec_session(&attach.daemon_session_id).await,
+        Ok(true) => {
+            state.retire_exec_session(&attach.daemon_session_id).await;
+            ownership.release_session(&attach.daemon_session_id);
+        }
         Ok(false) => {}
         Err(error) => {
             tracing::debug!(

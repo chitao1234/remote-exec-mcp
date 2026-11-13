@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
     shutdown: CancellationToken,
+    broker_id: String,
+    ownership: crate::ownership::Ownership,
     forwards: Mutex<HashMap<String, ForwardEntry>>,
 }
 
@@ -27,15 +29,23 @@ struct ForwardEntry {
     role: ForwardRole,
     protocol: ForwardProtocol,
     connect_endpoint: String,
+    owner_broker_id: String,
     cancel: CancellationToken,
     _task: Option<JoinHandle<()>>,
 }
 
 impl ForwardManager {
-    pub(crate) fn new(handle: Arc<MuxHandle>, shutdown: CancellationToken) -> Self {
+    pub(crate) fn new(
+        handle: Arc<MuxHandle>,
+        shutdown: CancellationToken,
+        broker_id: String,
+        ownership: crate::ownership::Ownership,
+    ) -> Self {
         Self {
             handle,
             shutdown,
+            broker_id,
+            ownership,
             forwards: Mutex::new(HashMap::new()),
         }
     }
@@ -48,36 +58,52 @@ impl ForwardManager {
         if forwards.contains_key(&registration.forward_id) {
             return Err(forward_error("forward is already registered"));
         }
+        self.ownership.reserve_forward(&self.broker_id)?;
 
         let cancel = self.shutdown.child_token();
-        let mut bound_endpoint = None;
-        let task = match (registration.role, registration.protocol) {
-            (ForwardRole::Listen, ForwardProtocol::Tcp) => {
-                let listener = bind_tcp(&registration.listen_endpoint).await?;
-                bound_endpoint = Some(listener.local_addr().map_err(forward_error)?.to_string());
-                let handle = self.handle.clone();
-                let forward_id = registration.forward_id.clone();
-                let cancel_task = cancel.clone();
-                let limit = usize::try_from(registration.max_streams.unwrap_or(u32::MAX))
-                    .unwrap_or(usize::MAX)
-                    .max(1);
-                let semaphore = Arc::new(Semaphore::new(limit));
-                Some(tokio::spawn(async move {
-                    run_tcp_listener(handle, forward_id, listener, cancel_task, semaphore).await;
-                }))
+        let prepared: Result<(Option<String>, Option<JoinHandle<()>>), DomainError> = async {
+            match (registration.role, registration.protocol) {
+                (ForwardRole::Listen, ForwardProtocol::Tcp) => {
+                    let listener = bind_tcp(&registration.listen_endpoint).await?;
+                    let bound_endpoint =
+                        Some(listener.local_addr().map_err(forward_error)?.to_string());
+                    let handle = self.handle.clone();
+                    let forward_id = registration.forward_id.clone();
+                    let cancel_task = cancel.clone();
+                    let limit = usize::try_from(registration.max_streams.unwrap_or(u32::MAX))
+                        .unwrap_or(usize::MAX)
+                        .max(1);
+                    let semaphore = Arc::new(Semaphore::new(limit));
+                    let task = tokio::spawn(async move {
+                        run_tcp_listener(handle, forward_id, listener, cancel_task, semaphore)
+                            .await;
+                    });
+                    Ok((bound_endpoint, Some(task)))
+                }
+                (ForwardRole::Listen, ForwardProtocol::Udp) => {
+                    let socket = bind_udp(&registration.listen_endpoint).await?;
+                    let bound_endpoint =
+                        Some(socket.local_addr().map_err(forward_error)?.to_string());
+                    let socket = Arc::new(socket);
+                    let handle = self.handle.clone();
+                    let forward_id = registration.forward_id.clone();
+                    let cancel_task = cancel.clone();
+                    let task = tokio::spawn(async move {
+                        run_udp_listener(handle, forward_id, socket, cancel_task).await;
+                    });
+                    Ok((bound_endpoint, Some(task)))
+                }
+                (ForwardRole::Connect, _) => Ok((None, None)),
             }
-            (ForwardRole::Listen, ForwardProtocol::Udp) => {
-                let socket = bind_udp(&registration.listen_endpoint).await?;
-                bound_endpoint = Some(socket.local_addr().map_err(forward_error)?.to_string());
-                let socket = Arc::new(socket);
-                let handle = self.handle.clone();
-                let forward_id = registration.forward_id.clone();
-                let cancel_task = cancel.clone();
-                Some(tokio::spawn(async move {
-                    run_udp_listener(handle, forward_id, socket, cancel_task).await;
-                }))
+        }
+        .await;
+
+        let (bound_endpoint, task) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.ownership.release_forward(&self.broker_id);
+                return Err(error);
             }
-            (ForwardRole::Connect, _) => None,
         };
 
         forwards.insert(
@@ -86,6 +112,7 @@ impl ForwardManager {
                 role: registration.role,
                 protocol: registration.protocol,
                 connect_endpoint: registration.connect_endpoint,
+                owner_broker_id: self.broker_id.clone(),
                 cancel,
                 _task: task,
             },
@@ -96,6 +123,18 @@ impl ForwardManager {
     pub(crate) async fn remove(&self, forward_id: &str) {
         if let Some(entry) = self.forwards.lock().await.remove(forward_id) {
             entry.cancel.cancel();
+            self.ownership.release_forward(&entry.owner_broker_id);
+        }
+    }
+
+    pub(crate) async fn release_all(&self) {
+        let entries = {
+            let mut forwards = self.forwards.lock().await;
+            forwards.drain().map(|(_, entry)| entry).collect::<Vec<_>>()
+        };
+        for entry in entries {
+            entry.cancel.cancel();
+            self.ownership.release_forward(&entry.owner_broker_id);
         }
     }
 
@@ -107,16 +146,21 @@ impl ForwardManager {
                     entry.role,
                     entry.protocol,
                     entry.connect_endpoint.clone(),
+                    entry.owner_broker_id.clone(),
                     entry.cancel.clone(),
                 )
             })
         };
-        let Some((role, protocol, connect_endpoint, cancel)) = entry else {
+        let Some((role, protocol, connect_endpoint, owner_broker_id, cancel)) = entry else {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
         if role != ForwardRole::Connect {
             tracing::warn!(forward_id = %dial.forward_id, "listen side received ForwardDial");
+            return;
+        }
+        if owner_broker_id != self.broker_id {
+            tracing::warn!(forward_id = %dial.forward_id, "forward dial owner mismatch");
             return;
         }
         match protocol {

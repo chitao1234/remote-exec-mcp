@@ -19,6 +19,7 @@ fn run_dev_init(args: DevInitArgs) -> anyhow::Result<()> {
     let daemon_specs = build_daemon_specs(&args)?;
     let ca = resolve_dev_init_ca(&args)?;
     let spec = remote_exec_pki::DevInitSpec {
+        broker_id: Some(principal_id(args.broker_id.as_deref(), "broker_id")?),
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: args.broker_common_name,
         daemon_specs,
@@ -43,11 +44,13 @@ fn run_init_ca(args: InitCaArgs) -> anyhow::Result<()> {
 
 fn run_issue_broker(args: IssueBrokerArgs) -> anyhow::Result<()> {
     let ca = load_ca_from_files(&args.ca_cert_pem, &args.ca_key_pem)?;
-    let broker = ca.issue_broker_cert(&args.broker_common_name)?;
+    let broker_id = principal_id(args.broker_id.as_deref(), "broker_id")?;
+    let broker = ca.issue_broker_cert_with_principal(&args.broker_common_name, Some(&broker_id))?;
     let paths = remote_exec_pki::write_broker_pair(&broker, &args.out_dir, args.force)?;
 
     println!("Wrote broker cert: {}", paths.cert_pem.display());
     println!("Wrote broker key: {}", paths.key_pem.display());
+    println!("Broker id: {broker_id}");
     Ok(())
 }
 
@@ -64,6 +67,23 @@ fn run_issue_daemon(args: IssueDaemonArgs) -> anyhow::Result<()> {
 
 fn build_daemon_specs(args: &DevInitArgs) -> anyhow::Result<Vec<remote_exec_pki::DaemonCertSpec>> {
     let mut sans_by_target = BTreeMap::<String, Vec<remote_exec_pki::SubjectAltName>>::new();
+    let mut ids_by_target = BTreeMap::<String, String>::new();
+
+    for entry in &args.daemon_ids {
+        let (target, value) = entry
+            .split_once('=')
+            .with_context(|| format!("invalid --daemon-id `{entry}`; expected target=<uuid>"))?;
+        ensure!(
+            args.targets.iter().any(|known| known == target),
+            "unknown target `{target}` in --daemon-id"
+        );
+        ensure!(
+            ids_by_target
+                .insert(target.to_string(), value.to_string())
+                .is_none(),
+            "duplicate --daemon-id for target `{target}`"
+        );
+    }
 
     for entry in &args.daemon_sans {
         let (target, value) = entry.split_once('=').with_context(|| {
@@ -82,17 +102,31 @@ fn build_daemon_specs(args: &DevInitArgs) -> anyhow::Result<Vec<remote_exec_pki:
     let mut daemon_specs = Vec::new();
     for target in &args.targets {
         let sans = sans_by_target.remove(target).unwrap_or_default();
-        daemon_specs.push(if sans.is_empty() {
+        let daemon_id = principal_id(ids_by_target.remove(target).as_deref(), "daemon_id")?;
+        let mut spec = if sans.is_empty() {
             remote_exec_pki::DaemonCertSpec::localhost(target)
         } else {
             remote_exec_pki::DaemonCertSpec {
+                daemon_id: None,
                 target: target.clone(),
                 sans,
             }
-        });
+        };
+        spec.daemon_id = Some(daemon_id);
+        daemon_specs.push(spec);
     }
 
     Ok(daemon_specs)
+}
+
+fn principal_id(value: Option<&str>, field: &str) -> anyhow::Result<String> {
+    match value {
+        Some(value) => {
+            uuid::Uuid::parse_str(value).map_err(|_| anyhow::anyhow!("{field} must be a UUID"))?;
+            Ok(value.to_string())
+        }
+        None => Ok(uuid::Uuid::new_v4().to_string()),
+    }
 }
 
 fn parse_subject_alt_name(value: &str) -> anyhow::Result<remote_exec_pki::SubjectAltName> {
@@ -141,10 +175,12 @@ fn build_single_daemon_spec(
     };
 
     let daemon = remote_exec_pki::DaemonCertSpec {
+        daemon_id: Some(principal_id(args.daemon_id.as_deref(), "daemon_id")?),
         target: args.target.clone(),
         sans,
     };
     daemon.validate()?;
+    println!("Daemon id: {}", daemon.daemon_id.as_deref().unwrap_or("-"));
     Ok(daemon)
 }
 

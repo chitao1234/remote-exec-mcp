@@ -774,19 +774,22 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon() {
 
     let slow_mux = fixture.connect_mux().await;
     let slow_session_id = slow.daemon_session_id().expect("slow session").to_string();
+    let slow_client = slow_mux.client.clone();
     let slow_poll = tokio::spawn(async move {
-        let mut stream = slow_mux
-            .write_request(
-                remote_exec_mux::RpcOperation::ExecWrite,
-                &ExecWriteRequest {
-                    daemon_session_id: slow_session_id,
-                    chars: "".to_string(),
-                    yield_time_ms: Some(5_000),
-                    max_output_tokens: None,
-                    pty_size: None,
-                },
-            )
-            .await;
+        let mut stream = slow_client.open_stream().await.unwrap();
+        remote_exec_mux::write_request(
+            &mut stream,
+            remote_exec_mux::RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: slow_session_id,
+                chars: "".to_string(),
+                yield_time_ms: Some(5_000),
+                max_output_tokens: None,
+                pty_size: None,
+            },
+        )
+        .await
+        .unwrap();
         remote_exec_mux::read_response_json::<ExecResponse>(
             &mut stream,
             remote_exec_mux::RpcOperation::ExecWrite,
@@ -797,9 +800,9 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let started = Instant::now();
-    let fast_response = fixture
-        .rpc::<ExecWriteRequest, ExecResponse>(
-            "/v1/exec/write",
+    let mut fast_stream = slow_mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecWrite,
             &ExecWriteRequest {
                 daemon_session_id: fast.daemon_session_id().expect("fast session").to_string(),
                 chars: "ping\n".to_string(),
@@ -809,6 +812,12 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon() {
             },
         )
         .await;
+    let fast_response = remote_exec_mux::read_response_json::<ExecResponse>(
+        &mut fast_stream,
+        remote_exec_mux::RpcOperation::ExecWrite,
+    )
+    .await
+    .unwrap();
 
     assert!(
         started.elapsed() < Duration::from_secs(2),

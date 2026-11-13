@@ -363,6 +363,9 @@ pub struct TargetConfig {
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
     pub expected_daemon_name: Option<String>,
+    /// Stable daemon principal expected for this target.
+    #[serde(default)]
+    pub expected_daemon_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,7 +652,19 @@ impl BrokerConfig {
         self.tools.validate()?;
         self.health_refresh.validate()?;
         self.liveness.validate()?;
+        let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {
+            anyhow::ensure!(
+                target.expected_daemon_id.is_some() || target.expected_daemon_name.is_some(),
+                "target `{name}` must set expected_daemon_id"
+            );
+            if let Some(daemon_id) = &target.expected_daemon_id {
+                if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
+                    anyhow::bail!(
+                        "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; they would share one daemon link"
+                    );
+                }
+            }
             if target.timeouts.transport_idle_ms > 0 {
                 anyhow::ensure!(
                     target.timeouts.transport_idle_ms

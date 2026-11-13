@@ -16,7 +16,10 @@ where
     F: Future<Output = ()> + Send,
 {
     let state = Arc::new(state);
-    let mux_registry = Arc::new(crate::mux::MuxRegistry::default());
+    let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
+        daemon_config.ownership_limits(),
+        daemon_config.allowed_brokers.clone(),
+    ));
     let mux_shutdown = CancellationToken::new();
     let mux_handler = crate::mux::accept_handler(
         state.clone(),

@@ -38,9 +38,11 @@ MuxRpc::MuxRpc(
     const AppMetadata& metadata,
     const AppSandboxState& sandbox
 )
-    : target_(config.target), daemon_instance_id_(metadata.daemon_instance_id),
-      hostname_(metadata.hostname), capabilities_(metadata.capabilities),
-      allow_apply_patch_(config.allow_apply_patch), windows_posix_root_(config.windows_posix_root),
+    : target_(config.target),
+      daemon_id_(config.daemon_id.empty() ? config.target : config.daemon_id),
+      daemon_instance_id_(metadata.daemon_instance_id), hostname_(metadata.hostname),
+      capabilities_(metadata.capabilities), allow_apply_patch_(config.allow_apply_patch),
+      windows_posix_root_(config.windows_posix_root),
       paths_(config.default_workdir, config.windows_posix_root, sandbox.active()), text_decode_(),
       patch_options_() {
     text_decode_.allow_encoding_autodetect =
@@ -102,6 +104,7 @@ MuxRpc::Result MuxRpc::dispatch(
 MuxRpc::Result MuxRpc::target_info() const {
     remote_exec::wire::TargetInfoResponse info;
     info.target = target_;
+    info.daemon_id = daemon_id_;
     info.daemon_instance_id = daemon_instance_id_;
     info.identity.daemon_version = REMOTE_EXEC_CPP_VERSION;
     info.identity.hostname = hostname_;

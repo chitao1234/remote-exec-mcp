@@ -1650,6 +1650,7 @@ dependencies = [
  "remote-exec-pki",
  "tempfile",
  "toml",
+ "uuid",
 ]
 
 [[package]]

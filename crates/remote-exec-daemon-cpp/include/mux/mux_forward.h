@@ -9,6 +9,7 @@
 
 #include "core/config.h"
 #include "generated/wire_types.h"
+#include "mux/mux_ownership.h"
 
 class BlockingPool;
 class EventLoop;
@@ -22,6 +23,7 @@ public:
         Options();
 
         const PortForwardLimitConfig* limits;
+        std::shared_ptr<MuxOwnership> ownership;
         EventLoop* loop;
         BlockingPool* pool;
         std::function<bool(std::uint32_t*)> open_stream;
@@ -43,6 +45,7 @@ public:
         std::string* listen_endpoint
     );
     void remove_forward(const std::string& forward_id);
+    void set_owner(const std::string& broker_id, const std::shared_ptr<MuxOwnership>& ownership);
 
     // Hands an inbound ForwardDial stream to the connect side.
     void on_dial(std::uint32_t stream_id, const remote_exec::wire::ForwardDial& dial);

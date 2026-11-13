@@ -47,7 +47,9 @@ WINDOWS_APPLY_PATCH_CLI_SRCS = \
 
 IMAGE_SRCS = $(SOURCE_PREFIX)src/image/image_ops.cpp
 
-CONFIG_SRCS = $(SOURCE_PREFIX)src/core/config.cpp
+CONFIG_SRCS = \
+	$(SOURCE_PREFIX)src/core/config.cpp \
+	$(SOURCE_PREFIX)src/core/identity.cpp
 
 LOGGING_SRCS = $(SOURCE_PREFIX)src/core/logging.cpp
 
@@ -143,6 +145,7 @@ MUX_CORE_SRCS = \
 	$(SOURCE_PREFIX)src/mux/envelope.cpp
 
 MUX_SRCS = \
+	$(SOURCE_PREFIX)src/mux/mux_ownership.cpp \
 	$(MUX_CORE_SRCS) \
 	$(SOURCE_PREFIX)src/mux/mux_connection.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_forward.cpp \

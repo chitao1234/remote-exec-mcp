@@ -15,6 +15,7 @@
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 namespace {
 
@@ -75,7 +76,42 @@ void configure_context_identity(
 #endif
 }
 
-void verify_peer(SSL* ssl, const std::vector<unsigned char>& pinned_peer) {
+std::vector<std::string> certificate_principals(X509* certificate, const std::string& prefix) {
+    std::vector<std::string> principals;
+    GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
+        X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)
+    );
+    if (names == nullptr) {
+        return principals;
+    }
+    const int count = sk_GENERAL_NAME_num(names);
+    for (int i = 0; i < count; ++i) {
+        GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
+        if (name == nullptr || name->type != GEN_URI) {
+            continue;
+        }
+        const ASN1_IA5STRING* uri = name->d.uniformResourceIdentifier;
+        if (uri == nullptr) {
+            continue;
+        }
+        const std::string value(
+            reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)),
+            static_cast<std::size_t>(ASN1_STRING_length(uri))
+        );
+        if (value.compare(0, prefix.size(), prefix) == 0) {
+            principals.push_back(value.substr(prefix.size()));
+        }
+    }
+    GENERAL_NAMES_free(names);
+    return principals;
+}
+
+void verify_peer(
+    SSL* ssl,
+    const std::vector<unsigned char>& pinned_peer,
+    const std::vector<std::string>& allowed_broker_ids,
+    const std::string& expected_broker_id
+) {
     if (SSL_get_verify_result(ssl) != X509_V_OK) {
         throw std::runtime_error("TLS peer certificate verification failed");
     }
@@ -87,6 +123,31 @@ void verify_peer(SSL* ssl, const std::vector<unsigned char>& pinned_peer) {
         X509_free(certificate);
         throw std::runtime_error("pinned TLS peer certificate mismatch");
     }
+    const std::string broker_prefix = "urn:remote-exec:broker:";
+    if (!allowed_broker_ids.empty()) {
+        const std::vector<std::string> principals =
+            certificate_principals(certificate, broker_prefix);
+        bool allowed = false;
+        for (std::size_t i = 0; i < principals.size(); ++i) {
+            for (std::size_t j = 0; j < allowed_broker_ids.size(); ++j) {
+                if (principals[i] == allowed_broker_ids[j]) {
+                    allowed = true;
+                }
+            }
+        }
+        if (!allowed) {
+            X509_free(certificate);
+            throw std::runtime_error("TLS client broker principal is not allowlisted");
+        }
+    }
+    if (!expected_broker_id.empty()) {
+        const std::vector<std::string> principals =
+            certificate_principals(certificate, broker_prefix);
+        if (principals.size() != 1U || principals[0] != expected_broker_id) {
+            X509_free(certificate);
+            throw std::runtime_error("TLS server broker principal does not match expected id");
+        }
+    }
     X509_free(certificate);
 }
 
@@ -94,17 +155,27 @@ void verify_peer(SSL* ssl, const std::vector<unsigned char>& pinned_peer) {
 
 class TlsContext {
 public:
-    TlsContext(SSL_CTX* context, const std::vector<unsigned char>& pinned_peer)
-        : context_(context), pinned_peer_(pinned_peer) {}
+    TlsContext(
+        SSL_CTX* context,
+        const std::vector<unsigned char>& pinned_peer,
+        const std::vector<std::string>& allowed_broker_ids,
+        const std::string& expected_broker_id
+    )
+        : context_(context), pinned_peer_(pinned_peer), allowed_broker_ids_(allowed_broker_ids),
+          expected_broker_id_(expected_broker_id) {}
 
     ~TlsContext() { SSL_CTX_free(context_); }
 
     SSL_CTX* context() const { return context_; }
     const std::vector<unsigned char>& pinned_peer() const { return pinned_peer_; }
+    const std::vector<std::string>& allowed_broker_ids() const { return allowed_broker_ids_; }
+    const std::string& expected_broker_id() const { return expected_broker_id_; }
 
 private:
     SSL_CTX* context_;
     std::vector<unsigned char> pinned_peer_;
+    std::vector<std::string> allowed_broker_ids_;
+    std::string expected_broker_id_;
 };
 
 std::shared_ptr<TlsContext> make_tls_context(
@@ -114,6 +185,8 @@ std::shared_ptr<TlsContext> make_tls_context(
     const std::string& ca_pem,
     int verify_mode,
     const std::string& pinned_cert_pem,
+    const std::vector<std::string>& allowed_broker_ids,
+    const std::string& expected_broker_id,
     const char* context_label
 ) {
     openssl_compat::initialize();
@@ -129,7 +202,9 @@ std::shared_ptr<TlsContext> make_tls_context(
         const std::vector<unsigned char> pin = pinned_cert_pem.empty()
                                                    ? std::vector<unsigned char>()
                                                    : load_certificate_der(pinned_cert_pem);
-        return std::shared_ptr<TlsContext>(new TlsContext(context, pin));
+        return std::shared_ptr<TlsContext>(
+            new TlsContext(context, pin, allowed_broker_ids, expected_broker_id)
+        );
     } catch (...) {
         SSL_CTX_free(context);
         throw;
@@ -144,6 +219,8 @@ std::shared_ptr<TlsContext> make_tls_server_context(const DaemonConfig& config) 
         config.tls_ca_pem,
         SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
         config.tls_pinned_client_cert_pem,
+        config.allowed_brokers,
+        "",
         "server"
     );
 }
@@ -156,6 +233,8 @@ std::shared_ptr<TlsContext> make_tls_client_context(const DaemonConfig& config) 
         config.reverse_tls_ca_pem,
         SSL_VERIFY_PEER,
         "",
+        std::vector<std::string>(),
+        config.expected_broker_id,
         "client"
     );
 }
@@ -166,10 +245,13 @@ public:
         UniqueSocket socket,
         SSL* ssl,
         const std::vector<unsigned char>& pinned_peer,
+        const std::vector<std::string>& allowed_broker_ids,
+        const std::string& expected_broker_id,
         bool server
     )
-        : socket_(std::move(socket)), ssl_(ssl), pinned_peer_(pinned_peer), server_(server),
-          handshake_done_(false), failed_(false), error_(), want_(0) {
+        : socket_(std::move(socket)), ssl_(ssl), pinned_peer_(pinned_peer),
+          allowed_broker_ids_(allowed_broker_ids), expected_broker_id_(expected_broker_id),
+          server_(server), handshake_done_(false), failed_(false), error_(), want_(0) {
         SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     }
 
@@ -241,7 +323,7 @@ private:
         const int result = server_ ? SSL_accept(ssl_) : SSL_connect(ssl_);
         if (result == 1) {
             try {
-                verify_peer(ssl_, pinned_peer_);
+                verify_peer(ssl_, pinned_peer_, allowed_broker_ids_, expected_broker_id_);
             } catch (const std::exception& ex) {
                 fail(ex.what());
                 return IoStatus::Error;
@@ -268,6 +350,8 @@ private:
     UniqueSocket socket_;
     SSL* ssl_;
     std::vector<unsigned char> pinned_peer_;
+    std::vector<std::string> allowed_broker_ids_;
+    std::string expected_broker_id_;
     bool server_;
     bool handshake_done_;
     bool failed_;
@@ -286,9 +370,14 @@ std::shared_ptr<Stream> make_tls_server_stream(
         }
         throw std::runtime_error(openssl_compat::error_string("creating TLS server stream"));
     }
-    return std::shared_ptr<Stream>(
-        new OpenSslStream(std::move(socket), ssl, context->pinned_peer(), true)
-    );
+    return std::shared_ptr<Stream>(new OpenSslStream(
+        std::move(socket),
+        ssl,
+        context->pinned_peer(),
+        context->allowed_broker_ids(),
+        context->expected_broker_id(),
+        true
+    ));
 }
 
 std::shared_ptr<Stream> make_tls_client_stream(
@@ -305,9 +394,14 @@ std::shared_ptr<Stream> make_tls_client_stream(
         }
         throw std::runtime_error(openssl_compat::error_string("creating TLS client stream"));
     }
-    return std::shared_ptr<Stream>(
-        new OpenSslStream(std::move(socket), ssl, context->pinned_peer(), false)
-    );
+    return std::shared_ptr<Stream>(new OpenSslStream(
+        std::move(socket),
+        ssl,
+        context->pinned_peer(),
+        context->allowed_broker_ids(),
+        context->expected_broker_id(),
+        false
+    ));
 }
 
 #else

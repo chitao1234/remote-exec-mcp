@@ -13,6 +13,9 @@ pub struct ExecPtySize {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ExecStartRequest {
+    /// Broker-owned creation intent id used to make session creation idempotent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_id: Option<String>,
     /// Shell command line.
     pub cmd: String,
     /// Working directory override.

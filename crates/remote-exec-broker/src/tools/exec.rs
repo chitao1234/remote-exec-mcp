@@ -43,7 +43,8 @@ pub async fn exec_command(
         "exec command requested"
     );
 
-    let request = ExecStartRequest {
+    let mut request = ExecStartRequest {
+        creation_id: None,
         cmd: input.cmd.clone(),
         workdir: input.workdir.clone(),
         shell: input.shell.clone(),
@@ -52,7 +53,15 @@ pub async fn exec_command(
         max_output_tokens: input.max_output_tokens,
         login: input.login,
     };
-    let response = state.exec_start(&input.target, &request).await?;
+    let pending = state.begin_exec_creation(&input.target, &request).await?;
+    request.creation_id = Some(pending.session_id.clone());
+    let response = match state.exec_start(&input.target, &request).await {
+        Ok(response) => response,
+        Err(error) => {
+            state.abandon_exec_creation(&pending.session_id).await;
+            return Err(error);
+        }
+    };
     validate_exec_response(&response)?;
 
     let session_command = input.cmd.clone();
@@ -66,6 +75,7 @@ pub async fn exec_command(
         {
             if let Some(started) = state
                 .start_exec_stream(
+                    &pending.session_id,
                     &input.target,
                     &start.daemon_session_id,
                     &daemon_instance_id,
@@ -97,16 +107,26 @@ pub async fn exec_command(
                     "exec command streamed"
                 );
                 if !running {
-                    state.remove_exec_session(&started.public_session_id).await;
+                    state
+                        .remove_exec_session(&started.public_session_id)
+                        .await?;
                 }
                 return Ok(output);
             }
         }
+        state
+            .register_exec_session(
+                &pending.session_id,
+                &start.daemon_session_id,
+                &daemon_instance_id,
+            )
+            .await?;
+    } else {
+        state.abandon_exec_creation(&pending.session_id).await;
     }
 
     let session_id = if response.running() {
-        let start_response = exec_start_response(response.clone())?;
-        register_public_session(state, &input.target, &session_command, &start_response).await
+        Some(pending.session_id.clone())
     } else {
         None
     };
@@ -207,7 +227,7 @@ async fn write_stdin_streamed(
         {
             Ok(written) => written,
             Err(error) => {
-                state.remove_exec_session(&input.session_id).await;
+                let _ = state.remove_exec_session(&input.session_id).await;
                 return Err(error);
             }
         };
@@ -231,7 +251,7 @@ async fn write_stdin_streamed(
     let fetch = view.fetch(input.max_output_tokens).await;
     state
         .record_exec_delivered(&input.session_id, fetch.to_offset)
-        .await;
+        .await?;
     let running = fetch.running;
     let output = push_output(
         view.target.clone(),
@@ -241,36 +261,13 @@ async fn write_stdin_streamed(
         warnings,
     )?;
     if !running {
-        state.remove_exec_session(&input.session_id).await;
+        state.remove_exec_session(&input.session_id).await?;
     }
     Ok(WriteStdinCompletion {
         output,
         running,
         exit_code: fetch.exit_code,
     })
-}
-
-async fn register_public_session(
-    state: &crate::BrokerState,
-    target: &str,
-    session_command: &str,
-    response: &ExecStartResponse,
-) -> Option<String> {
-    if !response.response.running() {
-        return None;
-    }
-
-    Some(
-        state
-            .register_exec_session(
-                target,
-                response.daemon_session_id.clone(),
-                response.response.output().daemon_instance_id.clone(),
-                session_command.to_string(),
-            )
-            .await
-            .public_session_id,
-    )
 }
 
 fn exec_command_output(

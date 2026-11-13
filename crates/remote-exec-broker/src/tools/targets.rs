@@ -17,6 +17,7 @@ pub async fn list_targets(
             name: snapshot.name,
             healthy: snapshot.healthy,
             health_status: public_health_status(snapshot.health_status),
+            identity_verified: snapshot.identity_verified,
             daemon_info: snapshot.daemon_info.map(public_daemon_info),
         });
     }

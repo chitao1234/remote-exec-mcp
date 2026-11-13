@@ -20,6 +20,7 @@ fn assert_pem_pair(cert_pem: &str, key_pem: &str) {
 #[test]
 fn rejects_duplicate_targets() {
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![
@@ -35,6 +36,7 @@ fn rejects_duplicate_targets() {
 #[test]
 fn rejects_empty_common_names() {
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: " ".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
@@ -43,6 +45,7 @@ fn rejects_empty_common_names() {
     assert!(error.to_string().contains("CA common name cannot be empty"));
 
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "\t".to_string(),
         daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
@@ -58,6 +61,7 @@ fn rejects_empty_common_names() {
 #[test]
 fn daemon_cert_spec_validates_without_dev_init_wrapper() {
     let daemon = DaemonCertSpec {
+        daemon_id: None,
         target: "bad target".to_string(),
         sans: vec![SubjectAltName::Dns("builder-a.example.com".to_string())],
     };
@@ -71,6 +75,7 @@ fn daemon_cert_spec_validates_without_dev_init_wrapper() {
     );
 
     let daemon = DaemonCertSpec {
+        daemon_id: None,
         target: "builder-a".to_string(),
         sans: vec![SubjectAltName::Dns(" ".to_string())],
     };
@@ -81,9 +86,11 @@ fn daemon_cert_spec_validates_without_dev_init_wrapper() {
 #[test]
 fn generates_bundle_for_requested_targets() {
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec {
+            daemon_id: None,
             target: "builder-a".to_string(),
             sans: vec![
                 SubjectAltName::Dns("builder-a.example.com".to_string()),
@@ -118,6 +125,7 @@ fn generates_bundle_for_requested_targets() {
 #[test]
 fn writes_dev_init_bundle_with_expected_paths() {
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
@@ -159,6 +167,7 @@ fn writes_dev_init_bundle_with_expected_paths() {
 #[test]
 fn force_rewrite_of_ca_pair_does_not_delete_destination_before_replace() {
     let spec = DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],

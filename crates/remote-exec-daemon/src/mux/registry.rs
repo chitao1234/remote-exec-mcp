@@ -1,13 +1,17 @@
-//! Per-broker current-connection fencing.
+//! Per-broker current-connection fencing and object ownership state.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::ownership::{Ownership, OwnershipLimits};
+
 #[derive(Debug, Default)]
 pub(crate) struct MuxRegistry {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
+    ownership: Ownership,
+    allowed_brokers: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -17,6 +21,25 @@ struct ConnectionEntry {
 }
 
 impl MuxRegistry {
+    pub(crate) fn new(limits: OwnershipLimits, allowed_brokers: Vec<String>) -> Self {
+        Self {
+            connections: Mutex::new(HashMap::new()),
+            ownership: Ownership::new(limits),
+            allowed_brokers,
+        }
+    }
+
+    pub(crate) fn ownership(&self) -> &Ownership {
+        &self.ownership
+    }
+
+    /// Whether `broker_id` is in the configured principal allowlist. An empty
+    /// allowlist accepts any self-asserted broker id (plaintext compatibility).
+    pub(crate) fn broker_allowed(&self, broker_id: &str) -> bool {
+        self.allowed_brokers.is_empty()
+            || self.allowed_brokers.iter().any(|entry| entry == broker_id)
+    }
+
     /// Make `connection_id` current for `broker_id` and return the previous
     /// connection's cancellation token.
     pub(crate) fn install(
@@ -46,5 +69,24 @@ impl MuxRegistry {
         if current {
             connections.remove(broker_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MuxRegistry;
+    use crate::ownership::OwnershipLimits;
+
+    #[test]
+    fn broker_allowlist_rejects_unlisted_principals() {
+        let registry = MuxRegistry::new(OwnershipLimits::default(), vec!["broker-a".to_string()]);
+        assert!(registry.broker_allowed("broker-a"));
+        assert!(!registry.broker_allowed("broker-b"));
+    }
+
+    #[test]
+    fn empty_allowlist_keeps_plaintext_compatibility() {
+        let registry = MuxRegistry::new(OwnershipLimits::default(), Vec::new());
+        assert!(registry.broker_allowed("any"));
     }
 }

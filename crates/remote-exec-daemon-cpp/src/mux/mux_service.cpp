@@ -20,10 +20,17 @@ MuxService::MuxService(
     std::shared_ptr<TranscriptStore> transcript_store,
     const MuxRpc* mux_rpc
 )
-    : session_options_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
-      active_(), listener_connections_(), reverse_closed_(), current_() {
+    : session_options_(), ownership_(new MuxOwnership(
+                              config.max_sessions_per_broker,
+                              config.max_forward_streams_per_broker,
+                              static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
+                          )),
+      loops_(loops), mutex_(), on_listener_closed_(on_listener_closed), active_(),
+      listener_connections_(), reverse_closed_(), current_() {
     session_options_.config = &config;
     session_options_.metadata = &metadata;
+    session_options_.ownership = ownership_;
+    session_options_.allowed_brokers = config.allowed_brokers;
     session_options_.mux_rpc = mux_rpc;
     session_options_.exec = exec;
     session_options_.transcript_store = transcript_store;

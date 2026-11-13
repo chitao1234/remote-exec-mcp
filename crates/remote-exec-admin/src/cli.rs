@@ -43,6 +43,12 @@ pub struct DevInitArgs {
     #[arg(long, default_value = "remote-exec-broker")]
     pub broker_common_name: String,
 
+    #[arg(long)]
+    pub broker_id: Option<String>,
+
+    #[arg(long = "daemon-id")]
+    pub daemon_ids: Vec<String>,
+
     #[arg(long, default_value_t = false)]
     pub force: bool,
 
@@ -88,6 +94,9 @@ pub struct IssueBrokerArgs {
     #[arg(long, default_value = "remote-exec-broker")]
     pub broker_common_name: String,
 
+    #[arg(long)]
+    pub broker_id: Option<String>,
+
     #[arg(long, default_value_t = false)]
     pub force: bool,
 }
@@ -108,6 +117,9 @@ pub struct IssueDaemonArgs {
 
     #[arg(long = "san")]
     pub sans: Vec<String>,
+
+    #[arg(long)]
+    pub daemon_id: Option<String>,
 
     #[arg(long, default_value_t = false)]
     pub force: bool,

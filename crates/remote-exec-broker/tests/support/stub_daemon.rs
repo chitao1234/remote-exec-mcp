@@ -275,6 +275,7 @@ async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoRes
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
     Json(TargetInfoResponse {
+        daemon_id: "stub-daemon".to_string(),
         target: state.target,
         daemon_instance_id,
         identity: DaemonIdentity {

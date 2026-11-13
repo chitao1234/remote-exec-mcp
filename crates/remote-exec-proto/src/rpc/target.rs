@@ -41,6 +41,9 @@ impl TargetCapabilities {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetInfoResponse {
     pub target: String,
+    /// Stable daemon principal.
+    #[serde(default)]
+    pub daemon_id: String,
     pub daemon_instance_id: String,
     #[serde(flatten)]
     pub identity: DaemonIdentity,

@@ -72,6 +72,7 @@ fn test_exec_start_request(
     login: Option<bool>,
 ) -> ExecStartRequest {
     ExecStartRequest {
+        creation_id: None,
         cmd: cmd.to_string(),
         workdir: None,
         shell: shell.map(str::to_owned),
@@ -341,6 +342,7 @@ async fn assert_windows_tty_session_answers_terminal_queries(
         .rpc::<ExecStartRequest, ExecResponse>(
             "/v1/exec/start",
             &ExecStartRequest {
+                creation_id: None,
                 cmd: "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
                 workdir: None,
                 shell: Some("cmd.exe".to_string()),

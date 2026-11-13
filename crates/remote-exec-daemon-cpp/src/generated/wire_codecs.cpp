@@ -1260,6 +1260,16 @@ bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("daemon_id");
+        if (it != value.end()) {
+            if (!decode_string(*it, &out->daemon_id, "TargetInfoResponse.daemon_id", error)) {
+                return false;
+            }
+        } else {
+            out->daemon_id = {};
+        }
+    }
+    {
         const auto it = value.find("daemon_instance_id");
         if (it == value.end()) {
             return fail("TargetInfoResponse.daemon_instance_id is required", error);
@@ -1314,6 +1324,7 @@ bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
 Json encode(const TargetInfoResponse& value) {
     Json out = Json::object();
     out["target"] = value.target;
+    out["daemon_id"] = value.daemon_id;
     out["daemon_instance_id"] = value.daemon_instance_id;
     {
         const Json flat = encode(value.identity);
@@ -1367,6 +1378,20 @@ Json encode(const ExecPtySize& value) {
 bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ExecStartRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("creation_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->creation_id.value,
+                    "ExecStartRequest.creation_id",
+                    error
+                )) {
+                return false;
+            }
+            out->creation_id.has = true;
+        }
     }
     {
         const auto it = value.find("cmd");
@@ -1446,6 +1471,9 @@ bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
 
 Json encode(const ExecStartRequest& value) {
     Json out = Json::object();
+    if (value.creation_id.has) {
+        out["creation_id"] = value.creation_id.value;
+    }
     out["cmd"] = value.cmd;
     if (value.workdir.has) {
         out["workdir"] = value.workdir.value;

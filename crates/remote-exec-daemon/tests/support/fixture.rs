@@ -31,6 +31,7 @@ impl TlsClientConfig {
 pub struct DaemonFixture {
     pub _tempdir: TempDir,
     pub addr: SocketAddr,
+    broker_id: String,
     tls: Option<TlsClientConfig>,
     #[allow(dead_code, reason = "Shared across daemon integration test crates")]
     pub workdir: PathBuf,
@@ -51,6 +52,7 @@ impl DaemonFixture {
         Self {
             _tempdir: tempdir,
             addr,
+            broker_id: unique_broker_id(),
             tls,
             workdir,
             shutdown: Some(shutdown),
@@ -60,7 +62,7 @@ impl DaemonFixture {
 
     pub async fn connect_mux(&self) -> super::mux_client::TestMux {
         let io = connect_io(self.addr, self.tls.as_ref()).await.unwrap();
-        super::mux_client::connect_io(io, &unique_broker_id()).await
+        super::mux_client::connect_io(io, &self.broker_id).await
     }
 
     pub async fn rpc<Req, Resp>(&self, path: &str, body: &Req) -> Resp
@@ -78,7 +80,7 @@ impl DaemonFixture {
     {
         let operation = operation_for_path(path);
         let io = connect_io(self.addr, self.tls.as_ref()).await?;
-        let mux = super::mux_client::try_connect_io(io, &unique_broker_id()).await?;
+        let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
         let mut stream = mux.write_request(operation, body).await;
         read_response_json(&mut stream, operation)
             .await
@@ -92,7 +94,7 @@ impl DaemonFixture {
         let operation = operation_for_path(path);
         let mux = super::mux_client::connect_io(
             connect_io(self.addr, self.tls.as_ref()).await.unwrap(),
-            &unique_broker_id(),
+            &self.broker_id,
         )
         .await;
         let mut stream = mux.write_request(operation, body).await;

@@ -69,8 +69,16 @@ impl CertificateAuthority {
     }
 
     pub fn issue_broker_cert(&self, common_name: &str) -> anyhow::Result<GeneratedPemPair> {
+        self.issue_broker_cert_with_principal(common_name, None)
+    }
+
+    pub fn issue_broker_cert_with_principal(
+        &self,
+        common_name: &str,
+        broker_id: Option<&str>,
+    ) -> anyhow::Result<GeneratedPemPair> {
         let key = KeyPair::generate()?;
-        let params = broker_params(common_name)?;
+        let params = broker_params(common_name, broker_id)?;
         let cert = params.signed_by(&key, &self.issuer)?;
         Ok(GeneratedPemPair {
             cert_pem: cert.pem(),
@@ -89,12 +97,25 @@ impl CertificateAuthority {
     }
 
     pub fn issue_reverse_broker_cert(&self, common_name: &str) -> anyhow::Result<GeneratedPemPair> {
+        self.issue_reverse_broker_cert_with_principal(common_name, None)
+    }
+
+    pub fn issue_reverse_broker_cert_with_principal(
+        &self,
+        common_name: &str,
+        broker_id: Option<&str>,
+    ) -> anyhow::Result<GeneratedPemPair> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec![common_name.to_string()])?;
         params
             .distinguished_name
             .push(DnType::CommonName, common_name);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        if let Some(broker_id) = broker_id {
+            params.subject_alt_names.push(SanType::URI(
+                crate::Principal::broker(broker_id).uri().try_into()?,
+            ));
+        }
         let cert = params.signed_by(&key, &self.issuer)?;
         Ok(GeneratedPemPair {
             cert_pem: cert.pem(),
@@ -103,8 +124,19 @@ impl CertificateAuthority {
     }
 
     pub fn issue_reverse_daemon_cert(&self, target: &str) -> anyhow::Result<GeneratedPemPair> {
+        self.issue_reverse_daemon_cert_with_principal(target, target)
+    }
+
+    pub fn issue_reverse_daemon_cert_with_principal(
+        &self,
+        target: &str,
+        daemon_id: &str,
+    ) -> anyhow::Result<GeneratedPemPair> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::new())?;
+        params.subject_alt_names.push(SanType::URI(
+            crate::Principal::daemon(daemon_id).uri().try_into()?,
+        ));
         params.distinguished_name.push(DnType::CommonName, target);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &self.issuer)?;
@@ -134,7 +166,8 @@ pub fn build_dev_init_bundle_from_ca(
 ) -> anyhow::Result<GeneratedDevInitBundle> {
     spec.validate()?;
 
-    let broker = ca.issue_broker_cert(&spec.broker_common_name)?;
+    let broker =
+        ca.issue_broker_cert_with_principal(&spec.broker_common_name, spec.broker_id.as_deref())?;
     let reverse_broker = broker.clone();
     let mut daemons = BTreeMap::new();
     let mut reverse_daemons = BTreeMap::new();
@@ -204,7 +237,7 @@ fn certificate_public_key_der(cert_pem: &str) -> anyhow::Result<Vec<u8>> {
     Ok(parsed.public_key().raw.to_vec())
 }
 
-fn broker_params(common_name: &str) -> anyhow::Result<CertificateParams> {
+fn broker_params(common_name: &str, broker_id: Option<&str>) -> anyhow::Result<CertificateParams> {
     let mut params = CertificateParams::new(vec![common_name.to_string()])?;
     params
         .distinguished_name
@@ -213,6 +246,11 @@ fn broker_params(common_name: &str) -> anyhow::Result<CertificateParams> {
         ExtendedKeyUsagePurpose::ClientAuth,
         ExtendedKeyUsagePurpose::ServerAuth,
     ];
+    if let Some(broker_id) = broker_id {
+        params.subject_alt_names.push(SanType::URI(
+            crate::Principal::broker(broker_id).uri().try_into()?,
+        ));
+    }
     Ok(params)
 }
 
@@ -234,6 +272,16 @@ fn daemon_params(daemon: &DaemonCertSpec) -> anyhow::Result<CertificateParams> {
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
+    params.subject_alt_names.push(SanType::URI(
+        crate::Principal::daemon(
+            daemon
+                .daemon_id
+                .as_deref()
+                .unwrap_or(daemon.target.as_str()),
+        )
+        .uri()
+        .try_into()?,
+    ));
 
     for san in &daemon.sans {
         if let SubjectAltName::Ip(addr) = san {
@@ -253,7 +301,7 @@ mod tests {
 
     #[test]
     fn broker_params_use_client_and_server_auth_with_dns_san() {
-        let params = broker_params("remote-exec-broker").expect("broker params");
+        let params = broker_params("remote-exec-broker", None).expect("broker params");
         assert_eq!(
             params.extended_key_usages,
             vec![

@@ -63,7 +63,8 @@ fn dev_init_writes_expected_files_and_config_snippets() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("client_cert_pem"));
-    assert!(stdout.contains("expected_daemon_name = \"builder-a\""));
+    assert!(stdout.contains("expected_daemon_id = \""));
+    assert!(stdout.contains("\ndaemon_id = \""));
     assert!(stdout.contains("cert_pem"));
     assert!(stdout.contains("builder-a.example.com"));
     assert!(stdout.contains("# base_url = \"https://builder-a.example.com:9443\""));

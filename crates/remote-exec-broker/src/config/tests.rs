@@ -16,6 +16,7 @@ base_url = "https://127.0.0.1:8443"
 ca_pem = "/tmp/ca.pem"
 client_cert_pem = "/tmp/broker.pem"
 client_key_pem = "/tmp/broker.key"
+expected_daemon_name = "{name}"
 "#
         )
     } else {
@@ -23,6 +24,7 @@ client_key_pem = "/tmp/broker.key"
             r#"[targets.{name}]
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
+expected_daemon_name = "{name}"
 "#
         )
     }
@@ -124,6 +126,7 @@ async fn load_accepts_remote_target_timeout_config() {
         r#"[targets.builder-a]
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
+expected_daemon_name = "builder-a"
 
 [targets.builder-a.timeouts]
 connect_ms = 1234
@@ -248,6 +251,7 @@ async fn load_rejects_zero_remote_target_timeout() {
         r#"[targets.builder-a]
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
+expected_daemon_name = "builder-a"
 
 [targets.builder-a.timeouts]
 request_ms = 0
@@ -356,6 +360,7 @@ base_url = "https://127.0.0.1:8443"
 ca_pem = "/tmp/ca.pem"
 client_cert_pem = "/tmp/broker.pem"
 client_key_pem = "/tmp/broker.key"
+expected_daemon_name = "{name}"
 "#,
     )
     .await
@@ -679,6 +684,7 @@ async fn load_rejects_server_name_skip_for_http_target() {
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
 skip_server_name_verification = true
+expected_daemon_name = "builder-xp"
 "#,
     )
     .await
@@ -702,6 +708,7 @@ async fn load_rejects_server_cert_pin_for_http_target() {
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
 pinned_server_cert_pem = "/tmp/pin.pem"
+expected_daemon_name = "builder-xp"
 "#,
     )
     .await
@@ -832,4 +839,46 @@ async fn exec_output_rejects_an_invalid_ttl() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("invalid duration"), "{err}");
+}
+
+#[tokio::test]
+async fn duplicate_expected_daemon_ids_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = load_config(
+        &dir,
+        r#"[targets.builder-a]
+base_url = "http://127.0.0.1:8181"
+allow_insecure_http = true
+expected_daemon_id = "daemon-a"
+
+[targets.builder-b]
+base_url = "http://127.0.0.1:8182"
+allow_insecure_http = true
+expected_daemon_id = "daemon-a"
+"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("both expect daemon `daemon-a`"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn targets_require_a_daemon_identity_expectation() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = load_config(
+        &dir,
+        r#"[targets.builder-a]
+base_url = "http://127.0.0.1:8181"
+allow_insecure_http = true
+"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("must set expected_daemon_id"),
+        "unexpected error: {err}"
+    );
 }

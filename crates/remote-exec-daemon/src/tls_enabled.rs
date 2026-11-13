@@ -98,10 +98,105 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
     } else {
         inner
     };
+    let verifier = Arc::new(PrincipalClientCertificateVerifier::new(
+        verifier,
+        daemon_config.allowed_brokers.clone(),
+    )) as Arc<dyn ClientCertVerifier>;
 
     Ok(ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?)
+}
+
+#[derive(Debug)]
+struct PrincipalClientCertificateVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    allowed_brokers: Vec<String>,
+}
+
+impl PrincipalClientCertificateVerifier {
+    fn new(inner: Arc<dyn ClientCertVerifier>, allowed_brokers: Vec<String>) -> Self {
+        Self {
+            inner,
+            allowed_brokers,
+        }
+    }
+}
+
+impl ClientCertVerifier for PrincipalClientCertificateVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        if self.allowed_brokers.is_empty() {
+            return Ok(ClientCertVerified::assertion());
+        }
+        let broker_id = remote_exec_pki::required_principal_id(
+            end_entity.as_ref(),
+            remote_exec_pki::Principal::Broker(String::new()),
+            "client",
+        )
+        .map_err(|error| rustls::Error::General(error.to_string()))?;
+        if !self
+            .allowed_brokers
+            .iter()
+            .any(|allowed| allowed == &broker_id)
+        {
+            return Err(rustls::Error::General(
+                "client certificate broker principal is not allowlisted".to_string(),
+            ));
+        }
+        if remote_exec_pki::certificate_principals(end_entity.as_ref())
+            .map_err(|error| rustls::Error::General(error.to_string()))?
+            .iter()
+            .filter(|principal| matches!(principal, remote_exec_pki::Principal::Broker(_)))
+            .count()
+            != 1
+        {
+            return Err(rustls::Error::General(
+                "client certificate must carry exactly one broker principal".to_string(),
+            ));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 #[derive(Debug)]
@@ -209,4 +304,97 @@ fn load_pinned_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
         .into_iter()
         .map(|cert| cert.as_ref().to_vec())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustls::DigitallySignedStruct;
+    use rustls::pki_types::{CertificateDer, UnixTime};
+    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+    use rustls::{DistinguishedName, SignatureScheme};
+
+    use super::PrincipalClientCertificateVerifier;
+
+    #[derive(Debug)]
+    struct AcceptAny;
+
+    impl ClientCertVerifier for AcceptAny {
+        fn offer_client_auth(&self) -> bool {
+            true
+        }
+
+        fn client_auth_mandatory(&self) -> bool {
+            true
+        }
+
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: UnixTime,
+        ) -> Result<ClientCertVerified, rustls::Error> {
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    fn broker_certificate(broker_id: &str) -> CertificateDer<'static> {
+        crate::tls::install_crypto_provider().unwrap();
+        let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
+        let pair = ca
+            .issue_broker_cert_with_principal("broker", Some(broker_id))
+            .unwrap();
+        let mut reader = std::io::Cursor::new(pair.cert_pem.as_bytes());
+        rustls_pemfile::certs(&mut reader).next().unwrap().unwrap()
+    }
+
+    #[test]
+    fn allowlisted_broker_principal_is_accepted() {
+        let verifier = PrincipalClientCertificateVerifier::new(
+            Arc::new(AcceptAny),
+            vec!["broker-a".to_string()],
+        );
+        verifier
+            .verify_client_cert(&broker_certificate("broker-a"), &[], UnixTime::now())
+            .expect("allowlisted broker should verify");
+    }
+
+    #[test]
+    fn unlisted_broker_principal_is_rejected() {
+        let verifier = PrincipalClientCertificateVerifier::new(
+            Arc::new(AcceptAny),
+            vec!["broker-a".to_string()],
+        );
+        let error = verifier
+            .verify_client_cert(&broker_certificate("broker-b"), &[], UnixTime::now())
+            .unwrap_err();
+        assert!(error.to_string().contains("not allowlisted"));
+    }
 }

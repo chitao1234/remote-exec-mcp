@@ -68,6 +68,7 @@ private:
     );
 
     MuxSession::Options session_options_;
+    std::shared_ptr<MuxOwnership> ownership_;
     std::vector<EventLoop*> loops_;
     BasicMutex mutex_;
     std::function<void(std::size_t)> on_listener_closed_;

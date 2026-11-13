@@ -184,6 +184,13 @@ Common rules:
   so output produced while no client is attached is not lost. The window is trimmed from
   the oldest bytes and is not durable across a daemon restart. On a host that
   shares a replay directory, each daemon needs a unique `daemon_id`.
+- Broker and daemon identities are persisted atomically in dedicated
+  `state_dir` directories (`identity.json` plus an exclusive runtime lock).
+  The broker also stores durable public session mappings and delivery cursors in
+  `state_dir/sessions.json`; this store is independent of transcript retention.
+  Missing, corrupt, or conflicting identity state fails closed. One configured
+  target per `expected_daemon_id`; use `alternative_addresses` for multiple
+  network paths.
 
 On macOS, use an existing directory such as `/Users/you/work` in place of the
 examples' `/srv/work` paths. The broker and daemons support native command
@@ -254,7 +261,18 @@ Certificate notes:
   `IP:127.0.0.1`.
 - Generated private keys are written with restricted permissions: Unix `0600`;
   Windows DACL for current user, local Administrators, and LocalSystem.
-- `expected_daemon_name` should match the daemon's configured `target`.
+- Certificates carry stable principal URI SANs:
+  `urn:remote-exec:broker:<broker_id>` and
+  `urn:remote-exec:daemon:<daemon_id>`. `certs dev-init` generates both ids and
+  prints `expected_daemon_id` in broker snippets and `daemon_id` in daemon
+  snippets. Pass `--broker-id` or `--daemon-id target=<uuid>` to reuse an
+  existing principal; rotation keeps the same URI SAN.
+- Targets use `expected_daemon_id`; the legacy `expected_daemon_name` remains
+  accepted for compatibility. Under TLS the daemon certificate principal and
+  `Welcome.daemon_id` must match. Under plaintext the id is only an accidental
+  misrouting assertion and `list_targets` reports `identity_verified = false`.
+- Daemon `allowed_brokers` lists the authenticated broker principals accepted
+  over TLS. Restrict each certificate to one broker principal.
 - `skip_server_name_verification = true` still validates CA, key usage, and
   expiry, but skips URL host to certificate SAN matching.
 - `pinned_server_cert_pem` and `tls.pinned_client_cert_pem` add exact leaf

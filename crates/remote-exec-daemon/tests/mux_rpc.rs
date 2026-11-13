@@ -24,6 +24,7 @@ async fn mux_target_info_and_exec_round_trip() {
         .write_request(
             RpcOperation::ExecStart,
             &ExecStartRequest {
+                creation_id: None,
                 cmd: "printf mux-ok".to_string(),
                 workdir: None,
                 shell: None,

@@ -9,7 +9,7 @@ version.workspace = true
 [features]
 default = ["tls", "winpty"]
 test-support = []
-tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls", "dep:remote-exec-pki"]
 winpty = ["remote-exec-host/winpty"]
 
 [dependencies]
@@ -18,6 +18,7 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 remote-exec-host = { path = "../remote-exec-host", default-features = false }
 remote-exec-mux = { path = "../remote-exec-mux" }
+remote-exec-pki = { path = "../remote-exec-pki", optional = true }
 remote-exec-proto = { path = "../remote-exec-proto" }
 remote-exec-util = { path = "../remote-exec-util" }
 rustls = { workspace = true, optional = true }
@@ -38,7 +39,6 @@ encoding_rs = { workspace = true }
 gethostname = { workspace = true }
 image = { workspace = true }
 portable-pty = { workspace = true }
-remote-exec-pki = { path = "../remote-exec-pki" }
 remote-exec-test-support = { path = "../remote-exec-test-support" }
 rustls = { workspace = true }
 tar = { workspace = true }

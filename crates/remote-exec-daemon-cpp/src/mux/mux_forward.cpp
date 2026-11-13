@@ -64,7 +64,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         ForwardEntry()
             : role(ForwardRole::Listen), protocol(ForwardProtocol::Tcp), max_streams(1U),
               udp_stream_id(0U), next_stream_seq(1U), active_streams(0U), udp_bound(false),
-              removed(false) {}
+              removed(false), reserved(false) {}
 
         std::string forward_id;
         ForwardRole role;
@@ -78,6 +78,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         unsigned long active_streams;
         bool udp_bound;
         bool removed;
+        bool reserved;
     };
 
     struct TcpRelay {
@@ -216,18 +217,21 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
 
     Options options_;
     bool closed_;
+    std::string broker_id;
+    std::shared_ptr<MuxOwnership> ownership;
     std::map<std::string, std::shared_ptr<ForwardEntry>> forwards_;
     std::map<std::uint32_t, std::shared_ptr<TcpRelay>> tcp_relays_;
     std::map<std::uint32_t, std::shared_ptr<UdpRelay>> udp_relays_;
 };
 
 MuxForwardManager::Options::Options()
-    : limits(nullptr), loop(nullptr), pool(nullptr), open_stream(), send(), reset(), queued_bytes(),
-      mark_raw(), forget_raw() {
+    : limits(nullptr), ownership(), loop(nullptr), pool(nullptr), open_stream(), send(), reset(),
+      queued_bytes(), mark_raw(), forget_raw() {
 }
 
 MuxForwardManager::Impl::Impl(const Options& value)
-    : options_(value), closed_(false), forwards_(), tcp_relays_(), udp_relays_() {
+    : options_(value), closed_(false), broker_id(), ownership(), forwards_(), tcp_relays_(),
+      udp_relays_() {
 }
 
 MuxForwardManager::Impl::~Impl() {
@@ -318,6 +322,14 @@ bool MuxForwardManager::Impl::send_datagram(
     return send_bytes(stream_id, encoded_header, false);
 }
 
+void MuxForwardManager::set_owner(
+    const std::string& broker_id,
+    const std::shared_ptr<MuxOwnership>& ownership
+) {
+    impl_->broker_id = broker_id;
+    impl_->ownership = ownership;
+}
+
 bool MuxForwardManager::Impl::register_forward(
     const ForwardRegister& registration,
     std::string* error,
@@ -339,6 +351,9 @@ bool MuxForwardManager::Impl::register_forward(
         if (error != nullptr) {
             *error = "forward is already registered";
         }
+        return false;
+    }
+    if (ownership && !ownership->reserve_forward(broker_id, error)) {
         return false;
     }
 
@@ -380,8 +395,12 @@ bool MuxForwardManager::Impl::register_forward(
     }
 
     if (!registered) {
+        if (ownership) {
+            ownership->release_forward(broker_id);
+        }
         return false;
     }
+    entry->reserved = ownership != nullptr;
     forwards_[entry->forward_id] = entry;
     return true;
 }
@@ -574,6 +593,10 @@ void MuxForwardManager::Impl::remove_forward(const std::string& forward_id) {
     std::shared_ptr<ForwardEntry> entry = it->second;
     forwards_.erase(it);
     entry->removed = true;
+    if (entry->reserved && ownership) {
+        ownership->release_forward(broker_id);
+        entry->reserved = false;
+    }
 
     if (entry->listener.valid()) {
         if (options_.loop != nullptr) {
@@ -1116,6 +1139,10 @@ void MuxForwardManager::Impl::close() {
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::shared_ptr<ForwardEntry>& entry = entries[i];
         entry->removed = true;
+        if (entry->reserved && ownership) {
+            ownership->release_forward(broker_id);
+            entry->reserved = false;
+        }
         if (entry->listener.valid()) {
             if (options_.loop != nullptr) {
                 options_.loop->remove(entry->listener.get());

@@ -947,6 +947,11 @@ mod tests {
             target: "builder-a".to_string(),
             daemon_id: Some("daemon-a".to_string()),
             state_dir: None,
+            allowed_brokers: Vec::new(),
+            expected_broker_id: None,
+            max_sessions_per_broker: 64,
+            max_forward_streams_per_broker: 256,
+            max_transcript_bytes_per_broker: 1024 * 1024 * 1024,
             listen: addr,
             connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
             reverse: None,
@@ -999,6 +1004,7 @@ mod tests {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
+            expected_daemon_id: None,
         }
     }
 
@@ -1051,6 +1057,7 @@ mod tests {
         let response = link
             .exec_start(
                 &remote_exec_proto::rpc::ExecStartRequest {
+                    creation_id: None,
                     cmd: "printf mux-link".to_string(),
                     workdir: None,
                     shell: None,

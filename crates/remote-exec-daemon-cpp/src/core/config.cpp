@@ -567,6 +567,19 @@ DaemonConfig load_config(const std::string& path) {
     if (values.find("daemon_id") != values.end() && config.daemon_id.empty()) {
         throw std::runtime_error("daemon_id must not be empty");
     }
+    config.state_dir = read_optional_string(values, "state_dir", "");
+    config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");
+    config.expected_broker_id = read_optional_string(values, "expected_broker_id", "");
+    config.max_sessions_per_broker =
+        read_optional_unsigned_long(values, "max_sessions_per_broker", config.max_open_sessions);
+    config.max_forward_streams_per_broker =
+        read_optional_unsigned_long(values, "max_forward_streams_per_broker", 256UL);
+    config.max_transcript_bytes_per_broker =
+        read_optional_unsigned_long(values, "max_transcript_bytes_per_broker", 1073741824UL);
+    if (config.max_sessions_per_broker == 0UL || config.max_forward_streams_per_broker == 0UL
+        || config.max_transcript_bytes_per_broker == 0UL) {
+        throw std::runtime_error("per-broker limits must be greater than zero");
+    }
     if (config.connection_mode == ConnectionMode::Listen) {
         config.listen_host = read_required_string(values, "listen_host");
         config.listen_port = read_listen_port(values);

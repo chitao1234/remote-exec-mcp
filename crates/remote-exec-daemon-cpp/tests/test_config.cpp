@@ -3,6 +3,7 @@
 #include <string>
 
 #include "core/config.h"
+#include "core/identity.h"
 #include "test_filesystem.h"
 
 namespace fs = test_fs;
@@ -496,6 +497,28 @@ int main() {
               "exec_replay_total_bytes = 1024\n"
     );
     TEST_ASSERT(config_rejected(oversubscribed_replay_path));
+
+    {
+        const fs::path state = root / "identity-state";
+        DaemonConfig config;
+        config.state_dir = state.string();
+        const std::string first = load_or_initialize_daemon_identity(&config);
+        TEST_ASSERT(!first.empty());
+        TEST_ASSERT(config.daemon_id == first);
+        DaemonConfig reloaded;
+        reloaded.state_dir = state.string();
+        TEST_ASSERT(load_or_initialize_daemon_identity(&reloaded) == first);
+        DaemonConfig mismatched;
+        mismatched.state_dir = state.string();
+        mismatched.daemon_id = "00000000-0000-4000-8000-000000000001";
+        bool failed = false;
+        try {
+            (void)load_or_initialize_daemon_identity(&mismatched);
+        } catch (...) {
+            failed = true;
+        }
+        TEST_ASSERT(failed);
+    }
 
     return 0;
 }

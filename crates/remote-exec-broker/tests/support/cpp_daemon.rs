@@ -126,11 +126,13 @@ impl CppDaemonBrokerFixture {
         #[cfg(not(feature = "broker-tls"))]
         let tls_config = String::new();
         let replay_dir = tempdir.path().join("daemon-replay");
+        let state_dir = tempdir.path().join("daemon-state");
         let daemon_config_body = format!(
-            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\n{}{}",
+            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n{}{}",
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&daemon_bound_addr_file),
             cpp_config_path(&replay_dir),
+            cpp_config_path(&state_dir),
             tls_config,
             extra_daemon_config,
         );
@@ -327,11 +329,13 @@ impl CppMuxPairBrokerFixture {
             workdirs.push(daemon_workdir.clone());
             let daemon_bound_addr_file = tempdir.path().join(format!("daemon-{target}.addr"));
             let replay_dir = tempdir.path().join(format!("daemon-{target}-replay"));
+            let state_dir = tempdir.path().join(format!("daemon-{target}-state"));
             let daemon_config_body = format!(
-                "target = {target}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\n",
+                "target = {target}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
                 cpp_config_path(&daemon_workdir),
                 cpp_config_path(&daemon_bound_addr_file),
                 cpp_config_path(&replay_dir),
+                cpp_config_path(&state_dir),
             );
             let (daemon, backend_addr) = spawn_cpp_daemon_with_bound_addr(
                 &daemon_binary,
@@ -491,11 +495,13 @@ impl CrashableCppDaemonBrokerFixture {
         std::fs::create_dir_all(&local_workdir).unwrap();
         let daemon_bound_addr_file = tempdir.path().join("daemon-bound-addr.txt");
         let replay_dir = tempdir.path().join("daemon-replay");
+        let state_dir = tempdir.path().join("daemon-state");
         let daemon_config_body = format!(
-            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\n",
+            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&daemon_bound_addr_file),
-            cpp_config_path(&replay_dir)
+            cpp_config_path(&replay_dir),
+            cpp_config_path(&state_dir)
         );
         let (daemon, daemon_addr) = spawn_cpp_daemon_with_bound_addr(
             &daemon_binary,
@@ -675,11 +681,13 @@ allow_insecure_http = true
         .unwrap();
 
         let replay_dir = tempdir.path().join("daemon-replay");
+        let state_dir = tempdir.path().join("daemon-state");
         let daemon_body = format!(
-            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\n",
+            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),
+            cpp_config_path(&state_dir),
         );
         std::fs::write(&daemon_config, daemon_body).unwrap();
 

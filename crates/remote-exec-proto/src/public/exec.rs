@@ -110,6 +110,9 @@ pub struct ListTargetEntry {
     pub name: String,
     pub healthy: bool,
     pub health_status: TargetHealthStatus,
+    /// Whether the peer identity was authenticated by TLS. Plaintext peers are
+    /// self-asserted and report false.
+    pub identity_verified: bool,
     pub daemon_info: Option<ListTargetDaemonInfo>,
 }
 

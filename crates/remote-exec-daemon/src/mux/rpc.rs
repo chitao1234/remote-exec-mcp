@@ -17,6 +17,10 @@ use crate::AppState;
 
 const EXEC_RPC_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mux request dispatch threads connection identity alongside the stream"
+)]
 pub(crate) async fn handle_frame(
     mut stream: remote_exec_mux::MuxStream,
     kind: remote_exec_proto::generated::contract::MessageKind,
@@ -24,6 +28,8 @@ pub(crate) async fn handle_frame(
     state: Arc<AppState>,
     cancel: CancellationToken,
     request_timeout: Duration,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
 ) {
     let operation = match RpcOperation::from_request_kind(kind) {
         Some(operation) => operation,
@@ -38,7 +44,7 @@ pub(crate) async fn handle_frame(
     };
     let _ = cancel;
     let timeout = operation_timeout(operation, &body, request_timeout);
-    let dispatch = dispatch(&state, operation, &body);
+    let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id);
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
     let outcome = tokio::time::timeout(timeout, async {
@@ -93,16 +99,74 @@ async fn dispatch(
     state: &Arc<AppState>,
     operation: RpcOperation,
     body: &[u8],
+    ownership: &crate::ownership::Ownership,
+    broker_id: &str,
 ) -> Result<serde_json::Value, DomainError> {
     match operation {
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecStart => {
-            let request: ExecStartRequest = decode(operation, body)?;
-            to_value(remote_exec_host::exec::exec_start_local(state.clone(), request).await?)
+            let mut request: ExecStartRequest = decode(operation, body)?;
+            let admission = ownership.admit_start(broker_id, request.creation_id.as_deref())?;
+            if let Some(existing) = admission.existing_daemon_session_id {
+                let write = ExecWriteRequest {
+                    daemon_session_id: existing.clone(),
+                    chars: String::new(),
+                    yield_time_ms: Some(0),
+                    max_output_tokens: request.max_output_tokens,
+                    pty_size: None,
+                };
+                let response =
+                    remote_exec_host::exec::exec_write_local(state.clone(), write).await?;
+                if !response.running() {
+                    ownership.release_session(&existing);
+                }
+                return to_value(response);
+            }
+            request.creation_id = request.creation_id.take();
+            let creation_id = request.creation_id.clone();
+            match remote_exec_host::exec::exec_start_local(state.clone(), request).await {
+                Ok(response) => {
+                    if let Some(daemon_session_id) = response.daemon_session_id() {
+                        ownership.record_started_session(
+                            broker_id,
+                            creation_id.as_deref(),
+                            daemon_session_id,
+                        );
+                        if let Some(reservation) = admission.reservation {
+                            reservation.commit();
+                        }
+                    } else if let Some(creation_id) = creation_id.as_deref() {
+                        ownership.abandon_creation(creation_id);
+                    }
+                    to_value(response)
+                }
+                Err(error) => {
+                    if let Some(creation_id) = creation_id.as_deref() {
+                        ownership.abandon_creation(creation_id);
+                    }
+                    Err(error)
+                }
+            }
         }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
-            to_value(remote_exec_host::exec::exec_write_local(state.clone(), request).await?)
+            if state.config().allow_exec
+                && ownership
+                    .session_owner(&request.daemon_session_id)
+                    .is_some()
+                && !ownership.check_session(broker_id, &request.daemon_session_id)
+            {
+                return Err(DomainError::new(
+                    RpcErrorCode::Unauthorized,
+                    "session belongs to another broker",
+                ));
+            }
+            let session_id = request.daemon_session_id.clone();
+            let response = remote_exec_host::exec::exec_write_local(state.clone(), request).await?;
+            if !response.running() {
+                ownership.release_session(&session_id);
+            }
+            to_value(response)
         }
         RpcOperation::PatchApply => {
             let request: PatchApplyRequest = decode(operation, body)?;

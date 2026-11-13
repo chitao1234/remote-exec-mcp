@@ -19,6 +19,7 @@ pub fn write_test_certs_for_daemon_spec(
 ) -> TestCerts {
     let out_dir = dir.join("certs");
     let spec = remote_exec_pki::DevInitSpec {
+        broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![daemon_spec.clone()],

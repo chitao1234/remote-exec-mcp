@@ -56,7 +56,7 @@ pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
 ca_pem = {ca_pem}
 client_cert_pem = {broker_cert}
 client_key_pem = {broker_key}
-expected_daemon_name = {expected_daemon_name}
+expected_daemon_id = {expected_daemon_id}
 
 # Reverse target replacement:
 #   base_url = "reverse://"
@@ -67,7 +67,13 @@ expected_daemon_name = {expected_daemon_name}
             ca_pem = toml_string(manifest.ca.cert_pem.display()),
             broker_cert = toml_string(manifest.broker.cert_pem.display()),
             broker_key = toml_string(manifest.broker.key_pem.display()),
-            expected_daemon_name = toml_string(target),
+            expected_daemon_id = toml_string(
+                manifest
+                    .daemons
+                    .get(target)
+                    .map(|daemon| daemon.daemon_id.as_str())
+                    .unwrap_or(target),
+            ),
         )
         .unwrap();
     }
@@ -96,6 +102,7 @@ ca_pem = {ca_pem}
         write!(
             output,
             r#"target = {target}
+daemon_id = {daemon_id}
 # Set this to the daemon bind address.
 # listen = {listen}
 default_workdir = {default_workdir}
@@ -126,6 +133,7 @@ ca_pem = {ca_pem}
 
 "#,
             target = toml_string(target),
+            daemon_id = toml_string(&daemon.daemon_id),
             listen = toml_string("0.0.0.0:9443"),
             default_workdir = toml_string("/srv/work"),
             daemon_cert = toml_string(daemon.cert_pem().display()),
@@ -168,6 +176,7 @@ mod tests {
                     cert_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a.pem"),
                     key_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a-key.pem"),
                 },
+                daemon_id: "daemon-a".to_string(),
                 sans: vec![SubjectAltName::Dns("builder-a".to_string())],
             },
         );
@@ -189,6 +198,7 @@ mod tests {
                 key_pem: PathBuf::from(r"C:\remote-exec\fixtures\broker-key.pem"),
             },
             broker_common_name: "remote-exec-broker".to_string(),
+            broker_id: "broker-a".to_string(),
             daemons,
             reverse_broker: KeyPairPaths {
                 cert_pem: PathBuf::from(r"C:\remote-exec\fixtures\broker.pem"),

@@ -15,6 +15,7 @@
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
+#include "mux/mux_ownership.h"
 #include "runtime/app_state.h"
 
 class BlockingPool;
@@ -40,6 +41,8 @@ public:
         const AppMetadata* metadata;
         const MuxRpc* mux_rpc;
         ExecService* exec;
+        std::shared_ptr<MuxOwnership> ownership;
+        std::vector<std::string> allowed_brokers;
         std::shared_ptr<TranscriptStore> transcript_store;
         BlockingPool* pool;
         EventLoop* loop;

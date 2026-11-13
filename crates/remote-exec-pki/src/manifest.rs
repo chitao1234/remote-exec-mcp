@@ -19,6 +19,7 @@ pub struct KeyPairPaths {
 pub struct DaemonManifestEntry {
     #[serde(flatten)]
     pub paths: KeyPairPaths,
+    pub daemon_id: String,
     pub sans: Vec<SubjectAltName>,
 }
 
@@ -39,6 +40,7 @@ pub struct DevInitManifest {
     pub ca: KeyPairPaths,
     pub broker: KeyPairPaths,
     pub broker_common_name: String,
+    pub broker_id: String,
     pub daemons: BTreeMap<String, DaemonManifestEntry>,
     pub reverse_broker: KeyPairPaths,
     pub reverse_daemons: BTreeMap<String, KeyPairPaths>,
@@ -64,6 +66,10 @@ pub fn build_manifest(
                 daemon.target.clone(),
                 DaemonManifestEntry {
                     paths: paths.clone(),
+                    daemon_id: daemon
+                        .daemon_id
+                        .clone()
+                        .unwrap_or_else(|| daemon.target.clone()),
                     sans: daemon.sans.clone(),
                 },
             ))
@@ -81,6 +87,10 @@ pub fn build_manifest(
         ca,
         broker,
         broker_common_name: spec.broker_common_name.clone(),
+        broker_id: spec
+            .broker_id
+            .clone()
+            .unwrap_or_else(|| spec.broker_common_name.clone()),
         daemons: daemon_entries,
         reverse_broker,
         reverse_daemons,
@@ -100,6 +110,7 @@ mod tests {
                 cert_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a.pem"),
                 key_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a-key.pem"),
             },
+            daemon_id: "daemon-a".to_string(),
             sans: vec![SubjectAltName::Dns("builder-a".to_string())],
         };
         let value = serde_json::to_value(entry).expect("daemon manifest entry should serialize");

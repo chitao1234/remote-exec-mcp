@@ -6,6 +6,15 @@ target = "builder-a"
 # Dedicated daemon state directory for the identity file. Defaults to a
 # `daemon-state` sibling of exec_output.dir, never inside the transcript store.
 #state_dir = "/var/lib/remote-exec/daemon-state"
+# Authenticated broker principals allowed to connect over TLS. Broker
+# certificates carry a urn:remote-exec:broker:<broker_id> URI SAN.
+#allowed_brokers = ["00000000-0000-4000-8000-000000000001"]
+# Required only in reverse mode to verify the broker server principal.
+#expected_broker_id = "00000000-0000-4000-8000-000000000001"
+# Per-broker quotas. One broker never evicts another broker's work.
+#max_sessions_per_broker = 64
+#max_forward_streams_per_broker = 256
+#max_transcript_bytes_per_broker = 1073741824
 listen = "0.0.0.0:9443"
 # Must already exist when the daemon starts.
 default_workdir = "/srv/work"

@@ -104,6 +104,10 @@ pub(crate) async fn serve_stream(
         tracing::warn!("mux handshake used an empty broker id");
         return;
     }
+    if !registry.broker_allowed(&hello.broker_id) {
+        tracing::warn!(broker_id = %hello.broker_id, "mux handshake broker is not allowlisted");
+        return;
+    }
 
     let connection_id = uuid::Uuid::new_v4().to_string();
     let connection_cancel = CancellationToken::new();
@@ -126,9 +130,12 @@ pub(crate) async fn serve_stream(
     );
 
     let handle = Arc::new(handle);
+    let ownership = registry.ownership().clone();
     let forwards = Arc::new(ForwardManager::new(
         handle.clone(),
         connection_cancel.clone(),
+        hello.broker_id.clone(),
+        ownership.clone(),
     ));
     let mut requests = JoinSet::new();
     loop {
@@ -145,6 +152,8 @@ pub(crate) async fn serve_stream(
                     let state = state.clone();
                     let cancel = connection_cancel.clone();
                     let forwards = forwards.clone();
+                    let ownership = ownership.clone();
+                    let broker_id = hello.broker_id.clone();
                     requests.spawn(async move {
                         match read_frame(&mut stream).await {
                             Ok((MessageKind::ForwardDial, body)) => {
@@ -157,7 +166,7 @@ pub(crate) async fn serve_stream(
                             }
                             Ok((MessageKind::TranscriptOpen, body)) => {
                                 match serde_json::from_slice::<TranscriptOpen>(&body) {
-                                    Ok(open) => transcript::serve(stream, open, state, cancel).await,
+                                    Ok(open) => transcript::serve(stream, open, state, cancel, ownership, broker_id).await,
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid TranscriptOpen preface");
                                     }
@@ -165,7 +174,7 @@ pub(crate) async fn serve_stream(
                             }
                             Ok((MessageKind::ExecAttach, body)) => {
                                 match serde_json::from_slice::<ExecAttach>(&body) {
-                                    Ok(attach) => exec::serve_attach(stream, attach, state, cancel).await,
+                                    Ok(attach) => exec::serve_attach(stream, attach, state, cancel, ownership, broker_id).await,
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid ExecAttach preface");
                                     }
@@ -195,6 +204,8 @@ pub(crate) async fn serve_stream(
                                     state,
                                     cancel,
                                     request_timeout,
+                                    ownership,
+                                    broker_id,
                                 )
                                 .await;
                             }
@@ -227,6 +238,7 @@ pub(crate) async fn serve_stream(
 
     requests.abort_all();
     connection_cancel.cancel();
+    forwards.release_all().await;
     drop(handle);
     registry.remove(&hello.broker_id, &connection_id);
     tracing::info!(

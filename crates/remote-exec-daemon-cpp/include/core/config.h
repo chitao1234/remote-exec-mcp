@@ -113,6 +113,7 @@ struct DaemonConfig {
     Transport transport = Transport::Http;
     std::string target;
     std::string daemon_id;
+    std::string state_dir;
     std::string listen_host;
     int listen_port;
     std::string test_bound_addr_file;
@@ -140,6 +141,11 @@ struct DaemonConfig {
     unsigned long request_timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS;
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
+    std::vector<std::string> allowed_brokers;
+    std::string expected_broker_id;
+    unsigned long max_sessions_per_broker = DEFAULT_MAX_OPEN_SESSIONS;
+    unsigned long max_forward_streams_per_broker = 256UL;
+    unsigned long max_transcript_bytes_per_broker = 1073741824UL;
     ExecReplayConfig exec_replay = default_exec_replay_config();
     // Empty disables the agent-facing transcript sink on this daemon.
     std::string exec_output_dir;

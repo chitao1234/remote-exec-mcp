@@ -31,6 +31,7 @@ pub enum MuxState {
 }
 
 /// Client-side or server-side handle to a running yamux connection.
+#[derive(Clone)]
 pub struct MuxHandle {
     command_tx: mpsc::Sender<Command>,
     state: watch::Receiver<MuxState>,

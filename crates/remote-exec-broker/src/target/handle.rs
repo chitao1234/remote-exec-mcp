@@ -13,11 +13,13 @@ use tokio::sync::Mutex;
 
 use crate::daemon_client::DaemonClientError;
 
-use super::{TargetBackend, ensure_expected_daemon_name};
+use super::{TargetBackend, ensure_expected_daemon_id, ensure_expected_daemon_name};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedDaemonInfo {
     pub target: String,
+    pub daemon_id: String,
+    pub identity_verified: bool,
     pub daemon_instance_id: String,
     pub identity: DaemonIdentity,
     pub capabilities: TargetCapabilities,
@@ -199,6 +201,8 @@ impl CachedTargetHealth {
 pub struct TargetHandle {
     pub(super) backend: TargetBackend,
     expected_daemon_name: Option<String>,
+    expected_daemon_id: Option<String>,
+    identity_verified: bool,
     runtime: Arc<Mutex<TargetRuntimeState>>,
     probe_lock: Arc<Mutex<()>>,
 }
@@ -209,6 +213,10 @@ pub(crate) struct RemoteTargetHandle<'a> {
 }
 
 impl TargetHandle {
+    pub(crate) fn identity_verified(&self) -> bool {
+        self.identity_verified
+    }
+
     pub(crate) fn backend(&self) -> TargetBackend {
         self.backend.clone()
     }
@@ -216,12 +224,16 @@ impl TargetHandle {
     fn new(
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
+        expected_daemon_id: Option<String>,
+        identity_verified: bool,
         cached_daemon_info: Option<CachedDaemonInfo>,
         cached_health: Option<CachedTargetHealth>,
     ) -> Self {
         Self {
             backend,
             expected_daemon_name,
+            expected_daemon_id,
+            identity_verified,
             runtime: Arc::new(Mutex::new(TargetRuntimeState::new(
                 cached_daemon_info,
                 cached_health,
@@ -233,12 +245,19 @@ impl TargetHandle {
     pub(crate) fn verified(
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
+        expected_daemon_id: Option<String>,
+        identity_verified: bool,
         info: &TargetInfoResponse,
     ) -> Self {
         Self::new(
             backend,
             expected_daemon_name,
-            Some(Self::cache_from_target_info(info)),
+            expected_daemon_id,
+            identity_verified,
+            Some(Self::cache_from_target_info_verified(
+                info,
+                identity_verified,
+            )),
             Some(CachedTargetHealth::from_target_info(info)),
         )
     }
@@ -246,13 +265,31 @@ impl TargetHandle {
     pub(crate) fn unavailable(
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
+        expected_daemon_id: Option<String>,
+        identity_verified: bool,
     ) -> Self {
-        Self::new(backend, expected_daemon_name, None, None)
+        Self::new(
+            backend,
+            expected_daemon_name,
+            expected_daemon_id,
+            identity_verified,
+            None,
+            None,
+        )
     }
 
     fn cache_from_target_info(info: &TargetInfoResponse) -> CachedDaemonInfo {
+        Self::cache_from_target_info_verified(info, false)
+    }
+
+    fn cache_from_target_info_verified(
+        info: &TargetInfoResponse,
+        identity_verified: bool,
+    ) -> CachedDaemonInfo {
         CachedDaemonInfo {
             target: info.target.clone(),
+            daemon_id: info.daemon_id.clone(),
+            identity_verified,
             daemon_instance_id: info.daemon_instance_id.clone(),
             identity: info.identity.clone(),
             capabilities: info.capabilities.clone(),
@@ -422,6 +459,7 @@ impl TargetHandle {
             Err(err) => return Err(err.into()),
         };
         ensure_expected_daemon_name(name, self.expected_daemon_name.as_deref(), &info.target)?;
+        ensure_expected_daemon_id(name, self.expected_daemon_id.as_deref(), &info.daemon_id)?;
 
         let current_snapshot = {
             let mut runtime = self.runtime.lock().await;
@@ -470,7 +508,14 @@ impl TargetHandle {
                         name,
                         self.expected_daemon_name.as_deref(),
                         &info.target,
-                    ) {
+                    )
+                    .and_then(|()| {
+                        ensure_expected_daemon_id(
+                            name,
+                            self.expected_daemon_id.as_deref(),
+                            &info.daemon_id,
+                        )
+                    }) {
                         let error = err.to_string();
                         self.log_availability_transition_since(
                             name,
@@ -808,6 +853,7 @@ mod tests {
 
     fn target_info(daemon_instance_id: &str, daemon_version: &str) -> TargetInfoResponse {
         TargetInfoResponse {
+            daemon_id: "daemon-a".to_string(),
             target: "target-a".to_string(),
             daemon_instance_id: daemon_instance_id.to_string(),
             identity: DaemonIdentity {

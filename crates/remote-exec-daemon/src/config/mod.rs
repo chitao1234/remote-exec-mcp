@@ -88,6 +88,22 @@ pub struct DaemonConfig {
     pub process_environment: ProcessEnvironment,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// Authenticated broker principals allowed to connect over TLS. Under
+    /// plaintext these are self-asserted labels only.
+    #[serde(default)]
+    pub allowed_brokers: Vec<String>,
+    /// Broker principal expected for reverse connections.
+    #[serde(default)]
+    pub expected_broker_id: Option<String>,
+    /// Maximum concurrent sessions owned by one broker.
+    #[serde(default = "default_max_sessions_per_broker")]
+    pub max_sessions_per_broker: usize,
+    /// Maximum forward registrations owned by one broker.
+    #[serde(default = "default_max_forward_streams_per_broker")]
+    pub max_forward_streams_per_broker: usize,
+    /// Maximum transcript bytes owned by one broker.
+    #[serde(default = "default_max_transcript_bytes_per_broker")]
+    pub max_transcript_bytes_per_broker: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,6 +194,11 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
             tls: None,
+            allowed_brokers: Vec::new(),
+            expected_broker_id: None,
+            max_sessions_per_broker: default_max_sessions_per_broker(),
+            max_forward_streams_per_broker: default_max_forward_streams_per_broker(),
+            max_transcript_bytes_per_broker: default_max_transcript_bytes_per_broker(),
         }
     }
 }
@@ -204,6 +225,14 @@ impl DaemonConfig {
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
             process_environment: &self.process_environment,
+        }
+    }
+
+    pub(crate) fn ownership_limits(&self) -> crate::ownership::OwnershipLimits {
+        crate::ownership::OwnershipLimits {
+            max_sessions_per_broker: self.max_sessions_per_broker,
+            max_forward_streams_per_broker: self.max_forward_streams_per_broker,
+            max_transcript_bytes_per_broker: self.max_transcript_bytes_per_broker,
         }
     }
 
@@ -234,6 +263,28 @@ impl DaemonConfig {
         );
         if let Some(daemon_id) = &self.daemon_id {
             anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
+        }
+        anyhow::ensure!(
+            self.max_sessions_per_broker > 0,
+            "max_sessions_per_broker must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_forward_streams_per_broker > 0,
+            "max_forward_streams_per_broker must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_transcript_bytes_per_broker > 0,
+            "max_transcript_bytes_per_broker must be greater than zero"
+        );
+        for broker_id in &self.allowed_brokers {
+            uuid::Uuid::parse_str(broker_id)
+                .map_err(|_| anyhow::anyhow!("allowed_brokers entries must be UUIDs"))?;
+        }
+        if let Some(broker_id) = &self.expected_broker_id {
+            anyhow::ensure!(
+                !broker_id.is_empty(),
+                "expected_broker_id must not be empty"
+            );
         }
         match self.connection_mode {
             DaemonConnectionMode::Listen => anyhow::ensure!(
@@ -364,6 +415,18 @@ fn default_enable_transfer_compression() -> bool {
 
 fn default_max_open_sessions() -> usize {
     remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS
+}
+
+fn default_max_sessions_per_broker() -> usize {
+    remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS
+}
+
+fn default_max_forward_streams_per_broker() -> usize {
+    256
+}
+
+fn default_max_transcript_bytes_per_broker() -> u64 {
+    1024 * 1024 * 1024
 }
 
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 300_000;

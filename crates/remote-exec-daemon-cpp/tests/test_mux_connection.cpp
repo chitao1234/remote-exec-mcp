@@ -1,3 +1,4 @@
+#include "mux/mux_ownership.h"
 #include "test_assert.h"
 
 #include <atomic>
@@ -1182,6 +1183,37 @@ int run_mux_client(const std::string& endpoint, const std::string& expected_targ
 
 #endif
 
+static void test_ownership_quotas() {
+    MuxOwnership ownership(1UL, 1UL, 8U);
+    MuxOwnership::StartAdmission admission;
+    std::string error;
+    TEST_ASSERT(ownership.admit_start("broker-a", "sess_1", &admission, &error));
+    TEST_ASSERT(!admission.existing);
+    TEST_ASSERT(admission.reserved);
+    ownership.record_started_session("broker-a", "sess_1", "daemon-1");
+    TEST_ASSERT(ownership.check_session("broker-a", "daemon-1"));
+    TEST_ASSERT(!ownership.check_session("broker-b", "daemon-1"));
+
+    MuxOwnership::StartAdmission repeated;
+    TEST_ASSERT(ownership.admit_start("broker-a", "sess_1", &repeated, &error));
+    TEST_ASSERT(repeated.existing);
+    TEST_ASSERT(repeated.daemon_session_id == "daemon-1");
+
+    MuxOwnership::StartAdmission other;
+    TEST_ASSERT(!ownership.admit_start("broker-b", "sess_1", &other, &error));
+    TEST_ASSERT(ownership.admit_start("broker-b", "sess_2", &other, &error));
+    ownership.record_started_session("broker-b", "sess_2", "daemon-2");
+
+    TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
+    TEST_ASSERT(!ownership.reserve_forward("broker-a", &error));
+    TEST_ASSERT(ownership.reserve_forward("broker-b", &error));
+
+    TEST_ASSERT(ownership.claim_transcript("broker-a", "sess_a", &error));
+    TEST_ASSERT(!ownership.claim_transcript("broker-b", "sess_a", &error));
+    TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
+    TEST_ASSERT(!ownership.add_transcript_bytes("broker-a", "sess_a", 1U, &error));
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     if (argc == 4 && std::string(argv[1]) == "--client") {
@@ -1192,6 +1224,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s [--client <host:port> <target>]\n", argv[0]);
         return 2;
     }
+    test_ownership_quotas();
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
