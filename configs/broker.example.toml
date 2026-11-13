@@ -141,7 +141,8 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 # Optional. Agent-facing exec transcripts. Rust brokers archive pushed session
 # output here and return the file path as `output_path`. The store is a bounded
 # recent-output cache: finished entries are evicted by TTL and total size, and
-# live entries are trimmed only under pressure. `ttl` accepts a number of
+# live entries are rotated (prefix reclaimed) only under quota pressure. Rotation
+# advances `earliest_offset`; it is not a delivery gap. `ttl` accepts a number of
 # seconds or a value like `30m`, `24h`, or `7d`.
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"

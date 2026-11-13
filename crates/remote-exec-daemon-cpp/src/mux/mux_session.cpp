@@ -1182,22 +1182,47 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                         ? state->pending_from + static_cast<std::uint64_t>(bytes.size())
                               - state->total_bytes
                         : 0U;
-                if (ownership
-                    && !ownership->add_transcript_bytes(
-                        owning_broker,
+                if (ownership) {
+                    const std::uint64_t current =
+                        ownership->transcript_bytes_for_session(state->session_id);
+                    const std::uint64_t max = ownership->max_transcript_bytes_per_broker();
+                    if (current <= max && delta > max - current) {
+                        const std::uint64_t needed = current + delta - max;
+                        std::uint64_t freed = 0U;
+                        if (!store->rotate_for_quota(state->session_id, needed, &freed, &error)) {
+                            result->has_error = true;
+                            result->error_kind = remote_exec::contract::ErrorKind::Internal;
+                            result->code = "internal_error";
+                            result->message = error.empty() ? "failed to rotate transcript" : error;
+                            result->reset_stream = true;
+                            break;
+                        }
+                        ownership->subtract_transcript_bytes_for_session(state->session_id, freed);
+                    }
+                    if (!ownership->add_transcript_bytes(
+                            owning_broker,
+                            state->session_id,
+                            delta,
+                            &error
+                        )) {
+                        result->has_error = true;
+                        result->error_kind = remote_exec::contract::ErrorKind::ResourceExhausted;
+                        result->code = "transfer_limit_exceeded";
+                        result->message = error;
+                        result->details =
+                            Json{{"limit", "broker"}, {"resource", "transcript_bytes"}};
+                        result->reset_stream = true;
+                        break;
+                    }
+                }
+                std::vector<TranscriptRotation> rotations;
+                if (!store->append(
                         state->session_id,
-                        delta,
+                        state->pending_from,
+                        bytes,
+                        &rotations,
                         &error
                     )) {
-                    result->has_error = true;
-                    result->error_kind = remote_exec::contract::ErrorKind::ResourceExhausted;
-                    result->code = "transfer_limit_exceeded";
-                    result->message = error;
-                    result->details = Json{{"limit", "broker"}, {"resource", "transcript_bytes"}};
-                    result->reset_stream = true;
-                    break;
-                }
-                if (!store->append(state->session_id, state->pending_from, bytes, &error)) {
                     if (ownership) {
                         ownership
                             ->subtract_transcript_bytes(owning_broker, state->session_id, delta);
@@ -1208,6 +1233,14 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                     result->message = error.empty() ? "failed to append transcript" : error;
                     result->reset_stream = true;
                     break;
+                }
+                if (ownership) {
+                    for (std::size_t i = 0U; i < rotations.size(); ++i) {
+                        ownership->subtract_transcript_bytes_for_session(
+                            rotations[i].session_id,
+                            rotations[i].freed_bytes
+                        );
+                    }
                 }
                 state->pending_append = false;
                 std::uint64_t earliest = 0U;
@@ -1237,31 +1270,6 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 state->pending_append = true;
                 state->pending_from = header.from_offset;
                 state->pending_length = header.length;
-                continue;
-            }
-            if (kind == remote_exec::contract::MessageKind::TranscriptTrim) {
-                remote_exec::wire::TranscriptTrim trim;
-                if (!parsed.is_discarded()
-                    && remote_exec::wire::decode(parsed, &trim, &decode_error)) {
-                    std::uint64_t before_earliest = 0U;
-                    std::uint64_t before_total = 0U;
-                    (
-                        void
-                    )store->offsets(state->session_id, &before_earliest, &before_total, nullptr);
-                    if (store->trim_to(state->session_id, trim.through_offset, nullptr)
-                        && ownership) {
-                        std::uint64_t after_earliest = 0U;
-                        std::uint64_t after_total = 0U;
-                        (
-                            void
-                        )store->offsets(state->session_id, &after_earliest, &after_total, nullptr);
-                        ownership->subtract_transcript_bytes(
-                            owning_broker,
-                            state->session_id,
-                            before_total > after_total ? before_total - after_total : 0U
-                        );
-                    }
-                }
                 continue;
             }
             if (kind == remote_exec::contract::MessageKind::TranscriptRead) {

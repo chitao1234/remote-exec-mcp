@@ -3,7 +3,6 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     ExecExit, TerminalReason, TranscriptAck, TranscriptAppendHeader, TranscriptClose,
     TranscriptOpen, TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus,
-    TranscriptTrim,
 };
 
 mod support;
@@ -46,6 +45,12 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
         .await
         .unwrap();
     let (kind, body) = read_frame(stream).await.unwrap();
+    if kind == MessageKind::Error {
+        panic!(
+            "transcript append failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
     assert_eq!(kind, MessageKind::TranscriptAck);
     let ack: TranscriptAck = serde_json::from_slice(&body).unwrap();
     ack.through_offset
@@ -97,13 +102,6 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
     assert_eq!(kind, MessageKind::RawData);
     assert_eq!(payload, b"hello world");
 
-    write_json(
-        &mut stream,
-        MessageKind::TranscriptTrim,
-        &TranscriptTrim { through_offset: 6 },
-    )
-    .await
-    .unwrap();
     write_json(
         &mut stream,
         MessageKind::TranscriptClose,
@@ -165,6 +163,41 @@ async fn transcript_quota_error_carries_broker_details_and_releases_on_close() {
 
     let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
     assert_eq!(append(&mut stream, 0, b"four").await, 4);
+}
+
+#[tokio::test]
+async fn transcript_rotation_releases_broker_quota_before_append() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_transcript_bytes_per_broker = 4\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+    let (mut stream, opened) = open_sink(&mux, "sess_rotation_quota").await;
+
+    assert_eq!(append(&mut stream, 0, b"aaaa").await, 4);
+    assert_eq!(append(&mut stream, 4, b"bbbb").await, 8);
+
+    write_json(
+        &mut stream,
+        MessageKind::TranscriptRead,
+        &TranscriptRead {
+            from_offset: 0,
+            max_bytes: 64,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TranscriptReadResult);
+    let read: TranscriptReadResult = serde_json::from_slice(&body).unwrap();
+    assert_eq!(read.from_offset, 4);
+    assert_eq!(read.length, 4);
+    assert_eq!(read.total_bytes, 8);
+    let (kind, payload) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::RawData);
+    assert_eq!(payload, b"bbbb");
+    assert_eq!(std::fs::read_to_string(opened.path).unwrap(), "bbbb");
 }
 
 #[tokio::test]

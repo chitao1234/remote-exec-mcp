@@ -240,6 +240,41 @@ impl Ownership {
         }
     }
 
+    /// Release quota reclaimed by local transcript rotation for whichever
+    /// broker owns the session. Rotation may affect a session other than the
+    /// one being appended to, so the owner is looked up by session id.
+    pub(crate) fn subtract_transcript_bytes_for_session(
+        &self,
+        public_session_id: &str,
+        delta: u64,
+    ) {
+        let mut inner = self.lock();
+        let Some(broker_id) = inner.transcript_owners.get(public_session_id).cloned() else {
+            return;
+        };
+        if let Some(current) = inner.transcript_bytes.get_mut(&broker_id) {
+            *current = current.saturating_sub(delta);
+            if *current == 0 {
+                inner.transcript_bytes.remove(&broker_id);
+            }
+        }
+        if let Some(current) = inner.session_transcript_bytes.get_mut(public_session_id) {
+            *current = current.saturating_sub(delta);
+        }
+    }
+
+    pub(crate) fn transcript_bytes_for_session(&self, public_session_id: &str) -> u64 {
+        self.lock()
+            .session_transcript_bytes
+            .get(public_session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn max_transcript_bytes_per_broker(&self) -> u64 {
+        self.limits.max_transcript_bytes_per_broker
+    }
+
     pub(crate) fn release_transcript(&self, public_session_id: &str) {
         let mut inner = self.lock();
         let Some(broker_id) = inner.transcript_owners.remove(public_session_id) else {

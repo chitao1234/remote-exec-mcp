@@ -12,7 +12,7 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     TerminalReason, TranscriptAck, TranscriptAppendHeader, TranscriptClose, TranscriptOpen,
-    TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus, TranscriptTrim,
+    TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -146,22 +146,50 @@ pub(crate) async fn serve(
                     .from_offset
                     .saturating_add(payload.len() as u64)
                     .saturating_sub(existing_total);
+                let current = ownership.transcript_bytes_for_session(&session_id);
+                let max = ownership.max_transcript_bytes_per_broker();
+                if current.saturating_add(delta) > max {
+                    let needed = current.saturating_add(delta) - max;
+                    match store.rotate_for_quota(&session_id, needed).await {
+                        Ok(freed) => {
+                            ownership.subtract_transcript_bytes_for_session(&session_id, freed)
+                        }
+                        Err(error) => {
+                            reject(
+                                &mut stream,
+                                RpcErrorCode::Internal,
+                                &format!("failed to rotate transcript output: {error}"),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
                 if let Err(error) = ownership.add_transcript_bytes(&broker_id, &session_id, delta) {
                     let _ = write_error(&mut stream, &error).await;
                     break;
                 }
-                if let Err(error) = store
+                let rotations = match store
                     .append(&session_id, header.from_offset, &payload)
                     .await
                 {
-                    ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
-                    reject(
-                        &mut stream,
-                        RpcErrorCode::Internal,
-                        &format!("failed to append transcript output: {error}"),
-                    )
-                    .await;
-                    break;
+                    Ok(rotations) => rotations,
+                    Err(error) => {
+                        ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
+                        reject(
+                            &mut stream,
+                            RpcErrorCode::Internal,
+                            &format!("failed to append transcript output: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                for rotation in rotations {
+                    ownership.subtract_transcript_bytes_for_session(
+                        &rotation.session_id,
+                        rotation.freed_bytes,
+                    );
                 }
                 let total = match store.offsets(&session_id).await {
                     Ok((_, total)) => total,
@@ -186,15 +214,6 @@ pub(crate) async fn serve(
                 .is_err()
                 {
                     break;
-                }
-            }
-            MessageKind::TranscriptTrim => {
-                // Trim advances the delivered cursor; it does not truncate the
-                // durable transcript or release broker byte quota.
-                if let Ok(trim) = serde_json::from_slice::<TranscriptTrim>(&body) {
-                    if let Err(error) = store.trim_to(&session_id, trim.through_offset).await {
-                        tracing::debug!(%error, "transcript trim failed");
-                    }
                 }
             }
             MessageKind::TranscriptRead => {

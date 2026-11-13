@@ -40,7 +40,6 @@ enum class MessageKind {
     TranscriptOpen,
     TranscriptOpenResult,
     TranscriptAppendHeader,
-    TranscriptTrim,
     TranscriptAck,
     TranscriptRead,
     TranscriptReadResult,
@@ -109,8 +108,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 11;
     case MessageKind::TranscriptAppendHeader:
         return 12;
-    case MessageKind::TranscriptTrim:
-        return 13;
     case MessageKind::TranscriptAck:
         return 14;
     case MessageKind::TranscriptRead:
@@ -221,8 +218,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TranscriptOpenResult";
     case MessageKind::TranscriptAppendHeader:
         return "TranscriptAppendHeader";
-    case MessageKind::TranscriptTrim:
-        return "TranscriptTrim";
     case MessageKind::TranscriptAck:
         return "TranscriptAck";
     case MessageKind::TranscriptRead:
@@ -344,9 +339,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 12:
         *out = MessageKind::TranscriptAppendHeader;
-        return true;
-    case 13:
-        *out = MessageKind::TranscriptTrim;
         return true;
     case 14:
         *out = MessageKind::TranscriptAck;

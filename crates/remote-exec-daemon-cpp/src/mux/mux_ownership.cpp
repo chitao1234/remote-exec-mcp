@@ -160,6 +160,44 @@ void MuxOwnership::subtract_transcript_bytes(
     }
 }
 
+void MuxOwnership::subtract_transcript_bytes_for_session(
+    const std::string& public_session_id,
+    std::uint64_t delta
+) {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, std::string>::iterator owner =
+        transcript_owners_.find(public_session_id);
+    if (owner == transcript_owners_.end()) {
+        return;
+    }
+    const std::map<std::string, std::uint64_t>::iterator current =
+        transcript_bytes_.find(owner->second);
+    if (current != transcript_bytes_.end()) {
+        current->second = current->second > delta ? current->second - delta : 0U;
+        if (current->second == 0U) {
+            transcript_bytes_.erase(current);
+        }
+    }
+    const std::map<std::string, std::uint64_t>::iterator session =
+        session_transcript_bytes_.find(public_session_id);
+    if (session != session_transcript_bytes_.end()) {
+        session->second = session->second > delta ? session->second - delta : 0U;
+    }
+}
+
+std::uint64_t MuxOwnership::transcript_bytes_for_session(
+    const std::string& public_session_id
+) const {
+    BasicLockGuard lock(mutex_);
+    const std::map<std::string, std::uint64_t>::const_iterator session =
+        session_transcript_bytes_.find(public_session_id);
+    return session == session_transcript_bytes_.end() ? 0U : session->second;
+}
+
+std::uint64_t MuxOwnership::max_transcript_bytes_per_broker() const {
+    return max_transcript_bytes_per_broker_;
+}
+
 void MuxOwnership::release_transcript(const std::string& public_session_id) {
     BasicLockGuard lock(mutex_);
     const std::map<std::string, std::string>::iterator owner =

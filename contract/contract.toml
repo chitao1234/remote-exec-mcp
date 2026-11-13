@@ -527,9 +527,7 @@ id = 11
 name = "TranscriptAppendHeader"
 id = 12
 
-[[message]]
-name = "TranscriptTrim"
-id = 13
+# Message id 13 is reserved for the removed TranscriptTrim message.
 
 [[message]]
 name = "TranscriptAck"

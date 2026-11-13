@@ -191,10 +191,12 @@ impl ExecView {
         let offset = self.received();
         let bytes = text.as_bytes();
         match &self.transcript {
-            ViewTranscript::Local(store) => store
-                .append(&self.public_session_id, offset, bytes)
-                .await
-                .map_err(|error| error.to_string())?,
+            ViewTranscript::Local(store) => {
+                store
+                    .append(&self.public_session_id, offset, bytes)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             ViewTranscript::Remote(sink) => {
                 sink.append(offset, bytes).await?;
             }
@@ -519,17 +521,12 @@ impl ExecTranscripts {
                 let mut backlog = Vec::new();
                 let mut backlog_missing = false;
                 if let Some(delivered) = initial_delivered {
-                    if delivered < opened.received_offset {
+                    if delivered < opened.earliest_offset {
+                        backlog_missing = true;
+                    } else if delivered < opened.received_offset {
                         let wanted = max_head_bytes() + max_tail_bytes();
                         match store.read(public_session_id, delivered, wanted).await {
-                            Ok(bytes) => {
-                                backlog = bytes;
-                                if (backlog.len() as u64)
-                                    < opened.received_offset.saturating_sub(delivered)
-                                {
-                                    backlog_missing = true;
-                                }
-                            }
+                            Ok(bytes) => backlog = bytes,
                             Err(_) => backlog_missing = true,
                         }
                     }
@@ -546,7 +543,7 @@ impl ExecTranscripts {
             ViewTranscript::Remote(sink) => {
                 let location = sink.open().await.map_err(std::io::Error::other)?;
                 let backlog_missing =
-                    initial_delivered.is_some_and(|delivered| delivered < location.received_offset);
+                    initial_delivered.is_some_and(|delivered| delivered < location.earliest_offset);
                 TranscriptStart {
                     path: location.path,
                     received: location.received_offset,

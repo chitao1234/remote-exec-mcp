@@ -44,7 +44,9 @@ allow_login_shell = true
 # Optional. Agent-facing transcript sink used when this daemon is the broker's
 # `local` endpoint. The broker relays pushed session output here and returns
 # this host's file path as `output_path`. Appends are acknowledged only after
-# they are durable. `ttl` accepts seconds or a value like `24h`.
+# they are durable. The store rotates its oldest prefix under quota pressure;
+# rotation advances `earliest_offset` and releases quota, but is not a delivery
+# gap. `ttl` accepts seconds or a value like `24h`.
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216

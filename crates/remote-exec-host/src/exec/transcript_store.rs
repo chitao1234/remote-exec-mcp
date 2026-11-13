@@ -88,13 +88,19 @@ pub struct TranscriptOpenResult {
     pub status: String,
 }
 
+/// Bytes reclaimed by local transcript rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptRotation {
+    pub session_id: String,
+    pub freed_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     id: String,
     path: PathBuf,
     total_bytes: u64,
     earliest_offset: u64,
-    delivered_offset: u64,
     status: String,
     created_at_ms: u64,
     last_touched_ms: u64,
@@ -153,7 +159,6 @@ impl TranscriptStore {
             path,
             total_bytes,
             earliest_offset: 0,
-            delivered_offset: 0,
             status: status.to_string(),
             created_at_ms: now,
             last_touched_ms: now,
@@ -166,50 +171,67 @@ impl TranscriptStore {
         Ok(result)
     }
 
-    pub async fn append(&self, id: &str, from_offset: u64, bytes: &[u8]) -> std::io::Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.entry(id.to_string()).or_insert_with(|| Entry {
-            id: id.to_string(),
-            path: self.config.dir.join(format!("session-{id}.log")),
-            total_bytes: 0,
-            earliest_offset: 0,
-            delivered_offset: 0,
-            status: "running".to_string(),
-            created_at_ms: now_ms(),
-            last_touched_ms: now_ms(),
-            gaps: Vec::new(),
-        });
-        entry.last_touched_ms = now_ms();
-        if from_offset > entry.total_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "transcript append starts past the current end",
-            ));
+    pub async fn append(
+        &self,
+        id: &str,
+        from_offset: u64,
+        bytes: &[u8],
+    ) -> std::io::Result<Vec<TranscriptRotation>> {
+        let mut rotations = Vec::new();
+        {
+            let mut entries = self.entries.lock().await;
+            let entry = entries.entry(id.to_string()).or_insert_with(|| Entry {
+                id: id.to_string(),
+                path: self.config.dir.join(format!("session-{id}.log")),
+                total_bytes: 0,
+                earliest_offset: 0,
+                status: "running".to_string(),
+                created_at_ms: now_ms(),
+                last_touched_ms: now_ms(),
+                gaps: Vec::new(),
+            });
+            entry.last_touched_ms = now_ms();
+            if from_offset > entry.total_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "transcript append starts past the current end",
+                ));
+            }
+            let skip = (entry.total_bytes - from_offset).min(bytes.len() as u64) as usize;
+            if skip < bytes.len() {
+                let mut file = tokio::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&entry.path)
+                    .await?;
+                file.write_all(&bytes[skip..]).await?;
+                entry.total_bytes += (bytes.len() - skip) as u64;
+            }
+            if let Some(freed) = self.enforce_session_cap(entry).await? {
+                rotations.push(TranscriptRotation {
+                    session_id: id.to_string(),
+                    freed_bytes: freed,
+                });
+            }
         }
-        let skip = (entry.total_bytes - from_offset).min(bytes.len() as u64) as usize;
-        if skip < bytes.len() {
-            let mut file = tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&entry.path)
-                .await?;
-            file.write_all(&bytes[skip..]).await?;
-            entry.total_bytes += (bytes.len() - skip) as u64;
-        }
-        self.enforce_session_cap(entry).await?;
-        drop(entries);
-        self.enforce_total_cap().await?;
+        rotations.extend(self.enforce_total_cap().await?);
         self.persist(id).await?;
-        Ok(())
+        Ok(rotations)
     }
 
-    pub async fn trim_to(&self, id: &str, through_offset: u64) -> std::io::Result<()> {
+    /// Rotate a transcript prefix to release at most `max_free` retained bytes.
+    /// This is quota pressure, not delivery acknowledgement.
+    pub async fn rotate_for_quota(&self, id: &str, max_free: u64) -> std::io::Result<u64> {
         let mut entries = self.entries.lock().await;
-        if let Some(entry) = entries.get_mut(id) {
-            entry.delivered_offset = entry.delivered_offset.max(through_offset);
-            entry.last_touched_ms = now_ms();
+        let Some(entry) = entries.get_mut(id) else {
+            return Ok(0);
+        };
+        let target = entry.earliest_offset.saturating_add(max_free);
+        let target = self.aligned_offset(entry, target).await?;
+        let freed = self.rotate_to(entry, target).await?;
+        if freed > 0 {
+            self.persist_entry(entry).await?;
         }
-        drop(entries);
-        self.persist(id).await
+        Ok(freed)
     }
 
     pub async fn read(
@@ -262,32 +284,46 @@ impl TranscriptStore {
             .collect()
     }
 
-    async fn enforce_session_cap(&self, entry: &mut Entry) -> std::io::Result<()> {
-        if entry.total_bytes - entry.earliest_offset <= self.config.per_session_bytes {
-            return Ok(());
+    async fn enforce_session_cap(&self, entry: &mut Entry) -> std::io::Result<Option<u64>> {
+        let mut total_freed = 0u64;
+        loop {
+            let retained = retained_bytes(entry);
+            if retained <= self.config.per_session_bytes {
+                break;
+            }
+            let needed = retained - self.config.per_session_bytes;
+            let target = self
+                .aligned_offset(entry, entry.earliest_offset.saturating_add(needed))
+                .await?;
+            let freed = self.rotate_to(entry, target).await?;
+            if freed == 0 {
+                break;
+            }
+            total_freed = total_freed.saturating_add(freed);
         }
-        let hard_target = entry.total_bytes - self.config.per_session_bytes;
-        let routine_target = hard_target.min(entry.delivered_offset);
-        let mut target = self.aligned_offset(entry, routine_target).await?;
-        let mut reason = TranscriptGapReason::TranscriptTrim;
+        Ok((total_freed > 0).then_some(total_freed))
+    }
+
+    async fn rotate_to(&self, entry: &mut Entry, target: u64) -> std::io::Result<u64> {
         if target <= entry.earliest_offset {
-            target = self.aligned_offset(entry, hard_target).await?;
-            reason = TranscriptGapReason::TranscriptTrim;
+            return Ok(0);
         }
-        if target > entry.earliest_offset {
-            self.trim_entry(entry, target).await?;
-            entry.gaps.push(TranscriptGap {
-                from_offset: entry.earliest_offset,
-                to_offset: target,
-                reason,
-            });
-            entry.earliest_offset = target;
+        let before = retained_bytes(entry);
+        self.trim_entry(entry, target).await?;
+        entry.gaps.retain(|gap| gap.to_offset > target);
+        for gap in &mut entry.gaps {
+            gap.from_offset = gap.from_offset.max(target);
         }
-        Ok(())
+        entry.earliest_offset = target;
+        let after = retained_bytes(entry);
+        Ok(before.saturating_sub(after))
     }
 
     async fn aligned_offset(&self, entry: &Entry, offset: u64) -> std::io::Result<u64> {
         let offset = offset.min(entry.total_bytes);
+        if offset >= entry.total_bytes {
+            return Ok(entry.total_bytes);
+        }
         if offset <= entry.earliest_offset {
             return Ok(entry.earliest_offset);
         }
@@ -335,12 +371,13 @@ impl TranscriptStore {
         Ok(())
     }
 
-    async fn enforce_total_cap(&self) -> std::io::Result<()> {
+    async fn enforce_total_cap(&self) -> std::io::Result<Vec<TranscriptRotation>> {
+        let mut rotations = Vec::new();
         loop {
             let mut entries = self.entries.lock().await;
-            let total: u64 = entries.values().map(|entry| entry.total_bytes).sum();
+            let total: u64 = entries.values().map(retained_bytes).sum();
             if total <= self.config.total_bytes {
-                return Ok(());
+                break;
             }
             let victim = entries
                 .values()
@@ -354,34 +391,46 @@ impl TranscriptStore {
                         .map(|entry| entry.id.clone())
                 });
             let Some(victim) = victim else {
-                return Ok(());
+                break;
             };
             let finished = entries
                 .get(&victim)
                 .is_some_and(|entry| entry.status != "running");
             if finished {
                 if let Some(entry) = entries.remove(&victim) {
+                    let freed = retained_bytes(&entry);
                     let _ = tokio::fs::remove_file(&entry.path).await;
                     let _ = tokio::fs::remove_file(metadata_path(&self.config.dir, &victim)).await;
+                    if freed > 0 {
+                        rotations.push(TranscriptRotation {
+                            session_id: victim.clone(),
+                            freed_bytes: freed,
+                        });
+                    }
                 }
+                drop(entries);
                 continue;
             }
-            if let Some(entry) = entries.get_mut(&victim) {
-                let target = self
-                    .aligned_offset(entry, entry.earliest_offset + 1)
-                    .await?;
-                if target <= entry.earliest_offset {
-                    return Ok(());
-                }
-                self.trim_entry(entry, target).await?;
-                entry.gaps.push(TranscriptGap {
-                    from_offset: entry.earliest_offset,
-                    to_offset: target,
-                    reason: TranscriptGapReason::TranscriptTrim,
-                });
-                entry.earliest_offset = target;
+            let Some(entry) = entries.get_mut(&victim) else {
+                break;
+            };
+            let retained = retained_bytes(entry);
+            let over = total.saturating_sub(self.config.total_bytes);
+            let needed = over.min(retained);
+            let target = self
+                .aligned_offset(entry, entry.earliest_offset.saturating_add(needed))
+                .await?;
+            let freed = self.rotate_to(entry, target).await?;
+            if freed == 0 {
+                break;
             }
+            rotations.push(TranscriptRotation {
+                session_id: victim.clone(),
+                freed_bytes: freed,
+            });
+            self.persist_entry(entry).await?;
         }
+        Ok(rotations)
     }
 
     async fn cleanup_expired(&self) -> std::io::Result<()> {
@@ -417,7 +466,13 @@ impl TranscriptStore {
                 continue;
             }
             let bytes = tokio::fs::read(&path).await?;
-            if let Ok(loaded) = serde_json::from_slice::<Entry>(&bytes) {
+            if let Ok(mut loaded) = serde_json::from_slice::<Entry>(&bytes) {
+                loaded
+                    .gaps
+                    .retain(|gap| gap.to_offset > loaded.earliest_offset);
+                for gap in &mut loaded.gaps {
+                    gap.from_offset = gap.from_offset.max(loaded.earliest_offset);
+                }
                 entries.insert(loaded.id.clone(), loaded);
             }
         }
@@ -434,8 +489,25 @@ impl TranscriptStore {
 
     async fn persist_entry(&self, entry: &Entry) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-        tokio::fs::write(metadata_path(&self.config.dir, &entry.id), bytes).await
+        let path = metadata_path(&self.config.dir, &entry.id);
+        let temp = path.with_extension("json.tmp");
+        tokio::fs::write(&temp, bytes).await?;
+        tokio::fs::rename(&temp, &path).await
     }
+}
+
+fn retained_bytes(entry: &Entry) -> u64 {
+    let span = entry.total_bytes.saturating_sub(entry.earliest_offset);
+    let gaps: u64 = entry
+        .gaps
+        .iter()
+        .filter_map(|gap| {
+            let start = gap.from_offset.max(entry.earliest_offset);
+            let end = gap.to_offset.min(entry.total_bytes);
+            (end > start).then_some(end - start)
+        })
+        .sum();
+    span.saturating_sub(gaps)
 }
 
 fn open_result(entry: &Entry) -> TranscriptOpenResult {
@@ -498,29 +570,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_session_trim_records_gap_and_keeps_utf8_boundary() {
+    async fn per_session_rotation_keeps_quota_and_records_no_gap() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
         store.open_session("s1", "running").await.unwrap();
-        store
+        let rotations = store
             .append("s1", 0, "aé".repeat(20).as_bytes())
             .await
             .unwrap();
+        assert_eq!(rotations.len(), 1);
+        assert!(rotations[0].freed_bytes > 0);
         let entries = store.entries().await;
         assert!(entries[0].earliest_offset > 0);
         let bytes = store.read("s1", 0, 128).await.unwrap();
         assert!(std::str::from_utf8(&bytes).is_ok());
         assert!(store.entries().await[0].total_bytes - entries[0].earliest_offset <= 32);
+        assert!(
+            store
+                .entries
+                .lock()
+                .await
+                .get("s1")
+                .unwrap()
+                .gaps
+                .is_empty()
+        );
     }
 
     #[tokio::test]
     async fn total_cap_evicts_finished_entries_first() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("done", "exited").await.unwrap();
-        store.append("done", 0, &[b'x'; 32]).await.unwrap();
+        store.open_session("done-old", "exited").await.unwrap();
+        store.append("done-old", 0, &[b'x'; 32]).await.unwrap();
+        store.open_session("done-new", "exited").await.unwrap();
+        store.append("done-new", 0, &[b'z'; 32]).await.unwrap();
         store.open_session("live", "running").await.unwrap();
-        store.append("live", 0, &[b'y'; 40]).await.unwrap();
+        store.append("live", 0, &[b'y'; 32]).await.unwrap();
         let ids: Vec<String> = store
             .entries()
             .await
@@ -534,7 +620,12 @@ mod tests {
                     .into_owned()
             })
             .collect();
-        assert!(ids.iter().all(|id| !id.contains("done")));
+        assert_eq!(
+            ids.iter().filter(|id| id.contains("done-")).count(),
+            1,
+            "one finished entry should be evicted first: {ids:?}"
+        );
+        assert!(ids.iter().any(|id| id.contains("live")));
     }
 
     #[tokio::test]

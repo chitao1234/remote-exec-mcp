@@ -42,6 +42,12 @@ public:
         const std::string& public_session_id,
         std::uint64_t delta
     );
+    void subtract_transcript_bytes_for_session(
+        const std::string& public_session_id,
+        std::uint64_t delta
+    );
+    std::uint64_t transcript_bytes_for_session(const std::string& public_session_id) const;
+    std::uint64_t max_transcript_bytes_per_broker() const;
     void release_transcript(const std::string& public_session_id);
 
     MuxOwnership(const MuxOwnership&) = delete;

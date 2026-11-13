@@ -2791,28 +2791,6 @@ Json encode(const TranscriptAppendHeader& value) {
     return out;
 }
 
-bool decode(const Json& value, TranscriptTrim* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("TranscriptTrim must be an object", error);
-    }
-    {
-        const auto it = value.find("through_offset");
-        if (it == value.end()) {
-            return fail("TranscriptTrim.through_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->through_offset, "TranscriptTrim.through_offset", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const TranscriptTrim& value) {
-    Json out = Json::object();
-    out["through_offset"] = value.through_offset;
-    return out;
-}
-
 bool decode(const Json& value, TranscriptAck* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TranscriptAck must be an object", error);

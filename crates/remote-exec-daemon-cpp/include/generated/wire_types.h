@@ -73,7 +73,8 @@ enum class GapReason {
     ReplayOverflow,
     // The transcript sink was unreachable.
     SinkOutage,
-    // The transcript trimmed the oldest bytes.
+    // Recovery found the local transcript no longer had bytes the agent had
+    // not received.
     TranscriptTrim,
 };
 
@@ -539,12 +540,6 @@ struct TranscriptAppendHeader {
     std::uint64_t from_offset{};
     // Payload length in bytes.
     std::uint64_t length{};
-};
-
-// Advance the retention floor to the delivered offset.
-struct TranscriptTrim {
-    // Delivered logical offset.
-    std::uint64_t through_offset{};
 };
 
 // Acknowledge durably appended bytes.

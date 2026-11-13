@@ -49,13 +49,6 @@ pub struct TranscriptAppendHeader {
     pub length: u64,
 }
 
-/// Advance the retention floor to the delivered offset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TranscriptTrim {
-    /// Delivered logical offset.
-    pub through_offset: u64,
-}
-
 /// Acknowledge durably appended bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptAck {
@@ -120,7 +113,8 @@ pub enum GapReason {
     ReplayOverflow,
     /// The transcript sink was unreachable.
     SinkOutage,
-    /// The transcript trimmed the oldest bytes.
+    /// Recovery found the local transcript no longer had bytes the agent had
+    /// not received.
     TranscriptTrim,
 }
 

@@ -576,6 +576,165 @@ void test_transcript_sink_over_mux() {
     ::close(client_fd);
 }
 
+void test_transcript_rotation_releases_quota_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-transcript-rotation");
+    test_fs::create_directory_if_missing(root.string());
+    TranscriptStore::Config store_config;
+    store_config.dir = root.string();
+    store_config.per_session_bytes = 4U;
+    std::shared_ptr<TranscriptStore> store(new TranscriptStore(store_config));
+
+    DaemonConfig config;
+    config.target = "cpp-rotation";
+    config.daemon_id = "cpp-rotation-daemon";
+    config.max_open_sessions = 4UL;
+    config.max_transcript_bytes_per_broker = 4UL;
+    config.allow_exec = false;
+    config.allow_apply_patch = false;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-rotation-instance";
+    metadata.hostname = "cpp-rotation-host";
+    metadata.capabilities = DaemonCapabilities();
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+    BlockingPool pool(2U, 16U);
+    MuxService service(
+        config,
+        metadata,
+        nullptr,
+        &pool,
+        loops,
+        std::function<void(std::size_t)>(),
+        store,
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+
+    std::uint32_t sink = 0U;
+    TEST_ASSERT(client.open_stream(&sink));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptOpen,
+        "{\"public_session_id\":\"sess_cpp_rotation\"}"
+    );
+    std::vector<std::uint8_t> pending;
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
+    const Json opened = Json::parse(bytes_string(body), nullptr, false);
+    const std::string transcript_path = opened.value("path", std::string());
+    TEST_ASSERT(!transcript_path.empty());
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptAppendHeader,
+        "{\"from_offset\":0,\"length\":4}"
+    );
+    const std::vector<std::uint8_t> first = string_bytes("aaaa");
+    const std::vector<std::uint8_t> first_frame =
+        remote_exec::mux::encode_envelope(MessageKind::RawData, first);
+    TEST_ASSERT(client.write_stream(sink, first_frame.data(), first_frame.size()));
+    pump(client, client_fd);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptAck);
+    Json ack = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(ack.value("through_offset", 0UL) == 4UL);
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptAppendHeader,
+        "{\"from_offset\":4,\"length\":4}"
+    );
+    const std::vector<std::uint8_t> second = string_bytes("bbbb");
+    const std::vector<std::uint8_t> second_frame =
+        remote_exec::mux::encode_envelope(MessageKind::RawData, second);
+    TEST_ASSERT(client.write_stream(sink, second_frame.data(), second_frame.size()));
+    pump(client, client_fd);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptAck);
+    ack = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(ack.value("through_offset", 0UL) == 8UL);
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptRead,
+        "{\"from_offset\":0,\"max_bytes\":64}"
+    );
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptReadResult);
+    const Json read = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(read.value("from_offset", 0UL) == 4UL);
+    TEST_ASSERT(read.value("length", 0UL) == 4UL);
+    TEST_ASSERT(read.value("total_bytes", 0UL) == 8UL);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::RawData);
+    TEST_ASSERT(bytes_string(body) == "bbbb");
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptClose,
+        "{\"total_bytes\":8,\"exit\":{\"code\":0,\"wall_time_ms\":1},"
+        "\"terminal_reason\":\"exited\"}"
+    );
+    Event closed;
+    TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
+    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "bbbb");
+
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+
+    TranscriptStore reloaded(store_config);
+    TranscriptOpenResult reopened;
+    std::string reopen_error;
+    TEST_ASSERT(reloaded.open_session("sess_cpp_rotation", "exited", &reopened, &reopen_error));
+    TEST_ASSERT(reopened.earliest_offset == 4UL);
+    TEST_ASSERT(reopened.total_bytes == 8UL);
+
+    test_fs::remove_all(root);
+}
+
 void test_transfer_roundtrip_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-transfer");
     test_fs::create_directories(root);
@@ -1509,6 +1668,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
+    test_transcript_rotation_releases_quota_over_mux();
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
     test_exec_global_cap_reports_daemon_details();

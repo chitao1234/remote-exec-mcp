@@ -29,6 +29,15 @@ struct TranscriptOpenResult {
     std::string status;
 };
 
+struct TranscriptRotation {
+    TranscriptRotation() : session_id(), freed_bytes(0U) {}
+    TranscriptRotation(const std::string& id, std::uint64_t freed)
+        : session_id(id), freed_bytes(freed) {}
+
+    std::string session_id;
+    std::uint64_t freed_bytes;
+};
+
 // Bounded agent-facing transcript store for the daemon transcript sink.
 class TranscriptStore {
 public:
@@ -59,9 +68,9 @@ public:
         const std::string& id,
         std::uint64_t from_offset,
         const std::string& bytes,
+        std::vector<TranscriptRotation>* rotations,
         std::string* error
     );
-    bool trim_to(const std::string& id, std::uint64_t through_offset, std::string* error);
     bool read(
         const std::string& id,
         std::uint64_t from_offset,
@@ -70,6 +79,12 @@ public:
         std::uint64_t* from,
         std::uint64_t* total_bytes,
         std::uint64_t* earliest_offset,
+        std::string* error
+    );
+    bool rotate_for_quota(
+        const std::string& id,
+        std::uint64_t max_free,
+        std::uint64_t* freed_bytes,
         std::string* error
     );
     bool close(const std::string& id, const std::string& status, std::string* error);
@@ -83,14 +98,13 @@ public:
 private:
     struct Entry {
         Entry()
-            : id(), path(), total_bytes(0U), earliest_offset(0U), delivered_offset(0U), status(),
-              created_at_ms(0U), last_touched_ms(0U), gaps() {}
+            : id(), path(), total_bytes(0U), earliest_offset(0U), status(), created_at_ms(0U),
+              last_touched_ms(0U), gaps() {}
 
         std::string id;
         std::string path;
         std::uint64_t total_bytes;
         std::uint64_t earliest_offset;
-        std::uint64_t delivered_offset;
         std::string status;
         std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
@@ -98,10 +112,18 @@ private:
     };
 
     void cleanup_expired();
-    void enforce_total_cap();
-    bool enforce_session_cap(Entry* entry, std::string* error);
+    void load_existing();
+    void enforce_total_cap(std::vector<TranscriptRotation>* rotations);
+    bool enforce_session_cap(Entry* entry, std::uint64_t* freed_bytes, std::string* error);
     bool rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error);
     std::uint64_t aligned_offset(const Entry& entry, std::uint64_t offset) const;
+    std::uint64_t retained_bytes(const Entry& entry) const;
+    bool rotate_to(
+        Entry* entry,
+        std::uint64_t target,
+        std::uint64_t* freed_bytes,
+        std::string* error
+    );
     void persist(const Entry& entry) const;
 
     mutable BasicMutex mutex_;

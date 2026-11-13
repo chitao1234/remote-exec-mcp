@@ -179,6 +179,8 @@ Common rules:
   session, 64 entries, 1 GiB total, 24 h TTL). The transcript lives on the
   broker host when `local` is embedded and on the relayed target when `local`
   names one, so `output_path` always names the filesystem the agent shares.
+  Under quota pressure the local transcript rotates its oldest prefix, advances
+  `earliest_offset`, and releases quota; local rotation is not a delivery gap.
 - Execution hosts keep a bounded per-session output replay window
   (`[exec_replay]` for Rust; `exec_replay_dir`, `exec_replay_window_bytes`, and
   `exec_replay_total_bytes` for C++; default 16 MiB per session and 1 GiB total)
