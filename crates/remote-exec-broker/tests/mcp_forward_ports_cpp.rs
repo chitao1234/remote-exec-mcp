@@ -373,6 +373,65 @@ async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
 }
 
 #[tokio::test]
+async fn cpp_mux_tcp_forward_on_the_same_daemon_relays() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match echo_listener.accept().await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = match stream.read(&mut buf).await {
+                        Ok(0) => return,
+                        Ok(read) => read,
+                        Err(_) => return,
+                    };
+                    if stream.write_all(&buf[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_A,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    stream.write_all(b"same-cpp").await.unwrap();
+    let mut echoed = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+        .await
+        .expect("same-daemon cpp echo timed out")
+        .unwrap();
+    assert_eq!(&echoed, b"same-cpp");
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
 async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
     let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
         return;

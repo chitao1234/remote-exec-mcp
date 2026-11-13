@@ -22,7 +22,7 @@ pub(crate) struct ForwardManager {
     shutdown: CancellationToken,
     broker_id: String,
     ownership: crate::ownership::Ownership,
-    forwards: Mutex<HashMap<String, ForwardEntry>>,
+    forwards: Mutex<HashMap<(String, bool), ForwardEntry>>,
 }
 
 struct ForwardEntry {
@@ -55,8 +55,12 @@ impl ForwardManager {
         registration: ForwardRegister,
     ) -> Result<Option<String>, DomainError> {
         let mut forwards = self.forwards.lock().await;
-        if forwards.contains_key(&registration.forward_id) {
-            return Err(forward_error("forward is already registered"));
+        let key = (
+            registration.forward_id.clone(),
+            registration.role == ForwardRole::Connect,
+        );
+        if forwards.contains_key(&key) {
+            return Err(forward_error("forward role is already registered"));
         }
         self.ownership.reserve_forward(&self.broker_id)?;
 
@@ -107,7 +111,7 @@ impl ForwardManager {
         };
 
         forwards.insert(
-            registration.forward_id,
+            key,
             ForwardEntry {
                 role: registration.role,
                 protocol: registration.protocol,
@@ -121,7 +125,18 @@ impl ForwardManager {
     }
 
     pub(crate) async fn remove(&self, forward_id: &str) {
-        if let Some(entry) = self.forwards.lock().await.remove(forward_id) {
+        let removed = {
+            let mut forwards = self.forwards.lock().await;
+            let keys = forwards
+                .keys()
+                .filter(|(id, _)| id == forward_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|key| forwards.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for entry in removed {
             entry.cancel.cancel();
             self.ownership.release_forward(&entry.owner_broker_id);
         }
@@ -141,7 +156,7 @@ impl ForwardManager {
     pub(crate) async fn handle_dial(&self, mut stream: MuxStream, dial: ForwardDial) {
         let entry = {
             let forwards = self.forwards.lock().await;
-            forwards.get(&dial.forward_id).map(|entry| {
+            forwards.get(&(dial.forward_id.clone(), true)).map(|entry| {
                 (
                     entry.role,
                     entry.protocol,

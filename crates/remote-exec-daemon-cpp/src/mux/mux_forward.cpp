@@ -132,6 +132,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* endpoint
     );
     void remove_forward(const std::string& forward_id);
+    void remove_entry(const std::shared_ptr<ForwardEntry>& entry);
     void on_dial(std::uint32_t stream_id, const ForwardDial& dial);
     void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void on_stream_closed(std::uint32_t stream_id);
@@ -219,7 +220,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool closed_;
     std::string broker_id;
     std::shared_ptr<MuxOwnership> ownership;
-    std::map<std::string, std::shared_ptr<ForwardEntry>> forwards_;
+    std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>> forwards_;
     std::map<std::uint32_t, std::shared_ptr<TcpRelay>> tcp_relays_;
     std::map<std::uint32_t, std::shared_ptr<UdpRelay>> udp_relays_;
 };
@@ -347,9 +348,13 @@ bool MuxForwardManager::Impl::register_forward(
         }
         return false;
     }
-    if (forwards_.find(registration.forward_id) != forwards_.end()) {
+    const std::pair<std::string, bool> forward_key(
+        registration.forward_id,
+        registration.role == ForwardRole::Connect
+    );
+    if (forwards_.find(forward_key) != forwards_.end()) {
         if (error != nullptr) {
-            *error = "forward is already registered";
+            *error = "forward role is already registered";
         }
         return false;
     }
@@ -401,7 +406,7 @@ bool MuxForwardManager::Impl::register_forward(
         return false;
     }
     entry->reserved = ownership != nullptr;
-    forwards_[entry->forward_id] = entry;
+    forwards_[forward_key] = entry;
     return true;
 }
 
@@ -586,12 +591,22 @@ bool MuxForwardManager::Impl::register_udp_listener(
 }
 
 void MuxForwardManager::Impl::remove_forward(const std::string& forward_id) {
-    std::map<std::string, std::shared_ptr<ForwardEntry>>::iterator it = forwards_.find(forward_id);
-    if (it == forwards_.end()) {
-        return;
+    const std::pair<std::string, bool> keys[2] = {
+        std::make_pair(forward_id, false),
+        std::make_pair(forward_id, true),
+    };
+    for (std::size_t i = 0; i < 2; ++i) {
+        std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::iterator it =
+            forwards_.find(keys[i]);
+        if (it == forwards_.end()) {
+            continue;
+        }
+        remove_entry(it->second);
+        forwards_.erase(it);
     }
-    std::shared_ptr<ForwardEntry> entry = it->second;
-    forwards_.erase(it);
+}
+
+void MuxForwardManager::Impl::remove_entry(const std::shared_ptr<ForwardEntry>& entry) {
     entry->removed = true;
     if (entry->reserved && ownership) {
         ownership->release_forward(broker_id);
@@ -1050,8 +1065,8 @@ void MuxForwardManager::Impl::on_dial(std::uint32_t stream_id, const ForwardDial
         reset_stream(stream_id);
         return;
     }
-    std::map<std::string, std::shared_ptr<ForwardEntry>>::iterator it =
-        forwards_.find(dial.forward_id);
+    std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::iterator it =
+        forwards_.find(std::make_pair(dial.forward_id, true));
     if (it == forwards_.end() || it->second->removed) {
         reset_stream(stream_id);
         forget_stream(stream_id);
@@ -1129,8 +1144,8 @@ void MuxForwardManager::Impl::close() {
 
     std::vector<std::shared_ptr<ForwardEntry>> entries;
     entries.reserve(forwards_.size());
-    for (std::map<std::string, std::shared_ptr<ForwardEntry>>::const_iterator it =
-             forwards_.begin();
+    for (std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::const_iterator
+             it = forwards_.begin();
          it != forwards_.end();
          ++it) {
         entries.push_back(it->second);
