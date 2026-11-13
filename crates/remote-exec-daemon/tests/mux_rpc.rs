@@ -1,6 +1,8 @@
 use remote_exec_mux::{MuxState, RpcOperation, read_response_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::{ExecResponse, ExecStartRequest, TargetInfoResponse};
+use remote_exec_proto::rpc::{
+    ExecResponse, ExecStartRequest, ExecWriteRequest, TargetInfoResponse,
+};
 
 mod support;
 
@@ -76,4 +78,66 @@ async fn a_new_broker_connection_closes_the_previous_one() {
         closed.is_ok(),
         "the previous connection should be cancelled"
     );
+}
+
+#[tokio::test]
+async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let broker_a = support::mux_client::connect(fixture.addr, "broker-a").await;
+    let broker_b = support::mux_client::connect(fixture.addr, "broker-b").await;
+
+    let mut stream = broker_a
+        .write_request(
+            RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: "sleep 30".to_string(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                yield_time_ms: Some(100),
+                max_output_tokens: None,
+                login: None,
+            },
+        )
+        .await;
+    let started: ExecResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
+        .await
+        .unwrap();
+    let daemon_session_id = started
+        .daemon_session_id()
+        .expect("broker A should own a live session")
+        .to_string();
+
+    let mut stream = broker_b
+        .write_request(
+            RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: daemon_session_id.clone(),
+                chars: String::new(),
+                yield_time_ms: Some(0),
+                max_output_tokens: None,
+                pty_size: None,
+            },
+        )
+        .await;
+    let error = read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+        .await
+        .expect_err("broker B must not access broker A's session");
+    assert!(error.to_string().contains("unauthorized"), "{error}");
+
+    let mut stream = broker_a
+        .write_request(
+            RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id,
+                chars: String::new(),
+                yield_time_ms: Some(0),
+                max_output_tokens: None,
+                pty_size: None,
+            },
+        )
+        .await;
+    read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+        .await
+        .expect("broker A should still access its own session");
 }

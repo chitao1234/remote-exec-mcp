@@ -1,5 +1,7 @@
 #include "mux/mux_service.h"
 
+#include "core/logging.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -140,6 +142,13 @@ void MuxService::on_hello(std::uint64_t id, const std::string& broker_id) {
         current_[broker_id] = id;
     }
     if (previous) {
+        log_message(
+            LOG_ERROR,
+            "mux",
+            "broker id `" + broker_id
+                + "` opened a new connection while its previous connection was active; "
+                  "fencing the previous connection (same-broker-id contention)"
+        );
         previous->request_close();
     }
 }

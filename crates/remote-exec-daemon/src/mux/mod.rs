@@ -126,6 +126,10 @@ pub(crate) async fn serve_stream(
     if let Some(previous) =
         registry.install(&hello.broker_id, &connection_id, connection_cancel.clone())
     {
+        tracing::error!(
+            broker_id = %hello.broker_id,
+            "broker opened a new connection while its previous connection was active; fencing the previous connection (same-broker-id contention)"
+        );
         previous.cancel();
     }
 

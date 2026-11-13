@@ -24,16 +24,11 @@ struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
 
 struct ExecRpcOutcome {
-    ExecRpcOutcome()
-        : has_error(false), response(), error_kind(remote_exec::contract::ErrorKind::Internal),
-          code(), message(), retryable(false) {}
+    ExecRpcOutcome() : has_error(false), response(), error() {}
 
     bool has_error;
     remote_exec::wire::ExecResponseEnvelope response;
-    remote_exec::contract::ErrorKind error_kind;
-    std::string code;
-    std::string message;
-    bool retryable;
+    remote_exec::wire::Error error;
 };
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;

@@ -534,6 +534,13 @@ int main() {
             minimal_config_text(default_workdir) + "allowed_brokers =\n"
         );
         TEST_ASSERT(config_rejected(empty_allowlist_path));
+
+        const fs::path bad_allowlist_path = root / "bad-allowlist.ini";
+        write_text(
+            bad_allowlist_path,
+            minimal_config_text(default_workdir) + "allowed_brokers = not-a-uuid\n"
+        );
+        TEST_ASSERT(config_rejected(bad_allowlist_path));
     }
 
     return 0;

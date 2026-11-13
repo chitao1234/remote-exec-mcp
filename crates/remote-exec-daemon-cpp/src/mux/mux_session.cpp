@@ -1831,13 +1831,7 @@ void MuxSession::dispatch_exec(
                 return;
             }
             if (held.has_error) {
-                self->send_error(
-                    stream_id,
-                    held.error_kind,
-                    held.code,
-                    held.message,
-                    held.retryable
-                );
+                self->send_wire_error(stream_id, held.error);
             } else {
                 self->send_stream(
                     response_kind,
@@ -1865,6 +1859,18 @@ void MuxSession::send_error(
     bool retryable
 ) {
     send_error_with_details(stream_id, kind, code, message, retryable, Json());
+}
+
+void MuxSession::send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error) {
+    if (closed_) {
+        return;
+    }
+    send_stream(
+        remote_exec::contract::MessageKind::Error,
+        stream_id,
+        string_to_bytes(remote_exec::wire::encode(error).dump()),
+        true
+    );
 }
 
 void MuxSession::send_error_with_details(

@@ -15,6 +15,7 @@
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
+#include "generated/wire_types.h"
 #include "mux/mux_ownership.h"
 #include "runtime/app_state.h"
 
@@ -139,6 +140,7 @@ private:
         const std::string& message,
         bool retryable
     );
+    void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
     void send_error_with_details(
         std::uint32_t stream_id,
         remote_exec::contract::ErrorKind kind,

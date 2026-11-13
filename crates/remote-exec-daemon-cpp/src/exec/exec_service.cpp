@@ -76,10 +76,10 @@ ExecRpcOutcome error_outcome(
 ) {
     ExecRpcOutcome outcome;
     outcome.has_error = true;
-    outcome.error_kind = kind;
-    outcome.code = code;
-    outcome.message = message;
-    outcome.retryable = retryable;
+    outcome.error.kind = remote_exec::contract::error_kind_name(kind);
+    outcome.error.code = code;
+    outcome.error.message = message;
+    outcome.error.retryable = retryable;
     return outcome;
 }
 
@@ -95,7 +95,9 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         }
     } catch (const SessionLimitError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " rejected: " + ex.what());
-        return catalog_error("exec_session_limit_exceeded", ex.what());
+        ExecRpcOutcome outcome = catalog_error("exec_session_limit_exceeded", ex.what());
+        outcome.error.details = Json{{"limit", "daemon"}, {"resource", "sessions"}};
+        return outcome;
     } catch (const SandboxError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " denied: " + ex.what());
         return catalog_error("sandbox_denied", ex.what());
