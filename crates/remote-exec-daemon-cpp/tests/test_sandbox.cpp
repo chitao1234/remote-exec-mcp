@@ -1,4 +1,5 @@
 #include "test_assert.h"
+#include <algorithm>
 #include <string>
 #include <thread>
 
@@ -113,32 +114,72 @@ bool denied(
 
 #ifdef _WIN32
 std::string short_path_for_test(const fs::path& path) {
-#if WINVER >= 0x0400
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    char buffer[MAX_PATH];
-    const DWORD length = GetShortPathNameA(path.string().c_str(), buffer, MAX_PATH);
-    return length > 0 && length < MAX_PATH ? std::string(buffer, length) : std::string();
-#else
-    const remote_exec_win32::NativeString native = test_fs::native_from_utf8(path.string());
-    remote_exec_win32::NativeChar buffer[MAX_PATH];
-    const DWORD length = GetShortPathNameW(native.c_str(), buffer, MAX_PATH);
-    return length > 0 && length < MAX_PATH
-               ? remote_exec_win32::utf8_from_native(buffer, "short path")
-               : std::string();
-#endif
-#else
-    const remote_exec_win32::NativeString native = test_fs::native_from_utf8(path.string());
-    remote_exec_win32::NativeFindData data;
-    HANDLE find = remote_exec_win32::find_first_file_native(native.c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) {
-        return "";
+    std::string full = path.string();
+    std::replace(full.begin(), full.end(), '/', '\\');
+
+    std::string root;
+    std::string rest = full;
+    if (rest.size() >= 2U && rest[1] == ':') {
+        root = rest.substr(0U, 2U);
+        rest = rest.substr(2U);
+        if (!rest.empty() && rest[0] == '\\') {
+            root += '\\';
+            rest = rest.substr(1U);
+        }
+    } else if (rest.size() >= 2U && rest[0] == '\\' && rest[1] == '\\') {
+        const std::size_t server_end = rest.find('\\', 2U);
+        if (server_end != std::string::npos) {
+            const std::size_t share_end = rest.find('\\', server_end + 1U);
+            if (share_end == std::string::npos) {
+                root = rest + "\\";
+                rest.clear();
+            } else {
+                root = rest.substr(0U, share_end + 1U);
+                rest = rest.substr(share_end + 1U);
+            }
+        }
+    } else if (!rest.empty() && rest[0] == '\\') {
+        root = "\\";
+        rest = rest.substr(1U);
     }
-    FindClose(find);
-    if (data.cAlternateFileName[0] == 0) {
-        return "";
+
+    std::string current = root;
+    std::size_t start = 0U;
+    while (start <= rest.size()) {
+        const std::size_t end = rest.find('\\', start);
+        const std::string component =
+            rest.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!component.empty()) {
+            std::string candidate = current;
+            if (!candidate.empty() && candidate[candidate.size() - 1U] != '\\') {
+                candidate += '\\';
+            }
+            candidate += component;
+            const remote_exec_win32::NativeString native = test_fs::native_from_utf8(candidate);
+            remote_exec_win32::NativeFindData data;
+            HANDLE find = remote_exec_win32::find_first_file_native(native.c_str(), &data);
+            std::string short_component = component;
+            if (find != INVALID_HANDLE_VALUE) {
+                FindClose(find);
+                if (data.cAlternateFileName[0] != 0) {
+                    short_component = remote_exec_win32::utf8_from_native(
+                        data.cAlternateFileName,
+                        "cAlternateName"
+                    );
+                }
+            }
+            std::string base = current;
+            if (!base.empty() && base[base.size() - 1U] != '\\') {
+                base += '\\';
+            }
+            current = base + short_component;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1U;
     }
-    return remote_exec_win32::utf8_from_native(data.cAlternateFileName, "cAlternateName");
-#endif
+    return current;
 }
 
 bool distinct_short_path_for_test(const fs::path& path, std::string* short_path) {
