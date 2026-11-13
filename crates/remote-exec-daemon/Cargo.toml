@@ -14,6 +14,7 @@ winpty = ["remote-exec-host/winpty"]
 
 [dependencies]
 anyhow = { workspace = true }
+toml_edit = { workspace = true }
 fs2 = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }

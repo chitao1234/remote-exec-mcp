@@ -18,6 +18,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
+struct TranscriptLease {
+    ownership: crate::ownership::Ownership,
+    session_id: String,
+}
+
+impl Drop for TranscriptLease {
+    fn drop(&mut self) {
+        self.ownership.release_transcript(&self.session_id);
+    }
+}
+
 /// Serve one `TranscriptOpen` stream for the lifetime of a transcript.
 pub(crate) async fn serve(
     mut stream: MuxStream,
@@ -28,10 +39,6 @@ pub(crate) async fn serve(
     broker_id: String,
 ) {
     let session_id = open.public_session_id;
-    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
-        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
-        return;
-    }
     let store = match state.transcript_store().await {
         Ok(store) => store,
         Err(error) => {
@@ -55,6 +62,14 @@ pub(crate) async fn serve(
             .await;
             return;
         }
+    };
+    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
+        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
+        return;
+    }
+    let _lease = TranscriptLease {
+        ownership: ownership.clone(),
+        session_id: session_id.clone(),
     };
     let result = TranscriptOpenResult {
         path: opened.path.display().to_string(),
@@ -174,22 +189,11 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::TranscriptTrim => {
+                // Trim advances the delivered cursor; it does not truncate the
+                // durable transcript or release broker byte quota.
                 if let Ok(trim) = serde_json::from_slice::<TranscriptTrim>(&body) {
-                    let before = store
-                        .offsets(&session_id)
-                        .await
-                        .ok()
-                        .map(|(_, total)| total);
                     if let Err(error) = store.trim_to(&session_id, trim.through_offset).await {
                         tracing::debug!(%error, "transcript trim failed");
-                    } else if let Some(before) = before {
-                        if let Ok((_, after)) = store.offsets(&session_id).await {
-                            ownership.subtract_transcript_bytes(
-                                &broker_id,
-                                &session_id,
-                                before.saturating_sub(after),
-                            );
-                        }
                     }
                 }
             }
@@ -257,7 +261,6 @@ pub(crate) async fn serve(
                     if let Err(error) = store.close(&session_id, status).await {
                         tracing::debug!(%error, "transcript close failed");
                     }
-                    ownership.release_transcript(&session_id);
                 }
                 break;
             }

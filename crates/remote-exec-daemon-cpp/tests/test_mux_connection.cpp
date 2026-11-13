@@ -1301,6 +1301,200 @@ void test_exec_global_cap_reports_daemon_details() {
     test_fs::remove_all(root);
 }
 
+void test_forward_quota_details_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-forward-quota");
+    test_fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    config.target = "cpp-forward-quota";
+    config.daemon_id = "cpp-forward-quota-daemon";
+    config.max_forward_streams_per_broker = 1UL;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-forward-quota-instance";
+    metadata.hostname = "cpp-forward-quota-host";
+    metadata.capabilities = DaemonCapabilities();
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+    BlockingPool pool(2U, 16U);
+    MuxService service(
+        config,
+        metadata,
+        nullptr,
+        &pool,
+        loops,
+        std::function<void(std::size_t)>(),
+        std::shared_ptr<TranscriptStore>(),
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::ForwardRegister,
+        "{\"forward_id\":\"fwd-one\",\"role\":\"listen\",\"protocol\":\"tcp\","
+        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\","
+        "\"max_streams\":4}"
+    );
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);
+    Json first = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(first["error"].is_null());
+
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::ForwardRegister,
+        "{\"forward_id\":\"fwd-two\",\"role\":\"listen\",\"protocol\":\"tcp\","
+        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\","
+        "\"max_streams\":4}"
+    );
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);
+    const Json second = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(second["error"]["code"] == "port_tunnel_limit_exceeded");
+    TEST_ASSERT(second["error"]["details"]["limit"] == "broker");
+    TEST_ASSERT(second["error"]["details"]["resource"] == "forward_streams");
+
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+    test_fs::remove_all(root);
+}
+
+void test_transcript_quota_details_over_mux() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-transcript-quota");
+    test_fs::create_directory_if_missing(root.string());
+    TranscriptStore::Config store_config;
+    store_config.dir = root.string();
+    std::shared_ptr<TranscriptStore> store(new TranscriptStore(store_config));
+
+    DaemonConfig config;
+    config.target = "cpp-transcript-quota";
+    config.daemon_id = "cpp-transcript-quota-daemon";
+    config.max_transcript_bytes_per_broker = 4U;
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-transcript-quota-instance";
+    metadata.hostname = "cpp-transcript-quota-host";
+    metadata.capabilities = DaemonCapabilities();
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<EventLoop*> loops;
+    loops.push_back(&loop);
+    BlockingPool pool(2U, 16U);
+    MuxService service(
+        config,
+        metadata,
+        nullptr,
+        &pool,
+        loops,
+        std::function<void(std::size_t)>(),
+        store,
+        &mux_rpc
+    );
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    std::thread loop_thread([&loop]() { loop.run(); });
+    const int client_fd = fds[1];
+
+    Connection client(Mode::Client);
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::Hello,
+        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+
+    std::uint32_t sink = 0U;
+    TEST_ASSERT(client.open_stream(&sink));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptOpen,
+        "{\"public_session_id\":\"sess_cpp_quota\"}"
+    );
+    std::vector<std::uint8_t> pending;
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
+
+    send_json(
+        client,
+        client_fd,
+        sink,
+        MessageKind::TranscriptAppendHeader,
+        "{\"from_offset\":0,\"length\":5}"
+    );
+    const std::vector<std::uint8_t> payload = string_bytes("hello");
+    const std::vector<std::uint8_t> frame =
+        remote_exec::mux::encode_envelope(MessageKind::RawData, payload);
+    TEST_ASSERT(client.write_stream(sink, frame.data(), frame.size()));
+    pump(client, client_fd);
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    const Json error = Json::parse(bytes_string(body), nullptr, false);
+    TEST_ASSERT(error["code"] == "transfer_limit_exceeded");
+    TEST_ASSERT(error["details"]["limit"] == "broker");
+    TEST_ASSERT(error["details"]["resource"] == "transcript_bytes");
+
+    loop.post([&service, &loop]() {
+        service.close_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    ::close(client_fd);
+    test_fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     if (argc == 4 && std::string(argv[1]) == "--client") {
@@ -1318,6 +1512,8 @@ int main(int argc, char** argv) {
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
     test_exec_global_cap_reports_daemon_details();
+    test_forward_quota_details_over_mux();
+    test_transcript_quota_details_over_mux();
 #endif
     return 0;
 }

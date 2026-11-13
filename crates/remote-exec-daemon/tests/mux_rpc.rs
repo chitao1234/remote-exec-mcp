@@ -234,3 +234,24 @@ async fn broker_session_quota_reports_broker_scope() {
     assert_eq!(error.details["limit"], "broker");
     assert_eq!(error.details["resource"], "sessions");
 }
+
+#[tokio::test]
+async fn exec_attach_rejects_an_unknown_owner_handle() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+    let mut stream = mux
+        .write_raw(
+            MessageKind::ExecAttach,
+            br#"{"daemon_session_id":"daemon-session-missing","from_offset":0}"#,
+        )
+        .await;
+    let error = match remote_exec_mux::read_frame(&mut stream).await {
+        Ok((MessageKind::Error, body)) => {
+            let wire: remote_exec_proto::wire_contract::Error =
+                serde_json::from_slice(&body).unwrap();
+            remote_exec_proto::error::Error::from_wire(&wire)
+        }
+        other => panic!("expected unknown_session error, got {other:?}"),
+    };
+    assert_eq!(error.code.as_str(), "unknown_session");
+}

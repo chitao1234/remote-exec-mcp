@@ -24,16 +24,26 @@ pub(crate) async fn serve_attach(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
-    if ownership.session_owner(&attach.daemon_session_id).is_some()
-        && !ownership.check_session(&broker_id, &attach.daemon_session_id)
-    {
-        reject(
-            &mut stream,
-            RpcErrorCode::Unauthorized,
-            "session belongs to another broker",
-        )
-        .await;
-        return;
+    match ownership.session_owner(&attach.daemon_session_id) {
+        None => {
+            reject(
+                &mut stream,
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            )
+            .await;
+            return;
+        }
+        Some(owner) if owner != broker_id => {
+            reject(
+                &mut stream,
+                RpcErrorCode::Unauthorized,
+                "session belongs to another broker",
+            )
+            .await;
+            return;
+        }
+        Some(_) => {}
     }
     let Some(output) = state.session_output(&attach.daemon_session_id).await else {
         reject(

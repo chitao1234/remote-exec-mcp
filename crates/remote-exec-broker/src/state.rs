@@ -105,7 +105,6 @@ pub(crate) struct TargetStatusSnapshot {
     pub(crate) name: String,
     pub(crate) healthy: bool,
     pub(crate) health_status: Option<crate::target::CachedTargetHealthStatus>,
-    pub(crate) identity_verified: bool,
     pub(crate) daemon_info: Option<CachedDaemonInfo>,
 }
 
@@ -217,7 +216,6 @@ impl BrokerState {
                 name: name.clone(),
                 healthy: status.healthy,
                 health_status: status.health_status,
-                identity_verified: handle.identity_verified() && status.daemon_info.is_some(),
                 daemon_info: status.daemon_info,
             });
         }
@@ -608,7 +606,14 @@ impl BrokerState {
         }
         if daemon_instance_id != record.daemon_instance_id {
             self.remove_exec_session(&record.session_id).await?;
-            anyhow::bail!(unknown_process_id_message(&record.session_id));
+            return Err(Error::new(
+                RpcErrorCode::UnknownSession,
+                format!(
+                    "write_stdin failed: {}",
+                    unknown_process_id_message(&record.session_id)
+                ),
+            )
+            .into());
         }
         Ok(name)
     }
@@ -827,12 +832,18 @@ impl BrokerState {
         max_output_tokens: Option<u32>,
         pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
     ) -> anyhow::Result<ExecSessionWrite> {
-        let record = self
-            .sessions
-            .get(public_session_id)
-            .await
-            .with_context(|| unknown_process_id_message(public_session_id))?;
+        let Some(mut record) = self.sessions.get(public_session_id).await else {
+            return Err(Error::new(
+                RpcErrorCode::UnknownSession,
+                format!(
+                    "write_stdin failed: {}",
+                    unknown_process_id_message(public_session_id)
+                ),
+            )
+            .into());
+        };
         let target_name = self.resolve_session_target(&record).await?;
+        record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());
 
         if let Some(requested_target) = requested_target {
@@ -869,9 +880,14 @@ impl BrokerState {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
                 let _ = self.remove_exec_session(&record.session_id).await;
-                return Err(anyhow::anyhow!(unknown_process_id_message(
-                    &record.session_id
-                )));
+                return Err(Error::new(
+                    RpcErrorCode::UnknownSession,
+                    format!(
+                        "write_stdin failed: {}",
+                        unknown_process_id_message(&record.session_id)
+                    ),
+                )
+                .into());
             }
             Err(err) => {
                 if matches!(
@@ -884,9 +900,14 @@ impl BrokerState {
                     if info.daemon_instance_id != record.daemon_instance_id {
                         target.invalidate_cached_daemon_info(&target_name).await;
                         let _ = self.remove_exec_session(&record.session_id).await;
-                        return Err(anyhow::anyhow!(unknown_process_id_message(
-                            &record.session_id
-                        )));
+                        return Err(Error::new(
+                            RpcErrorCode::UnknownSession,
+                            format!(
+                                "write_stdin failed: {}",
+                                unknown_process_id_message(&record.session_id)
+                            ),
+                        )
+                        .into());
                     }
                 }
                 return Err(err.into_anyhow());

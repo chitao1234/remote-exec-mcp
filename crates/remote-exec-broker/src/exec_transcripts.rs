@@ -341,14 +341,6 @@ impl ExecView {
             (rendered, to_offset, delta_bytes)
         };
         self.delivered.store(to_offset, Ordering::Release);
-        match &self.transcript {
-            ViewTranscript::Local(store) => {
-                if let Err(error) = store.trim_to(&self.public_session_id, to_offset).await {
-                    tracing::debug!(%error, "failed to trim local transcript");
-                }
-            }
-            ViewTranscript::Remote(sink) => sink.trim(to_offset).await,
-        }
         let status = self.status();
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
         ExecFetch {

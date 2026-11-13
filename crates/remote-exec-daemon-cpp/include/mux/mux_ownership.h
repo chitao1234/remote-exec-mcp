@@ -31,7 +31,6 @@ public:
         const std::string& public_session_id,
         std::string* error
     );
-    bool check_transcript(const std::string& broker_id, const std::string& public_session_id);
     bool add_transcript_bytes(
         const std::string& broker_id,
         const std::string& public_session_id,

@@ -19,7 +19,6 @@ use super::{TargetBackend, ensure_expected_daemon_id, ensure_expected_daemon_nam
 pub struct CachedDaemonInfo {
     pub target: String,
     pub daemon_id: String,
-    pub identity_verified: bool,
     pub daemon_instance_id: String,
     pub identity: DaemonIdentity,
     pub capabilities: TargetCapabilities,
@@ -86,12 +85,9 @@ struct TargetRuntimeSnapshot {
 }
 
 impl TargetRuntimeSnapshot {
-    fn verified(info: &TargetInfoResponse, identity_verified: bool) -> Self {
+    fn verified(info: &TargetInfoResponse) -> Self {
         Self {
-            daemon_info: Some(TargetHandle::cache_from_target_info_verified(
-                info,
-                identity_verified,
-            )),
+            daemon_info: Some(TargetHandle::cache_from_target_info(info)),
             health: Some(CachedTargetHealth::from_target_info(info)),
         }
     }
@@ -160,8 +156,8 @@ impl TargetRuntimeState {
         ));
     }
 
-    fn set_verified_target_info(&mut self, info: &TargetInfoResponse, identity_verified: bool) {
-        self.snapshot = TargetRuntimeSnapshot::verified(info, identity_verified);
+    fn set_verified_target_info(&mut self, info: &TargetInfoResponse) {
+        self.snapshot = TargetRuntimeSnapshot::verified(info);
     }
 
     fn update_healthy(&mut self, health: &HealthCheckResponse) -> Option<String> {
@@ -205,8 +201,6 @@ pub struct TargetHandle {
     pub(super) backend: TargetBackend,
     expected_daemon_name: Option<String>,
     expected_daemon_id: Option<String>,
-    identity_verification_enabled: bool,
-    identity_verified: std::sync::Arc<std::sync::atomic::AtomicBool>,
     runtime: Arc<Mutex<TargetRuntimeState>>,
     probe_lock: Arc<Mutex<()>>,
 }
@@ -217,11 +211,6 @@ pub(crate) struct RemoteTargetHandle<'a> {
 }
 
 impl TargetHandle {
-    pub(crate) fn identity_verified(&self) -> bool {
-        self.identity_verified
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     pub(crate) fn backend(&self) -> TargetBackend {
         self.backend.clone()
     }
@@ -230,8 +219,6 @@ impl TargetHandle {
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
         expected_daemon_id: Option<String>,
-        identity_verification_enabled: bool,
-        identity_verified: bool,
         cached_daemon_info: Option<CachedDaemonInfo>,
         cached_health: Option<CachedTargetHealth>,
     ) -> Self {
@@ -239,10 +226,6 @@ impl TargetHandle {
             backend,
             expected_daemon_name,
             expected_daemon_id,
-            identity_verification_enabled,
-            identity_verified: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                identity_verified,
-            )),
             runtime: Arc::new(Mutex::new(TargetRuntimeState::new(
                 cached_daemon_info,
                 cached_health,
@@ -255,19 +238,13 @@ impl TargetHandle {
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
         expected_daemon_id: Option<String>,
-        identity_verification_enabled: bool,
         info: &TargetInfoResponse,
     ) -> Self {
         Self::new(
             backend,
             expected_daemon_name,
             expected_daemon_id,
-            identity_verification_enabled,
-            identity_verification_enabled,
-            Some(Self::cache_from_target_info_verified(
-                info,
-                identity_verification_enabled,
-            )),
+            Some(Self::cache_from_target_info(info)),
             Some(CachedTargetHealth::from_target_info(info)),
         )
     }
@@ -276,32 +253,20 @@ impl TargetHandle {
         backend: TargetBackend,
         expected_daemon_name: Option<String>,
         expected_daemon_id: Option<String>,
-        identity_verification_enabled: bool,
     ) -> Self {
         Self::new(
             backend,
             expected_daemon_name,
             expected_daemon_id,
-            identity_verification_enabled,
-            false,
             None,
             None,
         )
     }
 
-    #[cfg(test)]
     fn cache_from_target_info(info: &TargetInfoResponse) -> CachedDaemonInfo {
-        Self::cache_from_target_info_verified(info, false)
-    }
-
-    fn cache_from_target_info_verified(
-        info: &TargetInfoResponse,
-        identity_verified: bool,
-    ) -> CachedDaemonInfo {
         CachedDaemonInfo {
             target: info.target.clone(),
             daemon_id: info.daemon_id.clone(),
-            identity_verified,
             daemon_instance_id: info.daemon_instance_id.clone(),
             identity: info.identity.clone(),
             capabilities: info.capabilities.clone(),
@@ -475,7 +440,7 @@ impl TargetHandle {
 
         let current_snapshot = {
             let mut runtime = self.runtime.lock().await;
-            runtime.set_verified_target_info(&info, self.identity_verification_enabled);
+            runtime.set_verified_target_info(&info);
             runtime.snapshot()
         };
         self.sync_connection_reset_logging(&current_snapshot);
@@ -501,10 +466,6 @@ impl TargetHandle {
                     )
                 };
                 self.sync_connection_reset_logging(&current_snapshot);
-                if previous_daemon_instance_id.is_some() {
-                    self.identity_verified
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
 
                 if needs_target_info {
                     let info = match self.target_info().await {
@@ -541,10 +502,7 @@ impl TargetHandle {
                         .await;
                         return Err(err);
                     }
-                    self.runtime
-                        .lock()
-                        .await
-                        .set_verified_target_info(&info, self.identity_verification_enabled);
+                    self.runtime.lock().await.set_verified_target_info(&info);
                 }
 
                 self.log_availability_transition_since(name, &previous_snapshot, None)
@@ -552,8 +510,6 @@ impl TargetHandle {
                 Ok(previous_daemon_instance_id)
             }
             Err(err) => {
-                self.identity_verified
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.runtime.lock().await.record_health_failure(&err);
                 let error = err.to_string();
                 self.log_availability_transition_since(
@@ -573,8 +529,6 @@ impl TargetHandle {
     }
 
     pub(crate) async fn mark_health_probe_timed_out(&self, name: &str, error: String) {
-        self.identity_verified
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         if !self
             .mutate_snapshot_and_log(name, Some(error.as_str()), |runtime| {
                 runtime.record_health_failure_message(error.clone());
@@ -712,25 +666,6 @@ mod tests {
     use super::{TargetAvailabilityTransition, TargetRuntimeSnapshot, TargetRuntimeState};
 
     #[test]
-    fn verified_snapshot_carries_identity_verification() {
-        let info = target_info("daemon-a", "1.0.0");
-        let verified = TargetRuntimeSnapshot::verified(&info, true);
-        assert!(
-            verified
-                .daemon_info
-                .as_ref()
-                .is_some_and(|info| info.identity_verified)
-        );
-        let unverified = TargetRuntimeSnapshot::verified(&info, false);
-        assert!(
-            unverified
-                .daemon_info
-                .as_ref()
-                .is_some_and(|info| !info.identity_verified)
-        );
-    }
-
-    #[test]
     fn healthy_refresh_for_new_instance_clears_stale_daemon_info_in_same_snapshot() {
         let old_info = target_info("daemon-old", "1.0.0");
         let mut state = TargetRuntimeState::new(
@@ -761,7 +696,7 @@ mod tests {
         );
 
         let new_info = target_info("daemon-new", "1.0.1");
-        state.set_verified_target_info(&new_info, false);
+        state.set_verified_target_info(&new_info);
         let snapshot = state.snapshot();
 
         assert_eq!(
@@ -790,7 +725,7 @@ mod tests {
     #[test]
     fn availability_transition_detects_available_to_unavailable() {
         let info = target_info("daemon-old", "1.0.0");
-        let previous = TargetRuntimeSnapshot::verified(&info, false);
+        let previous = TargetRuntimeSnapshot::verified(&info);
         let current = TargetRuntimeSnapshot {
             daemon_info: Some(super::TargetHandle::cache_from_target_info(&info)),
             health: None,
@@ -805,7 +740,7 @@ mod tests {
     #[test]
     fn availability_transition_detects_unavailable_to_available() {
         let previous = TargetRuntimeSnapshot::default();
-        let current = TargetRuntimeSnapshot::verified(&target_info("daemon-new", "1.0.1"), false);
+        let current = TargetRuntimeSnapshot::verified(&target_info("daemon-new", "1.0.1"));
 
         assert_eq!(
             TargetAvailabilityTransition::from_snapshots(&previous, &current),
@@ -816,7 +751,7 @@ mod tests {
     #[test]
     fn availability_transition_ignores_unchanged_availability() {
         let info = target_info("daemon-old", "1.0.0");
-        let available = TargetRuntimeSnapshot::verified(&info, false);
+        let available = TargetRuntimeSnapshot::verified(&info);
         let unavailable = TargetRuntimeSnapshot::default();
 
         assert_eq!(

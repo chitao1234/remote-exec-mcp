@@ -952,3 +952,37 @@ async fn generated_id_fails_on_a_read_only_config() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn generated_id_handles_a_config_without_a_trailing_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    let text = valid_target_config(DEFAULT_TEST_TARGET)
+        .trim_end()
+        .to_string();
+    tokio::fs::write(&path, &text).await.unwrap();
+    let first = BrokerConfig::load(&path).await.unwrap();
+    let second = BrokerConfig::load(&path).await.unwrap();
+    assert_eq!(first.broker_id, second.broker_id);
+}
+
+#[tokio::test]
+async fn generated_id_only_updates_the_root_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    let text = format!(
+        "{}\n[extra]\nbroker_id = \"nested-value\"\n",
+        valid_target_config(DEFAULT_TEST_TARGET)
+    );
+    tokio::fs::write(&path, text).await.unwrap();
+    let first = BrokerConfig::load(&path).await.unwrap();
+    let written: toml::Value =
+        toml::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+    assert_eq!(
+        written["broker_id"].as_str(),
+        Some(first.broker_id.as_str())
+    );
+    assert_eq!(written["extra"]["broker_id"].as_str(), Some("nested-value"));
+    let second = BrokerConfig::load(&path).await.unwrap();
+    assert_eq!(first.broker_id, second.broker_id);
+}

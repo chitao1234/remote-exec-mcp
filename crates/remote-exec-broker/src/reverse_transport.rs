@@ -26,7 +26,6 @@ struct ReverseTarget {
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
     broker_id: String,
-    tls: bool,
     cancel: CancellationToken,
 }
 
@@ -85,16 +84,11 @@ impl ReverseTransportManager {
         let inner = Arc::new(ReverseTransportInner {
             targets,
             broker_id: broker_id.to_string(),
-            tls: listener_config.transport == ReverseTransport::Tls,
             cancel,
         });
         let manager = Self { inner };
         manager.spawn_acceptor(listener_config).await?;
         Ok(Some(manager))
-    }
-
-    pub(crate) fn uses_tls(&self) -> bool {
-        self.inner.tls
     }
 
     pub(crate) fn target_connection(&self, target: &str) -> Option<ReverseTargetConnection> {

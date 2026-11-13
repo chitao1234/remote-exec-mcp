@@ -121,16 +121,6 @@ bool MuxOwnership::claim_transcript(
     return true;
 }
 
-bool MuxOwnership::check_transcript(
-    const std::string& broker_id,
-    const std::string& public_session_id
-) {
-    BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::string>::const_iterator owner =
-        transcript_owners_.find(public_session_id);
-    return owner != transcript_owners_.end() && owner->second == broker_id;
-}
-
 bool MuxOwnership::add_transcript_bytes(
     const std::string& broker_id,
     const std::string& public_session_id,

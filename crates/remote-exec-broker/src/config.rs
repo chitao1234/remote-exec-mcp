@@ -113,42 +113,20 @@ fn default_broker_id() -> String {
     String::new()
 }
 
-fn set_top_level_string(text: &str, key: &str, value: &str) -> String {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let replacement = format!("{key} = \"{value}\"");
-    let mut output = String::with_capacity(text.len() + replacement.len() + 2);
-    let mut replaced = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if !replaced
-            && trimmed.starts_with(key)
-            && trimmed[key.len()..].trim_start().starts_with('=')
-        {
-            let indent = &line[..line.len() - trimmed.len()];
-            output.push_str(indent);
-            output.push_str(&replacement);
-            output.push_str(newline);
-            replaced = true;
-        } else {
-            output.push_str(line);
-        }
+fn set_top_level_string(text: &str, key: &str, value: &str) -> anyhow::Result<String> {
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| anyhow::anyhow!("parsing config: {error}"))?;
+    let decor = document
+        .get(key)
+        .and_then(|item| item.as_value())
+        .map(|value| value.decor().clone());
+    let mut generated = toml_edit::Value::from(value);
+    if let Some(decor) = decor {
+        *generated.decor_mut() = decor;
     }
-    if !replaced {
-        let mut offset = 0;
-        let mut insert_at = output.len();
-        for line in output.split_inclusive('\n') {
-            if line.trim_start().starts_with('[') {
-                insert_at = offset;
-                break;
-            }
-            offset += line.len();
-        }
-        if insert_at == output.len() && !output.ends_with('\n') {
-            output.push_str(newline);
-        }
-        output.insert_str(insert_at, &format!("{replacement}{newline}"));
-    }
-    output
+    document[key] = toml_edit::Item::Value(generated);
+    Ok(document.to_string())
 }
 
 struct ConfigIdentityLock {
@@ -820,27 +798,18 @@ impl BrokerConfig {
 
     pub async fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<ValidatedBrokerConfig> {
         let path = path.as_ref().to_path_buf();
+        let _lock = ConfigIdentityLock::acquire(&path)?;
         let text = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
         let mut config: Self = toml::from_str(&text)?;
         config.source_path = Some(path.clone());
         if config.broker_id.is_empty() {
-            let _lock = ConfigIdentityLock::acquire(&path)?;
-            let current = tokio::fs::read_to_string(&path)
-                .await
-                .with_context(|| format!("reading {}", path.display()))?;
-            let current_config: Self = toml::from_str(&current)?;
-            if current_config.broker_id.is_empty() {
-                let broker_id = uuid::Uuid::new_v4().to_string();
-                let updated = set_top_level_string(&current, "broker_id", &broker_id);
-                std::fs::write(&path, updated.as_bytes()).with_context(|| {
-                    format!("writing generated broker_id to {}", path.display())
-                })?;
-                config.broker_id = broker_id;
-            } else {
-                config.broker_id = current_config.broker_id;
-            }
+            let broker_id = uuid::Uuid::new_v4().to_string();
+            let updated = set_top_level_string(&text, "broker_id", &broker_id)?;
+            std::fs::write(&path, updated.as_bytes())
+                .with_context(|| format!("writing generated broker_id to {}", path.display()))?;
+            config.broker_id = broker_id;
         }
         config.into_validated()
     }

@@ -272,9 +272,8 @@ Certificate notes:
   existing principal; rotation keeps the same URI SAN.
 - Targets may set `expected_daemon_id`; the legacy `expected_daemon_name`
   remains accepted. When `expected_daemon_id` is set under TLS, the daemon
-  certificate principal and `Welcome.daemon_id` must match and
-  `list_targets` reports `identity_verified = true`. Without it, or under
-  plaintext, the id is an assertion and `identity_verified = false`.
+  certificate principal and `Welcome.daemon_id` must match. Without it, or
+  under plaintext, the id is an assertion.
 - Daemon `allowed_brokers` absent allows any broker and reports the connection
   as unverified; an explicitly empty list is a configuration error; a non-empty
   list requires the certificate principal to match and binds it to

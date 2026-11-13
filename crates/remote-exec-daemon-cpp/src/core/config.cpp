@@ -648,7 +648,6 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
     if (!config->daemon_id.empty()) {
         return;
     }
-    FileLock lock(path + ".identity.lock");
     const std::string text = read_text(path);
     const std::string existing = daemon_id_from_text(text);
     if (!existing.empty()) {
@@ -688,6 +687,7 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
 } // namespace
 
 DaemonConfig load_config(const std::string& path) {
+    FileLock config_lock(path + ".identity.lock");
     const ConfigValues values = read_config_values(path);
     DaemonConfig config;
     const std::string connection_mode_str =
@@ -702,8 +702,8 @@ DaemonConfig load_config(const std::string& path) {
     ensure_daemon_id(path, &config);
     config.state_dir = read_optional_string(values, "state_dir", "");
     config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");
-    config.allowed_brokers_configured = values.find("allowed_brokers") != values.end();
-    if (config.allowed_brokers_configured && config.allowed_brokers.empty()) {
+    const bool allowed_brokers_configured = values.find("allowed_brokers") != values.end();
+    if (allowed_brokers_configured && config.allowed_brokers.empty()) {
         throw std::runtime_error("allowed_brokers must not be empty; omit it to allow all brokers");
     }
     for (std::size_t i = 0; i < config.allowed_brokers.size(); ++i) {
@@ -716,7 +716,7 @@ DaemonConfig load_config(const std::string& path) {
         throw std::runtime_error("expected_broker_id must not be empty");
     }
     config.max_sessions_per_broker =
-        read_optional_unsigned_long(values, "max_sessions_per_broker", config.max_open_sessions);
+        read_optional_unsigned_long(values, "max_sessions_per_broker", DEFAULT_MAX_OPEN_SESSIONS);
     config.max_forward_streams_per_broker =
         read_optional_unsigned_long(values, "max_forward_streams_per_broker", 256UL);
     config.max_transcript_bytes_per_broker =

@@ -247,7 +247,7 @@ std::shared_ptr<TlsContext> make_tls_client_context(const DaemonConfig& config) 
         config.reverse_tls_ca_pem,
         SSL_VERIFY_PEER,
         "",
-        std::vector<std::string>(),
+        config.allowed_brokers,
         config.expected_broker_id,
         "client"
     );

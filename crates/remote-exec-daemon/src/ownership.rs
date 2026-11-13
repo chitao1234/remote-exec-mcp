@@ -125,6 +125,7 @@ impl Ownership {
         self.lock().session_owners.get(daemon_session_id).cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn check_session(&self, broker_id: &str, daemon_session_id: &str) -> bool {
         self.session_owner(daemon_session_id)
             .is_some_and(|owner| owner == broker_id)

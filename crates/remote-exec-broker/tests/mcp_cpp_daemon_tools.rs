@@ -801,6 +801,8 @@ async fn mux_cpp_daemon_streams_running_exec_output() {
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(
         transcript.contains("first") && transcript.contains("second"),
-        "unexpected transcript: {transcript}"
+        "unexpected transcript: {transcript:?} path={output_path} len={} metadata={:?}",
+        transcript.len(),
+        std::fs::metadata(&output_path)
     );
 }

@@ -182,7 +182,6 @@ async fn insert_local_target(
             TargetBackend::local(client),
             Some(local::TARGET_NAME.to_string()),
             Some(info.daemon_id.clone()),
-            false,
             &info,
         ),
     );
@@ -254,10 +253,6 @@ async fn build_remote_target_handle(
 ) -> anyhow::Result<TargetHandle> {
     let expected_name = target_config.expected_daemon_name.clone();
     let expected_id = target_config.expected_daemon_id.clone();
-    let tls_transport = target_config.base_url.starts_with("https://")
-        || (target_config.is_reverse()
-            && reverse_transport.is_some_and(|transport| transport.uses_tls()));
-    let identity_verified = tls_transport && expected_id.is_some();
     let reverse_connection =
         reverse_transport.and_then(|transport| transport.target_connection(name));
     let client = DaemonClient::new(
@@ -283,7 +278,6 @@ async fn build_remote_target_handle(
                 TargetBackend::remote(client),
                 expected_name,
                 expected_id,
-                identity_verified,
             ))
         }
         Ok(Ok(info)) => {
@@ -302,7 +296,6 @@ async fn build_remote_target_handle(
                 TargetBackend::remote(client),
                 expected_name,
                 expected_id,
-                identity_verified,
                 &info,
             ))
         }
@@ -312,7 +305,6 @@ async fn build_remote_target_handle(
                 TargetBackend::remote(client),
                 expected_name,
                 expected_id,
-                identity_verified,
             ))
         }
         Ok(Err(err)) => Err(err.into()),

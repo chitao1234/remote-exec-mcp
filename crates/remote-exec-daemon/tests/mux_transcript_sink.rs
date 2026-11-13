@@ -166,3 +166,20 @@ async fn transcript_quota_error_carries_broker_details_and_releases_on_close() {
     let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
     assert_eq!(append(&mut stream, 0, b"four").await, 4);
 }
+
+#[tokio::test]
+async fn transcript_quota_releases_when_the_sink_stream_disconnects() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_transcript_bytes_per_broker = 4\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+    {
+        let (mut stream, _) = open_sink(&mux, "sess_disconnect_quota").await;
+        assert_eq!(append(&mut stream, 0, b"four").await, 4);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (mut stream, _) = open_sink(&mux, "sess_disconnect_reuse").await;
+    assert_eq!(append(&mut stream, 0, b"four").await, 4);
+}

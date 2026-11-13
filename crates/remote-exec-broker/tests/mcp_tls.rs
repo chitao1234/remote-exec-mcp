@@ -4,7 +4,7 @@
 mod support;
 
 #[cfg(all(feature = "broker-tls", not(windows)))]
-use remote_exec_proto::public::{ExecCommandInput, ListTargetsInput};
+use remote_exec_proto::public::ExecCommandInput;
 
 #[cfg(all(feature = "broker-tls", not(windows)))]
 #[tokio::test]
@@ -72,22 +72,6 @@ async fn cpp_daemon_accepts_a_certificate_bound_broker_principal() {
         result.text_output.contains("principal-ok"),
         "unexpected response: {}",
         result.text_output
-    );
-
-    let targets = fixture
-        .client
-        .call_tool("list_targets", &ListTargetsInput {})
-        .await
-        .unwrap();
-    assert!(
-        targets.structured_content["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|target| target["name"] == support::cpp_daemon::CPP_TARGET
-                && target["identity_verified"] == serde_json::json!(true)),
-        "expected verified target metadata: {:?}",
-        targets.structured_content
     );
 }
 

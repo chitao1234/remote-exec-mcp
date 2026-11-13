@@ -61,12 +61,13 @@ impl LocalDaemonClient {
             host_config.allow_login_shell = false;
             host_config.pty = remote_exec_host::PtyMode::None;
         }
+        let local_daemon_id = host_config.daemon_id.clone();
         let state = Arc::new(remote_exec_host::build_runtime_state(host_config)?);
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let cancel = tokio_util::sync::CancellationToken::new();
         let server_state = state.clone();
         let server_cancel = cancel.clone();
-        let daemon_id = crate::local::TARGET_NAME.to_string();
+        let daemon_id = local_daemon_id;
         tokio::spawn(async move {
             remote_exec_daemon::serve_mux_connection(
                 Box::new(server_io) as BoxedIo,

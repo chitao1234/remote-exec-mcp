@@ -640,3 +640,21 @@ async fn empty_state_dir_is_treated_as_unset() {
             .ends_with(config.daemon_id.as_deref().unwrap())
     );
 }
+
+#[tokio::test]
+async fn generated_daemon_id_handles_no_trailing_newline_and_nested_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.toml");
+    let text = format!(
+        "{}\n[extra]\ndaemon_id = \"nested-value\"",
+        http_config(neutral_workdir(&dir), "")
+    );
+    tokio::fs::write(&path, text).await.unwrap();
+    let first = DaemonConfig::load(&path).await.unwrap();
+    let written: toml::Value =
+        toml::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+    assert_eq!(written["daemon_id"].as_str(), first.daemon_id.as_deref());
+    assert_eq!(written["extra"]["daemon_id"].as_str(), Some("nested-value"));
+    let second = DaemonConfig::load(&path).await.unwrap();
+    assert_eq!(first.daemon_id, second.daemon_id);
+}

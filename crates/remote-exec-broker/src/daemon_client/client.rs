@@ -61,6 +61,9 @@ impl DaemonClient {
                         timeouts.transport_idle_timeout(),
                     );
                 }
+                Err(error) if error.is_identity_mismatch() => {
+                    return Err(error.into_anyhow());
+                }
                 Err(error) => {
                     tracing::warn!(
                         target = %target_name,

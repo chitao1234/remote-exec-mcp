@@ -59,14 +59,36 @@ FileLock::FileLock(const std::string& path)
 #ifdef _WIN32
     const HANDLE handle = open_lock_file(path);
     if (handle == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("unable to lock config " + path);
+        const DWORD error = GetLastError();
+        throw std::runtime_error(
+            "unable to open config lock " + path + " (error " + std::to_string(error) + ")"
+        );
     }
+#if defined(_WIN32_WINDOWS)
+    for (;;) {
+        if (LockFile(handle, 0, 0, MAXDWORD, MAXDWORD)) {
+            break;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION) {
+            CloseHandle(handle);
+            throw std::runtime_error(
+                "unable to lock config " + path + " (error " + std::to_string(error) + ")"
+            );
+        }
+        Sleep(10);
+    }
+#else
     OVERLAPPED overlapped;
     std::memset(&overlapped, 0, sizeof(overlapped));
     if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+        const DWORD error = GetLastError();
         CloseHandle(handle);
-        throw std::runtime_error("unable to lock config " + path);
+        throw std::runtime_error(
+            "unable to lock config " + path + " (error " + std::to_string(error) + ")"
+        );
     }
+#endif
     handle_ = handle;
 #else
     fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -98,20 +120,9 @@ FileLock::~FileLock() {
 namespace {
 
 HANDLE create_exclusive_file(const std::string& path) {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return CreateFileA(
-        path.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-#else
     const remote_exec_win32::NativeString native =
         remote_exec_win32::native_from_utf8(path, "state lock");
-    return CreateFileW(
+    return remote_exec_win32::create_file_native(
         native.c_str(),
         GENERIC_READ | GENERIC_WRITE,
         0,
@@ -120,24 +131,12 @@ HANDLE create_exclusive_file(const std::string& path) {
         FILE_ATTRIBUTE_NORMAL,
         nullptr
     );
-#endif
 }
 
 HANDLE open_lock_file(const std::string& path) {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return CreateFileA(
-        path.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-#else
     const remote_exec_win32::NativeString native =
         remote_exec_win32::native_from_utf8(path, "config lock");
-    return CreateFileW(
+    return remote_exec_win32::create_file_native(
         native.c_str(),
         GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -146,7 +145,6 @@ HANDLE open_lock_file(const std::string& path) {
         FILE_ATTRIBUTE_NORMAL,
         nullptr
     );
-#endif
 }
 
 } // namespace
@@ -202,8 +200,14 @@ StateLock::StateLock(const std::string& state_dir)
 #ifdef _WIN32
     const HANDLE handle = create_exclusive_file(path);
     if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
+            throw std::runtime_error(
+                "state directory `" + state_dir + "` is already in use by another process"
+            );
+        }
         throw std::runtime_error(
-            "state directory `" + state_dir + "` is already in use by another process"
+            "unable to open state lock " + path + " (error " + std::to_string(error) + ")"
         );
     }
     handle_ = handle;

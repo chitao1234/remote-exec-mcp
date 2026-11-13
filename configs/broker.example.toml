@@ -12,8 +12,9 @@
 # Optional. Milliseconds. Set to 0 to disable retry priming events.
 #sse_retry_ms = 3000
 #
-# Live exec sessions and port forwards are broker memory only. Restarting the
-# broker drops existing `session_id` and `forward_id` state. Listed forwards
+# Exec session mappings and delivery cursors are durable under state_dir and
+# survive broker restart; live processes and port-forward runtime do not.
+# Restarting the broker drops existing `forward_id` runtime state. Listed forwards
 # expose a derived `phase`; `status = "open"` can still have
 # `phase = "reconnecting"` while one side recovers. Remote daemon port-forward
 # resources are reclaimed when their yamux forward streams close or their

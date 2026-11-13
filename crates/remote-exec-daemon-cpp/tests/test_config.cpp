@@ -584,17 +584,9 @@ int main() {
         if (geteuid() != 0) {
             const fs::path read_only_path = root / "read-only.ini";
             write_text(read_only_path, minimal_config_text(default_workdir));
-            test_fs::permissions(
-                read_only_path,
-                test_fs::perms::none,
-                test_fs::perm_options::replace
-            );
+            TEST_ASSERT(::chmod(read_only_path.string().c_str(), 0444) == 0);
             TEST_ASSERT(config_rejected(read_only_path));
-            test_fs::permissions(
-                read_only_path,
-                test_fs::perms::owner_all,
-                test_fs::perm_options::replace
-            );
+            TEST_ASSERT(::chmod(read_only_path.string().c_str(), 0600) == 0);
         }
 
         const fs::path mode_path = root / "mode-preserved.ini";

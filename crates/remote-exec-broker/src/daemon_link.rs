@@ -114,7 +114,7 @@ impl DaemonLink {
         let link = Self::connect_io(target_name, io, broker_id).await?;
         if let Some(expected_daemon_id) = &config.expected_daemon_id {
             if &link.welcome.daemon_id != expected_daemon_id {
-                return Err(DaemonClientError::Transport(anyhow::anyhow!(
+                return Err(DaemonClientError::IdentityMismatch(anyhow::anyhow!(
                     "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
                     link.welcome.daemon_id
                 )));

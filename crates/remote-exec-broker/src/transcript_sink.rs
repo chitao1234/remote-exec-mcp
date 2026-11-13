@@ -4,7 +4,6 @@ use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     ExecExit, TranscriptAck, TranscriptAppendHeader, TranscriptClose, TranscriptOpenResult,
-    TranscriptTrim,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -33,9 +32,6 @@ enum SinkRequest {
         from_offset: u64,
         bytes: Vec<u8>,
         reply: oneshot::Sender<Result<TranscriptLocation, String>>,
-    },
-    Trim {
-        through_offset: u64,
     },
     Close {
         exit: ExecExit,
@@ -79,13 +75,6 @@ impl RemoteTranscriptSink {
         response
             .await
             .map_err(|_| "transcript sink is closed".to_string())?
-    }
-
-    pub(crate) async fn trim(&self, through_offset: u64) {
-        let _ = self
-            .requests
-            .send(SinkRequest::Trim { through_offset })
-            .await;
     }
 
     pub(crate) async fn close(
@@ -138,16 +127,6 @@ async fn run(
                 reply,
             } => {
                 let _ = reply.send(append(&mut manager, from_offset, &bytes).await);
-            }
-            SinkRequest::Trim { through_offset } => {
-                if let Some(stream) = manager.stream.as_mut() {
-                    let _ = write_json(
-                        stream,
-                        MessageKind::TranscriptTrim,
-                        &TranscriptTrim { through_offset },
-                    )
-                    .await;
-                }
             }
             SinkRequest::Close {
                 exit,
