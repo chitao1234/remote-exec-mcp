@@ -262,7 +262,6 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
         .rpc::<remote_exec_proto::rpc::ExecStartRequest, remote_exec_proto::rpc::ExecResponse>(
             "/v1/exec/start",
             &remote_exec_proto::rpc::ExecStartRequest {
-                creation_id: None,
                 cmd: "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
                 workdir: None,
                 shell: Some("cmd.exe".to_string()),

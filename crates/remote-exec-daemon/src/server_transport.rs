@@ -4,7 +4,9 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpSocket};
 
 use crate::config::{DaemonConfig, DaemonTransport};
-use crate::mux_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_mux_connections};
+use crate::mux_serve::{
+    AcceptStream, AcceptedConnection, AcceptedStream, MuxAcceptHandler, serve_mux_connections,
+};
 
 pub(crate) fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
@@ -57,7 +59,13 @@ where
 {
     let local_addr = listener.local_addr()?;
     tracing::info!(listen = %local_addr, "daemon plain listener bound");
-    let accept_stream: AcceptStream =
-        Arc::new(|stream| Box::pin(async move { Ok(Some(Box::new(stream) as AcceptedStream)) }));
+    let accept_stream: AcceptStream = Arc::new(|stream| {
+        Box::pin(async move {
+            Ok(Some(AcceptedConnection {
+                stream: Box::new(stream) as AcceptedStream,
+                authenticated_broker_id: None,
+            }))
+        })
+    });
     serve_mux_connections(listener, shutdown, accept_stream, "plain", mux_handler).await
 }

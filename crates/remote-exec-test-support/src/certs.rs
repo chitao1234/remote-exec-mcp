@@ -17,16 +17,22 @@ pub fn write_test_certs_for_daemon_spec(
     dir: &Path,
     daemon_spec: remote_exec_pki::DaemonCertSpec,
 ) -> TestCerts {
+    write_test_certs_for_spec(
+        dir,
+        &remote_exec_pki::DevInitSpec {
+            broker_id: None,
+            ca_common_name: "remote-exec-ca".to_string(),
+            broker_common_name: "remote-exec-broker".to_string(),
+            daemon_specs: vec![daemon_spec],
+        },
+    )
+}
+
+pub fn write_test_certs_for_spec(dir: &Path, spec: &remote_exec_pki::DevInitSpec) -> TestCerts {
     let out_dir = dir.join("certs");
-    let spec = remote_exec_pki::DevInitSpec {
-        broker_id: None,
-        ca_common_name: "remote-exec-ca".to_string(),
-        broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![daemon_spec.clone()],
-    };
-    let bundle = remote_exec_pki::build_dev_init_bundle(&spec).unwrap();
-    let manifest = remote_exec_pki::write_dev_init_bundle(&spec, &bundle, &out_dir, true).unwrap();
-    let daemon = manifest.daemons.get(&daemon_spec.target).unwrap();
+    let bundle = remote_exec_pki::build_dev_init_bundle(spec).unwrap();
+    let manifest = remote_exec_pki::write_dev_init_bundle(spec, &bundle, &out_dir, true).unwrap();
+    let daemon = manifest.daemons.get(&spec.daemon_specs[0].target).unwrap();
 
     TestCerts {
         ca_cert: manifest.ca.cert_pem.clone(),

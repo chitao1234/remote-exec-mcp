@@ -10,63 +10,15 @@ MuxOwnership::MuxOwnership(
       max_transcript_bytes_per_broker_(max_transcript_bytes_per_broker) {
 }
 
-bool MuxOwnership::admit_start(
-    const std::string& broker_id,
-    const std::string& creation_id,
-    StartAdmission* admission,
-    std::string* error
-) {
+bool MuxOwnership::reserve_session(const std::string& broker_id, std::string* error) {
     BasicLockGuard lock(mutex_);
-    if (!creation_id.empty()) {
-        const std::map<std::string, CreationEntry>::const_iterator existing =
-            creations_.find(creation_id);
-        if (existing != creations_.end()) {
-            if (existing->second.broker_id != broker_id) {
-                *error = "creation id belongs to another broker";
-                return false;
-            }
-            if (!existing->second.established) {
-                *error = "session creation is already in progress";
-                return false;
-            }
-            admission->existing = true;
-            admission->daemon_session_id = existing->second.daemon_session_id;
-            return true;
-        }
-    }
-
     unsigned long& count = session_counts_[broker_id];
     if (count >= max_sessions_per_broker_) {
         *error = "broker session quota is exhausted";
         return false;
     }
     ++count;
-    admission->reserved = true;
-
-    if (!creation_id.empty()) {
-        CreationEntry entry;
-        entry.broker_id = broker_id;
-        creations_[creation_id] = entry;
-    }
     return true;
-}
-
-void MuxOwnership::record_started_session(
-    const std::string& broker_id,
-    const std::string& creation_id,
-    const std::string& daemon_session_id
-) {
-    BasicLockGuard lock(mutex_);
-    if (daemon_session_id.empty()) {
-        return;
-    }
-    session_owners_[daemon_session_id] = broker_id;
-    if (!creation_id.empty()) {
-        CreationEntry& entry = creations_[creation_id];
-        entry.broker_id = broker_id;
-        entry.daemon_session_id = daemon_session_id;
-        entry.established = true;
-    }
 }
 
 void MuxOwnership::release_reservation(const std::string& broker_id) {
@@ -83,12 +35,14 @@ void MuxOwnership::release_reservation(const std::string& broker_id) {
     }
 }
 
-void MuxOwnership::abandon_creation(const std::string& creation_id) {
-    if (creation_id.empty()) {
-        return;
-    }
+void MuxOwnership::record_session(
+    const std::string& broker_id,
+    const std::string& daemon_session_id
+) {
     BasicLockGuard lock(mutex_);
-    creations_.erase(creation_id);
+    if (!daemon_session_id.empty()) {
+        session_owners_[daemon_session_id] = broker_id;
+    }
 }
 
 void MuxOwnership::release_session(const std::string& daemon_session_id) {
@@ -107,14 +61,6 @@ void MuxOwnership::release_session(const std::string& daemon_session_id) {
         }
         if (count->second == 0UL) {
             session_counts_.erase(count);
-        }
-    }
-    std::map<std::string, CreationEntry>::iterator creation = creations_.begin();
-    while (creation != creations_.end()) {
-        if (creation->second.daemon_session_id == daemon_session_id) {
-            creations_.erase(creation++);
-        } else {
-            ++creation;
         }
     }
 }

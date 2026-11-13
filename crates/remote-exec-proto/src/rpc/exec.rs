@@ -137,7 +137,6 @@ mod tests {
     #[test]
     fn exec_start_request_omits_none_fields() {
         let request = ExecStartRequest {
-            creation_id: None,
             cmd: "echo hi".to_string(),
             workdir: None,
             shell: None,

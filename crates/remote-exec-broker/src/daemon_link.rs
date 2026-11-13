@@ -111,7 +111,16 @@ impl DaemonLink {
         let io = connect_transport(config)
             .await
             .map_err(|error| transport_error(target_name, error))?;
-        Self::connect_io(target_name, io, broker_id).await
+        let link = Self::connect_io(target_name, io, broker_id).await?;
+        if let Some(expected_daemon_id) = &config.expected_daemon_id {
+            if &link.welcome.daemon_id != expected_daemon_id {
+                return Err(DaemonClientError::Transport(anyhow::anyhow!(
+                    "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
+                    link.welcome.daemon_id
+                )));
+            }
+        }
+        Ok(link)
     }
 
     pub(crate) async fn connect_io(
@@ -946,8 +955,9 @@ mod tests {
         let config = remote_exec_daemon::config::DaemonConfig {
             target: "builder-a".to_string(),
             daemon_id: Some("daemon-a".to_string()),
-            state_dir: None,
-            allowed_brokers: Vec::new(),
+            state_dir: Some(tempdir.path().join("daemon-state")),
+            source_path: None,
+            allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: 64,
             max_forward_streams_per_broker: 256,
@@ -1057,7 +1067,6 @@ mod tests {
         let response = link
             .exec_start(
                 &remote_exec_proto::rpc::ExecStartRequest {
-                    creation_id: None,
                     cmd: "printf mux-link".to_string(),
                     workdir: None,
                     shell: None,

@@ -106,7 +106,7 @@ std::vector<std::string> certificate_principals(X509* certificate, const std::st
     return principals;
 }
 
-void verify_peer(
+std::string verify_peer(
     SSL* ssl,
     const std::vector<unsigned char>& pinned_peer,
     const std::vector<std::string>& allowed_broker_ids,
@@ -124,15 +124,21 @@ void verify_peer(
         throw std::runtime_error("pinned TLS peer certificate mismatch");
     }
     const std::string broker_prefix = "urn:remote-exec:broker:";
-    if (!allowed_broker_ids.empty()) {
+    std::string authenticated_broker_id;
+    if (!allowed_broker_ids.empty() || !expected_broker_id.empty()) {
         const std::vector<std::string> principals =
             certificate_principals(certificate, broker_prefix);
+        if (principals.size() != 1U) {
+            X509_free(certificate);
+            throw std::runtime_error("TLS certificate must carry exactly one broker principal");
+        }
+        authenticated_broker_id = principals[0];
+    }
+    if (!allowed_broker_ids.empty()) {
         bool allowed = false;
-        for (std::size_t i = 0; i < principals.size(); ++i) {
-            for (std::size_t j = 0; j < allowed_broker_ids.size(); ++j) {
-                if (principals[i] == allowed_broker_ids[j]) {
-                    allowed = true;
-                }
+        for (std::size_t i = 0; i < allowed_broker_ids.size(); ++i) {
+            if (allowed_broker_ids[i] == authenticated_broker_id) {
+                allowed = true;
             }
         }
         if (!allowed) {
@@ -140,15 +146,12 @@ void verify_peer(
             throw std::runtime_error("TLS client broker principal is not allowlisted");
         }
     }
-    if (!expected_broker_id.empty()) {
-        const std::vector<std::string> principals =
-            certificate_principals(certificate, broker_prefix);
-        if (principals.size() != 1U || principals[0] != expected_broker_id) {
-            X509_free(certificate);
-            throw std::runtime_error("TLS server broker principal does not match expected id");
-        }
+    if (!expected_broker_id.empty() && authenticated_broker_id != expected_broker_id) {
+        X509_free(certificate);
+        throw std::runtime_error("TLS server broker principal does not match expected id");
     }
     X509_free(certificate);
+    return authenticated_broker_id;
 }
 
 } // namespace
@@ -261,6 +264,8 @@ public:
 
     int wanted_events() const override { return want_; }
 
+    const std::string& authenticated_broker_id() const override { return authenticated_broker_id_; }
+
     ReadResult read(char* data, std::size_t size) override {
         const IoStatus handshake = ensure_handshake();
         if (handshake != IoStatus::Ok) {
@@ -323,7 +328,8 @@ private:
         const int result = server_ ? SSL_accept(ssl_) : SSL_connect(ssl_);
         if (result == 1) {
             try {
-                verify_peer(ssl_, pinned_peer_, allowed_broker_ids_, expected_broker_id_);
+                authenticated_broker_id_ =
+                    verify_peer(ssl_, pinned_peer_, allowed_broker_ids_, expected_broker_id_);
             } catch (const std::exception& ex) {
                 fail(ex.what());
                 return IoStatus::Error;
@@ -352,6 +358,7 @@ private:
     std::vector<unsigned char> pinned_peer_;
     std::vector<std::string> allowed_broker_ids_;
     std::string expected_broker_id_;
+    std::string authenticated_broker_id_;
     bool server_;
     bool handshake_done_;
     bool failed_;

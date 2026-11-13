@@ -17,7 +17,6 @@ async fn start_detached(mux: &support::mux_client::TestMux, cmd: &str) -> String
         .write_request(
             remote_exec_mux::RpcOperation::ExecStart,
             &ExecStartRequest {
-                creation_id: None,
                 cmd: cmd.to_string(),
                 workdir: None,
                 shell: None,

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use yamux::Config;
 
 use crate::AppState;
-use crate::mux_serve::{AcceptedStream, MuxAcceptHandler};
+use crate::mux_serve::{AcceptedConnection, MuxAcceptHandler};
 use forward::ForwardManager;
 
 pub(crate) use registry::MuxRegistry;
@@ -33,14 +33,14 @@ pub(crate) fn accept_handler(
     daemon_id: Option<String>,
     request_timeout: Duration,
 ) -> MuxAcceptHandler {
-    Arc::new(move |stream| {
+    Arc::new(move |connection| {
         let state = state.clone();
         let registry = registry.clone();
         let shutdown = shutdown.clone();
         let daemon_id = daemon_id.clone();
         Box::pin(async move {
             serve_connection(
-                stream,
+                connection,
                 state,
                 registry,
                 shutdown,
@@ -53,7 +53,7 @@ pub(crate) fn accept_handler(
 }
 
 async fn serve_connection(
-    stream: AcceptedStream,
+    connection: AcceptedConnection,
     state: Arc<AppState>,
     registry: Arc<MuxRegistry>,
     shutdown: CancellationToken,
@@ -61,12 +61,13 @@ async fn serve_connection(
     request_timeout: Duration,
 ) {
     serve_stream(
-        Box::new(stream),
+        Box::new(connection.stream),
         state,
         registry,
         shutdown,
         daemon_id,
         request_timeout,
+        connection.authenticated_broker_id,
     )
     .await;
 }
@@ -78,6 +79,7 @@ pub(crate) async fn serve_stream(
     shutdown: CancellationToken,
     daemon_id: Option<String>,
     request_timeout: Duration,
+    authenticated_broker_id: Option<String>,
 ) {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
     let Some(mut control) = inbound.recv().await else {
@@ -107,6 +109,16 @@ pub(crate) async fn serve_stream(
     if !registry.broker_allowed(&hello.broker_id) {
         tracing::warn!(broker_id = %hello.broker_id, "mux handshake broker is not allowlisted");
         return;
+    }
+    if let Some(authenticated) = &authenticated_broker_id {
+        if hello.broker_id != *authenticated {
+            tracing::warn!(
+                broker_id = %hello.broker_id,
+                authenticated_broker_id = %authenticated,
+                "mux handshake broker id does not match the TLS principal"
+            );
+            return;
+        }
     }
 
     let connection_id = uuid::Uuid::new_v4().to_string();

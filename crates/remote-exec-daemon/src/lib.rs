@@ -1,6 +1,5 @@
 pub mod config;
 pub mod exec;
-mod identity;
 pub mod logging;
 pub(crate) mod mux;
 pub(crate) mod mux_serve;
@@ -24,13 +23,6 @@ pub type AppState = remote_exec_host::HostRuntimeState;
 
 pub async fn run(config: ValidatedDaemonConfig) -> Result<()> {
     run_until(config, pending::<()>()).await
-}
-
-fn with_persisted_identity(mut config: DaemonConfig) -> Result<DaemonConfig> {
-    let state_dir = config.state_dir();
-    let daemon_id = identity::load_or_initialize(config.daemon_id.as_deref(), &state_dir)?;
-    config.daemon_id = Some(daemon_id);
-    Ok(config)
 }
 
 pub fn install_crypto_provider() -> Result<()> {
@@ -61,6 +53,7 @@ pub async fn serve_mux_connection(
         cancel,
         daemon_id,
         request_timeout,
+        None,
     )
     .await;
 }
@@ -73,7 +66,7 @@ pub async fn run_until<F>(config: ValidatedDaemonConfig, shutdown: F) -> Result<
 where
     F: Future<Output = ()> + Send,
 {
-    let daemon_config = Arc::new(with_persisted_identity(config.into_inner())?);
+    let daemon_config = Arc::new(config.into_inner());
     match daemon_config.connection_mode {
         DaemonConnectionMode::Listen => {
             let listener = server_transport::bind_listener(daemon_config.listen)?;
@@ -88,6 +81,7 @@ where
     F: Future<Output = ()> + Send,
 {
     tls::install_crypto_provider()?;
+    let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
     state.set_transcript_config(daemon_config.exec_output.clone());
     tracing::info!(
@@ -112,12 +106,7 @@ pub async fn run_until_on_listener<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    run_until_on_bound_listener(
-        Arc::new(with_persisted_identity(config.into_inner())?),
-        listener,
-        shutdown,
-    )
-    .await
+    run_until_on_bound_listener(Arc::new(config.into_inner()), listener, shutdown).await
 }
 
 pub(crate) async fn run_until_on_bound_listener<F>(
@@ -129,6 +118,7 @@ where
     F: Future<Output = ()> + Send,
 {
     tls::install_crypto_provider()?;
+    let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
     state.set_transcript_config(daemon_config.exec_output.clone());
     let listen = listener.local_addr().unwrap_or(daemon_config.listen);

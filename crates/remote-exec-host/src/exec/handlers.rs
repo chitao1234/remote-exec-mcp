@@ -307,6 +307,10 @@ async fn store_running_session(
                 RpcErrorCode::ExecSessionLimitExceeded,
                 "exec session limit reached",
             )
+            .with_details(serde_json::json!({
+                "limit": "daemon",
+                "resource": "sessions"
+            }))
         })?;
     let warnings = if insert_outcome.crossed_warning_threshold {
         vec![ExecWarning::session_limit_approaching(

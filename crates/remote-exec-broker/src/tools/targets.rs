@@ -131,6 +131,13 @@ mod tests {
             host_sandbox: None,
             host_filesystem: Default::default(),
             sessions: SessionStore::default(),
+            state_lock: std::sync::Arc::new(
+                remote_exec_host::state_lock::StateLock::acquire(
+                    &std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                )
+                .unwrap(),
+            ),
             port_forwards: crate::port_forward::PortForwardStore::default(),
             targets: Default::default(),
             reverse_transport: None,

@@ -23,16 +23,9 @@ impl Default for OwnershipLimits {
     }
 }
 
-#[derive(Debug)]
-struct CreationEntry {
-    broker_id: String,
-    daemon_session_id: Option<String>,
-}
-
 #[derive(Debug, Default)]
 struct Inner {
     session_owners: HashMap<String, String>,
-    creations: HashMap<String, CreationEntry>,
     transcript_owners: HashMap<String, String>,
     session_counts: HashMap<String, usize>,
     forward_counts: HashMap<String, usize>,
@@ -79,11 +72,6 @@ impl Drop for SessionReservation {
     }
 }
 
-pub(crate) struct StartAdmission {
-    pub(crate) existing_daemon_session_id: Option<String>,
-    pub(crate) reservation: Option<SessionReservation>,
-}
-
 impl Default for Ownership {
     fn default() -> Self {
         Self::new(OwnershipLimits::default())
@@ -104,35 +92,12 @@ impl Ownership {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Admit an ExecStart. A repeated creation id with an established session
-    /// returns the original daemon handle instead of running the command again.
-    pub(crate) fn admit_start(
+    /// Reserve one per-broker session slot before starting a session.
+    pub(crate) fn reserve_session(
         &self,
         broker_id: &str,
-        creation_id: Option<&str>,
-    ) -> Result<StartAdmission, DomainError> {
+    ) -> Result<SessionReservation, DomainError> {
         let mut inner = self.lock();
-        if let Some(creation_id) = creation_id {
-            if let Some(entry) = inner.creations.get(creation_id) {
-                if entry.broker_id != broker_id {
-                    return Err(quota_error(
-                        "creation",
-                        "creation id belongs to another broker",
-                    ));
-                }
-                if let Some(daemon_session_id) = &entry.daemon_session_id {
-                    return Ok(StartAdmission {
-                        existing_daemon_session_id: Some(daemon_session_id.clone()),
-                        reservation: None,
-                    });
-                }
-                return Err(DomainError::new(
-                    RpcErrorCode::DaemonBusy,
-                    "session creation is already in progress",
-                ));
-            }
-        }
-
         let count = inner
             .session_counts
             .entry(broker_id.to_string())
@@ -141,54 +106,18 @@ impl Ownership {
             return Err(quota_error("sessions", "broker session quota is exhausted"));
         }
         *count += 1;
-
-        if let Some(creation_id) = creation_id {
-            inner.creations.insert(
-                creation_id.to_string(),
-                CreationEntry {
-                    broker_id: broker_id.to_string(),
-                    daemon_session_id: None,
-                },
-            );
-        }
-
-        Ok(StartAdmission {
-            existing_daemon_session_id: None,
-            reservation: Some(SessionReservation {
-                inner: Some(self.inner.clone()),
-                broker_id: broker_id.to_string(),
-                committed: false,
-            }),
+        Ok(SessionReservation {
+            inner: Some(self.inner.clone()),
+            broker_id: broker_id.to_string(),
+            committed: false,
         })
     }
 
-    /// Bind a started daemon session to its broker and settle any creation
-    /// intent. Returns false when the owning quota cannot be retained.
-    pub(crate) fn record_started_session(
-        &self,
-        broker_id: &str,
-        creation_id: Option<&str>,
-        daemon_session_id: &str,
-    ) -> bool {
-        let mut inner = self.lock();
-        inner
+    /// Bind a started daemon session to its owning broker.
+    pub(crate) fn record_session(&self, broker_id: &str, daemon_session_id: &str) {
+        self.lock()
             .session_owners
             .insert(daemon_session_id.to_string(), broker_id.to_string());
-        if let Some(creation_id) = creation_id {
-            inner.creations.insert(
-                creation_id.to_string(),
-                CreationEntry {
-                    broker_id: broker_id.to_string(),
-                    daemon_session_id: Some(daemon_session_id.to_string()),
-                },
-            );
-        }
-        true
-    }
-
-    /// Abandon a creation intent that did not produce a live session.
-    pub(crate) fn abandon_creation(&self, creation_id: &str) {
-        self.lock().creations.remove(creation_id);
     }
 
     pub(crate) fn session_owner(&self, daemon_session_id: &str) -> Option<String> {
@@ -211,9 +140,6 @@ impl Ownership {
                 inner.session_counts.remove(&broker_id);
             }
         }
-        inner
-            .creations
-            .retain(|_, entry| entry.daemon_session_id.as_deref() != Some(daemon_session_id));
     }
 
     /// Reserve one per-broker forward registration slot.
@@ -323,39 +249,34 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_creation_returns_the_original_session() {
+    fn sessions_are_bound_to_their_owning_broker() {
         let ownership = Ownership::new(limits(4));
-        let admission = ownership.admit_start("broker-a", Some("sess_1")).unwrap();
-        admission.reservation.unwrap().commit();
-        ownership.record_started_session("broker-a", Some("sess_1"), "daemon-1");
-        let repeated = ownership.admit_start("broker-a", Some("sess_1")).unwrap();
-        assert_eq!(
-            repeated.existing_daemon_session_id.as_deref(),
-            Some("daemon-1")
-        );
+        let reservation = ownership.reserve_session("broker-a").unwrap();
+        reservation.commit();
+        ownership.record_session("broker-a", "daemon-1");
+        assert!(ownership.check_session("broker-a", "daemon-1"));
+        assert!(!ownership.check_session("broker-b", "daemon-1"));
     }
 
     #[test]
-    fn another_broker_cannot_reuse_a_creation_id_or_session() {
+    fn another_broker_cannot_use_another_brokers_session() {
         let ownership = Ownership::new(limits(4));
-        let admission = ownership.admit_start("broker-a", Some("sess_1")).unwrap();
-        admission.reservation.unwrap().commit();
-        ownership.record_started_session("broker-a", Some("sess_1"), "daemon-1");
-        assert!(ownership.admit_start("broker-b", Some("sess_1")).is_err());
+        let reservation = ownership.reserve_session("broker-a").unwrap();
+        reservation.commit();
+        ownership.record_session("broker-a", "daemon-1");
         assert!(!ownership.check_session("broker-b", "daemon-1"));
-        assert!(ownership.check_session("broker-a", "daemon-1"));
     }
 
     #[test]
     fn per_broker_session_quotas_do_not_cross_brokers() {
         let ownership = Ownership::new(limits(1));
-        let first = ownership.admit_start("broker-a", None).unwrap();
-        first.reservation.unwrap().commit();
-        ownership.record_started_session("broker-a", None, "daemon-a");
-        let second = ownership.admit_start("broker-b", None).unwrap();
-        second.reservation.unwrap().commit();
-        ownership.record_started_session("broker-b", None, "daemon-b");
-        assert!(ownership.admit_start("broker-a", None).is_err());
+        let first = ownership.reserve_session("broker-a").unwrap();
+        first.commit();
+        ownership.record_session("broker-a", "daemon-a");
+        let second = ownership.reserve_session("broker-b").unwrap();
+        second.commit();
+        ownership.record_session("broker-b", "daemon-b");
+        assert!(ownership.reserve_session("broker-a").is_err());
     }
 
     #[test]

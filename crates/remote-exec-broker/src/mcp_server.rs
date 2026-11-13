@@ -282,6 +282,13 @@ mod tool_router_contract_tests {
             host_sandbox: None,
             host_filesystem: Default::default(),
             sessions: Default::default(),
+            state_lock: std::sync::Arc::new(
+                remote_exec_host::state_lock::StateLock::acquire(
+                    &std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                )
+                .unwrap(),
+            ),
             port_forwards: Default::default(),
             targets: Default::default(),
             reverse_transport: None,

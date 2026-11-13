@@ -1380,20 +1380,6 @@ bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
         return fail("ExecStartRequest must be an object", error);
     }
     {
-        const auto it = value.find("creation_id");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(
-                    *it,
-                    &out->creation_id.value,
-                    "ExecStartRequest.creation_id",
-                    error
-                )) {
-                return false;
-            }
-            out->creation_id.has = true;
-        }
-    }
-    {
         const auto it = value.find("cmd");
         if (it == value.end()) {
             return fail("ExecStartRequest.cmd is required", error);
@@ -1471,9 +1457,6 @@ bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
 
 Json encode(const ExecStartRequest& value) {
     Json out = Json::object();
-    if (value.creation_id.has) {
-        out["creation_id"] = value.creation_id.value;
-    }
     out["cmd"] = value.cmd;
     if (value.workdir.has) {
         out["workdir"] = value.workdir.value;

@@ -21,6 +21,7 @@ mod spawn_tls;
 )]
 pub use spawn_tls::{
     PinnedClientCert, spawn_daemon_over_tls, spawn_daemon_with_pinned_client_cert,
+    spawn_daemon_with_principals,
 };
 
 #[cfg(windows)]
@@ -60,8 +61,11 @@ pub(crate) fn base_daemon_config(
     DaemonConfig {
         target: target.to_string(),
         daemon_id: Some(target.to_string()),
-        state_dir: None,
-        allowed_brokers: Vec::new(),
+        state_dir: Some(
+            std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
+        ),
+        source_path: None,
+        allowed_brokers: None,
         expected_broker_id: None,
         max_sessions_per_broker: 64,
         max_forward_streams_per_broker: 256,
@@ -134,6 +138,15 @@ pub(super) async fn wait_until_ready(
     tls: Option<&super::fixture::TlsClientConfig>,
     server_thread: &JoinHandle<anyhow::Result<()>>,
 ) -> StartupWaitOutcome {
+    wait_until_ready_as(addr, tls, server_thread, "daemon-test").await
+}
+
+pub(super) async fn wait_until_ready_as(
+    addr: SocketAddr,
+    tls: Option<&super::fixture::TlsClientConfig>,
+    server_thread: &JoinHandle<anyhow::Result<()>>,
+    broker_id: &str,
+) -> StartupWaitOutcome {
     match poll_until_ready(
         STARTUP_POLL_ATTEMPTS,
         STARTUP_POLL_INTERVAL,
@@ -143,7 +156,7 @@ pub(super) async fn wait_until_ready(
             };
             tokio::time::timeout(
                 Duration::from_millis(500),
-                super::mux_client::try_connect_io(io, "daemon-test"),
+                super::mux_client::try_connect_io(io, broker_id),
             )
             .await
             .is_ok_and(|result| result.is_ok())

@@ -42,7 +42,8 @@ public:
     bool register_forward(
         const remote_exec::wire::ForwardRegister& registration,
         std::string* error,
-        std::string* listen_endpoint
+        std::string* listen_endpoint,
+        bool* quota_exhausted = nullptr
     );
     void remove_forward(const std::string& forward_id);
     void set_owner(const std::string& broker_id, const std::shared_ptr<MuxOwnership>& ownership);

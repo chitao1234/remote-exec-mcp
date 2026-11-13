@@ -35,3 +35,32 @@ mod tests {
         assert!(super::new_forward_id().as_str().starts_with("fwd_"));
     }
 }
+
+#[cfg(test)]
+mod format_tests {
+    #[test]
+    fn public_session_ids_are_37_byte_lowercase_uuid4_keys() {
+        let id = super::new_public_session_id();
+        assert_eq!(id.len(), 37);
+        assert!(id.starts_with("sess_"));
+        let uuid = &id[5..];
+        assert!(
+            uuid.chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        );
+        assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+    }
+
+    #[test]
+    fn public_forward_ids_are_36_byte_lowercase_uuid4_keys() {
+        let id = super::new_forward_id();
+        assert_eq!(id.as_str().len(), 36);
+        assert!(id.as_str().starts_with("fwd_"));
+        let uuid = &id.as_str()[4..];
+        assert!(
+            uuid.chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        );
+        assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+    }
+}

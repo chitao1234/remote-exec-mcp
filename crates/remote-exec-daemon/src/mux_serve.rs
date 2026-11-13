@@ -11,10 +11,20 @@ pub trait AcceptedStreamIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 impl<T> AcceptedStreamIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
 pub type AcceptedStream = Box<dyn AcceptedStreamIo>;
+
+/// One accepted transport connection plus any broker principal authenticated by
+/// TLS. `None` means the broker id is self-asserted.
+pub struct AcceptedConnection {
+    pub stream: AcceptedStream,
+    pub authenticated_broker_id: Option<String>,
+}
+
 pub type AcceptStream = Arc<
-    dyn Fn(TcpStream) -> BoxFuture<'static, anyhow::Result<Option<AcceptedStream>>> + Send + Sync,
+    dyn Fn(TcpStream) -> BoxFuture<'static, anyhow::Result<Option<AcceptedConnection>>>
+        + Send
+        + Sync,
 >;
-pub type MuxAcceptHandler = Arc<dyn Fn(AcceptedStream) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type MuxAcceptHandler = Arc<dyn Fn(AcceptedConnection) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Accept yamux connections until shutdown.
 pub async fn serve_mux_connections<F>(
@@ -52,8 +62,8 @@ where
                 let accept_stream = accept_stream.clone();
                 let mux_handler = mux_handler.clone();
                 connections.spawn(async move {
-                    let stream = match accept_stream(stream).await {
-                        Ok(Some(stream)) => stream,
+                    let connection = match accept_stream(stream).await {
+                        Ok(Some(connection)) => connection,
                         Ok(None) => return,
                         Err(err) => {
                             tracing::warn!(
@@ -65,7 +75,7 @@ where
                             return;
                         }
                     };
-                    mux_handler(stream).await;
+                    mux_handler(connection).await;
                 });
             }
         }

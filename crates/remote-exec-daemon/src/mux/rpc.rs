@@ -105,47 +105,17 @@ async fn dispatch(
     match operation {
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecStart => {
-            let mut request: ExecStartRequest = decode(operation, body)?;
-            let admission = ownership.admit_start(broker_id, request.creation_id.as_deref())?;
-            if let Some(existing) = admission.existing_daemon_session_id {
-                let write = ExecWriteRequest {
-                    daemon_session_id: existing.clone(),
-                    chars: String::new(),
-                    yield_time_ms: Some(0),
-                    max_output_tokens: request.max_output_tokens,
-                    pty_size: None,
-                };
-                let response =
-                    remote_exec_host::exec::exec_write_local(state.clone(), write).await?;
-                if !response.running() {
-                    ownership.release_session(&existing);
-                }
-                return to_value(response);
-            }
-            request.creation_id = request.creation_id.take();
-            let creation_id = request.creation_id.clone();
+            let request: ExecStartRequest = decode(operation, body)?;
+            let reservation = ownership.reserve_session(broker_id)?;
             match remote_exec_host::exec::exec_start_local(state.clone(), request).await {
                 Ok(response) => {
                     if let Some(daemon_session_id) = response.daemon_session_id() {
-                        ownership.record_started_session(
-                            broker_id,
-                            creation_id.as_deref(),
-                            daemon_session_id,
-                        );
-                        if let Some(reservation) = admission.reservation {
-                            reservation.commit();
-                        }
-                    } else if let Some(creation_id) = creation_id.as_deref() {
-                        ownership.abandon_creation(creation_id);
+                        ownership.record_session(broker_id, daemon_session_id);
+                        reservation.commit();
                     }
                     to_value(response)
                 }
-                Err(error) => {
-                    if let Some(creation_id) = creation_id.as_deref() {
-                        ownership.abandon_creation(creation_id);
-                    }
-                    Err(error)
-                }
+                Err(error) => Err(error),
             }
         }
         RpcOperation::ExecWrite => {

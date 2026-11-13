@@ -11,6 +11,7 @@ pub mod path_compare;
 pub mod port_forward;
 pub mod sandbox;
 pub mod state;
+pub mod state_lock;
 pub(crate) mod text_file;
 pub mod transfer;
 

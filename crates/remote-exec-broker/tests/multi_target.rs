@@ -1145,3 +1145,13 @@ async fn local_relay_archives_on_the_local_endpoint() {
         assert!(transcript.contains("relayed"), "{target}: {transcript}");
     }
 }
+
+#[tokio::test]
+async fn daemon_restart_keeps_identity_and_changes_instance() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let before = cluster.daemon_a.target_info().await;
+    cluster.daemon_a.restart().await;
+    let after = cluster.daemon_a.target_info().await;
+    assert_eq!(before.daemon_id, after.daemon_id);
+    assert_ne!(before.daemon_instance_id, after.daemon_instance_id);
+}

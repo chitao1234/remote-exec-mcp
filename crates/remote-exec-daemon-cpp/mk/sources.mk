@@ -49,7 +49,7 @@ IMAGE_SRCS = $(SOURCE_PREFIX)src/image/image_ops.cpp
 
 CONFIG_SRCS = \
 	$(SOURCE_PREFIX)src/core/config.cpp \
-	$(SOURCE_PREFIX)src/core/identity.cpp
+	$(SOURCE_PREFIX)src/core/state_lock.cpp
 
 LOGGING_SRCS = $(SOURCE_PREFIX)src/core/logging.cpp
 

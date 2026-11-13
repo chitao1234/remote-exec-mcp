@@ -1,0 +1,184 @@
+#include "core/state_lock.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+#include "platform/path_utils.h"
+
+#ifdef _WIN32
+#include <windows.h>
+
+#include "platform/win32_native_string.h"
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+std::string generate_uuid() {
+    std::random_device device;
+    std::mt19937_64 generator(
+        (static_cast<std::uint64_t>(device()) << 32U) ^ static_cast<std::uint64_t>(device())
+    );
+    std::uint64_t high = generator();
+    std::uint64_t low = generator();
+    high = (high & 0xFFFFFFFFFFFF0FF0ULL) | 0x0000000000004000ULL;
+    low = (low & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
+    char buffer[37];
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "%08x-%04x-%04x-%04x-%012llx",
+        static_cast<unsigned>((high >> 32U) & 0xFFFFFFFFU),
+        static_cast<unsigned>((high >> 16U) & 0xFFFFU),
+        static_cast<unsigned>(high & 0xFFFFU),
+        static_cast<unsigned>((low >> 48U) & 0xFFFFU),
+        static_cast<unsigned long long>(low & 0xFFFFFFFFFFFFULL)
+    );
+    return std::string(buffer, 36);
+}
+
+FileLock::FileLock(const std::string& path)
+#ifdef _WIN32
+    : handle_(nullptr)
+#else
+    : fd_(-1)
+#endif
+{
+#ifdef _WIN32
+    const remote_exec_win32::NativeString native =
+        remote_exec_win32::native_from_utf8(path, "config lock");
+    const HANDLE handle = CreateFileW(
+        native.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (handle == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("unable to lock config " + path);
+    }
+    handle_ = handle;
+#else
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd_ < 0) {
+        throw std::runtime_error("unable to open config lock " + path);
+    }
+    if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("unable to lock config " + path);
+    }
+#endif
+}
+
+FileLock::~FileLock() {
+#ifdef _WIN32
+    if (handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(handle_));
+    }
+#else
+    if (fd_ >= 0) {
+        (void)flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+#endif
+}
+
+std::string platform_state_root() {
+#ifdef _WIN32
+    const char* base = std::getenv("LOCALAPPDATA");
+    if (base == nullptr || *base == '\0') {
+        base = std::getenv("APPDATA");
+    }
+    if (base == nullptr || *base == '\0') {
+        return std::string();
+    }
+    return path_utils::join_path(path_utils::join_path(base, "remote-exec"), "");
+#else
+    const char* xdg = std::getenv("XDG_STATE_HOME");
+    if (xdg != nullptr && *xdg != '\0') {
+        return path_utils::join_path(xdg, "remote-exec");
+    }
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') {
+        return std::string();
+    }
+    return path_utils::join_path(
+        path_utils::join_path(path_utils::join_path(home, ".local"), "state"),
+        "remote-exec"
+    );
+#endif
+}
+
+std::string daemon_state_dir(const DaemonConfig& config) {
+    if (!config.state_dir.empty()) {
+        return config.state_dir;
+    }
+    std::string root = platform_state_root();
+    if (root.empty()) {
+        root = ".remote-exec-state";
+    }
+    return path_utils::join_path(path_utils::join_path(root, "daemon"), config.daemon_id);
+}
+
+StateLock::StateLock(const std::string& state_dir)
+#ifdef _WIN32
+    : handle_(nullptr)
+#else
+    : fd_(-1)
+#endif
+{
+    path_utils::create_parent_directories(path_utils::join_path(state_dir, "state.lock"));
+    path_utils::make_directory_if_missing(state_dir);
+    const std::string path = path_utils::join_path(state_dir, "state.lock");
+#ifdef _WIN32
+    const remote_exec_win32::NativeString native =
+        remote_exec_win32::native_from_utf8(path, "state lock");
+    const HANDLE handle = CreateFileW(
+        native.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (handle == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error(
+            "state directory `" + state_dir + "` is already in use by another process"
+        );
+    }
+    handle_ = handle;
+#else
+    fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd_ < 0) {
+        throw std::runtime_error("unable to open state lock " + path);
+    }
+    if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error(
+            "state directory `" + state_dir + "` is already in use by another process"
+        );
+    }
+#endif
+}
+
+StateLock::~StateLock() {
+#ifdef _WIN32
+    if (handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(handle_));
+    }
+#else
+    if (fd_ >= 0) {
+        (void)flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+#endif
+}

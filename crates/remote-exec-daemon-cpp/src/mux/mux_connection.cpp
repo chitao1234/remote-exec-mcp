@@ -57,6 +57,7 @@ void MuxConnection::start(const std::string& initial_input) {
     MuxSession::Options options = session_options_;
     options.loop = loop_;
     options.connection_id = id_;
+    options.authenticated_broker_id = stream_ ? stream_->authenticated_broker_id() : std::string();
 
     std::weak_ptr<MuxConnection> weak = shared_from_this();
     options.send =

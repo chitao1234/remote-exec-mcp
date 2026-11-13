@@ -117,7 +117,7 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
     Some(Duration::from_millis(value.checked_mul(multiplier_ms)?))
 }
 
-pub(crate) fn state_root() -> Option<PathBuf> {
+pub fn state_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")

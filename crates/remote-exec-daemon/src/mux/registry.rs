@@ -11,7 +11,7 @@ use crate::ownership::{Ownership, OwnershipLimits};
 pub(crate) struct MuxRegistry {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     ownership: Ownership,
-    allowed_brokers: Vec<String>,
+    allowed_brokers: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -21,7 +21,7 @@ struct ConnectionEntry {
 }
 
 impl MuxRegistry {
-    pub(crate) fn new(limits: OwnershipLimits, allowed_brokers: Vec<String>) -> Self {
+    pub(crate) fn new(limits: OwnershipLimits, allowed_brokers: Option<Vec<String>>) -> Self {
         Self {
             connections: Mutex::new(HashMap::new()),
             ownership: Ownership::new(limits),
@@ -36,8 +36,10 @@ impl MuxRegistry {
     /// Whether `broker_id` is in the configured principal allowlist. An empty
     /// allowlist accepts any self-asserted broker id (plaintext compatibility).
     pub(crate) fn broker_allowed(&self, broker_id: &str) -> bool {
-        self.allowed_brokers.is_empty()
-            || self.allowed_brokers.iter().any(|entry| entry == broker_id)
+        match &self.allowed_brokers {
+            None => true,
+            Some(entries) => entries.iter().any(|entry| entry == broker_id),
+        }
     }
 
     /// Make `connection_id` current for `broker_id` and return the previous
@@ -79,14 +81,17 @@ mod tests {
 
     #[test]
     fn broker_allowlist_rejects_unlisted_principals() {
-        let registry = MuxRegistry::new(OwnershipLimits::default(), vec!["broker-a".to_string()]);
+        let registry = MuxRegistry::new(
+            OwnershipLimits::default(),
+            Some(vec!["broker-a".to_string()]),
+        );
         assert!(registry.broker_allowed("broker-a"));
         assert!(!registry.broker_allowed("broker-b"));
     }
 
     #[test]
     fn empty_allowlist_keeps_plaintext_compatibility() {
-        let registry = MuxRegistry::new(OwnershipLimits::default(), Vec::new());
+        let registry = MuxRegistry::new(OwnershipLimits::default(), None);
         assert!(registry.broker_allowed("any"));
     }
 }

@@ -142,6 +142,7 @@ struct DaemonConfig {
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
     std::vector<std::string> allowed_brokers;
+    bool allowed_brokers_configured = false;
     std::string expected_broker_id;
     unsigned long max_sessions_per_broker = DEFAULT_MAX_OPEN_SESSIONS;
     unsigned long max_forward_streams_per_broker = 256UL;

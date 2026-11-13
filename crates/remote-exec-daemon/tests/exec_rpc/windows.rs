@@ -254,7 +254,6 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_on_windows() {
         .rpc::<ExecStartRequest, ExecResponse>(
             "/v1/exec/start",
             &ExecStartRequest {
-                creation_id: None,
                 cmd: "printf '%s' \"$(pwd -W)\"".to_string(),
                 workdir: Some(workdir.display().to_string()),
                 shell: Some("bash.exe".to_string()),
@@ -283,7 +282,6 @@ async fn exec_start_accepts_msys_style_workdir_on_windows() {
         .rpc::<ExecStartRequest, ExecResponse>(
             "/v1/exec/start",
             &ExecStartRequest {
-                creation_id: None,
                 cmd: "echo %CD%".to_string(),
                 workdir: Some(support::msys_style_path(&workdir)),
                 shell: Some("cmd.exe".to_string()),
@@ -323,7 +321,6 @@ async fn exec_start_accepts_windows_posix_root_workdirs_on_windows() {
         .rpc::<ExecStartRequest, ExecResponse>(
             "/v1/exec/start",
             &ExecStartRequest {
-                creation_id: None,
                 cmd: "echo %CD%".to_string(),
                 workdir: Some("/tmp/demo".to_string()),
                 shell: Some("cmd.exe".to_string()),
@@ -509,7 +506,6 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_over_windows_pty
             .rpc::<ExecStartRequest, ExecResponse>(
                 "/v1/exec/start",
                 &ExecStartRequest {
-                    creation_id: None,
                     cmd: "printf '%s' \"$(pwd -W)\"".to_string(),
                     workdir: Some(workdir.display().to_string()),
                     shell: Some("bash.exe".to_string()),

@@ -43,8 +43,7 @@ pub async fn exec_command(
         "exec command requested"
     );
 
-    let mut request = ExecStartRequest {
-        creation_id: None,
+    let request = ExecStartRequest {
         cmd: input.cmd.clone(),
         workdir: input.workdir.clone(),
         shell: input.shell.clone(),
@@ -53,18 +52,11 @@ pub async fn exec_command(
         max_output_tokens: input.max_output_tokens,
         login: input.login,
     };
-    let pending = state.begin_exec_creation(&input.target, &request).await?;
-    request.creation_id = Some(pending.session_id.clone());
-    let response = match state.exec_start(&input.target, &request).await {
-        Ok(response) => response,
-        Err(error) => {
-            state.abandon_exec_creation(&pending.session_id).await;
-            return Err(error);
-        }
-    };
+    let response = state.exec_start(&input.target, &request).await?;
     validate_exec_response(&response)?;
 
     let session_command = input.cmd.clone();
+    let mut registered_session_id = None;
     if response.running() {
         let start = exec_start_response(response.clone())?;
         let daemon_instance_id = start.response.output().daemon_instance_id.clone();
@@ -75,7 +67,6 @@ pub async fn exec_command(
         {
             if let Some(started) = state
                 .start_exec_stream(
-                    &pending.session_id,
                     &input.target,
                     &start.daemon_session_id,
                     &daemon_instance_id,
@@ -114,22 +105,18 @@ pub async fn exec_command(
                 return Ok(output);
             }
         }
-        state
+        let record = state
             .register_exec_session(
-                &pending.session_id,
+                &input.target,
                 &start.daemon_session_id,
                 &daemon_instance_id,
+                &session_command,
             )
             .await?;
-    } else {
-        state.abandon_exec_creation(&pending.session_id).await;
+        registered_session_id = Some(record.session_id);
     }
 
-    let session_id = if response.running() {
-        Some(pending.session_id.clone())
-    } else {
-        None
-    };
+    let session_id = registered_session_id;
     let output = response.output().clone();
 
     tracing::info!(

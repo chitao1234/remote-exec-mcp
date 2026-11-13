@@ -52,7 +52,10 @@ pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
 
 pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Result<BrokerState> {
     let config = config.into_inner();
-    let identity = crate::identity::load_or_initialize(&config.broker_id, &config.state_dir())?;
+    let identity = crate::identity::BrokerIdentity::derive(&config.broker_id);
+    let state_lock = std::sync::Arc::new(remote_exec_host::state_lock::StateLock::acquire(
+        &config.state_dir(),
+    )?);
     let host_sandbox = compile_host_sandbox(&config)?;
     let reverse_transport = ReverseTransportManager::start(&config, &identity.broker_id).await?;
     let mut targets = BTreeMap::new();
@@ -103,11 +106,11 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             config.local.as_ref(),
         ),
         sessions,
+        state_lock,
         port_forwards: port_forward::PortForwardStore::default(),
         targets,
         reverse_transport,
     });
-    state.recover_pending_creations().await;
     Ok(state)
 }
 
@@ -251,9 +254,10 @@ async fn build_remote_target_handle(
 ) -> anyhow::Result<TargetHandle> {
     let expected_name = target_config.expected_daemon_name.clone();
     let expected_id = target_config.expected_daemon_id.clone();
-    let identity_verified = target_config.base_url.starts_with("https://")
+    let tls_transport = target_config.base_url.starts_with("https://")
         || (target_config.is_reverse()
             && reverse_transport.is_some_and(|transport| transport.uses_tls()));
+    let identity_verified = tls_transport && expected_id.is_some();
     let reverse_connection =
         reverse_transport.and_then(|transport| transport.target_connection(name));
     let client = DaemonClient::new(
@@ -466,6 +470,7 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
+                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -573,6 +578,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: String::new(),
+                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -627,6 +633,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: String::new(),
+                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -675,6 +682,7 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: String::new(),
+                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -745,6 +753,7 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
+                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),

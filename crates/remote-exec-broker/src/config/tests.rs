@@ -866,9 +866,9 @@ expected_daemon_id = "daemon-a"
 }
 
 #[tokio::test]
-async fn targets_require_a_daemon_identity_expectation() {
+async fn targets_accept_missing_daemon_identity_expectation() {
     let dir = tempfile::tempdir().unwrap();
-    let err = load_config(
+    let config = load_config(
         &dir,
         r#"[targets.builder-a]
 base_url = "http://127.0.0.1:8181"
@@ -876,9 +876,38 @@ allow_insecure_http = true
 "#,
     )
     .await
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("must set expected_daemon_id"),
-        "unexpected error: {err}"
-    );
+    .unwrap();
+    assert!(config.targets.contains_key("builder-a"));
+}
+
+#[tokio::test]
+async fn generated_broker_id_is_written_once_and_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    tokio::fs::write(&path, valid_target_config(DEFAULT_TEST_TARGET))
+        .await
+        .unwrap();
+    let config = BrokerConfig::load(&path).await.unwrap();
+    let first = config.broker_id.clone();
+    assert!(!first.is_empty());
+    assert!(config.state_dir().ends_with(&first));
+    let reloaded = BrokerConfig::load(&path).await.unwrap();
+    assert_eq!(reloaded.broker_id, first);
+}
+
+#[tokio::test]
+async fn explicit_state_dir_wins_over_the_id_derived_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let explicit = dir.path().join("custom-state");
+    let config = load_config(
+        &dir,
+        format!(
+            "state_dir = {}\n{}",
+            toml_string(&explicit),
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(config.state_dir(), explicit);
 }

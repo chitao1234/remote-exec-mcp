@@ -1185,24 +1185,16 @@ int run_mux_client(const std::string& endpoint, const std::string& expected_targ
 
 static void test_ownership_quotas() {
     MuxOwnership ownership(1UL, 1UL, 8U);
-    MuxOwnership::StartAdmission admission;
     std::string error;
-    TEST_ASSERT(ownership.admit_start("broker-a", "sess_1", &admission, &error));
-    TEST_ASSERT(!admission.existing);
-    TEST_ASSERT(admission.reserved);
-    ownership.record_started_session("broker-a", "sess_1", "daemon-1");
+    TEST_ASSERT(ownership.reserve_session("broker-a", &error));
+    ownership.record_session("broker-a", "daemon-1");
     TEST_ASSERT(ownership.check_session("broker-a", "daemon-1"));
     TEST_ASSERT(!ownership.check_session("broker-b", "daemon-1"));
 
-    MuxOwnership::StartAdmission repeated;
-    TEST_ASSERT(ownership.admit_start("broker-a", "sess_1", &repeated, &error));
-    TEST_ASSERT(repeated.existing);
-    TEST_ASSERT(repeated.daemon_session_id == "daemon-1");
-
-    MuxOwnership::StartAdmission other;
-    TEST_ASSERT(!ownership.admit_start("broker-b", "sess_1", &other, &error));
-    TEST_ASSERT(ownership.admit_start("broker-b", "sess_2", &other, &error));
-    ownership.record_started_session("broker-b", "sess_2", "daemon-2");
+    TEST_ASSERT(!ownership.reserve_session("broker-a", &error));
+    TEST_ASSERT(ownership.reserve_session("broker-b", &error));
+    ownership.record_session("broker-b", "daemon-2");
+    TEST_ASSERT(ownership.check_session("broker-b", "daemon-2"));
 
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
     TEST_ASSERT(!ownership.reserve_forward("broker-a", &error));

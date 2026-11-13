@@ -1,10 +1,9 @@
 target = "builder-a"
-# Stable daemon identity advertised over the mux handshake. When omitted, an
-# identity is generated once under state_dir.
-#daemon_id = "builder-a"
+# Stable daemon identity. When omitted, one is generated and written back into
+# this config on first start.
+#daemon_id = "00000000-0000-4000-8000-0000000000a1"
 
-# Dedicated daemon state directory for the identity file. Defaults to a
-# `daemon-state` sibling of exec_output.dir, never inside the transcript store.
+# Dedicated daemon state directory. Defaults to a path derived from daemon_id.
 #state_dir = "/var/lib/remote-exec/daemon-state"
 # Authenticated broker principals allowed to connect over TLS. Broker
 # certificates carry a urn:remote-exec:broker:<broker_id> URI SAN.

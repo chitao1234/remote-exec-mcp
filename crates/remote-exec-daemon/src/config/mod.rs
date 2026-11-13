@@ -40,9 +40,14 @@ pub struct DaemonConfig {
     /// persist during identity initialization.
     #[serde(default)]
     pub daemon_id: Option<String>,
-    /// Dedicated daemon state directory for identity.
+    /// Dedicated daemon state directory. Defaults to a path derived from
+    /// `daemon_id`.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// Source config path when loaded from disk. Used only to write a generated
+    /// `daemon_id` back into the config.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     #[serde(default = "default_daemon_listen")]
     pub listen: SocketAddr,
     #[serde(default)]
@@ -88,10 +93,11 @@ pub struct DaemonConfig {
     pub process_environment: ProcessEnvironment,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
-    /// Authenticated broker principals allowed to connect over TLS. Under
-    /// plaintext these are self-asserted labels only.
+    /// Authenticated broker principals allowed to connect over TLS. Absent
+    /// allows any broker (legacy/self-asserted); an explicitly empty list is a
+    /// configuration error.
     #[serde(default)]
-    pub allowed_brokers: Vec<String>,
+    pub allowed_brokers: Option<Vec<String>>,
     /// Broker principal expected for reverse connections.
     #[serde(default)]
     pub expected_broker_id: Option<String>,
@@ -172,6 +178,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             daemon_id: Some(daemon_id),
             state_dir: None,
+            source_path: None,
             connection_mode: DaemonConnectionMode::Listen,
             reverse: None,
             default_workdir,
@@ -194,7 +201,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
             tls: None,
-            allowed_brokers: Vec::new(),
+            allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: default_max_sessions_per_broker(),
             max_forward_streams_per_broker: default_max_forward_streams_per_broker(),
@@ -238,11 +245,10 @@ impl DaemonConfig {
 
     pub fn state_dir(&self) -> PathBuf {
         self.state_dir.clone().unwrap_or_else(|| {
-            self.exec_output
-                .dir
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("daemon-state")
+            let root = remote_exec_host::config::state_root()
+                .unwrap_or_else(|| PathBuf::from(".remote-exec-state"));
+            root.join("daemon")
+                .join(self.daemon_id.as_deref().unwrap_or("uninitialized"))
         })
     }
 
@@ -276,9 +282,15 @@ impl DaemonConfig {
             self.max_transcript_bytes_per_broker > 0,
             "max_transcript_bytes_per_broker must be greater than zero"
         );
-        for broker_id in &self.allowed_brokers {
-            uuid::Uuid::parse_str(broker_id)
-                .map_err(|_| anyhow::anyhow!("allowed_brokers entries must be UUIDs"))?;
+        if let Some(allowed_brokers) = &self.allowed_brokers {
+            anyhow::ensure!(
+                !allowed_brokers.is_empty(),
+                "allowed_brokers must not be empty; omit it to allow all brokers"
+            );
+            for broker_id in allowed_brokers {
+                uuid::Uuid::parse_str(broker_id)
+                    .map_err(|_| anyhow::anyhow!("allowed_brokers entries must be UUIDs"))?;
+            }
         }
         if let Some(broker_id) = &self.expected_broker_id {
             anyhow::ensure!(
@@ -335,17 +347,76 @@ impl DaemonConfig {
     }
 
     pub fn into_validated(mut self) -> anyhow::Result<ValidatedDaemonConfig> {
+        if self.daemon_id.as_deref().is_none_or(str::is_empty) {
+            self.daemon_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         self.normalize_paths();
         self.validate()?;
         Ok(ValidatedDaemonConfig(self))
     }
 
     pub async fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<ValidatedDaemonConfig> {
-        let text = tokio::fs::read_to_string(path.as_ref())
+        let path = path.as_ref().to_path_buf();
+        let text = tokio::fs::read_to_string(&path)
             .await
-            .with_context(|| format!("reading {}", path.as_ref().display()))?;
-        let config: Self = toml::from_str(&text)?;
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)?;
+        config.source_path = Some(path.clone());
+        if config.daemon_id.as_deref().is_none_or(str::is_empty) {
+            let _lock = ConfigIdentityLock::acquire(&path)?;
+            let current = tokio::fs::read_to_string(&path)
+                .await
+                .with_context(|| format!("reading {}", path.display()))?;
+            let current_config: Self = toml::from_str(&current)?;
+            if current_config
+                .daemon_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                let daemon_id = uuid::Uuid::new_v4().to_string();
+                let mut document = current
+                    .parse::<toml_edit::DocumentMut>()
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                document["daemon_id"] = toml_edit::value(daemon_id.clone());
+                remote_exec_host::state_lock::write_atomic(&path, document.to_string().as_bytes())
+                    .with_context(|| {
+                        format!("writing generated daemon_id to {}", path.display())
+                    })?;
+                config.daemon_id = Some(daemon_id);
+            } else {
+                config.daemon_id = current_config.daemon_id;
+            }
+        }
         config.into_validated()
+    }
+
+    pub fn source_path(&self) -> Option<&std::path::Path> {
+        self.source_path.as_deref()
+    }
+}
+
+struct ConfigIdentityLock {
+    _file: std::fs::File,
+}
+
+impl ConfigIdentityLock {
+    fn acquire(config_path: &std::path::Path) -> anyhow::Result<Self> {
+        use fs2::FileExt;
+        let file_name = config_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("daemon.toml");
+        let lock_path = config_path.with_file_name(format!(".{file_name}.identity.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening config identity lock `{}`", lock_path.display()))?;
+        file.lock_exclusive()
+            .with_context(|| format!("locking config `{}`", config_path.display()))?;
+        Ok(Self { _file: file })
     }
 }
 

@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 
 #include "core/config.h"
+#include "core/state_lock.h"
 #include "core/stdio_retry.h"
 #include "core/text_utils.h"
 #include "platform/path_utils.h"
@@ -552,6 +554,106 @@ unsigned long resolve_yield_time_ms(
     return value;
 }
 
+namespace {
+
+std::string trim_value(const std::string& value) {
+    std::size_t begin = 0;
+    std::size_t end = value.size();
+    while (begin < end && (value[begin] == ' ' || value[begin] == '\t')) {
+        ++begin;
+    }
+    while (end > begin
+           && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r')) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+std::string daemon_id_from_text(const std::string& text) {
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t end = text.find('\n', start);
+        const std::string line = trim_value(
+            text.substr(start, end == std::string::npos ? std::string::npos : end - start)
+        );
+        if (line.compare(0, 9, "daemon_id") == 0) {
+            const std::size_t equals = line.find('=');
+            if (equals != std::string::npos) {
+                return trim_value(line.substr(equals + 1));
+            }
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return std::string();
+}
+
+void write_text_atomic(const std::string& path, const std::string& text) {
+    const std::string temp = path + ".tmp";
+    {
+        std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("unable to write config temp file " + temp);
+        }
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!output) {
+            throw std::runtime_error("unable to write config temp file " + temp);
+        }
+    }
+    if (!path_utils::rename_path(temp, path)) {
+        throw std::runtime_error("unable to replace config " + path);
+    }
+}
+
+void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
+    if (!config->daemon_id.empty()) {
+        return;
+    }
+    FileLock lock(path + ".identity.lock");
+    std::ifstream input(path.c_str(), std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("unable to read config " + path);
+    }
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::string existing = daemon_id_from_text(text);
+    if (!existing.empty()) {
+        config->daemon_id = existing;
+        return;
+    }
+
+    const std::string daemon_id = generate_uuid();
+    std::string updated;
+    bool replaced = false;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t end = text.find('\n', start);
+        const std::size_t length = end == std::string::npos ? std::string::npos : end - start;
+        const std::string line = text.substr(start, length);
+        if (!replaced && trim_value(line).compare(0, 9, "daemon_id") == 0) {
+            updated += "daemon_id = " + daemon_id + "\n";
+            replaced = true;
+        } else {
+            updated += line;
+            if (end != std::string::npos) {
+                updated += "\n";
+            }
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    if (!replaced) {
+        updated = "daemon_id = " + daemon_id + "\n" + updated;
+    }
+    write_text_atomic(path, updated);
+    config->daemon_id = daemon_id;
+}
+
+} // namespace
+
 DaemonConfig load_config(const std::string& path) {
     const ConfigValues values = read_config_values(path);
     DaemonConfig config;
@@ -567,8 +669,13 @@ DaemonConfig load_config(const std::string& path) {
     if (values.find("daemon_id") != values.end() && config.daemon_id.empty()) {
         throw std::runtime_error("daemon_id must not be empty");
     }
+    ensure_daemon_id(path, &config);
     config.state_dir = read_optional_string(values, "state_dir", "");
     config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");
+    config.allowed_brokers_configured = values.find("allowed_brokers") != values.end();
+    if (config.allowed_brokers_configured && config.allowed_brokers.empty()) {
+        throw std::runtime_error("allowed_brokers must not be empty; omit it to allow all brokers");
+    }
     config.expected_broker_id = read_optional_string(values, "expected_broker_id", "");
     config.max_sessions_per_broker =
         read_optional_unsigned_long(values, "max_sessions_per_broker", config.max_open_sessions);

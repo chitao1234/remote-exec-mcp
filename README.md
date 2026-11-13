@@ -184,13 +184,14 @@ Common rules:
   so output produced while no client is attached is not lost. The window is trimmed from
   the oldest bytes and is not durable across a daemon restart. On a host that
   shares a replay directory, each daemon needs a unique `daemon_id`.
-- Broker and daemon identities are persisted atomically in dedicated
-  `state_dir` directories (`identity.json` plus an exclusive runtime lock).
-  The broker also stores durable public session mappings and delivery cursors in
-  `state_dir/sessions.json`; this store is independent of transcript retention.
-  Missing, corrupt, or conflicting identity state fails closed. One configured
-  target per `expected_daemon_id`; use `alternative_addresses` for multiple
-  network paths.
+- Broker and daemon IDs live in the config. If absent, startup generates one,
+  writes it back into the config, and derives `state_dir` from it; explicit
+  `state_dir` wins. A process-lifetime OS lock prevents two processes from using
+  the same state directory. The broker stores public session mappings and
+  delivery cursors in `state_dir/sessions.json`, independent of transcript
+  retention. Writes are atomic but not fsynced, so machine-crash durability is
+  not claimed. `expected_daemon_id` is optional; when set it authenticates the
+  daemon principal under TLS.
 
 On macOS, use an existing directory such as `/Users/you/work` in place of the
 examples' `/srv/work` paths. The broker and daemons support native command
@@ -267,12 +268,15 @@ Certificate notes:
   prints `expected_daemon_id` in broker snippets and `daemon_id` in daemon
   snippets. Pass `--broker-id` or `--daemon-id target=<uuid>` to reuse an
   existing principal; rotation keeps the same URI SAN.
-- Targets use `expected_daemon_id`; the legacy `expected_daemon_name` remains
-  accepted for compatibility. Under TLS the daemon certificate principal and
-  `Welcome.daemon_id` must match. Under plaintext the id is only an accidental
-  misrouting assertion and `list_targets` reports `identity_verified = false`.
-- Daemon `allowed_brokers` lists the authenticated broker principals accepted
-  over TLS. Restrict each certificate to one broker principal.
+- Targets may set `expected_daemon_id`; the legacy `expected_daemon_name`
+  remains accepted. When `expected_daemon_id` is set under TLS, the daemon
+  certificate principal and `Welcome.daemon_id` must match and
+  `list_targets` reports `identity_verified = true`. Without it, or under
+  plaintext, the id is an assertion and `identity_verified = false`.
+- Daemon `allowed_brokers` absent allows any broker; an explicitly empty list is
+  a configuration error; a non-empty list requires the certificate principal to
+  match and binds it to `Hello.broker_id`. Certificates must carry exactly one
+  principal URI SAN of the expected role.
 - `skip_server_name_verification = true` still validates CA, key usage, and
   expiry, but skips URL host to certificate SAN matching.
 - `pinned_server_cert_pem` and `tls.pinned_client_cert_pem` add exact leaf

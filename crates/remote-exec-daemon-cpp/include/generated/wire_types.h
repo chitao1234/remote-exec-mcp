@@ -250,8 +250,6 @@ struct ExecPtySize {
 };
 
 struct ExecStartRequest {
-    // Broker-owned creation intent id used to make session creation idempotent.
-    Optional<std::string> creation_id{};
     // Shell command line.
     std::string cmd{};
     // Working directory override.

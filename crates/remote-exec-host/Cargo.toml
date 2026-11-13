@@ -11,6 +11,7 @@ winpty = ["dep:winptyrs"]
 
 [dependencies]
 anyhow = { workspace = true }
+fs2 = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chardetng = { workspace = true }

@@ -21,13 +21,11 @@
 
 # Optional. Stable broker identity used by the daemon mux handshake,
 # ownership, quotas, and connection fencing. When omitted, an identity is
-# generated once under `state_dir`. Explicit IDs must be UUIDs and must match
-# an existing identity file.
+# generated and written back into this config. Explicit IDs must be UUIDs.
 #broker_id = "00000000-0000-4000-8000-000000000000"
 
-# Optional. Dedicated broker state directory for identity and durable session
-# mappings. Defaults to a `broker-state` sibling of `exec_output.dir`, never
-# inside the transcript store itself.
+# Optional. Dedicated broker state directory for durable session mappings.
+# Defaults to a path derived from broker_id.
 #state_dir = "/var/lib/remote-exec/broker-state"
 
 # Optional. Replace an idle direct mux connection after this many milliseconds.

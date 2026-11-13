@@ -57,6 +57,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4"
 tempfile = "3"
+fs2 = "0.4"
+toml_edit = "0.22"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
@@ -65,7 +67,7 @@ toml = "1.1"
 tower = { version = "0.5", features = ["util", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15"
 windows-sys = "0.61"
 x509-parser = "0.18"

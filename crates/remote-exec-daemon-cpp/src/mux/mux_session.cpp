@@ -446,6 +446,12 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
         request_close();
         return false;
     }
+    if (!options_.authenticated_broker_id.empty()
+        && hello.broker_id != options_.authenticated_broker_id) {
+        log_message(LOG_WARN, "mux", "mux hello broker id does not match the TLS principal");
+        request_close();
+        return false;
+    }
     if (!options_.allowed_brokers.empty()) {
         bool allowed = false;
         for (std::size_t i = 0; i < options_.allowed_brokers.size(); ++i) {
@@ -525,8 +531,10 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
     std::string error;
     std::string bound_endpoint;
     bool registered = false;
+    bool quota_exhausted = false;
     if (forward_) {
-        registered = forward_->register_forward(registration, &error, &bound_endpoint);
+        registered =
+            forward_->register_forward(registration, &error, &bound_endpoint, &quota_exhausted);
     } else {
         error = "forwarding is unavailable";
     }
@@ -538,12 +546,16 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
         ack.listen_endpoint.value = bound_endpoint;
     }
     if (!registered) {
-        const remote_exec::contract::ErrorSpec* spec = rpc_error_spec("port_bind_failed");
+        const char* code = quota_exhausted ? "port_tunnel_limit_exceeded" : "port_bind_failed";
+        const remote_exec::contract::ErrorSpec* spec = rpc_error_spec(code);
         ack.error.has = true;
         ack.error.value.kind = remote_exec::contract::error_kind_name(spec->kind);
         ack.error.value.code = spec->wire;
         ack.error.value.message = error.empty() ? "forward registration failed" : error;
         ack.error.value.retryable = spec->retryable;
+        if (quota_exhausted) {
+            ack.error.value.details = Json{{"limit", "broker"}, {"resource", "forward_streams"}};
+        }
     }
     send_control(
         remote_exec::contract::MessageKind::ForwardRegisterAck,
@@ -1079,7 +1091,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
     struct BatchResult {
         BatchResult()
             : leftover(), frames(), has_error(false), error_kind(), code(), message(),
-              retryable(false), close_stream(false), reset_stream(false) {}
+              retryable(false), close_stream(false), reset_stream(false), details() {}
 
         std::vector<std::uint8_t> leftover;
         std::vector<OutputFrame> frames;
@@ -1090,6 +1102,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
         bool retryable;
         bool close_stream;
         bool reset_stream;
+        Json details;
     };
 
     state->busy = true;
@@ -1305,12 +1318,13 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 );
             }
             if (result->has_error) {
-                owner->send_error(
+                owner->send_error_with_details(
                     captured_stream,
                     result->error_kind,
                     result->code,
                     result->message,
-                    result->retryable
+                    result->retryable,
+                    result->details
                 );
                 owner->drop_transcript_sink(captured_stream);
                 if (result->reset_stream && owner->options_.reset) {
@@ -1729,38 +1743,23 @@ void MuxSession::dispatch_exec(
         return;
     }
 
-    std::string creation_id;
-    bool dedupe_poll = false;
-    MuxOwnership::StartAdmission admission;
-    remote_exec::wire::ExecWriteRequest poll_request;
+    bool reserved_slot = false;
     if (start_request) {
-        if (start.creation_id.has) {
-            creation_id = start.creation_id.value;
-        }
         if (options_.ownership) {
             std::string ownership_error;
-            if (!options_.ownership
-                     ->admit_start(broker_id_, creation_id, &admission, &ownership_error)) {
-                send_error(
+            if (!options_.ownership->reserve_session(broker_id_, &ownership_error)) {
+                send_error_with_details(
                     stream_id,
                     remote_exec::contract::ErrorKind::ResourceExhausted,
                     "exec_session_limit_exceeded",
                     ownership_error,
-                    false
+                    false,
+                    Json{{"limit", "broker"}, {"resource", "sessions"}}
                 );
                 streams_.erase(stream_id);
                 return;
             }
-            if (admission.existing) {
-                dedupe_poll = true;
-                poll_request.daemon_session_id = admission.daemon_session_id;
-                poll_request.chars = "";
-                poll_request.yield_time_ms.has = true;
-                poll_request.yield_time_ms.value = 0U;
-                if (start.max_output_tokens.has) {
-                    poll_request.max_output_tokens = start.max_output_tokens;
-                }
-            }
+            reserved_slot = true;
         }
     } else if (options_.ownership && options_.ownership->session_registered(write.daemon_session_id)
                && !options_.ownership->check_session(broker_id_, write.daemon_session_id)) {
@@ -1799,8 +1798,6 @@ void MuxSession::dispatch_exec(
         });
     rpc_timers_[stream_id] = timer;
     const std::string write_session_id = start_request ? std::string() : write.daemon_session_id;
-    const std::string owned_creation_id = creation_id;
-    const bool reserved_slot = admission.reserved;
     MuxOwnership* ownership = options_.ownership.get();
     const std::string owning_broker = broker_id_;
     ExecCallback done = [weak,
@@ -1808,26 +1805,19 @@ void MuxSession::dispatch_exec(
                          stream_id,
                          response_kind,
                          start_request,
-                         owned_creation_id,
                          reserved_slot,
                          ownership,
                          owning_broker,
-                         write_session_id,
-                         dedupe_poll](const ExecRpcOutcome& outcome) {
+                         write_session_id](const ExecRpcOutcome& outcome) {
         ExecRpcOutcome held = outcome;
         if (ownership != nullptr) {
             if (!held.has_error && held.response.daemon_session_id.has) {
-                ownership->record_started_session(
-                    owning_broker,
-                    owned_creation_id,
-                    held.response.daemon_session_id.value
-                );
+                ownership->record_session(owning_broker, held.response.daemon_session_id.value);
             } else if (start_request) {
-                ownership->abandon_creation(owned_creation_id);
                 if (reserved_slot) {
                     ownership->release_reservation(owning_broker);
                 }
-            } else if (!held.has_error && !dedupe_poll) {
+            } else if (!held.has_error) {
                 ownership->release_session(write_session_id);
             }
         }
@@ -1860,10 +1850,8 @@ void MuxSession::dispatch_exec(
         });
     };
 
-    if (start_request && !dedupe_poll) {
+    if (start_request) {
         options_.exec->start_async(start, done);
-    } else if (dedupe_poll) {
-        options_.exec->write_async(poll_request, done);
     } else {
         options_.exec->write_async(write, done);
     }
@@ -1876,6 +1864,17 @@ void MuxSession::send_error(
     const std::string& message,
     bool retryable
 ) {
+    send_error_with_details(stream_id, kind, code, message, retryable, Json());
+}
+
+void MuxSession::send_error_with_details(
+    std::uint32_t stream_id,
+    remote_exec::contract::ErrorKind kind,
+    const std::string& code,
+    const std::string& message,
+    bool retryable,
+    const Json& details
+) {
     if (closed_) {
         return;
     }
@@ -1883,6 +1882,7 @@ void MuxSession::send_error(
     error.kind = remote_exec::contract::error_kind_name(kind);
     error.code = code;
     error.message = message;
+    error.details = details;
     error.retryable = retryable;
     send_stream(
         remote_exec::contract::MessageKind::Error,

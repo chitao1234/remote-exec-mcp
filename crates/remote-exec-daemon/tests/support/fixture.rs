@@ -49,10 +49,31 @@ impl DaemonFixture {
         shutdown: oneshot::Sender<()>,
         server_thread: JoinHandle<anyhow::Result<()>>,
     ) -> Self {
+        Self::new_with_broker_id(
+            tempdir,
+            addr,
+            tls,
+            workdir,
+            shutdown,
+            server_thread,
+            unique_broker_id(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_broker_id(
+        tempdir: TempDir,
+        addr: SocketAddr,
+        tls: Option<TlsClientConfig>,
+        workdir: PathBuf,
+        shutdown: oneshot::Sender<()>,
+        server_thread: JoinHandle<anyhow::Result<()>>,
+        broker_id: String,
+    ) -> Self {
         Self {
             _tempdir: tempdir,
             addr,
-            broker_id: unique_broker_id(),
+            broker_id,
             tls,
             workdir,
             shutdown: Some(shutdown),
@@ -63,6 +84,16 @@ impl DaemonFixture {
     pub async fn connect_mux(&self) -> super::mux_client::TestMux {
         let io = connect_io(self.addr, self.tls.as_ref()).await.unwrap();
         super::mux_client::connect_io(io, &self.broker_id).await
+    }
+
+    pub async fn connect_mux_as(
+        &self,
+        broker_id: &str,
+    ) -> Result<super::mux_client::TestMux, remote_exec_mux::MuxError> {
+        let io = connect_io(self.addr, self.tls.as_ref())
+            .await
+            .expect("fixture TLS connect");
+        super::mux_client::try_connect_io(io, broker_id).await
     }
 
     pub async fn rpc<Req, Resp>(&self, path: &str, body: &Req) -> Resp

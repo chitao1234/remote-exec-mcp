@@ -3,7 +3,7 @@
 #include <string>
 
 #include "core/config.h"
-#include "core/identity.h"
+#include "core/state_lock.h"
 #include "test_filesystem.h"
 
 namespace fs = test_fs;
@@ -37,7 +37,6 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.max_open_sessions == DEFAULT_MAX_OPEN_SESSIONS);
     TEST_ASSERT(config.allow_exec);
     TEST_ASSERT(config.allow_apply_patch);
-    TEST_ASSERT(config.daemon_id.empty());
     TEST_ASSERT(config.windows_posix_root.empty());
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
     TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
@@ -73,6 +72,7 @@ static void assert_default_config_values(const DaemonConfig& config) {
 
 int main() {
     const DaemonConfig default_config = DaemonConfig();
+    TEST_ASSERT(default_config.daemon_id.empty());
     assert_default_config_values(default_config);
     TEST_ASSERT(
         default_config.yield_time.exec_command.default_ms
@@ -499,25 +499,41 @@ int main() {
     TEST_ASSERT(config_rejected(oversubscribed_replay_path));
 
     {
-        const fs::path state = root / "identity-state";
-        DaemonConfig config;
-        config.state_dir = state.string();
-        const std::string first = load_or_initialize_daemon_identity(&config);
-        TEST_ASSERT(!first.empty());
-        TEST_ASSERT(config.daemon_id == first);
-        DaemonConfig reloaded;
-        reloaded.state_dir = state.string();
-        TEST_ASSERT(load_or_initialize_daemon_identity(&reloaded) == first);
-        DaemonConfig mismatched;
-        mismatched.state_dir = state.string();
-        mismatched.daemon_id = "00000000-0000-4000-8000-000000000001";
-        bool failed = false;
+        const fs::path generated_path = root / "generated-id.ini";
+        write_text(generated_path, minimal_config_text(default_workdir));
+        const DaemonConfig first = load_config(generated_path.string());
+        TEST_ASSERT(!first.daemon_id.empty());
+        const DaemonConfig second = load_config(generated_path.string());
+        TEST_ASSERT(second.daemon_id == first.daemon_id);
+        TEST_ASSERT(daemon_state_dir(first).find(first.daemon_id) != std::string::npos);
+
+        const fs::path explicit_path = root / "explicit-id.ini";
+        write_text(
+            explicit_path,
+            minimal_config_text(default_workdir)
+                + "daemon_id = 00000000-0000-4000-8000-000000000001\n"
+                  "state_dir = "
+                + (root / "custom-state").string() + "\n"
+        );
+        const DaemonConfig explicit_config = load_config(explicit_path.string());
+        TEST_ASSERT(explicit_config.daemon_id == "00000000-0000-4000-8000-000000000001");
+        TEST_ASSERT(daemon_state_dir(explicit_config) == (root / "custom-state").string());
+
+        StateLock first_lock(daemon_state_dir(first));
+        bool locked = false;
         try {
-            (void)load_or_initialize_daemon_identity(&mismatched);
+            StateLock second_lock(daemon_state_dir(first));
         } catch (...) {
-            failed = true;
+            locked = true;
         }
-        TEST_ASSERT(failed);
+        TEST_ASSERT(locked);
+
+        const fs::path empty_allowlist_path = root / "empty-allowlist.ini";
+        write_text(
+            empty_allowlist_path,
+            minimal_config_text(default_workdir) + "allowed_brokers =\n"
+        );
+        TEST_ASSERT(config_rejected(empty_allowlist_path));
     }
 
     return 0;

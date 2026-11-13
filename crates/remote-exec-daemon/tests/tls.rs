@@ -47,3 +47,25 @@ async fn daemon_rejects_mismatched_pinned_client_certificate() {
         .expect_err("mismatched pinned client certificate should fail the TLS handshake");
     assert!(!err.to_string().is_empty());
 }
+
+#[tokio::test]
+async fn tls_allowlist_binds_the_hello_broker_id_to_the_certificate_principal() {
+    let broker_id = "00000000-0000-4000-8000-0000000000a1";
+    let daemon_id = "00000000-0000-4000-8000-0000000000b2";
+    let fixture =
+        support::spawn::spawn_daemon_with_principals("builder-a", broker_id, daemon_id).await;
+
+    let info = fixture
+        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
+        .await;
+    assert_eq!(info.daemon_id, daemon_id);
+
+    let error = match fixture
+        .connect_mux_as("00000000-0000-4000-8000-0000000000c3")
+        .await
+    {
+        Ok(_) => panic!("Hello broker id must match the certificate principal"),
+        Err(error) => error,
+    };
+    assert!(!error.to_string().is_empty());
+}

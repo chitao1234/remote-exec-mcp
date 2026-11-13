@@ -13,7 +13,9 @@ use rustls::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{DaemonConfig, DaemonConnectionMode, DaemonTransport};
-use crate::mux_serve::{AcceptStream, AcceptedStream, MuxAcceptHandler, serve_mux_connections};
+use crate::mux_serve::{
+    AcceptStream, AcceptedConnection, AcceptedStream, MuxAcceptHandler, serve_mux_connections,
+};
 
 pub(crate) const TLS_CONFIG_REQUIRED_MESSAGE: &str =
     "tls config is required when transport = \"tls\"";
@@ -60,11 +62,34 @@ where
     let local_addr = listener.local_addr()?;
     tracing::info!(listen = %local_addr, "daemon tls listener bound");
     let tls = TlsAcceptor::from(Arc::new(server_config(daemon_config.as_ref()).await?));
+    let require_principal = daemon_config.allowed_brokers.is_some();
     let accept_stream: AcceptStream = Arc::new(move |stream| {
         let tls = tls.clone();
         Box::pin(async move {
             match tls.accept(stream).await {
-                Ok(stream) => Ok(Some(Box::new(stream) as AcceptedStream)),
+                Ok(stream) => {
+                    let authenticated_broker_id = if require_principal {
+                        let certificate = stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certificates| certificates.first())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("TLS client did not present a certificate")
+                            })?;
+                        Some(remote_exec_pki::required_principal_id(
+                            certificate.as_ref(),
+                            remote_exec_pki::Principal::Broker(String::new()),
+                            "client",
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok(Some(AcceptedConnection {
+                        stream: Box::new(stream) as AcceptedStream,
+                        authenticated_broker_id,
+                    }))
+                }
                 Err(err) => {
                     tracing::warn!(?err, "tls accept failed");
                     Ok(None)
@@ -111,11 +136,11 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
 #[derive(Debug)]
 struct PrincipalClientCertificateVerifier {
     inner: Arc<dyn ClientCertVerifier>,
-    allowed_brokers: Vec<String>,
+    allowed_brokers: Option<Vec<String>>,
 }
 
 impl PrincipalClientCertificateVerifier {
-    fn new(inner: Arc<dyn ClientCertVerifier>, allowed_brokers: Vec<String>) -> Self {
+    fn new(inner: Arc<dyn ClientCertVerifier>, allowed_brokers: Option<Vec<String>>) -> Self {
         Self {
             inner,
             allowed_brokers,
@@ -144,20 +169,16 @@ impl ClientCertVerifier for PrincipalClientCertificateVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         self.inner
             .verify_client_cert(end_entity, intermediates, now)?;
-        if self.allowed_brokers.is_empty() {
+        let Some(allowed_brokers) = &self.allowed_brokers else {
             return Ok(ClientCertVerified::assertion());
-        }
+        };
         let broker_id = remote_exec_pki::required_principal_id(
             end_entity.as_ref(),
             remote_exec_pki::Principal::Broker(String::new()),
             "client",
         )
         .map_err(|error| rustls::Error::General(error.to_string()))?;
-        if !self
-            .allowed_brokers
-            .iter()
-            .any(|allowed| allowed == &broker_id)
-        {
+        if !allowed_brokers.iter().any(|allowed| allowed == &broker_id) {
             return Err(rustls::Error::General(
                 "client certificate broker principal is not allowlisted".to_string(),
             ));
@@ -379,7 +400,7 @@ mod tests {
     fn allowlisted_broker_principal_is_accepted() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            vec!["broker-a".to_string()],
+            Some(vec!["broker-a".to_string()]),
         );
         verifier
             .verify_client_cert(&broker_certificate("broker-a"), &[], UnixTime::now())
@@ -390,7 +411,7 @@ mod tests {
     fn unlisted_broker_principal_is_rejected() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            vec!["broker-a".to_string()],
+            Some(vec!["broker-a".to_string()]),
         );
         let error = verifier
             .verify_client_cert(&broker_certificate("broker-b"), &[], UnixTime::now())

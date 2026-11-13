@@ -43,6 +43,7 @@ public:
         ExecService* exec;
         std::shared_ptr<MuxOwnership> ownership;
         std::vector<std::string> allowed_brokers;
+        std::string authenticated_broker_id;
         std::shared_ptr<TranscriptStore> transcript_store;
         BlockingPool* pool;
         EventLoop* loop;
@@ -137,6 +138,14 @@ private:
         const std::string& code,
         const std::string& message,
         bool retryable
+    );
+    void send_error_with_details(
+        std::uint32_t stream_id,
+        remote_exec::contract::ErrorKind kind,
+        const std::string& code,
+        const std::string& message,
+        bool retryable,
+        const Json& details
     );
     void send_control(
         remote_exec::contract::MessageKind kind,

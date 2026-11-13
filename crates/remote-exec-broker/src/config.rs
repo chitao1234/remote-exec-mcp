@@ -24,9 +24,14 @@ pub struct BrokerConfig {
     /// identity initialization.
     #[serde(default = "default_broker_id")]
     pub broker_id: String,
-    /// Dedicated broker state directory for identity and durable mappings.
+    /// Dedicated broker state directory for durable mappings. Defaults to a
+    /// path derived from `broker_id`.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// Source config path when loaded from disk. Used only to write a generated
+    /// `broker_id` back into the config.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     #[serde(default)]
     pub mcp: McpServerConfig,
     #[serde(default)]
@@ -106,6 +111,31 @@ const fn default_prepend_tool_names() -> bool {
 
 fn default_broker_id() -> String {
     String::new()
+}
+
+struct ConfigIdentityLock {
+    _file: std::fs::File,
+}
+
+impl ConfigIdentityLock {
+    fn acquire(config_path: &Path) -> anyhow::Result<Self> {
+        use fs2::FileExt;
+        let file_name = config_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("broker.toml");
+        let lock_path = config_path.with_file_name(format!(".{file_name}.identity.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening config identity lock `{}`", lock_path.display()))?;
+        file.lock_exclusive()
+            .with_context(|| format!("locking config `{}`", config_path.display()))?;
+        Ok(Self { _file: file })
+    }
 }
 
 const fn default_connection_rotate_after_ms() -> u64 {
@@ -616,11 +646,9 @@ impl McpServerConfig {
 impl BrokerConfig {
     pub fn state_dir(&self) -> PathBuf {
         self.state_dir.clone().unwrap_or_else(|| {
-            self.exec_output
-                .dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("broker-state")
+            let root = remote_exec_host::config::state_root()
+                .unwrap_or_else(|| PathBuf::from(".remote-exec-state"));
+            root.join("broker").join(&self.broker_id)
         })
     }
 
@@ -654,10 +682,6 @@ impl BrokerConfig {
         self.liveness.validate()?;
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {
-            anyhow::ensure!(
-                target.expected_daemon_id.is_some() || target.expected_daemon_name.is_some(),
-                "target `{name}` must set expected_daemon_id"
-            );
             if let Some(daemon_id) = &target.expected_daemon_id {
                 if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
                     anyhow::bail!(
@@ -745,16 +769,42 @@ impl BrokerConfig {
     }
 
     pub fn into_validated(mut self) -> anyhow::Result<ValidatedBrokerConfig> {
+        if self.broker_id.is_empty() {
+            self.broker_id = uuid::Uuid::new_v4().to_string();
+        }
         self.normalize_paths();
         self.validate()?;
         Ok(ValidatedBrokerConfig(self))
     }
 
     pub async fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<ValidatedBrokerConfig> {
-        let text = tokio::fs::read_to_string(path.as_ref())
+        let path = path.as_ref().to_path_buf();
+        let text = tokio::fs::read_to_string(&path)
             .await
-            .with_context(|| format!("reading {}", path.as_ref().display()))?;
-        let config: Self = toml::from_str(&text)?;
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)?;
+        config.source_path = Some(path.clone());
+        if config.broker_id.is_empty() {
+            let _lock = ConfigIdentityLock::acquire(&path)?;
+            let current = tokio::fs::read_to_string(&path)
+                .await
+                .with_context(|| format!("reading {}", path.display()))?;
+            let current_config: Self = toml::from_str(&current)?;
+            if current_config.broker_id.is_empty() {
+                let broker_id = uuid::Uuid::new_v4().to_string();
+                let mut document = current
+                    .parse::<toml_edit::DocumentMut>()
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                document["broker_id"] = toml_edit::value(broker_id.clone());
+                remote_exec_host::state_lock::write_atomic(&path, document.to_string().as_bytes())
+                    .with_context(|| {
+                        format!("writing generated broker_id to {}", path.display())
+                    })?;
+                config.broker_id = broker_id;
+            } else {
+                config.broker_id = current_config.broker_id;
+            }
+        }
         config.into_validated()
     }
 }

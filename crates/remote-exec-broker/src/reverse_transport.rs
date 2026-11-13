@@ -264,6 +264,14 @@ async fn accept_reverse_connection(
     let link =
         crate::daemon_link::DaemonLink::connect_io(&registration.target, io, &inner.broker_id)
             .await?;
+    if let Some(expected) = &target.expected_daemon_id {
+        anyhow::ensure!(
+            &link.welcome().daemon_id == expected,
+            "reverse daemon `{}` welcomed as `{}` instead of expected `{expected}`",
+            registration.target,
+            link.welcome().daemon_id
+        );
+    }
     *target
         .mux_link
         .write()

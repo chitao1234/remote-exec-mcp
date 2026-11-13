@@ -19,7 +19,7 @@ use remote_exec_proto::transfer::TransferLimits;
 use crate::{
     daemon_client::DaemonClientError,
     port_forward,
-    session_store::{PendingCreation, SessionRecord, SessionStore, TranscriptEndpoint},
+    session_store::{SessionRecord, SessionStore, TranscriptEndpoint},
     target::{CachedDaemonInfo, RemoteTargetHandle, TargetHandle},
 };
 
@@ -44,6 +44,7 @@ pub(crate) struct BrokerStateInit {
     pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
     pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
+    pub(crate) state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     pub(crate) targets: BTreeMap<String, TargetHandle>,
     pub(crate) reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
@@ -83,6 +84,7 @@ pub struct BrokerState {
     pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
     pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
+    pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     transfers_in_flight: Arc<AtomicUsize>,
     targets: BTreeMap<String, TargetHandle>,
@@ -168,6 +170,7 @@ impl BrokerState {
             host_sandbox: init.host_sandbox,
             host_filesystem: init.host_filesystem,
             sessions: init.sessions,
+            _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
             targets: init.targets,
@@ -595,46 +598,10 @@ impl BrokerState {
         }
     }
 
-    /// Persist creation intent before asking the daemon to spawn anything.
-    pub(crate) async fn begin_exec_creation(
-        &self,
-        target: &str,
-        request: &ExecStartRequest,
-    ) -> anyhow::Result<PendingCreation> {
-        let (daemon_id, daemon_instance_id) = self.target_daemon_identity(target).await?;
-        let transcript_endpoint = self.transcript_endpoint_for().await?;
-        self.sessions
-            .begin_creation(
-                target.to_string(),
-                daemon_id,
-                daemon_instance_id,
-                request.cmd.clone(),
-                request.clone(),
-                transcript_endpoint,
-            )
-            .await
-    }
-
-    pub(crate) async fn finalize_exec_creation(
-        &self,
-        public_session_id: &str,
-        daemon_session_id: &str,
-        daemon_instance_id: &str,
-    ) -> anyhow::Result<SessionRecord> {
-        self.sessions
-            .finalize_creation(public_session_id, daemon_session_id, daemon_instance_id)
-            .await
-    }
-
-    pub(crate) async fn abandon_exec_creation(&self, public_session_id: &str) {
-        self.sessions.abandon_creation(public_session_id).await;
-    }
-
     /// Register a public session and start relaying its pushed output.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_exec_stream(
         &self,
-        public_session_id: &str,
         target: &str,
         daemon_session_id: &str,
         daemon_instance_id: &str,
@@ -646,7 +613,12 @@ impl BrokerState {
         };
         let backend = self.verified_target(target).await?.backend();
         let record = self
-            .finalize_exec_creation(public_session_id, daemon_session_id, daemon_instance_id)
+            .register_exec_session(
+                target,
+                daemon_session_id,
+                daemon_instance_id,
+                session_command,
+            )
             .await?;
         let transcript = self.view_transcript_for(&record).await?;
         let view = match transcripts
@@ -782,83 +754,23 @@ impl BrokerState {
 
     pub(crate) async fn register_exec_session(
         &self,
-        public_session_id: &str,
+        target: &str,
         daemon_session_id: &str,
         daemon_instance_id: &str,
-    ) -> anyhow::Result<()> {
-        self.finalize_exec_creation(public_session_id, daemon_session_id, daemon_instance_id)
-            .await?;
-        Ok(())
-    }
-
-    /// Best-effort recovery of creation intents persisted just before a crash.
-    /// A changed daemon incarnation retires the intent instead of re-running the
-    /// command; a transiently unavailable target keeps the intent for later.
-    pub(crate) async fn recover_pending_creations(&self) {
-        for pending in self.sessions.pending_creations().await {
-            if let Err(error) = self.recover_pending_creation(pending).await {
-                tracing::warn!(%error, "failed to recover pending exec session creation");
-            }
-        }
-    }
-
-    async fn recover_pending_creation(&self, pending: PendingCreation) -> anyhow::Result<()> {
-        let Some(target) = self.targets.get(&pending.target) else {
-            return Ok(());
-        };
-        let info = match target
-            .cached_daemon_info_after_verification(&pending.target)
+        session_command: &str,
+    ) -> anyhow::Result<SessionRecord> {
+        let (daemon_id, _) = self.target_daemon_identity(target).await?;
+        let transcript_endpoint = self.transcript_endpoint_for().await?;
+        self.sessions
+            .insert_new(
+                target.to_string(),
+                daemon_id,
+                daemon_session_id.to_string(),
+                daemon_instance_id.to_string(),
+                session_command.to_string(),
+                transcript_endpoint,
+            )
             .await
-        {
-            Ok(info) => info,
-            Err(_) => return Ok(()),
-        };
-        if info.daemon_id != pending.daemon_id {
-            self.sessions.abandon_creation(&pending.session_id).await;
-            anyhow::bail!(
-                "pending session `{}` daemon principal changed from `{}` to `{}`; retiring it",
-                pending.session_id,
-                pending.daemon_id,
-                info.daemon_id
-            );
-        }
-        if info.daemon_instance_id != pending.daemon_instance_id {
-            self.sessions.abandon_creation(&pending.session_id).await;
-            return Ok(());
-        }
-        let mut request = pending.request.clone();
-        request.creation_id = Some(pending.session_id.clone());
-        let response = self.exec_start(&pending.target, &request).await?;
-        let Some(daemon_session_id) = response.daemon_session_id().map(str::to_string) else {
-            self.sessions.abandon_creation(&pending.session_id).await;
-            return Ok(());
-        };
-        if let Some(stream) = self
-            .attach_exec(&pending.target, &daemon_session_id, 0)
-            .await?
-        {
-            if self
-                .start_exec_stream(
-                    &pending.session_id,
-                    &pending.target,
-                    &daemon_session_id,
-                    &info.daemon_instance_id,
-                    &pending.session_command,
-                    stream,
-                )
-                .await?
-                .is_some()
-            {
-                return Ok(());
-            }
-        }
-        self.register_exec_session(
-            &pending.session_id,
-            &daemon_session_id,
-            &info.daemon_instance_id,
-        )
-        .await?;
-        Ok(())
     }
 
     pub(crate) async fn write_exec_session(

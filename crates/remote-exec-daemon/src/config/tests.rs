@@ -58,8 +58,15 @@ async fn daemon_id_is_optional_and_must_not_be_empty() {
         .unwrap();
     assert_eq!(config.daemon_id.as_deref(), Some("daemon-a"));
 
-    let error = load_http_config_error(&dir, "daemon_id = \"\"\n").await;
-    assert!(error.contains("daemon_id"), "{error}");
+    let generated = load_http_config_with_extra(&dir, "daemon_id = \"\"\n")
+        .await
+        .unwrap();
+    assert!(
+        generated
+            .daemon_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+    );
 }
 
 #[tokio::test]
@@ -582,4 +589,35 @@ async fn request_timeout_rejects_zero() {
         error.contains("request_timeout_ms must be greater than zero"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn generated_daemon_id_is_written_once_and_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.toml");
+    tokio::fs::write(&path, http_config(neutral_workdir(&dir), ""))
+        .await
+        .unwrap();
+    let config = DaemonConfig::load(&path).await.unwrap();
+    let first = config.daemon_id.clone().unwrap();
+    let reloaded = DaemonConfig::load(&path).await.unwrap();
+    assert_eq!(reloaded.daemon_id, Some(first.clone()));
+    assert!(reloaded.state_dir().ends_with(&first));
+}
+
+#[tokio::test]
+async fn empty_allowed_brokers_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(&dir, "allowed_brokers = []\n").await;
+    assert!(
+        error.contains("allowed_brokers must not be empty"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn allowed_brokers_entries_must_be_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(&dir, "allowed_brokers = [\"not-a-uuid\"]\n").await;
+    assert!(error.contains("must be UUIDs"), "{error}");
 }

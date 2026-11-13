@@ -9,8 +9,8 @@
 #include <unistd.h>
 #endif
 
-#include "core/identity.h"
 #include "core/logging.h"
+#include "core/state_lock.h"
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -184,9 +184,8 @@ static void write_test_bound_addr_file(const DaemonConfig& config, unsigned shor
     }
 }
 
-int run_server(const DaemonConfig& loaded_config) {
-    DaemonConfig config = loaded_config;
-    load_or_initialize_daemon_identity(&config);
+int run_server(const DaemonConfig& config) {
+    StateLock state_lock(daemon_state_dir(config));
     NetworkSession network;
 #ifdef _WIN32
     ConsoleShutdownRegistration shutdown_registration;

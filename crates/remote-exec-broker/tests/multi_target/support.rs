@@ -396,6 +396,34 @@ impl DaemonFixture {
         self.start().await;
     }
 
+    pub async fn target_info(&self) -> remote_exec_proto::rpc::TargetInfoResponse {
+        use remote_exec_mux::{
+            RpcOperation, read_response_json, read_welcome, start_client, write_hello,
+            write_request,
+        };
+        let stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let (client, _inbound, _state) = start_client(Box::new(stream), yamux::Config::default());
+        let mut control = client.open_stream().await.unwrap();
+        write_hello(
+            &mut control,
+            &remote_exec_proto::wire_contract::Hello {
+                protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                broker_id: "daemon-test".to_string(),
+                capabilities: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let _welcome = read_welcome(&mut control).await.unwrap();
+        let mut rpc = client.open_stream().await.unwrap();
+        write_request(&mut rpc, RpcOperation::TargetInfo, &())
+            .await
+            .unwrap();
+        read_response_json(&mut rpc, RpcOperation::TargetInfo)
+            .await
+            .unwrap()
+    }
+
     pub fn transcript_dir(&self) -> PathBuf {
         self.workdir
             .parent()
@@ -443,9 +471,15 @@ expected_daemon_name = {expected_daemon_name}
     fn daemon_config(&self) -> remote_exec_daemon::config::DaemonConfig {
         remote_exec_daemon::config::DaemonConfig {
             target: self.target.clone(),
-            daemon_id: None,
-            state_dir: None,
-            allowed_brokers: Vec::new(),
+            daemon_id: Some(self.target.clone()),
+            state_dir: Some(
+                self.workdir
+                    .parent()
+                    .unwrap_or(&self.workdir)
+                    .join("daemon-state"),
+            ),
+            source_path: None,
+            allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: 64,
             max_forward_streams_per_broker: 256,

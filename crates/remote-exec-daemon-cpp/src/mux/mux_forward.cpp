@@ -129,7 +129,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool register_forward(
         const ForwardRegister& registration,
         std::string* error,
-        std::string* endpoint
+        std::string* endpoint,
+        bool* quota_exhausted
     );
     void remove_forward(const std::string& forward_id);
     void remove_entry(const std::shared_ptr<ForwardEntry>& entry);
@@ -334,7 +335,8 @@ void MuxForwardManager::set_owner(
 bool MuxForwardManager::Impl::register_forward(
     const ForwardRegister& registration,
     std::string* error,
-    std::string* endpoint
+    std::string* endpoint,
+    bool* quota_exhausted
 ) {
     if (closed_) {
         if (error != nullptr) {
@@ -359,6 +361,9 @@ bool MuxForwardManager::Impl::register_forward(
         return false;
     }
     if (ownership && !ownership->reserve_forward(broker_id, error)) {
+        if (quota_exhausted != nullptr) {
+            *quota_exhausted = true;
+        }
         return false;
     }
 
@@ -1144,8 +1149,8 @@ void MuxForwardManager::Impl::close() {
 
     std::vector<std::shared_ptr<ForwardEntry>> entries;
     entries.reserve(forwards_.size());
-    for (std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::const_iterator
-             it = forwards_.begin();
+    for (std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::const_iterator it =
+             forwards_.begin();
          it != forwards_.end();
          ++it) {
         entries.push_back(it->second);
@@ -1650,9 +1655,10 @@ MuxForwardManager::~MuxForwardManager() {
 bool MuxForwardManager::register_forward(
     const remote_exec::wire::ForwardRegister& registration,
     std::string* error,
-    std::string* listen_endpoint
+    std::string* listen_endpoint,
+    bool* quota_exhausted
 ) {
-    return impl_->register_forward(registration, error, listen_endpoint);
+    return impl_->register_forward(registration, error, listen_endpoint, quota_exhausted);
 }
 
 void MuxForwardManager::remove_forward(const std::string& forward_id) {
