@@ -1,6 +1,9 @@
 #include "test_assert.h"
 #include <cstdio>
 #include <fstream>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <string>
 
 #include "core/config.h"
@@ -569,10 +572,31 @@ int main() {
         TEST_ASSERT(config_rejected(empty_expected_broker_path));
 
         const fs::path nested_state_dir = root / "nested" / "state" / "dir";
-        StateLock nested_state_lock(nested_state_dir.string());
-        TEST_ASSERT(test_fs::exists(nested_state_dir));
+        {
+            StateLock nested_state_lock(nested_state_dir.string());
+            TEST_ASSERT(test_fs::exists(nested_state_dir));
+        }
+        {
+            StateLock reacquired(nested_state_dir.string());
+        }
 
 #ifndef _WIN32
+        if (geteuid() != 0) {
+            const fs::path read_only_path = root / "read-only.ini";
+            write_text(read_only_path, minimal_config_text(default_workdir));
+            test_fs::permissions(
+                read_only_path,
+                test_fs::perms::none,
+                test_fs::perm_options::replace
+            );
+            TEST_ASSERT(config_rejected(read_only_path));
+            test_fs::permissions(
+                read_only_path,
+                test_fs::perms::owner_all,
+                test_fs::perm_options::replace
+            );
+        }
+
         const fs::path mode_path = root / "mode-preserved.ini";
         write_text(mode_path, minimal_config_text(default_workdir));
         test_fs::permissions(mode_path, test_fs::perms::owner_all, test_fs::perm_options::replace);
