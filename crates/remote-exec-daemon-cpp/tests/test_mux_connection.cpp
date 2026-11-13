@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -1206,6 +1207,92 @@ static void test_ownership_quotas() {
     TEST_ASSERT(!ownership.add_transcript_bytes("broker-a", "sess_a", 1U, &error));
 }
 
+void test_exec_global_cap_reports_daemon_details() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-exec-cap-details");
+    test_fs::create_directory_if_missing(root.string());
+
+    DaemonConfig config;
+    config.target = "cpp-exec-cap";
+    config.daemon_id = "cpp-exec-cap-daemon";
+    config.default_workdir = root.string();
+    config.max_open_sessions = 1UL;
+    config.allow_exec = true;
+    config.exec_replay.dir = (root / "exec-replay").string();
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-exec-cap-instance";
+    metadata.hostname = "cpp-exec-cap-host";
+    metadata.default_shell = "/bin/sh";
+    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities.supports_pty = true;
+
+    AppSandboxState sandbox;
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    BlockingPool pool(1U, 8U);
+    PathResolutionContext paths(
+        config.default_workdir,
+        config.windows_posix_root,
+        sandbox.active()
+    );
+    ExecRequestContext exec_context(paths, metadata.capabilities, metadata.default_shell, true);
+    ExecService exec(
+        exec_context,
+        config.target,
+        metadata.daemon_instance_id,
+        config.yield_time,
+        config.stdin_write_timeout_ms,
+        config.max_open_sessions,
+        config.allow_exec,
+        &loop,
+        &pool,
+        config.exec_replay,
+        config.daemon_id
+    );
+
+    std::thread loop_thread([&loop]() { loop.run(); });
+    std::atomic<bool> ticking(true);
+    std::function<void()> tick_fn;
+    tick_fn = [&loop, &exec, &ticking, &tick_fn]() {
+        if (!ticking.load()) {
+            return;
+        }
+        exec.tick();
+        loop.add_timer(platform::monotonic_ms() + 10U, tick_fn);
+    };
+    loop.post([&tick_fn]() { tick_fn(); });
+
+    auto start = [&exec](const std::string& command) {
+        std::shared_ptr<std::promise<ExecRpcOutcome>> promise(new std::promise<ExecRpcOutcome>());
+        std::future<ExecRpcOutcome> future = promise->get_future();
+        remote_exec::wire::ExecStartRequest request;
+        request.cmd = command;
+        request.tty = false;
+        request.yield_time_ms.has = true;
+        request.yield_time_ms.value = 100U;
+        exec.start_async(request, [promise](const ExecRpcOutcome& outcome) {
+            promise->set_value(outcome);
+        });
+        return future.get();
+    };
+
+    const ExecRpcOutcome first = start("sleep 30");
+    TEST_ASSERT(!first.has_error);
+    const ExecRpcOutcome second = start("sleep 30");
+    TEST_ASSERT(second.has_error);
+    TEST_ASSERT(second.error.code == "exec_session_limit_exceeded");
+    TEST_ASSERT(second.error.details.value("limit", std::string()) == "daemon");
+    TEST_ASSERT(second.error.details.value("resource", std::string()) == "sessions");
+
+    loop.post([&loop, &exec, &ticking]() {
+        ticking.store(false);
+        exec.cancel_all();
+        loop.stop();
+    });
+    loop_thread.join();
+    test_fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     if (argc == 4 && std::string(argv[1]) == "--client") {
@@ -1222,6 +1309,7 @@ int main(int argc, char** argv) {
     test_transcript_sink_over_mux();
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
+    test_exec_global_cap_reports_daemon_details();
 #endif
     return 0;
 }
