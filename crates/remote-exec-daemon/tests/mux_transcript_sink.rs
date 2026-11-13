@@ -132,3 +132,37 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
         std::fs::read_to_string(std::path::Path::new(&opened.path).with_extension("json")).unwrap();
     assert!(sidecar.contains("\"status\":\"exited\""), "{sidecar}");
 }
+
+#[tokio::test]
+async fn transcript_quota_error_carries_broker_details_and_releases_on_close() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_transcript_bytes_per_broker = 4\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+
+    let (mut stream, _) = open_sink(&mux, "sess_over_quota").await;
+    write_json(
+        &mut stream,
+        MessageKind::TranscriptAppendHeader,
+        &TranscriptAppendHeader {
+            from_offset: 0,
+            length: 5,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut stream, MessageKind::RawData, b"hello")
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "transfer_limit_exceeded");
+    assert_eq!(error.details["limit"], "broker");
+    assert_eq!(error.details["resource"], "transcript_bytes");
+
+    let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
+    assert_eq!(append(&mut stream, 0, b"four").await, 4);
+}

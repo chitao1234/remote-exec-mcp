@@ -1197,9 +1197,15 @@ static void test_ownership_quotas() {
     ownership.record_session("broker-b", "daemon-2");
     TEST_ASSERT(ownership.check_session("broker-b", "daemon-2"));
 
+    ownership.release_session("daemon-1");
+    TEST_ASSERT(!ownership.check_session("broker-a", "daemon-1"));
+    TEST_ASSERT(ownership.reserve_session("broker-a", &error));
+
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
     TEST_ASSERT(!ownership.reserve_forward("broker-a", &error));
     TEST_ASSERT(ownership.reserve_forward("broker-b", &error));
+    ownership.release_forward("broker-a");
+    TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
 
     TEST_ASSERT(ownership.claim_transcript("broker-a", "sess_a", &error));
     TEST_ASSERT(!ownership.claim_transcript("broker-b", "sess_a", &error));

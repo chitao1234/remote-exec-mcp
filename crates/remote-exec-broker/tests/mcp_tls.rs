@@ -133,3 +133,38 @@ async fn cpp_daemon_rejects_an_allowlisted_hello_that_differs_from_the_certifica
         result.text_output
     );
 }
+
+#[cfg(all(feature = "broker-tls", not(windows)))]
+#[tokio::test]
+async fn cpp_daemon_rejects_a_client_certificate_without_a_broker_principal() {
+    let Some(fixture) = support::cpp_daemon::CppDaemonBrokerFixture::spawn_tls_with_daemon_config(
+        "allowed_brokers = 00000000-0000-4000-8000-0000000000a1\n",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &ExecCommandInput {
+                target: support::cpp_daemon::CPP_TARGET.to_string(),
+                cmd: "echo must-not-run".to_string(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                yield_time_ms: Some(5_000),
+                max_output_tokens: None,
+                login: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.is_error,
+        "a certificate without a broker principal must be rejected: {:?}",
+        result.text_output
+    );
+}

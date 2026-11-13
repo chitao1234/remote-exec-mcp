@@ -550,6 +550,37 @@ int main() {
             minimal_config_text(default_workdir) + "allowed_brokers = not-a-uuid\n"
         );
         TEST_ASSERT(config_rejected(bad_allowlist_path));
+
+        const fs::path multiple_allowlist_path = root / "multiple-allowlist.ini";
+        write_text(
+            multiple_allowlist_path,
+            minimal_config_text(default_workdir)
+                + "allowed_brokers = 00000000-0000-4000-8000-000000000001;"
+                  "00000000-0000-4000-8000-000000000002\n"
+        );
+        const DaemonConfig multiple_allowlist = load_config(multiple_allowlist_path.string());
+        TEST_ASSERT(multiple_allowlist.allowed_brokers.size() == 2U);
+
+        const fs::path empty_expected_broker_path = root / "empty-expected-broker.ini";
+        write_text(
+            empty_expected_broker_path,
+            minimal_config_text(default_workdir) + "expected_broker_id =\n"
+        );
+        TEST_ASSERT(config_rejected(empty_expected_broker_path));
+
+        const fs::path nested_state_dir = root / "nested" / "state" / "dir";
+        StateLock nested_state_lock(nested_state_dir.string());
+        TEST_ASSERT(test_fs::exists(nested_state_dir));
+
+#ifndef _WIN32
+        const fs::path mode_path = root / "mode-preserved.ini";
+        write_text(mode_path, minimal_config_text(default_workdir));
+        test_fs::permissions(mode_path, test_fs::perms::owner_all, test_fs::perm_options::replace);
+        (void)load_config(mode_path.string());
+        const unsigned mode =
+            static_cast<unsigned>(test_fs::status(mode_path).permissions()) & 0700U;
+        TEST_ASSERT(mode == 0700U);
+#endif
     }
 
     return 0;

@@ -263,3 +263,42 @@ async fn tcp_forward_register_reports_bind_conflict() {
     assert_eq!(ack.forward_id, "fwd-conflict");
     assert!(ack.error.is_some());
 }
+
+#[tokio::test]
+async fn forward_quota_exhaustion_reports_broker_scope() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_forward_streams_per_broker = 1\n",
+    )
+    .await;
+    let echo = spawn_echo_server().await;
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+    let listen_endpoint = format!("127.0.0.1:{}", free_port());
+
+    register(
+        &mut mux,
+        ForwardRole::Listen,
+        ForwardProtocol::Tcp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            forward_id: "fwd-over-quota".to_string(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: format!("127.0.0.1:{}", free_port()),
+            connect_endpoint: echo.to_string(),
+            max_streams: Some(4),
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let error = ack.error.expect("second forward should exceed quota");
+    assert_eq!(error.code, "port_tunnel_limit_exceeded");
+    assert_eq!(error.details["limit"], "broker");
+    assert_eq!(error.details["resource"], "forward_streams");
+}

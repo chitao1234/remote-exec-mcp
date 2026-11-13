@@ -113,6 +113,20 @@ bool denied(
 
 #ifdef _WIN32
 std::string short_path_for_test(const fs::path& path) {
+#if WINVER >= 0x0400
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    char buffer[MAX_PATH];
+    const DWORD length = GetShortPathNameA(path.string().c_str(), buffer, MAX_PATH);
+    return length > 0 && length < MAX_PATH ? std::string(buffer, length) : std::string();
+#else
+    const remote_exec_win32::NativeString native = test_fs::native_from_utf8(path.string());
+    remote_exec_win32::NativeChar buffer[MAX_PATH];
+    const DWORD length = GetShortPathNameW(native.c_str(), buffer, MAX_PATH);
+    return length > 0 && length < MAX_PATH
+               ? remote_exec_win32::utf8_from_native(buffer, "short path")
+               : std::string();
+#endif
+#else
     const remote_exec_win32::NativeString native = test_fs::native_from_utf8(path.string());
     remote_exec_win32::NativeFindData data;
     HANDLE find = remote_exec_win32::find_first_file_native(native.c_str(), &data);
@@ -124,6 +138,7 @@ std::string short_path_for_test(const fs::path& path) {
         return "";
     }
     return remote_exec_win32::utf8_from_native(data.cAlternateFileName, "cAlternateName");
+#endif
 }
 
 bool distinct_short_path_for_test(const fs::path& path, std::string* short_path) {

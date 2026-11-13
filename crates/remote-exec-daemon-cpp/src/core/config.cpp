@@ -712,6 +712,9 @@ DaemonConfig load_config(const std::string& path) {
         }
     }
     config.expected_broker_id = read_optional_string(values, "expected_broker_id", "");
+    if (values.find("expected_broker_id") != values.end() && config.expected_broker_id.empty()) {
+        throw std::runtime_error("expected_broker_id must not be empty");
+    }
     config.max_sessions_per_broker =
         read_optional_unsigned_long(values, "max_sessions_per_broker", config.max_open_sessions);
     config.max_forward_streams_per_broker =

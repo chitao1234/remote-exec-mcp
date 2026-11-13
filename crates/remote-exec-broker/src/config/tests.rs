@@ -936,3 +936,19 @@ async fn generated_id_preserves_header_comments_and_file_mode() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn generated_id_fails_on_a_read_only_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    tokio::fs::write(&path, valid_target_config(DEFAULT_TEST_TARGET))
+        .await
+        .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let result = BrokerConfig::load(&path).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(result.is_err());
+}

@@ -621,3 +621,22 @@ async fn allowed_brokers_entries_must_be_uuids() {
     let error = load_http_config_error(&dir, "allowed_brokers = [\"not-a-uuid\"]\n").await;
     assert!(error.contains("must be UUIDs"), "{error}");
 }
+
+#[tokio::test]
+async fn empty_state_dir_is_treated_as_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.toml");
+    tokio::fs::write(
+        &path,
+        http_config(neutral_workdir(&dir), "state_dir = \"\"\n"),
+    )
+    .await
+    .unwrap();
+    let config = DaemonConfig::load(&path).await.unwrap();
+    assert!(!config.state_dir().as_os_str().is_empty());
+    assert!(
+        config
+            .state_dir()
+            .ends_with(config.daemon_id.as_deref().unwrap())
+    );
+}
