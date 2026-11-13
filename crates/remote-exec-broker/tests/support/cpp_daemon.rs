@@ -177,7 +177,8 @@ impl CppDaemonBrokerFixture {
         std::fs::write(
             &broker_config,
             format!(
-                r#"[targets.{target}]
+                r#"state_dir = {state_dir}
+[targets.{target}]
 {broker_target}
 
 [local]
@@ -187,8 +188,12 @@ pty = "none"
 "#,
                 target = CPP_TARGET,
                 broker_target = broker_target,
+                // state_dir is emitted at top level below
                 local_workdir =
                     super::test_helpers::toml_string(&local_workdir.display().to_string()),
+                state_dir = super::test_helpers::toml_string(
+                    &tempdir.path().join("broker-state").display().to_string()
+                ),
                 extra_broker_config = extra_broker_config,
             ),
         )
@@ -352,7 +357,14 @@ impl CppMuxPairBrokerFixture {
         }
 
         let broker_config = tempdir.path().join("broker.toml");
-        std::fs::write(&broker_config, target_configs.join("\n\n") + "\n").unwrap();
+        let state_dir = super::test_helpers::toml_string(
+            &tempdir.path().join("broker-state").display().to_string(),
+        );
+        std::fs::write(
+            &broker_config,
+            format!("state_dir = {state_dir}\n") + &target_configs.join("\n\n") + "\n",
+        )
+        .unwrap();
         let client = RemoteExecClient::connect(Connection::Config {
             config_path: broker_config,
         })

@@ -36,9 +36,13 @@ pub enum DaemonConnectionMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonConfig {
     pub target: String,
-    /// Stable daemon identity advertised in `Welcome`. Defaults to `target`.
+    /// Stable daemon identity advertised in `Welcome`. Empty means generate and
+    /// persist during identity initialization.
     #[serde(default)]
     pub daemon_id: Option<String>,
+    /// Dedicated daemon state directory for identity.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default = "default_daemon_listen")]
     pub listen: SocketAddr,
     #[serde(default)]
@@ -151,6 +155,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             target,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             daemon_id: Some(daemon_id),
+            state_dir: None,
             connection_mode: DaemonConnectionMode::Listen,
             reverse: None,
             default_workdir,
@@ -200,6 +205,16 @@ impl DaemonConfig {
                 .experimental_apply_patch_target_encoding_autodetect,
             process_environment: &self.process_environment,
         }
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| {
+            self.exec_output
+                .dir
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("daemon-state")
+        })
     }
 
     pub fn normalize_paths(&mut self) {

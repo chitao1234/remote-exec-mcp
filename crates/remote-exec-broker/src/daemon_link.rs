@@ -946,6 +946,7 @@ mod tests {
         let config = remote_exec_daemon::config::DaemonConfig {
             target: "builder-a".to_string(),
             daemon_id: Some("daemon-a".to_string()),
+            state_dir: None,
             listen: addr,
             connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
             reverse: None,

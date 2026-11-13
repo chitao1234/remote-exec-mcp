@@ -19,9 +19,16 @@
 # resources are reclaimed when their yamux forward streams close or their
 # reconnect grace window expires.
 
-# Optional. Stable broker identity used by the daemon mux handshake and
-# per-broker connection fencing. Defaults to "broker".
-#broker_id = "broker"
+# Optional. Stable broker identity used by the daemon mux handshake,
+# ownership, quotas, and connection fencing. When omitted, an identity is
+# generated once under `state_dir`. Explicit IDs must be UUIDs and must match
+# an existing identity file.
+#broker_id = "00000000-0000-4000-8000-000000000000"
+
+# Optional. Dedicated broker state directory for identity and durable session
+# mappings. Defaults to a `broker-state` sibling of `exec_output.dir`, never
+# inside the transcript store itself.
+#state_dir = "/var/lib/remote-exec/broker-state"
 
 # Optional. Replace an idle direct mux connection after this many milliseconds.
 # Rotation is deferred while a port forward on the target is open or a transfer

@@ -7,13 +7,17 @@ use remote_exec_proto::rpc::TargetInfoResponse;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 fn startup_validation_config() -> DaemonConfig {
-    support::spawn::base_daemon_config(
+    let mut config = support::spawn::base_daemon_config(
         DEFAULT_TEST_TARGET,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         &std::env::temp_dir(),
         PtyMode::Auto,
         ProcessEnvironment::capture_current(),
-    )
+    );
+    config.state_dir = Some(
+        std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
+    );
+    config
 }
 
 #[tokio::test]

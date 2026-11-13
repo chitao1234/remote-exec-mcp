@@ -59,7 +59,8 @@ pub(crate) fn base_daemon_config(
 ) -> DaemonConfig {
     DaemonConfig {
         target: target.to_string(),
-        daemon_id: None,
+        daemon_id: Some(target.to_string()),
+        state_dir: None,
         listen,
         connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
         reverse: None,

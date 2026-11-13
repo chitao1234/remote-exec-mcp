@@ -6,6 +6,7 @@ mod daemon_client;
 mod daemon_link;
 mod exec_stream;
 mod exec_transcripts;
+mod identity;
 mod local;
 mod logging;
 mod mcp_server;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,8 +20,13 @@ use crate::port_forward::BrokerPortForwardLimits;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfig {
+    /// Explicit stable broker principal. Empty means generate/persist during
+    /// identity initialization.
     #[serde(default = "default_broker_id")]
     pub broker_id: String,
+    /// Dedicated broker state directory for identity and durable mappings.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default)]
     pub mcp: McpServerConfig,
     #[serde(default)]
@@ -100,7 +105,7 @@ const fn default_prepend_tool_names() -> bool {
 }
 
 fn default_broker_id() -> String {
-    "broker".to_string()
+    String::new()
 }
 
 const fn default_connection_rotate_after_ms() -> u64 {
@@ -606,6 +611,16 @@ impl McpServerConfig {
 }
 
 impl BrokerConfig {
+    pub fn state_dir(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| {
+            self.exec_output
+                .dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("broker-state")
+        })
+    }
+
     pub(crate) fn normalize_paths(&mut self) {
         if let Some(LocalConfig::Embedded(local)) = &mut self.local {
             let process_environment = ProcessEnvironment::capture_current();
@@ -621,7 +636,10 @@ impl BrokerConfig {
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.broker_id.is_empty(), "broker_id must not be empty");
+        if !self.broker_id.is_empty() {
+            uuid::Uuid::parse_str(&self.broker_id)
+                .map_err(|_| anyhow::anyhow!("broker_id must be a UUID"))?;
+        }
         self.mcp.validate()?;
         self.exec_output.validate()?;
         self.port_forward_limits.validate()?;

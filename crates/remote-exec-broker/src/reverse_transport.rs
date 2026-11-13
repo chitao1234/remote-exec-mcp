@@ -51,7 +51,10 @@ impl Drop for ReverseTransportInner {
 }
 
 impl ReverseTransportManager {
-    pub(crate) async fn start(config: &BrokerConfig) -> anyhow::Result<Option<Self>> {
+    pub(crate) async fn start(
+        config: &BrokerConfig,
+        broker_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
         let reverse_targets = config
             .targets
             .iter()
@@ -78,7 +81,7 @@ impl ReverseTransportManager {
 
         let inner = Arc::new(ReverseTransportInner {
             targets,
-            broker_id: config.broker_id.clone(),
+            broker_id: broker_id.to_string(),
             cancel,
         });
         let manager = Self { inner };

@@ -444,6 +444,7 @@ expected_daemon_name = {expected_daemon_name}
         remote_exec_daemon::config::DaemonConfig {
             target: self.target.clone(),
             daemon_id: None,
+            state_dir: None,
             listen: self.backend_addr,
             connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
             reverse: None,

@@ -192,6 +192,17 @@ fn write_broker_config(
         parts.push(render_local_broker_config(local));
     }
     parts.push(format!(
+        "state_dir = {}",
+        toml_string(
+            &transcripts_dir
+                .parent()
+                .unwrap_or(transcripts_dir)
+                .join("broker-state")
+                .display()
+                .to_string()
+        )
+    ));
+    parts.push(format!(
         "[exec_output]\ndir = {}",
         toml_string(&transcripts_dir.display().to_string())
     ));

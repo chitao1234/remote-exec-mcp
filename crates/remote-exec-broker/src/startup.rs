@@ -52,19 +52,20 @@ pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
 
 pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Result<BrokerState> {
     let config = config.into_inner();
+    let identity = crate::identity::load_or_initialize(&config.broker_id, &config.state_dir())?;
     let host_sandbox = compile_host_sandbox(&config)?;
-    let reverse_transport = ReverseTransportManager::start(&config).await?;
+    let reverse_transport = ReverseTransportManager::start(&config, &identity.broker_id).await?;
     let mut targets = BTreeMap::new();
 
     insert_remote_targets(
         &config.targets,
         reverse_transport.as_ref(),
-        &config.broker_id,
+        &identity.broker_id,
         config.liveness,
         &mut targets,
     )
     .await?;
-    insert_local_target(&config, &mut targets).await?;
+    insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
     let exec_transcripts =
         crate::exec_transcripts::ExecTranscripts::open(config.exec_output.clone())
             .await
@@ -117,6 +118,7 @@ fn compile_host_sandbox(
 
 async fn insert_local_target(
     config: &config::BrokerConfig,
+    local_daemon_id: &str,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
     if let Some(config::LocalConfig::Remote(target_name)) = &config.local {
@@ -135,7 +137,7 @@ async fn insert_local_target(
     let (client, exec_capable) = match &config.local {
         Some(config::LocalConfig::Embedded(local_config)) => (
             LocalDaemonClient::new(
-                &config.broker_id,
+                local_daemon_id,
                 local_config,
                 config.host_sandbox.clone(),
                 config.enable_transfer_compression,
@@ -146,7 +148,7 @@ async fn insert_local_target(
         Some(config::LocalConfig::Remote(_)) => unreachable!("local relay handled above"),
         None => (
             LocalDaemonClient::new_with_capabilities(
-                &config.broker_id,
+                local_daemon_id,
                 &default_local_target_config(config),
                 config.host_sandbox.clone(),
                 config.enable_transfer_compression,
@@ -441,7 +443,11 @@ mod tests {
 
         let err = match build_state(
             BrokerConfig {
-                broker_id: "broker".to_string(),
+                broker_id: String::new(),
+                state_dir: Some(
+                    std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                ),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
@@ -543,7 +549,11 @@ mod tests {
 
         let state = build_state(
             BrokerConfig {
-                broker_id: "broker".to_string(),
+                broker_id: String::new(),
+                state_dir: Some(
+                    std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                ),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
@@ -593,7 +603,11 @@ mod tests {
     async fn periodic_target_refresh_task_stops_when_cancelled() {
         let state = build_state(
             BrokerConfig {
-                broker_id: "broker".to_string(),
+                broker_id: String::new(),
+                state_dir: Some(
+                    std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                ),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
@@ -637,7 +651,11 @@ mod tests {
 
         let state = build_state(
             BrokerConfig {
-                broker_id: "broker".to_string(),
+                broker_id: String::new(),
+                state_dir: Some(
+                    std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                ),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
@@ -703,7 +721,11 @@ mod tests {
 
         let err = match build_state(
             BrokerConfig {
-                broker_id: "broker".to_string(),
+                broker_id: String::new(),
+                state_dir: Some(
+                    std::env::temp_dir()
+                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
+                ),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),

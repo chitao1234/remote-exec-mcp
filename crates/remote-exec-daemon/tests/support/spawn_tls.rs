@@ -25,6 +25,7 @@ async fn spawn_daemon_with_tls_pty_mode(
     let config = DaemonConfig {
         target: target.to_string(),
         daemon_id: None,
+        state_dir: None,
         listen: addr,
         connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
         reverse: None,
@@ -105,6 +106,7 @@ pub async fn spawn_daemon_with_pinned_client_cert(
     let config = DaemonConfig {
         target: target.to_string(),
         daemon_id: None,
+        state_dir: None,
         listen: addr,
         connection_mode: remote_exec_daemon::config::DaemonConnectionMode::Listen,
         reverse: None,
