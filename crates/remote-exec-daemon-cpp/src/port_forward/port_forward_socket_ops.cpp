@@ -24,6 +24,101 @@
 
 namespace {
 
+std::string system_error_name(int error) {
+#ifdef _WIN32
+    switch (error) {
+    case WSAEADDRINUSE:
+        return "address_in_use";
+    case WSAEACCES:
+        return "permission_denied";
+    case WSAEADDRNOTAVAIL:
+        return "address_not_available";
+    case WSAECONNREFUSED:
+        return "connection_refused";
+    case WSAECONNRESET:
+        return "connection_reset";
+    case WSAETIMEDOUT:
+        return "timed_out";
+    case WSAENETUNREACH:
+        return "network_unreachable";
+    case WSAEHOSTUNREACH:
+        return "host_unreachable";
+    default:
+        return "other";
+    }
+#else
+    switch (error) {
+    case EADDRINUSE:
+        return "address_in_use";
+    case EACCES:
+    case EPERM:
+        return "permission_denied";
+    case EADDRNOTAVAIL:
+        return "address_not_available";
+    case ECONNREFUSED:
+        return "connection_refused";
+    case ECONNRESET:
+        return "connection_reset";
+    case ETIMEDOUT:
+        return "timed_out";
+    case ENETUNREACH:
+        return "network_unreachable";
+    case EHOSTUNREACH:
+        return "host_unreachable";
+    default:
+        return "other";
+    }
+#endif
+}
+
+Json system_error_details(const std::string& endpoint, const std::string& name, int error_code) {
+    Json details = Json::object();
+    details["system_error"] = name;
+    details["os_code"] = error_code;
+    if (!endpoint.empty()) {
+        details["endpoint"] = endpoint;
+    }
+    return details;
+}
+
+PortForwardError bind_error(const std::string& endpoint, const std::string& operation) {
+    const int error_code = last_socket_error();
+    const std::string name = system_error_name(error_code);
+    Json details = system_error_details(endpoint, name, error_code);
+    const std::string code = name == "address_in_use" ? "port_in_use" : "port_bind_failed";
+    if (name == "address_in_use") {
+        details["address_in_use"] = endpoint;
+    }
+    return PortForwardError(code, socket_error_message(operation), details);
+}
+
+PortForwardError connect_error(const std::string& endpoint, const std::string& operation) {
+    const int error_code = last_socket_error();
+    return PortForwardError(
+        "port_connect_failed",
+        socket_error_message(operation),
+        system_error_details(endpoint, system_error_name(error_code), error_code)
+    );
+}
+
+PortForwardError write_error(const std::string& endpoint, const std::string& operation) {
+    const int error_code = last_socket_error();
+    return PortForwardError(
+        "port_write_failed",
+        socket_error_message(operation),
+        system_error_details(endpoint, system_error_name(error_code), error_code)
+    );
+}
+
+PortForwardError local_socket_error(const std::string& operation) {
+    const int error_code = last_socket_error();
+    return PortForwardError(
+        "port_bind_failed",
+        socket_error_message(operation),
+        system_error_details("", system_error_name(error_code), error_code)
+    );
+}
+
 int protocol_to_socktype(const std::string& protocol) {
     if (protocol == "tcp") {
         return SOCK_STREAM;
@@ -199,7 +294,7 @@ std::string socket_local_endpoint(SOCKET socket) {
     std::memset(&address, 0, sizeof(address));
     socklen_t address_len = sizeof(address);
     if (socket_name(socket, reinterpret_cast<sockaddr*>(&address), &address_len) != 0) {
-        throw PortForwardError("port_bind_failed", socket_error_message("getsockname"));
+        throw local_socket_error("getsockname");
     }
     return printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&address), address_len);
 }
@@ -221,13 +316,18 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
     );
 
     if (bound_socket == INVALID_SOCKET) {
-        throw PortForwardError("port_bind_failed", socket_error_message("bind"));
+        throw bind_error(endpoint, "bind");
     }
 
     if (protocol == "tcp" && listen_socket(bound_socket, SOMAXCONN) != 0) {
+        const int error_code = last_socket_error();
         const std::string message = socket_error_message("listen");
         close_socket(bound_socket);
-        throw PortForwardError("port_bind_failed", message);
+        throw PortForwardError(
+            "port_bind_failed",
+            message,
+            system_error_details(endpoint, system_error_name(error_code), error_code)
+        );
     }
 
     return bound_socket;
@@ -256,7 +356,7 @@ SOCKET connect_port_forward_socket(
     );
 
     if (connected_socket == INVALID_SOCKET) {
-        throw PortForwardError("port_connect_failed", socket_error_message("connect"));
+        throw connect_error(endpoint, "connect");
     }
 
     return connected_socket;

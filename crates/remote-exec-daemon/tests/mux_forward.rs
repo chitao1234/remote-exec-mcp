@@ -253,7 +253,7 @@ async fn tcp_forward_register_reports_bind_conflict() {
             forward_id: "fwd-conflict".to_string(),
             role: ForwardRole::Listen,
             protocol: ForwardProtocol::Tcp,
-            listen_endpoint: endpoint,
+            listen_endpoint: endpoint.clone(),
             connect_endpoint: "127.0.0.1:9".to_string(),
             max_streams: Some(1),
         },
@@ -261,7 +261,38 @@ async fn tcp_forward_register_reports_bind_conflict() {
     .await;
     let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
     assert_eq!(ack.forward_id, "fwd-conflict");
-    assert!(ack.error.is_some());
+    let error = ack.error.expect("bind conflict should fail");
+    assert_eq!(error.kind, "conflict");
+    assert_eq!(error.code, "port_in_use");
+    assert_eq!(error.details["address_in_use"], endpoint);
+    assert_eq!(error.details["system_error"], "address_in_use");
+    assert!(error.details["os_code"].is_number());
+}
+
+#[tokio::test]
+async fn tcp_forward_register_reports_unresolvable_endpoint() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let endpoint = "does-not-exist.invalid:12345".to_string();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-test").await;
+
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            forward_id: "fwd-unresolved".to_string(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: endpoint.clone(),
+            connect_endpoint: "127.0.0.1:9".to_string(),
+            max_streams: Some(1),
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let error = ack.error.expect("unresolvable endpoint should fail");
+    assert_eq!(error.kind, "not_found");
+    assert_eq!(error.code, "unknown_endpoint");
+    assert_eq!(error.details["endpoint"], endpoint);
+    assert!(error.details["system_error"].is_string());
 }
 
 #[tokio::test]

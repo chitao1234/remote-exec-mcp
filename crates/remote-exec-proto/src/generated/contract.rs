@@ -422,6 +422,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: false,
     },
     ErrorSpec {
+        variant: "PortInUse",
+        wire: "port_in_use",
+        kind: ErrorKind::Conflict,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "PortAcceptFailed",
         wire: "port_accept_failed",
         kind: ErrorKind::Unavailable,

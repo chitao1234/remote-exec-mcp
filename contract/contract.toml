@@ -166,6 +166,11 @@ wire = "port_bind_failed"
 kind = "unavailable"
 
 [[error]]
+variant = "PortInUse"
+wire = "port_in_use"
+kind = "conflict"
+
+[[error]]
 variant = "PortAcceptFailed"
 wire = "port_accept_failed"
 kind = "unavailable"

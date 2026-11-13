@@ -533,6 +533,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"InvalidPortTunnelMetadata", "invalid_port_tunnel_metadata", ErrorKind::InvalidInput, false},
     {"InvalidEndpoint", "invalid_endpoint", ErrorKind::InvalidInput, false},
     {"PortBindFailed", "port_bind_failed", ErrorKind::Unavailable, false},
+    {"PortInUse", "port_in_use", ErrorKind::Conflict, false},
     {"PortAcceptFailed", "port_accept_failed", ErrorKind::Unavailable, true},
     {"PortConnectFailed", "port_connect_failed", ErrorKind::Unavailable, true},
     {"PortReadFailed", "port_read_failed", ErrorKind::Unavailable, true},

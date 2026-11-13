@@ -501,6 +501,9 @@ Default-hidden file tools:
 - allows non-loopback listen binds such as `"0.0.0.0:8080"`
 - allows `listen_endpoint` port `0`; read the result for the actual bound port
 - requires nonzero `connect_endpoint` ports
+- reports bind conflicts as `port_in_use` (`kind = conflict`) with
+  `details.address_in_use`; other forwarding system errors include
+  `details.system_error`, `details.os_code`, and `details.endpoint`
 - reports `phase`, side health, reconnect counters, and effective limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`

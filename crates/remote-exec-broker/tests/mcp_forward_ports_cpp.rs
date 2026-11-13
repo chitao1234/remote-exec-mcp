@@ -76,14 +76,23 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
         .await
         .unwrap();
     assert!(occupied_open.is_error, "expected occupied port failure");
+    assert_eq!(
+        occupied_open.structured_content["error"]["code"],
+        "port_in_use"
+    );
+    assert_eq!(
+        occupied_open.structured_content["error"]["kind"],
+        "conflict"
+    );
+    assert_eq!(
+        occupied_open.structured_content["error"]["details"]["address_in_use"],
+        occupied_addr.to_string()
+    );
     assert!(
         occupied_open
             .text_output
             .contains(&occupied_addr.to_string())
-            && (occupied_open.text_output.contains("Address already in use")
-                || occupied_open
-                    .text_output
-                    .contains("opening tcp listener on `builder-cpp`")),
+            && occupied_open.text_output.contains("Address already in use"),
         "unexpected occupied port error: {}",
         occupied_open.text_output
     );
@@ -517,11 +526,11 @@ async fn cpp_mux_tcp_forward_reports_bind_conflict() {
         )
         .await;
     assert!(open.is_error, "expected occupied port failure");
-    assert!(
-        open.text_output.contains("opening tcp listener")
-            || open.text_output.contains("port_bind_failed"),
-        "unexpected bind conflict error: {}",
-        open.text_output
+    assert_eq!(open.structured_content["error"]["code"], "port_in_use");
+    assert_eq!(open.structured_content["error"]["kind"], "conflict");
+    assert_eq!(
+        open.structured_content["error"]["details"]["address_in_use"],
+        occupied_addr.to_string()
     );
 }
 

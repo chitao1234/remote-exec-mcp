@@ -133,6 +133,12 @@
       "wire": "port_bind_failed"
     },
     {
+      "kind": "conflict",
+      "retryable": false,
+      "variant": "PortInUse",
+      "wire": "port_in_use"
+    },
+    {
       "kind": "unavailable",
       "retryable": true,
       "variant": "PortAcceptFailed",

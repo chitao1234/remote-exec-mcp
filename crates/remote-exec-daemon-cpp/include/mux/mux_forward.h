@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/config.h"
+#include "core/json_value.h"
 #include "generated/wire_types.h"
 #include "mux/mux_ownership.h"
 
@@ -43,7 +44,9 @@ public:
         const remote_exec::wire::ForwardRegister& registration,
         std::string* error,
         std::string* listen_endpoint,
-        bool* quota_exhausted = nullptr
+        bool* quota_exhausted = nullptr,
+        std::string* error_code = nullptr,
+        Json* error_details = nullptr
     );
     void remove_forward(const std::string& forward_id);
     void set_owner(const std::string& broker_id, const std::shared_ptr<MuxOwnership>& ownership);

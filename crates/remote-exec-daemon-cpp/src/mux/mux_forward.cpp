@@ -21,6 +21,7 @@
 #include "mux/envelope.h"
 #include "platform/socket.h"
 #include "port_forward/port_forward_endpoint.h"
+#include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
 
 namespace {
@@ -130,7 +131,9 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const ForwardRegister& registration,
         std::string* error,
         std::string* endpoint,
-        bool* quota_exhausted
+        bool* quota_exhausted,
+        std::string* error_code,
+        Json* error_details
     );
     void remove_forward(const std::string& forward_id);
     void remove_entry(const std::shared_ptr<ForwardEntry>& entry);
@@ -182,13 +185,17 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const std::shared_ptr<ForwardEntry>& entry,
         const std::string& endpoint,
         std::string* error,
-        std::string* bound_endpoint
+        std::string* bound_endpoint,
+        std::string* error_code,
+        Json* error_details
     );
     bool register_udp_listener(
         const std::shared_ptr<ForwardEntry>& entry,
         const std::string& endpoint,
         std::string* error,
-        std::string* bound_endpoint
+        std::string* bound_endpoint,
+        std::string* error_code,
+        Json* error_details
     );
     void udp_listen_ready(std::uint32_t stream_id);
     void udp_events(std::uint32_t stream_id, int bits);
@@ -336,17 +343,25 @@ bool MuxForwardManager::Impl::register_forward(
     const ForwardRegister& registration,
     std::string* error,
     std::string* endpoint,
-    bool* quota_exhausted
+    bool* quota_exhausted,
+    std::string* error_code,
+    Json* error_details
 ) {
     if (closed_) {
         if (error != nullptr) {
             *error = "mux connection is closed";
+        }
+        if (error_code != nullptr) {
+            *error_code = "unavailable";
         }
         return false;
     }
     if (registration.forward_id.empty()) {
         if (error != nullptr) {
             *error = "forward id must not be empty";
+        }
+        if (error_code != nullptr) {
+            *error_code = "bad_request";
         }
         return false;
     }
@@ -357,6 +372,9 @@ bool MuxForwardManager::Impl::register_forward(
     if (forwards_.find(forward_key) != forwards_.end()) {
         if (error != nullptr) {
             *error = "forward role is already registered";
+        }
+        if (error_code != nullptr) {
+            *error_code = "port_tunnel_already_attached";
         }
         return false;
     }
@@ -385,26 +403,58 @@ bool MuxForwardManager::Impl::register_forward(
     try {
         if (registration.role == ForwardRole::Listen) {
             if (registration.protocol == ForwardProtocol::Tcp) {
-                registered =
-                    register_tcp_listener(entry, registration.listen_endpoint, error, endpoint);
+                registered = register_tcp_listener(
+                    entry,
+                    registration.listen_endpoint,
+                    error,
+                    endpoint,
+                    error_code,
+                    error_details
+                );
             } else {
-                registered =
-                    register_udp_listener(entry, registration.listen_endpoint, error, endpoint);
+                registered = register_udp_listener(
+                    entry,
+                    registration.listen_endpoint,
+                    error,
+                    endpoint,
+                    error_code,
+                    error_details
+                );
             }
         } else if (registration.connect_endpoint.empty()) {
             if (error != nullptr) {
                 *error = "connect endpoint must not be empty";
             }
+            if (error_code != nullptr) {
+                *error_code = "bad_request";
+            }
             registered = false;
         }
+    } catch (const PortForwardError& ex) {
+        if (error != nullptr) {
+            *error = ex.what();
+        }
+        if (error_code != nullptr) {
+            *error_code = ex.code();
+        }
+        if (error_details != nullptr) {
+            *error_details = ex.details();
+        }
+        registered = false;
     } catch (const std::exception& ex) {
         if (error != nullptr) {
             *error = ex.what();
+        }
+        if (error_code != nullptr) {
+            *error_code = "internal_error";
         }
         registered = false;
     }
 
     if (!registered) {
+        if (error_code != nullptr && *error_code == "port_in_use") {
+            log_message(LOG_WARN, "mux", "port forward bind conflict for broker " + broker_id);
+        }
         if (ownership) {
             ownership->release_forward(broker_id);
         }
@@ -419,19 +469,38 @@ bool MuxForwardManager::Impl::register_tcp_listener(
     const std::shared_ptr<ForwardEntry>& entry,
     const std::string& endpoint_value,
     std::string* error,
-    std::string* bound_endpoint
+    std::string* bound_endpoint,
+    std::string* error_code,
+    Json* error_details
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
     SOCKET raw = INVALID_SOCKET;
     try {
         raw = bind_port_forward_socket(endpoint, "tcp");
         set_socket_nonblocking(raw, true);
+    } catch (const PortForwardError& ex) {
+        if (raw != INVALID_SOCKET) {
+            close_socket(raw);
+        }
+        if (error != nullptr) {
+            *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+        }
+        if (error_code != nullptr) {
+            *error_code = ex.code();
+        }
+        if (error_details != nullptr) {
+            *error_details = ex.details();
+        }
+        return false;
     } catch (const std::exception& ex) {
         if (raw != INVALID_SOCKET) {
             close_socket(raw);
         }
         if (error != nullptr) {
             *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+        }
+        if (error_code != nullptr) {
+            *error_code = "internal_error";
         }
         return false;
     }
@@ -452,17 +521,36 @@ bool MuxForwardManager::Impl::register_tcp_listener(
                 "event loop rejected socket"
             );
         }
+        if (error_code != nullptr) {
+            *error_code = "port_bind_failed";
+        }
         return false;
     }
 
     if (bound_endpoint != nullptr) {
         try {
             *bound_endpoint = socket_local_endpoint(raw);
+        } catch (const PortForwardError& ex) {
+            options_.loop->remove(raw);
+            entry->listener.reset();
+            if (error != nullptr) {
+                *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+            }
+            if (error_code != nullptr) {
+                *error_code = ex.code();
+            }
+            if (error_details != nullptr) {
+                *error_details = ex.details();
+            }
+            return false;
         } catch (const std::exception& ex) {
             options_.loop->remove(raw);
             entry->listener.reset();
             if (error != nullptr) {
                 *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+            }
+            if (error_code != nullptr) {
+                *error_code = "port_bind_failed";
             }
             return false;
         }
@@ -474,13 +562,29 @@ bool MuxForwardManager::Impl::register_udp_listener(
     const std::shared_ptr<ForwardEntry>& entry,
     const std::string& endpoint_value,
     std::string* error,
-    std::string* bound_endpoint
+    std::string* bound_endpoint,
+    std::string* error_code,
+    Json* error_details
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
     SOCKET raw = INVALID_SOCKET;
     try {
         raw = bind_port_forward_socket(endpoint, "udp");
         set_socket_nonblocking(raw, true);
+    } catch (const PortForwardError& ex) {
+        if (raw != INVALID_SOCKET) {
+            close_socket(raw);
+        }
+        if (error != nullptr) {
+            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+        }
+        if (error_code != nullptr) {
+            *error_code = ex.code();
+        }
+        if (error_details != nullptr) {
+            *error_details = ex.details();
+        }
+        return false;
     } catch (const std::exception& ex) {
         if (raw != INVALID_SOCKET) {
             close_socket(raw);
@@ -488,16 +592,34 @@ bool MuxForwardManager::Impl::register_udp_listener(
         if (error != nullptr) {
             *error = forward_error_message("opening udp listener", endpoint, ex.what());
         }
+        if (error_code != nullptr) {
+            *error_code = "internal_error";
+        }
         return false;
     }
 
     std::string bound;
     try {
         bound = socket_local_endpoint(raw);
+    } catch (const PortForwardError& ex) {
+        close_socket(raw);
+        if (error != nullptr) {
+            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+        }
+        if (error_code != nullptr) {
+            *error_code = ex.code();
+        }
+        if (error_details != nullptr) {
+            *error_details = ex.details();
+        }
+        return false;
     } catch (const std::exception& ex) {
         close_socket(raw);
         if (error != nullptr) {
             *error = forward_error_message("opening udp listener", endpoint, ex.what());
+        }
+        if (error_code != nullptr) {
+            *error_code = "port_bind_failed";
         }
         return false;
     }
@@ -1656,9 +1778,18 @@ bool MuxForwardManager::register_forward(
     const remote_exec::wire::ForwardRegister& registration,
     std::string* error,
     std::string* listen_endpoint,
-    bool* quota_exhausted
+    bool* quota_exhausted,
+    std::string* error_code,
+    Json* error_details
 ) {
-    return impl_->register_forward(registration, error, listen_endpoint, quota_exhausted);
+    return impl_->register_forward(
+        registration,
+        error,
+        listen_endpoint,
+        quota_exhausted,
+        error_code,
+        error_details
+    );
 }
 
 void MuxForwardManager::remove_forward(const std::string& forward_id) {

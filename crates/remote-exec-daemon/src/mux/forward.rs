@@ -9,6 +9,7 @@ use remote_exec_mux::{MuxHandle, MuxStream, read_frame, write_frame, write_json}
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::system_error;
 use remote_exec_proto::wire_contract::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
@@ -60,7 +61,10 @@ impl ForwardManager {
             registration.role == ForwardRole::Connect,
         );
         if forwards.contains_key(&key) {
-            return Err(forward_error("forward role is already registered"));
+            return Err(DomainError::new(
+                RpcErrorCode::PortTunnelAlreadyAttached,
+                "forward role is already registered",
+            ));
         }
         self.ownership.reserve_forward(&self.broker_id)?;
 
@@ -69,8 +73,14 @@ impl ForwardManager {
             match (registration.role, registration.protocol) {
                 (ForwardRole::Listen, ForwardProtocol::Tcp) => {
                     let listener = bind_tcp(&registration.listen_endpoint).await?;
-                    let bound_endpoint =
-                        Some(listener.local_addr().map_err(forward_error)?.to_string());
+                    let bound_endpoint = Some(
+                        listener
+                            .local_addr()
+                            .map_err(|error| {
+                                system_error::bind_error(&registration.listen_endpoint, &error)
+                            })?
+                            .to_string(),
+                    );
                     let handle = self.handle.clone();
                     let forward_id = registration.forward_id.clone();
                     let cancel_task = cancel.clone();
@@ -86,8 +96,14 @@ impl ForwardManager {
                 }
                 (ForwardRole::Listen, ForwardProtocol::Udp) => {
                     let socket = bind_udp(&registration.listen_endpoint).await?;
-                    let bound_endpoint =
-                        Some(socket.local_addr().map_err(forward_error)?.to_string());
+                    let bound_endpoint = Some(
+                        socket
+                            .local_addr()
+                            .map_err(|error| {
+                                system_error::bind_error(&registration.listen_endpoint, &error)
+                            })?
+                            .to_string(),
+                    );
                     let socket = Arc::new(socket);
                     let handle = self.handle.clone();
                     let forward_id = registration.forward_id.clone();
@@ -105,6 +121,13 @@ impl ForwardManager {
         let (bound_endpoint, task) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                if error.code.as_str() == "port_in_use" {
+                    tracing::warn!(
+                        broker_id = %self.broker_id,
+                        endpoint = %registration.listen_endpoint,
+                        "port forward bind conflict"
+                    );
+                }
                 self.ownership.release_forward(&self.broker_id);
                 return Err(error);
             }
@@ -182,12 +205,12 @@ impl ForwardManager {
             ForwardProtocol::Tcp => {
                 if let Err(error) = relay_tcp_connect(&mut stream, &connect_endpoint, cancel).await
                 {
-                    tracing::debug!(forward_id = %dial.forward_id, %error, "TCP forward ended");
+                    log_relay_error(&dial.forward_id, "TCP", &error);
                 }
             }
             ForwardProtocol::Udp => {
                 if let Err(error) = relay_udp_connect(stream, &connect_endpoint, cancel).await {
-                    tracing::debug!(forward_id = %dial.forward_id, %error, "UDP forward ended");
+                    log_relay_error(&dial.forward_id, "UDP", &error);
                 }
             }
         }
@@ -201,6 +224,10 @@ async fn run_tcp_listener(
     cancel: CancellationToken,
     semaphore: Arc<Semaphore>,
 ) {
+    let listen_endpoint = listener
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| "listener".to_string());
     let stream_sequence = AtomicU64::new(1);
     loop {
         let accepted = tokio::select! {
@@ -210,7 +237,14 @@ async fn run_tcp_listener(
         let (socket, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
-                tracing::debug!(forward_id = %forward_id, %error, "TCP forward accept failed");
+                let domain = system_error::accept_error(&listen_endpoint, &error);
+                tracing::debug!(
+                    forward_id = %forward_id,
+                    kind = %domain.kind.as_str(),
+                    details = ?domain.details,
+                    message = %domain.message,
+                    "TCP forward accept failed"
+                );
                 continue;
             }
         };
@@ -243,7 +277,15 @@ async fn run_tcp_listener(
         tokio::spawn(async move {
             let _permit = permit;
             let mut socket = socket;
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+            if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut socket).await {
+                let domain = system_error::read_error(&peer.to_string(), &error);
+                tracing::debug!(
+                    kind = %domain.kind.as_str(),
+                    details = ?domain.details,
+                    message = %domain.message,
+                    "TCP forward relay failed"
+                );
+            }
         });
     }
 }
@@ -255,13 +297,18 @@ async fn relay_tcp_connect(
 ) -> anyhow::Result<()> {
     let mut socket = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        socket = TcpStream::connect(connect_endpoint) => socket?,
+        socket = TcpStream::connect(connect_endpoint) => socket
+            .map_err(|error| anyhow::Error::new(system_error::connect_error(connect_endpoint, &error)))?,
     };
-    socket.set_nodelay(true)?;
+    socket.set_nodelay(true).map_err(|error| {
+        anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
+    })?;
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
         result = tokio::io::copy_bidirectional(stream, &mut socket) => {
-            result?;
+            result.map_err(|error| {
+                anyhow::Error::new(system_error::read_error(connect_endpoint, &error))
+            })?;
             Ok(())
         }
     }
@@ -314,7 +361,14 @@ async fn run_udp_listener(
                 Ok((MessageKind::RawData, body)) => {
                     if let Some(peer) = pending_peer.take() {
                         if let Ok(peer) = peer.parse::<SocketAddr>() {
-                            if read_socket.send_to(&body, peer).await.is_err() {
+                            if let Err(error) = read_socket.send_to(&body, peer).await {
+                                let domain = system_error::write_error(&peer.to_string(), &error);
+                                tracing::debug!(
+                                    kind = %domain.kind.as_str(),
+                                    details = ?domain.details,
+                                    message = %domain.message,
+                                    "UDP forward send failed"
+                                );
                                 break;
                             }
                         }
@@ -335,7 +389,16 @@ async fn run_udp_listener(
             };
             let (length, peer) = match received {
                 Ok(received) => received,
-                Err(_) => break,
+                Err(error) => {
+                    let domain = system_error::read_error("udp listener", &error);
+                    tracing::debug!(
+                        kind = %domain.kind.as_str(),
+                        details = ?domain.details,
+                        message = %domain.message,
+                        "UDP forward read failed"
+                    );
+                    break;
+                }
             };
             if write_json(
                 &mut writer,
@@ -420,7 +483,10 @@ async fn relay_udp_connect(
                 let socket = match peers.get(&peer) {
                     Some(socket) => socket.clone(),
                     None => {
-                        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                        let socket =
+                            Arc::new(UdpSocket::bind("0.0.0.0:0").await.map_err(|error| {
+                                anyhow::Error::new(system_error::bind_error("0.0.0.0:0", &error))
+                            })?);
                         let reply_tx = reply_tx.clone();
                         let peer_for_reply = peer.clone();
                         let socket_for_read = socket.clone();
@@ -432,8 +498,19 @@ async fn relay_udp_connect(
                                     _ = read_cancel.cancelled() => break,
                                     received = socket_for_read.recv_from(&mut buffer) => received,
                                 };
-                                let Ok((length, _)) = received else {
-                                    break;
+                                let (length, _) = match received {
+                                    Ok(received) => received,
+                                    Err(error) => {
+                                        let domain =
+                                            system_error::read_error(&peer_for_reply, &error);
+                                        tracing::debug!(
+                                            kind = %domain.kind.as_str(),
+                                            details = ?domain.details,
+                                            message = %domain.message,
+                                            "UDP forward peer read failed"
+                                        );
+                                        break;
+                                    }
                                 };
                                 if reply_tx
                                     .send((peer_for_reply.clone(), buffer[..length].to_vec()))
@@ -448,7 +525,14 @@ async fn relay_udp_connect(
                         socket
                     }
                 };
-                if socket.send_to(&body, destination).await.is_err() {
+                if let Err(error) = socket.send_to(&body, destination).await {
+                    let domain = system_error::write_error(&destination.to_string(), &error);
+                    tracing::debug!(
+                        kind = %domain.kind.as_str(),
+                        details = ?domain.details,
+                        message = %domain.message,
+                        "UDP forward send failed"
+                    );
                     continue;
                 }
             }
@@ -459,24 +543,44 @@ async fn relay_udp_connect(
     Ok(())
 }
 
+fn log_relay_error(forward_id: &str, protocol: &str, error: &anyhow::Error) {
+    if let Some(domain) = error.downcast_ref::<DomainError>() {
+        tracing::debug!(
+            forward_id = %forward_id,
+            protocol = %protocol,
+            kind = %domain.kind.as_str(),
+            details = ?domain.details,
+            message = %domain.message,
+            "forward relay ended"
+        );
+    } else {
+        tracing::debug!(
+            forward_id = %forward_id,
+            protocol = %protocol,
+            %error,
+            "forward relay ended"
+        );
+    }
+}
+
 async fn bind_tcp(endpoint: &str) -> Result<TcpListener, DomainError> {
     let address = resolve_endpoint(endpoint).await?;
-    TcpListener::bind(address).await.map_err(forward_error)
+    TcpListener::bind(address)
+        .await
+        .map_err(|error| system_error::bind_error(endpoint, &error))
 }
 
 async fn bind_udp(endpoint: &str) -> Result<UdpSocket, DomainError> {
     let address = resolve_endpoint(endpoint).await?;
-    UdpSocket::bind(address).await.map_err(forward_error)
+    UdpSocket::bind(address)
+        .await
+        .map_err(|error| system_error::bind_error(endpoint, &error))
 }
 
 async fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr, DomainError> {
     lookup_host(endpoint)
         .await
-        .map_err(forward_error)?
+        .map_err(|error| system_error::resolve_error(endpoint, &error))?
         .next()
-        .ok_or_else(|| forward_error(format!("endpoint `{endpoint}` did not resolve")))
-}
-
-fn forward_error(error: impl std::fmt::Display) -> DomainError {
-    DomainError::new(RpcErrorCode::PortBindFailed, error.to_string())
+        .ok_or_else(|| system_error::no_addresses_error(endpoint))
 }

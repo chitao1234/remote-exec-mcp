@@ -532,13 +532,22 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
 
     std::string error;
     std::string bound_endpoint;
+    std::string error_code;
+    Json error_details;
     bool registered = false;
     bool quota_exhausted = false;
     if (forward_) {
-        registered =
-            forward_->register_forward(registration, &error, &bound_endpoint, &quota_exhausted);
+        registered = forward_->register_forward(
+            registration,
+            &error,
+            &bound_endpoint,
+            &quota_exhausted,
+            &error_code,
+            &error_details
+        );
     } else {
         error = "forwarding is unavailable";
+        error_code = "unavailable";
     }
 
     remote_exec::wire::ForwardRegisterAck ack;
@@ -548,8 +557,15 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
         ack.listen_endpoint.value = bound_endpoint;
     }
     if (!registered) {
-        const char* code = quota_exhausted ? "port_tunnel_limit_exceeded" : "port_bind_failed";
+        const char* code = quota_exhausted ? "port_tunnel_limit_exceeded" : error_code.c_str();
+        if (code == nullptr || *code == '\0') {
+            code = "port_bind_failed";
+        }
         const remote_exec::contract::ErrorSpec* spec = rpc_error_spec(code);
+        if (spec == nullptr) {
+            spec = rpc_error_spec("internal_error");
+            code = "internal_error";
+        }
         ack.error.has = true;
         ack.error.value.kind = remote_exec::contract::error_kind_name(spec->kind);
         ack.error.value.code = spec->wire;
@@ -557,6 +573,8 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
         ack.error.value.retryable = spec->retryable;
         if (quota_exhausted) {
             ack.error.value.details = Json{{"limit", "broker"}, {"resource", "forward_streams"}};
+        } else if (!error_details.is_null()) {
+            ack.error.value.details = error_details;
         }
     }
     send_control(
