@@ -500,9 +500,12 @@ Default-hidden file tools:
 - allows non-loopback listen binds such as `"0.0.0.0:8080"`
 - allows `listen_endpoint` port `0`; read the result for the actual bound port
 - requires nonzero `connect_endpoint` ports
-- reports bind conflicts as `port_in_use` (`kind = conflict`) with
-  `details.address_in_use`; other forwarding system errors include
-  `details.system_error`, `details.os_code`, and `details.endpoint`
+- reports registration-time bind conflicts as `port_in_use`
+  (`kind = conflict`) with `details.address_in_use`; other registration-time
+  system errors include `details.system_error`, `details.os_code`, and
+  `details.endpoint`
+- relay-time connect/accept/read/write failures reset the affected stream;
+  Rust records structured system-error details and C++ logs the failure context
 - reports `phase`, side health, reconnect counters, and broker-configured limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`
@@ -764,9 +767,11 @@ Focused commands:
 cargo test -p remote-exec-broker --test multi_target -- --nocapture
 cargo test -p remote-exec-broker --test mcp_cli
 cargo test -p remote-exec-broker --test mcp_transfer -- --nocapture
-cargo test -p remote-exec-broker --test mcp_forward_ports -- --nocapture
+cargo test -p remote-exec-broker --test mcp_forward_ports_cpp -- --nocapture
+cargo test -p remote-exec-broker --test mcp_forward_limits -- --nocapture
 cargo test -p remote-exec-daemon --test mux_transfer -- --nocapture
-cargo test -p remote-exec-daemon --test port_forward_rpc -- --nocapture
+cargo test -p remote-exec-daemon --test mux_forward -- --nocapture
+cargo test -p remote-exec-daemon --test mux_interop -- --nocapture
 make -C crates/remote-exec-daemon-cpp test-host-server-runtime
 make -C crates/remote-exec-daemon-cpp test-host-server-streaming
 make -C crates/remote-exec-daemon-cpp test-windows-xp-server-runtime

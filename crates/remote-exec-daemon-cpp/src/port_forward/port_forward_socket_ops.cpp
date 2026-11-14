@@ -358,21 +358,6 @@ SOCKET connect_port_forward_socket(
     return connected_socket;
 }
 
-void send_all_socket(SOCKET socket, const char* data, std::size_t size) {
-    std::size_t offset = 0;
-    while (offset < size) {
-        const int sent = send_bounded(socket, data + offset, size - offset, 0);
-        if (sent <= 0) {
-            throw PortForwardError("port_write_failed", socket_error_message("send"));
-        }
-        offset += static_cast<std::size_t>(sent);
-    }
-}
-
-void send_all_socket(SOCKET socket, const std::string& data) {
-    send_all_socket(socket, data.data(), data.size());
-}
-
 SocketAddress parse_port_forward_peer(const std::string& peer) {
     const std::vector<SocketAddress> addresses =
         resolve_endpoint(peer, "udp", false, "invalid_endpoint");

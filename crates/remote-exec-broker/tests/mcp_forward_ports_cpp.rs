@@ -3,6 +3,7 @@ mod support;
 
 use std::time::Duration;
 
+use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::public::{ForwardPortProtocol, ForwardPortsInput};
 use support::cpp_daemon::{
@@ -879,6 +880,109 @@ async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
     assert!(
         recovered,
         "fresh streams did not relay after the link recovered"
+    );
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
+    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_tcp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let mut before = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    before.write_all(b"before").await.unwrap();
+    let mut echoed = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(5), before.read_exact(&mut echoed))
+        .await
+        .expect("initial forward should relay")
+        .unwrap();
+    assert_eq!(&echoed, b"before");
+    drop(before);
+
+    fixture.stop_target_proxy(1);
+    fixture.drop_target_connections(1).await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let listed = fixture
+            .client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::List {
+                    listen_side: None,
+                    connect_side: None,
+                    forward_ids: vec![ForwardId::new(forward_id.clone())],
+                },
+            )
+            .await
+            .unwrap();
+        let entry = &listed.structured_content["forwards"][0];
+        if entry["phase"] == "reconnecting" {
+            assert_eq!(entry["listen_state"]["health"], "ready", "{entry}");
+            assert_eq!(entry["connect_state"]["health"], "reconnecting", "{entry}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "forward did not enter reconnecting: {entry}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(&listen_endpoint),
+    )
+    .await
+    .expect("listener should remain bound while the connect link is down")
+    .expect("listener should accept while the connect link is down");
+    drop(probe);
+
+    fixture.start_target_proxy(1).await;
+    wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(20)).await;
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(&listen_endpoint).await else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        };
+        if stream.write_all(b"after").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let mut echoed = [0u8; 5];
+        match tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut echoed)).await {
+            Ok(Ok(_)) if &echoed == b"after" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "forward did not recover after connect-side link loss"
     );
 
     let close = fixture.close_forward(forward_id).await;

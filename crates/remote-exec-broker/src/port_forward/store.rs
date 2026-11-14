@@ -3,11 +3,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{
     ForwardPortEntry, ForwardPortPhase, ForwardPortSideHealth, ForwardPortSideRole,
     ForwardPortSideState, ForwardPortStatus, Timestamp,
 };
+use remote_exec_proto::rpc::RpcErrorCode;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,13 @@ const RECONNECT_LIMIT_EXCEEDED: &str =
 const OPEN_LIMIT_EXCEEDED: &str = "port_forward_limit_exceeded: broker open forward limit reached";
 const SIDE_PAIR_LIMIT_EXCEEDED: &str =
     "port_forward_limit_exceeded: broker side-pair forward limit reached";
+
+fn broker_forward_limit_error(resource: &str, message: &str) -> anyhow::Error {
+    anyhow::Error::new(
+        DomainError::new(RpcErrorCode::ForwardLimitExceeded, message.to_string())
+            .with_details(serde_json::json!({ "limit": "broker", "resource": resource })),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ForwardSidePair {
@@ -138,15 +147,20 @@ impl PortForwardStore {
     ) -> anyhow::Result<Vec<OpenForwardReservation>> {
         let mut state = write_store_state(&self.state);
         let side_pair = ForwardSidePair::new(listen_side, connect_side);
-        anyhow::ensure!(
-            state.open_count() + requested_forwards <= limits.max_open_forwards_total,
-            OPEN_LIMIT_EXCEEDED
-        );
-        anyhow::ensure!(
-            state.side_pair_count(&side_pair) + requested_forwards
-                <= limits.max_forwards_per_side_pair,
-            SIDE_PAIR_LIMIT_EXCEEDED
-        );
+        if state.open_count() + requested_forwards > limits.max_open_forwards_total {
+            return Err(broker_forward_limit_error(
+                "open_forwards",
+                OPEN_LIMIT_EXCEEDED,
+            ));
+        }
+        if state.side_pair_count(&side_pair) + requested_forwards
+            > limits.max_forwards_per_side_pair
+        {
+            return Err(broker_forward_limit_error(
+                "side_pair_forwards",
+                SIDE_PAIR_LIMIT_EXCEEDED,
+            ));
+        }
 
         let mut reservations = Vec::with_capacity(requested_forwards);
         for _ in 0..requested_forwards {

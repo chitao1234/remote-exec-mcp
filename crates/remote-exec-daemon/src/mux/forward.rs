@@ -333,15 +333,26 @@ impl ForwardManager {
         }
         match protocol {
             ForwardProtocol::Tcp => {
-                if active_tcp_streams.load(Ordering::Acquire) >= self.max_active_tcp_streams {
-                    tracing::debug!(
-                        forward_id = %dial.forward_id,
-                        limit = self.max_active_tcp_streams,
-                        "TCP forward dial rejected at the daemon stream limit"
-                    );
-                    return;
+                let mut current = active_tcp_streams.load(Ordering::Acquire);
+                loop {
+                    if current >= self.max_active_tcp_streams {
+                        tracing::debug!(
+                            forward_id = %dial.forward_id,
+                            limit = self.max_active_tcp_streams,
+                            "TCP forward dial rejected at the daemon stream limit"
+                        );
+                        return;
+                    }
+                    match active_tcp_streams.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => current = observed,
+                    }
                 }
-                active_tcp_streams.fetch_add(1, Ordering::AcqRel);
                 let _active = ActiveTcpGuard(active_tcp_streams);
                 if let Err(error) =
                     relay_tcp_connect(&mut stream, &connect_endpoint, cancel, self.connect_timeout)

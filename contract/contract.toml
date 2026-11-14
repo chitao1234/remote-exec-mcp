@@ -164,21 +164,6 @@ kind = "unavailable"
 retryable = true
 
 [[error]]
-variant = "PortConnectionClosed"
-wire = "port_connection_closed"
-kind = "unavailable"
-
-[[error]]
-variant = "UnknownPortConnection"
-wire = "unknown_port_connection"
-kind = "not_found"
-
-[[error]]
-variant = "UnknownPortBind"
-wire = "unknown_port_bind"
-kind = "not_found"
-
-[[error]]
 variant = "SandboxDenied"
 wire = "sandbox_denied"
 kind = "permission_denied"

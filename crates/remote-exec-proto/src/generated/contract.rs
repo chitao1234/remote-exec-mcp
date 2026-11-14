@@ -415,24 +415,6 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: true,
     },
     ErrorSpec {
-        variant: "PortConnectionClosed",
-        wire: "port_connection_closed",
-        kind: ErrorKind::Unavailable,
-        retryable: false,
-    },
-    ErrorSpec {
-        variant: "UnknownPortConnection",
-        wire: "unknown_port_connection",
-        kind: ErrorKind::NotFound,
-        retryable: false,
-    },
-    ErrorSpec {
-        variant: "UnknownPortBind",
-        wire: "unknown_port_bind",
-        kind: ErrorKind::NotFound,
-        retryable: false,
-    },
-    ErrorSpec {
         variant: "SandboxDenied",
         wire: "sandbox_denied",
         kind: ErrorKind::PermissionDenied,

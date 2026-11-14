@@ -127,24 +127,6 @@
       "wire": "port_write_failed"
     },
     {
-      "kind": "unavailable",
-      "retryable": false,
-      "variant": "PortConnectionClosed",
-      "wire": "port_connection_closed"
-    },
-    {
-      "kind": "not_found",
-      "retryable": false,
-      "variant": "UnknownPortConnection",
-      "wire": "unknown_port_connection"
-    },
-    {
-      "kind": "not_found",
-      "retryable": false,
-      "variant": "UnknownPortBind",
-      "wire": "unknown_port_bind"
-    },
-    {
       "kind": "permission_denied",
       "retryable": false,
       "variant": "SandboxDenied",

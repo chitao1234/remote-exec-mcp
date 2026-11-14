@@ -28,14 +28,13 @@ class EventLoop;
 class MuxForwardRegistry {
 public:
     struct Retained {
-        Retained() : protocol(), connect_endpoint(), bound_endpoint(), timer(0U), broker_id() {}
+        Retained() : protocol(), connect_endpoint(), bound_endpoint(), broker_id() {}
 
         std::string protocol;
         std::string connect_endpoint;
         std::string bound_endpoint;
         UniqueSocket socket;
         UniqueSocket udp_socket;
-        std::uint64_t timer;
         std::string broker_id;
     };
 
@@ -84,6 +83,7 @@ private:
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;
     std::map<Key, Entry> entries_;
+    std::uint64_t next_generation_;
 };
 
 class MuxForwardManager {
@@ -92,7 +92,6 @@ public:
         Options();
 
         const PortForwardLimitConfig* limits;
-        std::shared_ptr<MuxOwnership> ownership;
         EventLoop* loop;
         BlockingPool* pool;
         std::function<bool(std::uint32_t*)> open_stream;

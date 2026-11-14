@@ -34,7 +34,7 @@ impl BrokerFixture {
         result
     }
 
-    async fn raw_call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
+    pub async fn raw_call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
         let name = mcp_tool_name(name);
         let result = self
             .client

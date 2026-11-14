@@ -474,6 +474,30 @@ impl CppMuxPairBrokerFixture {
         }
     }
 
+    /// Drop one target's proxied broker-daemon connections.
+    pub async fn drop_target_connections(&self, index: usize) {
+        self.proxies[index].drop_connections().await;
+    }
+
+    /// Stop one target's proxy listener while leaving its daemon alive.
+    pub fn stop_target_proxy(&mut self, index: usize) {
+        self.proxies[index].stop();
+    }
+
+    /// Restart one target's proxy listener on the same address.
+    pub async fn start_target_proxy(&mut self, index: usize) {
+        let listen_addr = self.proxies[index].listen_addr;
+        let daemon_addr = *self.proxies[index].daemon_addr.lock().await;
+        self.proxies[index] = TunnelDropProxy::spawn_on(
+            listen_addr,
+            daemon_addr,
+            TunnelDropProxyOptions {
+                panic_context: "C++ mux pair tunnel-drop proxy",
+            },
+        )
+        .await;
+    }
+
     pub async fn open_forward(
         &self,
         listen_side: &str,

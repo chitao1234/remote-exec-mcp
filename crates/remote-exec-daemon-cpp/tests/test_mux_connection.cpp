@@ -1887,9 +1887,12 @@ int run_mux_client(
         MessageKind::ExecAttach,
         remote_exec::wire::encode(attach_request).dump()
     );
+    std::deque<Event> attach_pending;
     std::string attached_output;
     for (;;) {
-        TEST_ASSERT(read_one(client, fd, attach_stream, &kind, &body));
+        TEST_ASSERT(
+            read_envelope_pending(client, fd, &attach_pending, attach_stream, &kind, &body, 3000UL)
+        );
         if (kind == MessageKind::ReplayInfo) {
             continue;
         }
@@ -1968,6 +1971,21 @@ static void test_ownership_quotas() {
     TEST_ASSERT(registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
     TEST_ASSERT(taken.socket.valid());
     TEST_ASSERT(!registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
+
+    TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
+    int remove_sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, remove_sockets) == 0);
+    MuxForwardRegistry::Retained to_remove;
+    to_remove.protocol = "tcp";
+    to_remove.connect_endpoint = "127.0.0.1:9";
+    to_remove.bound_endpoint = "127.0.0.1:40001";
+    to_remove.broker_id = "broker-a";
+    to_remove.socket.reset(remove_sockets[0]);
+    registry->retain("broker-a", "fwd-remove", true, std::move(to_remove));
+    registry->remove("broker-a", "fwd-remove", true);
+    TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
+    ::close(remove_sockets[1]);
+
     registry->shutdown();
     ::close(sockets[1]);
 }

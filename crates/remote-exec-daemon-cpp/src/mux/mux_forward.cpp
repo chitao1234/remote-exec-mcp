@@ -66,7 +66,8 @@ MuxForwardRegistry::MuxForwardRegistry(
     EventLoop* loop,
     std::uint64_t grace_ms
 )
-    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms), self_(), mutex_(), entries_() {
+    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms), self_(), mutex_(), entries_(),
+      next_generation_(1U) {
 }
 
 MuxForwardRegistry::~MuxForwardRegistry() {
@@ -120,17 +121,15 @@ void MuxForwardRegistry::retain(
 ) {
     BasicLockGuard lock(mutex_);
     const Key key(broker_id, forward_id, is_connect);
-    std::uint64_t existing_generation = 0U;
     const std::map<Key, Entry>::iterator existing = entries_.find(key);
     if (existing != entries_.end()) {
-        existing_generation = existing->second.generation;
         if (loop_ != nullptr && existing->second.timer != 0U) {
             loop_->cancel_timer(existing->second.timer);
         }
         close_entry(existing->second);
         entries_.erase(existing);
     }
-    const std::uint64_t generation = existing_generation + 1U;
+    const std::uint64_t generation = next_generation_++;
     Entry entry;
     entry.retained = std::move(value);
     entry.timer = 0U;
@@ -409,8 +408,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
 };
 
 MuxForwardManager::Options::Options()
-    : limits(nullptr), ownership(), loop(nullptr), pool(nullptr), open_stream(), send(), reset(),
-      queued_bytes(), mark_raw(), forget_raw() {
+    : limits(nullptr), loop(nullptr), pool(nullptr), open_stream(), send(), reset(), queued_bytes(),
+      mark_raw(), forget_raw() {
 }
 
 MuxForwardManager::Impl::Impl(const Options& value)
@@ -921,6 +920,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
         return false;
     }
 
+    entry->bound_endpoint = bound;
     if (bound_endpoint != nullptr) {
         *bound_endpoint = bound;
     }
@@ -933,6 +933,9 @@ void MuxForwardManager::Impl::remove_forward(const std::string& forward_id) {
         std::make_pair(forward_id, true),
     };
     for (std::size_t i = 0; i < 2; ++i) {
+        if (registry) {
+            registry->remove(broker_id, forward_id, keys[i].second);
+        }
         std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::iterator it =
             forwards_.find(keys[i]);
         if (it == forwards_.end()) {

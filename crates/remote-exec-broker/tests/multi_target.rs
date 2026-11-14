@@ -563,7 +563,7 @@ async fn mux_cluster_forwards_tcp_on_the_same_daemon() {
         .broker
         .open_tcp_forward(
             DEFAULT_TEST_TARGET,
-            DEFAULT_TEST_TARGET,
+            "builder-b",
             "127.0.0.1:0",
             &echo_addr.to_string(),
         )
@@ -1206,6 +1206,92 @@ async fn mux_forward_recovers_after_transport_loss_with_an_active_stream() {
             "mux forward did not recover after transport loss at {listen_endpoint}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn connect_side_link_loss_keeps_the_listen_listener() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let echo_addr = support::spawn_tcp_echo().await;
+    let open = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let forward_id = open.forward_id();
+    let listen_endpoint = open.listen_endpoint();
+
+    let mut before = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    before.write_all(b"before").await.unwrap();
+    let mut buffer = [0u8; 6];
+    before.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"before");
+    drop(before);
+
+    cluster.daemon_b.stop_proxy();
+    cluster.daemon_b.drop_connections().await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let listed = cluster
+            .broker
+            .call_tool(
+                "forward_ports",
+                serde_json::json!({
+                    "action": "list",
+                    "forward_ids": [forward_id]
+                }),
+            )
+            .await;
+        let entry = &listed.structured_content["forwards"][0];
+        if entry["phase"] == "reconnecting" {
+            assert_eq!(entry["listen_state"]["health"], "ready", "{entry}");
+            assert_eq!(entry["connect_state"]["health"], "reconnecting", "{entry}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "forward did not enter reconnecting: {entry}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(&listen_endpoint),
+    )
+    .await
+    .expect("listener should remain bound while the connect link is down")
+    .expect("listener should accept while the connect link is down");
+    drop(probe);
+
+    cluster.daemon_b.start_proxy().await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let attempt = async {
+            let mut socket = tokio::net::TcpStream::connect(&listen_endpoint).await?;
+            socket.write_all(b"after").await?;
+            let mut buffer = [0u8; 5];
+            socket.read_exact(&mut buffer).await?;
+            Ok::<_, std::io::Error>(buffer)
+        }
+        .await;
+        if let Ok(buffer) = attempt {
+            assert_eq!(&buffer, b"after");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "forward did not recover after connect-side link loss"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

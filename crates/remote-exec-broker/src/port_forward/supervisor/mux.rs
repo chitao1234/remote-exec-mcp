@@ -4,14 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remote_exec_mux::write_json;
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::port_forward::{
-    ForwardId, ensure_nonzero_connect_endpoint, normalize_endpoint,
+    ForwardId, PortForwardProtoError, ensure_nonzero_connect_endpoint, normalize_endpoint,
 };
 use remote_exec_proto::public::{
     ForwardPortLimitSummary, ForwardPortProtocol as PublicForwardPortProtocol, ForwardPortSideRole,
     ForwardPortSpec,
 };
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
@@ -34,6 +36,13 @@ struct MuxForwardRegistration {
     max_streams: u32,
 }
 
+fn invalid_endpoint_error(error: PortForwardProtoError) -> anyhow::Error {
+    anyhow::Error::new(DomainError::new(
+        RpcErrorCode::InvalidEndpoint,
+        error.to_string(),
+    ))
+}
+
 pub(super) async fn open_mux_forward(
     reservation: OpenForwardReservation,
     limits: ForwardPortLimitSummary,
@@ -48,8 +57,10 @@ pub(super) async fn open_mux_forward(
     let Some(connect_link) = connect_side.daemon_link() else {
         return Ok(None);
     };
-    let mut listen_endpoint = normalize_endpoint(&spec.listen_endpoint)?;
-    let connect_endpoint = ensure_nonzero_connect_endpoint(&spec.connect_endpoint)?;
+    let mut listen_endpoint =
+        normalize_endpoint(&spec.listen_endpoint).map_err(invalid_endpoint_error)?;
+    let connect_endpoint =
+        ensure_nonzero_connect_endpoint(&spec.connect_endpoint).map_err(invalid_endpoint_error)?;
     let forward_id = reservation.forward_id().clone();
     let protocol = spec.protocol;
     let wire_protocol = match protocol {
@@ -141,7 +152,6 @@ async fn run_mux_forward(
     max_reconnecting: usize,
 ) {
     let forward_id = registration.forward_id.as_str().to_string();
-    let mut first = true;
     loop {
         let Some(listen_link) = wait_for_link(&listen_side, &cancel).await else {
             break;
@@ -153,32 +163,33 @@ async fn run_mux_forward(
         listen_link
             .add_forward_route(forward_id.clone(), inbound_tx.clone())
             .await;
-        if !first {
-            match register_pair(&listen_link, &connect_link, &registration).await {
-                Ok(()) => {
-                    store
-                        .mark_ready(forward_id.as_str(), ForwardPortSideRole::Listen)
-                        .await;
-                    store
-                        .mark_ready(forward_id.as_str(), ForwardPortSideRole::Connect)
-                        .await;
-                    tracing::info!(forward_id = %forward_id, "mux forward re-registered");
+        // Re-register both sides on every link generation. Re-registration is
+        // idempotent for an unchanged registration, so a healthy listener is
+        // not rebound, while a lost side is restored on its new link.
+        if let Err(error) = register_pair(&listen_link, &connect_link, &registration).await {
+            tracing::debug!(
+                forward_id = %forward_id,
+                %error,
+                "mux forward re-registration failed; retrying"
+            );
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    listen_link.remove_forward_route(forward_id.as_str()).await;
+                    let _ = listen_link.remove_forward(forward_id.as_str()).await;
+                    let _ = connect_link.remove_forward(forward_id.as_str()).await;
+                    break;
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        forward_id = %forward_id,
-                        %error,
-                        "mux forward re-registration failed; retrying"
-                    );
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(RECONNECT_RETRY) => {}
-                    }
-                    continue;
-                }
+                _ = tokio::time::sleep(RECONNECT_RETRY) => {}
             }
+            continue;
         }
-        first = false;
+        store
+            .mark_ready(forward_id.as_str(), ForwardPortSideRole::Listen)
+            .await;
+        store
+            .mark_ready(forward_id.as_str(), ForwardPortSideRole::Connect)
+            .await;
+
         let ended = run_relay(
             listen_link.clone(),
             connect_link.clone(),
@@ -191,26 +202,120 @@ async fn run_mux_forward(
         )
         .await;
 
-        listen_link.remove_forward_route(forward_id.as_str()).await;
-        let _ = listen_link.remove_forward(forward_id.as_str()).await;
-        let _ = connect_link.remove_forward(forward_id.as_str()).await;
-
         if cancel.is_cancelled() || ended == RelayEnd::Cancelled {
+            listen_link.remove_forward_route(forward_id.as_str()).await;
+            let _ = listen_link.remove_forward(forward_id.as_str()).await;
+            let _ = connect_link.remove_forward(forward_id.as_str()).await;
             break;
         }
-        if let Err(error) = store
-            .mark_reconnecting(
-                forward_id.as_str(),
-                ForwardPortSideRole::Listen,
-                "mux link lost".to_string(),
-                max_reconnecting,
-            )
-            .await
-        {
-            tracing::debug!(forward_id = %forward_id, %error, "mux forward reconnect budget");
+
+        let listen_lost = listen_link.is_closed();
+        let connect_lost = connect_link.is_closed();
+        if listen_lost {
+            listen_link.remove_forward_route(forward_id.as_str()).await;
+        }
+        if listen_lost {
+            if let Err(error) = store
+                .mark_reconnecting(
+                    forward_id.as_str(),
+                    ForwardPortSideRole::Listen,
+                    "listen link lost".to_string(),
+                    max_reconnecting,
+                )
+                .await
+            {
+                fail_reconnect(
+                    &store,
+                    &forward_id,
+                    &listen_link,
+                    &connect_link,
+                    error,
+                    listen_lost,
+                    connect_lost,
+                )
+                .await;
+                break;
+            }
+        }
+        if connect_lost {
+            if let Err(error) = store
+                .mark_reconnecting(
+                    forward_id.as_str(),
+                    ForwardPortSideRole::Connect,
+                    "connect link lost".to_string(),
+                    max_reconnecting,
+                )
+                .await
+            {
+                fail_reconnect(
+                    &store,
+                    &forward_id,
+                    &listen_link,
+                    &connect_link,
+                    error,
+                    listen_lost,
+                    connect_lost,
+                )
+                .await;
+                break;
+            }
+        }
+        if !listen_lost && !connect_lost {
+            // The relay ended without a closed link. Reconcile both sides on
+            // the next pass rather than leaving the forward looking ready.
+            let mut budget_error = None;
+            for role in [ForwardPortSideRole::Listen, ForwardPortSideRole::Connect] {
+                if let Err(error) = store
+                    .mark_reconnecting(
+                        forward_id.as_str(),
+                        role,
+                        "mux relay ended".to_string(),
+                        max_reconnecting,
+                    )
+                    .await
+                {
+                    budget_error = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = budget_error {
+                fail_reconnect(
+                    &store,
+                    &forward_id,
+                    &listen_link,
+                    &connect_link,
+                    error,
+                    listen_lost,
+                    connect_lost,
+                )
+                .await;
+                break;
+            }
         }
         tracing::info!(forward_id = %forward_id, "mux forward waiting for a new link");
     }
+}
+
+#[allow(clippy::too_many_arguments, reason = "reconnect cleanup is explicit")]
+async fn fail_reconnect(
+    store: &PortForwardStore,
+    forward_id: &str,
+    listen_link: &Arc<crate::daemon_link::DaemonLink>,
+    connect_link: &Arc<crate::daemon_link::DaemonLink>,
+    error: anyhow::Error,
+    listen_lost: bool,
+    connect_lost: bool,
+) {
+    if !listen_lost {
+        let _ = listen_link.remove_forward(forward_id).await;
+    }
+    if !connect_lost {
+        let _ = connect_link.remove_forward(forward_id).await;
+    }
+    listen_link.remove_forward_route(forward_id).await;
+    store
+        .mark_failed(forward_id, format!("reconnect failed: {error}"))
+        .await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

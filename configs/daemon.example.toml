@@ -111,7 +111,7 @@ allow_login_shell = true
 #min_ms = 250
 
 # Optional daemon-side forwarding limits.
-# Daemons enforce all values below daemon-wide. C++ builds expose equivalent flat
+# Daemons enforce the limits below when an operation would cross them. C++ builds expose equivalent flat
 # INI keys in crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini.
 #[port_forward_limits]
 #max_udp_binds = 64

@@ -129,7 +129,7 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `crates/remote-exec-broker/src/client.rs`: CLI/client-side tool invocation.
 - `crates/remote-exec-broker/src/tools/`: MCP tool handlers.
 - `crates/remote-exec-broker/src/port_forward/`: broker-owned forward store,
-  supervision, TCP/UDP bridges, reconnect state, and limits.
+  mux supervision, reconnect state, and limits.
 - `crates/remote-exec-broker/tests/`: MCP/broker, CLI, transfer, TLS, plain
   transport, port-forward, and multi-target coverage.
 - `crates/remote-exec-host/src/`: shared host runtime.
@@ -137,8 +137,6 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `crates/remote-exec-host/src/transfer/`: streamed transfer source/destination
   logic, root planning, and the yamux transfer protocol.
 - `crates/remote-exec-host/src/file.rs`: host-local hidden file tool logic.
-- `crates/remote-exec-host/src/port_forward/`: daemon-side v4 tunnel session
-  and TCP/UDP endpoint runtime.
 - `crates/remote-exec-daemon/src/`: Rust daemon config, TLS, mux serving, and
   RPC handler glue around `remote-exec-host`.
 - `crates/remote-exec-daemon/tests/`: Rust daemon RPC coverage.
@@ -147,7 +145,8 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `crates/remote-exec-proto/src/public.rs`: MCP tool arguments and results.
 - `crates/remote-exec-proto/src/rpc.rs` and `src/rpc/`: broker-daemon RPC
   request/response and typed error contracts.
-- `crates/remote-exec-proto/src/port_forward.rs`: v4 frame and endpoint helpers.
+- `crates/remote-exec-proto/src/port_forward.rs`: forward endpoint normalization
+  and protocol helpers.
 - `crates/remote-exec-proto/src/path.rs`: cross-platform path policy helpers.
 - `crates/remote-exec-proto/src/sandbox.rs`: shared allow/deny sandbox helpers.
 - `crates/remote-exec-admin/src/`: certificate/bootstrap CLI.
@@ -186,9 +185,8 @@ C++11, and Windows-compatibility C++11 split actually needs them.
     when `[local]` is omitted.
   - Broker `host_sandbox` applies to broker-host filesystem access, not to
     `remote_forward_ports` network access.
-- Preserve v4 port forwarding. The live daemon-private tunnel protocol uses
-  `X-Remote-Exec-Port-Tunnel-Version: 4`. Legacy versions can remain reserved
-  but unsupported.
+- Use yamux forwarding. The legacy v4 port tunnel is removed; do not
+  reintroduce it.
 - Treat `remote_forward_ports` `phase` as the precise live state. Legacy
   `status = "open"` can coexist with `phase = "reconnecting"`.
 - Forwarding reconnect preserves the forward and future listen-side traffic when
@@ -302,14 +300,15 @@ Focused Rust commands:
 - `cargo test -p remote-exec-daemon --test patch_rpc`
 - `cargo test -p remote-exec-daemon --test image_rpc`
 - `cargo test -p remote-exec-daemon --test mux_transfer`
-- `cargo test -p remote-exec-daemon --test port_forward_rpc`
+- `cargo test -p remote-exec-daemon --test mux_forward`
+- `cargo test -p remote-exec-daemon --test mux_interop`
 - `cargo test -p remote-exec-daemon --test health`
 - `cargo test -p remote-exec-broker --test mcp_exec`
 - `cargo test -p remote-exec-broker --test mcp_assets`
 - `cargo test -p remote-exec-broker --test mcp_transfer`
 - `cargo test -p remote-exec-broker --test mcp_rust_daemon_transfer`
 - `cargo test -p remote-exec-broker --test mcp_cpp_daemon_transfer`
-- `cargo test -p remote-exec-broker --test mcp_forward_ports`
+- `cargo test -p remote-exec-broker --test mcp_forward_limits`
 - `cargo test -p remote-exec-broker --test mcp_forward_ports_cpp`
 - `cargo test -p remote-exec-broker --test mcp_cli`
 - `cargo test -p remote-exec-broker --test mcp_http`
