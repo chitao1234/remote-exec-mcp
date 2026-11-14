@@ -488,14 +488,22 @@ impl CppMuxPairBrokerFixture {
     pub async fn start_target_proxy(&mut self, index: usize) {
         let listen_addr = self.proxies[index].listen_addr;
         let daemon_addr = *self.proxies[index].daemon_addr.lock().await;
-        self.proxies[index] = TunnelDropProxy::spawn_on(
-            listen_addr,
-            daemon_addr,
-            TunnelDropProxyOptions {
-                panic_context: "C++ mux pair tunnel-drop proxy",
-            },
-        )
-        .await;
+        for _ in 0..100 {
+            if let Ok(proxy) = TunnelDropProxy::try_spawn_on(
+                listen_addr,
+                daemon_addr,
+                TunnelDropProxyOptions {
+                    panic_context: "C++ mux pair tunnel-drop proxy",
+                },
+            )
+            .await
+            {
+                self.proxies[index] = proxy;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("could not restart C++ tunnel-drop proxy");
     }
 
     pub async fn open_forward(

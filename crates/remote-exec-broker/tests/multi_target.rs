@@ -1344,7 +1344,7 @@ async fn connect_side_link_loss_recovers_udp_forward() {
 
 #[tokio::test]
 async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link() {
-    let cluster = support::spawn_mux_cluster().await;
+    let mut cluster = support::spawn_mux_cluster().await;
     let echo_b = support::spawn_tcp_echo().await;
     let echo_a = support::spawn_tcp_echo().await;
 
@@ -1378,7 +1378,9 @@ async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link()
     assert_eq!(&buffer, b"before");
     drop(socket);
 
+    cluster.daemon_b.stop_proxy();
     cluster.daemon_b.drop_connections().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let mut flooded = Vec::new();
     for _ in 0..80 {
@@ -1398,6 +1400,8 @@ async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link()
         .unwrap();
     assert_eq!(&buffer, b"after");
     drop(flooded);
+
+    cluster.daemon_b.start_proxy().await;
 }
 
 #[tokio::test]

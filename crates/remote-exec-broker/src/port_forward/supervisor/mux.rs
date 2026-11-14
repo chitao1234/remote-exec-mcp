@@ -152,6 +152,36 @@ async fn run_mux_forward(
     max_reconnecting: usize,
 ) {
     let forward_id = registration.forward_id.as_str().to_string();
+    if !wait_for_forward_entry(&store, &forward_id, &cancel).await {
+        cleanup_forward(&forward_id, &listen_side, &connect_side).await;
+        return;
+    }
+    for (side, role, detail) in [
+        (
+            &listen_side,
+            ForwardPortSideRole::Listen,
+            "listen link unavailable",
+        ),
+        (
+            &connect_side,
+            ForwardPortSideRole::Connect,
+            "connect link unavailable",
+        ),
+    ] {
+        if side.daemon_link().is_none_or(|link| link.is_closed()) {
+            if let Err(error) = store
+                .mark_reconnecting(
+                    forward_id.as_str(),
+                    role,
+                    detail.to_string(),
+                    max_reconnecting,
+                )
+                .await
+            {
+                tracing::debug!(forward_id = %forward_id, %error, "mux forward reconnect budget");
+            }
+        }
+    }
     loop {
         let Some(listen_link) = wait_for_link(&listen_side, &cancel, &mut inbound).await else {
             cleanup_forward(&forward_id, &listen_side, &connect_side).await;
@@ -378,6 +408,23 @@ async fn wait_for_link(
     }
 }
 
+async fn wait_for_forward_entry(
+    store: &PortForwardStore,
+    forward_id: &str,
+    cancel: &CancellationToken,
+) -> bool {
+    for _ in 0..200 {
+        if store.exists(forward_id).await {
+            return true;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+    }
+    false
+}
+
 async fn cleanup_forward(forward_id: &str, listen_side: &SideHandle, connect_side: &SideHandle) {
     if let Some(link) = listen_side.daemon_link().filter(|link| !link.is_closed()) {
         link.remove_forward_route(forward_id).await;
@@ -516,49 +563,52 @@ async fn run_relay(
             let Some(inbound) = inbound else {
                 return RelayEnd::LinkLost;
             };
-            match connect_link.open_stream().await {
-                Ok(mut dialed) => {
-                    if write_json(
-                        &mut dialed,
-                        MessageKind::ForwardDial,
-                        &ForwardDial {
-                            forward_id: inbound.accept.forward_id.clone(),
-                            stream_seq: 0,
-                            peer: String::new(),
-                        },
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        let mut stream = inbound.stream;
-                        tokio::select! {
-                            _ = cancel.cancelled() => return RelayEnd::Cancelled,
-                            changed = link_state.changed() => {
-                                if changed.is_err()
-                                    || matches!(&*link_state.borrow(), remote_exec_mux::MuxState::Closed(_))
-                                {
-                                    return RelayEnd::LinkLost;
-                                }
-                            }
-                            changed = connect_state.changed() => {
-                                if changed.is_err()
-                                    || matches!(&*connect_state.borrow(), remote_exec_mux::MuxState::Closed(_))
-                                {
-                                    return RelayEnd::LinkLost;
-                                }
-                            }
-                            result = tokio::io::copy_bidirectional(&mut stream, &mut dialed) => {
-                                if let Err(error) = result {
-                                    tracing::debug!(%error, "mux UDP forward ended");
-                                }
-                            }
-                        }
-                    }
-                }
+            let mut dialed = match connect_link.open_stream().await {
+                Ok(stream) => stream,
                 Err(error) => {
                     tracing::debug!(%error, "mux UDP forward dial stream open failed");
+                    return RelayEnd::LinkLost;
                 }
+            };
+            if let Err(error) = write_json(
+                &mut dialed,
+                MessageKind::ForwardDial,
+                &ForwardDial {
+                    forward_id: inbound.accept.forward_id.clone(),
+                    stream_seq: 0,
+                    peer: String::new(),
+                },
+            )
+            .await
+            {
+                tracing::debug!(%error, "mux UDP forward dial preface failed");
+                return RelayEnd::LinkLost;
             }
+            let mut stream = inbound.stream;
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return RelayEnd::Cancelled,
+                changed = link_state.changed() => {
+                    if changed.is_err()
+                        || matches!(&*link_state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                    {
+                        return RelayEnd::LinkLost;
+                    }
+                    continue;
+                }
+                changed = connect_state.changed() => {
+                    if changed.is_err()
+                        || matches!(&*connect_state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                    {
+                        return RelayEnd::LinkLost;
+                    }
+                    continue;
+                }
+                result = tokio::io::copy_bidirectional(&mut stream, &mut dialed) => result,
+            };
+            if let Err(error) = result {
+                tracing::debug!(%error, "mux UDP forward ended");
+            }
+            return RelayEnd::LinkLost;
         },
     }
 }

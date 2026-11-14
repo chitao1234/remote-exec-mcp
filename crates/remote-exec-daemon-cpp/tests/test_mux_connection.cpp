@@ -52,6 +52,12 @@ using remote_exec::mux::Event;
 using remote_exec::mux::EventType;
 using remote_exec::mux::Mode;
 
+thread_local std::deque<Event> pending_events;
+
+void reset_pending_events() {
+    pending_events.clear();
+}
+
 std::vector<std::uint8_t> string_bytes(const std::string& value) {
     return std::vector<std::uint8_t>(value.begin(), value.end());
 }
@@ -91,12 +97,20 @@ bool wait_event(
 ) {
     const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
     for (;;) {
-        std::vector<Event> events = client.take_events();
-        for (std::size_t i = 0; i < events.size(); ++i) {
-            if (events[i].type == type && events[i].stream_id == stream_id) {
-                *result = events[i];
+        for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();
+             ++it) {
+            if (it->type == type && it->stream_id == stream_id) {
+                *result = *it;
+                pending_events.erase(it);
                 return true;
             }
+        }
+        std::vector<Event> events = client.take_events();
+        if (!events.empty()) {
+            for (std::size_t index = 0U; index < events.size(); ++index) {
+                pending_events.push_back(events[index]);
+            }
+            continue;
         }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {
@@ -191,6 +205,7 @@ void test_handshake_control_and_target_info() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
 
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
@@ -368,6 +383,15 @@ bool read_buffered(
     std::vector<std::uint8_t>* body
 ) {
     for (;;) {
+        for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
+            if (it->type == EventType::StreamData && it->stream_id == stream_id) {
+                (void)client.consume_stream(stream_id, it->data.size());
+                pending->insert(pending->end(), it->data.begin(), it->data.end());
+                it = pending_events.erase(it);
+            } else {
+                ++it;
+            }
+        }
         std::size_t consumed = 0U;
         const remote_exec::mux::EnvelopeStatus status =
             remote_exec::mux::decode_envelope_status(*pending, kind, body, &consumed);
@@ -398,6 +422,8 @@ bool read_buffered(
             if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
                 (void)client.consume_stream(stream_id, events[i].data.size());
                 pending->insert(pending->end(), events[i].data.begin(), events[i].data.end());
+            } else {
+                pending_events.push_back(events[i]);
             }
         }
     }
@@ -471,6 +497,7 @@ void test_transcript_sink_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
@@ -627,6 +654,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
@@ -792,6 +820,7 @@ void test_transfer_roundtrip_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
@@ -1008,6 +1037,7 @@ void test_exec_rpc_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
@@ -1757,6 +1787,7 @@ int run_mux_client(
 ) {
     const int fd = connect_mux_client(endpoint);
     Connection client(Mode::Client);
+    reset_pending_events();
 
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
@@ -2153,6 +2184,7 @@ void test_forward_quota_details_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
@@ -2248,6 +2280,7 @@ void test_transcript_quota_details_over_mux() {
     const int client_fd = fds[1];
 
     Connection client(Mode::Client);
+    reset_pending_events();
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);

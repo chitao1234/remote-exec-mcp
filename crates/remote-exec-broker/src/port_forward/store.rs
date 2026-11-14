@@ -247,6 +247,12 @@ impl PortForwardStore {
         state.lifecycle_entries.remove(forward_id);
     }
 
+    pub async fn exists(&self, forward_id: &str) -> bool {
+        read_store_state(&self.state)
+            .public_entries
+            .contains_key(forward_id)
+    }
+
     pub async fn list(&self, filter: &PortForwardFilter) -> Vec<ForwardPortEntry> {
         let mut entries = self
             .state_read()

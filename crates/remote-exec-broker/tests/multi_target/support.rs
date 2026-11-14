@@ -439,14 +439,22 @@ impl DaemonFixture {
 
     #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn start_proxy(&mut self) {
-        self.proxy = TunnelDropProxy::spawn_on(
-            self.addr,
-            self.backend_addr,
-            shared::tunnel_drop_proxy::TunnelDropProxyOptions {
-                panic_context: "multi-target tunnel-drop proxy",
-            },
-        )
-        .await;
+        for _ in 0..100 {
+            if let Ok(proxy) = TunnelDropProxy::try_spawn_on(
+                self.addr,
+                self.backend_addr,
+                shared::tunnel_drop_proxy::TunnelDropProxyOptions {
+                    panic_context: "multi-target tunnel-drop proxy",
+                },
+            )
+            .await
+            {
+                self.proxy = proxy;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("could not restart tunnel drop proxy");
     }
 
     pub async fn drop_connections(&self) {

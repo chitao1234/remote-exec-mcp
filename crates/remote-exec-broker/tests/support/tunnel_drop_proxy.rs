@@ -39,8 +39,18 @@ impl TunnelDropProxy {
         daemon_addr: std::net::SocketAddr,
         options: TunnelDropProxyOptions,
     ) -> Self {
-        let listener = bind_reusable(listen_addr);
-        let listen_addr = listener.local_addr().expect("read tunnel drop proxy addr");
+        Self::try_spawn_on(listen_addr, daemon_addr, options)
+            .await
+            .expect("bind tunnel drop proxy")
+    }
+
+    pub async fn try_spawn_on(
+        listen_addr: std::net::SocketAddr,
+        daemon_addr: std::net::SocketAddr,
+        options: TunnelDropProxyOptions,
+    ) -> std::io::Result<Self> {
+        let listener = bind_reusable_result(listen_addr)?;
+        let listen_addr = listener.local_addr()?;
         let daemon_addr = Arc::new(Mutex::new(daemon_addr));
         let active_connections = Arc::new(Mutex::new(Vec::new()));
         let background_tasks = Arc::new(Mutex::new(Vec::new()));
@@ -79,14 +89,14 @@ impl TunnelDropProxy {
             }
         });
 
-        Self {
+        Ok(Self {
             listen_addr,
             daemon_addr,
             active_connections,
             background_tasks,
             shutdown: Some(shutdown_tx),
             handle: Some(handle),
-        }
+        })
     }
 
     pub async fn set_daemon_addr(&self, addr: std::net::SocketAddr) {
@@ -147,15 +157,14 @@ pub async fn assert_no_background_task_panics(
     }
 }
 
-fn bind_reusable(addr: std::net::SocketAddr) -> TcpListener {
+fn bind_reusable_result(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     let socket = match addr {
-        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
-        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
-    }
-    .expect("create proxy socket");
-    socket.set_reuseaddr(true).expect("set proxy reuseaddr");
-    socket.bind(addr).expect("bind tunnel drop proxy");
-    socket.listen(1024).expect("listen on tunnel drop proxy")
+        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 async fn proxy_connection(

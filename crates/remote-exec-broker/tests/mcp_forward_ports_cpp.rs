@@ -1046,7 +1046,7 @@ async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
 
 #[tokio::test]
 async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
         return;
     };
     let echo_a = spawn_tcp_echo().await;
@@ -1090,7 +1090,9 @@ async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
     assert_eq!(&buffer, b"before");
     drop(socket);
 
+    fixture.stop_target_proxy(1);
     fixture.drop_target_connections(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let mut flooded = Vec::new();
     for _ in 0..80 {
@@ -1110,6 +1112,8 @@ async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
         .unwrap();
     assert_eq!(&buffer, b"after");
     drop(flooded);
+
+    fixture.start_target_proxy(1).await;
 }
 
 #[tokio::test]
