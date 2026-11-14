@@ -23,6 +23,7 @@ class BlockingPool;
 class EventLoop;
 class ExecService;
 class MuxForwardManager;
+class MuxForwardRegistry;
 class MuxRpc;
 
 // One listener-side yamux session. The first inbound stream carries the
@@ -43,6 +44,7 @@ public:
         const MuxRpc* mux_rpc;
         ExecService* exec;
         std::shared_ptr<MuxOwnership> ownership;
+        std::shared_ptr<MuxForwardRegistry> forward_registry;
         std::vector<std::string> allowed_brokers;
         std::function<std::string()> authenticated_broker_id;
         std::shared_ptr<TranscriptStore> transcript_store;

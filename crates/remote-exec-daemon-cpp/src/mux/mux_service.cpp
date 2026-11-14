@@ -11,6 +11,7 @@
 
 #include "core/stream.h"
 #include "mux/mux_connection.h"
+#include "mux/mux_forward.h"
 
 MuxService::MuxService(
     const DaemonConfig& config,
@@ -27,11 +28,16 @@ MuxService::MuxService(
                               config.max_forward_streams_per_broker,
                               static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
                           )),
-      loops_(loops), mutex_(), on_listener_closed_(on_listener_closed), active_(),
-      listener_connections_(), reverse_closed_(), current_() {
+      forward_registry_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
+      active_(), listener_connections_(), reverse_closed_(), current_() {
+    forward_registry_.reset(
+        new MuxForwardRegistry(ownership_, loops_.empty() ? nullptr : loops_[0], 10000U)
+    );
+    forward_registry_->set_self(std::weak_ptr<MuxForwardRegistry>(forward_registry_));
     session_options_.config = &config;
     session_options_.metadata = &metadata;
     session_options_.ownership = ownership_;
+    session_options_.forward_registry = forward_registry_;
     session_options_.allowed_brokers = config.allowed_brokers;
     session_options_.mux_rpc = mux_rpc;
     session_options_.exec = exec;
@@ -124,6 +130,9 @@ void MuxService::close_all() {
     }
     for (std::size_t i = 0; i < connections.size(); ++i) {
         connections[i]->close();
+    }
+    if (forward_registry_) {
+        forward_registry_->shutdown();
     }
 }
 

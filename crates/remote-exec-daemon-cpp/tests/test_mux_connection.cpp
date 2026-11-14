@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include "exec/transcript_store.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/mux_forward.h"
 #include "mux/mux_service.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
@@ -1372,6 +1374,27 @@ static void test_ownership_quotas() {
     TEST_ASSERT(!ownership.add_transcript_bytes("broker-a", "sess_a", 1U, &error));
     ownership.release_transcript("sess_a");
     TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
+
+    std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL, 1UL, 8U));
+    std::shared_ptr<MuxForwardRegistry> registry(
+        new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
+    );
+    registry->set_self(std::weak_ptr<MuxForwardRegistry>(registry));
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    MuxForwardRegistry::Retained retained;
+    retained.protocol = "tcp";
+    retained.connect_endpoint = "127.0.0.1:9";
+    retained.bound_endpoint = "127.0.0.1:40000";
+    retained.broker_id = "broker-a";
+    retained.socket.reset(sockets[0]);
+    registry->retain("broker-a", "fwd-registry", false, std::move(retained));
+    MuxForwardRegistry::Retained taken;
+    TEST_ASSERT(registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
+    TEST_ASSERT(taken.socket.valid());
+    TEST_ASSERT(!registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
+    registry->shutdown();
+    ::close(sockets[1]);
 }
 
 void test_exec_global_cap_reports_daemon_details() {

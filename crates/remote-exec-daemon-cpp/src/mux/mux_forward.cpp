@@ -19,6 +19,7 @@
 #include "generated/contract.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "platform/platform.h"
 #include "platform/socket.h"
 #include "port_forward/port_forward_endpoint.h"
 #include "port_forward/port_forward_error.h"
@@ -60,6 +61,166 @@ std::string forward_error_message(
 
 } // namespace
 
+MuxForwardRegistry::MuxForwardRegistry(
+    const std::shared_ptr<MuxOwnership>& ownership,
+    EventLoop* loop,
+    std::uint64_t grace_ms
+)
+    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms), self_(), mutex_(), entries_() {
+}
+
+MuxForwardRegistry::~MuxForwardRegistry() {
+    shutdown();
+}
+
+void MuxForwardRegistry::set_self(const std::weak_ptr<MuxForwardRegistry>& self) {
+    self_ = self;
+}
+
+bool MuxForwardRegistry::take(
+    const std::string& broker_id,
+    const std::string& forward_id,
+    bool is_connect,
+    const std::string& protocol,
+    const std::string& connect_endpoint,
+    Retained* out
+) {
+    BasicLockGuard lock(mutex_);
+    const Key key(broker_id, forward_id, is_connect);
+    const std::map<Key, Entry>::iterator it = entries_.find(key);
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (it->second.retained.protocol != protocol
+        || it->second.retained.connect_endpoint != connect_endpoint) {
+        Entry entry = std::move(it->second);
+        entries_.erase(it);
+        if (loop_ != nullptr && entry.timer != 0U) {
+            loop_->cancel_timer(entry.timer);
+        }
+        close_entry(entry);
+        return false;
+    }
+    if (loop_ != nullptr && it->second.timer != 0U) {
+        loop_->cancel_timer(it->second.timer);
+        it->second.timer = 0U;
+    }
+    if (out != nullptr) {
+        *out = std::move(it->second.retained);
+    }
+    entries_.erase(it);
+    return true;
+}
+
+void MuxForwardRegistry::retain(
+    const std::string& broker_id,
+    const std::string& forward_id,
+    bool is_connect,
+    Retained&& value
+) {
+    BasicLockGuard lock(mutex_);
+    const Key key(broker_id, forward_id, is_connect);
+    const std::map<Key, Entry>::iterator existing = entries_.find(key);
+    if (existing != entries_.end()) {
+        if (loop_ != nullptr && existing->second.timer != 0U) {
+            loop_->cancel_timer(existing->second.timer);
+        }
+        close_entry(existing->second);
+        entries_.erase(existing);
+    }
+    Entry entry;
+    entry.retained = std::move(value);
+    entry.timer = 0U;
+    entries_.insert(std::make_pair(key, std::move(entry)));
+    if (loop_ != nullptr) {
+        const std::weak_ptr<MuxForwardRegistry> weak = self_;
+        loop_->post([weak, key]() {
+            const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
+            if (registry) {
+                registry->schedule_expiry(key);
+            }
+        });
+    }
+}
+
+void MuxForwardRegistry::remove(
+    const std::string& broker_id,
+    const std::string& forward_id,
+    bool is_connect
+) {
+    BasicLockGuard lock(mutex_);
+    const Key key(broker_id, forward_id, is_connect);
+    const std::map<Key, Entry>::iterator it = entries_.find(key);
+    if (it == entries_.end()) {
+        return;
+    }
+    Entry entry = std::move(it->second);
+    entries_.erase(it);
+    if (loop_ != nullptr && entry.timer != 0U) {
+        loop_->cancel_timer(entry.timer);
+    }
+    close_entry(entry);
+}
+
+void MuxForwardRegistry::shutdown() {
+    std::vector<Entry> entries;
+    {
+        BasicLockGuard lock(mutex_);
+        for (std::map<Key, Entry>::iterator it = entries_.begin(); it != entries_.end(); ++it) {
+            if (loop_ != nullptr && it->second.timer != 0U) {
+                loop_->cancel_timer(it->second.timer);
+            }
+            entries.push_back(std::move(it->second));
+        }
+        entries_.clear();
+    }
+    for (std::size_t i = 0U; i < entries.size(); ++i) {
+        close_entry(entries[i]);
+    }
+}
+
+void MuxForwardRegistry::schedule_expiry(const Key& key) {
+    BasicLockGuard lock(mutex_);
+    const std::map<Key, Entry>::iterator it = entries_.find(key);
+    if (it == entries_.end() || loop_ == nullptr) {
+        return;
+    }
+    if (it->second.timer != 0U) {
+        loop_->cancel_timer(it->second.timer);
+    }
+    const std::weak_ptr<MuxForwardRegistry> weak = self_;
+    it->second.timer = loop_->add_timer(platform::monotonic_ms() + grace_ms_, [weak, key]() {
+        const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
+        if (registry) {
+            registry->expire(key);
+        }
+    });
+}
+
+void MuxForwardRegistry::expire(const Key& key) {
+    Entry entry;
+    {
+        BasicLockGuard lock(mutex_);
+        const std::map<Key, Entry>::iterator it = entries_.find(key);
+        if (it == entries_.end()) {
+            return;
+        }
+        entry = std::move(it->second);
+        entries_.erase(it);
+    }
+    close_entry(entry);
+}
+
+void MuxForwardRegistry::close_entry(Entry& entry) {
+    entry.timer = 0U;
+    entry.retained.socket.reset();
+    entry.retained.udp_socket.reset();
+    if (ownership_ && !entry.retained.broker_id.empty()) {
+        ownership_->release_forward(entry.retained.broker_id);
+    }
+    entry.retained.broker_id.clear();
+}
+
 struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardManager::Impl> {
     struct ForwardEntry {
         ForwardEntry()
@@ -71,6 +232,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         ForwardRole role;
         ForwardProtocol protocol;
         std::string connect_endpoint;
+        std::string bound_endpoint;
         unsigned long max_streams;
         UniqueSocket listener;
         UniqueSocket udp_socket;
@@ -184,6 +346,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool register_tcp_listener(
         const std::shared_ptr<ForwardEntry>& entry,
         const std::string& endpoint,
+        UniqueSocket reused_socket,
+        const std::string& reused_endpoint,
         std::string* error,
         std::string* bound_endpoint,
         std::string* error_code,
@@ -192,6 +356,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool register_udp_listener(
         const std::shared_ptr<ForwardEntry>& entry,
         const std::string& endpoint,
+        UniqueSocket reused_socket,
+        const std::string& reused_endpoint,
         std::string* error,
         std::string* bound_endpoint,
         std::string* error_code,
@@ -231,6 +397,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>> forwards_;
     std::map<std::uint32_t, std::shared_ptr<TcpRelay>> tcp_relays_;
     std::map<std::uint32_t, std::shared_ptr<UdpRelay>> udp_relays_;
+    std::shared_ptr<MuxForwardRegistry> registry;
 };
 
 MuxForwardManager::Options::Options()
@@ -240,7 +407,7 @@ MuxForwardManager::Options::Options()
 
 MuxForwardManager::Impl::Impl(const Options& value)
     : options_(value), closed_(false), broker_id(), ownership(), forwards_(), tcp_relays_(),
-      udp_relays_() {
+      udp_relays_(), registry(value.registry) {
 }
 
 MuxForwardManager::Impl::~Impl() {
@@ -378,7 +545,19 @@ bool MuxForwardManager::Impl::register_forward(
         }
         return false;
     }
-    if (ownership && !ownership->reserve_forward(broker_id, error)) {
+    MuxForwardRegistry::Retained retained;
+    const bool udp = registration.protocol == ForwardProtocol::Udp;
+    const std::string protocol_name = udp ? "udp" : "tcp";
+    const bool reused = options_.registry
+                        && options_.registry->take(
+                            broker_id,
+                            registration.forward_id,
+                            registration.role == ForwardRole::Connect,
+                            protocol_name,
+                            registration.connect_endpoint,
+                            &retained
+                        );
+    if (!reused && ownership && !ownership->reserve_forward(broker_id, error)) {
         if (quota_exhausted != nullptr) {
             *quota_exhausted = true;
         }
@@ -406,6 +585,8 @@ bool MuxForwardManager::Impl::register_forward(
                 registered = register_tcp_listener(
                     entry,
                     registration.listen_endpoint,
+                    reused ? std::move(retained.socket) : UniqueSocket(),
+                    reused ? retained.bound_endpoint : std::string(),
                     error,
                     endpoint,
                     error_code,
@@ -415,6 +596,8 @@ bool MuxForwardManager::Impl::register_forward(
                 registered = register_udp_listener(
                     entry,
                     registration.listen_endpoint,
+                    reused ? std::move(retained.udp_socket) : UniqueSocket(),
+                    reused ? retained.bound_endpoint : std::string(),
                     error,
                     endpoint,
                     error_code,
@@ -460,7 +643,7 @@ bool MuxForwardManager::Impl::register_forward(
         }
         return false;
     }
-    entry->reserved = ownership != nullptr;
+    entry->reserved = reused || ownership != nullptr;
     forwards_[forward_key] = entry;
     return true;
 }
@@ -468,15 +651,19 @@ bool MuxForwardManager::Impl::register_forward(
 bool MuxForwardManager::Impl::register_tcp_listener(
     const std::shared_ptr<ForwardEntry>& entry,
     const std::string& endpoint_value,
+    UniqueSocket reused_socket,
+    const std::string& reused_endpoint,
     std::string* error,
     std::string* bound_endpoint,
     std::string* error_code,
     Json* error_details
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
-    SOCKET raw = INVALID_SOCKET;
+    SOCKET raw = reused_socket.release();
     try {
-        raw = bind_port_forward_socket(endpoint, "tcp");
+        if (raw == INVALID_SOCKET) {
+            raw = bind_port_forward_socket(endpoint, "tcp");
+        }
         set_socket_nonblocking(raw, true);
     } catch (const PortForwardError& ex) {
         if (raw != INVALID_SOCKET) {
@@ -529,7 +716,9 @@ bool MuxForwardManager::Impl::register_tcp_listener(
 
     if (bound_endpoint != nullptr) {
         try {
-            *bound_endpoint = socket_local_endpoint(raw);
+            *bound_endpoint =
+                reused_endpoint.empty() ? socket_local_endpoint(raw) : reused_endpoint;
+            entry->bound_endpoint = *bound_endpoint;
         } catch (const PortForwardError& ex) {
             options_.loop->remove(raw);
             entry->listener.reset();
@@ -561,15 +750,19 @@ bool MuxForwardManager::Impl::register_tcp_listener(
 bool MuxForwardManager::Impl::register_udp_listener(
     const std::shared_ptr<ForwardEntry>& entry,
     const std::string& endpoint_value,
+    UniqueSocket reused_socket,
+    const std::string& reused_endpoint,
     std::string* error,
     std::string* bound_endpoint,
     std::string* error_code,
     Json* error_details
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
-    SOCKET raw = INVALID_SOCKET;
+    SOCKET raw = reused_socket.release();
     try {
-        raw = bind_port_forward_socket(endpoint, "udp");
+        if (raw == INVALID_SOCKET) {
+            raw = bind_port_forward_socket(endpoint, "udp");
+        }
         set_socket_nonblocking(raw, true);
     } catch (const PortForwardError& ex) {
         if (raw != INVALID_SOCKET) {
@@ -600,7 +793,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
 
     std::string bound;
     try {
-        bound = socket_local_endpoint(raw);
+        bound = reused_endpoint.empty() ? socket_local_endpoint(raw) : reused_endpoint;
     } catch (const PortForwardError& ex) {
         close_socket(raw);
         if (error != nullptr) {
@@ -735,6 +928,9 @@ void MuxForwardManager::Impl::remove_forward(const std::string& forward_id) {
 
 void MuxForwardManager::Impl::remove_entry(const std::shared_ptr<ForwardEntry>& entry) {
     entry->removed = true;
+    if (registry) {
+        registry->remove(broker_id, entry->forward_id, entry->role == ForwardRole::Connect);
+    }
     if (entry->reserved && ownership) {
         ownership->release_forward(broker_id);
         entry->reserved = false;
@@ -1281,21 +1477,46 @@ void MuxForwardManager::Impl::close() {
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::shared_ptr<ForwardEntry>& entry = entries[i];
         entry->removed = true;
-        if (entry->reserved && ownership) {
+        bool retained = false;
+        if (registry && entry->role == ForwardRole::Listen
+            && (entry->listener.valid() || entry->udp_socket.valid())) {
+            MuxForwardRegistry::Retained value;
+            value.protocol = entry->protocol == ForwardProtocol::Tcp ? "tcp" : "udp";
+            value.connect_endpoint = entry->connect_endpoint;
+            value.bound_endpoint = entry->bound_endpoint;
+            value.max_streams = entry->max_streams;
+            value.broker_id = broker_id;
+            value.udp = entry->protocol == ForwardProtocol::Udp;
+            if (entry->listener.valid()) {
+                if (options_.loop != nullptr) {
+                    options_.loop->remove(entry->listener.get());
+                }
+                value.socket = std::move(entry->listener);
+            }
+            if (entry->udp_socket.valid()) {
+                if (options_.loop != nullptr) {
+                    options_.loop->remove(entry->udp_socket.get());
+                }
+                value.udp_socket = std::move(entry->udp_socket);
+                const std::uint32_t stream_id = entry->udp_stream_id;
+                entry->udp_bound = false;
+                entry->udp_stream_id = 0U;
+                udp_relays_.erase(stream_id);
+                reset_stream(stream_id);
+                forget_stream(stream_id);
+            }
+            registry->retain(
+                broker_id,
+                entry->forward_id,
+                entry->role == ForwardRole::Connect,
+                std::move(value)
+            );
+            entry->reserved = false;
+            retained = true;
+        }
+        if (!retained && entry->reserved && ownership) {
             ownership->release_forward(broker_id);
             entry->reserved = false;
-        }
-        if (entry->listener.valid()) {
-            if (options_.loop != nullptr) {
-                options_.loop->remove(entry->listener.get());
-            }
-            entry->listener.reset();
-        }
-        if (entry->udp_socket.valid()) {
-            if (options_.loop != nullptr) {
-                options_.loop->remove(entry->udp_socket.get());
-            }
-            entry->udp_socket.reset();
         }
     }
 

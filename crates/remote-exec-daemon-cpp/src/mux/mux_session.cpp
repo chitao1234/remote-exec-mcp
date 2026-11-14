@@ -164,7 +164,8 @@ std::uint32_t clamp_u32(unsigned long value) {
 
 MuxSession::Options::Options()
     : config(nullptr), metadata(nullptr), exec(nullptr), pool(nullptr), loop(nullptr),
-      connection_id(0U), send(), reset(), open_stream(), queued_bytes(), hello(), close() {
+      connection_id(0U), forward_registry(), send(), reset(), open_stream(), queued_bytes(),
+      hello(), close() {
 }
 
 MuxSession::MuxSession(const Options& options)
@@ -174,6 +175,7 @@ MuxSession::MuxSession(const Options& options)
     MuxForwardManager::Options forward_options;
     forward_options.limits =
         options_.config != nullptr ? &options_.config->port_forward_limits : nullptr;
+    forward_options.registry = options_.forward_registry;
     forward_options.loop = options_.loop;
     forward_options.pool = options_.pool;
     forward_options.open_stream = options_.open_stream;
@@ -479,6 +481,13 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
     }
 
     const std::string welcome = welcome_body();
+    std::fprintf(
+        stderr,
+        "DEBUG welcome bytes=%zu stream=%u closed=%d\n",
+        welcome.size(),
+        control_stream_id_,
+        closed_ ? 1 : 0
+    );
     send_stream(
         remote_exec::contract::MessageKind::Welcome,
         control_stream_id_,
