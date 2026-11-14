@@ -184,7 +184,6 @@ impl DaemonLink {
         })
     }
 
-    #[allow(dead_code, reason = "forwarding will read negotiated limits")]
     pub(crate) fn welcome(&self) -> &Welcome {
         &self.welcome
     }

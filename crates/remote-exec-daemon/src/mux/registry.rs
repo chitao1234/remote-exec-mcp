@@ -1,16 +1,19 @@
 //! Per-broker current-connection fencing and object ownership state.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::ownership::{Ownership, OwnershipLimits};
 
-#[derive(Debug, Default)]
+use super::forward::ForwardRegistry;
+
 pub(crate) struct MuxRegistry {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     ownership: Ownership,
+    forwards: Arc<ForwardRegistry>,
     allowed_brokers: Option<Vec<String>>,
 }
 
@@ -20,17 +23,29 @@ struct ConnectionEntry {
     cancel: CancellationToken,
 }
 
+impl Default for MuxRegistry {
+    fn default() -> Self {
+        Self::new(OwnershipLimits::default(), None)
+    }
+}
+
 impl MuxRegistry {
     pub(crate) fn new(limits: OwnershipLimits, allowed_brokers: Option<Vec<String>>) -> Self {
+        let ownership = Ownership::new(limits);
         Self {
             connections: Mutex::new(HashMap::new()),
-            ownership: Ownership::new(limits),
+            forwards: ForwardRegistry::new(ownership.clone(), Duration::from_secs(10)),
+            ownership,
             allowed_brokers,
         }
     }
 
     pub(crate) fn ownership(&self) -> &Ownership {
         &self.ownership
+    }
+
+    pub(crate) fn forwards(&self) -> Arc<ForwardRegistry> {
+        self.forwards.clone()
     }
 
     /// Whether `broker_id` is in the configured principal allowlist. An empty

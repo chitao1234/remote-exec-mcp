@@ -150,8 +150,10 @@ pub(crate) async fn serve_stream(
     let forwards = Arc::new(ForwardManager::new(
         handle.clone(),
         connection_cancel.clone(),
+        connection_id.clone(),
         hello.broker_id.clone(),
         ownership.clone(),
+        registry.forwards(),
     ));
     let mut requests = JoinSet::new();
     loop {

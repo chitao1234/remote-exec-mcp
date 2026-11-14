@@ -333,3 +333,51 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
     assert_eq!(error.details["limit"], "broker");
     assert_eq!(error.details["resource"], "forward_streams");
 }
+
+#[tokio::test]
+async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let echo = spawn_echo_server().await;
+    let registration = ForwardRegister {
+        forward_id: "fwd-grace".to_string(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: "127.0.0.1:0".to_string(),
+        connect_endpoint: echo.to_string(),
+        max_streams: Some(4),
+    };
+
+    let bound = {
+        let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+        mux.send_control(MessageKind::ForwardRegister, &registration)
+            .await;
+        let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+        assert!(ack.error.is_none(), "{:?}", ack.error);
+        let bound = ack.listen_endpoint.expect("bound listen endpoint");
+        drop(mux);
+        bound
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        TcpStream::connect(&bound),
+    )
+    .await
+    .expect("listener should remain bound during the grace window")
+    .expect("listener should accept a connection during the grace window");
+    drop(probe);
+
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            listen_endpoint: bound.clone(),
+            ..registration
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(ack.listen_endpoint.as_deref(), Some(bound.as_str()));
+}

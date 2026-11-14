@@ -21,33 +21,110 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
     shutdown: CancellationToken,
+    connection_id: String,
     broker_id: String,
     ownership: crate::ownership::Ownership,
-    forwards: Mutex<HashMap<(String, bool), ForwardEntry>>,
+    registry: Arc<ForwardRegistry>,
 }
 
-struct ForwardEntry {
+/// Forward state retained across broker connections for a short grace window.
+pub(crate) struct ForwardRegistry {
+    entries: Mutex<HashMap<(String, String, bool), RetainedForward>>,
+    ownership: crate::ownership::Ownership,
+    grace: std::time::Duration,
+}
+
+struct RetainedForward {
+    broker_id: String,
+    connection_id: String,
     role: ForwardRole,
     protocol: ForwardProtocol,
     connect_endpoint: String,
-    owner_broker_id: String,
+    bound_endpoint: Option<String>,
+    listener: Option<RetainedListener>,
     cancel: CancellationToken,
-    _task: Option<JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
+    detached_at: Option<std::time::Instant>,
+}
+
+enum RetainedListener {
+    Tcp(Arc<TcpListener>),
+    Udp(Arc<UdpSocket>),
+}
+
+type PreparedListener = (
+    Option<String>,
+    Option<RetainedListener>,
+    Option<JoinHandle<()>>,
+);
+
+impl ForwardRegistry {
+    pub(crate) fn new(
+        ownership: crate::ownership::Ownership,
+        grace: std::time::Duration,
+    ) -> Arc<Self> {
+        let registry = Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            ownership,
+            grace,
+        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&registry);
+            handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let Some(registry) = weak.upgrade() else {
+                        break;
+                    };
+                    registry.sweep_expired().await;
+                }
+            });
+        }
+        registry
+    }
+
+    async fn sweep_expired(&self) {
+        let expired = {
+            let mut entries = self.entries.lock().await;
+            let expired_at = std::time::Instant::now()
+                .checked_sub(self.grace)
+                .unwrap_or_else(std::time::Instant::now);
+            let keys: Vec<_> = entries
+                .iter()
+                .filter(|(_, entry)| entry.detached_at.is_some_and(|at| at <= expired_at))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| entries.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        let had_expired = !expired.is_empty();
+        for entry in expired {
+            entry.cancel.cancel();
+            self.ownership.release_forward(&entry.broker_id);
+        }
+        if had_expired {
+            tracing::debug!("expired retained forward listeners");
+        }
+    }
 }
 
 impl ForwardManager {
     pub(crate) fn new(
         handle: Arc<MuxHandle>,
         shutdown: CancellationToken,
+        connection_id: String,
         broker_id: String,
         ownership: crate::ownership::Ownership,
+        registry: Arc<ForwardRegistry>,
     ) -> Self {
         Self {
             handle,
             shutdown,
+            connection_id,
             broker_id,
             ownership,
-            forwards: Mutex::new(HashMap::new()),
+            registry,
         }
     }
 
@@ -55,24 +132,50 @@ impl ForwardManager {
         &self,
         registration: ForwardRegister,
     ) -> Result<Option<String>, DomainError> {
-        let mut forwards = self.forwards.lock().await;
         let key = (
+            self.broker_id.clone(),
             registration.forward_id.clone(),
             registration.role == ForwardRole::Connect,
         );
-        if forwards.contains_key(&key) {
-            return Err(DomainError::new(
-                RpcErrorCode::PortTunnelAlreadyAttached,
-                "forward role is already registered",
-            ));
+        let mut entries = self.registry.entries.lock().await;
+        if let Some(entry) = entries.get_mut(&key) {
+            let same_config = entry.role == registration.role
+                && entry.protocol == registration.protocol
+                && entry.connect_endpoint == registration.connect_endpoint;
+            if !same_config {
+                return Err(DomainError::new(
+                    RpcErrorCode::PortTunnelAlreadyAttached,
+                    "forward role is already registered with different settings",
+                ));
+            }
+            if entry.detached_at.is_none() && entry.connection_id == self.connection_id {
+                return Err(DomainError::new(
+                    RpcErrorCode::PortTunnelAlreadyAttached,
+                    "forward role is already registered",
+                ));
+            }
+            entry.cancel.cancel();
+            entry.connection_id = self.connection_id.clone();
+            entry.detached_at = None;
+            entry.cancel = self.shutdown.child_token();
+            entry.task = entry.listener.as_ref().map(|listener| {
+                spawn_listener_task(
+                    self.handle.clone(),
+                    registration.forward_id.clone(),
+                    listener,
+                    entry.cancel.clone(),
+                    registration.max_streams,
+                )
+            });
+            return Ok(entry.bound_endpoint.clone());
         }
-        self.ownership.reserve_forward(&self.broker_id)?;
 
+        self.ownership.reserve_forward(&self.broker_id)?;
         let cancel = self.shutdown.child_token();
-        let prepared: Result<(Option<String>, Option<JoinHandle<()>>), DomainError> = async {
+        let prepared: Result<PreparedListener, DomainError> = async {
             match (registration.role, registration.protocol) {
                 (ForwardRole::Listen, ForwardProtocol::Tcp) => {
-                    let listener = bind_tcp(&registration.listen_endpoint).await?;
+                    let listener = Arc::new(bind_tcp(&registration.listen_endpoint).await?);
                     let bound_endpoint = Some(
                         listener
                             .local_addr()
@@ -81,21 +184,18 @@ impl ForwardManager {
                             })?
                             .to_string(),
                     );
-                    let handle = self.handle.clone();
-                    let forward_id = registration.forward_id.clone();
-                    let cancel_task = cancel.clone();
-                    let limit = usize::try_from(registration.max_streams.unwrap_or(u32::MAX))
-                        .unwrap_or(usize::MAX)
-                        .max(1);
-                    let semaphore = Arc::new(Semaphore::new(limit));
-                    let task = tokio::spawn(async move {
-                        run_tcp_listener(handle, forward_id, listener, cancel_task, semaphore)
-                            .await;
-                    });
-                    Ok((bound_endpoint, Some(task)))
+                    let retained = RetainedListener::Tcp(listener.clone());
+                    let task = spawn_listener_task(
+                        self.handle.clone(),
+                        registration.forward_id.clone(),
+                        &retained,
+                        cancel.clone(),
+                        registration.max_streams,
+                    );
+                    Ok((bound_endpoint, Some(retained), Some(task)))
                 }
                 (ForwardRole::Listen, ForwardProtocol::Udp) => {
-                    let socket = bind_udp(&registration.listen_endpoint).await?;
+                    let socket = Arc::new(bind_udp(&registration.listen_endpoint).await?);
                     let bound_endpoint = Some(
                         socket
                             .local_addr()
@@ -104,21 +204,22 @@ impl ForwardManager {
                             })?
                             .to_string(),
                     );
-                    let socket = Arc::new(socket);
-                    let handle = self.handle.clone();
-                    let forward_id = registration.forward_id.clone();
-                    let cancel_task = cancel.clone();
-                    let task = tokio::spawn(async move {
-                        run_udp_listener(handle, forward_id, socket, cancel_task).await;
-                    });
-                    Ok((bound_endpoint, Some(task)))
+                    let retained = RetainedListener::Udp(socket);
+                    let task = spawn_listener_task(
+                        self.handle.clone(),
+                        registration.forward_id.clone(),
+                        &retained,
+                        cancel.clone(),
+                        registration.max_streams,
+                    );
+                    Ok((bound_endpoint, Some(retained), Some(task)))
                 }
-                (ForwardRole::Connect, _) => Ok((None, None)),
+                (ForwardRole::Connect, _) => Ok((None, None, None)),
             }
         }
         .await;
 
-        let (bound_endpoint, task) = match prepared {
+        let (bound_endpoint, listener, task) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if error.code.as_str() == "port_in_use" {
@@ -133,15 +234,19 @@ impl ForwardManager {
             }
         };
 
-        forwards.insert(
+        entries.insert(
             key,
-            ForwardEntry {
+            RetainedForward {
+                broker_id: self.broker_id.clone(),
+                connection_id: self.connection_id.clone(),
                 role: registration.role,
                 protocol: registration.protocol,
                 connect_endpoint: registration.connect_endpoint,
-                owner_broker_id: self.broker_id.clone(),
+                bound_endpoint: bound_endpoint.clone(),
+                listener,
                 cancel,
-                _task: task,
+                task,
+                detached_at: None,
             },
         );
         Ok(bound_endpoint)
@@ -149,56 +254,59 @@ impl ForwardManager {
 
     pub(crate) async fn remove(&self, forward_id: &str) {
         let removed = {
-            let mut forwards = self.forwards.lock().await;
-            let keys = forwards
+            let mut entries = self.registry.entries.lock().await;
+            let keys: Vec<_> = entries
                 .keys()
-                .filter(|(id, _)| id == forward_id)
+                .filter(|(broker, id, _)| broker == &self.broker_id && id == forward_id)
                 .cloned()
-                .collect::<Vec<_>>();
+                .collect();
             keys.into_iter()
-                .filter_map(|key| forwards.remove(&key))
+                .filter_map(|key| entries.remove(&key))
                 .collect::<Vec<_>>()
         };
         for entry in removed {
             entry.cancel.cancel();
-            self.ownership.release_forward(&entry.owner_broker_id);
+            self.ownership.release_forward(&entry.broker_id);
         }
     }
 
+    /// Retain listeners for the grace window instead of dropping them with the
+    /// connection. A reconnect with the same registration reuses the socket.
     pub(crate) async fn release_all(&self) {
-        let entries = {
-            let mut forwards = self.forwards.lock().await;
-            forwards.drain().map(|(_, entry)| entry).collect::<Vec<_>>()
-        };
-        for entry in entries {
-            entry.cancel.cancel();
-            self.ownership.release_forward(&entry.owner_broker_id);
+        let mut entries = self.registry.entries.lock().await;
+        let now = std::time::Instant::now();
+        for entry in entries.values_mut() {
+            if entry.broker_id == self.broker_id && entry.connection_id == self.connection_id {
+                entry.cancel.cancel();
+                entry.task.take();
+                entry.detached_at = Some(now);
+            }
         }
     }
 
     pub(crate) async fn handle_dial(&self, mut stream: MuxStream, dial: ForwardDial) {
         let entry = {
-            let forwards = self.forwards.lock().await;
-            forwards.get(&(dial.forward_id.clone(), true)).map(|entry| {
-                (
-                    entry.role,
-                    entry.protocol,
-                    entry.connect_endpoint.clone(),
-                    entry.owner_broker_id.clone(),
-                    entry.cancel.clone(),
-                )
-            })
+            let entries = self.registry.entries.lock().await;
+            entries
+                .get(&(self.broker_id.clone(), dial.forward_id.clone(), true))
+                .filter(|entry| {
+                    entry.detached_at.is_none() && entry.connection_id == self.connection_id
+                })
+                .map(|entry| {
+                    (
+                        entry.role,
+                        entry.protocol,
+                        entry.connect_endpoint.clone(),
+                        entry.cancel.clone(),
+                    )
+                })
         };
-        let Some((role, protocol, connect_endpoint, owner_broker_id, cancel)) = entry else {
+        let Some((role, protocol, connect_endpoint, cancel)) = entry else {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
         if role != ForwardRole::Connect {
             tracing::warn!(forward_id = %dial.forward_id, "listen side received ForwardDial");
-            return;
-        }
-        if owner_broker_id != self.broker_id {
-            tracing::warn!(forward_id = %dial.forward_id, "forward dial owner mismatch");
             return;
         }
         match protocol {
@@ -217,10 +325,37 @@ impl ForwardManager {
     }
 }
 
+fn spawn_listener_task(
+    handle: Arc<MuxHandle>,
+    forward_id: String,
+    listener: &RetainedListener,
+    cancel: CancellationToken,
+    max_streams: Option<u32>,
+) -> JoinHandle<()> {
+    match listener {
+        RetainedListener::Tcp(listener) => {
+            let listener = listener.clone();
+            let limit = usize::try_from(max_streams.unwrap_or(u32::MAX))
+                .unwrap_or(usize::MAX)
+                .max(1);
+            let semaphore = Arc::new(Semaphore::new(limit));
+            tokio::spawn(async move {
+                run_tcp_listener(handle, forward_id, listener, cancel, semaphore).await;
+            })
+        }
+        RetainedListener::Udp(socket) => {
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                run_udp_listener(handle, forward_id, socket, cancel).await;
+            })
+        }
+    }
+}
+
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
     forward_id: String,
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     cancel: CancellationToken,
     semaphore: Arc<Semaphore>,
 ) {
