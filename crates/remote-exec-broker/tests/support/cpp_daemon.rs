@@ -289,6 +289,11 @@ pty = "none"
         &self.local_workdir
     }
 
+    /// Drop every proxied broker-daemon connection without stopping the daemon.
+    pub async fn drop_connections(&self) {
+        self.proxy.drop_connections().await;
+    }
+
     pub async fn open_forward(
         &self,
         listen_side: &str,
@@ -460,6 +465,13 @@ impl CppMuxPairBrokerFixture {
 
     pub fn workdir(&self, index: usize) -> &Path {
         &self.workdirs[index]
+    }
+
+    /// Drop every proxied broker-daemon connection without stopping either daemon.
+    pub async fn drop_connections(&self) {
+        for proxy in &self.proxies {
+            proxy.drop_connections().await;
+        }
     }
 
     pub async fn open_forward(

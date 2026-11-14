@@ -4,7 +4,11 @@ pub mod fixture;
 pub mod mux_client;
 pub mod spawn;
 
+use std::net::SocketAddr;
 use std::path::Path;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 
 #[allow(
     unused_imports,
@@ -33,6 +37,87 @@ pub(crate) use remote_exec_test_support::test_helpers::windows_drive_prefix_and_
     reason = "Different daemon integration tests use different shared helper subsets"
 )]
 pub(crate) use remote_exec_test_support::test_helpers::msys_style_path;
+
+/// Spawns a TCP echo server on an ephemeral port.
+#[allow(dead_code, reason = "Shared across daemon integration test crates")]
+pub async fn spawn_tcp_echo() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let Ok(length) = socket.read(&mut buffer).await else {
+                        break;
+                    };
+                    if length == 0 {
+                        break;
+                    }
+                    if socket.write_all(&buffer[..length]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Spawns a TCP echo server that writes `bye:<total>` after the peer half-closes.
+#[allow(dead_code, reason = "Shared across daemon integration test crates")]
+pub async fn spawn_tcp_echo_with_summary() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut total = 0usize;
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let Ok(length) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if length == 0 {
+                        break;
+                    }
+                    total += length;
+                    if socket.write_all(&buffer[..length]).await.is_err() {
+                        return;
+                    }
+                }
+                let summary = format!("bye:{total}");
+                let _ = socket.write_all(summary.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Spawns a UDP echo server on an ephemeral port.
+#[allow(dead_code, reason = "Shared across daemon integration test crates")]
+pub async fn spawn_udp_echo() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 65_536];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            if socket.send_to(&buffer[..length], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    addr
+}
 
 #[allow(
     dead_code,

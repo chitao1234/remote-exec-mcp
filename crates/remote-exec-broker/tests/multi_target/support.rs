@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 
 #[path = "../support/mod.rs"]
 mod shared;
+pub use shared::assert_stream_closed;
 use shared::blocking_child_process::BlockingChildProcess;
 use shared::fixture::mcp_tool_name;
 use shared::tunnel_drop_proxy::TunnelDropProxy;

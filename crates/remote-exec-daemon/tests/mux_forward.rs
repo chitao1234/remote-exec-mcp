@@ -1,5 +1,3 @@
-use std::net::SocketAddr;
-
 use remote_exec_mux::{read_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
@@ -13,53 +11,9 @@ mod support;
 use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
-async fn spawn_echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 1024];
-                loop {
-                    let Ok(length) = socket.read(&mut buffer).await else {
-                        break;
-                    };
-                    if length == 0 {
-                        break;
-                    }
-                    if socket.write_all(&buffer[..length]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    addr
-}
-
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
-}
-
-async fn spawn_udp_echo_server() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buffer = [0u8; 65_536];
-        loop {
-            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
-                break;
-            };
-            if socket.send_to(&buffer[..length], peer).await.is_err() {
-                break;
-            }
-        }
-    });
-    addr
 }
 
 fn free_udp_port() -> u16 {
@@ -94,7 +48,7 @@ async fn register(
 async fn tcp_forward_relays_through_both_daemon_roles() {
     let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let connect_fixture = spawn::spawn_daemon("builder-b").await;
-    let echo = spawn_echo_server().await;
+    let echo = support::spawn_tcp_echo().await;
     let port = free_port();
     let listen_endpoint = format!("127.0.0.1:{port}");
     let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
@@ -165,7 +119,7 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
 async fn udp_forward_relays_datagrams_and_replies() {
     let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let connect_fixture = spawn::spawn_daemon("builder-b").await;
-    let echo = spawn_udp_echo_server().await;
+    let echo = support::spawn_udp_echo().await;
     let port = free_udp_port();
     let listen_endpoint = format!("127.0.0.1:{port}");
     let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
@@ -247,7 +201,7 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
     )
     .await;
     let connect_fixture = spawn::spawn_daemon("builder-b").await;
-    let echo = spawn_echo_server().await;
+    let echo = support::spawn_tcp_echo().await;
     let port = free_port();
     let listen_endpoint = format!("127.0.0.1:{port}");
     let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
@@ -366,7 +320,7 @@ async fn udp_forward_rejects_peers_at_the_daemon_limit() {
         "[port_forward_limits]\nmax_udp_binds = 1\n",
     )
     .await;
-    let echo = spawn_udp_echo_server().await;
+    let echo = support::spawn_udp_echo().await;
     let port = free_udp_port();
     let listen_endpoint = format!("127.0.0.1:{port}");
     let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
@@ -528,7 +482,7 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
         "max_forward_streams_per_broker = 1\n",
     )
     .await;
-    let echo = spawn_echo_server().await;
+    let echo = support::spawn_tcp_echo().await;
     let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
     let listen_endpoint = format!("127.0.0.1:{}", free_port());
 
@@ -562,7 +516,7 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
 #[tokio::test]
 async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-    let echo = spawn_echo_server().await;
+    let echo = support::spawn_tcp_echo().await;
     let registration = ForwardRegister {
         forward_id: "fwd-grace".to_string(),
         role: ForwardRole::Listen,

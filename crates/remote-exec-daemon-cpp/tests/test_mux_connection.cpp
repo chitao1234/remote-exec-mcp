@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <iterator>
@@ -18,6 +19,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -1257,7 +1259,502 @@ SOCKET connect_mux_client(const std::string& endpoint) {
     return fd;
 }
 
-int run_mux_client(const std::string& endpoint, const std::string& expected_target) {
+void set_receive_timeout(SOCKET fd, unsigned long timeout_ms) {
+    struct timeval timeout;
+    timeout.tv_sec = static_cast<time_t>(timeout_ms / 1000UL);
+    timeout.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000UL) * 1000UL);
+    TEST_ASSERT(
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&timeout),
+            sizeof(timeout)
+        )
+        == 0
+    );
+}
+
+SOCKET connect_endpoint_socket(const std::string& endpoint, int type, int protocol) {
+    const std::string::size_type colon = endpoint.rfind(':');
+    TEST_ASSERT(colon != std::string::npos);
+    const std::string host = endpoint.substr(0U, colon);
+    const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
+    TEST_ASSERT(port > 0);
+
+    const SOCKET fd = create_socket_cloexec(AF_INET, type, protocol);
+    TEST_ASSERT(fd != INVALID_SOCKET);
+    sockaddr_in address;
+    std::memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    TEST_ASSERT(inet_pton(AF_INET, host.c_str(), &address.sin_addr) == 1);
+    if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        close_socket(fd);
+        TEST_FAIL_MESSAGE("connect to forwarded endpoint failed");
+    }
+    return fd;
+}
+
+bool next_event(
+    Connection& client,
+    int fd,
+    std::deque<Event>* pending,
+    EventType type,
+    bool any_stream,
+    std::uint32_t stream_id,
+    unsigned long timeout_ms,
+    Event* result
+) {
+    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    for (;;) {
+        for (std::deque<Event>::iterator it = pending->begin(); it != pending->end(); ++it) {
+            if (it->type == type && (any_stream || it->stream_id == stream_id)) {
+                *result = *it;
+                pending->erase(it);
+                return true;
+            }
+        }
+        const std::vector<std::uint8_t> output = client.take_output();
+        if (!output.empty()) {
+            write_all(fd, output);
+        }
+        std::vector<Event> events = client.take_events();
+        for (std::size_t index = 0U; index < events.size(); ++index) {
+            pending->push_back(events[index]);
+        }
+        const std::uint64_t now = platform::monotonic_ms();
+        if (now >= deadline) {
+            return false;
+        }
+        const unsigned long remaining = static_cast<unsigned long>(deadline - now);
+        const unsigned long slice = remaining < 50UL ? remaining : 50UL;
+        const int ready = wait_socket_readable(fd, slice);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        char buffer[8192];
+        const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+        if (received <= 0) {
+            return false;
+        }
+        client.on_input(
+            reinterpret_cast<const std::uint8_t*>(buffer),
+            static_cast<std::size_t>(received)
+        );
+    }
+}
+
+bool read_envelope_pending(
+    Connection& client,
+    int fd,
+    std::deque<Event>* pending,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body,
+    unsigned long timeout_ms
+) {
+    Event event;
+    if (!next_event(
+            client,
+            fd,
+            pending,
+            EventType::StreamData,
+            false,
+            stream_id,
+            timeout_ms,
+            &event
+        )) {
+        return false;
+    }
+    TEST_ASSERT(client.consume_stream(stream_id, event.data.size()));
+    std::size_t consumed = 0U;
+    return remote_exec::mux::decode_envelope(event.data, kind, body, &consumed)
+           && consumed == event.data.size();
+}
+
+bool register_forward(
+    Connection& client,
+    int fd,
+    std::deque<Event>* pending,
+    std::uint32_t control,
+    const std::string& forward_id,
+    remote_exec::wire::ForwardRole role,
+    remote_exec::wire::ForwardProtocol protocol,
+    const std::string& listen_endpoint,
+    const std::string& connect_endpoint,
+    std::string* bound_endpoint
+) {
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = forward_id;
+    registration.role = role;
+    registration.protocol = protocol;
+    registration.listen_endpoint = listen_endpoint;
+    registration.connect_endpoint = connect_endpoint;
+    send_json(
+        client,
+        fd,
+        control,
+        MessageKind::ForwardRegister,
+        remote_exec::wire::encode(registration).dump()
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    if (!read_envelope_pending(client, fd, pending, control, &kind, &body, 5000UL)) {
+        return false;
+    }
+    if (kind != MessageKind::ForwardRegisterAck) {
+        return false;
+    }
+    remote_exec::wire::ForwardRegisterAck ack;
+    std::string decode_error;
+    if (!remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &ack,
+            &decode_error
+        )) {
+        return false;
+    }
+    if (ack.error.has) {
+        std::fprintf(stderr, "forward registration failed: %s\n", ack.error.value.message.c_str());
+        return false;
+    }
+    if (ack.listen_endpoint.has) {
+        *bound_endpoint = ack.listen_endpoint.value;
+    }
+    return true;
+}
+
+bool relay_streams(
+    Connection& client,
+    int fd,
+    std::deque<Event>* pending,
+    std::uint32_t accepted,
+    std::uint32_t dialed,
+    std::atomic<bool>* stop,
+    unsigned long idle_timeout_ms
+) {
+    bool accepted_read_open = true;
+    bool accepted_write_open = true;
+    bool dialed_read_open = true;
+    bool dialed_write_open = true;
+    std::uint64_t last_activity = platform::monotonic_ms();
+    for (;;) {
+        std::vector<Event> events;
+        while (!pending->empty()) {
+            events.push_back(pending->front());
+            pending->pop_front();
+        }
+        std::vector<Event> fresh = client.take_events();
+        for (std::size_t index = 0U; index < fresh.size(); ++index) {
+            events.push_back(fresh[index]);
+        }
+        for (std::size_t index = 0U; index < events.size(); ++index) {
+            const Event& event = events[index];
+            if (event.type == EventType::StreamData) {
+                last_activity = platform::monotonic_ms();
+                if (event.stream_id == accepted && dialed_write_open) {
+                    TEST_ASSERT(client.write_stream(dialed, event.data.data(), event.data.size()));
+                    (void)client.consume_stream(accepted, event.data.size());
+                } else if (event.stream_id == dialed && accepted_write_open) {
+                    TEST_ASSERT(
+                        client.write_stream(accepted, event.data.data(), event.data.size())
+                    );
+                    (void)client.consume_stream(dialed, event.data.size());
+                } else {
+                    (void)client.consume_stream(event.stream_id, event.data.size());
+                }
+            } else if (event.type == EventType::StreamClosed) {
+                if (event.stream_id == accepted && accepted_read_open) {
+                    accepted_read_open = false;
+                    if (dialed_write_open) {
+                        TEST_ASSERT(client.finish_stream(dialed));
+                        dialed_write_open = false;
+                    }
+                } else if (event.stream_id == dialed && dialed_read_open) {
+                    dialed_read_open = false;
+                    if (accepted_write_open) {
+                        TEST_ASSERT(client.finish_stream(accepted));
+                        accepted_write_open = false;
+                    }
+                }
+            } else if (event.type == EventType::StreamReset) {
+                if (event.stream_id == accepted) {
+                    accepted_read_open = false;
+                    accepted_write_open = false;
+                    if (dialed_write_open) {
+                        client.reset_stream(dialed);
+                        dialed_write_open = false;
+                    }
+                } else if (event.stream_id == dialed) {
+                    dialed_read_open = false;
+                    dialed_write_open = false;
+                    if (accepted_write_open) {
+                        client.reset_stream(accepted);
+                        accepted_write_open = false;
+                    }
+                }
+            } else if (event.type == EventType::ConnectionClosed
+                       || event.type == EventType::Error) {
+                return false;
+            }
+        }
+        const std::vector<std::uint8_t> output = client.take_output();
+        if (!output.empty()) {
+            write_all(fd, output);
+        }
+        if (!accepted_read_open && !dialed_read_open) {
+            return true;
+        }
+        if (stop != nullptr && stop->load()) {
+            return true;
+        }
+        if (platform::monotonic_ms() - last_activity > idle_timeout_ms) {
+            return true;
+        }
+        const int ready = wait_socket_readable(fd, 25);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready > 0) {
+            char buffer[8192];
+            const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+            if (received <= 0) {
+                return false;
+            }
+            client.on_input(
+                reinterpret_cast<const std::uint8_t*>(buffer),
+                static_cast<std::size_t>(received)
+            );
+        }
+    }
+}
+
+bool run_tcp_forward_interop(
+    Connection& client,
+    int fd,
+    std::uint32_t control,
+    const std::string& echo_endpoint
+) {
+    std::deque<Event> pending;
+    std::string bound;
+    if (!register_forward(
+            client,
+            fd,
+            &pending,
+            control,
+            "cpp-interop-tcp",
+            remote_exec::wire::ForwardRole::Listen,
+            remote_exec::wire::ForwardProtocol::Tcp,
+            "127.0.0.1:0",
+            echo_endpoint,
+            &bound
+        )) {
+        return false;
+    }
+    if (bound.empty()) {
+        return false;
+    }
+    if (!register_forward(
+            client,
+            fd,
+            &pending,
+            control,
+            "cpp-interop-tcp",
+            remote_exec::wire::ForwardRole::Connect,
+            remote_exec::wire::ForwardProtocol::Tcp,
+            bound,
+            echo_endpoint,
+            &bound
+        )) {
+        return false;
+    }
+
+    const SOCKET local = connect_endpoint_socket(bound, SOCK_STREAM, IPPROTO_TCP);
+    set_receive_timeout(local, 5000UL);
+
+    Event opened;
+    if (!next_event(client, fd, &pending, EventType::StreamOpened, true, 0U, 5000UL, &opened)) {
+        close_socket(local);
+        return false;
+    }
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    if (!read_envelope_pending(client, fd, &pending, opened.stream_id, &kind, &body, 5000UL)
+        || kind != MessageKind::ForwardAccept) {
+        close_socket(local);
+        return false;
+    }
+    remote_exec::wire::ForwardAccept accept;
+    std::string decode_error;
+    if (!remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &accept,
+            &decode_error
+        )) {
+        close_socket(local);
+        return false;
+    }
+
+    std::uint32_t dialed = 0U;
+    TEST_ASSERT(client.open_stream(&dialed));
+    remote_exec::wire::ForwardDial dial;
+    dial.forward_id = accept.forward_id;
+    dial.stream_seq = accept.stream_seq;
+    dial.peer = accept.peer;
+    send_json(client, fd, dialed, MessageKind::ForwardDial, remote_exec::wire::encode(dial).dump());
+
+    std::atomic<bool> stop(false);
+    std::thread relay([&client, fd, &pending, opened, dialed, &stop]() {
+        relay_streams(client, fd, &pending, opened.stream_id, dialed, &stop, 10000UL);
+    });
+
+    const char payload[] = "cpp-reverse-hello";
+    TEST_ASSERT(::send(local, payload, sizeof(payload) - 1U, 0) == sizeof(payload) - 1U);
+    char echoed[sizeof(payload)];
+    std::size_t received = 0U;
+    while (received < sizeof(payload) - 1U) {
+        const ssize_t read = ::recv(local, echoed + received, sizeof(payload) - 1U - received, 0);
+        TEST_ASSERT(read > 0);
+        received += static_cast<std::size_t>(read);
+    }
+    TEST_ASSERT(std::string(echoed, received) == payload);
+    TEST_ASSERT(shutdown(local, SHUT_WR) == 0);
+    char summary[64];
+    const ssize_t summary_read = ::recv(local, summary, sizeof(summary), 0);
+    TEST_ASSERT(summary_read > 0);
+    TEST_ASSERT(
+        std::string(summary, static_cast<std::size_t>(summary_read))
+        == std::string("bye:") + std::to_string(received)
+    );
+    stop.store(true);
+    relay.join();
+    close_socket(local);
+    return true;
+}
+
+bool run_udp_forward_interop(
+    Connection& client,
+    int fd,
+    std::uint32_t control,
+    const std::string& echo_endpoint
+) {
+    std::deque<Event> pending;
+    std::string bound;
+    if (!register_forward(
+            client,
+            fd,
+            &pending,
+            control,
+            "cpp-interop-udp",
+            remote_exec::wire::ForwardRole::Listen,
+            remote_exec::wire::ForwardProtocol::Udp,
+            "127.0.0.1:0",
+            echo_endpoint,
+            &bound
+        )) {
+        return false;
+    }
+    if (bound.empty()) {
+        return false;
+    }
+    if (!register_forward(
+            client,
+            fd,
+            &pending,
+            control,
+            "cpp-interop-udp",
+            remote_exec::wire::ForwardRole::Connect,
+            remote_exec::wire::ForwardProtocol::Udp,
+            bound,
+            echo_endpoint,
+            &bound
+        )) {
+        return false;
+    }
+
+    Event opened;
+    if (!next_event(client, fd, &pending, EventType::StreamOpened, true, 0U, 5000UL, &opened)) {
+        return false;
+    }
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    if (!read_envelope_pending(client, fd, &pending, opened.stream_id, &kind, &body, 5000UL)
+        || kind != MessageKind::ForwardAccept) {
+        return false;
+    }
+    remote_exec::wire::ForwardAccept accept;
+    std::string decode_error;
+    if (!remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &accept,
+            &decode_error
+        )) {
+        return false;
+    }
+
+    std::uint32_t dialed = 0U;
+    TEST_ASSERT(client.open_stream(&dialed));
+    remote_exec::wire::ForwardDial dial;
+    dial.forward_id = accept.forward_id;
+    dial.stream_seq = accept.stream_seq;
+    dial.peer = accept.peer;
+    send_json(client, fd, dialed, MessageKind::ForwardDial, remote_exec::wire::encode(dial).dump());
+
+    std::atomic<bool> stop(false);
+    std::thread relay([&client, fd, &pending, opened, dialed, &stop]() {
+        relay_streams(client, fd, &pending, opened.stream_id, dialed, &stop, 10000UL);
+    });
+
+    const SOCKET first = connect_endpoint_socket(bound, SOCK_DGRAM, IPPROTO_UDP);
+    const SOCKET second = connect_endpoint_socket(bound, SOCK_DGRAM, IPPROTO_UDP);
+    set_receive_timeout(first, 1000UL);
+    set_receive_timeout(second, 1000UL);
+    const char payload_a[] = "cpp-udp-a";
+    const char payload_b[] = "cpp-udp-b";
+    TEST_ASSERT(::send(first, payload_a, sizeof(payload_a) - 1U, 0) == sizeof(payload_a) - 1U);
+    TEST_ASSERT(::send(second, payload_b, sizeof(payload_b) - 1U, 0) == sizeof(payload_b) - 1U);
+
+    char buffer[128];
+    const ssize_t read_a = ::recv(first, buffer, sizeof(buffer), 0);
+    TEST_ASSERT(read_a > 0);
+    TEST_ASSERT(std::string(buffer, static_cast<std::size_t>(read_a)) == payload_a);
+    const ssize_t read_b = ::recv(second, buffer, sizeof(buffer), 0);
+    TEST_ASSERT(read_b > 0);
+    TEST_ASSERT(std::string(buffer, static_cast<std::size_t>(read_b)) == payload_b);
+
+    stop.store(true);
+    relay.join();
+    close_socket(first);
+    close_socket(second);
+    return true;
+}
+
+bool run_forward_interop(
+    Connection& client,
+    int fd,
+    std::uint32_t control,
+    const std::string& tcp_echo,
+    const std::string& udp_echo
+) {
+    if (!tcp_echo.empty() && !run_tcp_forward_interop(client, fd, control, tcp_echo)) {
+        return false;
+    }
+    if (!udp_echo.empty() && !run_udp_forward_interop(client, fd, control, udp_echo)) {
+        return false;
+    }
+    return true;
+}
+
+int run_mux_client(
+    const std::string& endpoint,
+    const std::string& expected_target,
+    const std::string& tcp_echo,
+    const std::string& udp_echo
+) {
     const int fd = connect_mux_client(endpoint);
     Connection client(Mode::Client);
 
@@ -1336,6 +1833,84 @@ int run_mux_client(const std::string& endpoint, const std::string& expected_targ
     TEST_ASSERT(response.output.exit_code.has);
     TEST_ASSERT(response.output.exit_code.value == 0);
     TEST_ASSERT(response.output.output.find("cpp-mux-interop") != std::string::npos);
+
+    std::uint32_t refused_stream = 0U;
+    TEST_ASSERT(client.open_stream(&refused_stream));
+    pump(client, fd);
+    const std::vector<std::uint8_t> partial_frame = {0x05U, 0x01U};
+    TEST_ASSERT(client.write_stream(refused_stream, partial_frame.data(), partial_frame.size()));
+    pump(client, fd);
+    TEST_ASSERT(client.reset_stream(refused_stream));
+    pump(client, fd);
+    send_json(client, fd, control, MessageKind::Ping, "{\"sequence\":8}");
+    TEST_ASSERT(read_one(client, fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Pong);
+
+    remote_exec::wire::ExecStartRequest attached_start;
+    attached_start.cmd = "sleep 1; printf attach-done";
+    attached_start.tty = false;
+    attached_start.yield_time_ms.has = true;
+    attached_start.yield_time_ms.value = 200UL;
+    std::uint32_t attach_start_stream = 0U;
+    TEST_ASSERT(client.open_stream(&attach_start_stream));
+    pump(client, fd);
+    send_json(
+        client,
+        fd,
+        attach_start_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(attached_start).dump()
+    );
+    TEST_ASSERT(read_one(client, fd, attach_start_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    remote_exec::wire::ExecResponseEnvelope attached_response;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &attached_response,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(attached_response.output.running);
+    TEST_ASSERT(attached_response.daemon_session_id.has);
+
+    remote_exec::wire::ExecAttach attach_request;
+    attach_request.daemon_session_id = attached_response.daemon_session_id.value;
+    attach_request.from_offset = 0U;
+    std::uint32_t attach_stream = 0U;
+    TEST_ASSERT(client.open_stream(&attach_stream));
+    pump(client, fd);
+    send_json(
+        client,
+        fd,
+        attach_stream,
+        MessageKind::ExecAttach,
+        remote_exec::wire::encode(attach_request).dump()
+    );
+    std::string attached_output;
+    for (;;) {
+        TEST_ASSERT(read_one(client, fd, attach_stream, &kind, &body));
+        if (kind == MessageKind::ReplayInfo) {
+            continue;
+        }
+        if (kind == MessageKind::ExecOutputChunk) {
+            remote_exec::wire::ExecOutputChunk chunk;
+            TEST_ASSERT(
+                remote_exec::wire::decode(
+                    Json::parse(bytes_string(body), nullptr, false),
+                    &chunk,
+                    &decode_error
+                )
+            );
+            attached_output += chunk.text;
+            continue;
+        }
+        TEST_ASSERT(kind == MessageKind::ExecExit);
+        break;
+    }
+    TEST_ASSERT(attached_output.find("attach-done") != std::string::npos);
+
+    TEST_ASSERT(run_forward_interop(client, fd, control, tcp_echo, udp_echo));
 
     close_socket(fd);
     return 0;
@@ -1677,12 +2252,16 @@ void test_transcript_quota_details_over_mux() {
 
 int main(int argc, char** argv) {
 #ifndef _WIN32
-    if (argc == 4 && std::string(argv[1]) == "--client") {
-        return run_mux_client(argv[2], argv[3]);
+    if ((argc == 4 || argc == 6) && std::string(argv[1]) == "--client") {
+        return run_mux_client(argv[2], argv[3], argc == 6 ? argv[4] : "", argc == 6 ? argv[5] : "");
     }
 #endif
     if (argc != 1) {
-        std::fprintf(stderr, "usage: %s [--client <host:port> <target>]\n", argv[0]);
+        std::fprintf(
+            stderr,
+            "usage: %s [--client <host:port> <target> [<tcp-echo> <udp-echo>]]\n",
+            argv[0]
+        );
         return 2;
     }
     test_ownership_quotas();

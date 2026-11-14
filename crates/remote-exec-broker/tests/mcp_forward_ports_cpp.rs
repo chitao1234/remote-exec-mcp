@@ -7,8 +7,9 @@ use remote_exec_proto::public::{ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::public::{ForwardPortProtocol, ForwardPortsInput};
 use support::cpp_daemon::{
     CPP_MUX_TARGET_A, CPP_MUX_TARGET_B, CppDaemonBrokerFixture, CppMuxPairBrokerFixture,
-    CrashableCppDaemonBrokerFixture,
+    CrashableCppDaemonBrokerFixture, wait_for_forward_ready,
 };
+use support::{assert_stream_closed, spawn_tcp_echo, spawn_udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -683,6 +684,202 @@ async fn cpp_mux_udp_forward_rejects_peers_at_daemon_limit() {
         .expect("existing UDP peer should stay usable")
         .unwrap();
     assert_eq!(&buf[..read], b"peer-one-again");
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_tcp_forward_recovers_on_the_same_listener_after_link_drop() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_tcp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let mut before = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    before.write_all(b"before-drop").await.unwrap();
+    let mut echoed = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(5), before.read_exact(&mut echoed))
+        .await
+        .expect("initial forward should relay")
+        .unwrap();
+    assert_eq!(&echoed, b"before-drop");
+    drop(before);
+
+    fixture.drop_connections().await;
+    let entry = wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(20)).await;
+    assert_eq!(entry["phase"], "ready");
+    assert_eq!(entry["listen_endpoint"], listen_endpoint);
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(&listen_endpoint).await else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        };
+        if stream.write_all(b"after-drop").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let mut echoed = [0u8; 10];
+        match tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut echoed)).await {
+            Ok(Ok(_)) if &echoed == b"after-drop" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "forward did not relay after the broker-daemon link recovered"
+    );
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_udp_forward_recovers_on_the_same_listener_after_link_drop() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_udp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Udp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let before = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    before
+        .send_to(b"before-drop", &listen_endpoint)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(5), before.recv(&mut buffer))
+        .await
+        .expect("initial UDP forward should relay")
+        .unwrap();
+    assert_eq!(&buffer[..read], b"before-drop");
+
+    fixture.drop_connections().await;
+    let entry = wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(20)).await;
+    assert_eq!(entry["phase"], "ready");
+    assert_eq!(entry["listen_endpoint"], listen_endpoint);
+
+    let after = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut recovered = false;
+    for _ in 0..100 {
+        after
+            .send_to(b"after-drop", listen_endpoint.as_str())
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_millis(200), after.recv(&mut buffer)).await {
+            Ok(Ok(read)) if &buffer[..read] == b"after-drop" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "UDP forward did not relay after the broker-daemon link recovered"
+    );
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_tcp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let mut active = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    active.write_all(b"hold").await.unwrap();
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), active.read_exact(&mut echoed))
+        .await
+        .expect("active forward should relay")
+        .unwrap();
+    assert_eq!(&echoed, b"hold");
+
+    fixture.drop_connections().await;
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), active.read(&mut byte))
+        .await
+        .expect("active forwarded stream should close when the link drops");
+    assert_stream_closed(read, "active forwarded stream");
+
+    wait_for_forward_ready(&fixture.client, &forward_id, Duration::from_secs(20)).await;
+    let mut recovered = false;
+    for _ in 0..100 {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(&listen_endpoint).await else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        };
+        if stream.write_all(b"fresh").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let mut echoed = [0u8; 5];
+        match tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut echoed)).await {
+            Ok(Ok(_)) if &echoed == b"fresh" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "fresh streams did not relay after the link recovered"
+    );
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);

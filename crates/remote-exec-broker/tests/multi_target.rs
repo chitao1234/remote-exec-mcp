@@ -1181,6 +1181,12 @@ async fn mux_forward_recovers_after_transport_loss_with_an_active_stream() {
 
     cluster.daemon_a.drop_connections().await;
 
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), active.read(&mut byte))
+        .await
+        .expect("active forwarded stream should close when the link drops");
+    support::assert_stream_closed(read, "active forwarded stream");
+
     let started = std::time::Instant::now();
     loop {
         let attempt = async {
@@ -1233,14 +1239,14 @@ async fn mux_udp_forward_recovers_after_transport_loss() {
 
     cluster.daemon_a.drop_connections().await;
 
+    let after = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let started = std::time::Instant::now();
     loop {
-        client
+        after
             .send_to(b"after-loss", &listen_endpoint)
             .await
             .unwrap();
-        match tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buffer)).await
-        {
+        match tokio::time::timeout(Duration::from_millis(500), after.recv_from(&mut buffer)).await {
             Ok(Ok((read, _))) if &buffer[..read] == b"after-loss" => break,
             _ => {}
         }

@@ -26,10 +26,14 @@ async fn cpp_mux_client_interops_with_rust_daemon() {
 
     let target = "cpp-mux-interop-rust-daemon";
     let fixture = support::spawn::spawn_daemon(target).await;
+    let tcp_echo = support::spawn_tcp_echo_with_summary().await;
+    let udp_echo = support::spawn_udp_echo().await;
     let output = tokio::process::Command::new(&client)
         .arg("--client")
         .arg(fixture.addr.to_string())
         .arg(target)
+        .arg(tcp_echo.to_string())
+        .arg(udp_echo.to_string())
         .stdin(Stdio::null())
         .output()
         .await
