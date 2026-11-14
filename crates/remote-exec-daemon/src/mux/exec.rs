@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
+const FINISHED_EXEC_RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Serve one `ExecAttach` stream: replay window state, then live output.
 pub(crate) async fn serve_attach(
     mut stream: MuxStream,
@@ -83,8 +85,12 @@ pub(crate) async fn serve_attach(
     drop(tail);
     match result {
         Ok(true) => {
-            state.retire_exec_session(&attach.daemon_session_id).await;
-            ownership.release_session(&attach.daemon_session_id);
+            let session_id = attach.daemon_session_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(FINISHED_EXEC_RETENTION).await;
+                state.retire_exec_session(&session_id).await;
+                ownership.release_session(&session_id);
+            });
         }
         Ok(false) => {}
         Err(error) => {

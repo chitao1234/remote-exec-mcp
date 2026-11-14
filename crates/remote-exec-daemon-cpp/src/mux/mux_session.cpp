@@ -21,6 +21,12 @@
 #include "rpc/rpc_failures.h"
 #include "transfer/transfer_stream.h"
 
+namespace {
+
+constexpr std::uint64_t FINISHED_EXEC_RETENTION_MS = 30000U;
+
+} // namespace
+
 struct ExecAttachState {
     ExecAttachState()
         : stream_id(0U), daemon_session_id(), output(), next_offset(0U), seq(0U), timer(0U),
@@ -1615,11 +1621,28 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                     true
                 );
                 owner->exec_attaches_.erase(state_it);
-                if (owner->options_.exec != nullptr) {
-                    owner->options_.exec->retire_finished(held->daemon_session_id);
-                }
-                if (owner->options_.ownership) {
-                    owner->options_.ownership->release_session(held->daemon_session_id);
+                if (owner->options_.loop != nullptr) {
+                    ExecService* exec = owner->options_.exec;
+                    std::shared_ptr<MuxOwnership> ownership = owner->options_.ownership;
+                    const std::string session_id = held->daemon_session_id;
+                    owner->options_.loop->add_timer(
+                        platform::monotonic_ms() + FINISHED_EXEC_RETENTION_MS,
+                        [exec, ownership, session_id]() {
+                            if (exec != nullptr) {
+                                exec->retire_finished(session_id);
+                            }
+                            if (ownership) {
+                                ownership->release_session(session_id);
+                            }
+                        }
+                    );
+                } else {
+                    if (owner->options_.exec != nullptr) {
+                        owner->options_.exec->retire_finished(held->daemon_session_id);
+                    }
+                    if (owner->options_.ownership) {
+                        owner->options_.ownership->release_session(held->daemon_session_id);
+                    }
                 }
                 return;
             }

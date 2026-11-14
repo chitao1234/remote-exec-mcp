@@ -15,6 +15,7 @@ use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxHandle, MuxStream, RpcError, RpcOperation, read_frame,
     read_response_json, read_welcome, start_client, write_hello, write_json, write_request,
 };
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
     ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExportOpen, ForwardAccept,
@@ -564,66 +565,55 @@ impl DaemonLink {
         write_json(&mut stream, MessageKind::ExecAttach, attach)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
+
+        // The daemon answers an attach with either a replay/output frame or a
+        // structured error before any stream data. Surface the error instead of
+        // silently ending the relay stream.
+        let (first_kind, first_body) = read_frame(&mut stream)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        if first_kind == MessageKind::Error {
+            let error: DomainError = serde_json::from_slice(&first_body)
+                .map_err(|error| DaemonClientError::Decode(anyhow::Error::new(error)))?;
+            return Err(DaemonClientError::Rpc { error });
+        }
+        let first_event = decode_exec_event(first_kind, &first_body).ok_or_else(|| {
+            DaemonClientError::Decode(anyhow::anyhow!(
+                "unexpected exec attach frame {}",
+                first_kind.name()
+            ))
+        })?;
+        let first_terminal = matches!(first_event, SessionEvent::Exit { .. });
+
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (event_tx, event_rx) = mpsc::channel(64);
         let (ack_tx, mut ack_rx) = mpsc::channel::<u64>(64);
+        let _ = event_tx.send(first_event).await;
 
-        let reader_task = tokio::spawn(async move {
-            loop {
-                let Ok((kind, body)) = read_frame(&mut reader).await else {
-                    break;
-                };
-                let event = match kind {
-                    MessageKind::ReplayInfo => serde_json::from_slice::<ReplayInfo>(&body)
-                        .ok()
-                        .map(|info| {
-                            SessionEvent::ReplayInfo(ReplaySnapshot {
-                                earliest_offset: info.earliest_offset,
-                                total_bytes: info.total_bytes,
-                                gaps: info.gaps.into_iter().map(map_gap).collect(),
-                            })
-                        }),
-                    MessageKind::ExecOutputChunk => {
-                        serde_json::from_slice::<ExecOutputChunk>(&body)
-                            .ok()
-                            .map(|chunk| SessionEvent::Output {
-                                seq: chunk.seq,
-                                text: chunk.text,
-                            })
-                    }
-                    MessageKind::ExecGap => {
-                        serde_json::from_slice::<GapInfo>(&body)
-                            .ok()
-                            .map(|gap| SessionEvent::Gap {
-                                from_offset: gap.from_offset,
-                                to_offset: gap.to_offset,
-                            })
-                    }
-                    MessageKind::ExecExit => {
-                        if let Ok(frame) = serde_json::from_slice::<ExecExit>(&body) {
-                            let exit = match frame.signal {
-                                Some(signal) => SessionExit::Signaled(signal),
-                                None => SessionExit::Exited(frame.code),
-                            };
-                            let _ = event_tx
-                                .send(SessionEvent::Exit {
-                                    exit,
-                                    wall_time_ms: frame.wall_time_ms,
-                                })
-                                .await;
-                        }
+        let reader_task = if first_terminal {
+            tokio::spawn(async move {})
+        } else {
+            tokio::spawn(async move {
+                loop {
+                    let Ok((kind, body)) = read_frame(&mut reader).await else {
+                        break;
+                    };
+                    if kind == MessageKind::Error {
                         break;
                     }
-                    MessageKind::Error => break,
-                    _ => None,
-                };
-                if let Some(event) = event {
+                    let Some(event) = decode_exec_event(kind, &body) else {
+                        continue;
+                    };
+                    let terminal = matches!(event, SessionEvent::Exit { .. });
                     if event_tx.send(event).await.is_err() {
                         break;
                     }
+                    if terminal {
+                        break;
+                    }
                 }
-            }
-        });
+            })
+        };
 
         let ack_task = tokio::spawn(async move {
             while let Some(through_offset) = ack_rx.recv().await {
@@ -719,6 +709,45 @@ impl<'a> RpcInFlight<'a> {
 impl Drop for RpcInFlight<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn decode_exec_event(kind: MessageKind, body: &[u8]) -> Option<SessionEvent> {
+    match kind {
+        MessageKind::ReplayInfo => serde_json::from_slice::<ReplayInfo>(body).ok().map(|info| {
+            SessionEvent::ReplayInfo(ReplaySnapshot {
+                earliest_offset: info.earliest_offset,
+                total_bytes: info.total_bytes,
+                gaps: info.gaps.into_iter().map(map_gap).collect(),
+            })
+        }),
+        MessageKind::ExecOutputChunk => {
+            serde_json::from_slice::<ExecOutputChunk>(body)
+                .ok()
+                .map(|chunk| SessionEvent::Output {
+                    seq: chunk.seq,
+                    text: chunk.text,
+                })
+        }
+        MessageKind::ExecGap => {
+            serde_json::from_slice::<GapInfo>(body)
+                .ok()
+                .map(|gap| SessionEvent::Gap {
+                    from_offset: gap.from_offset,
+                    to_offset: gap.to_offset,
+                })
+        }
+        MessageKind::ExecExit => serde_json::from_slice::<ExecExit>(body).ok().map(|frame| {
+            let exit = match frame.signal {
+                Some(signal) => SessionExit::Signaled(signal),
+                None => SessionExit::Exited(frame.code),
+            };
+            SessionEvent::Exit {
+                exit,
+                wall_time_ms: frame.wall_time_ms,
+            }
+        }),
+        _ => None,
     }
 }
 
