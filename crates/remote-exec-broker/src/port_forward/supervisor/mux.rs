@@ -157,6 +157,9 @@ async fn run_mux_forward(
             break;
         };
 
+        listen_link
+            .add_forward_route(forward_id.clone(), inbound_tx.clone())
+            .await;
         if !first {
             match register_pair(&listen_link, &connect_link, &registration).await {
                 Ok(()) => {
@@ -183,10 +186,6 @@ async fn run_mux_forward(
             }
         }
         first = false;
-
-        listen_link
-            .add_forward_route(forward_id.clone(), inbound_tx.clone())
-            .await;
         let ended = run_relay(
             listen_link.clone(),
             connect_link.clone(),
