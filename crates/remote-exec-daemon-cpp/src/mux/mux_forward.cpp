@@ -225,8 +225,9 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     struct ForwardEntry {
         ForwardEntry()
             : role(ForwardRole::Listen), protocol(ForwardProtocol::Tcp), max_streams(1U),
-              udp_stream_id(0U), next_stream_seq(1U), active_streams(0U), udp_bound(false),
-              removed(false), reserved(false) {}
+              max_forward_queued_bytes(0U), max_udp_peers(0U), udp_stream_id(0U),
+              next_stream_seq(1U), active_streams(0U), udp_bound(false), removed(false),
+              reserved(false) {}
 
         std::string forward_id;
         ForwardRole role;
@@ -234,6 +235,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string connect_endpoint;
         std::string bound_endpoint;
         unsigned long max_streams;
+        std::uint64_t max_forward_queued_bytes;
+        unsigned long max_udp_peers;
         UniqueSocket listener;
         UniqueSocket udp_socket;
         std::uint32_t udp_stream_id;
@@ -389,6 +392,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     void close_udp_relay(const std::shared_ptr<UdpRelay>& relay, bool reset_mux);
     std::shared_ptr<UdpRelay> find_udp_relay(std::uint32_t stream_id) const;
     std::shared_ptr<TcpRelay> find_tcp_relay(std::uint32_t stream_id) const;
+    std::shared_ptr<ForwardEntry> entry_for_stream(std::uint32_t stream_id) const;
 
     Options options_;
     bool closed_;
@@ -449,8 +453,8 @@ bool MuxForwardManager::Impl::queued_within_limit(
     std::uint32_t stream_id,
     std::size_t extra
 ) const {
-    const unsigned long limit =
-        options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
+    const std::shared_ptr<ForwardEntry> entry = entry_for_stream(stream_id);
+    const unsigned long limit = entry ? entry->max_forward_queued_bytes : 0UL;
     if (limit == 0UL) {
         return false;
     }
@@ -576,6 +580,15 @@ bool MuxForwardManager::Impl::register_forward(
                              : limit;
     if (entry->max_streams == 0UL) {
         entry->max_streams = 1UL;
+    }
+    entry->max_forward_queued_bytes =
+        options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
+    entry->max_udp_peers = options_.limits != nullptr ? options_.limits->max_udp_binds : 0UL;
+    if (registration.max_forward_queued_bytes.has) {
+        entry->max_forward_queued_bytes = registration.max_forward_queued_bytes.value;
+    }
+    if (registration.max_udp_peers.has) {
+        entry->max_udp_peers = registration.max_udp_peers.value;
     }
 
     bool registered = true;
@@ -1054,6 +1067,22 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
     }
 }
 
+std::shared_ptr<MuxForwardManager::Impl::ForwardEntry> MuxForwardManager::Impl::entry_for_stream(
+    std::uint32_t stream_id
+) const {
+    const std::map<std::uint32_t, std::shared_ptr<TcpRelay>>::const_iterator tcp =
+        tcp_relays_.find(stream_id);
+    if (tcp != tcp_relays_.end() && tcp->second) {
+        return tcp->second->entry;
+    }
+    const std::map<std::uint32_t, std::shared_ptr<UdpRelay>>::const_iterator udp =
+        udp_relays_.find(stream_id);
+    if (udp != udp_relays_.end() && udp->second) {
+        return udp->second->entry;
+    }
+    return std::shared_ptr<ForwardEntry>();
+}
+
 std::shared_ptr<MuxForwardManager::Impl::TcpRelay> MuxForwardManager::Impl::find_tcp_relay(
     std::uint32_t stream_id
 ) const {
@@ -1143,8 +1172,7 @@ void MuxForwardManager::Impl::tcp_mux_data(
         return;
     }
     if (!relay->socket_ready) {
-        const unsigned long limit =
-            options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
+        const unsigned long limit = relay->entry ? relay->entry->max_forward_queued_bytes : 0UL;
         if (limit == 0UL) {
             reset_stream(relay->stream_id);
             close_tcp_relay(relay, false);
@@ -1161,8 +1189,7 @@ void MuxForwardManager::Impl::tcp_mux_data(
         return;
     }
 
-    const unsigned long limit =
-        options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
+    const unsigned long limit = relay->entry ? relay->entry->max_forward_queued_bytes : 0UL;
     if (limit == 0UL) {
         reset_stream(relay->stream_id);
         close_tcp_relay(relay, false);
@@ -1710,8 +1737,7 @@ void MuxForwardManager::Impl::udp_handle_datagram(
     }
 
     if (!relay->destination_ready) {
-        const unsigned long limit =
-            options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
+        const unsigned long limit = relay->entry ? relay->entry->max_forward_queued_bytes : 0UL;
         if (limit == 0UL) {
             return;
         }
@@ -1839,7 +1865,7 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
         return found->second;
     }
 
-    const unsigned long limit = options_.limits != nullptr ? options_.limits->max_udp_binds : 0UL;
+    const unsigned long limit = relay->entry ? relay->entry->max_udp_peers : 0UL;
     if (limit == 0UL) {
         return std::shared_ptr<UdpPeer>();
     }

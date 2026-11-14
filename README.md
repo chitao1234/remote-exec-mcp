@@ -508,7 +508,7 @@ Default-hidden file tools:
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`
 - re-registers and rebinds after a broker-daemon link loss or daemon restart;
-  Rust daemon listeners survive a short grace window and are reused, while
+  Rust and C++ daemon listeners survive a short grace window and are reused, while
   active TCP streams and UDP per-peer connector state are lost
 
 ## Local Semantics

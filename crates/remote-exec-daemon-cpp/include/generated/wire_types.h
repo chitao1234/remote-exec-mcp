@@ -355,6 +355,14 @@ struct ForwardRegister {
     std::string connect_endpoint{};
     // Optional per-forward stream cap.
     Optional<std::uint32_t> max_streams{};
+    // Optional per-stream queued-byte cap.
+    Optional<std::uint64_t> max_pending_tcp_bytes_per_stream{};
+    // Optional per-forward queued-byte cap.
+    Optional<std::uint64_t> max_pending_tcp_bytes_per_forward{};
+    // Optional forward-stream queued-byte cap.
+    Optional<std::uint64_t> max_forward_queued_bytes{};
+    // Optional per-forward UDP peer cap.
+    Optional<std::uint32_t> max_udp_peers{};
 };
 
 // Remove a forward.

@@ -43,6 +43,18 @@ pub struct ForwardRegister {
     /// Optional per-forward stream cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u32>,
+    /// Optional per-stream queued-byte cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pending_tcp_bytes_per_stream: Option<u64>,
+    /// Optional per-forward queued-byte cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pending_tcp_bytes_per_forward: Option<u64>,
+    /// Optional forward-stream queued-byte cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_forward_queued_bytes: Option<u64>,
+    /// Optional per-forward UDP peer cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_udp_peers: Option<u32>,
 }
 
 /// Remove a forward.

@@ -565,23 +565,20 @@ async fn real_cpp_daemon_releases_listener_after_broker_crash() {
 
     fixture.kill_broker().await;
 
-    // Production daemons retain detached listeners for a 10-second resume
-    // window. Allow expiry and cleanup to finish before requiring a rebind.
-    let (reopened_client, reopened_forward_id) = fixture
-        .wait_for_public_forward_reopen(&listen_endpoint, Duration::from_secs(20))
-        .await;
-
-    let closed = reopened_client
-        .call_tool(
-            "forward_ports",
-            &ForwardPortsInput::Close {
-                forward_ids: vec![reopened_forward_id.into()],
-            },
-        )
-        .await
-        .unwrap();
-    assert!(!closed.is_error, "close failed: {}", closed.text_output);
-    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+    // The C++ daemon retains the listener for a 10-second grace window. It is
+    // still bound but not accepting; after expiry the port is released.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let during_grace = tokio::net::TcpStream::connect(&listen_endpoint).await;
+    assert!(
+        during_grace.is_ok(),
+        "C++ listener should remain bound during grace: {during_grace:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let after_grace = tokio::net::TcpStream::connect(&listen_endpoint).await;
+    assert!(
+        after_grace.is_err(),
+        "C++ listener should be released after grace"
+    );
 }
 
 #[tokio::test]

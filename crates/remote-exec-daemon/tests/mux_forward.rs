@@ -83,6 +83,10 @@ async fn register(
             listen_endpoint,
             connect_endpoint,
             max_streams: Some(4),
+            max_pending_tcp_bytes_per_stream: None,
+            max_pending_tcp_bytes_per_forward: None,
+            max_forward_queued_bytes: None,
+            max_udp_peers: None,
         },
     )
     .await;
@@ -256,6 +260,10 @@ async fn tcp_forward_register_reports_bind_conflict() {
             listen_endpoint: endpoint.clone(),
             connect_endpoint: "127.0.0.1:9".to_string(),
             max_streams: Some(1),
+            max_pending_tcp_bytes_per_stream: None,
+            max_pending_tcp_bytes_per_forward: None,
+            max_forward_queued_bytes: None,
+            max_udp_peers: None,
         },
     )
     .await;
@@ -284,6 +292,10 @@ async fn tcp_forward_register_reports_unresolvable_endpoint() {
             listen_endpoint: endpoint.clone(),
             connect_endpoint: "127.0.0.1:9".to_string(),
             max_streams: Some(1),
+            max_pending_tcp_bytes_per_stream: None,
+            max_pending_tcp_bytes_per_forward: None,
+            max_forward_queued_bytes: None,
+            max_udp_peers: None,
         },
     )
     .await;
@@ -324,6 +336,10 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
             listen_endpoint: format!("127.0.0.1:{}", free_port()),
             connect_endpoint: echo.to_string(),
             max_streams: Some(4),
+            max_pending_tcp_bytes_per_stream: None,
+            max_pending_tcp_bytes_per_forward: None,
+            max_forward_queued_bytes: None,
+            max_udp_peers: None,
         },
     )
     .await;
@@ -345,6 +361,10 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
         listen_endpoint: "127.0.0.1:0".to_string(),
         connect_endpoint: echo.to_string(),
         max_streams: Some(4),
+        max_pending_tcp_bytes_per_stream: None,
+        max_pending_tcp_bytes_per_forward: None,
+        max_forward_queued_bytes: None,
+        max_udp_peers: None,
     };
 
     let bound = {

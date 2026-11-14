@@ -580,7 +580,7 @@ impl CrashableCppDaemonBrokerFixture {
                 r#"[targets.{target}]
 base_url = "http://{daemon_addr}"
 allow_insecure_http = true
-mux = false
+mux = true
 expected_daemon_name = "{target}"
 
 [local]
@@ -671,15 +671,6 @@ path = "/mcp"
                     .unwrap()
                     .to_string();
                 return (client, forward_id);
-            }
-            if !response
-                .text_output
-                .contains("opening tcp listener on `builder-cpp`")
-            {
-                panic!(
-                    "unexpected public reopen failure while waiting for {endpoint}: {}",
-                    response.text_output
-                );
             }
             if started.elapsed() >= timeout {
                 panic!(

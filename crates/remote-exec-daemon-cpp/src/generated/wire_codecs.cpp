@@ -1951,6 +1951,62 @@ bool decode(const Json& value, ForwardRegister* out, std::string* error) {
             out->max_streams.has = true;
         }
     }
+    {
+        const auto it = value.find("max_pending_tcp_bytes_per_stream");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->max_pending_tcp_bytes_per_stream.value,
+                    "ForwardRegister.max_pending_tcp_bytes_per_stream",
+                    error
+                )) {
+                return false;
+            }
+            out->max_pending_tcp_bytes_per_stream.has = true;
+        }
+    }
+    {
+        const auto it = value.find("max_pending_tcp_bytes_per_forward");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->max_pending_tcp_bytes_per_forward.value,
+                    "ForwardRegister.max_pending_tcp_bytes_per_forward",
+                    error
+                )) {
+                return false;
+            }
+            out->max_pending_tcp_bytes_per_forward.has = true;
+        }
+    }
+    {
+        const auto it = value.find("max_forward_queued_bytes");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->max_forward_queued_bytes.value,
+                    "ForwardRegister.max_forward_queued_bytes",
+                    error
+                )) {
+                return false;
+            }
+            out->max_forward_queued_bytes.has = true;
+        }
+    }
+    {
+        const auto it = value.find("max_udp_peers");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(
+                    *it,
+                    &out->max_udp_peers.value,
+                    "ForwardRegister.max_udp_peers",
+                    error
+                )) {
+                return false;
+            }
+            out->max_udp_peers.has = true;
+        }
+    }
     return true;
 }
 
@@ -1963,6 +2019,18 @@ Json encode(const ForwardRegister& value) {
     out["connect_endpoint"] = value.connect_endpoint;
     if (value.max_streams.has) {
         out["max_streams"] = value.max_streams.value;
+    }
+    if (value.max_pending_tcp_bytes_per_stream.has) {
+        out["max_pending_tcp_bytes_per_stream"] = value.max_pending_tcp_bytes_per_stream.value;
+    }
+    if (value.max_pending_tcp_bytes_per_forward.has) {
+        out["max_pending_tcp_bytes_per_forward"] = value.max_pending_tcp_bytes_per_forward.value;
+    }
+    if (value.max_forward_queued_bytes.has) {
+        out["max_forward_queued_bytes"] = value.max_forward_queued_bytes.value;
+    }
+    if (value.max_udp_peers.has) {
+        out["max_udp_peers"] = value.max_udp_peers.value;
     }
     return out;
 }
