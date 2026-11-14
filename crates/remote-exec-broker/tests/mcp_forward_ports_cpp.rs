@@ -990,6 +990,208 @@ async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
 }
 
 #[tokio::test]
+async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_udp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Udp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buffer = [0u8; 1024];
+    client
+        .send_to(b"udp-before", &listen_endpoint)
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+        .await
+        .expect("initial UDP forward should relay")
+        .unwrap();
+    assert_eq!(&buffer[..read], b"udp-before");
+
+    fixture.drop_target_connections(1).await;
+
+    let started = std::time::Instant::now();
+    loop {
+        client
+            .send_to(b"udp-after", listen_endpoint.as_str())
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buffer)).await {
+            Ok(Ok(read)) if &buffer[..read] == b"udp-after" => break,
+            _ => {}
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "UDP forward did not recover after connect-side link loss"
+        );
+    }
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_a = spawn_tcp_echo().await;
+    let echo_b = spawn_tcp_echo().await;
+
+    let down = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_b.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!down.is_error, "open failed: {}", down.text_output);
+    let down_listen = down.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let healthy = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_A,
+            "127.0.0.1:0".to_string(),
+            echo_a.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!healthy.is_error, "open failed: {}", healthy.text_output);
+    let healthy_listen = healthy.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut socket = tokio::net::TcpStream::connect(&healthy_listen)
+        .await
+        .unwrap();
+    socket.write_all(b"before").await.unwrap();
+    let mut buffer = [0u8; 6];
+    socket.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"before");
+    drop(socket);
+
+    fixture.drop_target_connections(1).await;
+
+    let mut flooded = Vec::new();
+    for _ in 0..80 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(&down_listen).await {
+            flooded.push(stream);
+        }
+    }
+
+    let mut socket = tokio::net::TcpStream::connect(&healthy_listen)
+        .await
+        .unwrap();
+    socket.write_all(b"after").await.unwrap();
+    let mut buffer = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buffer))
+        .await
+        .expect("healthy C++ forward should not stall behind a reconnecting forward")
+        .unwrap();
+    assert_eq!(&buffer, b"after");
+    drop(flooded);
+}
+
+#[tokio::test]
+async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
+    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
+        return;
+    };
+    let echo_addr = spawn_tcp_echo().await;
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let opened = &open.structured_content["forwards"][0];
+    let forward_id = opened["forward_id"].as_str().unwrap().to_string();
+    let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
+
+    let mut socket = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    socket.write_all(b"before").await.unwrap();
+    let mut echoed = [0u8; 6];
+    socket.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"before");
+    drop(socket);
+
+    fixture.stop_target_proxy(1);
+    fixture.drop_target_connections(1).await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let listed = fixture
+            .client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::List {
+                    listen_side: None,
+                    connect_side: None,
+                    forward_ids: vec![ForwardId::new(forward_id.clone())],
+                },
+            )
+            .await
+            .unwrap();
+        let entry = &listed.structured_content["forwards"][0];
+        if entry["phase"] == "reconnecting" {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "forward did not enter reconnecting: {entry}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+
+    let started = std::time::Instant::now();
+    loop {
+        match tokio::net::TcpListener::bind(&listen_endpoint).await {
+            Ok(listener) => {
+                drop(listener);
+                break;
+            }
+            Err(_) => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "listener `{listen_endpoint}` was not released after close"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn cpp_mux_tcp_forward_reports_bind_conflict() {
     let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
         return;

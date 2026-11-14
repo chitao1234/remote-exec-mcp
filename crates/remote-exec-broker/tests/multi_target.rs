@@ -563,7 +563,7 @@ async fn mux_cluster_forwards_tcp_on_the_same_daemon() {
         .broker
         .open_tcp_forward(
             DEFAULT_TEST_TARGET,
-            "builder-b",
+            DEFAULT_TEST_TARGET,
             "127.0.0.1:0",
             &echo_addr.to_string(),
         )
@@ -1292,6 +1292,192 @@ async fn connect_side_link_loss_keeps_the_listen_listener() {
             "forward did not recover after connect-side link loss"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn connect_side_link_loss_recovers_udp_forward() {
+    let cluster = support::spawn_mux_cluster().await;
+    let echo_addr = support::spawn_udp_echo().await;
+    let open = cluster
+        .broker
+        .open_udp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let listen_endpoint = open.listen_endpoint();
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buffer = [0u8; 64];
+
+    client
+        .send_to(b"udp-before", &listen_endpoint)
+        .await
+        .unwrap();
+    let (read, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+        .await
+        .expect("initial UDP reply")
+        .unwrap();
+    assert_eq!(&buffer[..read], b"udp-before");
+
+    cluster.daemon_b.drop_connections().await;
+
+    let started = std::time::Instant::now();
+    loop {
+        client
+            .send_to(b"udp-after", &listen_endpoint)
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buffer)).await
+        {
+            Ok(Ok((read, _))) if &buffer[..read] == b"udp-after" => break,
+            _ => {}
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "UDP forward did not recover after connect-side link loss"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link() {
+    let cluster = support::spawn_mux_cluster().await;
+    let echo_b = support::spawn_tcp_echo().await;
+    let echo_a = support::spawn_tcp_echo().await;
+
+    let down = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_b.to_string(),
+        )
+        .await;
+    let down_listen = down.listen_endpoint();
+    let healthy = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            DEFAULT_TEST_TARGET,
+            "127.0.0.1:0",
+            &echo_a.to_string(),
+        )
+        .await;
+    let healthy_listen = healthy.listen_endpoint();
+
+    let mut socket = tokio::net::TcpStream::connect(&healthy_listen)
+        .await
+        .unwrap();
+    socket.write_all(b"before").await.unwrap();
+    let mut buffer = [0u8; 6];
+    socket.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"before");
+    drop(socket);
+
+    cluster.daemon_b.drop_connections().await;
+
+    let mut flooded = Vec::new();
+    for _ in 0..80 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(&down_listen).await {
+            flooded.push(stream);
+        }
+    }
+
+    let mut socket = tokio::net::TcpStream::connect(&healthy_listen)
+        .await
+        .unwrap();
+    socket.write_all(b"after").await.unwrap();
+    let mut buffer = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buffer))
+        .await
+        .expect("healthy forward should not stall behind a reconnecting forward")
+        .unwrap();
+    assert_eq!(&buffer, b"after");
+    drop(flooded);
+}
+
+#[tokio::test]
+async fn close_during_connect_side_outage_releases_the_listener() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let echo_addr = support::spawn_tcp_echo().await;
+    let open = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo_addr.to_string(),
+        )
+        .await;
+    let forward_id = open.forward_id();
+    let listen_endpoint = open.listen_endpoint();
+
+    let mut socket = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    socket.write_all(b"before").await.unwrap();
+    let mut buffer = [0u8; 6];
+    socket.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"before");
+    drop(socket);
+
+    cluster.daemon_b.stop_proxy();
+    cluster.daemon_b.drop_connections().await;
+
+    let started = std::time::Instant::now();
+    loop {
+        let listed = cluster
+            .broker
+            .call_tool(
+                "forward_ports",
+                serde_json::json!({
+                    "action": "list",
+                    "forward_ids": [forward_id]
+                }),
+            )
+            .await;
+        let entry = &listed.structured_content["forwards"][0];
+        if entry["phase"] == "reconnecting" {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "forward did not enter reconnecting: {entry}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let closed = cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({
+                "action": "close",
+                "forward_ids": [forward_id]
+            }),
+        )
+        .await;
+    assert!(!closed.is_error, "close failed: {}", closed.text_output);
+
+    let started = std::time::Instant::now();
+    loop {
+        match tokio::net::TcpListener::bind(&listen_endpoint).await {
+            Ok(listener) => {
+                drop(listener);
+                break;
+            }
+            Err(_) => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "listener `{listen_endpoint}` was not released after close"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
 }
 

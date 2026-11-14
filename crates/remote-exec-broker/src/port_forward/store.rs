@@ -18,7 +18,6 @@ use super::BrokerPortForwardLimits;
 use super::side::SideOwner;
 use super::supervisor::wait_for_forward_task_stop;
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 const RECONNECT_LIMIT_EXCEEDED: &str =
     "port_forward_limit_exceeded: broker reconnecting forward limit reached";
 const OPEN_LIMIT_EXCEEDED: &str = "port_forward_limit_exceeded: broker open forward limit reached";
@@ -128,7 +127,6 @@ pub struct PortForwardStore {
     close_lock: Arc<Mutex<()>>,
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect and accounting")]
 impl PortForwardStore {
     pub async fn has_forward_involving(&self, target: &str) -> bool {
         let state = read_store_state(&self.state);
@@ -420,29 +418,6 @@ impl PortForwardStore {
         });
     }
 
-    pub(super) async fn record_dropped_udp_datagrams(&self, forward_id: &str, count: u64) {
-        if count == 0 {
-            return;
-        }
-        self.mutate_entry(forward_id, |entry| {
-            entry.dropped_udp_datagrams = entry.dropped_udp_datagrams.saturating_add(count);
-        });
-    }
-
-    pub(super) async fn record_dropped_tcp_streams_and_release_active(
-        &self,
-        forward_id: &str,
-        count: u64,
-    ) {
-        if count == 0 {
-            return;
-        }
-        self.mutate_entry(forward_id, |entry| {
-            entry.dropped_tcp_streams = entry.dropped_tcp_streams.saturating_add(count);
-            release_active_tcp_streams(entry, count);
-        });
-    }
-
     pub(super) async fn release_active_tcp_stream(&self, forward_id: &str) {
         self.mutate_entry(forward_id, |entry| {
             release_active_tcp_streams(entry, 1);
@@ -478,23 +453,6 @@ impl PortForwardStore {
         with_phase_adjustment(&mut state, forward_id, |entry| {
             prepare_reconnect_entry(entry);
             mark_side_reconnecting(side_state_mut(entry, role), error);
-            entry.phase = derive_phase(entry);
-        });
-        Ok(())
-    }
-
-    pub async fn mark_connect_reopening_after_listen_recovery(
-        &self,
-        forward_id: &str,
-        error: String,
-        max_reconnecting_forwards: usize,
-    ) -> anyhow::Result<()> {
-        let mut state = self.state_write();
-        ensure_reconnect_capacity(&mut state, forward_id, max_reconnecting_forwards)?;
-        with_phase_adjustment(&mut state, forward_id, |entry| {
-            prepare_reconnect_entry(entry);
-            mark_side_ready(&mut entry.listen_state);
-            mark_side_reconnecting(&mut entry.connect_state, error);
             entry.phase = derive_phase(entry);
         });
         Ok(())
@@ -655,7 +613,6 @@ impl PortForwardStoreState {
     }
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn ensure_reconnect_capacity(
     state: &mut PortForwardStoreState,
     forward_id: &str,
@@ -677,13 +634,11 @@ fn ensure_reconnect_capacity(
     Ok(())
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn prepare_reconnect_entry(entry: &mut ForwardPortEntry) {
     entry.reconnect_attempts += 1;
     entry.last_reconnect_at = Some(Timestamp::now());
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn side_state_mut(
     entry: &mut ForwardPortEntry,
     role: ForwardPortSideRole,
@@ -694,19 +649,11 @@ fn side_state_mut(
     }
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn mark_side_reconnecting(side: &mut ForwardPortSideState, error: String) {
     side.health = ForwardPortSideHealth::Reconnecting;
     side.last_error = Some(error);
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
-fn mark_side_ready(side: &mut ForwardPortSideState) {
-    side.health = ForwardPortSideHealth::Ready;
-    side.last_error = None;
-}
-
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn release_active_tcp_streams(entry: &mut ForwardPortEntry, count: u64) {
     entry.active_tcp_streams = entry.active_tcp_streams.saturating_sub(count);
 }
@@ -715,7 +662,6 @@ fn is_reconnecting_entry(entry: &ForwardPortEntry) -> bool {
     entry.status == ForwardPortStatus::Open && derive_phase(entry) == ForwardPortPhase::Reconnecting
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn adjust_reconnecting_count(count: &mut usize, before: bool, after: bool) {
     match (before, after) {
         (false, true) => *count += 1,
@@ -724,7 +670,6 @@ fn adjust_reconnecting_count(count: &mut usize, before: bool, after: bool) {
     }
 }
 
-#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn with_phase_adjustment(
     state: &mut PortForwardStoreState,
     forward_id: &str,
@@ -1023,47 +968,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_connect_reopening_after_listen_recovery_is_atomic() {
-        let store = PortForwardStore::default();
-        store.insert(test_record("fwd_staged")).await;
-
-        store
-            .mark_reconnecting(
-                "fwd_staged",
-                ForwardPortSideRole::Listen,
-                "listen-side tunnel lost".to_string(),
-                16,
-            )
-            .await
-            .unwrap();
-        store
-            .mark_connect_reopening_after_listen_recovery(
-                "fwd_staged",
-                "connect-side tunnel reopening after listen-side recovery".to_string(),
-                16,
-            )
-            .await
-            .unwrap();
-
-        let reconnecting = store.list(&filter_one("fwd_staged")).await.remove(0);
-        assert_eq!(reconnecting.status, ForwardPortStatus::Open);
-        assert_eq!(reconnecting.phase, ForwardPortPhase::Reconnecting);
-        assert_eq!(
-            reconnecting.listen_state.health,
-            ForwardPortSideHealth::Ready
-        );
-        assert_eq!(reconnecting.listen_state.last_error, None);
-        assert_eq!(
-            reconnecting.connect_state.health,
-            ForwardPortSideHealth::Reconnecting
-        );
-        assert_eq!(
-            reconnecting.connect_state.last_error.as_deref(),
-            Some("connect-side tunnel reopening after listen-side recovery")
-        );
-    }
-
-    #[tokio::test]
     async fn mark_ready_releases_reconnecting_capacity() {
         let store = PortForwardStore::default();
         store.insert(test_record("fwd_ready_first")).await;
@@ -1146,31 +1050,6 @@ mod tests {
         store.release_active_tcp_stream("fwd_streams").await;
         let released = store.list(&filter_one("fwd_streams")).await.remove(0);
         assert_eq!(released.active_tcp_streams, 0);
-    }
-
-    #[tokio::test]
-    async fn drop_accounting_updates_public_counters_without_underflow() {
-        let store = PortForwardStore::default();
-        store.insert(test_record("fwd_drops")).await;
-
-        store.record_dropped_tcp_streams("fwd_drops", 2).await;
-        store.record_dropped_udp_datagrams("fwd_drops", 3).await;
-        assert!(store.try_reserve_active_tcp_stream("fwd_drops", 2).await);
-        store
-            .record_dropped_tcp_streams_and_release_active("fwd_drops", 5)
-            .await;
-
-        let counted = store.list(&filter_one("fwd_drops")).await.remove(0);
-        assert_eq!(counted.dropped_tcp_streams, 7);
-        assert_eq!(counted.dropped_udp_datagrams, 3);
-        assert_eq!(counted.active_tcp_streams, 0);
-
-        store
-            .record_dropped_tcp_streams_and_release_active("fwd_drops", 1)
-            .await;
-        let active_drop = store.list(&filter_one("fwd_drops")).await.remove(0);
-        assert_eq!(active_drop.dropped_tcp_streams, 8);
-        assert_eq!(active_drop.active_tcp_streams, 0);
     }
 
     #[tokio::test]

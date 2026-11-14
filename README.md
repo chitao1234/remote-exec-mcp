@@ -505,7 +505,7 @@ Default-hidden file tools:
   system errors include `details.system_error`, `details.os_code`, and
   `details.endpoint`
 - relay-time connect/accept/read/write failures reset the affected stream;
-  Rust records structured system-error details and C++ logs the failure context
+  Rust records structured system-error details; both reset the affected stream
 - reports `phase`, side health, reconnect counters, and broker-configured limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`

@@ -162,7 +162,12 @@ impl ForwardManager {
                     "forward role is already registered with different settings",
                 ));
             }
-            if entry.detached_at.is_none() && entry.connection_id == self.connection_id {
+            let listener_stopped = entry.listener.is_some()
+                && entry.task.as_ref().is_none_or(|task| task.is_finished());
+            if entry.detached_at.is_none()
+                && entry.connection_id == self.connection_id
+                && !listener_stopped
+            {
                 return Ok(entry.bound_endpoint.clone());
             }
             entry.cancel.cancel();

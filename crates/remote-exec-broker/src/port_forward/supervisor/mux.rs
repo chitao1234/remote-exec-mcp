@@ -153,10 +153,12 @@ async fn run_mux_forward(
 ) {
     let forward_id = registration.forward_id.as_str().to_string();
     loop {
-        let Some(listen_link) = wait_for_link(&listen_side, &cancel).await else {
+        let Some(listen_link) = wait_for_link(&listen_side, &cancel, &mut inbound).await else {
+            cleanup_forward(&forward_id, &listen_side, &connect_side).await;
             break;
         };
-        let Some(connect_link) = wait_for_link(&connect_side, &cancel).await else {
+        let Some(connect_link) = wait_for_link(&connect_side, &cancel, &mut inbound).await else {
+            cleanup_forward(&forward_id, &listen_side, &connect_side).await;
             break;
         };
 
@@ -359,6 +361,7 @@ async fn register_pair(
 async fn wait_for_link(
     side: &SideHandle,
     cancel: &CancellationToken,
+    inbound: &mut mpsc::Receiver<crate::daemon_link::InboundForward>,
 ) -> Option<Arc<crate::daemon_link::DaemonLink>> {
     loop {
         if let Some(link) = side.daemon_link().filter(|link| !link.is_closed()) {
@@ -366,8 +369,22 @@ async fn wait_for_link(
         }
         tokio::select! {
             _ = cancel.cancelled() => return None,
+            _ = inbound.recv() => {
+                // Drop accepts that arrive while this forward is waiting for
+                // its missing link instead of blocking the shared dispatcher.
+            }
             _ = tokio::time::sleep(RECONNECT_POLL) => {}
         }
+    }
+}
+
+async fn cleanup_forward(forward_id: &str, listen_side: &SideHandle, connect_side: &SideHandle) {
+    if let Some(link) = listen_side.daemon_link().filter(|link| !link.is_closed()) {
+        link.remove_forward_route(forward_id).await;
+        let _ = link.remove_forward(forward_id).await;
+    }
+    if let Some(link) = connect_side.daemon_link().filter(|link| !link.is_closed()) {
+        let _ = link.remove_forward(forward_id).await;
     }
 }
 

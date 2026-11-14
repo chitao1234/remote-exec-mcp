@@ -1,8 +1,10 @@
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{
     ForwardPortEntry, ForwardPortPhase, ForwardPortStatus, ForwardPortsAction, ForwardPortsInput,
     ForwardPortsResult,
 };
+use remote_exec_proto::rpc::RpcErrorCode;
 
 use crate::mcp_server::ToolCallOutput;
 use crate::port_forward::{PortForwardFilter, open_forward};
@@ -55,24 +57,25 @@ fn input_targets(input: &ForwardPortsInput) -> Vec<&str> {
     targets
 }
 
+fn bad_request(message: &str) -> anyhow::Error {
+    anyhow::Error::new(DomainError::new(RpcErrorCode::BadRequest, message))
+}
+
 async fn open_forwards(
     state: &crate::BrokerState,
     listen_side_name: String,
     connect_side_name: String,
     forwards: Vec<remote_exec_proto::public::ForwardPortSpec>,
 ) -> anyhow::Result<ToolCallOutput> {
-    anyhow::ensure!(
-        !forwards.is_empty(),
-        "`forwards` must contain at least one entry"
-    );
-    anyhow::ensure!(
-        !listen_side_name.is_empty(),
-        "`listen_side` must not be empty"
-    );
-    anyhow::ensure!(
-        !connect_side_name.is_empty(),
-        "`connect_side` must not be empty"
-    );
+    if forwards.is_empty() {
+        return Err(bad_request("`forwards` must contain at least one entry"));
+    }
+    if listen_side_name.is_empty() {
+        return Err(bad_request("`listen_side` must not be empty"));
+    }
+    if connect_side_name.is_empty() {
+        return Err(bad_request("`connect_side` must not be empty"));
+    }
 
     tracing::info!(
         tool = "forward_ports",

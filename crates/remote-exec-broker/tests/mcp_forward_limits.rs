@@ -54,6 +54,42 @@ async fn broker_open_limit_returns_resource_exhausted_details() {
 }
 
 #[tokio::test]
+async fn broker_side_pair_limit_returns_resource_exhausted_details() {
+    let fixture = support::spawners::spawn_broker_local_only_with_port_forward_limits(
+        "[port_forward_limits]\nmax_forwards_per_side_pair = 1\n",
+    )
+    .await;
+    let echo = support::spawn_tcp_echo().await;
+
+    let first = fixture
+        .raw_call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+    assert!(!first.is_error, "first open failed: {}", first.text_output);
+
+    let second = fixture
+        .raw_call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+    assert!(
+        second.is_error,
+        "second open should exceed the side-pair limit"
+    );
+    assert_eq!(
+        second.structured_content["error"]["code"],
+        "forward_limit_exceeded"
+    );
+    assert_eq!(
+        second.structured_content["error"]["details"]["resource"],
+        "side_pair_forwards"
+    );
+}
+
+#[tokio::test]
 async fn invalid_forward_endpoint_returns_invalid_input() {
     let fixture = support::spawners::spawn_broker_local_only().await;
     let echo = support::spawn_tcp_echo().await;

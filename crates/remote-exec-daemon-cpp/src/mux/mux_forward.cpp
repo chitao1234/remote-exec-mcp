@@ -549,6 +549,26 @@ bool MuxForwardManager::Impl::register_forward(
         if (existing->second && existing->second->role == registration.role
             && existing->second->protocol == registration.protocol
             && existing->second->connect_endpoint == registration.connect_endpoint) {
+            if (registration.role == ForwardRole::Listen
+                && registration.protocol == ForwardProtocol::Udp && !existing->second->udp_bound) {
+                std::string bound;
+                if (!register_udp_listener(
+                        existing->second,
+                        registration.listen_endpoint,
+                        UniqueSocket(),
+                        std::string(),
+                        error,
+                        &bound,
+                        error_code,
+                        error_details
+                    )) {
+                    return false;
+                }
+                if (endpoint != nullptr) {
+                    *endpoint = bound;
+                }
+                return true;
+            }
             if (endpoint != nullptr) {
                 *endpoint = existing->second->bound_endpoint;
             }
