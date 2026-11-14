@@ -681,7 +681,14 @@ async fn relay_udp_connect(
         }
     });
 
-    let mut peers: HashMap<String, (Arc<UdpSocket>, CancellationToken)> = HashMap::new();
+    let mut peers: HashMap<
+        String,
+        (
+            Arc<UdpSocket>,
+            CancellationToken,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
     let mut pending_peer: Option<String> = None;
     loop {
         let frame = tokio::select! {
@@ -702,7 +709,7 @@ async fn relay_udp_connect(
                     continue;
                 };
                 let socket = match peers.get(&peer) {
-                    Some((socket, _)) => socket.clone(),
+                    Some((socket, _, _)) => socket.clone(),
                     None => {
                         if peers.len() >= max_udp_peers {
                             tracing::debug!(
@@ -725,7 +732,7 @@ async fn relay_udp_connect(
                         let socket_for_read = socket.clone();
                         let read_cancel = cancel.child_token();
                         let peer_cancel = read_cancel.clone();
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
                             let mut buffer = vec![0u8; 65_536];
                             loop {
                                 let received = tokio::select! {
@@ -755,7 +762,7 @@ async fn relay_udp_connect(
                                 }
                             }
                         });
-                        peers.insert(peer.clone(), (socket.clone(), peer_cancel));
+                        peers.insert(peer.clone(), (socket.clone(), peer_cancel, task));
                         socket
                     }
                 };
@@ -774,6 +781,10 @@ async fn relay_udp_connect(
         }
     }
     writer_task.abort();
+    for (_, peer_cancel, task) in peers.into_values() {
+        peer_cancel.cancel();
+        task.abort();
+    }
     Ok(())
 }
 

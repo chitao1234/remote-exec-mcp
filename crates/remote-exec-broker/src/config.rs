@@ -395,6 +395,8 @@ impl SseInterval {
 pub struct TargetConfig {
     pub base_url: String,
     #[serde(default)]
+    pub alternative_addresses: Vec<String>,
+    #[serde(default)]
     pub timeouts: TargetTimeoutConfig,
     #[serde(default)]
     pub ca_pem: Option<PathBuf>,
@@ -522,6 +524,10 @@ impl TargetConfig {
 
         if self.is_reverse() {
             anyhow::ensure!(
+                self.alternative_addresses.is_empty(),
+                "target `{name}` uses reverse mode; configure alternative_addresses in the daemon reverse settings"
+            );
+            anyhow::ensure!(
                 !self.skip_server_name_verification,
                 "target `{name}` cannot set skip_server_name_verification in reverse mode"
             );
@@ -533,10 +539,37 @@ impl TargetConfig {
         }
 
         if self.base_url.starts_with("http://") {
-            return self.validate_http_transport(name);
+            self.validate_http_transport(name)?;
+        } else {
+            self.validate_https_transport(name)?;
         }
 
-        self.validate_https_transport(name)
+        let base = reqwest::Url::parse(&self.base_url)
+            .map_err(|error| anyhow::anyhow!("target `{name}` has invalid base_url: {error}"))?;
+        for (index, address) in self.alternative_addresses.iter().enumerate() {
+            let candidate = reqwest::Url::parse(address).map_err(|error| {
+                anyhow::anyhow!(
+                    "target `{name}` alternative_addresses[{index}] is invalid: {error}"
+                )
+            })?;
+            anyhow::ensure!(
+                candidate.scheme() == base.scheme(),
+                "target `{name}` alternative_addresses[{index}] must use the same transport as base_url"
+            );
+            anyhow::ensure!(
+                candidate.host_str().is_some() && candidate.port_or_known_default().is_some(),
+                "target `{name}` alternative_addresses[{index}] must include a host and port"
+            );
+            anyhow::ensure!(
+                candidate.username().is_empty()
+                    && candidate.password().is_none()
+                    && candidate.path() == "/"
+                    && candidate.query().is_none()
+                    && candidate.fragment().is_none(),
+                "target `{name}` alternative_addresses[{index}] must contain only scheme, host, and port"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn transport_kind(&self) -> TargetTransportKind {

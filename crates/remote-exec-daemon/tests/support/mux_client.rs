@@ -40,7 +40,7 @@ pub async fn try_connect_io(
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: 2,
+            protocol_version: 3,
             broker_id: broker_id.to_string(),
             capabilities: vec!["rpc".to_string(), "forward".to_string()],
         },

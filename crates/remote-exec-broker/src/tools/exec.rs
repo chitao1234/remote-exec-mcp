@@ -31,6 +31,9 @@ pub async fn exec_command(
     state: &crate::BrokerState,
     input: ExecCommandInput,
 ) -> anyhow::Result<ToolCallOutput> {
+    if let Some(workdir) = &input.workdir {
+        crate::tools::validate_path(workdir, "workdir")?;
+    }
     crate::request_context::set_current_target(input.target.as_str());
     let cmd_preview = remote_exec_util::preview_text(&input.cmd, 120);
     tracing::info!(
@@ -80,6 +83,9 @@ pub async fn exec_command(
                 view.wait_until_received(view.target_total(), INITIAL_REPLAY_WAIT)
                     .await;
                 let fetch = view.fetch(input.max_output_tokens).await;
+                state
+                    .record_exec_delivered(&started.public_session_id, fetch.to_offset)
+                    .await?;
                 let running = fetch.running;
                 let output = push_output(
                     input.target.clone(),
@@ -184,7 +190,12 @@ async fn write_stdin_inner(
         .await?;
     validate_exec_response(&written.response)?;
 
-    write_stdin_output(written.record, written.response, written.public_session_id)
+    let completion =
+        write_stdin_output(written.record, written.response, written.public_session_id)?;
+    if !completion.running {
+        let _ = state.remove_exec_session(&input.session_id).await;
+    }
+    Ok(completion)
 }
 
 async fn write_stdin_streamed(

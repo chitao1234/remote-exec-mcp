@@ -146,7 +146,8 @@ impl LocalDaemonClient {
         };
         let tail = output.tail(attachment, attach.from_offset);
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
-        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<u64>(64);
+        let (ack_tx, mut ack_rx) =
+            tokio::sync::mpsc::channel::<crate::exec_stream::ExecAckRequest>(64);
         let pump = tokio::spawn(async move {
             let mut tail = tail;
             while let Some(event) = tail.recv().await {
@@ -156,9 +157,22 @@ impl LocalDaemonClient {
             }
         });
         let ack_output = output.clone();
+        let ack_state = self.state.clone();
+        let ack_session_id = attach.daemon_session_id.clone();
         let ack = tokio::spawn(async move {
-            while let Some(offset) = ack_rx.recv().await {
-                ack_output.acknowledge(offset).await;
+            while let Some(request) = ack_rx.recv().await {
+                ack_output.acknowledge(request.through_offset).await;
+                let output_state = ack_output.state();
+                if request.terminal && output_state.finished() {
+                    let _ = ack_state.retire_exec_session(&ack_session_id).await;
+                    if let Some(written) = request.written {
+                        let _ = written.send(());
+                    }
+                    break;
+                }
+                if let Some(written) = request.written {
+                    let _ = written.send(());
+                }
             }
         });
         Ok(ExecStream::new(event_rx, ack_tx, vec![pump, ack]))

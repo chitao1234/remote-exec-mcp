@@ -116,6 +116,8 @@ pub struct DaemonConfig {
 pub struct ReverseConnectionConfig {
     pub broker_addr: String,
     #[serde(default)]
+    pub alternative_addresses: Vec<String>,
+    #[serde(default)]
     pub transport: DaemonTransport,
     #[serde(default)]
     pub allow_insecure_http: bool,
@@ -123,6 +125,8 @@ pub struct ReverseConnectionConfig {
     pub reconnect_min_ms: u64,
     #[serde(default = "default_reverse_reconnect_max_ms")]
     pub reconnect_max_ms: u64,
+    #[serde(default = "default_reverse_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
     #[serde(default = "default_reverse_registration_timeout_ms")]
     pub registration_timeout_ms: u64,
     #[serde(default)]
@@ -320,6 +324,16 @@ impl DaemonConfig {
                     reverse.registration_timeout_ms > 0,
                     "reverse.registration_timeout_ms must be greater than zero"
                 );
+                anyhow::ensure!(
+                    reverse.connect_timeout_ms > 0,
+                    "reverse.connect_timeout_ms must be greater than zero"
+                );
+                for (index, address) in reverse.alternative_addresses.iter().enumerate() {
+                    anyhow::ensure!(
+                        valid_reverse_address(address),
+                        "reverse.alternative_addresses[{index}] must be a host:port address"
+                    );
+                }
                 match reverse.transport {
                     DaemonTransport::Tls => anyhow::ensure!(
                         reverse.tls.is_some(),
@@ -442,8 +456,35 @@ fn default_reverse_reconnect_max_ms() -> u64 {
     10_000
 }
 
+fn default_reverse_connect_timeout_ms() -> u64 {
+    5_000
+}
+
 fn default_reverse_registration_timeout_ms() -> u64 {
     5_000
+}
+
+fn valid_reverse_address(address: &str) -> bool {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let Some(port) = suffix.strip_prefix(':') else {
+            return false;
+        };
+        (host, port)
+    } else {
+        let Some((host, port)) = address.rsplit_once(':') else {
+            return false;
+        };
+        if host.contains(':') {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty()
+        && !address.chars().any(char::is_whitespace)
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 impl ValidatedDaemonConfig {

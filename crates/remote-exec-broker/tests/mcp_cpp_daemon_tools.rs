@@ -710,6 +710,13 @@ async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
     let Some(fixture) = support::cpp_daemon::CppReverseBrokerFixture::spawn().await else {
         return;
     };
+    assert!(
+        fixture
+            .rejecting_peer
+            .attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
     let result = fixture
         .client
         .call_tool(

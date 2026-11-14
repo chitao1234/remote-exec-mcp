@@ -148,9 +148,10 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #connection_mode = "reverse"
 #[reverse]
 #broker_addr = "broker.example.com:9555"
+# Ordered alternatives use the same transport and TLS server_name.
+#alternative_addresses = ["broker-vpn.example.com:9555", "192.0.2.20:9555"]
 #transport = "tls"
-#min_idle_connections = 4
-#max_connections = 128
+#connect_timeout_ms = 5000
 #reconnect_min_ms = 250
 #reconnect_max_ms = 10000
 #registration_timeout_ms = 5000

@@ -19,8 +19,13 @@ pub(super) struct TransferPlanRequest {
 
 impl TransferPlanRequest {
     fn from_input(input: TransferFilesInput) -> anyhow::Result<Self> {
+        let sources = input.resolved_sources()?;
+        for source in &sources {
+            crate::tools::validate_path(&source.path, "source.path")?;
+        }
+        crate::tools::validate_path(&input.destination.path, "destination.path")?;
         Ok(Self {
-            sources: input.resolved_sources()?,
+            sources,
             requested_destination: input.destination,
             overwrite: input.overwrite,
             destination_mode: input.destination_mode,

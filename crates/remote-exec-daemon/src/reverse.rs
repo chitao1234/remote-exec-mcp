@@ -36,6 +36,7 @@ where
     let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
         daemon_config.ownership_limits(),
         daemon_config.allowed_brokers.clone(),
+        daemon_config.expected_broker_id.clone(),
     ));
     spawn_mux_worker(
         state.clone(),
@@ -98,29 +99,113 @@ async fn run_mux_lane(
     registry: Arc<crate::mux::MuxRegistry>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let stream = TcpStream::connect(&reverse.broker_addr).await?;
+    let mut last_error = None;
+    for (index, address) in std::iter::once(reverse.broker_addr.as_str())
+        .chain(reverse.alternative_addresses.iter().map(String::as_str))
+        .enumerate()
+    {
+        let candidate = async {
+            let (mut io, authenticated_broker_id) = connect_reverse_candidate(
+                address,
+                reverse,
+                daemon_config.expected_broker_id.as_deref(),
+                daemon_config.allowed_brokers.as_deref(),
+            )
+            .await?;
+            register_lane(&mut io, &daemon_config, state.daemon_instance_id(), reverse).await?;
+            Ok::<_, anyhow::Error>((io, authenticated_broker_id))
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = candidate => result,
+        };
+        match result {
+            Ok((io, authenticated_broker_id)) => {
+                if index > 0 {
+                    tracing::info!(
+                        target = %daemon_config.target,
+                        candidate = address,
+                        candidate_index = index,
+                        "reverse mux connected through an alternative broker address"
+                    );
+                }
+                tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
+                let accepted = crate::mux::serve_stream(
+                    Box::new(io),
+                    state.clone(),
+                    registry.clone(),
+                    cancel.clone(),
+                    daemon_config.daemon_id.clone(),
+                    daemon_config.request_timeout(),
+                    authenticated_broker_id,
+                )
+                .await;
+                if accepted {
+                    return Ok(());
+                }
+                let error = anyhow::anyhow!(
+                    "broker mux handshake rejected the reverse lane at `{address}`"
+                );
+                tracing::error!(
+                    target = %daemon_config.target,
+                    candidate = address,
+                    candidate_index = index,
+                    %error,
+                    "reverse broker address candidate rejected; trying the next candidate"
+                );
+                last_error = Some(error);
+            }
+            Err(error) => {
+                if is_peer_rejection(&error) {
+                    tracing::error!(
+                        target = %daemon_config.target,
+                        candidate = address,
+                        candidate_index = index,
+                        %error,
+                        "reverse broker address candidate rejected; trying the next candidate"
+                    );
+                } else {
+                    tracing::warn!(
+                        target = %daemon_config.target,
+                        candidate = address,
+                        candidate_index = index,
+                        %error,
+                        "reverse broker address candidate failed; trying the next candidate"
+                    );
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no reverse broker addresses configured")))
+}
+
+async fn connect_reverse_candidate(
+    address: &str,
+    reverse: &ReverseConnectionConfig,
+    expected_broker_id: Option<&str>,
+    allowed_brokers: Option<&[String]>,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
+    let connect_timeout = Duration::from_millis(reverse.connect_timeout_ms);
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(address))
+        .await
+        .with_context(|| format!("connecting to reverse broker `{address}` timed out"))??;
     stream.set_nodelay(true)?;
-    let (mut io, authenticated_broker_id) = connect_transport(
-        stream,
-        reverse,
-        daemon_config.expected_broker_id.as_deref(),
-        daemon_config.allowed_brokers.as_deref(),
+    let transport = tokio::time::timeout(
+        connect_timeout,
+        connect_transport(stream, reverse, expected_broker_id, allowed_brokers),
     )
-    .await?;
-    register_lane(&mut io, &daemon_config, state.daemon_instance_id(), reverse).await?;
-    tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
-    let io: remote_exec_mux::BoxedIo = Box::new(io);
-    crate::mux::serve_stream(
-        io,
-        state,
-        registry,
-        cancel.clone(),
-        daemon_config.daemon_id.clone(),
-        daemon_config.request_timeout(),
-        authenticated_broker_id,
-    )
-    .await;
-    Ok(())
+    .await
+    .with_context(|| format!("reverse broker TLS handshake for `{address}` timed out"))??;
+    Ok(transport)
+}
+
+fn is_peer_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::InvalidData)
+    })
 }
 
 async fn register_lane(
@@ -136,39 +221,46 @@ async fn register_lane(
         payload.len() <= MAX_REVERSE_REGISTRATION_BYTES,
         "reverse registration exceeds size limit"
     );
-    io.write_all(REVERSE_PROTOCOL_MAGIC).await?;
-    io.write_u32(payload.len() as u32).await?;
-    io.write_all(&payload).await?;
-    io.flush().await?;
-
     let mut magic = [0u8; REVERSE_PROTOCOL_MAGIC.len()];
     tokio::time::timeout(
         Duration::from_millis(reverse.registration_timeout_ms),
         async {
+            io.write_all(REVERSE_PROTOCOL_MAGIC).await?;
+            io.write_u32(payload.len() as u32).await?;
+            io.write_all(&payload).await?;
+            io.flush().await?;
             io.read_exact(&mut magic).await?;
-            anyhow::ensure!(
-                &magic == REVERSE_PROTOCOL_MAGIC,
-                "invalid reverse acknowledgement magic"
-            );
+            if &magic != REVERSE_PROTOCOL_MAGIC {
+                return Err(rejected_registration(
+                    "invalid reverse acknowledgement magic",
+                ));
+            }
             let length = io.read_u32().await? as usize;
-            anyhow::ensure!(
-                length <= MAX_REVERSE_REGISTRATION_BYTES,
-                "reverse acknowledgement exceeds size limit"
-            );
+            if length > MAX_REVERSE_REGISTRATION_BYTES {
+                return Err(rejected_registration(
+                    "reverse acknowledgement exceeds size limit",
+                ));
+            }
             let mut payload = vec![0u8; length];
             io.read_exact(&mut payload).await?;
-            let ack: ReverseRegistrationAck = serde_json::from_slice(&payload)?;
-            anyhow::ensure!(
-                ack.accepted,
-                "broker rejected reverse lane: {}",
-                ack.message
-            );
+            let ack: ReverseRegistrationAck = serde_json::from_slice(&payload)
+                .map_err(|error| rejected_registration(error.to_string()))?;
+            if !ack.accepted {
+                return Err(rejected_registration(format!(
+                    "broker rejected reverse lane: {}",
+                    ack.message
+                )));
+            }
             Ok::<_, anyhow::Error>(())
         },
     )
     .await
     .context("reverse registration timed out")??;
     Ok(())
+}
+
+fn rejected_registration(message: impl Into<String>) -> anyhow::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into()).into()
 }
 
 async fn connect_transport(

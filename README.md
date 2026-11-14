@@ -165,6 +165,15 @@ Common rules:
   transport when that matters.
 - Reverse mode keeps one yamux connection. A daemon whose reverse connection is
   unavailable reports a reconnecting transport error.
+- Direct targets and reverse daemons can use ordered `alternative_addresses`.
+  A connection attempt checks candidates serially and retries the list after
+  backoff. Every reconnect starts at the primary address; a healthy alternative
+  connection stays in use until it closes or rotates. Identity and protocol
+  rejections are logged at error level and do not stop retries. TLS candidates
+  retain normal hostname and configured principal verification; expected IDs
+  remain optional.
+  C++ reverse config uses `reverse_broker_alternative_addresses` as a
+  semicolon-separated `host:port` list.
 - Targets become healthy after the yamux Hello/Welcome handshake completes.
   While that connection is unavailable, RPC calls report a reconnecting
   transport error. The handshake has a 10-second deadline.

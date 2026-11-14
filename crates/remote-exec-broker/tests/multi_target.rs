@@ -725,7 +725,11 @@ async fn remote_exec_output_streams_into_a_transcript() {
     }
 
     assert_eq!(polled.structured_content["status"], "exited");
-    assert_eq!(polled.structured_content["exit_code"], 0);
+    assert_eq!(
+        polled.structured_content["exit_code"], 0,
+        "last write_stdin response: {:?}\ntext: {}",
+        polled.structured_content, polled.text_output
+    );
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("first"), "transcript: {transcript}");
     assert!(transcript.contains("second"), "transcript: {transcript}");
@@ -775,7 +779,11 @@ async fn exec_stream_reattaches_after_transport_loss() {
         }
     }
 
-    assert_eq!(polled.structured_content["exit_code"], 0);
+    assert_eq!(
+        polled.structured_content["exit_code"], 0,
+        "last write_stdin response: {:?}\ntext: {}",
+        polled.structured_content, polled.text_output
+    );
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert_eq!(
         transcript.matches("tick").count(),
@@ -907,13 +915,66 @@ async fn exec_stream_survives_connection_rotation() {
         }
     }
 
-    assert_eq!(polled.structured_content["exit_code"], 0);
+    assert_eq!(
+        polled.structured_content["exit_code"], 0,
+        "last write_stdin response: {:?}\ntext: {}",
+        polled.structured_content, polled.text_output
+    );
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert_eq!(
         transcript.matches("tick").count(),
         12,
         "unexpected transcript: {transcript}"
     );
+}
+
+#[tokio::test]
+async fn write_stdin_input_that_completes_reports_the_exit() {
+    let cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "read line; printf 'got:%s' \"$line\"",
+                "tty": true,
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("running session")
+        .to_string();
+    assert!(started.structured_content["exit_code"].is_null());
+
+    let finished = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id,
+                "chars": "hello\n",
+                "yield_time_ms": 5000
+            }),
+        )
+        .await;
+    assert!(
+        !finished.is_error,
+        "write_stdin failed: {}",
+        finished.text_output
+    );
+    assert_eq!(finished.structured_content["exit_code"], 0);
+    assert!(
+        finished.structured_content["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("got:hello"),
+        "unexpected output: {}",
+        finished.text_output
+    );
+    assert!(finished.structured_content["session_id"].is_null());
 }
 
 #[tokio::test]

@@ -914,10 +914,12 @@ impl BrokerState {
             }
         };
 
+        // Keep the mapping and transcript view alive until the caller has
+        // fetched the terminal output. Removing here cancels the relay before
+        // it can observe the daemon's exit, which reports a false `running`.
         let public_session_id = if response.running() {
             Some(record.session_id.clone())
         } else {
-            let _ = self.remove_exec_session(&record.session_id).await;
             None
         };
 

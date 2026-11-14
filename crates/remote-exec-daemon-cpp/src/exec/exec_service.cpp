@@ -154,7 +154,8 @@ struct ExecSession {
 struct ExecWaiter {
     ExecWaiter()
         : deadline_ms(0U), max_output_tokens(0U), from_offset(0U), start_offset(0U),
-          output(EXEC_OUTPUT_LIMIT), original_bytes(0U), timer(0U), timer_armed(false) {}
+          output(EXEC_OUTPUT_LIMIT), original_bytes(0U), timer(0U), timer_armed(false),
+          retain_finished_session(false) {}
 
     std::shared_ptr<ExecSession> session;
     std::uint64_t deadline_ms;
@@ -166,6 +167,7 @@ struct ExecWaiter {
     std::vector<ExecSessionWarning> warnings;
     EventLoop::TimerId timer;
     bool timer_armed;
+    bool retain_finished_session;
     ExecCallback done;
 };
 
@@ -552,6 +554,7 @@ void ExecService::register_write(
 ) {
     attach_output(session);
     std::shared_ptr<ExecWaiter> waiter = make_waiter(session, max_output_tokens, yield_ms, done);
+    waiter->retain_finished_session = true;
     if (session->retired.load() || session->completed.load()) {
         complete_waiter(waiter);
         return;
@@ -722,7 +725,7 @@ void ExecService::complete_waiter(const std::shared_ptr<ExecWaiter>& waiter) {
     result.original_output_bytes = waiter->original_bytes;
     result.warnings = waiter->warnings;
 
-    if (completed) {
+    if (completed && !waiter->retain_finished_session) {
         remove_session(session);
     } else {
         release_poll_slot(session);

@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 2;
+constexpr std::uint32_t kProtocolVersion = 3;
 constexpr std::size_t kTargetIdBytes = 16;
 constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;

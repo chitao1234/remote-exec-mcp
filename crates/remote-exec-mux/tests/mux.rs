@@ -43,7 +43,7 @@ async fn handshake_and_rpc_round_trip() {
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: 2,
+            protocol_version: 3,
             broker_id: "broker-a".to_string(),
             capabilities: vec!["rpc".to_string()],
         },
@@ -56,7 +56,7 @@ async fn handshake_and_rpc_round_trip() {
     write_welcome(
         &mut server_control,
         &Welcome {
-            protocol_version: 2,
+            protocol_version: 3,
             daemon_id: "daemon-a".to_string(),
             instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
             connection_id: "conn-a".to_string(),

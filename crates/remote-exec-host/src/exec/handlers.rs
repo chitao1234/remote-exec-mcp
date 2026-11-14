@@ -124,13 +124,12 @@ pub async fn exec_write_local(
     )
     .await?
     {
-        session.retire().await;
         tracing::info!(
             target = %state.config.target,
             daemon_session_id = %daemon_session_id,
             exit_code = response.output().exit_code.unwrap_or_default(),
             wall_time_seconds = response.output().wall_time_seconds,
-            "exec_write completed session"
+            "exec_write completed session; retaining for attach delivery"
         );
         return Ok(response);
     }
@@ -272,7 +271,6 @@ async fn finish_completed_response(
         output,
         max_output_tokens,
     );
-    session.discard_capture().await;
     Ok(response)
 }
 

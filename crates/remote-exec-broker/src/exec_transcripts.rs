@@ -701,7 +701,11 @@ async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> StreamEnd {
             Some(SessionEvent::Exit { exit, wall_time_ms }) => {
                 view.finish(exit, wall_time_ms);
                 view.close("exited").await;
-                return StreamEnd::Exit;
+                return if stream.acknowledge_terminal(view.received()).await {
+                    StreamEnd::Exit
+                } else {
+                    StreamEnd::Closed
+                };
             }
             None => return StreamEnd::Closed,
         }

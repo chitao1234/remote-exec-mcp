@@ -97,11 +97,11 @@ bool MuxService::adopt_internal(
 void MuxService::adopt_reverse(
     std::uint64_t id,
     const std::shared_ptr<Stream>& stream,
-    const std::function<void()>& on_closed
+    const std::function<void(bool)>& on_closed
 ) {
     if (!stream) {
         if (on_closed) {
-            on_closed();
+            on_closed(false);
         }
         return;
     }
@@ -109,7 +109,10 @@ void MuxService::adopt_reverse(
         BasicLockGuard lock(mutex_);
         reverse_closed_[id] = on_closed;
     }
-    (void)adopt_internal(id, 0U, stream, std::string(), false);
+    if (!adopt_internal(id, 0U, stream, std::string(), false)) {
+        stream->close();
+        on_closed(id);
+    }
 }
 
 void MuxService::close_all() {
@@ -163,7 +166,8 @@ void MuxService::on_hello(std::uint64_t id, const std::string& broker_id) {
 }
 
 void MuxService::on_closed(std::uint64_t id) {
-    std::function<void()> reverse_closed;
+    std::function<void(bool)> reverse_closed;
+    bool reverse_hello_complete = false;
     bool listener_closed = false;
     std::size_t listener_shard = 0U;
     {
@@ -171,6 +175,7 @@ void MuxService::on_closed(std::uint64_t id) {
         const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
             active_.find(id);
         if (it != active_.end()) {
+            reverse_hello_complete = it->second->hello_complete();
             active_.erase(it);
         }
         const std::map<std::uint64_t, std::size_t>::iterator listener =
@@ -180,7 +185,7 @@ void MuxService::on_closed(std::uint64_t id) {
             listener_shard = listener->second;
             listener_connections_.erase(listener);
         }
-        const std::map<std::uint64_t, std::function<void()>>::iterator reverse =
+        const std::map<std::uint64_t, std::function<void(bool)>>::iterator reverse =
             reverse_closed_.find(id);
         if (reverse != reverse_closed_.end()) {
             reverse_closed = reverse->second;
@@ -199,6 +204,6 @@ void MuxService::on_closed(std::uint64_t id) {
         on_listener_closed_(listener_shard);
     }
     if (reverse_closed) {
-        reverse_closed();
+        reverse_closed(reverse_hello_complete);
     }
 }

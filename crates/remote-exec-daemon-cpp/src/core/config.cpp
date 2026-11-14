@@ -708,6 +708,8 @@ DaemonConfig load_config(const std::string& path) {
             read_required_string(values, "reverse_broker_port"),
             "reverse_broker_port"
         ));
+        config.reverse_broker_alternative_addresses =
+            read_optional_path_list(values, "reverse_broker_alternative_addresses");
         read_reverse_tls_config(values, &config);
         config.reverse_allow_insecure_http =
             read_optional_bool(values, "reverse_allow_insecure_http", false);

@@ -66,6 +66,55 @@ async fn load_accepts_non_reserved_target_names() {
 }
 
 #[tokio::test]
+async fn load_accepts_ordered_alternative_target_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let scheme = if cfg!(feature = "broker-tls") {
+        "https"
+    } else {
+        "http"
+    };
+    let config = load_config(
+        &dir,
+        format!(
+            "{}alternative_addresses = [\"{scheme}://builder-a-vpn.example.com:9443\", \"{scheme}://192.0.2.10:9443\"]\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        config.targets[DEFAULT_TEST_TARGET].alternative_addresses,
+        [
+            format!("{scheme}://builder-a-vpn.example.com:9443"),
+            format!("{scheme}://192.0.2.10:9443"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn load_rejects_alternative_addresses_with_transport_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let alternative = if cfg!(feature = "broker-tls") {
+        "http://builder-a.example.com:9443"
+    } else {
+        "https://builder-a.example.com:9443"
+    };
+    let err = load_config(
+        &dir,
+        format!(
+            "{}alternative_addresses = [\"{alternative}\"]\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("same transport"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
 async fn load_accepts_local_relay_target_and_keeps_backing_configured() {
     let dir = tempfile::tempdir().unwrap();
     let config = load_config(

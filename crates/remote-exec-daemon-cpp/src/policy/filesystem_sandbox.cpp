@@ -78,6 +78,68 @@ std::string unable_to_resolve_ancestor_message(const std::string& path) {
     return "unable to resolve an existing ancestor for `" + path + "`";
 }
 
+#ifndef _WIN32
+bool has_parent_component(const std::string& path) {
+    std::size_t start = 0U;
+    while (start < path.size()) {
+        while (start < path.size() && path[start] == '/') {
+            ++start;
+        }
+        const std::size_t end = path.find('/', start);
+        const std::size_t length = (end == std::string::npos ? path.size() : end) - start;
+        if (length == 2U && path.compare(start, length, "..") == 0) {
+            return true;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1U;
+    }
+    return false;
+}
+
+std::string canonicalize_posix_with_parent_components(const std::string& path) {
+    std::string current = "/";
+    std::size_t start = 1U;
+    while (start <= path.size()) {
+        const std::size_t end = path.find('/', start);
+        const std::size_t stop = end == std::string::npos ? path.size() : end;
+        const std::string component = path.substr(start, stop - start);
+        if (component == "..") {
+            const std::size_t slash = current.find_last_of('/');
+            current = slash == std::string::npos || slash == 0U ? "/" : current.substr(0, slash);
+        } else if (!component.empty() && component != ".") {
+            const std::string candidate =
+                current == "/" ? current + component : current + "/" + component;
+            struct stat info;
+            if (::lstat(candidate.c_str(), &info) == 0) {
+                char* resolved = realpath(candidate.c_str(), nullptr);
+                if (resolved == nullptr) {
+                    throw SandboxError(
+                        "unable to canonicalize `" + path
+                        + "`: " + errno_error::message_from_errno(errno)
+                    );
+                }
+                current.assign(resolved);
+                std::free(resolved);
+            } else if (errno == ENOENT) {
+                current = candidate;
+            } else {
+                throw SandboxError(
+                    "unable to canonicalize `" + path
+                    + "`: " + errno_error::message_from_errno(errno)
+                );
+            }
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1U;
+    }
+    return current;
+}
+#endif
+
 std::string join_components(
     PathPolicy policy,
     const std::string& prefix,
@@ -252,7 +314,11 @@ std::string long_windows_leaf_for_existing_path(const std::string& path) {
             )
         );
     }
+    const DWORD attributes = data.dwFileAttributes;
     FindClose(find);
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        throw SandboxError("sandbox path `" + path + "` traverses a Windows reparse point");
+    }
 
     const std::string parent = parent_for_windows_path(full);
     const std::string long_name =
@@ -380,6 +446,9 @@ std::string parent_for_posix_path(std::string path) {
 
 std::string canonicalize_posix_for_sandbox(const std::string& path) {
     const PathPolicy policy = posix_path_policy();
+    if (has_parent_component(path)) {
+        return canonicalize_posix_with_parent_components(path);
+    }
     const std::string normalized = lexical_normalize_for_policy(policy, path);
     std::string probe = normalized;
     std::vector<std::string> missing_components;

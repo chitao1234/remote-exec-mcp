@@ -33,6 +33,7 @@ public:
     void close();
     void request_close();
     bool closed() const;
+    bool hello_complete() const;
     std::uint64_t id() const;
     std::size_t shard_index() const;
 
@@ -81,4 +82,5 @@ private:
     std::map<std::uint32_t, Outbound> pending_;
     bool started_;
     bool closed_;
+    std::uint64_t hello_timer_;
 };

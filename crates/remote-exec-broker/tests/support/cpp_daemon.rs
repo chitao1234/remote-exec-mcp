@@ -748,6 +748,7 @@ impl Drop for CrashableCppDaemonBrokerFixture {
 
 pub struct CppReverseBrokerFixture {
     _tempdir: TempDir,
+    pub rejecting_peer: super::reverse_peer::RejectingReversePeer,
     pub client: RemoteExecClient,
     daemon: tokio::process::Child,
 }
@@ -766,6 +767,8 @@ impl CppReverseBrokerFixture {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let reverse_addr = probe.local_addr().unwrap();
         drop(probe);
+        let rejecting_peer = super::reverse_peer::RejectingReversePeer::spawn().await;
+        let rejected_reverse_port = rejecting_peer.addr.port();
 
         let tempdir = tempfile::tempdir().unwrap();
         let daemon_binary = stage_cpp_daemon_binary(&daemon_binary, tempdir.path());
@@ -792,7 +795,7 @@ allow_insecure_http = true
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
         let daemon_body = format!(
-            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),
@@ -813,6 +816,7 @@ allow_insecure_http = true
 
         let fixture = Self {
             _tempdir: tempdir,
+            rejecting_peer,
             client,
             daemon,
         };

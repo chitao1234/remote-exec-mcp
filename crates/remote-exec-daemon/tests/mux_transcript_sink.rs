@@ -132,7 +132,7 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
 }
 
 #[tokio::test]
-async fn transcript_quota_error_carries_broker_details_and_releases_on_close() {
+async fn transcript_quota_error_carries_broker_details() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "max_transcript_bytes_per_broker = 4\n",
@@ -201,7 +201,7 @@ async fn transcript_rotation_releases_broker_quota_before_append() {
 }
 
 #[tokio::test]
-async fn transcript_quota_releases_when_the_sink_stream_disconnects() {
+async fn transcript_owner_and_quota_survive_sink_disconnect() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "max_transcript_bytes_per_broker = 4\n",
@@ -213,6 +213,43 @@ async fn transcript_quota_releases_when_the_sink_stream_disconnects() {
         assert_eq!(append(&mut stream, 0, b"four").await, 4);
     }
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let (mut stream, _) = open_sink(&mux, "sess_disconnect_reuse").await;
-    assert_eq!(append(&mut stream, 0, b"four").await, 4);
+    let other_broker = support::mux_client::connect(fixture.addr, "broker-b").await;
+    let mut foreign = other_broker.client.open_stream().await.unwrap();
+    write_json(
+        &mut foreign,
+        MessageKind::TranscriptOpen,
+        &TranscriptOpen {
+            public_session_id: "sess_disconnect_quota".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut foreign).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "unauthorized");
+
+    drop(mux);
+    let broker_a_reconnected = support::mux_client::connect(fixture.addr, "broker-a").await;
+    let (mut stream, _) = open_sink(&broker_a_reconnected, "sess_disconnect_quota").await;
+    assert_eq!(append(&mut stream, 4, b"more").await, 8);
+
+    let (mut new_session, _) = open_sink(&broker_a_reconnected, "sess_after_disconnect").await;
+    write_json(
+        &mut new_session,
+        MessageKind::TranscriptAppendHeader,
+        &TranscriptAppendHeader {
+            from_offset: 0,
+            length: 4,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut new_session, MessageKind::RawData, b"four")
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut new_session).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "transfer_limit_exceeded");
 }

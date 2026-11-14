@@ -104,6 +104,30 @@ int main() {
     }
     TEST_ASSERT(denied_child);
 
+    const std::string nul_path =
+        (allowed / "ok.txt").string() + std::string("\0/../", 5) + "outside.txt";
+    bool denied_nul = false;
+    try {
+        (void)sandboxed.resolve(nul_path, SANDBOX_READ);
+    } catch (const SandboxError&) {
+        denied_nul = true;
+    }
+    TEST_ASSERT(denied_nul);
+
+#ifndef _WIN32
+    const fs::path outside = root / "outside";
+    fs::create_directories(outside / "child");
+    fs::write_file_bytes(outside / "secret", "outside");
+    fs::create_symlink("../outside/child", allowed / "link");
+    bool denied_symlink_parent = false;
+    try {
+        (void)cached_authority.resolve("allowed/link/../secret", SANDBOX_WRITE);
+    } catch (const SandboxError&) {
+        denied_symlink_parent = true;
+    }
+    TEST_ASSERT(denied_symlink_parent);
+#endif
+
     fs::remove_all(root);
     return 0;
 }

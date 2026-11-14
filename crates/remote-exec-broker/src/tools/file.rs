@@ -7,6 +7,7 @@ use remote_exec_proto::rpc::{
 use crate::mcp_server::ToolCallOutput;
 
 pub async fn read(state: &crate::BrokerState, input: ReadInput) -> anyhow::Result<ToolCallOutput> {
+    crate::tools::validate_path(&input.file_path, "file_path")?;
     crate::request_context::set_current_target(input.target.as_str());
     let limit = input
         .limit
@@ -47,6 +48,7 @@ pub async fn write(
     state: &crate::BrokerState,
     input: WriteInput,
 ) -> anyhow::Result<ToolCallOutput> {
+    crate::tools::validate_path(&input.file_path, "file_path")?;
     crate::request_context::set_current_target(input.target.as_str());
     tracing::info!(
         tool = "write",
@@ -79,6 +81,7 @@ pub async fn write(
 }
 
 pub async fn edit(state: &crate::BrokerState, input: EditInput) -> anyhow::Result<ToolCallOutput> {
+    crate::tools::validate_path(&input.file_path, "file_path")?;
     crate::request_context::set_current_target(input.target.as_str());
     tracing::info!(
         tool = "edit",

@@ -20,6 +20,10 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub async fn set_welcome_daemon_id(&self, daemon_id: &str) {
+        *self.stub_state.welcome_daemon_id.lock().await = daemon_id.to_string();
+    }
+
     pub fn local_workdir(&self) -> std::path::PathBuf {
         self._tempdir.path().join("local-work")
     }

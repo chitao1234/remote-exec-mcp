@@ -343,6 +343,22 @@ pub async fn spawn_broker_with_stub_daemon() -> BrokerFixture {
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
+pub async fn spawn_broker_with_alternative_stub_daemon() -> BrokerFixture {
+    let (primary_addr, primary_state) = spawn_plain_http_stub_daemon().await;
+    let (alternative_addr, alternative_state) = spawn_plain_http_stub_daemon().await;
+    *primary_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
+    *alternative_state.welcome_daemon_id.lock().await = "stub-daemon".to_string();
+    spawn_broker_fixture_with_stub_target(
+        primary_addr,
+        alternative_state,
+        Some(&format!(
+            "alternative_addresses = [\"http://{alternative_addr}\"]\nexpected_daemon_id = \"stub-daemon\""
+        )),
+        None,
+    )
+    .await
+}
+
 pub async fn spawn_broker_with_stub_daemon_and_extra_config(
     extra_top_level: &str,
 ) -> BrokerFixture {

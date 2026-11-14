@@ -30,12 +30,13 @@ struct TranscriptOpenResult {
 };
 
 struct TranscriptRotation {
-    TranscriptRotation() : session_id(), freed_bytes(0U) {}
-    TranscriptRotation(const std::string& id, std::uint64_t freed)
-        : session_id(id), freed_bytes(freed) {}
+    TranscriptRotation() : session_id(), freed_bytes(0U), removed(false) {}
+    TranscriptRotation(const std::string& id, std::uint64_t freed, bool was_removed = false)
+        : session_id(id), freed_bytes(freed), removed(was_removed) {}
 
     std::string session_id;
     std::uint64_t freed_bytes;
+    bool removed;
 };
 
 // Bounded agent-facing transcript store for the daemon transcript sink.

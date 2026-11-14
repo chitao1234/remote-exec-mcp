@@ -53,8 +53,6 @@ private:
     void exec_tick();
     void reverse_tick();
     void start_reverse_connect();
-    void begin_reverse_connect(const std::vector<SocketAddress>& addresses);
-    void serve_reverse_mux(const std::shared_ptr<Stream>& stream);
     void reverse_attempt_finished(bool success);
     bool assign_shard(std::size_t* shard);
     std::size_t shard_capacity(std::size_t shard) const;

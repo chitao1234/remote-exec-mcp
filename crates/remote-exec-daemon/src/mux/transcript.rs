@@ -18,17 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
-struct TranscriptLease {
-    ownership: crate::ownership::Ownership,
-    session_id: String,
-}
-
-impl Drop for TranscriptLease {
-    fn drop(&mut self) {
-        self.ownership.release_transcript(&self.session_id);
-    }
-}
-
 /// Serve one `TranscriptOpen` stream for the lifetime of a transcript.
 pub(crate) async fn serve(
     mut stream: MuxStream,
@@ -51,6 +40,10 @@ pub(crate) async fn serve(
             return;
         }
     };
+    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
+        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
+        return;
+    }
     let opened = match store.open_session(&session_id, "running").await {
         Ok(opened) => opened,
         Err(error) => {
@@ -62,14 +55,6 @@ pub(crate) async fn serve(
             .await;
             return;
         }
-    };
-    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
-        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
-        return;
-    }
-    let _lease = TranscriptLease {
-        ownership: ownership.clone(),
-        session_id: session_id.clone(),
     };
     let result = TranscriptOpenResult {
         path: opened.path.display().to_string(),
@@ -186,10 +171,14 @@ pub(crate) async fn serve(
                     }
                 };
                 for rotation in rotations {
-                    ownership.subtract_transcript_bytes_for_session(
-                        &rotation.session_id,
-                        rotation.freed_bytes,
-                    );
+                    if rotation.removed {
+                        ownership.release_transcript(&rotation.session_id);
+                    } else {
+                        ownership.subtract_transcript_bytes_for_session(
+                            &rotation.session_id,
+                            rotation.freed_bytes,
+                        );
+                    }
                 }
                 let total = match store.offsets(&session_id).await {
                     Ok((_, total)) => total,

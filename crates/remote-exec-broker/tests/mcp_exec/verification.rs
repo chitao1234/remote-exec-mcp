@@ -3,6 +3,58 @@ use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 use std::time::Duration;
 
 #[tokio::test]
+async fn broker_executes_through_an_alternative_after_identity_rejection() {
+    let fixture = support::spawners::spawn_broker_with_alternative_stub_daemon().await;
+    let result = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target": DEFAULT_TEST_TARGET, "cmd": "pwd"}),
+        )
+        .await;
+    assert_eq!(result.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 1);
+}
+
+#[tokio::test]
+async fn broker_recovers_from_initial_identity_rejection_without_restart() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
+        "expected_daemon_id = \"stub-daemon\"",
+        None,
+    )
+    .await;
+
+    let rejected = fixture
+        .raw_call_tool(
+            "exec_command",
+            serde_json::json!({"target": DEFAULT_TEST_TARGET, "cmd": "pwd"}),
+        )
+        .await;
+    assert!(rejected.is_error, "wrong daemon must not receive commands");
+    assert_eq!(fixture.exec_start_calls().await, 0);
+
+    fixture.set_welcome_daemon_id("stub-daemon").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = fixture
+            .raw_call_tool(
+                "exec_command",
+                serde_json::json!({"target": DEFAULT_TEST_TARGET, "cmd": "pwd"}),
+            )
+            .await;
+        if !result.is_error {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}",
+            result.text_output
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fixture.exec_start_calls().await, 1);
+}
+
+#[tokio::test]
 async fn broker_keeps_healthy_targets_available_when_one_target_is_down() {
     let fixture = support::spawners::spawn_broker_with_live_and_dead_targets().await;
 

@@ -86,6 +86,44 @@ async fn load_accepts_http_transport_without_tls_block() {
 }
 
 #[tokio::test]
+async fn reverse_alternative_addresses_keep_identity_optional() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(
+        &dir,
+        r#"connection_mode = "reverse"
+[reverse]
+broker_addr = "broker.example.com:9555"
+alternative_addresses = ["broker-vpn.example.com:9555", "[2001:db8::20]:9555"]
+transport = "http"
+allow_insecure_http = true
+"#,
+    )
+    .await
+    .unwrap();
+    assert!(config.expected_broker_id.is_none());
+    let reverse = config.reverse.as_ref().unwrap();
+    assert_eq!(reverse.alternative_addresses.len(), 2);
+    assert_eq!(reverse.connect_timeout_ms, 5_000);
+}
+
+#[tokio::test]
+async fn reverse_alternative_addresses_reject_invalid_host_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = load_http_config_error(
+        &dir,
+        r#"connection_mode = "reverse"
+[reverse]
+broker_addr = "broker.example.com:9555"
+alternative_addresses = ["https://broker-vpn.example.com:9555"]
+transport = "http"
+allow_insecure_http = true
+"#,
+    )
+    .await;
+    assert!(err.contains("host:port"), "{err}");
+}
+
+#[tokio::test]
 async fn load_accepts_disabling_exec_and_apply_patch_independently() {
     let dir = tempfile::tempdir().unwrap();
     let config =

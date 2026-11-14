@@ -93,6 +93,7 @@ pub struct TranscriptOpenResult {
 pub struct TranscriptRotation {
     pub session_id: String,
     pub freed_bytes: u64,
+    pub removed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +211,7 @@ impl TranscriptStore {
                 rotations.push(TranscriptRotation {
                     session_id: id.to_string(),
                     freed_bytes: freed,
+                    removed: false,
                 });
             }
         }
@@ -401,12 +403,11 @@ impl TranscriptStore {
                     let freed = retained_bytes(&entry);
                     let _ = tokio::fs::remove_file(&entry.path).await;
                     let _ = tokio::fs::remove_file(metadata_path(&self.config.dir, &victim)).await;
-                    if freed > 0 {
-                        rotations.push(TranscriptRotation {
-                            session_id: victim.clone(),
-                            freed_bytes: freed,
-                        });
-                    }
+                    rotations.push(TranscriptRotation {
+                        session_id: victim.clone(),
+                        freed_bytes: freed,
+                        removed: true,
+                    });
                 }
                 drop(entries);
                 continue;
@@ -427,6 +428,7 @@ impl TranscriptStore {
             rotations.push(TranscriptRotation {
                 session_id: victim.clone(),
                 freed_bytes: freed,
+                removed: false,
             });
             self.persist_entry(entry).await?;
         }

@@ -2985,12 +2985,22 @@ bool decode(const Json& value, ExecAck* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("terminal");
+        if (it == value.end()) {
+            return fail("ExecAck.terminal is required", error);
+        }
+        if (!decode_bool(*it, &out->terminal, "ExecAck.terminal", error)) {
+            return false;
+        }
+    }
     return true;
 }
 
 Json encode(const ExecAck& value) {
     Json out = Json::object();
     out["through_offset"] = value.through_offset;
+    out["terminal"] = value.terminal;
     return out;
 }
 

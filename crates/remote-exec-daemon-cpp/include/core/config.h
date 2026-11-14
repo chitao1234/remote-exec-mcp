@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "policy/filesystem_sandbox.h"
 #include "transfer/transfer_types.h"
@@ -118,6 +119,7 @@ struct DaemonConfig {
     unsigned long tls_handshake_timeout_ms = DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS;
     std::string reverse_broker_host;
     int reverse_broker_port = 0;
+    std::vector<std::string> reverse_broker_alternative_addresses;
     Transport reverse_transport = Transport::Http;
     bool reverse_allow_insecure_http = false;
     std::string reverse_tls_cert_pem;

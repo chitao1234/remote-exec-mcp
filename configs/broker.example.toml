@@ -87,6 +87,10 @@ disable_structured_content = true
 [targets.builder-a]
 # Requires the broker to be built with its default `broker-tls` Cargo feature.
 base_url = "https://builder-a.example.com:9443"
+# Optional ordered failover addresses. Keep the same scheme and use endpoints
+# covered by the daemon certificate SANs. All candidates share the TLS settings
+# and optional expected_daemon_id.
+#alternative_addresses = ["https://builder-a-vpn.example.com:9443", "https://192.0.2.10:9443"]
 ca_pem = "/etc/remote-exec/ca.pem"
 client_cert_pem = "/etc/remote-exec/broker.pem"
 client_key_pem = "/etc/remote-exec/broker.key"

@@ -145,6 +145,8 @@ pub struct ReplayInfo {
 pub struct ExecAck {
     /// Durable logical offset.
     pub through_offset: u64,
+    /// The broker received the terminal exit event after all output through this offset.
+    pub terminal: bool,
 }
 
 /// Attach to a session output stream, starting at a logical offset.

@@ -9,6 +9,10 @@ pub async fn view_image(
     state: &crate::BrokerState,
     input: ViewImageInput,
 ) -> anyhow::Result<ToolCallOutput> {
+    crate::tools::validate_path(&input.path, "path")?;
+    if let Some(workdir) = &input.workdir {
+        crate::tools::validate_path(workdir, "workdir")?;
+    }
     crate::request_context::set_current_target(input.target.as_str());
     let path = input.path.clone();
     tracing::info!(

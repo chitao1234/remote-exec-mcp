@@ -163,6 +163,9 @@ Reverse mode is exclusive with a direct listener. Set `connection_mode=reverse`
 and the broker connection and transport settings shown in
 `config/daemon-cpp.example.ini`. Reverse TLS requires a TLS-enabled build;
 plain reverse mode requires `reverse_allow_insecure_http = true`.
+Ordered reverse failover candidates can be set with
+`reverse_broker_alternative_addresses`, a semicolon-separated list of
+`host:port` values. Bracket IPv6 literals.
 
 Optional settings cover:
 

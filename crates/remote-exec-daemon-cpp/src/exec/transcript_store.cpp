@@ -498,8 +498,8 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
         if (victim != entries_.end()) {
             const std::uint64_t freed = retained_bytes(victim->second);
             total -= freed;
-            if (freed > 0U && rotations != nullptr) {
-                rotations->push_back(TranscriptRotation(victim->first, freed));
+            if (rotations != nullptr) {
+                rotations->push_back(TranscriptRotation(victim->first, freed, true));
             }
             path_utils::remove_path(victim->second.path);
             path_utils::remove_path(metadata_path(config_, victim->first));
@@ -551,8 +551,8 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
             break;
         }
         const std::uint64_t freed = retained_bytes(victim->second);
-        if (freed > 0U && rotations != nullptr) {
-            rotations->push_back(TranscriptRotation(victim->first, freed));
+        if (rotations != nullptr) {
+            rotations->push_back(TranscriptRotation(victim->first, freed, true));
         }
         path_utils::remove_path(victim->second.path);
         path_utils::remove_path(metadata_path(config_, victim->first));

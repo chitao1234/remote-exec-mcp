@@ -9,6 +9,7 @@
 #include "core/event_loop.h"
 #include "core/logging.h"
 #include "mux/mux_service.h"
+#include "platform/platform.h"
 
 namespace {
 
@@ -34,7 +35,7 @@ MuxConnection::MuxConnection(
       stream_(stream), loop_(loop), service_(service),
       core_(remote_exec::mux::Mode::Server, remote_exec::mux::Config()),
       session_options_(session_options), session_(), output_(), output_offset_(0U), pending_(),
-      started_(false), closed_(false) {
+      started_(false), closed_(false), hello_timer_(0U) {
 }
 
 MuxConnection::~MuxConnection() {
@@ -86,6 +87,10 @@ void MuxConnection::start(const std::string& initial_input) {
     options.hello = [weak](const std::string& broker_id) {
         std::shared_ptr<MuxConnection> self = weak.lock();
         if (self && self->service_ != nullptr) {
+            if (self->hello_timer_ != 0U) {
+                self->loop_->cancel_timer(self->hello_timer_);
+                self->hello_timer_ = 0U;
+            }
             self->service_->on_hello(self->id_, broker_id);
         }
     };
@@ -103,6 +108,14 @@ void MuxConnection::start(const std::string& initial_input) {
         close();
         return;
     }
+    hello_timer_ = loop_->add_timer(platform::monotonic_ms() + 10000U, [weak]() {
+        std::shared_ptr<MuxConnection> connection = weak.lock();
+        if (connection && !connection->hello_complete()) {
+            connection->hello_timer_ = 0U;
+            log_message(LOG_WARN, "mux", "mux Hello timed out");
+            connection->close();
+        }
+    });
 
     if (!initial_input.empty()) {
         core_.on_input(
@@ -125,6 +138,10 @@ void MuxConnection::close() {
     }
     std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
+    if (hello_timer_ != 0U && loop_ != nullptr) {
+        loop_->cancel_timer(hello_timer_);
+        hello_timer_ = 0U;
+    }
     if (session_) {
         session_->on_connection_closed();
     }
@@ -160,6 +177,10 @@ void MuxConnection::request_close() {
 
 bool MuxConnection::closed() const {
     return closed_;
+}
+
+bool MuxConnection::hello_complete() const {
+    return session_ && session_->hello_complete();
 }
 
 std::uint64_t MuxConnection::id() const {

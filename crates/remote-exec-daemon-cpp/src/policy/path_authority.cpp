@@ -1,5 +1,18 @@
 #include "policy/path_authority.h"
 
+namespace {
+
+void validate_path_input(const std::string& path) {
+    if (path.empty()) {
+        throw SandboxError("path must not be empty");
+    }
+    if (path.find('\0') != std::string::npos) {
+        throw SandboxError("path must not contain NUL");
+    }
+}
+
+} // namespace
+
 PathAuthority::PathAuthority(const PathResolutionContext& context) : context_(context) {
 }
 
@@ -12,6 +25,7 @@ std::string PathAuthority::resolve_from(
     const std::string& raw,
     SandboxAccess access
 ) const {
+    validate_path_input(raw);
     const std::string resolved =
         resolve_input_path_for_policy(host_path_policy(), base, raw, context_.windows_posix_root);
     authorize(access, resolved);
@@ -24,6 +38,7 @@ std::string PathAuthority::resolve_cached_from(
     SandboxAccess access,
     std::map<std::string, std::string>* cache
 ) const {
+    validate_path_input(raw);
     const std::string resolved =
         resolve_input_path_for_policy(host_path_policy(), base, raw, context_.windows_posix_root);
     if (context_.active_sandbox == nullptr) {

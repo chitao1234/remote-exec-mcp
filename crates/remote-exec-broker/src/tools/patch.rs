@@ -40,6 +40,9 @@ pub async fn apply_patch(
     state: &crate::BrokerState,
     input: ApplyPatchInput,
 ) -> anyhow::Result<ToolCallOutput> {
+    if let Some(workdir) = &input.workdir {
+        crate::tools::validate_path(workdir, "workdir")?;
+    }
     crate::request_context::set_current_target(input.target.as_str());
     let patch_len = input.input.len();
     tracing::info!(

@@ -592,6 +592,8 @@ struct ReplayInfo {
 struct ExecAck {
     // Durable logical offset.
     std::uint64_t through_offset{};
+    // The broker received the terminal exit event after all output through this offset.
+    bool terminal{};
 };
 
 // Attach to a session output stream, starting at a logical offset.

@@ -41,6 +41,11 @@ impl DaemonClient {
         liveness: LivenessConfig,
     ) -> anyhow::Result<Self> {
         let target_name = target_name.into();
+        #[cfg(not(feature = "broker-tls"))]
+        anyhow::ensure!(
+            !config.base_url.starts_with("https://"),
+            "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
+        );
         crate::install_crypto_provider()?;
         let timeouts = config.timeouts;
         let reverse = reverse_connection.is_some();
@@ -61,15 +66,20 @@ impl DaemonClient {
                         timeouts.transport_idle_timeout(),
                     );
                 }
-                Err(error) if error.is_identity_mismatch() => {
-                    return Err(error.into_anyhow());
-                }
                 Err(error) => {
-                    tracing::warn!(
-                        target = %target_name,
-                        %error,
-                        "daemon mux connection failed; waiting for reconnect"
-                    );
+                    if error.is_connection_rejected() {
+                        tracing::error!(
+                            target = %target_name,
+                            %error,
+                            "daemon address scan failed after a candidate rejection; waiting for reconnect"
+                        );
+                    } else {
+                        tracing::warn!(
+                            target = %target_name,
+                            %error,
+                            "daemon mux connection failed; waiting for reconnect"
+                        );
+                    }
                     spawn_forward_reconnect(
                         link.clone(),
                         target_name.clone(),
@@ -269,6 +279,12 @@ impl DaemonClient {
         }
         "connection was rotated; request was not replayed".to_string()
     }
+
+    pub(crate) fn request_reconnect(&self) {
+        if let Some(link) = self.daemon_link() {
+            link.request_rotation();
+        }
+    }
 }
 
 fn spawn_forward_reconnect(
@@ -330,6 +346,13 @@ async fn supervise_link(
     loop {
         tokio::select! {
             _ = link.rotation_requested(), if allow_rotation => {
+                if !link.is_idle() {
+                    tracing::debug!(
+                        target = %target_name,
+                        "deferred daemon mux rotation because a non-resumable operation became active"
+                    );
+                    continue;
+                }
                 tracing::info!(target = %target_name, "rotating daemon mux connection");
                 clear_link(slot, link);
                 return;
@@ -397,7 +420,7 @@ fn spawn_reverse_link_supervisor(
         loop {
             let link = slot.read().expect("daemon link lock poisoned").clone();
             if let Some(link) = link {
-                supervise_link(&slot, &link, &target_name, liveness, transport_idle, false).await;
+                supervise_link(&slot, &link, &target_name, liveness, transport_idle, true).await;
             }
             tokio::time::sleep(liveness.interval()).await;
         }

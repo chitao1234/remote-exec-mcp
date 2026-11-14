@@ -15,6 +15,7 @@ pub(crate) struct MuxRegistry {
     ownership: Ownership,
     forwards: Arc<ForwardRegistry>,
     allowed_brokers: Option<Vec<String>>,
+    expected_broker_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -25,18 +26,23 @@ struct ConnectionEntry {
 
 impl Default for MuxRegistry {
     fn default() -> Self {
-        Self::new(OwnershipLimits::default(), None)
+        Self::new(OwnershipLimits::default(), None, None)
     }
 }
 
 impl MuxRegistry {
-    pub(crate) fn new(limits: OwnershipLimits, allowed_brokers: Option<Vec<String>>) -> Self {
+    pub(crate) fn new(
+        limits: OwnershipLimits,
+        allowed_brokers: Option<Vec<String>>,
+        expected_broker_id: Option<String>,
+    ) -> Self {
         let ownership = Ownership::new(limits);
         Self {
             connections: Mutex::new(HashMap::new()),
             forwards: ForwardRegistry::new(ownership.clone(), Duration::from_secs(10)),
             ownership,
             allowed_brokers,
+            expected_broker_id,
         }
     }
 
@@ -55,6 +61,12 @@ impl MuxRegistry {
             None => true,
             Some(entries) => entries.iter().any(|entry| entry == broker_id),
         }
+    }
+
+    pub(crate) fn broker_expected(&self, broker_id: &str) -> bool {
+        self.expected_broker_id
+            .as_ref()
+            .is_none_or(|expected| expected == broker_id)
     }
 
     /// Make `connection_id` current for `broker_id` and return the previous
@@ -99,6 +111,7 @@ mod tests {
         let registry = MuxRegistry::new(
             OwnershipLimits::default(),
             Some(vec!["broker-a".to_string()]),
+            None,
         );
         assert!(registry.broker_allowed("broker-a"));
         assert!(!registry.broker_allowed("broker-b"));
@@ -106,7 +119,7 @@ mod tests {
 
     #[test]
     fn empty_allowlist_keeps_plaintext_compatibility() {
-        let registry = MuxRegistry::new(OwnershipLimits::default(), None);
+        let registry = MuxRegistry::new(OwnershipLimits::default(), None, None);
         assert!(registry.broker_allowed("any"));
     }
 }

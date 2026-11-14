@@ -19,6 +19,7 @@ where
     let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
         daemon_config.ownership_limits(),
         daemon_config.allowed_brokers.clone(),
+        None,
     ));
     let mux_shutdown = CancellationToken::new();
     let mux_handler = crate::mux::accept_handler(

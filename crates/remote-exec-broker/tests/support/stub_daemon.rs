@@ -37,6 +37,7 @@ pub(crate) use stub_daemon_image::set_image_read_response;
 #[derive(Clone)]
 pub(crate) struct StubDaemonState {
     pub(super) target: String,
+    pub(super) welcome_daemon_id: Arc<Mutex<String>>,
     pub(super) daemon_instance_id: Arc<Mutex<String>>,
     pub(super) daemon_session_id: Arc<Mutex<String>>,
     target_hostname: String,
@@ -85,6 +86,7 @@ pub(super) fn stub_daemon_state(
 ) -> StubDaemonState {
     StubDaemonState {
         target: target.to_string(),
+        welcome_daemon_id: Arc::new(Mutex::new(target.to_string())),
         daemon_instance_id: Arc::new(Mutex::new(remote_exec_host::ids::new_instance_id())),
         daemon_session_id: Arc::new(Mutex::new(remote_exec_host::ids::new_exec_session_id())),
         target_hostname: format!("{target}-host"),
@@ -396,7 +398,7 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
     }
     remote_exec_proto::wire_contract::Welcome {
         protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-        daemon_id: state.target.clone(),
+        daemon_id: state.welcome_daemon_id.lock().await.clone(),
         instance_id: remote_exec_proto::wire_contract::InstanceId(parse_instance_id_from_string(
             &daemon_instance_id,
         )),

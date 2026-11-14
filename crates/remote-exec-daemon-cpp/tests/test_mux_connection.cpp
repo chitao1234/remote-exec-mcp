@@ -213,7 +213,7 @@ void test_handshake_control_and_target_info() {
 
     const std::vector<std::uint8_t> hello = request_frame(
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
     );
     TEST_ASSERT(client.write_stream(control, hello.data(), hello.size()));
     pump(client, client_fd);
@@ -240,7 +240,7 @@ void test_handshake_control_and_target_info() {
 
     Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
     TEST_ASSERT(!welcome.is_discarded());
-    TEST_ASSERT(welcome.value("protocol_version", 0UL) == 2UL);
+    TEST_ASSERT(welcome.value("protocol_version", 0UL) == 3UL);
     TEST_ASSERT(welcome.value("daemon_id", std::string()) == "cpp-mux-daemon");
     TEST_ASSERT(welcome.value("instance_id", std::string()).size() == 32U);
     TEST_ASSERT(welcome.value("connection_id", std::string()).size() > 0U);
@@ -506,7 +506,7 @@ void test_transcript_sink_over_mux() {
         client_fd,
         control,
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
     );
     MessageKind welcome_kind = MessageKind::Error;
     std::vector<std::uint8_t> welcome_body;
@@ -663,7 +663,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
         client_fd,
         control,
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
     );
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
@@ -829,7 +829,7 @@ void test_transfer_roundtrip_over_mux() {
         client_fd,
         control,
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"transfer-broker\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"transfer-broker\",\"capabilities\":[\"mux\"]}"
     );
     MessageKind welcome_kind = MessageKind::Error;
     std::vector<std::uint8_t> welcome_body;
@@ -1043,7 +1043,7 @@ void test_exec_rpc_over_mux() {
     pump(client, client_fd);
     const std::vector<std::uint8_t> hello = request_frame(
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"test-broker\",\"capabilities\":[\"mux\"]}"
     );
     TEST_ASSERT(client.write_stream(control, hello.data(), hello.size()));
     pump(client, client_fd);
@@ -1155,6 +1155,72 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(envelope.output.exit_code.has);
     TEST_ASSERT(envelope.output.exit_code.value == 0);
     TEST_ASSERT(envelope.output.output.find("mux-exec-done") != std::string::npos);
+
+    std::uint32_t attach_stream = 0U;
+    TEST_ASSERT(client.open_stream(&attach_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        attach_stream,
+        MessageKind::ExecAttach,
+        "{\"daemon_session_id\":\"" + session_id + "\",\"from_offset\":0}"
+    );
+    std::vector<std::uint8_t> pending_attach;
+    std::uint64_t total_bytes = 0U;
+    bool saw_exit = false;
+    while (!saw_exit) {
+        TEST_ASSERT(read_buffered(client, client_fd, attach_stream, &pending_attach, &kind, &body));
+        if (kind == MessageKind::ReplayInfo) {
+            const Json replay = Json::parse(bytes_string(body), nullptr, false);
+            TEST_ASSERT(!replay.is_discarded());
+            total_bytes = replay.value("total_bytes", static_cast<std::uint64_t>(0U));
+        } else if (kind == MessageKind::ExecExit) {
+            saw_exit = true;
+        } else {
+            if (kind != MessageKind::ExecOutputChunk && kind != MessageKind::ExecGap) {
+                TEST_FAIL_MESSAGE(
+                    "unexpected attach frame id " + std::to_string(static_cast<unsigned int>(kind))
+                    + ": " + bytes_string(body)
+                );
+            }
+        }
+    }
+    send_json(
+        client,
+        client_fd,
+        attach_stream,
+        MessageKind::ExecAck,
+        "{\"through_offset\":" + std::to_string(total_bytes) + ",\"terminal\":true}"
+    );
+    pump(client, client_fd);
+    TEST_ASSERT(client.finish_stream(attach_stream));
+    pump(client, client_fd);
+
+    const std::uint64_t retirement_deadline = platform::monotonic_ms() + 3000UL;
+    bool retired = false;
+    while (!retired && platform::monotonic_ms() < retirement_deadline) {
+        std::uint32_t retired_stream = 0U;
+        TEST_ASSERT(client.open_stream(&retired_stream));
+        pump(client, client_fd);
+        send_json(
+            client,
+            client_fd,
+            retired_stream,
+            MessageKind::ExecAttach,
+            "{\"daemon_session_id\":\"" + session_id + "\",\"from_offset\":0}"
+        );
+        TEST_ASSERT(read_one(client, client_fd, retired_stream, &kind, &body));
+        if (kind == MessageKind::Error) {
+            Json retired_error = Json::parse(bytes_string(body), nullptr, false);
+            retired = retired_error.value("code", std::string()) == "unknown_session";
+        } else {
+            TEST_ASSERT(client.reset_stream(retired_stream));
+            pump(client, client_fd);
+            platform::sleep_ms(10UL);
+        }
+    }
+    TEST_ASSERT(retired);
 
     write.daemon_session_id = "sess_missing";
     write.yield_time_ms.value = 0UL;
@@ -1794,7 +1860,7 @@ int run_mux_client(
     pump(client, fd);
 
     remote_exec::wire::Hello hello;
-    hello.protocol_version = 2U;
+    hello.protocol_version = 3U;
     hello.broker_id = "cpp-mux-interop-client";
     hello.capabilities.push_back("mux");
     send_json(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
@@ -1812,7 +1878,7 @@ int run_mux_client(
             &decode_error
         )
     );
-    TEST_ASSERT(welcome.protocol_version == 2U);
+    TEST_ASSERT(welcome.protocol_version == 3U);
     TEST_ASSERT(welcome.daemon_id == expected_target);
 
     send_json(client, fd, control, MessageKind::Ping, "{\"sequence\":7}");
@@ -2193,7 +2259,7 @@ void test_forward_quota_details_over_mux() {
         client_fd,
         control,
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
     );
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
@@ -2289,7 +2355,7 @@ void test_transcript_quota_details_over_mux() {
         client_fd,
         control,
         MessageKind::Hello,
-        "{\"protocol_version\":2,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
+        "{\"protocol_version\":3,\"broker_id\":\"broker-a\",\"capabilities\":[\"mux\"]}"
     );
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;

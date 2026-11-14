@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const TARGET_ID_BYTES: usize = 16;
 pub const INSTANCE_ID_BYTES: usize = 16;

@@ -45,16 +45,6 @@ pub(crate) struct TrackedMuxStream {
     active_streams: Arc<AtomicU64>,
 }
 
-impl TrackedMuxStream {
-    fn new(inner: MuxStream, active_streams: Arc<AtomicU64>) -> Self {
-        active_streams.fetch_add(1, Ordering::AcqRel);
-        Self {
-            inner,
-            active_streams,
-        }
-    }
-}
-
 impl Drop for TrackedMuxStream {
     fn drop(&mut self) {
         self.active_streams.fetch_sub(1, Ordering::AcqRel);
@@ -109,15 +99,77 @@ impl DaemonLink {
         config: &TargetConfig,
         broker_id: &str,
     ) -> Result<Self, DaemonClientError> {
-        let io = connect_transport(config)
-            .await
-            .map_err(|error| transport_error(target_name, error))?;
+        let mut last_error = None;
+        for (index, address) in std::iter::once(config.base_url.as_str())
+            .chain(config.alternative_addresses.iter().map(String::as_str))
+            .enumerate()
+        {
+            match Self::connect_candidate(target_name, config, broker_id, address).await {
+                Ok(link) => {
+                    if index > 0 {
+                        tracing::info!(
+                            target = target_name,
+                            candidate = address,
+                            candidate_index = index,
+                            "daemon mux connected through an alternative address"
+                        );
+                    }
+                    return Ok(link);
+                }
+                Err(error) => {
+                    if error.is_connection_rejected() {
+                        tracing::error!(
+                            target = target_name,
+                            candidate = address,
+                            candidate_index = index,
+                            %error,
+                            "daemon address candidate rejected"
+                        );
+                    } else {
+                        tracing::warn!(
+                            target = target_name,
+                            candidate = address,
+                            candidate_index = index,
+                            %error,
+                            "daemon address candidate failed"
+                        );
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            transport_error(
+                target_name,
+                anyhow::anyhow!("no daemon address candidates were configured"),
+            )
+        }))
+    }
+
+    async fn connect_candidate(
+        target_name: &str,
+        config: &TargetConfig,
+        broker_id: &str,
+        address: &str,
+    ) -> Result<Self, DaemonClientError> {
+        let io = connect_transport(config, address).await?;
         let link = Self::connect_io(target_name, io, broker_id).await?;
         if let Some(expected_daemon_id) = &config.expected_daemon_id {
             if &link.welcome.daemon_id != expected_daemon_id {
-                return Err(DaemonClientError::IdentityMismatch(anyhow::anyhow!(
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
                     "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
                     link.welcome.daemon_id
+                )));
+            }
+        }
+        if let Some(expected_daemon_name) = &config.expected_daemon_name {
+            let info = link
+                .target_info(config.timeouts.startup_probe_timeout())
+                .await?;
+            if &info.target != expected_daemon_name {
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "daemon `{target_name}` reported target `{}` instead of expected `{expected_daemon_name}`",
+                    info.target
                 )));
             }
         }
@@ -157,9 +209,17 @@ impl DaemonLink {
                 anyhow::anyhow!("mux handshake timed out after {CONTROL_TIMEOUT:?}"),
             )
         })?
-        .map_err(|error| transport_error(target_name, error.into()))?;
+        .map_err(|error| match error {
+            remote_exec_mux::MuxError::Protocol(_)
+            | remote_exec_mux::MuxError::Frame(_)
+            | remote_exec_mux::MuxError::Json(_) => DaemonClientError::ConnectionRejected(
+                anyhow::Error::new(error)
+                    .context(format!("daemon `{target_name}` rejected the mux handshake")),
+            ),
+            other => transport_error(target_name, other.into()),
+        })?;
         if welcome.protocol_version != PROTOCOL_VERSION {
-            return Err(DaemonClientError::Transport(anyhow::anyhow!(
+            return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
                 "daemon `{target_name}` negotiated protocol version {}, expected {PROTOCOL_VERSION}",
                 welcome.protocol_version
             )));
@@ -334,12 +394,17 @@ impl DaemonLink {
     }
 
     pub(crate) async fn open_stream(&self) -> Result<TrackedMuxStream, DaemonClientError> {
-        let stream = self
-            .handle
-            .open_stream()
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        Ok(TrackedMuxStream::new(stream, self.active_streams.clone()))
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        match self.handle.open_stream().await {
+            Ok(inner) => Ok(TrackedMuxStream {
+                inner,
+                active_streams: self.active_streams.clone(),
+            }),
+            Err(error) => {
+                self.active_streams.fetch_sub(1, Ordering::AcqRel);
+                Err(DaemonClientError::Transport(error.into()))
+            }
+        }
     }
 
     pub(crate) fn state(&self) -> tokio::sync::watch::Receiver<remote_exec_mux::MuxState> {
@@ -587,7 +652,7 @@ impl DaemonLink {
 
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (event_tx, event_rx) = mpsc::channel(64);
-        let (ack_tx, mut ack_rx) = mpsc::channel::<u64>(64);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<crate::exec_stream::ExecAckRequest>(64);
         let _ = event_tx.send(first_event).await;
 
         let reader_task = if first_terminal {
@@ -616,13 +681,29 @@ impl DaemonLink {
         };
 
         let ack_task = tokio::spawn(async move {
-            while let Some(through_offset) = ack_rx.recv().await {
-                let ack = ExecAck { through_offset };
+            while let Some(request) = ack_rx.recv().await {
+                let ack = ExecAck {
+                    through_offset: request.through_offset,
+                    terminal: request.terminal,
+                };
                 if write_json(&mut writer, MessageKind::ExecAck, &ack)
                     .await
                     .is_err()
                 {
                     break;
+                }
+                if let Some(written) = request.written {
+                    if request.terminal {
+                        if tokio::io::AsyncWriteExt::shutdown(&mut writer)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = written.send(());
+                        return;
+                    }
+                    let _ = written.send(());
                 }
             }
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
@@ -813,46 +894,92 @@ fn transport_error(target_name: &str, error: anyhow::Error) -> DaemonClientError
     )
 }
 
-async fn connect_transport(config: &TargetConfig) -> anyhow::Result<BoxedIo> {
-    let url = reqwest::Url::parse(&config.base_url)
-        .with_context(|| format!("invalid target base_url `{}`", config.base_url))?;
+async fn connect_transport(
+    config: &TargetConfig,
+    address: &str,
+) -> Result<BoxedIo, DaemonClientError> {
+    let url = reqwest::Url::parse(address)
+        .map_err(|error| transport_error("daemon", anyhow::Error::new(error)))?;
     let host = url
         .host_str()
-        .context("target base_url is missing a host")?
+        .context("target address is missing a host")
+        .map_err(|error| transport_error("daemon", error))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
         .to_string();
     let port = url
         .port_or_known_default()
-        .context("target base_url is missing a port")?;
-    let address = format!("{host}:{port}");
+        .context("target address is missing a port")
+        .map_err(|error| transport_error("daemon", error))?;
+    let socket_address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let connect = tokio::time::timeout(
         config.timeouts.connect_timeout(),
-        TcpStream::connect(&address),
+        TcpStream::connect(&socket_address),
     )
     .await
-    .context("daemon mux connect timed out")??;
-    connect.set_nodelay(true)?;
+    .map_err(|_| {
+        transport_error(
+            "daemon",
+            anyhow::anyhow!(
+                "daemon mux connect timed out after {:?}",
+                config.timeouts.connect_timeout()
+            ),
+        )
+    })?
+    .map_err(|error| transport_error("daemon", error.into()))?;
+    connect
+        .set_nodelay(true)
+        .map_err(|error| transport_error("daemon", error.into()))?;
 
     match config.transport_kind() {
         crate::config::TargetTransportKind::Http => Ok(Box::new(connect) as Box<dyn BoxedIoStream>),
         crate::config::TargetTransportKind::Https => {
             #[cfg(feature = "broker-tls")]
             {
-                let connector = crate::broker_tls::build_daemon_tls_connector(config).await?;
+                let connector = crate::broker_tls::build_daemon_tls_connector(config)
+                    .await
+                    .map_err(|error| transport_error("daemon", error))?;
                 let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                    .with_context(|| format!("invalid TLS server name `{host}`"))?;
+                    .with_context(|| format!("invalid TLS server name `{host}`"))
+                    .map_err(|error| transport_error("daemon", error))?;
                 let tls = tokio::time::timeout(
                     config.timeouts.connect_timeout(),
                     connector.connect(server_name, connect),
                 )
                 .await
-                .context("daemon mux TLS handshake timed out")??;
+                .map_err(|_| {
+                    transport_error(
+                        "daemon",
+                        anyhow::anyhow!("daemon mux TLS handshake timed out"),
+                    )
+                })?
+                .map_err(|error| {
+                    let error = anyhow::Error::new(error);
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::InvalidData)
+                    {
+                        DaemonClientError::ConnectionRejected(error.context(format!(
+                            "TLS certificate or peer handshake validation failed for `{address}`"
+                        )))
+                    } else {
+                        transport_error("daemon", error)
+                    }
+                })?;
                 Ok(Box::new(tls) as Box<dyn BoxedIoStream>)
             }
             #[cfg(not(feature = "broker-tls"))]
             {
-                anyhow::bail!(
-                    "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
-                );
+                Err(transport_error(
+                    "daemon",
+                    anyhow::anyhow!(
+                        "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
+                    ),
+                ))
             }
         }
     }
@@ -973,15 +1100,43 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
+        spawn_daemon_with_id("daemon-a").await
+    }
+
+    async fn spawn_daemon_with_id(
+        daemon_id: &str,
+    ) -> (
+        std::net::SocketAddr,
+        tempfile::TempDir,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
         let tempdir = tempfile::tempdir().unwrap();
-        let workdir = tempdir.path().join("workdir");
-        std::fs::create_dir_all(&workdir).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = remote_exec_daemon::config::DaemonConfig {
+        let config = daemon_config(tempdir.path(), addr, daemon_id);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(remote_exec_daemon::test_support::run_until_on_listener(
+            config,
+            listener,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        (addr, tempdir, shutdown_tx, handle)
+    }
+
+    fn daemon_config(
+        root: &std::path::Path,
+        addr: std::net::SocketAddr,
+        daemon_id: &str,
+    ) -> remote_exec_daemon::config::DaemonConfig {
+        let workdir = root.join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        remote_exec_daemon::config::DaemonConfig {
             target: "builder-a".to_string(),
-            daemon_id: Some("daemon-a".to_string()),
-            state_dir: Some(tempdir.path().join("daemon-state")),
+            daemon_id: Some(daemon_id.to_string()),
+            state_dir: Some(root.join("daemon-state")),
             source_path: None,
             allowed_brokers: None,
             expected_broker_id: None,
@@ -1005,11 +1160,11 @@ mod tests {
             default_shell: None,
             yield_time: remote_exec_host::config::YieldTimeConfig::default(),
             exec_replay: remote_exec_host::ExecReplayConfig {
-                dir: tempdir.path().join("exec-replay"),
+                dir: root.join("exec-replay"),
                 ..Default::default()
             },
             exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                dir: tempdir.path().join("transcripts"),
+                dir: root.join("transcripts"),
                 ..Default::default()
             },
             port_forward_limits: remote_exec_host::config::HostPortForwardLimits::default(),
@@ -1017,21 +1172,109 @@ mod tests {
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_host::config::ProcessEnvironment::capture_current(),
             tls: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_connect_tries_next_address_after_identity_rejection() {
+        let (wrong_addr, _wrong_dir, wrong_shutdown, wrong_handle) =
+            spawn_daemon_with_id("wrong-daemon").await;
+        let (right_addr, _right_dir, right_shutdown, right_handle) = spawn_daemon().await;
+        let mut config = target_config(wrong_addr);
+        config.alternative_addresses = vec![format!("http://{right_addr}")];
+        config.expected_daemon_id = Some("daemon-a".to_string());
+
+        let link = DaemonLink::connect("builder-a", &config, "broker-test")
+            .await
+            .unwrap();
+        assert_eq!(link.welcome().daemon_id, "daemon-a");
+        drop(link);
+
+        // Without an expected identity the primary is valid, and remains first.
+        config.expected_daemon_id = None;
+        let primary = DaemonLink::connect("builder-a", &config, "broker-test")
+            .await
+            .unwrap();
+        assert_eq!(primary.welcome().daemon_id, "wrong-daemon");
+
+        let _ = wrong_shutdown.send(());
+        let _ = right_shutdown.send(());
+        let _ = wrong_handle.await;
+        let _ = right_handle.await;
+    }
+
+    #[cfg(feature = "broker-tls")]
+    #[tokio::test]
+    async fn tls_alternative_uses_its_own_server_name() {
+        use remote_exec_pki::{DaemonCertSpec, DevInitSpec, SubjectAltName};
+
+        crate::install_crypto_provider().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs_for_spec(
+            tempdir.path(),
+            &DevInitSpec {
+                broker_id: None,
+                ca_common_name: "remote-exec-ca".to_string(),
+                broker_common_name: "remote-exec-broker".to_string(),
+                daemon_specs: vec![DaemonCertSpec {
+                    target: "builder-a".to_string(),
+                    daemon_id: Some("daemon-a".to_string()),
+                    sans: vec![SubjectAltName::Dns("localhost".to_string())],
+                }],
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut daemon = daemon_config(tempdir.path(), addr, "daemon-a");
+        daemon.transport = remote_exec_daemon::config::DaemonTransport::Tls;
+        daemon.tls = Some(remote_exec_daemon::config::TlsConfig {
+            cert_pem: certs.daemon_cert,
+            key_pem: certs.daemon_key,
+            ca_pem: certs.ca_cert.clone(),
+            pinned_client_cert_pem: None,
+        });
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(remote_exec_daemon::test_support::run_until_on_listener(
-            config,
+        let server = tokio::spawn(remote_exec_daemon::test_support::run_until_on_listener(
+            daemon,
             listener,
             async move {
                 let _ = shutdown_rx.await;
             },
         ));
-        (addr, tempdir, shutdown_tx, handle)
+
+        let config = TargetConfig {
+            base_url: format!("https://127.0.0.1:{}", addr.port()),
+            alternative_addresses: vec![format!("https://localhost:{}", addr.port())],
+            timeouts: TargetTimeoutConfig::default(),
+            ca_pem: Some(certs.ca_cert),
+            client_cert_pem: Some(certs.client_cert),
+            client_key_pem: Some(certs.client_key),
+            allow_insecure_http: false,
+            skip_server_name_verification: false,
+            pinned_server_cert_pem: None,
+            expected_daemon_name: Some("builder-a".to_string()),
+            expected_daemon_id: Some("daemon-a".to_string()),
+        };
+        let rejected =
+            DaemonLink::connect_candidate("builder-a", &config, "broker-test", &config.base_url)
+                .await;
+        match rejected {
+            Err(error) => assert!(error.is_connection_rejected(), "{error}"),
+            Ok(_) => panic!("IP candidate without a matching IP SAN must be rejected"),
+        }
+        let link = DaemonLink::connect("builder-a", &config, "broker-test")
+            .await
+            .unwrap();
+        assert_eq!(link.welcome().daemon_id, "daemon-a");
+
+        let _ = shutdown_tx.send(());
+        let _ = server.await;
     }
 
     fn target_config(addr: std::net::SocketAddr) -> TargetConfig {
         TargetConfig {
             base_url: format!("http://{addr}"),
+            alternative_addresses: Vec::new(),
             timeouts: TargetTimeoutConfig::default(),
             ca_pem: None,
             client_cert_pem: None,

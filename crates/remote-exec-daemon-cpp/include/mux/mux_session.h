@@ -68,6 +68,7 @@ public:
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
     bool closed() const;
+    bool hello_complete() const;
 
     MuxSession(const MuxSession&) = delete;
     MuxSession& operator=(const MuxSession&) = delete;

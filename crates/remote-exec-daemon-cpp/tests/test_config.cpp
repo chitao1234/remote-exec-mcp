@@ -154,6 +154,7 @@ int main() {
         "connection_mode = reverse\n"
         "reverse_broker_host = broker.example.com\n"
         "reverse_broker_port = 9555\n"
+        "reverse_broker_alternative_addresses = broker-vpn.example.com:9555;[2001:db8::20]:9555\n"
         "reverse_allow_insecure_http = true\n"
         "default_workdir = "
             + quote_config_value(default_workdir.string()) + "\n"
@@ -162,6 +163,11 @@ int main() {
     TEST_ASSERT(reverse_config.connection_mode == ConnectionMode::Reverse);
     TEST_ASSERT(reverse_config.reverse_broker_host == "broker.example.com");
     TEST_ASSERT(reverse_config.reverse_broker_port == 9555);
+    TEST_ASSERT(reverse_config.reverse_broker_alternative_addresses.size() == 2U);
+    TEST_ASSERT(
+        reverse_config.reverse_broker_alternative_addresses[0] == "broker-vpn.example.com:9555"
+    );
+    TEST_ASSERT(reverse_config.reverse_broker_alternative_addresses[1] == "[2001:db8::20]:9555");
 
     const fs::path tls_config_path = root / "daemon-cpp-tls.ini";
     write_text(

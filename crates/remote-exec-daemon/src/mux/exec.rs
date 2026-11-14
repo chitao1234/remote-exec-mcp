@@ -15,8 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
-const FINISHED_EXEC_RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Serve one `ExecAttach` stream: replay window state, then live output.
 pub(crate) async fn serve_attach(
     mut stream: MuxStream,
@@ -68,11 +66,20 @@ pub(crate) async fn serve_attach(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let ack_output = output.clone();
+    let ack_state = state.clone();
+    let ack_ownership = ownership.clone();
+    let ack_session_id = attach.daemon_session_id.clone();
     let ack_task = tokio::spawn(async move {
         while let Ok((kind, body)) = read_frame(&mut reader).await {
             if kind == MessageKind::ExecAck {
                 if let Ok(ack) = serde_json::from_slice::<ExecAck>(&body) {
                     ack_output.acknowledge(ack.through_offset).await;
+                    let output_state = ack_output.state();
+                    if ack.terminal && output_state.finished() {
+                        ack_state.retire_exec_session(&ack_session_id).await;
+                        ack_ownership.release_session(&ack_session_id);
+                        break;
+                    }
                 }
             }
         }
@@ -80,20 +87,13 @@ pub(crate) async fn serve_attach(
 
     let mut tail = output.tail(attachment, attach.from_offset);
     let result = push_events(&mut writer, &mut tail, &cancel).await;
-    ack_task.abort();
     let _ = writer.shutdown().await;
     drop(tail);
     match result {
-        Ok(true) => {
-            let session_id = attach.daemon_session_id.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(FINISHED_EXEC_RETENTION).await;
-                state.retire_exec_session(&session_id).await;
-                ownership.release_session(&session_id);
-            });
-        }
-        Ok(false) => {}
+        Ok(true) => {}
+        Ok(false) => ack_task.abort(),
         Err(error) => {
+            ack_task.abort();
             tracing::debug!(
                 %error,
                 daemon_session_id = %attach.daemon_session_id,

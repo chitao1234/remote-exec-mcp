@@ -1,5 +1,5 @@
 {
-  "protocol_version": 2,
+  "protocol_version": 3,
   "daemon_id": "daemon-a",
   "instance_id": "00112233445566778899aabbccddeeff",
   "connection_id": "conn-a",

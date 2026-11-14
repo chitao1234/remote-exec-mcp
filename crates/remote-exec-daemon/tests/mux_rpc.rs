@@ -14,7 +14,7 @@ async fn mux_target_info_and_exec_round_trip() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
     assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
-    assert_eq!(mux.welcome.protocol_version, 2);
+    assert_eq!(mux.welcome.protocol_version, 3);
 
     let mut stream = mux.write_request(RpcOperation::TargetInfo, &()).await;
     let info: TargetInfoResponse = read_response_json(&mut stream, RpcOperation::TargetInfo)

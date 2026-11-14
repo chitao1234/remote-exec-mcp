@@ -47,7 +47,7 @@ public:
     void adopt_reverse(
         std::uint64_t id,
         const std::shared_ptr<Stream>& stream,
-        const std::function<void()>& on_closed
+        const std::function<void(bool)>& on_closed
     );
     void close_all();
 
@@ -75,6 +75,6 @@ private:
     std::function<void(std::size_t)> on_listener_closed_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;
-    std::map<std::uint64_t, std::function<void()>> reverse_closed_;
+    std::map<std::uint64_t, std::function<void(bool)>> reverse_closed_;
     std::map<std::string, std::uint64_t> current_;
 };

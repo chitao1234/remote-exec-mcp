@@ -281,16 +281,31 @@ async fn build_remote_target_handle(
             ))
         }
         Ok(Ok(info)) => {
-            ensure_expected_daemon_name(
+            let identity_check = ensure_expected_daemon_name(
                 name,
                 target_config.expected_daemon_name.as_deref(),
                 &info.target,
-            )?;
-            crate::target::ensure_expected_daemon_id(
-                name,
-                target_config.expected_daemon_id.as_deref(),
-                &info.daemon_id,
-            )?;
+            )
+            .and_then(|()| {
+                crate::target::ensure_expected_daemon_id(
+                    name,
+                    target_config.expected_daemon_id.as_deref(),
+                    &info.daemon_id,
+                )
+            });
+            if let Err(error) = identity_check {
+                tracing::error!(
+                    target = %name,
+                    %error,
+                    "connected daemon failed target identity verification; reconnecting"
+                );
+                client.request_reconnect();
+                return Ok(TargetHandle::unavailable(
+                    TargetBackend::remote(client),
+                    expected_name,
+                    expected_id,
+                ));
+            }
             log_remote_target_available(name, target_config, &info);
             Ok(TargetHandle::verified(
                 TargetBackend::remote(client),
@@ -299,7 +314,8 @@ async fn build_remote_target_handle(
                 &info,
             ))
         }
-        Ok(Err(DaemonClientError::Transport(err))) => {
+        Ok(Err(DaemonClientError::Transport(err)))
+        | Ok(Err(DaemonClientError::ConnectionRejected(err))) => {
             log_remote_target_unavailable(name, target_config, &err);
             Ok(TargetHandle::unavailable(
                 TargetBackend::remote(client),
@@ -307,7 +323,15 @@ async fn build_remote_target_handle(
                 expected_id,
             ))
         }
-        Ok(Err(err)) => Err(err.into()),
+        Ok(Err(err)) => {
+            tracing::error!(target = %name, error = %err, "target probe failed; reconnecting");
+            client.request_reconnect();
+            Ok(TargetHandle::unavailable(
+                TargetBackend::remote(client),
+                expected_name,
+                expected_id,
+            ))
+        }
     }
 }
 
@@ -545,6 +569,7 @@ mod tests {
     fn remote_http_target(addr: std::net::SocketAddr, startup_probe_ms: u64) -> TargetConfig {
         TargetConfig {
             base_url: format!("http://{addr}"),
+            alternative_addresses: Vec::new(),
             timeouts: TargetTimeoutConfig {
                 startup_probe_ms,
                 request_ms: 5_000,
@@ -731,6 +756,7 @@ mod tests {
             DEFAULT_TEST_TARGET.to_string(),
             TargetConfig {
                 base_url: "https://127.0.0.1:9443".to_string(),
+                alternative_addresses: Vec::new(),
                 timeouts: TargetTimeoutConfig::default(),
                 ca_pem: Some("/tmp/ca.pem".into()),
                 client_cert_pem: Some("/tmp/broker.pem".into()),

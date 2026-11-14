@@ -137,11 +137,7 @@ async fn dispatch(
                     Some(_) => {}
                 }
             }
-            let session_id = request.daemon_session_id.clone();
             let response = remote_exec_host::exec::exec_write_local(state.clone(), request).await?;
-            if !response.running() {
-                ownership.release_session(&session_id);
-            }
             to_value(response)
         }
         RpcOperation::PatchApply => {

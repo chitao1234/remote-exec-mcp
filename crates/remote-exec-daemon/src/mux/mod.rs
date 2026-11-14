@@ -15,6 +15,8 @@ use remote_exec_proto::wire_contract::{
     ExecAttach, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove,
     ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
+use tokio::io::WriteHalf;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use yamux::Config;
@@ -80,18 +82,29 @@ pub(crate) async fn serve_stream(
     daemon_id: Option<String>,
     request_timeout: Duration,
     authenticated_broker_id: Option<String>,
-) {
+) -> bool {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
-    let Some(mut control) = inbound.recv().await else {
-        tracing::warn!("mux connection closed before the control stream");
-        return;
+    let handshake = async {
+        let mut control = inbound
+            .recv()
+            .await
+            .ok_or(remote_exec_mux::MuxError::Closed)?;
+        let hello = read_hello(&mut control).await?;
+        Ok::<_, remote_exec_mux::MuxError>((control, hello))
     };
-
-    let hello = match read_hello(&mut control).await {
-        Ok(hello) => hello,
-        Err(error) => {
+    let result = tokio::select! {
+        _ = shutdown.cancelled() => return false,
+        result = tokio::time::timeout(Duration::from_secs(10), handshake) => result,
+    };
+    let (mut control, hello) = match result {
+        Ok(Ok(handshake)) => handshake,
+        Ok(Err(error)) => {
             tracing::warn!(%error, "mux handshake failed");
-            return;
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "mux handshake timed out");
+            return false;
         }
     };
     if hello.protocol_version != PROTOCOL_VERSION {
@@ -100,15 +113,22 @@ pub(crate) async fn serve_stream(
             expected = PROTOCOL_VERSION,
             "mux protocol version mismatch"
         );
-        return;
+        return false;
     }
     if hello.broker_id.is_empty() {
         tracing::warn!("mux handshake used an empty broker id");
-        return;
+        return false;
+    }
+    if !registry.broker_expected(&hello.broker_id) {
+        tracing::error!(
+            broker_id = %hello.broker_id,
+            "mux broker id does not match the configured expected broker"
+        );
+        return false;
     }
     if !registry.broker_allowed(&hello.broker_id) {
         tracing::warn!(broker_id = %hello.broker_id, "mux handshake broker is not allowlisted");
-        return;
+        return false;
     }
     if let Some(authenticated) = &authenticated_broker_id {
         if hello.broker_id != *authenticated {
@@ -117,7 +137,7 @@ pub(crate) async fn serve_stream(
                 authenticated_broker_id = %authenticated,
                 "mux handshake broker id does not match the TLS principal"
             );
-            return;
+            return false;
         }
     }
 
@@ -137,7 +157,7 @@ pub(crate) async fn serve_stream(
     if let Err(error) = write_welcome(&mut control, &welcome).await {
         tracing::warn!(%error, "failed to write mux welcome");
         registry.remove(&hello.broker_id, &connection_id);
-        return;
+        return false;
     }
     tracing::info!(
         broker_id = %hello.broker_id,
@@ -162,6 +182,17 @@ pub(crate) async fn serve_stream(
             max_udp_peers: state.config().port_forward_limits.max_udp_binds,
         },
     ));
+    let (mut control_reader, mut control_writer) = tokio::io::split(control);
+    let (control_tx, mut control_rx) = mpsc::channel(16);
+    let control_reader_task = tokio::spawn(async move {
+        loop {
+            let frame = remote_exec_mux::read_frame(&mut control_reader).await;
+            let ended = frame.is_err();
+            if control_tx.send(frame).await.is_err() || ended {
+                break;
+            }
+        }
+    });
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -242,25 +273,27 @@ pub(crate) async fn serve_stream(
                 }
                 None => break,
             },
-            frame = remote_exec_mux::read_frame(&mut control) => {
+            frame = control_rx.recv() => {
                 match frame {
-                    Ok((kind, body)) => {
+                    Some(Ok((kind, body))) => {
                         if let Err(error) =
-                            handle_control(&mut control, kind, &body, &forwards).await
+                            handle_control(&mut control_writer, kind, &body, &forwards).await
                         {
                             tracing::debug!(%error, "mux control stream ended");
                             break;
                         }
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         tracing::debug!(%error, "mux control stream read failed");
                         break;
                     }
+                    None => break,
                 }
             }
         }
     }
 
+    control_reader_task.abort();
     requests.abort_all();
     connection_cancel.cancel();
     forwards.release_all().await;
@@ -271,10 +304,11 @@ pub(crate) async fn serve_stream(
         connection_id = %connection_id,
         "mux connection closed"
     );
+    true
 }
 
 async fn handle_control(
-    control: &mut remote_exec_mux::MuxStream,
+    control: &mut WriteHalf<remote_exec_mux::MuxStream>,
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
     forwards: &ForwardManager,
