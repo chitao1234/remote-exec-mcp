@@ -1990,6 +1990,43 @@ static void test_ownership_quotas() {
     ::close(sockets[1]);
 }
 
+void test_forward_registry_sweep_expiry() {
+    std::shared_ptr<MuxOwnership> ownership(new MuxOwnership(1UL, 1UL, 8U));
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::shared_ptr<MuxForwardRegistry> registry(new MuxForwardRegistry(ownership, &loop, 50U));
+    registry->set_self(std::weak_ptr<MuxForwardRegistry>(registry));
+    std::thread loop_thread([&loop]() { loop.run(); });
+
+    std::string error;
+    TEST_ASSERT(ownership->reserve_forward("broker-a", &error));
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    MuxForwardRegistry::Retained retained;
+    retained.protocol = "tcp";
+    retained.connect_endpoint = "127.0.0.1:9";
+    retained.bound_endpoint = "127.0.0.1:40002";
+    retained.broker_id = "broker-a";
+    retained.socket.reset(sockets[0]);
+    registry->retain("broker-a", "fwd-sweep", false, std::move(retained));
+
+    bool expired = false;
+    const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
+    while (platform::monotonic_ms() < deadline) {
+        if (ownership->reserve_forward("broker-a", &error)) {
+            expired = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    TEST_ASSERT(expired);
+
+    registry->shutdown();
+    loop.post([&loop]() { loop.stop(); });
+    loop_thread.join();
+    ::close(sockets[1]);
+}
+
 void test_exec_global_cap_reports_daemon_details() {
     const test_fs::path root = test_fs::unique_test_root("cpp-exec-cap-details");
     test_fs::create_directory_if_missing(root.string());
@@ -2283,6 +2320,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     test_ownership_quotas();
+    test_forward_registry_sweep_expiry();
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();

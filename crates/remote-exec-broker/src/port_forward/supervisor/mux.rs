@@ -165,7 +165,7 @@ async fn run_mux_forward(
         listen_link
             .add_forward_route(forward_id.clone(), inbound_tx.clone())
             .await;
-        // Re-register both sides on every link generation. Re-registration is
+        // Re-register both sides on every reconnect pass. Re-registration is
         // idempotent for an unchanged registration, so a healthy listener is
         // not rebound, while a lost side is restored on its new link.
         if let Err(error) = register_pair(&listen_link, &connect_link, &registration).await {

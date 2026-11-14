@@ -67,23 +67,24 @@ public:
 private:
     typedef std::tuple<std::string, std::string, bool> Key;
     struct Entry {
-        Entry() : retained(), timer(0U), generation(0U) {}
+        Entry() : retained(), detached_at_ms(0U) {}
         Retained retained;
-        std::uint64_t timer;
-        std::uint64_t generation;
+        std::uint64_t detached_at_ms;
     };
 
-    void schedule_expiry(const Key& key);
-    void expire(const Key& key, std::uint64_t generation);
+    void schedule_sweep();
+    void sweep_expired();
     void close_entry(Entry& entry);
 
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;
     std::uint64_t grace_ms_;
+    std::uint64_t sweep_interval_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;
     std::map<Key, Entry> entries_;
-    std::uint64_t next_generation_;
+    std::uint64_t sweep_timer_;
+    bool stopping_;
 };
 
 class MuxForwardManager {

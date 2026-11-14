@@ -66,8 +66,9 @@ MuxForwardRegistry::MuxForwardRegistry(
     EventLoop* loop,
     std::uint64_t grace_ms
 )
-    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms), self_(), mutex_(), entries_(),
-      next_generation_(1U) {
+    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms),
+      sweep_interval_ms_(std::max<std::uint64_t>(1U, std::min<std::uint64_t>(grace_ms, 1000U))),
+      self_(), mutex_(), entries_(), sweep_timer_(0U), stopping_(false) {
 }
 
 MuxForwardRegistry::~MuxForwardRegistry() {
@@ -76,6 +77,16 @@ MuxForwardRegistry::~MuxForwardRegistry() {
 
 void MuxForwardRegistry::set_self(const std::weak_ptr<MuxForwardRegistry>& self) {
     self_ = self;
+    if (loop_ == nullptr) {
+        return;
+    }
+    const std::weak_ptr<MuxForwardRegistry> weak = self_;
+    loop_->post([weak]() {
+        const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
+        if (registry) {
+            registry->schedule_sweep();
+        }
+    });
 }
 
 bool MuxForwardRegistry::take(
@@ -96,20 +107,16 @@ bool MuxForwardRegistry::take(
         || it->second.retained.connect_endpoint != connect_endpoint) {
         Entry entry = std::move(it->second);
         entries_.erase(it);
-        if (loop_ != nullptr && entry.timer != 0U) {
-            loop_->cancel_timer(entry.timer);
-        }
         close_entry(entry);
         return false;
     }
-    if (loop_ != nullptr && it->second.timer != 0U) {
-        loop_->cancel_timer(it->second.timer);
-        it->second.timer = 0U;
-    }
-    if (out != nullptr) {
-        *out = std::move(it->second.retained);
-    }
+    Entry entry = std::move(it->second);
     entries_.erase(it);
+    if (out != nullptr) {
+        *out = std::move(entry.retained);
+    } else {
+        close_entry(entry);
+    }
     return true;
 }
 
@@ -123,27 +130,13 @@ void MuxForwardRegistry::retain(
     const Key key(broker_id, forward_id, is_connect);
     const std::map<Key, Entry>::iterator existing = entries_.find(key);
     if (existing != entries_.end()) {
-        if (loop_ != nullptr && existing->second.timer != 0U) {
-            loop_->cancel_timer(existing->second.timer);
-        }
         close_entry(existing->second);
         entries_.erase(existing);
     }
-    const std::uint64_t generation = next_generation_++;
     Entry entry;
     entry.retained = std::move(value);
-    entry.timer = 0U;
-    entry.generation = generation;
+    entry.detached_at_ms = platform::monotonic_ms();
     entries_.insert(std::make_pair(key, std::move(entry)));
-    if (loop_ != nullptr) {
-        const std::weak_ptr<MuxForwardRegistry> weak = self_;
-        loop_->post([weak, key]() {
-            const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
-            if (registry) {
-                registry->schedule_expiry(key);
-            }
-        });
-    }
 }
 
 void MuxForwardRegistry::remove(
@@ -159,9 +152,6 @@ void MuxForwardRegistry::remove(
     }
     Entry entry = std::move(it->second);
     entries_.erase(it);
-    if (loop_ != nullptr && entry.timer != 0U) {
-        loop_->cancel_timer(entry.timer);
-    }
     close_entry(entry);
 }
 
@@ -169,10 +159,12 @@ void MuxForwardRegistry::shutdown() {
     std::vector<Entry> entries;
     {
         BasicLockGuard lock(mutex_);
+        stopping_ = true;
+        if (loop_ != nullptr && sweep_timer_ != 0U) {
+            loop_->cancel_timer(sweep_timer_);
+            sweep_timer_ = 0U;
+        }
         for (std::map<Key, Entry>::iterator it = entries_.begin(); it != entries_.end(); ++it) {
-            if (loop_ != nullptr && it->second.timer != 0U) {
-                loop_->cancel_timer(it->second.timer);
-            }
             entries.push_back(std::move(it->second));
         }
         entries_.clear();
@@ -182,42 +174,52 @@ void MuxForwardRegistry::shutdown() {
     }
 }
 
-void MuxForwardRegistry::schedule_expiry(const Key& key) {
-    BasicLockGuard lock(mutex_);
-    const std::map<Key, Entry>::iterator it = entries_.find(key);
-    if (it == entries_.end() || loop_ == nullptr) {
+void MuxForwardRegistry::schedule_sweep() {
+    if (loop_ == nullptr) {
         return;
     }
-    if (it->second.timer != 0U) {
-        loop_->cancel_timer(it->second.timer);
+    BasicLockGuard lock(mutex_);
+    if (stopping_) {
+        return;
+    }
+    if (sweep_timer_ != 0U) {
+        loop_->cancel_timer(sweep_timer_);
+        sweep_timer_ = 0U;
     }
     const std::weak_ptr<MuxForwardRegistry> weak = self_;
-    const std::uint64_t generation = it->second.generation;
-    it->second.timer =
-        loop_->add_timer(platform::monotonic_ms() + grace_ms_, [weak, key, generation]() {
-            const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
-            if (registry) {
-                registry->expire(key, generation);
-            }
-        });
+    sweep_timer_ = loop_->add_timer(platform::monotonic_ms() + sweep_interval_ms_, [weak]() {
+        const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
+        if (registry) {
+            registry->sweep_expired();
+        }
+    });
 }
 
-void MuxForwardRegistry::expire(const Key& key, std::uint64_t generation) {
-    Entry entry;
+void MuxForwardRegistry::sweep_expired() {
+    if (loop_ != nullptr) {
+        sweep_timer_ = 0U;
+    }
+    std::vector<Entry> expired;
     {
         BasicLockGuard lock(mutex_);
-        const std::map<Key, Entry>::iterator it = entries_.find(key);
-        if (it == entries_.end() || it->second.generation != generation) {
-            return;
+        const std::uint64_t now = platform::monotonic_ms();
+        for (std::map<Key, Entry>::iterator it = entries_.begin(); it != entries_.end();) {
+            const std::uint64_t detached_at = it->second.detached_at_ms;
+            if (now >= detached_at && now - detached_at >= grace_ms_) {
+                expired.push_back(std::move(it->second));
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
         }
-        entry = std::move(it->second);
-        entries_.erase(it);
     }
-    close_entry(entry);
+    for (std::size_t i = 0U; i < expired.size(); ++i) {
+        close_entry(expired[i]);
+    }
+    schedule_sweep();
 }
 
 void MuxForwardRegistry::close_entry(Entry& entry) {
-    entry.timer = 0U;
     entry.retained.socket.reset();
     entry.retained.udp_socket.reset();
     if (ownership_ && !entry.retained.broker_id.empty()) {
