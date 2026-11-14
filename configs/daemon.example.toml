@@ -114,12 +114,8 @@ allow_login_shell = true
 # Daemons enforce all values below daemon-wide. C++ builds expose equivalent flat
 # INI keys in crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini.
 #[port_forward_limits]
-#max_tunnel_connections = 128
-#max_retained_sessions = 64
-#max_retained_listeners = 64
 #max_udp_binds = 64
 #max_active_tcp_streams = 1024
-#max_tunnel_queued_bytes = 8388608
 #connect_timeout_ms = 10000
 
 # Optional static path sandbox. Missing `allow` means "allow all"; an explicit

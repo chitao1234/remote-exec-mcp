@@ -292,7 +292,6 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::deque<std::pair<std::string, std::vector<std::uint8_t>>> pending_datagrams;
         std::size_t pending_bytes;
         std::map<std::string, std::shared_ptr<UdpPeer>> peers;
-        std::deque<std::string> peer_order;
     };
 
     explicit Impl(const Options& value);
@@ -394,7 +393,6 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const std::string& peer
     );
     void udp_peer_ready(std::uint32_t stream_id, const std::string& peer);
-    void evict_udp_peer(const std::shared_ptr<UdpRelay>& relay);
     void close_udp_relay(const std::shared_ptr<UdpRelay>& relay, bool reset_mux);
     std::shared_ptr<UdpRelay> find_udp_relay(std::uint32_t stream_id) const;
     std::shared_ptr<TcpRelay> find_tcp_relay(std::uint32_t stream_id) const;
@@ -589,23 +587,13 @@ bool MuxForwardManager::Impl::register_forward(
     entry->role = registration.role;
     entry->protocol = registration.protocol;
     entry->connect_endpoint = registration.connect_endpoint;
-    const unsigned long limit =
-        options_.limits != nullptr ? options_.limits->max_active_tcp_streams : 1UL;
-    entry->max_streams = registration.max_streams.has
-                             ? static_cast<unsigned long>(registration.max_streams.value)
-                             : limit;
+    entry->max_streams = options_.limits != nullptr ? options_.limits->max_active_tcp_streams : 1UL;
     if (entry->max_streams == 0UL) {
         entry->max_streams = 1UL;
     }
     entry->max_forward_queued_bytes =
         options_.limits != nullptr ? options_.limits->max_tunnel_queued_bytes : 0UL;
     entry->max_udp_peers = options_.limits != nullptr ? options_.limits->max_udp_binds : 0UL;
-    if (registration.max_forward_queued_bytes.has) {
-        entry->max_forward_queued_bytes = registration.max_forward_queued_bytes.value;
-    }
-    if (registration.max_udp_peers.has) {
-        entry->max_udp_peers = registration.max_udp_peers.value;
-    }
 
     bool registered = true;
     try {
@@ -1883,8 +1871,8 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
     if (limit == 0UL) {
         return std::shared_ptr<UdpPeer>();
     }
-    while (relay->peers.size() >= static_cast<std::size_t>(limit)) {
-        evict_udp_peer(relay);
+    if (relay->peers.size() >= static_cast<std::size_t>(limit)) {
+        return std::shared_ptr<UdpPeer>();
     }
 
     const int family = relay->destination.family == 0 ? AF_INET : relay->destination.family;
@@ -1900,7 +1888,6 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
     std::shared_ptr<UdpPeer> socket(new UdpPeer());
     socket->socket.reset(raw);
     relay->peers[peer] = socket;
-    relay->peer_order.push_back(peer);
 
     std::weak_ptr<Impl> weak = shared_from_this();
     const std::uint32_t stream_id = relay->stream_id;
@@ -1915,33 +1902,9 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
         }
         socket->socket.reset();
         relay->peers.erase(peer);
-        if (!relay->peer_order.empty() && relay->peer_order.back() == peer) {
-            relay->peer_order.pop_back();
-        }
         return std::shared_ptr<UdpPeer>();
     }
     return socket;
-}
-
-void MuxForwardManager::Impl::evict_udp_peer(const std::shared_ptr<UdpRelay>& relay) {
-    if (!relay || relay->peer_order.empty()) {
-        return;
-    }
-    const std::string peer = relay->peer_order.front();
-    relay->peer_order.pop_front();
-    std::map<std::string, std::shared_ptr<UdpPeer>>::iterator it = relay->peers.find(peer);
-    if (it == relay->peers.end()) {
-        return;
-    }
-    const std::shared_ptr<UdpPeer> socket = it->second;
-    if (socket->socket.valid()) {
-        if (options_.loop != nullptr) {
-            options_.loop->remove(socket->socket.get());
-        }
-        socket->socket.reset();
-    }
-    socket->closed = true;
-    relay->peers.erase(it);
 }
 
 void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std::string& peer) {
@@ -2005,7 +1968,6 @@ void MuxForwardManager::Impl::close_udp_relay(
         it->second->closed = true;
     }
     relay->peers.clear();
-    relay->peer_order.clear();
     relay->input.clear();
     relay->pending_datagrams.clear();
     relay->pending_bytes = 0U;

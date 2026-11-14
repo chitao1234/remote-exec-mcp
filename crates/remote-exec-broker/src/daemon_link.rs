@@ -908,10 +908,6 @@ mod tests {
                 instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
                 connection_id: "slow-connection".to_string(),
                 capabilities: vec!["rpc".to_string()],
-                max_sessions: 1,
-                max_forward_streams: 0,
-                max_streams_per_forward: 0,
-                max_forward_queued_bytes: 0,
             };
             let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
             while let Some(mut stream) = inbound.recv().await {
@@ -1038,11 +1034,6 @@ mod tests {
             protocol: ForwardProtocol::Tcp,
             listen_endpoint: "127.0.0.1:0".to_string(),
             connect_endpoint: "127.0.0.1:9".to_string(),
-            max_streams: Some(1),
-            max_pending_tcp_bytes_per_stream: None,
-            max_pending_tcp_bytes_per_forward: None,
-            max_forward_queued_bytes: None,
-            max_udp_peers: None,
         };
         link.register_forward(&registration).await.unwrap();
         assert!(!link.is_idle());

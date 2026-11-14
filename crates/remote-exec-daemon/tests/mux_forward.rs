@@ -82,11 +82,6 @@ async fn register(
             protocol,
             listen_endpoint,
             connect_endpoint,
-            max_streams: Some(4),
-            max_pending_tcp_bytes_per_stream: None,
-            max_pending_tcp_bytes_per_forward: None,
-            max_forward_queued_bytes: None,
-            max_udp_peers: None,
         },
     )
     .await;
@@ -245,6 +240,235 @@ async fn udp_forward_relays_datagrams_and_replies() {
 }
 
 #[tokio::test]
+async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
+    let listen_fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "[port_forward_limits]\nmax_active_tcp_streams = 1\n",
+    )
+    .await;
+    let connect_fixture = spawn::spawn_daemon("builder-b").await;
+    let echo = spawn_echo_server().await;
+    let port = free_port();
+    let listen_endpoint = format!("127.0.0.1:{port}");
+    let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
+    let mut connect_mux = support::mux_client::connect(connect_fixture.addr, "broker-test").await;
+
+    register(
+        &mut listen_mux,
+        ForwardRole::Listen,
+        ForwardProtocol::Tcp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+    register(
+        &mut connect_mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Tcp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+
+    let support::mux_client::TestMux {
+        client: connect_client,
+        control: _connect_control,
+        inbound: _,
+        ..
+    } = connect_mux;
+    let support::mux_client::TestMux {
+        client: _listen_client,
+        control: _listen_control,
+        mut inbound,
+        ..
+    } = listen_mux;
+    let relay = tokio::spawn(async move {
+        while let Some(mut accepted) = inbound.recv().await {
+            let (kind, body) = read_frame(&mut accepted).await.unwrap();
+            assert_eq!(kind, MessageKind::ForwardAccept);
+            let accept: ForwardAccept = serde_json::from_slice(&body).unwrap();
+            let mut dialed = connect_client.open_stream().await.unwrap();
+            write_json(
+                &mut dialed,
+                MessageKind::ForwardDial,
+                &ForwardDial {
+                    forward_id: accept.forward_id,
+                    stream_seq: accept.stream_seq,
+                    peer: accept.peer,
+                },
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut accepted, &mut dialed).await;
+            });
+        }
+    });
+
+    let mut first = TcpStream::connect(&listen_endpoint).await.unwrap();
+    first.write_all(b"one").await.unwrap();
+    let mut buffer = [0u8; 3];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        first.read_exact(&mut buffer),
+    )
+    .await
+    .expect("first stream should relay")
+    .unwrap();
+    assert_eq!(&buffer, b"one");
+
+    let mut rejected = TcpStream::connect(&listen_endpoint).await.unwrap();
+    let _ = rejected.write_all(b"two").await;
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), rejected.read(&mut byte)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(read)) => panic!("stream over the daemon limit relayed {read} bytes"),
+        Err(_) => panic!("stream over the daemon limit was not rejected"),
+    }
+
+    drop(first);
+    let mut recovered = false;
+    for _ in 0..40 {
+        let Ok(mut stream) = TcpStream::connect(&listen_endpoint).await else {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            continue;
+        };
+        if stream.write_all(b"three").await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            continue;
+        }
+        let mut buffer = [0u8; 5];
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            stream.read_exact(&mut buffer),
+        )
+        .await
+        {
+            Ok(Ok(_)) if &buffer == b"three" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "stream capacity did not return after the relay closed"
+    );
+    relay.abort();
+}
+
+#[tokio::test]
+async fn udp_forward_rejects_peers_at_the_daemon_limit() {
+    let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let connect_fixture = spawn::spawn_daemon_with_extra_config(
+        "builder-b",
+        "[port_forward_limits]\nmax_udp_binds = 1\n",
+    )
+    .await;
+    let echo = spawn_udp_echo_server().await;
+    let port = free_udp_port();
+    let listen_endpoint = format!("127.0.0.1:{port}");
+    let mut listen_mux = support::mux_client::connect(listen_fixture.addr, "broker-test").await;
+    let mut connect_mux = support::mux_client::connect(connect_fixture.addr, "broker-test").await;
+
+    register(
+        &mut listen_mux,
+        ForwardRole::Listen,
+        ForwardProtocol::Udp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+    register(
+        &mut connect_mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Udp,
+        listen_endpoint.clone(),
+        echo.to_string(),
+    )
+    .await;
+
+    let support::mux_client::TestMux {
+        client: connect_client,
+        control: _connect_control,
+        inbound: _,
+        ..
+    } = connect_mux;
+    let support::mux_client::TestMux {
+        client: _listen_client,
+        control: _listen_control,
+        mut inbound,
+        ..
+    } = listen_mux;
+    let relay = tokio::spawn(async move {
+        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
+        let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
+        assert_eq!(kind, MessageKind::ForwardAccept);
+        let _: ForwardAccept = serde_json::from_slice(&body).unwrap();
+
+        let mut connect_stream = connect_client.open_stream().await.unwrap();
+        write_json(
+            &mut connect_stream,
+            MessageKind::ForwardDial,
+            &ForwardDial {
+                forward_id: "fwd-test".to_string(),
+                stream_seq: 0,
+                peer: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut listen_stream, &mut connect_stream).await;
+    });
+
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    first
+        .send_to(b"peer-one", listen_endpoint.as_str())
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 32];
+    let (length, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        first.recv_from(&mut buffer),
+    )
+    .await
+    .expect("first UDP peer should relay")
+    .unwrap();
+    assert_eq!(&buffer[..length], b"peer-one");
+
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    second
+        .send_to(b"peer-two", listen_endpoint.as_str())
+        .await
+        .unwrap();
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        second.recv_from(&mut buffer),
+    )
+    .await;
+    assert!(
+        rejected.is_err(),
+        "second UDP peer should be rejected at the daemon limit"
+    );
+
+    first
+        .send_to(b"peer-one-again", listen_endpoint.as_str())
+        .await
+        .unwrap();
+    let (length, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        first.recv_from(&mut buffer),
+    )
+    .await
+    .expect("existing UDP peer should stay usable")
+    .unwrap();
+    assert_eq!(&buffer[..length], b"peer-one-again");
+
+    relay.abort();
+}
+
+#[tokio::test]
 async fn tcp_forward_register_reports_bind_conflict() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -259,11 +483,6 @@ async fn tcp_forward_register_reports_bind_conflict() {
             protocol: ForwardProtocol::Tcp,
             listen_endpoint: endpoint.clone(),
             connect_endpoint: "127.0.0.1:9".to_string(),
-            max_streams: Some(1),
-            max_pending_tcp_bytes_per_stream: None,
-            max_pending_tcp_bytes_per_forward: None,
-            max_forward_queued_bytes: None,
-            max_udp_peers: None,
         },
     )
     .await;
@@ -291,11 +510,6 @@ async fn tcp_forward_register_reports_unresolvable_endpoint() {
             protocol: ForwardProtocol::Tcp,
             listen_endpoint: endpoint.clone(),
             connect_endpoint: "127.0.0.1:9".to_string(),
-            max_streams: Some(1),
-            max_pending_tcp_bytes_per_stream: None,
-            max_pending_tcp_bytes_per_forward: None,
-            max_forward_queued_bytes: None,
-            max_udp_peers: None,
         },
     )
     .await;
@@ -335,11 +549,6 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
             protocol: ForwardProtocol::Tcp,
             listen_endpoint: format!("127.0.0.1:{}", free_port()),
             connect_endpoint: echo.to_string(),
-            max_streams: Some(4),
-            max_pending_tcp_bytes_per_stream: None,
-            max_pending_tcp_bytes_per_forward: None,
-            max_forward_queued_bytes: None,
-            max_udp_peers: None,
         },
     )
     .await;
@@ -360,11 +569,6 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
         protocol: ForwardProtocol::Tcp,
         listen_endpoint: "127.0.0.1:0".to_string(),
         connect_endpoint: echo.to_string(),
-        max_streams: Some(4),
-        max_pending_tcp_bytes_per_stream: None,
-        max_pending_tcp_bytes_per_forward: None,
-        max_forward_queued_bytes: None,
-        max_udp_peers: None,
     };
 
     let bound = {

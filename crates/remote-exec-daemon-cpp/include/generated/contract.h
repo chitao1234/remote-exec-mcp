@@ -16,7 +16,6 @@ constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
 
 namespace limits {
-constexpr std::uint64_t kDefaultTunnelQueueBytes = 8388608ULL;
 constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxFrameDataBytes = 262144ULL;
 constexpr std::uint64_t kMaxFrameMetaBytes = 16384ULL;

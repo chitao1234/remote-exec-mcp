@@ -156,16 +156,12 @@ std::string make_connection_id(std::uint64_t connection_id) {
     return out.str();
 }
 
-std::uint32_t clamp_u32(unsigned long value) {
-    return value > 0xffffffffUL ? 0xffffffffU : static_cast<std::uint32_t>(value);
-}
-
 } // namespace
 
 MuxSession::Options::Options()
-    : config(nullptr), metadata(nullptr), exec(nullptr), pool(nullptr), loop(nullptr),
-      connection_id(0U), forward_registry(), send(), reset(), open_stream(), queued_bytes(),
-      hello(), close() {
+    : config(nullptr), metadata(nullptr), exec(nullptr), forward_registry(), pool(nullptr),
+      loop(nullptr), connection_id(0U), send(), reset(), open_stream(), queued_bytes(), hello(),
+      close() {
 }
 
 MuxSession::MuxSession(const Options& options)
@@ -2078,11 +2074,6 @@ std::string MuxSession::welcome_body() const {
     welcome.instance_id = instance_id_from_string(metadata.daemon_instance_id);
     welcome.connection_id = make_connection_id(options_.connection_id);
     welcome.capabilities = capabilities;
-    welcome.max_sessions = clamp_u32(config.max_open_sessions);
-    welcome.max_forward_streams = clamp_u32(config.port_forward_limits.max_active_tcp_streams);
-    welcome.max_streams_per_forward = clamp_u32(config.port_forward_limits.max_active_tcp_streams);
-    welcome.max_forward_queued_bytes =
-        static_cast<std::uint64_t>(config.port_forward_limits.max_tunnel_queued_bytes);
     return remote_exec::wire::encode(welcome).dump();
 }
 

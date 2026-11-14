@@ -184,14 +184,6 @@ pub struct Welcome {
     pub connection_id: String,
     /// Capability names the daemon supports.
     pub capabilities: Vec<String>,
-    /// Maximum concurrent sessions on this daemon.
-    pub max_sessions: u32,
-    /// Maximum concurrent forward streams on this daemon.
-    pub max_forward_streams: u32,
-    /// Maximum concurrent streams for one forward.
-    pub max_streams_per_forward: u32,
-    /// Maximum queued bytes for one forward stream.
-    pub max_forward_queued_bytes: u64,
 }
 
 /// Control-stream ping or pong body.

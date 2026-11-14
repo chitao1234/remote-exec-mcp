@@ -9,7 +9,6 @@ pub const INSTANCE_ID_BYTES: usize = 16;
 pub const OBJECT_ID_BYTES: usize = 16;
 
 pub mod limits {
-    pub const DEFAULT_TUNNEL_QUEUE_BYTES: u64 = 8388608;
     pub const MAX_ENVELOPE_BYTES: u64 = 8388608;
     pub const MAX_FRAME_DATA_BYTES: u64 = 262144;
     pub const MAX_FRAME_META_BYTES: u64 = 16384;

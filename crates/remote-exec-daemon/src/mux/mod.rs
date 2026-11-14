@@ -154,7 +154,13 @@ pub(crate) async fn serve_stream(
         hello.broker_id.clone(),
         ownership.clone(),
         registry.forwards(),
-        Duration::from_millis(state.config().port_forward_limits.connect_timeout_ms),
+        forward::ForwardRuntimeLimits {
+            connect_timeout: Duration::from_millis(
+                state.config().port_forward_limits.connect_timeout_ms,
+            ),
+            max_active_tcp_streams: state.config().port_forward_limits.max_active_tcp_streams,
+            max_udp_peers: state.config().port_forward_limits.max_udp_binds,
+        },
     ));
     let mut requests = JoinSet::new();
     loop {
@@ -331,7 +337,6 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
     let daemon_id = daemon_id
         .map(str::to_string)
         .unwrap_or_else(|| state.config().target.clone());
-    let config = state.config();
     Welcome {
         protocol_version: PROTOCOL_VERSION,
         daemon_id,
@@ -340,10 +345,6 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
         )),
         connection_id: connection_id.to_string(),
         capabilities: capabilities(state),
-        max_sessions: clamp_u32(config.max_open_sessions),
-        max_forward_streams: clamp_u32(config.port_forward_limits.max_active_tcp_streams),
-        max_streams_per_forward: clamp_u32(config.port_forward_limits.max_active_tcp_streams),
-        max_forward_queued_bytes: config.port_forward_limits.max_tunnel_queued_bytes as u64,
     }
 }
 
@@ -371,10 +372,6 @@ fn capabilities(state: &AppState) -> Vec<String> {
         capabilities.push("transfer_zstd".to_string());
     }
     capabilities
-}
-
-fn clamp_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 fn parse_instance_id(value: &str) -> [u8; 16] {

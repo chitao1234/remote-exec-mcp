@@ -353,21 +353,6 @@ static void read_reverse_tls_config(const ConfigValues& values, DaemonConfig* co
 
 static PortForwardLimitConfig read_port_forward_limits(const ConfigValues& values) {
     PortForwardLimitConfig limits;
-    limits.max_worker_threads = read_optional_unsigned_long(
-        values,
-        "port_forward_max_worker_threads",
-        limits.max_worker_threads
-    );
-    limits.max_retained_sessions = read_optional_unsigned_long(
-        values,
-        "port_forward_max_retained_sessions",
-        limits.max_retained_sessions
-    );
-    limits.max_retained_listeners = read_optional_unsigned_long(
-        values,
-        "port_forward_max_retained_listeners",
-        limits.max_retained_listeners
-    );
     limits.max_udp_binds =
         read_optional_unsigned_long(values, "port_forward_max_udp_binds", limits.max_udp_binds);
     limits.max_active_tcp_streams = read_optional_unsigned_long(
@@ -380,11 +365,6 @@ static PortForwardLimitConfig read_port_forward_limits(const ConfigValues& value
         "port_forward_max_tunnel_queued_bytes",
         limits.max_tunnel_queued_bytes
     );
-    limits.tunnel_io_timeout_ms = read_optional_unsigned_long(
-        values,
-        "port_forward_tunnel_io_timeout_ms",
-        limits.tunnel_io_timeout_ms
-    );
     limits.connect_timeout_ms = read_optional_unsigned_long(
         values,
         "port_forward_connect_timeout_ms",
@@ -394,12 +374,6 @@ static PortForwardLimitConfig read_port_forward_limits(const ConfigValues& value
 }
 
 static void validate_port_forward_limits(const PortForwardLimitConfig& limits) {
-    validate_port_forward_limit(limits.max_worker_threads, "port_forward_max_worker_threads");
-    validate_port_forward_limit(limits.max_retained_sessions, "port_forward_max_retained_sessions");
-    validate_port_forward_limit(
-        limits.max_retained_listeners,
-        "port_forward_max_retained_listeners"
-    );
     validate_port_forward_limit(limits.max_udp_binds, "port_forward_max_udp_binds");
     validate_port_forward_limit(
         limits.max_active_tcp_streams,
@@ -409,7 +383,6 @@ static void validate_port_forward_limits(const PortForwardLimitConfig& limits) {
         limits.max_tunnel_queued_bytes,
         "port_forward_max_tunnel_queued_bytes"
     );
-    validate_port_forward_limit(limits.tunnel_io_timeout_ms, "port_forward_tunnel_io_timeout_ms");
     validate_port_forward_limit(limits.connect_timeout_ms, "port_forward_connect_timeout_ms");
 }
 

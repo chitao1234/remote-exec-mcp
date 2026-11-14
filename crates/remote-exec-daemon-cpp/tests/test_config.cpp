@@ -46,17 +46,6 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
     TEST_ASSERT(config.blocking_workers == DEFAULT_BLOCKING_WORKERS);
     TEST_ASSERT(DEFAULT_BLOCKING_WORKERS == 16UL);
-    TEST_ASSERT(
-        config.port_forward_limits.max_worker_threads == DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS
-    );
-    TEST_ASSERT(
-        config.port_forward_limits.max_retained_sessions
-        == DEFAULT_PORT_FORWARD_MAX_RETAINED_SESSIONS
-    );
-    TEST_ASSERT(
-        config.port_forward_limits.max_retained_listeners
-        == DEFAULT_PORT_FORWARD_MAX_RETAINED_LISTENERS
-    );
     TEST_ASSERT(config.port_forward_limits.max_udp_binds == DEFAULT_PORT_FORWARD_MAX_UDP_BINDS);
     TEST_ASSERT(
         config.port_forward_limits.max_active_tcp_streams
@@ -65,9 +54,6 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(
         config.port_forward_limits.max_tunnel_queued_bytes
         == DEFAULT_PORT_FORWARD_MAX_TUNNEL_QUEUED_BYTES
-    );
-    TEST_ASSERT(
-        config.port_forward_limits.tunnel_io_timeout_ms == DEFAULT_PORT_FORWARD_TUNNEL_IO_TIMEOUT_MS
     );
     TEST_ASSERT(
         config.port_forward_limits.connect_timeout_ms == DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS
@@ -144,13 +130,9 @@ int main() {
               "transfer_max_archive_bytes = 4096\n"
               "transfer_max_entry_bytes = 1024\n"
               "max_open_sessions = 12\n"
-              "port_forward_max_worker_threads = 17\n"
-              "port_forward_max_retained_sessions = 11\n"
-              "port_forward_max_retained_listeners = 13\n"
               "port_forward_max_udp_binds = 15\n"
               "port_forward_max_active_tcp_streams = 19\n"
               "port_forward_max_tunnel_queued_bytes = 2097152\n"
-              "port_forward_tunnel_io_timeout_ms = 7000\n"
               "port_forward_connect_timeout_ms = 8000\n"
               "yield_time_exec_command_default_ms = 15000\n"
               "yield_time_exec_command_max_ms = 60000\n"
@@ -233,13 +215,9 @@ int main() {
     TEST_ASSERT(config.transfer_limits.max_archive_bytes == 4096ULL);
     TEST_ASSERT(config.transfer_limits.max_entry_bytes == 1024ULL);
     TEST_ASSERT(config.max_open_sessions == 12UL);
-    TEST_ASSERT(config.port_forward_limits.max_worker_threads == 17UL);
-    TEST_ASSERT(config.port_forward_limits.max_retained_sessions == 11UL);
-    TEST_ASSERT(config.port_forward_limits.max_retained_listeners == 13UL);
     TEST_ASSERT(config.port_forward_limits.max_udp_binds == 15UL);
     TEST_ASSERT(config.port_forward_limits.max_active_tcp_streams == 19UL);
     TEST_ASSERT(config.port_forward_limits.max_tunnel_queued_bytes == 2097152UL);
-    TEST_ASSERT(config.port_forward_limits.tunnel_io_timeout_ms == 7000UL);
     TEST_ASSERT(config.port_forward_limits.connect_timeout_ms == 8000UL);
     TEST_ASSERT(config.yield_time.exec_command.default_ms == 15000UL);
     TEST_ASSERT(config.yield_time.exec_command.max_ms == 60000UL);
@@ -377,7 +355,7 @@ int main() {
         "default_workdir = "
             + quote_config_value(default_workdir.string())
             + "\n"
-              "port_forward_max_worker_threads = 0\n"
+              "port_forward_max_udp_binds = 0\n"
     );
     TEST_ASSERT(config_rejected(invalid_worker_limit_path));
 
@@ -411,12 +389,9 @@ int main() {
 
     const char* invalid_limit_keys[] = {
         "stdin_write_timeout_ms",
-        "port_forward_max_retained_sessions",
-        "port_forward_max_retained_listeners",
         "port_forward_max_udp_binds",
         "port_forward_max_active_tcp_streams",
         "port_forward_max_tunnel_queued_bytes",
-        "port_forward_tunnel_io_timeout_ms",
         "port_forward_connect_timeout_ms",
     };
     for (std::size_t index = 0; index < sizeof(invalid_limit_keys) / sizeof(invalid_limit_keys[0]);

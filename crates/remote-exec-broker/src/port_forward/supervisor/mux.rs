@@ -32,10 +32,6 @@ struct MuxForwardRegistration {
     listen_endpoint: String,
     connect_endpoint: String,
     max_streams: u32,
-    max_pending_tcp_bytes_per_stream: u64,
-    max_pending_tcp_bytes_per_forward: u64,
-    max_forward_queued_bytes: u64,
-    max_udp_peers: u32,
 }
 
 pub(super) async fn open_mux_forward(
@@ -60,12 +56,7 @@ pub(super) async fn open_mux_forward(
         PublicForwardPortProtocol::Tcp => ForwardProtocol::Tcp,
         PublicForwardPortProtocol::Udp => ForwardProtocol::Udp,
     };
-    let max_streams = match protocol {
-        PublicForwardPortProtocol::Tcp => {
-            u32::try_from(limits.max_active_tcp_streams).unwrap_or(u32::MAX)
-        }
-        PublicForwardPortProtocol::Udp => u32::try_from(limits.max_udp_peers).unwrap_or(u32::MAX),
-    };
+    let max_streams = u32::try_from(limits.max_active_tcp_streams).unwrap_or(u32::MAX);
 
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     listen_link
@@ -78,11 +69,6 @@ pub(super) async fn open_mux_forward(
         protocol: wire_protocol,
         listen_endpoint: listen_endpoint.clone(),
         connect_endpoint: connect_endpoint.clone(),
-        max_streams: Some(max_streams),
-        max_pending_tcp_bytes_per_stream: Some(limits.max_pending_tcp_bytes_per_stream),
-        max_pending_tcp_bytes_per_forward: Some(limits.max_pending_tcp_bytes_per_forward),
-        max_forward_queued_bytes: Some(limits.max_tunnel_queued_bytes),
-        max_udp_peers: Some(u32::try_from(limits.max_udp_peers).unwrap_or(u32::MAX)),
     };
     match listen_link.register_forward(&listen_registration).await {
         Ok(bound) => {
@@ -102,11 +88,6 @@ pub(super) async fn open_mux_forward(
         protocol: wire_protocol,
         listen_endpoint: listen_endpoint.clone(),
         connect_endpoint: connect_endpoint.clone(),
-        max_streams: Some(max_streams),
-        max_pending_tcp_bytes_per_stream: Some(limits.max_pending_tcp_bytes_per_stream),
-        max_pending_tcp_bytes_per_forward: Some(limits.max_pending_tcp_bytes_per_forward),
-        max_forward_queued_bytes: Some(limits.max_tunnel_queued_bytes),
-        max_udp_peers: Some(u32::try_from(limits.max_udp_peers).unwrap_or(u32::MAX)),
     };
     if let Err(error) = connect_link.register_forward(&connect_registration).await {
         let _ = listen_link.remove_forward(forward_id.as_str()).await;
@@ -121,10 +102,6 @@ pub(super) async fn open_mux_forward(
         listen_endpoint: listen_endpoint.clone(),
         connect_endpoint: connect_endpoint.clone(),
         max_streams,
-        max_pending_tcp_bytes_per_stream: limits.max_pending_tcp_bytes_per_stream,
-        max_pending_tcp_bytes_per_forward: limits.max_pending_tcp_bytes_per_forward,
-        max_forward_queued_bytes: limits.max_tunnel_queued_bytes,
-        max_udp_peers: u32::try_from(limits.max_udp_peers).unwrap_or(u32::MAX),
     };
     let cancel = CancellationToken::new();
     let task = tokio::spawn(run_mux_forward(
@@ -253,11 +230,6 @@ async fn register_pair(
         protocol: registration.protocol,
         listen_endpoint: registration.listen_endpoint.clone(),
         connect_endpoint: registration.connect_endpoint.clone(),
-        max_streams: Some(registration.max_streams),
-        max_pending_tcp_bytes_per_stream: Some(registration.max_pending_tcp_bytes_per_stream),
-        max_pending_tcp_bytes_per_forward: Some(registration.max_pending_tcp_bytes_per_forward),
-        max_forward_queued_bytes: Some(registration.max_forward_queued_bytes),
-        max_udp_peers: Some(registration.max_udp_peers),
     };
     listen_link
         .register_forward(&listen_registration)
@@ -269,11 +241,6 @@ async fn register_pair(
         protocol: registration.protocol,
         listen_endpoint: registration.listen_endpoint.clone(),
         connect_endpoint: registration.connect_endpoint.clone(),
-        max_streams: Some(registration.max_streams),
-        max_pending_tcp_bytes_per_stream: Some(registration.max_pending_tcp_bytes_per_stream),
-        max_pending_tcp_bytes_per_forward: Some(registration.max_pending_tcp_bytes_per_forward),
-        max_forward_queued_bytes: Some(registration.max_forward_queued_bytes),
-        max_udp_peers: Some(registration.max_udp_peers),
     };
     if let Err(error) = connect_link.register_forward(&connect_registration).await {
         let _ = listen_link

@@ -207,10 +207,6 @@ pub struct ForwardPortSideState {
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct ForwardPortLimitSummary {
     pub max_active_tcp_streams: u64,
-    pub max_udp_peers: u64,
-    pub max_pending_tcp_bytes_per_stream: u64,
-    pub max_pending_tcp_bytes_per_forward: u64,
-    pub max_tunnel_queued_bytes: u64,
     pub max_reconnecting_forwards: usize,
 }
 

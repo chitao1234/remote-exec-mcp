@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use remote_exec_mux::{MuxHandle, MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
@@ -14,9 +14,15 @@ use remote_exec_proto::wire_contract::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+pub(crate) struct ForwardRuntimeLimits {
+    pub(crate) connect_timeout: std::time::Duration,
+    pub(crate) max_active_tcp_streams: usize,
+    pub(crate) max_udp_peers: usize,
+}
 
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
@@ -26,6 +32,8 @@ pub(crate) struct ForwardManager {
     ownership: crate::ownership::Ownership,
     registry: Arc<ForwardRegistry>,
     connect_timeout: std::time::Duration,
+    max_active_tcp_streams: usize,
+    max_udp_peers: usize,
 }
 
 /// Forward state retained across broker connections for a short grace window.
@@ -41,9 +49,9 @@ struct RetainedForward {
     role: ForwardRole,
     protocol: ForwardProtocol,
     connect_endpoint: String,
-    max_udp_peers: usize,
     bound_endpoint: Option<String>,
     listener: Option<RetainedListener>,
+    active_tcp_streams: Arc<AtomicUsize>,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
     detached_at: Option<std::time::Instant>,
@@ -119,7 +127,7 @@ impl ForwardManager {
         broker_id: String,
         ownership: crate::ownership::Ownership,
         registry: Arc<ForwardRegistry>,
-        connect_timeout: std::time::Duration,
+        limits: ForwardRuntimeLimits,
     ) -> Self {
         Self {
             handle,
@@ -128,7 +136,9 @@ impl ForwardManager {
             broker_id,
             ownership,
             registry,
-            connect_timeout,
+            connect_timeout: limits.connect_timeout,
+            max_active_tcp_streams: limits.max_active_tcp_streams.max(1),
+            max_udp_peers: limits.max_udp_peers.max(1),
         }
     }
 
@@ -164,8 +174,9 @@ impl ForwardManager {
                     self.handle.clone(),
                     registration.forward_id.clone(),
                     listener,
+                    entry.active_tcp_streams.clone(),
                     entry.cancel.clone(),
-                    registration.max_streams,
+                    self.max_active_tcp_streams,
                 )
             });
             return Ok(entry.bound_endpoint.clone());
@@ -173,6 +184,7 @@ impl ForwardManager {
 
         self.ownership.reserve_forward(&self.broker_id)?;
         let cancel = self.shutdown.child_token();
+        let active_tcp_streams = Arc::new(AtomicUsize::new(0));
         let prepared: Result<PreparedListener, DomainError> = async {
             match (registration.role, registration.protocol) {
                 (ForwardRole::Listen, ForwardProtocol::Tcp) => {
@@ -190,8 +202,9 @@ impl ForwardManager {
                         self.handle.clone(),
                         registration.forward_id.clone(),
                         &retained,
+                        active_tcp_streams.clone(),
                         cancel.clone(),
-                        registration.max_streams,
+                        self.max_active_tcp_streams,
                     );
                     Ok((bound_endpoint, Some(retained), Some(task)))
                 }
@@ -210,8 +223,9 @@ impl ForwardManager {
                         self.handle.clone(),
                         registration.forward_id.clone(),
                         &retained,
+                        active_tcp_streams.clone(),
                         cancel.clone(),
-                        registration.max_streams,
+                        self.max_active_tcp_streams,
                     );
                     Ok((bound_endpoint, Some(retained), Some(task)))
                 }
@@ -243,11 +257,9 @@ impl ForwardManager {
                 role: registration.role,
                 protocol: registration.protocol,
                 connect_endpoint: registration.connect_endpoint,
-                max_udp_peers: usize::try_from(registration.max_udp_peers.unwrap_or(u32::MAX))
-                    .unwrap_or(usize::MAX)
-                    .max(1),
                 bound_endpoint: bound_endpoint.clone(),
                 listener,
+                active_tcp_streams,
                 cancel,
                 task,
                 detached_at: None,
@@ -306,12 +318,12 @@ impl ForwardManager {
                         entry.role,
                         entry.protocol,
                         entry.connect_endpoint.clone(),
-                        entry.max_udp_peers,
+                        entry.active_tcp_streams.clone(),
                         entry.cancel.clone(),
                     )
                 })
         };
-        let Some((role, protocol, connect_endpoint, max_udp_peers, cancel)) = entry else {
+        let Some((role, protocol, connect_endpoint, active_tcp_streams, cancel)) = entry else {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
@@ -321,6 +333,16 @@ impl ForwardManager {
         }
         match protocol {
             ForwardProtocol::Tcp => {
+                if active_tcp_streams.load(Ordering::Acquire) >= self.max_active_tcp_streams {
+                    tracing::debug!(
+                        forward_id = %dial.forward_id,
+                        limit = self.max_active_tcp_streams,
+                        "TCP forward dial rejected at the daemon stream limit"
+                    );
+                    return;
+                }
+                active_tcp_streams.fetch_add(1, Ordering::AcqRel);
+                let _active = ActiveTcpGuard(active_tcp_streams);
                 if let Err(error) =
                     relay_tcp_connect(&mut stream, &connect_endpoint, cancel, self.connect_timeout)
                         .await
@@ -330,7 +352,7 @@ impl ForwardManager {
             }
             ForwardProtocol::Udp => {
                 if let Err(error) =
-                    relay_udp_connect(stream, &connect_endpoint, max_udp_peers, cancel).await
+                    relay_udp_connect(stream, &connect_endpoint, self.max_udp_peers, cancel).await
                 {
                     log_relay_error(&dial.forward_id, "UDP", &error);
                 }
@@ -343,18 +365,23 @@ fn spawn_listener_task(
     handle: Arc<MuxHandle>,
     forward_id: String,
     listener: &RetainedListener,
+    active_tcp_streams: Arc<AtomicUsize>,
     cancel: CancellationToken,
-    max_streams: Option<u32>,
+    max_active_tcp_streams: usize,
 ) -> JoinHandle<()> {
     match listener {
         RetainedListener::Tcp(listener) => {
             let listener = listener.clone();
-            let limit = usize::try_from(max_streams.unwrap_or(u32::MAX))
-                .unwrap_or(usize::MAX)
-                .max(1);
-            let semaphore = Arc::new(Semaphore::new(limit));
             tokio::spawn(async move {
-                run_tcp_listener(handle, forward_id, listener, cancel, semaphore).await;
+                run_tcp_listener(
+                    handle,
+                    forward_id,
+                    listener,
+                    active_tcp_streams,
+                    cancel,
+                    max_active_tcp_streams,
+                )
+                .await;
             })
         }
         RetainedListener::Udp(socket) => {
@@ -366,12 +393,21 @@ fn spawn_listener_task(
     }
 }
 
+struct ActiveTcpGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveTcpGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
     forward_id: String,
     listener: Arc<TcpListener>,
+    active_streams: Arc<AtomicUsize>,
     cancel: CancellationToken,
-    semaphore: Arc<Semaphore>,
+    max_active_tcp_streams: usize,
 ) {
     let listen_endpoint = listener
         .local_addr()
@@ -397,10 +433,17 @@ async fn run_tcp_listener(
                 continue;
             }
         };
-        let permit = match semaphore.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
-        };
+        if active_streams.load(Ordering::Acquire) >= max_active_tcp_streams {
+            tracing::debug!(
+                forward_id = %forward_id,
+                limit = max_active_tcp_streams,
+                "TCP forward stream rejected at the daemon stream limit"
+            );
+            drop(socket);
+            continue;
+        }
+        active_streams.fetch_add(1, Ordering::AcqRel);
+        let active_guard = ActiveTcpGuard(active_streams.clone());
         let mut stream = match handle.open_stream().await {
             Ok(stream) => stream,
             Err(error) => {
@@ -424,7 +467,7 @@ async fn run_tcp_listener(
             continue;
         }
         tokio::spawn(async move {
-            let _permit = permit;
+            let _active = active_guard;
             let mut socket = socket;
             if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut socket).await {
                 let domain = system_error::read_error(&peer.to_string(), &error);
@@ -622,8 +665,7 @@ async fn relay_udp_connect(
         }
     });
 
-    let mut peers: HashMap<String, (Arc<UdpSocket>, CancellationToken, std::time::Instant)> =
-        HashMap::new();
+    let mut peers: HashMap<String, (Arc<UdpSocket>, CancellationToken)> = HashMap::new();
     let mut pending_peer: Option<String> = None;
     loop {
         let frame = tokio::select! {
@@ -643,22 +685,16 @@ async fn relay_udp_connect(
                 let Some(peer) = pending_peer.take() else {
                     continue;
                 };
-                let socket = match peers.get_mut(&peer) {
-                    Some((socket, _, last_activity)) => {
-                        *last_activity = std::time::Instant::now();
-                        socket.clone()
-                    }
+                let socket = match peers.get(&peer) {
+                    Some((socket, _)) => socket.clone(),
                     None => {
                         if peers.len() >= max_udp_peers {
-                            let oldest = peers
-                                .iter()
-                                .min_by_key(|(_, (_, _, last_activity))| *last_activity)
-                                .map(|(peer, _)| peer.clone());
-                            if let Some(oldest) = oldest {
-                                if let Some((_, peer_cancel, _)) = peers.remove(&oldest) {
-                                    peer_cancel.cancel();
-                                }
-                            }
+                            tracing::debug!(
+                                peer = %peer,
+                                limit = max_udp_peers,
+                                "UDP forward peer rejected at the daemon peer limit"
+                            );
+                            continue;
                         }
                         let family = if destination.is_ipv6() {
                             "[::]:0"
@@ -703,10 +739,7 @@ async fn relay_udp_connect(
                                 }
                             }
                         });
-                        peers.insert(
-                            peer.clone(),
-                            (socket.clone(), peer_cancel, std::time::Instant::now()),
-                        );
+                        peers.insert(peer.clone(), (socket.clone(), peer_cancel));
                         socket
                     }
                 };

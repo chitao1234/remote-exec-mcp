@@ -61,10 +61,6 @@ async fn handshake_and_rpc_round_trip() {
             instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
             connection_id: "conn-a".to_string(),
             capabilities: vec!["rpc".to_string()],
-            max_sessions: 8,
-            max_forward_streams: 8,
-            max_streams_per_forward: 4,
-            max_forward_queued_bytes: 1024,
         },
     )
     .await

@@ -15,13 +15,9 @@ constexpr unsigned long DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS = 5000UL;
 constexpr unsigned long DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS = 250UL;
 constexpr unsigned long DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS = 30000UL;
 constexpr unsigned long DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MIN_MS = 250UL;
-constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS = 256UL;
-constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_RETAINED_SESSIONS = 64UL;
-constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_RETAINED_LISTENERS = 64UL;
 constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_UDP_BINDS = 64UL;
 constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_ACTIVE_TCP_STREAMS = 1024UL;
 constexpr unsigned long DEFAULT_PORT_FORWARD_MAX_TUNNEL_QUEUED_BYTES = 8UL * 1024UL * 1024UL;
-constexpr unsigned long DEFAULT_PORT_FORWARD_TUNNEL_IO_TIMEOUT_MS = 30000UL;
 constexpr unsigned long DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_STDIN_WRITE_TIMEOUT_MS = 30000UL;
@@ -81,22 +77,14 @@ struct YieldTimeConfig {
 
 struct PortForwardLimitConfig {
     PortForwardLimitConfig()
-        : max_worker_threads(DEFAULT_PORT_FORWARD_MAX_WORKER_THREADS),
-          max_retained_sessions(DEFAULT_PORT_FORWARD_MAX_RETAINED_SESSIONS),
-          max_retained_listeners(DEFAULT_PORT_FORWARD_MAX_RETAINED_LISTENERS),
-          max_udp_binds(DEFAULT_PORT_FORWARD_MAX_UDP_BINDS),
+        : max_udp_binds(DEFAULT_PORT_FORWARD_MAX_UDP_BINDS),
           max_active_tcp_streams(DEFAULT_PORT_FORWARD_MAX_ACTIVE_TCP_STREAMS),
           max_tunnel_queued_bytes(DEFAULT_PORT_FORWARD_MAX_TUNNEL_QUEUED_BYTES),
-          tunnel_io_timeout_ms(DEFAULT_PORT_FORWARD_TUNNEL_IO_TIMEOUT_MS),
           connect_timeout_ms(DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS) {}
 
-    unsigned long max_worker_threads;
-    unsigned long max_retained_sessions;
-    unsigned long max_retained_listeners;
     unsigned long max_udp_binds;
     unsigned long max_active_tcp_streams;
     unsigned long max_tunnel_queued_bytes;
-    unsigned long tunnel_io_timeout_ms;
     unsigned long connect_timeout_ms;
 };
 

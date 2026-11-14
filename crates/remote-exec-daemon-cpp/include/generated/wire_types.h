@@ -353,16 +353,6 @@ struct ForwardRegister {
     std::string listen_endpoint{};
     // Destination endpoint on the connect side.
     std::string connect_endpoint{};
-    // Optional per-forward stream cap.
-    Optional<std::uint32_t> max_streams{};
-    // Optional per-stream queued-byte cap.
-    Optional<std::uint64_t> max_pending_tcp_bytes_per_stream{};
-    // Optional per-forward queued-byte cap.
-    Optional<std::uint64_t> max_pending_tcp_bytes_per_forward{};
-    // Optional forward-stream queued-byte cap.
-    Optional<std::uint64_t> max_forward_queued_bytes{};
-    // Optional per-forward UDP peer cap.
-    Optional<std::uint32_t> max_udp_peers{};
 };
 
 // Remove a forward.
@@ -476,14 +466,6 @@ struct Welcome {
     std::string connection_id{};
     // Capability names the daemon supports.
     std::vector<std::string> capabilities{};
-    // Maximum concurrent sessions on this daemon.
-    std::uint32_t max_sessions{};
-    // Maximum concurrent forward streams on this daemon.
-    std::uint32_t max_forward_streams{};
-    // Maximum concurrent streams for one forward.
-    std::uint32_t max_streams_per_forward{};
-    // Maximum queued bytes for one forward stream.
-    std::uint64_t max_forward_queued_bytes{};
 };
 
 // Control-stream ping or pong body.

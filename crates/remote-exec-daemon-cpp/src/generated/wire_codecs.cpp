@@ -1942,71 +1942,6 @@ bool decode(const Json& value, ForwardRegister* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("max_streams");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(*it, &out->max_streams.value, "ForwardRegister.max_streams", error)) {
-                return false;
-            }
-            out->max_streams.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_pending_tcp_bytes_per_stream");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->max_pending_tcp_bytes_per_stream.value,
-                    "ForwardRegister.max_pending_tcp_bytes_per_stream",
-                    error
-                )) {
-                return false;
-            }
-            out->max_pending_tcp_bytes_per_stream.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_pending_tcp_bytes_per_forward");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->max_pending_tcp_bytes_per_forward.value,
-                    "ForwardRegister.max_pending_tcp_bytes_per_forward",
-                    error
-                )) {
-                return false;
-            }
-            out->max_pending_tcp_bytes_per_forward.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_forward_queued_bytes");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->max_forward_queued_bytes.value,
-                    "ForwardRegister.max_forward_queued_bytes",
-                    error
-                )) {
-                return false;
-            }
-            out->max_forward_queued_bytes.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_udp_peers");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(
-                    *it,
-                    &out->max_udp_peers.value,
-                    "ForwardRegister.max_udp_peers",
-                    error
-                )) {
-                return false;
-            }
-            out->max_udp_peers.has = true;
-        }
-    }
     return true;
 }
 
@@ -2017,21 +1952,6 @@ Json encode(const ForwardRegister& value) {
     out["protocol"] = encode(value.protocol);
     out["listen_endpoint"] = value.listen_endpoint;
     out["connect_endpoint"] = value.connect_endpoint;
-    if (value.max_streams.has) {
-        out["max_streams"] = value.max_streams.value;
-    }
-    if (value.max_pending_tcp_bytes_per_stream.has) {
-        out["max_pending_tcp_bytes_per_stream"] = value.max_pending_tcp_bytes_per_stream.value;
-    }
-    if (value.max_pending_tcp_bytes_per_forward.has) {
-        out["max_pending_tcp_bytes_per_forward"] = value.max_pending_tcp_bytes_per_forward.value;
-    }
-    if (value.max_forward_queued_bytes.has) {
-        out["max_forward_queued_bytes"] = value.max_forward_queued_bytes.value;
-    }
-    if (value.max_udp_peers.has) {
-        out["max_udp_peers"] = value.max_udp_peers.value;
-    }
     return out;
 }
 
@@ -2510,52 +2430,6 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
             out->capabilities.push_back(std::move(element));
         }
     }
-    {
-        const auto it = value.find("max_sessions");
-        if (it == value.end()) {
-            return fail("Welcome.max_sessions is required", error);
-        }
-        if (!decode_u32(*it, &out->max_sessions, "Welcome.max_sessions", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_forward_streams");
-        if (it == value.end()) {
-            return fail("Welcome.max_forward_streams is required", error);
-        }
-        if (!decode_u32(*it, &out->max_forward_streams, "Welcome.max_forward_streams", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_streams_per_forward");
-        if (it == value.end()) {
-            return fail("Welcome.max_streams_per_forward is required", error);
-        }
-        if (!decode_u32(
-                *it,
-                &out->max_streams_per_forward,
-                "Welcome.max_streams_per_forward",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_forward_queued_bytes");
-        if (it == value.end()) {
-            return fail("Welcome.max_forward_queued_bytes is required", error);
-        }
-        if (!decode_u64(
-                *it,
-                &out->max_forward_queued_bytes,
-                "Welcome.max_forward_queued_bytes",
-                error
-            )) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -2569,10 +2443,6 @@ Json encode(const Welcome& value) {
     for (const auto& item : value.capabilities) {
         out["capabilities"].push_back(item);
     }
-    out["max_sessions"] = value.max_sessions;
-    out["max_forward_streams"] = value.max_forward_streams;
-    out["max_streams_per_forward"] = value.max_streams_per_forward;
-    out["max_forward_queued_bytes"] = value.max_forward_queued_bytes;
     return out;
 }
 

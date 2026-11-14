@@ -402,10 +402,6 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
         )),
         connection_id: format!("stub-{}", daemon_instance_id),
         capabilities,
-        max_sessions: 64,
-        max_forward_streams: 0,
-        max_streams_per_forward: 0,
-        max_forward_queued_bytes: 0,
     }
 }
 

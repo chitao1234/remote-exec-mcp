@@ -101,15 +101,6 @@ PortForwardError connect_error(const std::string& endpoint, const std::string& o
     );
 }
 
-PortForwardError write_error(const std::string& endpoint, const std::string& operation) {
-    const int error_code = last_socket_error();
-    return PortForwardError(
-        "port_write_failed",
-        socket_error_message(operation),
-        system_error_details(endpoint, system_error_name(error_code), error_code)
-    );
-}
-
 PortForwardError local_socket_error(const std::string& operation) {
     const int error_code = last_socket_error();
     return PortForwardError(
@@ -155,6 +146,7 @@ std::vector<SocketAddress> resolve_endpoint(
     const char* error_code
 ) {
     const ParsedPortForwardEndpoint parsed = endpoint_to_host_port(endpoint);
+    (void)error_code;
 #ifdef REMOTE_EXEC_CPP_WINSOCK1
     if (parsed.host.find(':') != std::string::npos) {
         throw PortForwardError(

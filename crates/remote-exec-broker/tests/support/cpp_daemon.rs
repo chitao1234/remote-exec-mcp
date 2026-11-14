@@ -368,6 +368,13 @@ pub struct CppMuxPairBrokerFixture {
 
 impl CppMuxPairBrokerFixture {
     pub async fn spawn() -> Option<Self> {
+        Self::spawn_with_extra_config("", "").await
+    }
+
+    pub async fn spawn_with_extra_config(
+        target_a_extra: &str,
+        target_b_extra: &str,
+    ) -> Option<Self> {
         let daemon_binary = match cpp_daemon_binary() {
             Some(path) => path,
             None => {
@@ -392,8 +399,13 @@ impl CppMuxPairBrokerFixture {
             let daemon_bound_addr_file = tempdir.path().join(format!("daemon-{target}.addr"));
             let replay_dir = tempdir.path().join(format!("daemon-{target}-replay"));
             let state_dir = tempdir.path().join(format!("daemon-{target}-state"));
+            let extra = if target == CPP_MUX_TARGET_A {
+                target_a_extra
+            } else {
+                target_b_extra
+            };
             let daemon_config_body = format!(
-                "target = {target}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+                "target = {target}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n{extra}\n",
                 cpp_config_path(&daemon_workdir),
                 cpp_config_path(&daemon_bound_addr_file),
                 cpp_config_path(&replay_dir),

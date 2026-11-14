@@ -1544,8 +1544,7 @@ void test_forward_quota_details_over_mux() {
         control,
         MessageKind::ForwardRegister,
         "{\"forward_id\":\"fwd-one\",\"role\":\"listen\",\"protocol\":\"tcp\","
-        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\","
-        "\"max_streams\":4}"
+        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\"}"
     );
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);
@@ -1558,8 +1557,7 @@ void test_forward_quota_details_over_mux() {
         control,
         MessageKind::ForwardRegister,
         "{\"forward_id\":\"fwd-two\",\"role\":\"listen\",\"protocol\":\"tcp\","
-        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\","
-        "\"max_streams\":4}"
+        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\"}"
     );
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);

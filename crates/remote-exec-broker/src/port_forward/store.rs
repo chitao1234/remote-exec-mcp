@@ -1493,11 +1493,6 @@ mod tests {
                 ForwardPortProtocol::Tcp,
                 ForwardPortLimitSummary {
                     max_active_tcp_streams: 256,
-                    max_udp_peers: 256,
-                    max_pending_tcp_bytes_per_stream: 256 * 1024,
-                    max_pending_tcp_bytes_per_forward: 2 * 1024 * 1024,
-                    max_tunnel_queued_bytes:
-                        remote_exec_proto::port_forward::DEFAULT_TUNNEL_QUEUE_BYTES,
                     max_reconnecting_forwards: 16,
                 },
             ),
@@ -1538,11 +1533,6 @@ mod tests {
                 ForwardPortProtocol::Tcp,
                 ForwardPortLimitSummary {
                     max_active_tcp_streams: 256,
-                    max_udp_peers: 256,
-                    max_pending_tcp_bytes_per_stream: 256 * 1024,
-                    max_pending_tcp_bytes_per_forward: 2 * 1024 * 1024,
-                    max_tunnel_queued_bytes:
-                        remote_exec_proto::port_forward::DEFAULT_TUNNEL_QUEUE_BYTES,
                     max_reconnecting_forwards: 16,
                 },
             ),

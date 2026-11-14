@@ -84,10 +84,6 @@ mod tests {
             last_reconnect_at: Some(Timestamp::from_unix_secs(1715126400)),
             limits: ForwardPortLimitSummary {
                 max_active_tcp_streams: 256,
-                max_udp_peers: 256,
-                max_pending_tcp_bytes_per_stream: 262144,
-                max_pending_tcp_bytes_per_forward: 2097152,
-                max_tunnel_queued_bytes: 8388608,
                 max_reconnecting_forwards: 16,
             },
         };
@@ -99,7 +95,7 @@ mod tests {
         assert!(value.get("dropped_udp_datagrams").is_none());
         assert!(value["listen_state"].get("generation").is_none());
         assert!(value["connect_state"].get("generation").is_none());
-        assert_eq!(value["limits"]["max_tunnel_queued_bytes"], 8388608);
+        assert_eq!(value["limits"]["max_active_tcp_streams"], 256);
         assert_eq!(value["limits"]["max_reconnecting_forwards"], 16);
     }
 

@@ -509,6 +509,186 @@ async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
 }
 
 #[tokio::test]
+async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
+    let Some(fixture) = CppMuxPairBrokerFixture::spawn_with_extra_config(
+        "port_forward_max_active_tcp_streams = 1\n",
+        "",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match echo_listener.accept().await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = match stream.read(&mut buf).await {
+                        Ok(0) => return,
+                        Ok(read) => read,
+                        Err(_) => return,
+                    };
+                    if stream.write_all(&buf[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Tcp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let forward_id = open.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut first = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    first.write_all(b"one").await.unwrap();
+    let mut echoed = [0u8; 3];
+    tokio::time::timeout(Duration::from_secs(5), first.read_exact(&mut echoed))
+        .await
+        .expect("first stream should relay")
+        .unwrap();
+    assert_eq!(&echoed, b"one");
+
+    let mut rejected = tokio::net::TcpStream::connect(&listen_endpoint)
+        .await
+        .unwrap();
+    let _ = rejected.write_all(b"two").await;
+    let mut buffer = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(2), rejected.read(&mut buffer)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(read)) => panic!("stream over the daemon cap relayed {read} bytes"),
+        Err(_) => panic!("stream over the daemon cap was not rejected"),
+    }
+
+    drop(first);
+    let mut recovered = false;
+    for _ in 0..40 {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(&listen_endpoint).await else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        };
+        if stream.write_all(b"three").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let mut echoed = [0u8; 5];
+        match tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut echoed)).await
+        {
+            Ok(Ok(_)) if &echoed == b"three" => {
+                recovered = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        recovered,
+        "stream capacity did not return after the relay closed"
+    );
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
+async fn cpp_mux_udp_forward_rejects_peers_at_daemon_limit() {
+    let Some(fixture) =
+        CppMuxPairBrokerFixture::spawn_with_extra_config("", "port_forward_max_udp_binds = 1\n")
+            .await
+    else {
+        return;
+    };
+
+    let echo_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            let (read, peer) = match echo_socket.recv_from(&mut buf).await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            if echo_socket.send_to(&buf[..read], peer).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let open = fixture
+        .open_forward(
+            CPP_MUX_TARGET_A,
+            CPP_MUX_TARGET_B,
+            "127.0.0.1:0".to_string(),
+            echo_addr.to_string(),
+            ForwardPortProtocol::Udp,
+        )
+        .await;
+    assert!(!open.is_error, "open failed: {}", open.text_output);
+    let forward_id = open.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    first.send_to(b"peer-one", &listen_endpoint).await.unwrap();
+    let mut buf = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(5), first.recv(&mut buf))
+        .await
+        .expect("first UDP peer should relay")
+        .unwrap();
+    assert_eq!(&buf[..read], b"peer-one");
+
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    second.send_to(b"peer-two", &listen_endpoint).await.unwrap();
+    let rejected = tokio::time::timeout(Duration::from_millis(500), second.recv(&mut buf)).await;
+    assert!(
+        rejected.is_err(),
+        "second UDP peer should be rejected at the daemon limit"
+    );
+
+    first
+        .send_to(b"peer-one-again", &listen_endpoint)
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), first.recv(&mut buf))
+        .await
+        .expect("existing UDP peer should stay usable")
+        .unwrap();
+    assert_eq!(&buf[..read], b"peer-one-again");
+
+    let close = fixture.close_forward(forward_id).await;
+    assert!(!close.is_error, "close failed: {}", close.text_output);
+}
+
+#[tokio::test]
 async fn cpp_mux_tcp_forward_reports_bind_conflict() {
     let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
         return;

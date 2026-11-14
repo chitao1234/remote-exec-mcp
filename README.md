@@ -503,10 +503,10 @@ Default-hidden file tools:
 - reports bind conflicts as `port_in_use` (`kind = conflict`) with
   `details.address_in_use`; other forwarding system errors include
   `details.system_error`, `details.os_code`, and `details.endpoint`
-- reports `phase`, side health, reconnect counters, and effective limits
+- reports `phase`, side health, reconnect counters, and broker-configured limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`
-- re-registers and rebinds after a broker-daemon link loss or daemon restart;
+- re-registers and rebinds after a broker-daemon link loss;
   Rust and C++ daemon listeners survive a short grace window and are reused, while
   active TCP streams and UDP per-peer connector state are lost
 
@@ -624,7 +624,7 @@ The C++ daemon implements the remote-exec daemon surface:
 | Files | `remote_apply_patch`, `remote_view_image` passthrough for PNG/JPEG/WebP, streamed transfers over yamux, and the default-hidden `remote_read` / `remote_write` / `remote_edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. With `experimental_apply_patch_target_encoding_autodetect`, the file tools and `apply_patch` decode and rewrite a target file's detected encoding instead of requiring UTF-8. Can be omitted from the binary with `TEXT_ENCODING=off`. |
 | Transfers | File, directory, and multi-source transfers over yamux with destination-owned placement. No transfer compression. |
-| Forwarding | yamux-stream TCP/UDP port forwarding with daemon-local worker and queue limits. |
+| Forwarding | yamux-stream TCP/UDP port forwarding with daemon-local stream, queue, and connect limits. |
 | Windows compatibility | GNU paths cover NT 3.x Winsock 1.1, NT 4.0 Winsock 1.1/2, Windows 2000, XP, XP x64, x64 NT-family, and ANSI Windows 9x/Me variants. MSVC covers native, x86 `v141_xp`, and x64 XP-compatible paths. |
 
 The daemon builds as C++11 on every supported build path. In this repository,

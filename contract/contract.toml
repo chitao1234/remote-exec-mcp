@@ -14,7 +14,6 @@ object_id_bytes = 16
 [limits]
 max_frame_meta_bytes = 16384
 max_frame_data_bytes = 262144
-default_tunnel_queue_bytes = 8388608
 max_reverse_registration_bytes = 16384
 max_preview_tokens = 250000
 replay_window_bytes = 16777216
