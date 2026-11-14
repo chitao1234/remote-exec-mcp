@@ -196,7 +196,8 @@ void MuxForwardRegistry::schedule_sweep() {
 }
 
 void MuxForwardRegistry::sweep_expired() {
-    if (loop_ != nullptr) {
+    {
+        BasicLockGuard lock(mutex_);
         sweep_timer_ = 0U;
     }
     std::vector<Entry> expired;
