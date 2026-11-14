@@ -205,9 +205,12 @@ async fn run_mux_forward(
         let ended = run_relay(
             listen_link.clone(),
             connect_link.clone(),
+            forward_id.clone(),
+            u64::from(registration.max_streams),
             registration.public_protocol,
             &mut inbound,
             cancel.clone(),
+            store.clone(),
         )
         .await;
 
@@ -296,12 +299,31 @@ async fn wait_for_link(
     }
 }
 
+struct ActiveStreamGuard {
+    store: PortForwardStore,
+    forward_id: String,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let store = self.store.clone();
+        let forward_id = self.forward_id.clone();
+        tokio::spawn(async move {
+            store.release_active_tcp_stream(forward_id.as_str()).await;
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "relay state is explicit")]
 async fn run_relay(
     listen_link: Arc<crate::daemon_link::DaemonLink>,
     connect_link: Arc<crate::daemon_link::DaemonLink>,
+    forward_id: String,
+    max_streams: u64,
     protocol: PublicForwardPortProtocol,
     inbound: &mut mpsc::Receiver<crate::daemon_link::InboundForward>,
     cancel: CancellationToken,
+    store: PortForwardStore,
 ) -> RelayEnd {
     let mut link_state = listen_link.state();
     let mut connect_state = connect_link.state();
@@ -330,10 +352,25 @@ async fn run_relay(
             let Some(inbound) = inbound else {
                 return RelayEnd::LinkLost;
             };
+            if !store
+                .try_reserve_active_tcp_stream(forward_id.as_str(), max_streams)
+                .await
+            {
+                store
+                    .record_dropped_tcp_streams(forward_id.as_str(), 1)
+                    .await;
+                continue;
+            }
             let connect_link = connect_link.clone();
-            let forward_id = inbound.accept.forward_id.clone();
+            let dial_forward_id = inbound.accept.forward_id.clone();
             let relay_cancel = cancel.clone();
+            let active_forward_id = forward_id.clone();
+            let active_store = store.clone();
             tokio::spawn(async move {
+                let _active = ActiveStreamGuard {
+                    store: active_store,
+                    forward_id: active_forward_id,
+                };
                 let mut dialed = match connect_link.open_stream().await {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -345,7 +382,7 @@ async fn run_relay(
                     &mut dialed,
                     MessageKind::ForwardDial,
                     &ForwardDial {
-                        forward_id,
+                        forward_id: dial_forward_id,
                         stream_seq: inbound.accept.stream_seq,
                         peer: inbound.accept.peer,
                     },

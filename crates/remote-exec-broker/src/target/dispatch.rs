@@ -307,7 +307,7 @@ impl TargetBackendClient for DaemonClient {
 
     fn recover_connection_after_timeout(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move {
-            Some(DaemonClient::recover_connection_after_timeout(self, "health probe", None).await)
+            Some(DaemonClient::recover_connection_after_timeout(self, "health probe").await)
         })
     }
 }

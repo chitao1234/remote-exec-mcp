@@ -25,6 +25,7 @@ pub(crate) struct ForwardManager {
     broker_id: String,
     ownership: crate::ownership::Ownership,
     registry: Arc<ForwardRegistry>,
+    connect_timeout: std::time::Duration,
 }
 
 /// Forward state retained across broker connections for a short grace window.
@@ -40,6 +41,7 @@ struct RetainedForward {
     role: ForwardRole,
     protocol: ForwardProtocol,
     connect_endpoint: String,
+    max_udp_peers: usize,
     bound_endpoint: Option<String>,
     listener: Option<RetainedListener>,
     cancel: CancellationToken,
@@ -117,6 +119,7 @@ impl ForwardManager {
         broker_id: String,
         ownership: crate::ownership::Ownership,
         registry: Arc<ForwardRegistry>,
+        connect_timeout: std::time::Duration,
     ) -> Self {
         Self {
             handle,
@@ -125,6 +128,7 @@ impl ForwardManager {
             broker_id,
             ownership,
             registry,
+            connect_timeout,
         }
     }
 
@@ -144,15 +148,12 @@ impl ForwardManager {
                 && entry.connect_endpoint == registration.connect_endpoint;
             if !same_config {
                 return Err(DomainError::new(
-                    RpcErrorCode::PortTunnelAlreadyAttached,
+                    RpcErrorCode::ForwardAlreadyAttached,
                     "forward role is already registered with different settings",
                 ));
             }
             if entry.detached_at.is_none() && entry.connection_id == self.connection_id {
-                return Err(DomainError::new(
-                    RpcErrorCode::PortTunnelAlreadyAttached,
-                    "forward role is already registered",
-                ));
+                return Ok(entry.bound_endpoint.clone());
             }
             entry.cancel.cancel();
             entry.connection_id = self.connection_id.clone();
@@ -242,6 +243,9 @@ impl ForwardManager {
                 role: registration.role,
                 protocol: registration.protocol,
                 connect_endpoint: registration.connect_endpoint,
+                max_udp_peers: usize::try_from(registration.max_udp_peers.unwrap_or(u32::MAX))
+                    .unwrap_or(usize::MAX)
+                    .max(1),
                 bound_endpoint: bound_endpoint.clone(),
                 listener,
                 cancel,
@@ -256,9 +260,14 @@ impl ForwardManager {
         let removed = {
             let mut entries = self.registry.entries.lock().await;
             let keys: Vec<_> = entries
-                .keys()
-                .filter(|(broker, id, _)| broker == &self.broker_id && id == forward_id)
-                .cloned()
+                .iter()
+                .filter(|((broker, id, _), entry)| {
+                    broker == &self.broker_id
+                        && id == forward_id
+                        && (entry.detached_at.is_some()
+                            || entry.connection_id == self.connection_id)
+                })
+                .map(|(key, _)| key.clone())
                 .collect();
             keys.into_iter()
                 .filter_map(|key| entries.remove(&key))
@@ -297,11 +306,12 @@ impl ForwardManager {
                         entry.role,
                         entry.protocol,
                         entry.connect_endpoint.clone(),
+                        entry.max_udp_peers,
                         entry.cancel.clone(),
                     )
                 })
         };
-        let Some((role, protocol, connect_endpoint, cancel)) = entry else {
+        let Some((role, protocol, connect_endpoint, max_udp_peers, cancel)) = entry else {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
@@ -311,13 +321,17 @@ impl ForwardManager {
         }
         match protocol {
             ForwardProtocol::Tcp => {
-                if let Err(error) = relay_tcp_connect(&mut stream, &connect_endpoint, cancel).await
+                if let Err(error) =
+                    relay_tcp_connect(&mut stream, &connect_endpoint, cancel, self.connect_timeout)
+                        .await
                 {
                     log_relay_error(&dial.forward_id, "TCP", &error);
                 }
             }
             ForwardProtocol::Udp => {
-                if let Err(error) = relay_udp_connect(stream, &connect_endpoint, cancel).await {
+                if let Err(error) =
+                    relay_udp_connect(stream, &connect_endpoint, max_udp_peers, cancel).await
+                {
                     log_relay_error(&dial.forward_id, "UDP", &error);
                 }
             }
@@ -429,11 +443,23 @@ async fn relay_tcp_connect(
     stream: &mut MuxStream,
     connect_endpoint: &str,
     cancel: CancellationToken,
+    connect_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     let mut socket = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        socket = TcpStream::connect(connect_endpoint) => socket
-            .map_err(|error| anyhow::Error::new(system_error::connect_error(connect_endpoint, &error)))?,
+        socket = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_endpoint)) => {
+            match socket {
+                Ok(socket) => socket.map_err(|error| {
+                    anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
+                })?,
+                Err(_) => {
+                    return Err(anyhow::Error::new(system_error::connect_error(
+                        connect_endpoint,
+                        &std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+                    )));
+                }
+            }
+        }
     };
     socket.set_nodelay(true).map_err(|error| {
         anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
@@ -566,6 +592,7 @@ async fn run_udp_listener(
 async fn relay_udp_connect(
     stream: MuxStream,
     connect_endpoint: &str,
+    max_udp_peers: usize,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let destination = resolve_endpoint(connect_endpoint).await?;
@@ -595,7 +622,8 @@ async fn relay_udp_connect(
         }
     });
 
-    let mut peers: HashMap<String, Arc<UdpSocket>> = HashMap::new();
+    let mut peers: HashMap<String, (Arc<UdpSocket>, CancellationToken, std::time::Instant)> =
+        HashMap::new();
     let mut pending_peer: Option<String> = None;
     loop {
         let frame = tokio::select! {
@@ -615,17 +643,36 @@ async fn relay_udp_connect(
                 let Some(peer) = pending_peer.take() else {
                     continue;
                 };
-                let socket = match peers.get(&peer) {
-                    Some(socket) => socket.clone(),
+                let socket = match peers.get_mut(&peer) {
+                    Some((socket, _, last_activity)) => {
+                        *last_activity = std::time::Instant::now();
+                        socket.clone()
+                    }
                     None => {
-                        let socket =
-                            Arc::new(UdpSocket::bind("0.0.0.0:0").await.map_err(|error| {
-                                anyhow::Error::new(system_error::bind_error("0.0.0.0:0", &error))
-                            })?);
+                        if peers.len() >= max_udp_peers {
+                            let oldest = peers
+                                .iter()
+                                .min_by_key(|(_, (_, _, last_activity))| *last_activity)
+                                .map(|(peer, _)| peer.clone());
+                            if let Some(oldest) = oldest {
+                                if let Some((_, peer_cancel, _)) = peers.remove(&oldest) {
+                                    peer_cancel.cancel();
+                                }
+                            }
+                        }
+                        let family = if destination.is_ipv6() {
+                            "[::]:0"
+                        } else {
+                            "0.0.0.0:0"
+                        };
+                        let socket = Arc::new(UdpSocket::bind(family).await.map_err(|error| {
+                            anyhow::Error::new(system_error::bind_error(family, &error))
+                        })?);
                         let reply_tx = reply_tx.clone();
                         let peer_for_reply = peer.clone();
                         let socket_for_read = socket.clone();
-                        let read_cancel = cancel.clone();
+                        let read_cancel = cancel.child_token();
+                        let peer_cancel = read_cancel.clone();
                         tokio::spawn(async move {
                             let mut buffer = vec![0u8; 65_536];
                             loop {
@@ -656,7 +703,10 @@ async fn relay_udp_connect(
                                 }
                             }
                         });
-                        peers.insert(peer.clone(), socket.clone());
+                        peers.insert(
+                            peer.clone(),
+                            (socket.clone(), peer_cancel, std::time::Instant::now()),
+                        );
                         socket
                     }
                 };

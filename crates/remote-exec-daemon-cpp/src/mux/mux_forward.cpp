@@ -120,17 +120,21 @@ void MuxForwardRegistry::retain(
 ) {
     BasicLockGuard lock(mutex_);
     const Key key(broker_id, forward_id, is_connect);
+    std::uint64_t existing_generation = 0U;
     const std::map<Key, Entry>::iterator existing = entries_.find(key);
     if (existing != entries_.end()) {
+        existing_generation = existing->second.generation;
         if (loop_ != nullptr && existing->second.timer != 0U) {
             loop_->cancel_timer(existing->second.timer);
         }
         close_entry(existing->second);
         entries_.erase(existing);
     }
+    const std::uint64_t generation = existing_generation + 1U;
     Entry entry;
     entry.retained = std::move(value);
     entry.timer = 0U;
+    entry.generation = generation;
     entries_.insert(std::make_pair(key, std::move(entry)));
     if (loop_ != nullptr) {
         const std::weak_ptr<MuxForwardRegistry> weak = self_;
@@ -189,20 +193,22 @@ void MuxForwardRegistry::schedule_expiry(const Key& key) {
         loop_->cancel_timer(it->second.timer);
     }
     const std::weak_ptr<MuxForwardRegistry> weak = self_;
-    it->second.timer = loop_->add_timer(platform::monotonic_ms() + grace_ms_, [weak, key]() {
-        const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
-        if (registry) {
-            registry->expire(key);
-        }
-    });
+    const std::uint64_t generation = it->second.generation;
+    it->second.timer =
+        loop_->add_timer(platform::monotonic_ms() + grace_ms_, [weak, key, generation]() {
+            const std::shared_ptr<MuxForwardRegistry> registry = weak.lock();
+            if (registry) {
+                registry->expire(key, generation);
+            }
+        });
 }
 
-void MuxForwardRegistry::expire(const Key& key) {
+void MuxForwardRegistry::expire(const Key& key, std::uint64_t generation) {
     Entry entry;
     {
         BasicLockGuard lock(mutex_);
         const std::map<Key, Entry>::iterator it = entries_.find(key);
-        if (it == entries_.end()) {
+        if (it == entries_.end() || it->second.generation != generation) {
             return;
         }
         entry = std::move(it->second);
@@ -540,12 +546,22 @@ bool MuxForwardManager::Impl::register_forward(
         registration.forward_id,
         registration.role == ForwardRole::Connect
     );
-    if (forwards_.find(forward_key) != forwards_.end()) {
+    const std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>>::const_iterator
+        existing = forwards_.find(forward_key);
+    if (existing != forwards_.end()) {
+        if (existing->second && existing->second->role == registration.role
+            && existing->second->protocol == registration.protocol
+            && existing->second->connect_endpoint == registration.connect_endpoint) {
+            if (endpoint != nullptr) {
+                *endpoint = existing->second->bound_endpoint;
+            }
+            return true;
+        }
         if (error != nullptr) {
-            *error = "forward role is already registered";
+            *error = "forward role is already registered with different settings";
         }
         if (error_code != nullptr) {
-            *error_code = "port_tunnel_already_attached";
+            *error_code = "forward_already_attached";
         }
         return false;
     }
@@ -1511,9 +1527,7 @@ void MuxForwardManager::Impl::close() {
             value.protocol = entry->protocol == ForwardProtocol::Tcp ? "tcp" : "udp";
             value.connect_endpoint = entry->connect_endpoint;
             value.bound_endpoint = entry->bound_endpoint;
-            value.max_streams = entry->max_streams;
             value.broker_id = broker_id;
-            value.udp = entry->protocol == ForwardProtocol::Udp;
             if (entry->listener.valid()) {
                 if (options_.loop != nullptr) {
                     options_.loop->remove(entry->listener.get());

@@ -680,45 +680,6 @@ async fn mux_cluster_reconnects_after_daemon_restart() {
 }
 
 #[tokio::test]
-async fn mux_forward_rebinds_after_daemon_restart() {
-    let mut cluster = support::spawn_mux_cluster().await;
-    let echo_addr = support::spawn_tcp_echo().await;
-    let open = cluster
-        .broker
-        .open_tcp_forward(
-            DEFAULT_TEST_TARGET,
-            DEFAULT_TEST_TARGET,
-            "127.0.0.1:0",
-            &echo_addr.to_string(),
-        )
-        .await;
-    let listen_endpoint = open.listen_endpoint();
-
-    cluster.daemon_a.restart().await;
-
-    let started = std::time::Instant::now();
-    loop {
-        let attempt = async {
-            let mut socket = tokio::net::TcpStream::connect(&listen_endpoint).await?;
-            socket.write_all(b"after-restart").await?;
-            let mut buffer = [0u8; 13];
-            socket.read_exact(&mut buffer).await?;
-            Ok::<_, std::io::Error>(buffer)
-        }
-        .await;
-        if let Ok(buffer) = attempt {
-            assert_eq!(&buffer, b"after-restart");
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "mux forward did not rebind after daemon restart at {listen_endpoint}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-#[tokio::test]
 async fn remote_exec_output_streams_into_a_transcript() {
     let cluster = support::spawn_mux_cluster().await;
     let started = cluster

@@ -656,9 +656,8 @@ fn ensure_reconnect_capacity(
 
     let already_reconnecting = is_reconnecting_entry(entry);
     if !already_reconnecting && state.accounting.reconnecting_count >= max_reconnecting_forwards {
-        if let Some(entry) = state.public_entries.get_mut(forward_id) {
-            mark_entry_failed(entry, RECONNECT_LIMIT_EXCEEDED.to_string());
-        }
+        // Do not mutate the entry. The supervisor may still reconcile an
+        // existing forward; marking it failed would misreport a working relay.
         return Err(anyhow::anyhow!(RECONNECT_LIMIT_EXCEEDED));
     }
     Ok(())
@@ -1085,7 +1084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_reconnecting_fails_new_forward_when_reconnect_limit_is_reached() {
+    async fn mark_reconnecting_budget_does_not_fail_a_new_forward() {
         let store = PortForwardStore::default();
         store.insert(test_record("fwd_first")).await;
         store.insert(test_record("fwd_second")).await;
@@ -1116,12 +1115,8 @@ mod tests {
         assert_eq!(first.phase, ForwardPortPhase::Reconnecting);
 
         let second = store.list(&filter_one("fwd_second")).await.remove(0);
-        assert_eq!(second.status, ForwardPortStatus::Failed);
-        assert_eq!(second.phase, ForwardPortPhase::Failed);
-        assert_eq!(
-            second.last_error.as_deref(),
-            Some("port_forward_limit_exceeded: broker reconnecting forward limit reached")
-        );
+        assert_eq!(second.status, ForwardPortStatus::Open);
+        assert_eq!(second.phase, ForwardPortPhase::Ready);
     }
 
     #[tokio::test]

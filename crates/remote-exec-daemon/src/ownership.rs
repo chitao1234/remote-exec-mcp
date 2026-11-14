@@ -295,7 +295,7 @@ impl Ownership {
 
 fn quota_error(resource: &str, message: &str) -> DomainError {
     let code = match resource {
-        "forward_streams" => RpcErrorCode::PortTunnelLimitExceeded,
+        "forward_streams" => RpcErrorCode::ForwardLimitExceeded,
         "transcript_bytes" => RpcErrorCode::TransferLimitExceeded,
         _ => RpcErrorCode::ExecSessionLimitExceeded,
     };

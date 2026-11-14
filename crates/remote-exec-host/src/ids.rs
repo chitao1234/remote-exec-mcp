@@ -12,10 +12,6 @@ pub fn new_exec_session_id() -> String {
     new_id("sess")
 }
 
-pub fn new_tunnel_session_id() -> String {
-    new_id("ptun")
-}
-
 pub fn new_public_session_id() -> String {
     new_id("sess")
 }
@@ -30,7 +26,6 @@ mod tests {
     fn generated_ids_keep_expected_prefixes() {
         assert!(super::new_instance_id().starts_with("inst_"));
         assert!(super::new_exec_session_id().starts_with("sess_"));
-        assert!(super::new_tunnel_session_id().starts_with("ptun_"));
         assert!(super::new_public_session_id().starts_with("sess_"));
         assert!(super::new_forward_id().as_str().starts_with("fwd_"));
     }

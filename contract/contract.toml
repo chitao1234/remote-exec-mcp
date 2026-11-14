@@ -109,51 +109,21 @@ wire = "unknown_endpoint"
 kind = "not_found"
 
 [[error]]
-variant = "InvalidPortTunnel"
-wire = "invalid_port_tunnel"
-kind = "invalid_input"
-
-[[error]]
-variant = "PortTunnelUnavailable"
-wire = "port_tunnel_unavailable"
+variant = "ForwardUnavailable"
+wire = "forward_unavailable"
 kind = "unavailable"
 retryable = true
 
 [[error]]
-variant = "PortTunnelLimitExceeded"
-wire = "port_tunnel_limit_exceeded"
+variant = "ForwardLimitExceeded"
+wire = "forward_limit_exceeded"
 kind = "resource_exhausted"
 retryable = true
 
 [[error]]
-variant = "PortTunnelAlreadyAttached"
-wire = "port_tunnel_already_attached"
+variant = "ForwardAlreadyAttached"
+wire = "forward_already_attached"
 kind = "conflict"
-
-[[error]]
-variant = "PortTunnelResumeExpired"
-wire = "port_tunnel_resume_expired"
-kind = "unavailable"
-
-[[error]]
-variant = "PortTunnelGenerationMismatch"
-wire = "port_tunnel_generation_mismatch"
-kind = "conflict"
-
-[[error]]
-variant = "UnknownPortTunnelSession"
-wire = "unknown_port_tunnel_session"
-kind = "not_found"
-
-[[error]]
-variant = "PortTunnelClosed"
-wire = "port_tunnel_closed"
-kind = "conflict"
-
-[[error]]
-variant = "InvalidPortTunnelMetadata"
-wire = "invalid_port_tunnel_metadata"
-kind = "invalid_input"
 
 [[error]]
 variant = "InvalidEndpoint"

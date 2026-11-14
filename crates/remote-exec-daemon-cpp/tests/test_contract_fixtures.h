@@ -130,11 +130,6 @@ inline Json load_contract_fixture(const std::string& relative_path) {
     return Json::parse(test_fs::read_file_bytes(contract_fixture_root() / relative_path));
 }
 
-inline const Json& port_tunnel_contract() {
-    static const Json fixture = load_contract_fixture("port_tunnel/contract.json");
-    return fixture;
-}
-
 inline const Json& path_policy_cases() {
     static const Json fixture = load_contract_fixture("path_policy_cases.json");
     return fixture;

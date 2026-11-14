@@ -115,8 +115,7 @@ Important invariants:
   target is unavailable. Each entry includes `health_status`: `unknown`,
   `healthy`, `maybe_unhealthy`, or `unhealthy`. The existing `healthy` boolean
   remains the backward-compatible availability indicator.
-- Public `supports_port_forward` means the target reported forwarding support
-  and the broker verified a supported tunnel protocol version.
+- Public `supports_port_forward` means the target reported mux forwarding support.
 - `remote_list_targets` also reports `supports_exec` and `supports_apply_patch`.
   These are daemon policy capabilities; missing fields from older daemons mean
   both operations are supported for compatibility.
@@ -592,14 +591,15 @@ for normal Rust targets. Plain transport requires explicit opt-in.
 - Live exec sessions are capped by `max_open_sessions`; new sessions are
   rejected with `exec_session_limit_exceeded` when the limit is reached.
 - `forward_ports open` is all-or-nothing for a single tool call.
-- Explicit `forward_ports close` reports an error if daemon-side cleanup cannot
-  be confirmed, leaving listed state available for retry or inspection.
+- `forward_ports close` cancels the broker relay and requests daemon removal.
+  During a link loss, daemon-side grace may retain the listener or UDP socket
+  until the grace window expires.
 - If the broker disappears without closing a forward, daemon-side detached
   listeners and UDP sockets are reclaimed after the reconnect grace window.
 - Daemon shutdown cancels pending tunnel work and closes live forwarded sockets
   before exit.
-- C++ daemon forwarding bounds worker count, tunnel I/O, queued bytes, UDP
-  binds, active TCP streams, retained sessions/listeners, and TCP connect time.
+- C++ daemon forwarding enforces active TCP stream, queued-byte, UDP peer, and
+  TCP connect-time limits.
 - C++ daemon Windows non-PTY commands are detached from the daemon console.
   Its configured default shell, `COMSPEC`, and per-command `shell` may name any
   executable; shell names are not restricted to a built-in list. Recognized

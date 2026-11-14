@@ -67,58 +67,22 @@
       "wire": "unknown_endpoint"
     },
     {
-      "kind": "invalid_input",
-      "retryable": false,
-      "variant": "InvalidPortTunnel",
-      "wire": "invalid_port_tunnel"
-    },
-    {
       "kind": "unavailable",
       "retryable": true,
-      "variant": "PortTunnelUnavailable",
-      "wire": "port_tunnel_unavailable"
+      "variant": "ForwardUnavailable",
+      "wire": "forward_unavailable"
     },
     {
       "kind": "resource_exhausted",
       "retryable": true,
-      "variant": "PortTunnelLimitExceeded",
-      "wire": "port_tunnel_limit_exceeded"
+      "variant": "ForwardLimitExceeded",
+      "wire": "forward_limit_exceeded"
     },
     {
       "kind": "conflict",
       "retryable": false,
-      "variant": "PortTunnelAlreadyAttached",
-      "wire": "port_tunnel_already_attached"
-    },
-    {
-      "kind": "unavailable",
-      "retryable": false,
-      "variant": "PortTunnelResumeExpired",
-      "wire": "port_tunnel_resume_expired"
-    },
-    {
-      "kind": "conflict",
-      "retryable": false,
-      "variant": "PortTunnelGenerationMismatch",
-      "wire": "port_tunnel_generation_mismatch"
-    },
-    {
-      "kind": "not_found",
-      "retryable": false,
-      "variant": "UnknownPortTunnelSession",
-      "wire": "unknown_port_tunnel_session"
-    },
-    {
-      "kind": "conflict",
-      "retryable": false,
-      "variant": "PortTunnelClosed",
-      "wire": "port_tunnel_closed"
-    },
-    {
-      "kind": "invalid_input",
-      "retryable": false,
-      "variant": "InvalidPortTunnelMetadata",
-      "wire": "invalid_port_tunnel_metadata"
+      "variant": "ForwardAlreadyAttached",
+      "wire": "forward_already_attached"
     },
     {
       "kind": "invalid_input",

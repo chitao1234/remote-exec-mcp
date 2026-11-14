@@ -154,6 +154,7 @@ pub(crate) async fn serve_stream(
         hello.broker_id.clone(),
         ownership.clone(),
         registry.forwards(),
+        Duration::from_millis(state.config().port_forward_limits.connect_timeout_ms),
     ));
     let mut requests = JoinSet::new();
     loop {

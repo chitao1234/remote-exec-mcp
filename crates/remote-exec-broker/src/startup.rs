@@ -271,7 +271,7 @@ async fn build_remote_target_handle(
     {
         Err(_) => {
             let _ = client
-                .recover_connection_after_timeout("startup identity probe", None)
+                .recover_connection_after_timeout("startup identity probe")
                 .await;
             log_remote_target_startup_probe_timeout(name, target_config);
             Ok(TargetHandle::unavailable(

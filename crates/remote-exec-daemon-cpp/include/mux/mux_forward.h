@@ -28,17 +28,13 @@ class EventLoop;
 class MuxForwardRegistry {
 public:
     struct Retained {
-        Retained()
-            : protocol(), connect_endpoint(), bound_endpoint(), max_streams(1U), udp(false),
-              timer(0U), broker_id() {}
+        Retained() : protocol(), connect_endpoint(), bound_endpoint(), timer(0U), broker_id() {}
 
         std::string protocol;
         std::string connect_endpoint;
         std::string bound_endpoint;
         UniqueSocket socket;
         UniqueSocket udp_socket;
-        unsigned long max_streams;
-        bool udp;
         std::uint64_t timer;
         std::string broker_id;
     };
@@ -72,14 +68,14 @@ public:
 private:
     typedef std::tuple<std::string, std::string, bool> Key;
     struct Entry {
-        Entry() : retained(), timer(0U) {}
+        Entry() : retained(), timer(0U), generation(0U) {}
         Retained retained;
         std::uint64_t timer;
-        std::string broker_id;
+        std::uint64_t generation;
     };
 
     void schedule_expiry(const Key& key);
-    void expire(const Key& key);
+    void expire(const Key& key, std::uint64_t generation);
     void close_entry(Entry& entry);
 
     std::shared_ptr<MuxOwnership> ownership_;

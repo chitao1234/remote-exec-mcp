@@ -481,13 +481,6 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
     }
 
     const std::string welcome = welcome_body();
-    std::fprintf(
-        stderr,
-        "DEBUG welcome bytes=%zu stream=%u closed=%d\n",
-        welcome.size(),
-        control_stream_id_,
-        closed_ ? 1 : 0
-    );
     send_stream(
         remote_exec::contract::MessageKind::Welcome,
         control_stream_id_,
@@ -566,7 +559,7 @@ void MuxSession::handle_forward_register(const std::vector<std::uint8_t>& body) 
         ack.listen_endpoint.value = bound_endpoint;
     }
     if (!registered) {
-        const char* code = quota_exhausted ? "port_tunnel_limit_exceeded" : error_code.c_str();
+        const char* code = quota_exhausted ? "forward_limit_exceeded" : error_code.c_str();
         if (code == nullptr || *code == '\0') {
             code = "port_bind_failed";
         }

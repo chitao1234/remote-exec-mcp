@@ -1085,7 +1085,7 @@ mod tests {
 
         for code in [
             RpcErrorCode::RequestTimeout,
-            RpcErrorCode::PortTunnelUnavailable,
+            RpcErrorCode::ForwardUnavailable,
         ] {
             let err = anyhow::Error::new(Error::new(code, "retry"));
             assert!(

@@ -250,11 +250,7 @@ impl DaemonClient {
         self.request_timeout.max(requested)
     }
 
-    pub(crate) async fn recover_connection_after_timeout(
-        &self,
-        operation: &str,
-        _expected_generation: Option<u64>,
-    ) -> String {
+    pub(crate) async fn recover_connection_after_timeout(&self, operation: &str) -> String {
         if let Some(link) = self.daemon_link() {
             link.request_rotation();
         }

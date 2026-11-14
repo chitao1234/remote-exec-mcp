@@ -186,7 +186,11 @@ std::vector<SocketAddress> resolve_endpoint(
         if (!resolve_error.empty()) {
             message << ": " << resolve_error;
         }
-        throw PortForwardError(error_code, message.str());
+        throw PortForwardError(
+            "unknown_endpoint",
+            message.str(),
+            Json{{"endpoint", endpoint}, {"system_error", "name_resolution"}}
+        );
     }
     return addresses;
 }

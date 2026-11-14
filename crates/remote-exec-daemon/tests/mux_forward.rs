@@ -345,7 +345,7 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
     .await;
     let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
     let error = ack.error.expect("second forward should exceed quota");
-    assert_eq!(error.code, "port_tunnel_limit_exceeded");
+    assert_eq!(error.code, "forward_limit_exceeded");
     assert_eq!(error.details["limit"], "broker");
     assert_eq!(error.details["resource"], "forward_streams");
 }

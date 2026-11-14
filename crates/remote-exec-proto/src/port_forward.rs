@@ -105,14 +105,6 @@ pub fn endpoint_port(endpoint: &str) -> Result<u16> {
     parse_port(port)
 }
 
-pub fn udp_connector_endpoint(connect_endpoint: &str) -> Result<&'static str> {
-    let normalized = normalize_endpoint(connect_endpoint)?;
-    if normalized.starts_with('[') {
-        return Ok("[::]:0");
-    }
-    Ok("0.0.0.0:0")
-}
-
 fn validate_host_port(endpoint: &str) -> Result<()> {
     let (host, port) = split_host_port(endpoint)?;
     if host.is_empty() {

@@ -1564,7 +1564,7 @@ void test_forward_quota_details_over_mux() {
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);
     const Json second = Json::parse(bytes_string(body), nullptr, false);
-    TEST_ASSERT(second["error"]["code"] == "port_tunnel_limit_exceeded");
+    TEST_ASSERT(second["error"]["code"] == "forward_limit_exceeded");
     TEST_ASSERT(second["error"]["details"]["limit"] == "broker");
     TEST_ASSERT(second["error"]["details"]["resource"] == "forward_streams");
 
