@@ -6,7 +6,7 @@ use super::super::store::{OpenForwardReservation, PortForwardStore};
 use super::OpenedForward;
 
 pub async fn open_forward(
-    _store: PortForwardStore,
+    store: PortForwardStore,
     reservation: OpenForwardReservation,
     limits: ForwardPortLimitSummary,
     listen_side: SideHandle,
@@ -35,7 +35,7 @@ pub async fn open_forward(
         "`{}` does not advertise mux forwarding",
         connect_side.name()
     );
-    super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec)
+    super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec, store)
         .await?
         .context("mux forward setup returned no forward")
 }

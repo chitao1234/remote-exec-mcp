@@ -507,9 +507,9 @@ Default-hidden file tools:
 - reports `phase`, side health, reconnect counters, and effective limits
 - treats `phase = "ready"` as readiness; legacy `status = "open"` can coexist
   with `phase = "reconnecting"`
-- can recover future listen-side traffic after broker-daemon transport loss
-  when the daemon stays alive, but active TCP streams and UDP per-peer connector
-  state are lost
+- re-registers and rebinds after a broker-daemon link loss or daemon restart;
+  active TCP streams and UDP per-peer connector state are lost, but future
+  listen-side traffic recovers
 
 ## Local Semantics
 
