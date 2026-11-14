@@ -1008,7 +1008,7 @@ impl BrokerState {
         let info = handle.cached_daemon_info_after_verification(name).await?;
         anyhow::ensure!(
             info.capabilities.supports_compatible_port_forward(),
-            "target `{name}` does not support port forward protocol version 4"
+            "target `{name}` does not support port forwarding"
         );
         Ok(port_forward::SideHandle::target(
             name.to_string(),

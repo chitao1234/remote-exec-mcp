@@ -14,8 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::BrokerPortForwardLimits;
 use super::side::SideOwner;
-use super::supervisor::{ListenSessionControl, close_listen_session, wait_for_forward_task_stop};
+use super::supervisor::wait_for_forward_task_stop;
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 const RECONNECT_LIMIT_EXCEEDED: &str =
     "port_forward_limit_exceeded: broker reconnecting forward limit reached";
 const OPEN_LIMIT_EXCEEDED: &str = "port_forward_limit_exceeded: broker open forward limit reached";
@@ -118,6 +119,7 @@ pub struct PortForwardStore {
     close_lock: Arc<Mutex<()>>,
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect and accounting")]
 impl PortForwardStore {
     pub async fn has_forward_involving(&self, target: &str) -> bool {
         let state = read_store_state(&self.state);
@@ -499,16 +501,6 @@ impl PortForwardStore {
         });
     }
 
-    pub async fn set_forward_generation(&self, forward_id: &str, generation: u64) {
-        self.mutate_entry(forward_id, |entry| {
-            if entry.status != ForwardPortStatus::Open {
-                return;
-            }
-            entry.listen_state.generation = generation;
-            entry.connect_state.generation = generation;
-        });
-    }
-
     pub async fn drain(&self) -> Vec<PortForwardRecord> {
         let mut state = self.state_write();
         state.accounting.reconnecting_count = 0;
@@ -649,6 +641,7 @@ impl PortForwardStoreState {
     }
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn ensure_reconnect_capacity(
     state: &mut PortForwardStoreState,
     forward_id: &str,
@@ -671,11 +664,13 @@ fn ensure_reconnect_capacity(
     Ok(())
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn prepare_reconnect_entry(entry: &mut ForwardPortEntry) {
     entry.reconnect_attempts += 1;
     entry.last_reconnect_at = Some(Timestamp::now());
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn side_state_mut(
     entry: &mut ForwardPortEntry,
     role: ForwardPortSideRole,
@@ -686,16 +681,19 @@ fn side_state_mut(
     }
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn mark_side_reconnecting(side: &mut ForwardPortSideState, error: String) {
     side.health = ForwardPortSideHealth::Reconnecting;
     side.last_error = Some(error);
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn mark_side_ready(side: &mut ForwardPortSideState) {
     side.health = ForwardPortSideHealth::Ready;
     side.last_error = None;
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn release_active_tcp_streams(entry: &mut ForwardPortEntry, count: u64) {
     entry.active_tcp_streams = entry.active_tcp_streams.saturating_sub(count);
 }
@@ -704,6 +702,7 @@ fn is_reconnecting_entry(entry: &ForwardPortEntry) -> bool {
     entry.status == ForwardPortStatus::Open && derive_phase(entry) == ForwardPortPhase::Reconnecting
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn adjust_reconnecting_count(count: &mut usize, before: bool, after: bool) {
     match (before, after) {
         (false, true) => *count += 1,
@@ -712,6 +711,7 @@ fn adjust_reconnecting_count(count: &mut usize, before: bool, after: bool) {
     }
 }
 
+#[allow(dead_code, reason = "reserved for M3 forward reconnect")]
 fn with_phase_adjustment(
     state: &mut PortForwardStoreState,
     forward_id: &str,
@@ -758,19 +758,13 @@ pub struct PortForwardRecord {
 impl PortForwardRecord {
     pub(super) fn new(
         entry: ForwardPortEntry,
-        listen_session: Arc<ListenSessionControl>,
         cancel: CancellationToken,
         listen_owner: SideOwner,
         connect_owner: SideOwner,
     ) -> Self {
         Self {
             entry,
-            lifecycle: PortForwardLifecycle::new(
-                listen_session,
-                cancel,
-                listen_owner,
-                connect_owner,
-            ),
+            lifecycle: PortForwardLifecycle::new(cancel, listen_owner, connect_owner),
         }
     }
 
@@ -839,7 +833,6 @@ struct PortForwardCloseCandidate {
 }
 
 struct PortForwardLifecycle {
-    listen_session: Arc<ListenSessionControl>,
     cancel: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
     listen_owner: SideOwner,
@@ -847,14 +840,8 @@ struct PortForwardLifecycle {
 }
 
 impl PortForwardLifecycle {
-    fn new(
-        listen_session: Arc<ListenSessionControl>,
-        cancel: CancellationToken,
-        listen_owner: SideOwner,
-        connect_owner: SideOwner,
-    ) -> Self {
+    fn new(cancel: CancellationToken, listen_owner: SideOwner, connect_owner: SideOwner) -> Self {
         Self {
-            listen_session,
             cancel,
             task: Mutex::new(None),
             listen_owner,
@@ -908,7 +895,7 @@ async fn close_lifecycle(lifecycle: &PortForwardLifecycle) -> anyhow::Result<()>
     if let Some(task) = lifecycle.take_task().await {
         wait_for_forward_task_stop(task).await?;
     }
-    close_listen_session(lifecycle.listen_session.clone()).await
+    Ok(())
 }
 
 fn closed_entry(mut entry: ForwardPortEntry) -> ForwardPortEntry {
@@ -954,7 +941,6 @@ pub async fn close_all(store: &PortForwardStore) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use remote_exec_proto::public::{
@@ -965,7 +951,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::port_forward::SideHandle;
     use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
     const TEST_DAEMON_INSTANCE_ID: &str = "daemon-test-instance";
@@ -1521,15 +1506,6 @@ mod tests {
                     max_reconnecting_forwards: 16,
                 },
             ),
-            Arc::new(ListenSessionControl::new_for_test(
-                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
-                ForwardId::new(forward_id),
-                format!("session-{forward_id}"),
-                ForwardPortProtocol::Tcp,
-                Duration::from_secs(5),
-                remote_exec_proto::port_forward::DEFAULT_TUNNEL_QUEUE_BYTES as usize,
-                None,
-            )),
             CancellationToken::new(),
             listen_owner,
             connect_owner,
@@ -1575,15 +1551,6 @@ mod tests {
                     max_reconnecting_forwards: 16,
                 },
             ),
-            Arc::new(ListenSessionControl::new_for_test(
-                SideHandle::Local(crate::local::port::LocalPortClient::global().unwrap()),
-                ForwardId::new(forward_id),
-                format!("session-{forward_id}"),
-                ForwardPortProtocol::Tcp,
-                Duration::from_secs(5),
-                remote_exec_proto::port_forward::DEFAULT_TUNNEL_QUEUE_BYTES as usize,
-                None,
-            )),
             CancellationToken::new(),
             listen_owner,
             connect_owner,

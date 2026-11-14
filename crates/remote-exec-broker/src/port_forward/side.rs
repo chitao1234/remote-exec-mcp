@@ -1,14 +1,10 @@
 use std::sync::Arc;
 
 use crate::TargetHandle;
-use crate::daemon_client::DaemonClientError;
-use crate::local::TARGET_NAME;
-use crate::local::port::LocalPortClient;
-
-use super::tunnel::PortTunnel;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SideOwner {
+    #[allow(dead_code, reason = "used by broker-host forward ownership tests")]
     BrokerHost,
     Target {
         name: String,
@@ -23,8 +19,6 @@ pub enum SideHandle {
         handle: TargetHandle,
         daemon_instance_id: String,
     },
-    #[allow(dead_code)]
-    Local(LocalPortClient),
 }
 
 impl SideHandle {
@@ -39,7 +33,6 @@ impl SideHandle {
     pub fn name(&self) -> &str {
         match self {
             Self::Target { name, .. } => name,
-            Self::Local(_) => TARGET_NAME,
         }
     }
 
@@ -53,24 +46,12 @@ impl SideHandle {
                 name: name.clone(),
                 daemon_instance_id: daemon_instance_id.clone(),
             },
-            Self::Local(_) => SideOwner::BrokerHost,
-        }
-    }
-
-    pub async fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> Result<PortTunnel, DaemonClientError> {
-        match self {
-            Self::Target { handle, .. } => handle.port_tunnel(max_queued_bytes).await,
-            Self::Local(client) => PortTunnel::local(client.state(), max_queued_bytes).await,
         }
     }
 
     pub(super) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         match self {
             Self::Target { handle, .. } => handle.daemon_link(),
-            Self::Local(_) => None,
         }
     }
 }

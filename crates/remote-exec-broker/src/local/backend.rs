@@ -102,10 +102,6 @@ impl LocalDaemonClient {
         ))
     }
 
-    pub fn port_tunnel_state(&self) -> Arc<remote_exec_host::HostRuntimeState> {
-        self.state.clone()
-    }
-
     pub fn daemon_link(&self) -> Arc<crate::daemon_link::DaemonLink> {
         self.loopback.link.clone()
     }

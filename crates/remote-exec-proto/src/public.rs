@@ -23,7 +23,6 @@ pub use transfer::{
 mod tests {
     use super::*;
     use crate::port_forward::ForwardId;
-    use crate::port_tunnel::TunnelForwardProtocol;
 
     #[test]
     fn forward_ports_input_reports_matching_action() {
@@ -55,18 +54,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_port_protocol_round_trips_through_tunnel_protocol() {
-        assert_eq!(
-            ForwardPortProtocol::from(TunnelForwardProtocol::from(ForwardPortProtocol::Tcp)),
-            ForwardPortProtocol::Tcp
-        );
-        assert_eq!(
-            ForwardPortProtocol::from(TunnelForwardProtocol::from(ForwardPortProtocol::Udp)),
-            ForwardPortProtocol::Udp
-        );
-    }
-
-    #[test]
     fn forward_port_entry_serializes_additive_v4_state() {
         let entry = ForwardPortEntry {
             forward_id: ForwardId::new("fwd_test"),
@@ -81,14 +68,12 @@ mod tests {
             listen_state: ForwardPortSideState {
                 side: "local".to_string(),
                 role: ForwardPortSideRole::Listen,
-                generation: 2,
                 health: ForwardPortSideHealth::Ready,
                 last_error: None,
             },
             connect_state: ForwardPortSideState {
                 side: "builder-a".to_string(),
                 role: ForwardPortSideRole::Connect,
-                generation: 3,
                 health: ForwardPortSideHealth::Reconnecting,
                 last_error: Some("transport loss".to_string()),
             },

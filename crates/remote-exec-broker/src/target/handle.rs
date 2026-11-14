@@ -409,13 +409,6 @@ impl TargetHandle {
         self.backend.daemon_link()
     }
 
-    pub(crate) async fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> Result<crate::port_forward::PortTunnel, DaemonClientError> {
-        self.backend.port_tunnel(max_queued_bytes).await
-    }
-
     pub(crate) async fn ensure_daemon_info_cached(&self, name: &str) -> anyhow::Result<()> {
         if self.runtime.lock().await.daemon_info().is_some() {
             return Ok(());

@@ -3,7 +3,6 @@ pub mod error;
 pub mod generated;
 pub mod path;
 pub mod port_forward;
-pub mod port_tunnel;
 pub mod public;
 pub mod request_id;
 pub mod reverse;

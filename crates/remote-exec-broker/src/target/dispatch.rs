@@ -9,7 +9,6 @@ use remote_exec_proto::rpc::{
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::local::backend::LocalDaemonClient;
-use crate::port_forward::PortTunnel;
 
 #[derive(Clone)]
 pub(crate) struct TargetBackend {
@@ -80,11 +79,6 @@ trait TargetBackendClient: Send + Sync {
         &'a self,
         req: &'a FileEditRequest,
     ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>>;
-
-    fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> BoxFuture<'_, Result<PortTunnel, DaemonClientError>>;
 
     fn remote_client(&self) -> Option<&DaemonClient> {
         None
@@ -216,13 +210,6 @@ impl TargetBackend {
     pub(crate) async fn recover_connection_after_timeout(&self) -> Option<String> {
         self.client.recover_connection_after_timeout().await
     }
-
-    pub(crate) async fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> Result<PortTunnel, DaemonClientError> {
-        self.client.port_tunnel(max_queued_bytes).await
-    }
 }
 
 impl TargetBackendClient for DaemonClient {
@@ -304,18 +291,6 @@ impl TargetBackendClient for DaemonClient {
         req: &'a FileEditRequest,
     ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>> {
         Box::pin(DaemonClient::file_edit(self, req))
-    }
-
-    fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> BoxFuture<'_, Result<PortTunnel, DaemonClientError>> {
-        Box::pin(async move {
-            PortTunnel::from_stream_with_max_queued_bytes(
-                DaemonClient::port_tunnel(self).await?,
-                max_queued_bytes,
-            )
-        })
     }
 
     fn remote_client(&self) -> Option<&DaemonClient> {
@@ -407,13 +382,6 @@ impl TargetBackendClient for LocalDaemonClient {
         req: &'a FileEditRequest,
     ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::file_edit(self, req))
-    }
-
-    fn port_tunnel(
-        &self,
-        max_queued_bytes: usize,
-    ) -> BoxFuture<'_, Result<PortTunnel, DaemonClientError>> {
-        Box::pin(async move { PortTunnel::local(self.port_tunnel_state(), max_queued_bytes).await })
     }
 
     fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {

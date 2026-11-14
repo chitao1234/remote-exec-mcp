@@ -35,10 +35,6 @@ impl DaemonClientError {
         self.rpc_error_code() == Some(expected)
     }
 
-    pub fn is_transport(&self) -> bool {
-        matches!(self, Self::Transport(_))
-    }
-
     pub fn is_identity_mismatch(&self) -> bool {
         matches!(self, Self::IdentityMismatch(_))
     }

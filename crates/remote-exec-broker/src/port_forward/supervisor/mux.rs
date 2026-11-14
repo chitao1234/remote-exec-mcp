@@ -1,7 +1,6 @@
 //! Yamux forwarding setup for targets that have a mux link.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use remote_exec_mux::write_json;
 use remote_exec_proto::generated::contract::MessageKind;
@@ -17,7 +16,6 @@ use remote_exec_proto::wire_contract::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::super::session::ListenSessionControl;
 use super::super::side::SideHandle;
 use super::super::store::{OpenForwardReservation, PortForwardRecord};
 use super::OpenedForward;
@@ -98,13 +96,6 @@ pub(super) async fn open_mux_forward(
         cancel.clone(),
     ));
 
-    let listen_session = Arc::new(ListenSessionControl::new_mux(
-        listen_side.clone(),
-        forward_id.clone(),
-        protocol,
-        Duration::ZERO,
-        limits.max_tunnel_queued_bytes as usize,
-    ));
     let entry = remote_exec_proto::public::ForwardPortEntry::new_open(
         forward_id,
         listen_side.name().to_string(),
@@ -114,13 +105,7 @@ pub(super) async fn open_mux_forward(
         protocol,
         limits,
     );
-    let record = PortForwardRecord::new(
-        entry,
-        listen_session,
-        cancel,
-        listen_side.owner(),
-        connect_side.owner(),
-    );
+    let record = PortForwardRecord::new(entry, cancel, listen_side.owner(), connect_side.owner());
     record.set_task(task).await;
     Ok(Some(OpenedForward::from_mux(record, reservation)))
 }

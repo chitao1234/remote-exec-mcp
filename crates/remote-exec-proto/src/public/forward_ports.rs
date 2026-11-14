@@ -2,7 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::port_forward::ForwardId;
-use crate::port_tunnel::TunnelForwardProtocol;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -95,24 +94,6 @@ pub enum ForwardPortProtocol {
     #[default]
     Tcp,
     Udp,
-}
-
-impl From<ForwardPortProtocol> for TunnelForwardProtocol {
-    fn from(value: ForwardPortProtocol) -> Self {
-        match value {
-            ForwardPortProtocol::Tcp => Self::Tcp,
-            ForwardPortProtocol::Udp => Self::Udp,
-        }
-    }
-}
-
-impl From<TunnelForwardProtocol> for ForwardPortProtocol {
-    fn from(value: TunnelForwardProtocol) -> Self {
-        match value {
-            TunnelForwardProtocol::Tcp => Self::Tcp,
-            TunnelForwardProtocol::Udp => Self::Udp,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -218,9 +199,6 @@ pub enum ForwardPortSideHealth {
 pub struct ForwardPortSideState {
     pub side: String,
     pub role: ForwardPortSideRole,
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub generation: u64,
     pub health: ForwardPortSideHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -259,14 +237,12 @@ impl ForwardPortEntry {
             listen_state: ForwardPortSideState {
                 side: listen_side,
                 role: ForwardPortSideRole::Listen,
-                generation: 1,
                 health: ForwardPortSideHealth::Ready,
                 last_error: None,
             },
             connect_state: ForwardPortSideState {
                 side: connect_side,
                 role: ForwardPortSideRole::Connect,
-                generation: 1,
                 health: ForwardPortSideHealth::Ready,
                 last_error: None,
             },

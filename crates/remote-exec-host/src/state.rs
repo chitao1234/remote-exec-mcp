@@ -54,8 +54,6 @@ pub struct HostRuntimeState {
     pub(crate) shutdown: CancellationToken,
     pub(crate) sessions: crate::exec::store::SessionStore,
     pub(crate) replay_root: crate::exec::replay_root::ReplayRoot,
-    pub(crate) port_forward_sessions: crate::port_forward::TunnelSessionStore,
-    pub(crate) port_forward_limiter: Arc<crate::port_forward::PortForwardLimiter>,
     pub(crate) background_tasks: BackgroundTasks,
     transcript_store: std::sync::Arc<OnceCell<crate::exec::transcript_store::TranscriptStore>>,
     transcript_config:
@@ -168,7 +166,6 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
     let windows_pty_backend_override =
         crate::exec::session::windows_pty_backend_override_for_mode(config.pty)?;
 
-    let port_forward_limits = config.port_forward_limits;
     let max_open_sessions = config.max_open_sessions;
     let daemon_instance_id = crate::ids::new_instance_id();
     let replay_root = crate::exec::replay_root::ReplayRoot::new(
@@ -188,10 +185,6 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
         shutdown: CancellationToken::new(),
         sessions: crate::exec::store::SessionStore::new(max_open_sessions),
         replay_root,
-        port_forward_sessions: crate::port_forward::TunnelSessionStore::default(),
-        port_forward_limiter: Arc::new(crate::port_forward::PortForwardLimiter::new(
-            port_forward_limits,
-        )),
         background_tasks: BackgroundTasks::default(),
         transcript_store: std::sync::Arc::new(OnceCell::new()),
         transcript_config: std::sync::Arc::new(std::sync::Mutex::new(None)),

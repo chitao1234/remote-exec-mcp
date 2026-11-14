@@ -241,14 +241,6 @@ impl DaemonClient {
             .await
     }
 
-    /// Legacy HTTP port tunnels are not supported. Forwarding uses yamux
-    /// `ForwardDial` streams instead.
-    pub async fn port_tunnel(&self) -> Result<remote_exec_mux::BoxedIo, DaemonClientError> {
-        Err(DaemonClientError::Transport(anyhow::anyhow!(
-            "legacy HTTP port tunnel is no longer supported"
-        )))
-    }
-
     fn exec_rpc_timeout(&self, yield_time_ms: Option<u64>) -> Duration {
         let Some(yield_time_ms) = yield_time_ms else {
             return self.request_timeout;

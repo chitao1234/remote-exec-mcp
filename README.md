@@ -128,9 +128,9 @@ Important invariants:
   lifecycle.
 - Direct targets and daemon-initiated reverse targets preserve the same public
   MCP behavior and broker-owned ID namespaces.
-- `remote_forward_ports` v4 uses `X-Remote-Exec-Port-Tunnel-Version: 4`. Frame numbers
-  20 and 21 are reserved as `ForwardRecovering` and `ForwardRecovered`; public
-  recovery state is reported through broker-owned `forward_ports list` fields.
+- `remote_forward_ports` uses yamux `ForwardRegister`/`ForwardDial`/
+  `ForwardRemove` streams; the legacy v4 HTTP tunnel is gone. Public recovery
+  state is reported through broker-owned `forward_ports list` fields.
 
 Live exec sessions and live port forwards are in-memory runtime state. Broker
 restart reloads durable public `session_id` mappings from `state_dir`; forward
