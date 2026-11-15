@@ -322,3 +322,56 @@ async fn slow_batch_member_cannot_expire_an_earlier_prepared_forward() {
     })).await;
     tokio::net::TcpListener::bind(first_endpoint).await.unwrap();
 }
+
+#[tokio::test]
+async fn udp_stream_and_datagram_survive_waiting_for_a_slow_batch_commit() {
+    use std::time::Duration;
+    use support::test_helpers::DEFAULT_TEST_TARGET;
+
+    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+    )
+    .await;
+    let barrier = fixture.forward_stub().pause_register_after(1).await;
+    let first_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first_endpoint = first_socket.local_addr().unwrap();
+    drop(first_socket);
+    let pending = fixture.cancellable_tool_call("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[
+            {"listen_endpoint":first_endpoint.to_string(), "connect_endpoint":"127.0.0.1:9", "protocol":"udp"},
+            {"listen_endpoint":"127.0.0.1:0", "connect_endpoint":"127.0.0.1:9", "protocol":"udp"},
+        ],
+    })).await;
+    tokio::time::timeout(Duration::from_secs(2), barrier.entered())
+        .await
+        .unwrap();
+    let caller = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    caller
+        .send_to(b"before-commit", first_endpoint)
+        .await
+        .unwrap();
+    // Hold the batch after the first UDP listener has opened its sole mux
+    // stream. Neither that stream nor its queued datagram may be discarded.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    barrier.release();
+    let response = tokio::time::timeout(Duration::from_secs(2), pending.await_response())
+        .await
+        .unwrap()
+        .unwrap();
+    let rmcp::model::ServerResult::CallToolResult(response) = response else {
+        panic!("expected tool result");
+    };
+    let response = support::fixture::ToolResult::from_call_tool_result(response);
+    assert!(!response.is_error, "{}", response.text_output);
+    let mut bytes = [0u8; 32];
+    let (received, _) = tokio::time::timeout(Duration::from_secs(2), caller.recv_from(&mut bytes))
+        .await
+        .expect("initial UDP stream/datagram was lost before commit")
+        .unwrap();
+    assert_eq!(&bytes[..received], b"before-commit");
+    fixture.call_tool("forward_ports", serde_json::json!({
+        "action":"close", "forward_ids":response.structured_content["forwards"].as_array().unwrap()
+            .iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
+    })).await;
+}

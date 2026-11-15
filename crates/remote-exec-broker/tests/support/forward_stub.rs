@@ -148,6 +148,13 @@ impl ForwardStub {
                 )
                 .await?;
             }
+            MessageKind::ForwardDial => {
+                // Act as an echo destination after the already-consumed
+                // dial preface. This preserves UDP frames and TCP bytes
+                // without inventing another forwarding protocol decoder.
+                let (mut reader, mut writer) = tokio::io::split(stream);
+                tokio::io::copy(&mut reader, &mut writer).await?;
+            }
             _ => unreachable!("forward stub received unrelated message"),
         }
         Ok(())

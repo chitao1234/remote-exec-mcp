@@ -121,7 +121,7 @@ pub(super) async fn open_mux_forward(
                 let committed = loop {
                     tokio::select! {
                         committed = owner_store.wait_committed(forward_id.as_str(), &cancel) => break committed,
-                        _ = inbound.recv() => {},
+                        _ = inbound.recv(), if protocol == PublicForwardPortProtocol::Tcp => {},
                     }
                 };
                 if committed {
@@ -225,10 +225,24 @@ async fn run_mux_forward(
         }
     }
     loop {
-        let Some(listen_link) = wait_for_link(&listen_side, &cancel, &mut inbound).await else {
+        let Some(listen_link) = wait_for_link(
+            &listen_side,
+            &cancel,
+            &mut inbound,
+            registration.public_protocol,
+        )
+        .await
+        else {
             break;
         };
-        let Some(connect_link) = wait_for_link(&connect_side, &cancel, &mut inbound).await else {
+        let Some(connect_link) = wait_for_link(
+            &connect_side,
+            &cancel,
+            &mut inbound,
+            registration.public_protocol,
+        )
+        .await
+        else {
             break;
         };
 
@@ -417,6 +431,7 @@ async fn wait_for_link(
     side: &SideHandle,
     cancel: &CancellationToken,
     inbound: &mut mpsc::Receiver<crate::daemon_link::InboundForward>,
+    protocol: PublicForwardPortProtocol,
 ) -> Option<Arc<crate::daemon_link::DaemonLink>> {
     loop {
         if side.instance_changed().await {
@@ -427,9 +442,10 @@ async fn wait_for_link(
         }
         tokio::select! {
             _ = cancel.cancelled() => return None,
-            _ = inbound.recv() => {
-                // Drop accepts that arrive while this forward is waiting for
-                // its missing link instead of blocking the shared dispatcher.
+            _ = inbound.recv(), if protocol == PublicForwardPortProtocol::Tcp => {
+                // TCP accepts can be rejected while the connector is absent.
+                // UDP has one long-lived stream: keep it in the bounded queue
+                // until the connector returns instead of losing the sole flow.
             }
             _ = tokio::time::sleep(RECONNECT_POLL) => {}
         }

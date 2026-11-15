@@ -452,7 +452,7 @@ async fn handle_stub_stream(
     let (kind, body) = remote_exec_mux::read_frame(stream).await?;
     if matches!(
         kind,
-        MessageKind::ForwardRegister | MessageKind::ForwardRemove
+        MessageKind::ForwardRegister | MessageKind::ForwardRemove | MessageKind::ForwardDial
     ) {
         return state.forward.handle(stream, kind, &body).await;
     }

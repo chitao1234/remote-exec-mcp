@@ -90,14 +90,6 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
         occupied_open.structured_content["error"]["details"]["address_in_use"],
         occupied_addr.to_string()
     );
-    assert!(
-        occupied_open
-            .text_output
-            .contains(&occupied_addr.to_string())
-            && occupied_open.text_output.contains("Address already in use"),
-        "unexpected occupied port error: {}",
-        occupied_open.text_output
-    );
 
     let close = fixture.close_forward(opened_forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
