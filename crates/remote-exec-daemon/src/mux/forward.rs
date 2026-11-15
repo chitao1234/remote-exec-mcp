@@ -275,6 +275,9 @@ impl ForwardManager {
         let mut prepare = Some(prepare);
         loop {
             let mut entries = self.registry.entries.lock().await;
+            if self.shutdown.is_cancelled() {
+                return Err(cancelled_registration());
+            }
             if let Some(entry) = entries.get(&key).cloned() {
                 if entry.role != registration.role
                     || entry.protocol != registration.protocol
@@ -1350,5 +1353,52 @@ mod lifecycle_tests {
             .await
             .unwrap();
         manager.remove("next").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_manager_cannot_reattach_a_replacement_connections_forward() {
+        let old = manager(1);
+        old.register(registration("retained", ForwardRole::Connect))
+            .await
+            .unwrap();
+        old.shutdown.cancel();
+        old.release_all().await;
+        let replacement = Arc::new(ForwardManager::new(
+            old.handle.clone(),
+            CancellationToken::new(),
+            "replacement-connection".to_string(),
+            old.broker_id.clone(),
+            old.ownership.clone(),
+            old.registry.clone(),
+            ForwardRuntimeLimits {
+                connect_timeout: Duration::from_secs(1),
+                max_active_tcp_streams: 8,
+                max_udp_peers: 8,
+            },
+        ));
+        replacement
+            .register(registration("retained", ForwardRole::Connect))
+            .await
+            .unwrap();
+        assert!(
+            old.register(registration("retained", ForwardRole::Connect))
+                .await
+                .is_err()
+        );
+        assert!(
+            old.register(registration("late-new", ForwardRole::Connect))
+                .await
+                .is_err()
+        );
+        let entry = record(&replacement, "retained", ForwardRole::Connect).await;
+        {
+            let state = entry.state();
+            let ForwardState::Open(open) = &*state else {
+                panic!("replacement registration must stay open");
+            };
+            assert_eq!(open.connection_id, "replacement-connection");
+            assert!(!open.cancel.is_cancelled());
+        }
+        replacement.remove("retained").await;
     }
 }

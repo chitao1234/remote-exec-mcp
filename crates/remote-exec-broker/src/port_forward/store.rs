@@ -337,14 +337,13 @@ impl PortForwardStore {
             .get(forward_id)
             .is_some_and(|current| Arc::ptr_eq(current, lifecycle))
         {
-            let closing = state.public_entries.get(forward_id).is_some_and(|entry| {
-                matches!(
-                    entry.phase,
-                    ForwardPortPhase::Opening | ForwardPortPhase::Closing
-                )
-            });
-            if result.is_ok() && closing {
-                state.public_entries.remove(forward_id);
+            if result.is_ok() {
+                if let Some(entry) = state.public_entries.remove(forward_id) {
+                    if is_reconnecting_entry(&entry) {
+                        state.accounting.reconnecting_count =
+                            state.accounting.reconnecting_count.saturating_sub(1);
+                    }
+                }
                 state.lifecycle_entries.remove(forward_id);
             } else if let Err(error) = &result {
                 if let Some(entry) = state.public_entries.get_mut(forward_id) {
@@ -440,13 +439,11 @@ impl PortForwardStore {
         &self,
         candidates: Vec<PortForwardCloseCandidate>,
     ) -> anyhow::Result<Vec<ForwardPortEntry>> {
+        let deadline = tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT;
         let mut pending = stream::iter(candidates.into_iter().enumerate().map(
             |(index, candidate)| async move {
-                let result = tokio::time::timeout(
-                    FORWARD_TASK_STOP_TIMEOUT,
-                    wait_lifecycle(&candidate.lifecycle),
-                )
-                .await;
+                let result =
+                    tokio::time::timeout_at(deadline, wait_lifecycle(&candidate.lifecycle)).await;
                 let result = match result {
                     Ok(result) => result,
                     Err(_) => Err(DomainError::new(
@@ -1467,6 +1464,78 @@ mod tests {
             ForwardPortPhase::Opening
         );
         store.abandon_open(ids[0].as_str());
+        for completion in completions {
+            wait_lifecycle(&completion).await.unwrap();
+        }
+        assert!(store.list(&filter_all()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_owner_cannot_leave_a_live_reconnecting_record() {
+        let store = PortForwardStore::default();
+        let record = test_record("fwd_owner_ended");
+        let completion = record.lifecycle.clone();
+        let (release_tx, release_rx) = oneshot::channel();
+        record.spawn_task(store.clone(), async move {
+            let _ = release_rx.await;
+            Ok(())
+        });
+        store.insert(record).await;
+        store
+            .mark_reconnecting(
+                "fwd_owner_ended",
+                ForwardPortSideRole::Connect,
+                "daemon instance replaced".to_string(),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.counts_for_test().await, (1, 1, 0, 1));
+        release_tx.send(()).unwrap();
+        wait_lifecycle(&completion).await.unwrap();
+        assert_eq!(store.counts_for_test().await, (0, 0, 0, 0));
+        assert!(store.list(&filter_all()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_close_batch_uses_one_wait_budget_and_keeps_cleanup_owners() {
+        let store = PortForwardStore::default();
+        let release = CancellationToken::new();
+        let mut ids = Vec::new();
+        let mut completions = Vec::new();
+        for index in 0..17 {
+            let id = ForwardId::new(format!("fwd_close_budget_{index}"));
+            let record = test_record(id.as_str());
+            let cancel = record.lifecycle.cancel.clone();
+            completions.push(record.lifecycle.clone());
+            let release = release.clone();
+            record.spawn_task(store.clone(), async move {
+                cancel.cancelled().await;
+                release.cancelled().await;
+                Ok(())
+            });
+            store.insert(record).await;
+            ids.push(id);
+        }
+        let result = tokio::time::timeout(
+            FORWARD_TASK_STOP_TIMEOUT + Duration::from_secs(1),
+            store.close(&ids),
+        )
+        .await
+        .expect("the second waiting group must not start a fresh close budget");
+        let error = result.unwrap_err();
+        assert!(
+            error.downcast_ref::<DomainError>().is_some_and(
+                |error| error.code.as_str() == RpcErrorCode::RequestTimeout.wire_value()
+            )
+        );
+        assert_eq!(store.list(&filter_all()).await.len(), 17);
+        assert!(
+            completions
+                .iter()
+                .all(|lifecycle| lifecycle.cancel.is_cancelled())
+        );
+        release.cancel();
         for completion in completions {
             wait_lifecycle(&completion).await.unwrap();
         }
