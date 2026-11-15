@@ -162,7 +162,7 @@ impl BrokerState {
         if !self.sessions.needs_retirement_recovery() {
             return;
         }
-        let state = self.clone();
+        let state = self.exec_worker_state();
         self.exec_work
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -187,6 +187,14 @@ impl BrokerState {
                     pending = retry;
                 }
             });
+    }
+
+    /// A task is owned by the caller's work group; its working state must not
+    /// own that same group, otherwise a pending recovery keeps itself alive.
+    fn exec_worker_state(&self) -> Self {
+        let mut state = self.clone();
+        state.exec_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
+        state
     }
 
     pub(crate) fn configured_target_count(&self) -> usize {
@@ -519,7 +527,11 @@ impl BrokerState {
         let (send, result) = tokio::sync::oneshot::channel();
         {
             let mut tasks = self.exec_work.lock().unwrap_or_else(|p| p.into_inner());
-            while tasks.try_join_next().is_some() {}
+            while let Some(result) = tasks.try_join_next() {
+                if let Err(error) = result {
+                    tracing::error!(%error, "exec setup owner stopped unexpectedly");
+                }
+            }
             tasks.spawn(async move {
                 let _ = send.send(work.await);
             });
@@ -535,7 +547,7 @@ impl BrokerState {
         request: ExecStartRequest,
         startup_cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<StartedExecStream> {
-        let state = self.clone();
+        let state = self.exec_worker_state();
         self.run_exec_work(async move {
             state
                 .start_exec_command_owned(target, request, startup_cancel)
@@ -1014,6 +1026,47 @@ mod recovery_tests {
     use crate::config::BrokerConfig;
     use crate::exec_transcripts::ExecViewStatus;
     use crate::session_store::TranscriptEndpoint;
+
+    #[tokio::test]
+    async fn dropping_state_cancels_unavailable_retirement_recovery_without_a_reference_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id": "a30fbd32-9e0a-48ab-a42a-90cdf032596e",
+            "state_dir": dir.path().join("state"),
+            "exec_output": { "dir": dir.path().join("transcripts") },
+        }))
+        .unwrap();
+        let config = config.into_validated().unwrap();
+        let state = crate::build_state(config.clone()).await.unwrap();
+        let record = state
+            .sessions
+            .insert_new(
+                "missing".to_string(),
+                "missing-daemon".to_string(),
+                "missing-session".to_string(),
+                "old-instance".to_string(),
+                "sleep 30".to_string(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        state
+            .sessions
+            .set_evicting(&record.session_id, true)
+            .await
+            .unwrap();
+        drop(state);
+        let state = crate::build_state(config).await.unwrap();
+        let released = std::sync::Arc::downgrade(&state._state_lock);
+        drop(state);
+        for _ in 0..100 {
+            if released.upgrade().is_none() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("retirement recovery retained the broker state after its owner was dropped");
+    }
 
     #[tokio::test]
     async fn restart_preserves_unfetched_terminal_output_without_a_daemon() {
