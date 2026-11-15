@@ -496,6 +496,10 @@ public:
         int status = 0;
         (void)wait_posix_child_exit_event(pid_, &status);
         BasicLockGuard lock(exit_status_mutex_);
+        // Consume the reaper's status while holding the same lock used by PTY
+        // readers to publish their cached status. Until then it must remain
+        // available to a reader racing this waiter.
+        (void)wait_posix_child_exit(pid_, &status);
         if (!reaped_) {
             record_exit_status(status, &exit_code_, &signal_);
             reaped_ = true;

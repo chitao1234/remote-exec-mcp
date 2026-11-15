@@ -244,7 +244,9 @@ bool wait_posix_child_exit(pid_t pid, int* status) {
 bool wait_posix_child_exit_event(pid_t pid, int* status) {
     BasicLockGuard lock(g_mutex);
     while (true) {
-        if (take_reaped_locked(pid, status)) {
+        const std::map<pid_t, int>::const_iterator reaped = g_reaped.find(pid);
+        if (reaped != g_reaped.end()) {
+            *status = reaped->second;
             return true;
         }
         if (g_registered.find(pid) == g_registered.end()) {
