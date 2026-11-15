@@ -2,6 +2,7 @@ use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxState, RpcOperation, read_hello, read_request, read_response_json,
     start_client, start_server, write_hello, write_request, write_response, write_welcome,
 };
+use remote_exec_proto::generated::contract::PROTOCOL_VERSION;
 use remote_exec_proto::wire_contract::{Hello, Welcome};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +36,33 @@ async fn streams_open_in_both_directions() {
 }
 
 #[tokio::test]
+async fn inbound_stream_capacity_rejects_only_the_excess_stream() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut limited = Config::default();
+    limited.set_max_num_streams(1);
+    let (client, _client_inbound, _) = start_client(boxed(client_io), Config::default());
+    let (server, mut inbound, _) = start_server(boxed(server_io), limited);
+    let mut first = client.open_stream().await.unwrap();
+    first.write_all(b"a").await.unwrap();
+    let mut accepted = inbound.recv().await.unwrap();
+    accepted.read_exact(&mut [0]).await.unwrap();
+    let mut excess = client.open_stream().await.unwrap();
+    excess.write_all(b"b").await.unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut [0]))
+        .await
+        .expect("excess incoming stream must be rejected");
+    assert!(matches!(rejected, Err(_) | Ok(0)));
+    client.ping(Duration::from_secs(1)).await.unwrap();
+    server.ping(Duration::from_secs(1)).await.unwrap();
+    first.write_all(b"alive").await.unwrap();
+    let mut bytes = [0; 5];
+    accepted.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"alive");
+    assert!(!client.is_closed());
+    assert!(!server.is_closed());
+}
+
+#[tokio::test]
 async fn handshake_and_rpc_round_trip() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client, _client_inbound, _) = start_client(boxed(client_io), Config::default());
@@ -44,7 +72,7 @@ async fn handshake_and_rpc_round_trip() {
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: 3,
+            protocol_version: PROTOCOL_VERSION,
             broker_id: "broker-a".to_string(),
             capabilities: vec!["rpc".to_string()],
         },
@@ -57,7 +85,7 @@ async fn handshake_and_rpc_round_trip() {
     write_welcome(
         &mut server_control,
         &Welcome {
-            protocol_version: 3,
+            protocol_version: PROTOCOL_VERSION,
             daemon_id: "daemon-a".to_string(),
             instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
             connection_id: "conn-a".to_string(),

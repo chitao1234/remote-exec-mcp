@@ -189,6 +189,17 @@ impl Stream {
         matches!(self.shared().state(), State::Closed)
     }
 
+    /// Observe reset/complete closure while a request is doing asynchronous
+    /// preparation. This does not consume bytes or treat a peer FIN as reset.
+    pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut shared = self.shared();
+        if matches!(shared.state(), State::Closed) {
+            return Poll::Ready(());
+        }
+        shared.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     /// Whether we are still waiting for the remote to acknowledge this stream.
     pub fn is_pending_ack(&self) -> bool {
         self.shared().is_pending_ack()

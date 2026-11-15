@@ -357,6 +357,8 @@ pub(crate) enum Action {
     New(Stream),
     /// A ping should be answered.
     Ping(Frame<Ping>),
+    /// Refuse only a newly opened stream at the local admission limit.
+    Reject(Frame<()>),
     /// The connection should be terminated.
     Terminate(Frame<GoAway>),
 }
@@ -504,6 +506,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                             Action::Ping(f) => {
                                 log::trace!("{}/{}: pong", self.id, f.header().stream_id());
                                 self.pending_read_frame.replace(f.into());
+                            }
+                            Action::Reject(f) => {
+                                self.pending_read_frame.replace(f);
                             }
                             Action::Terminate(f) => {
                                 log::trace!("{}: sending term", self.id);
@@ -659,8 +664,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 return Action::Terminate(Frame::protocol_error());
             }
             if self.streams.len() == self.config.max_num_streams {
-                log::error!("{}: maximum number of streams reached", self.id);
-                return Action::Terminate(Frame::internal_error());
+                let mut header = Header::data(stream_id, 0);
+                header.rst();
+                return Action::Reject(Frame::new(header).into());
             }
             if frame.body().len() > DEFAULT_CREDIT as usize {
                 log::error!(
@@ -762,8 +768,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 return Action::Terminate(Frame::protocol_error());
             }
             if self.streams.len() == self.config.max_num_streams {
-                log::error!("{}: maximum number of streams reached", self.id);
-                return Action::Terminate(Frame::protocol_error());
+                let mut header = Header::data(stream_id, 0);
+                header.rst();
+                return Action::Reject(Frame::new(header).into());
             }
 
             let Some(credit) = frame.header().credit().checked_add(DEFAULT_CREDIT) else {

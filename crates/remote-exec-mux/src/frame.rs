@@ -253,6 +253,11 @@ impl<S> Framed<S> {
             send: SendState::default(),
         }
     }
+
+    /// Inspect transport lifecycle without consuming or replacing frame state.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 impl<R> FramedRead<R> {
     pub fn new(inner: R) -> Self {
