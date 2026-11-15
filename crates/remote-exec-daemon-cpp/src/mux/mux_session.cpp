@@ -351,7 +351,23 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
         handshake_stream_id_ = stream_id;
         return;
     }
+    if (!hello_complete_) {
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
+        return;
+    }
     streams_[stream_id] = StreamState();
+    if (options_.loop != nullptr) {
+        const std::weak_ptr<MuxSession> weak = shared_from_this();
+        rpc_timers_[stream_id] =
+            options_.loop->add_timer(platform::monotonic_ms() + 10000U, [weak, stream_id]() {
+                const std::shared_ptr<MuxSession> self = weak.lock();
+                if (self) {
+                    self->on_preface_timeout(stream_id);
+                }
+            });
+    }
 }
 
 void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data) {
@@ -373,6 +389,12 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         }
         handshake_input_.insert(handshake_input_.end(), data.begin(), data.end());
         process_handshake_stream();
+        return;
+    }
+    if (!hello_complete_) {
+        if (options_.reset) {
+            options_.reset(stream_id);
+        }
         return;
     }
 
@@ -405,7 +427,9 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
 
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
     if (it == streams_.end()) {
-        it = streams_.insert(std::make_pair(stream_id, StreamState())).first;
+        // A reset can leave already-decoded data events in the current yamux
+        // batch. Only on_stream_opened may create the request owner.
+        return;
     }
     StreamState& stream = it->second;
     if (stream.handled && !stream.startup) {
@@ -413,6 +437,7 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
     }
     if (stream.input.size() > MAX_STREAM_INPUT_BYTES
         || data.size() > MAX_STREAM_INPUT_BYTES - stream.input.size()) {
+        cancel_rpc_timer(stream_id);
         send_error(
             stream_id,
             remote_exec::contract::ErrorKind::InvalidInput,
@@ -516,6 +541,7 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
     // still sent on the same stream.
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
     if (it != streams_.end() && !it->second.handled) {
+        cancel_rpc_timer(stream_id);
         send_error(
             stream_id,
             remote_exec::contract::ErrorKind::InvalidInput,
@@ -839,6 +865,7 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
         return;
     }
+    cancel_rpc_timer(stream_id);
     if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
         send_error(
             stream_id,
@@ -1111,6 +1138,18 @@ void MuxSession::dispatch_typed_rpc(
             true
         );
         streams_.erase(stream_id);
+    }
+}
+
+void MuxSession::on_preface_timeout(std::uint32_t stream_id) {
+    rpc_timers_.erase(stream_id);
+    const auto it = streams_.find(stream_id);
+    if (closed_ || it == streams_.end() || it->second.handled) {
+        return;
+    }
+    streams_.erase(it);
+    if (options_.reset) {
+        options_.reset(stream_id);
     }
 }
 

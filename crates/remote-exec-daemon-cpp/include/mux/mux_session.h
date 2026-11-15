@@ -98,6 +98,7 @@ private:
         const Json& parsed
     );
     void on_rpc_timeout(std::uint32_t stream_id);
+    void on_preface_timeout(std::uint32_t stream_id);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
     bool is_raw_stream(std::uint32_t stream_id) const;

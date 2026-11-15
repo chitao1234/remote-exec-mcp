@@ -318,28 +318,44 @@ void test_handshake_control_and_target_info() {
 
     const std::vector<std::uint8_t> hello =
         request_frame(MessageKind::Hello, hello_body("test-broker"));
-    TEST_ASSERT(client.write_stream(control, hello.data(), hello.size()));
+    TEST_ASSERT(client.write_stream(control, hello.data(), 1U));
     pump(client, client_fd);
 
-    Event welcome_event;
+    const std::vector<std::uint8_t> target_request =
+        request_frame(MessageKind::TargetInfoRequest, "null");
+    std::uint32_t premature = 0U;
+    TEST_ASSERT(client.open_stream(&premature));
+    TEST_ASSERT(client.write_stream(premature, target_request.data(), target_request.size()));
+    TEST_ASSERT(client.finish_stream(premature));
+    pump(client, client_fd);
+    Event premature_reset;
     TEST_ASSERT(
-        wait_event(client, client_fd, EventType::StreamData, control, 3000UL, &welcome_event)
+        wait_event(client, client_fd, EventType::StreamReset, premature, 3000UL, &premature_reset)
     );
-    TEST_ASSERT(client.consume_stream(control, welcome_event.data.size()));
+    for (const auto& event : pending_events) {
+        TEST_ASSERT(event.stream_id != premature || event.type != EventType::StreamData);
+    }
+
+    // Reject an early SYN even if its request data follows the complete Hello
+    // in the same network batch. A later legitimate request and both FINs may
+    // also be coalesced without closing the connection or dropping responses.
+    std::uint32_t rejected = 0U;
+    TEST_ASSERT(client.open_stream(&rejected));
+    TEST_ASSERT(client.write_stream(control, hello.data() + 1U, hello.size() - 1U));
+    TEST_ASSERT(client.finish_stream(control));
+    TEST_ASSERT(client.write_stream(rejected, target_request.data(), target_request.size()));
+    TEST_ASSERT(client.finish_stream(rejected));
+    std::uint32_t target_stream = 0U;
+    TEST_ASSERT(client.open_stream(&target_stream));
+    TEST_ASSERT(client.write_stream(target_stream, target_request.data(), target_request.size()));
+    TEST_ASSERT(client.finish_stream(target_stream));
+    pump(client, client_fd);
 
     MessageKind welcome_kind = MessageKind::Error;
     std::vector<std::uint8_t> welcome_body;
     std::size_t consumed = 0U;
-    TEST_ASSERT(
-        remote_exec::mux::decode_envelope(
-            welcome_event.data,
-            &welcome_kind,
-            &welcome_body,
-            &consumed
-        )
-    );
+    TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
-    TEST_ASSERT(consumed == welcome_event.data.size());
 
     Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
     TEST_ASSERT(!welcome.is_discarded());
@@ -348,29 +364,17 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(welcome.value("instance_id", std::string()).size() == 32U);
     TEST_ASSERT(welcome.value("connection_id", std::string()).size() > 0U);
 
-    TEST_ASSERT(client.finish_stream(control));
-    pump(client, client_fd);
-    native_ping(client, client_fd, 7U);
-
-    std::uint32_t target_stream = 0U;
-    TEST_ASSERT(client.open_stream(&target_stream));
-    pump(client, client_fd);
-    const std::vector<std::uint8_t> target_request =
-        request_frame(MessageKind::TargetInfoRequest, "null");
-    TEST_ASSERT(client.write_stream(target_stream, target_request.data(), target_request.size()));
-    pump(client, client_fd);
-
-    Event target_event;
     TEST_ASSERT(
-        wait_event(client, client_fd, EventType::StreamData, target_stream, 3000UL, &target_event)
+        wait_event(client, client_fd, EventType::StreamReset, rejected, 3000UL, &premature_reset)
     );
-    TEST_ASSERT(client.consume_stream(target_stream, target_event.data.size()));
+    for (const auto& event : pending_events) {
+        TEST_ASSERT(event.stream_id != rejected || event.type != EventType::StreamData);
+    }
+    native_ping(client, client_fd, 7U);
 
     MessageKind target_kind = MessageKind::Error;
     std::vector<std::uint8_t> target_body;
-    TEST_ASSERT(
-        remote_exec::mux::decode_envelope(target_event.data, &target_kind, &target_body, &consumed)
-    );
+    TEST_ASSERT(read_one(client, client_fd, target_stream, &target_kind, &target_body));
     TEST_ASSERT(target_kind == MessageKind::TargetInfoResponse);
     Json target = Json::parse(bytes_string(target_body), nullptr, false);
     TEST_ASSERT(!target.is_discarded());
@@ -507,7 +511,29 @@ void test_handshake_control_and_target_info() {
     Event reset;
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, invalid_udp, 3000U, &reset));
     TEST_ASSERT(wait_socket_readable(udp_socket, 20U) == 0);
+    // Unclassified streams have a finite first-frame wait, including a SYN
+    // with no data. An established forwarding stream remains usable after
+    // that deadline; native Ping and other requests stay independent.
+    std::uint32_t empty_preface = 0U;
+    std::uint32_t partial_preface = 0U;
+    TEST_ASSERT(client.open_stream(&empty_preface));
+    TEST_ASSERT(client.open_stream(&partial_preface));
+    TEST_ASSERT(client.write_stream(partial_preface, target_request.data(), 1U));
+    pump(client, client_fd);
     const std::uint32_t valid_udp = dial_udp();
+    native_ping(client, client_fd, 8U);
+    std::uint32_t independent = 0U;
+    TEST_ASSERT(client.open_stream(&independent));
+    send_json(client, client_fd, independent, MessageKind::TargetInfoRequest, "null");
+    TEST_ASSERT(read_one(client, client_fd, independent, &target_kind, &target_body));
+    TEST_ASSERT(target_kind == MessageKind::TargetInfoResponse);
+    TEST_ASSERT(
+        wait_event(client, client_fd, EventType::StreamReset, empty_preface, 11000UL, &reset)
+    );
+    TEST_ASSERT(
+        wait_event(client, client_fd, EventType::StreamReset, partial_preface, 3000UL, &reset)
+    );
+    native_ping(client, client_fd, 9U);
     send_json(
         client,
         client_fd,
