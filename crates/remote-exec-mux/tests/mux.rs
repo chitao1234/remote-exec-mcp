@@ -3,6 +3,7 @@ use remote_exec_mux::{
     start_client, start_server, write_hello, write_request, write_response, write_welcome,
 };
 use remote_exec_proto::wire_contract::{Hello, Welcome};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use yamux::Config;
 
@@ -147,6 +148,8 @@ async fn full_inbound_queue_rejects_streams_without_stalling_io_or_close() {
     .expect("excess stream must be rejected even with an undrained inbound queue");
     assert!(matches!(rejected, Err(_) | Ok(0)));
     assert!(!client.is_closed());
+    client.ping(Duration::from_secs(2)).await.unwrap();
+    server.ping(Duration::from_secs(2)).await.unwrap();
 
     control.write_all(b"alive").await.unwrap();
     let mut message = [0; 5];
@@ -172,4 +175,169 @@ async fn full_inbound_queue_rejects_streams_without_stalling_io_or_close() {
     .expect("close must finish without draining inbound")
     .unwrap();
     assert!(client.open_stream().await.is_err());
+}
+
+async fn read_native_control(peer: &mut tokio::io::DuplexStream, flags: u16) -> u32 {
+    let mut header = [0; 12];
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut header))
+        .await
+        .expect("native ping must be sent without an application stream")
+        .unwrap();
+    assert_eq!(&header[..2], &[0, 2]);
+    assert_eq!(u16::from_be_bytes(header[2..4].try_into().unwrap()), flags);
+    assert_eq!(&header[4..8], &[0, 0, 0, 0]);
+    u32::from_be_bytes(header[8..].try_into().unwrap())
+}
+
+async fn write_native_control(peer: &mut tokio::io::DuplexStream, flags: u16, id: u32) {
+    let mut frame = vec![0, 2];
+    frame.extend_from_slice(&flags.to_be_bytes());
+    frame.extend_from_slice(&0u32.to_be_bytes());
+    frame.extend_from_slice(&id.to_be_bytes());
+    peer.write_all(&frame).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_ping_on_idle_connection_supersedes_automatic_rtt_probe() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (client, _inbound, _) = start_client(boxed(client_io), Config::default());
+    // The internal RTT sample is left unanswered, and the socket becomes idle.
+    let automatic = read_native_control(&mut peer, 1).await;
+    let probing = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_secs(2)).await }
+    });
+    let explicit = read_native_control(&mut peer, 1).await;
+    assert_ne!(automatic, explicit);
+    write_native_control(&mut peer, 2, automatic).await;
+    write_native_control(&mut peer, 2, explicit).await;
+    probing.await.unwrap().unwrap();
+    assert!(!client.is_closed());
+}
+
+#[tokio::test]
+async fn native_ping_timeout_does_not_lend_its_late_pong_to_the_next_probe() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (client, _inbound, _) = start_client(boxed(client_io), Config::default());
+    let automatic = read_native_control(&mut peer, 1).await;
+    write_native_control(&mut peer, 2, automatic).await;
+    let timed = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_millis(250)).await }
+    });
+    let expired = read_native_control(&mut peer, 1).await;
+    let error = timed.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::MuxError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+    );
+    assert!(!client.is_closed());
+
+    let current = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_secs(2)).await }
+    });
+    let current_id = read_native_control(&mut peer, 1).await;
+    assert_ne!(expired, current_id);
+    write_native_control(&mut peer, 2, expired).await;
+    // Its reply proves that the older Pong was consumed before this assertion.
+    write_native_control(&mut peer, 1, u32::MAX).await;
+    assert_eq!(read_native_control(&mut peer, 2).await, u32::MAX);
+    assert!(!current.is_finished());
+    write_native_control(&mut peer, 2, current_id).await;
+    current.await.unwrap().unwrap();
+    assert!(!client.is_closed());
+}
+
+#[tokio::test]
+async fn cancelled_native_ping_releases_its_wait_without_waiting_for_deadline() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (client, _inbound, _) = start_client(boxed(client_io), Config::default());
+    let automatic = read_native_control(&mut peer, 1).await;
+    write_native_control(&mut peer, 2, automatic).await;
+    let abandoned = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_secs(60)).await }
+    });
+    let abandoned_id = read_native_control(&mut peer, 1).await;
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+
+    let current = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_secs(2)).await }
+    });
+    let current_id = read_native_control(&mut peer, 1).await;
+    assert_ne!(abandoned_id, current_id);
+    write_native_control(&mut peer, 2, abandoned_id).await;
+    write_native_control(&mut peer, 2, current_id).await;
+    current.await.unwrap().unwrap();
+    assert!(!client.is_closed());
+}
+
+#[tokio::test]
+async fn native_ping_deadline_includes_a_blocked_transport_write() {
+    let (client_io, _unread_peer) = tokio::io::duplex(1);
+    let (client, _inbound, _) = start_client(boxed(client_io), Config::default());
+    let error = client.ping(Duration::from_millis(250)).await.unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::MuxError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+    );
+    assert!(!client.is_closed());
+    client.close();
+}
+
+#[tokio::test]
+async fn close_completes_a_pending_native_ping() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (client, _inbound, mut state) = start_client(boxed(client_io), Config::default());
+    let automatic = read_native_control(&mut peer, 1).await;
+    write_native_control(&mut peer, 2, automatic).await;
+    let probing = tokio::spawn({
+        let client = client.clone();
+        async move { client.ping(Duration::from_secs(60)).await }
+    });
+    let _explicit = read_native_control(&mut peer, 1).await;
+    client.close();
+    let result = tokio::time::timeout(Duration::from_secs(2), probing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(remote_exec_mux::MuxError::Closed)));
+    state
+        .wait_for(|state| matches!(state, MuxState::Closed(_)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_outbound_open_does_not_gate_native_ping() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (client, _inbound, _) = start_client(boxed(client_io), Config::default());
+    let automatic = read_native_control(&mut peer, 1).await;
+    write_native_control(&mut peer, 2, automatic).await;
+    // Yamux pauses new opens once its unacknowledged-stream backlog is full.
+    // These unused streams need no peer ACK until their first write.
+    let mut streams = Vec::new();
+    for _ in 0..256 {
+        streams.push(client.open_stream().await.unwrap());
+    }
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.open_stream().await }
+    });
+    tokio::task::yield_now().await;
+    for _ in 0..2 {
+        let probing = tokio::spawn({
+            let client = client.clone();
+            async move { client.ping(Duration::from_secs(2)).await }
+        });
+        let id = read_native_control(&mut peer, 1).await;
+        write_native_control(&mut peer, 2, id).await;
+        probing.await.unwrap().unwrap();
+        assert!(!opening.is_finished());
+    }
+    opening.abort();
+    assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
+    client.close();
+    drop(streams);
 }

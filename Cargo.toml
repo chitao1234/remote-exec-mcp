@@ -82,3 +82,5 @@ darling_core = { path = "third_party/rust-patches/darling_core" }
 darling_macro = { path = "third_party/rust-patches/darling_macro" }
 process-wrap = { path = "third_party/rust-patches/process-wrap" }
 rmcp = { path = "third_party/rust-patches/rmcp" }
+# Expose native probes without a second application heartbeat protocol.
+yamux = { path = "third_party/rust-patches/yamux" }
