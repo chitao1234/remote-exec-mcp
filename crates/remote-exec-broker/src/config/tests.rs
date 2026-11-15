@@ -163,7 +163,6 @@ async fn load_defaults_remote_request_timeout_for_long_operations() {
     let timeouts = config.targets[DEFAULT_TEST_TARGET].timeouts;
 
     assert_eq!(timeouts.request_ms, 310_000);
-    assert_eq!(timeouts.transport_idle_ms, 120_000);
     assert_eq!(timeouts.startup_probe_ms, 10_000);
 }
 
@@ -179,7 +178,6 @@ expected_daemon_name = "builder-a"
 
 [targets.builder-a.timeouts]
 connect_ms = 1234
-transport_idle_ms = 234500
 request_ms = 3456
 startup_probe_ms = 4567
 "#,
@@ -188,29 +186,11 @@ startup_probe_ms = 4567
     .unwrap();
     let timeouts = config.targets[DEFAULT_TEST_TARGET].timeouts;
     assert_eq!(timeouts.connect_ms, 1234);
-    assert_eq!(timeouts.transport_idle_ms, 234500);
     assert_eq!(timeouts.request_ms, 3456);
     assert_eq!(timeouts.startup_probe_ms, 4567);
     assert_eq!(
         timeouts.request_timeout(),
         std::time::Duration::from_millis(3456)
-    );
-}
-
-#[tokio::test]
-async fn load_defaults_liveness_and_transport_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = load_config(&dir, valid_target_config(DEFAULT_TEST_TARGET))
-        .await
-        .unwrap();
-    assert_eq!(config.liveness.interval_ms, 10_000);
-    assert_eq!(config.liveness.timeout_ms, 10_000);
-    assert_eq!(config.liveness.missed_pongs, 3);
-    assert_eq!(
-        config.targets[DEFAULT_TEST_TARGET]
-            .timeouts
-            .transport_idle_ms,
-        120_000
     );
 }
 
@@ -253,46 +233,6 @@ async fn load_rejects_invalid_liveness_config() {
 }
 
 #[tokio::test]
-async fn load_rejects_transport_idle_inside_liveness_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = DEFAULT_TEST_TARGET;
-    let err = load_config(
-        &dir,
-        format!(
-            "{}\n[targets.{target}.timeouts]\ntransport_idle_ms = 40000\n",
-            valid_target_config(DEFAULT_TEST_TARGET)
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("transport_idle_ms"),
-        "unexpected error: {err}"
-    );
-}
-
-#[tokio::test]
-async fn load_accepts_disabled_transport_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = DEFAULT_TEST_TARGET;
-    let config = load_config(
-        &dir,
-        format!(
-            "{}\n[targets.{target}.timeouts]\ntransport_idle_ms = 0\n",
-            valid_target_config(DEFAULT_TEST_TARGET)
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        config.targets[DEFAULT_TEST_TARGET]
-            .timeouts
-            .transport_idle_ms,
-        0
-    );
-}
-
-#[tokio::test]
 async fn load_rejects_zero_remote_target_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let err = load_config(
@@ -311,89 +251,6 @@ request_ms = 0
     assert!(
         err.to_string()
             .contains("target `builder-a` timeouts.request_ms must be greater than zero"),
-        "unexpected error: {err}"
-    );
-}
-
-#[tokio::test]
-async fn load_defaults_split_health_refresh_intervals() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = load_config(&dir, valid_target_config(DEFAULT_TEST_TARGET))
-        .await
-        .unwrap();
-
-    assert_eq!(config.health_refresh.healthy_interval_ms, 60_000);
-    assert_eq!(config.health_refresh.unhealthy_interval_ms, 15_000);
-    assert_eq!(
-        config.health_refresh.healthy_interval(),
-        std::time::Duration::from_secs(60)
-    );
-    assert_eq!(
-        config.health_refresh.unhealthy_interval(),
-        std::time::Duration::from_secs(15)
-    );
-}
-
-#[tokio::test]
-async fn load_accepts_split_health_refresh_intervals() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = load_config(
-        &dir,
-        format!(
-            r#"[health_refresh]
-healthy_interval_ms = 12000
-unhealthy_interval_ms = 7000
-
-{}"#,
-            valid_target_config(DEFAULT_TEST_TARGET)
-        ),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(config.health_refresh.healthy_interval_ms, 12_000);
-    assert_eq!(config.health_refresh.unhealthy_interval_ms, 7_000);
-}
-
-#[tokio::test]
-async fn load_accepts_legacy_single_health_refresh_interval() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = load_config(
-        &dir,
-        format!(
-            r#"[health_refresh]
-interval_ms = 9000
-
-{}"#,
-            valid_target_config(DEFAULT_TEST_TARGET)
-        ),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(config.health_refresh.healthy_interval_ms, 9_000);
-    assert_eq!(config.health_refresh.unhealthy_interval_ms, 9_000);
-}
-
-#[tokio::test]
-async fn load_rejects_zero_health_refresh_interval() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = load_config(
-        &dir,
-        format!(
-            r#"[health_refresh]
-unhealthy_interval_ms = 0
-
-{}"#,
-            valid_target_config(DEFAULT_TEST_TARGET)
-        ),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(
-        err.to_string()
-            .contains("health_refresh.unhealthy_interval_ms must be greater than zero"),
         "unexpected error: {err}"
     );
 }
@@ -1034,4 +891,22 @@ async fn generated_id_only_updates_the_root_key() {
     assert_eq!(written["extra"]["broker_id"].as_str(), Some("nested-value"));
     let second = BrokerConfig::load(&path).await.unwrap();
     assert_eq!(first.broker_id, second.broker_id);
+}
+
+#[tokio::test]
+async fn removed_health_settings_report_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "[health_refresh]\nhealthy_interval_ms = 1000\n".to_string(),
+        format!(
+            "{}\n[targets.{DEFAULT_TEST_TARGET}.timeouts]\ntransport_idle_ms = 0\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    ] {
+        let error = load_config(&dir, text).await.unwrap_err();
+        assert!(
+            error.to_string().contains("removed; use liveness"),
+            "{error}"
+        );
+    }
 }

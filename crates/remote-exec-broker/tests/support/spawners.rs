@@ -366,6 +366,18 @@ pub async fn spawn_broker_with_stub_daemon_and_extra_config(
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, Some(extra_top_level)).await
 }
 
+pub async fn spawn_broker_with_initially_rejected_stub_daemon() -> BrokerFixture {
+    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    *stub_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
+    spawn_broker_fixture_with_stub_target(
+        addr,
+        stub_state,
+        Some("expected_daemon_id = \"stub-daemon\""),
+        None,
+    )
+    .await
+}
+
 pub async fn spawn_broker_with_stub_daemon_and_extra_target_config(
     extra_target_config: &str,
     extra_top_level: Option<&str>,

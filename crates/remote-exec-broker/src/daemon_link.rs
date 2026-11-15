@@ -84,7 +84,7 @@ pub(crate) struct DaemonLink {
     handle: MuxHandle,
     control: Mutex<MuxStream>,
     welcome: Welcome,
-    cached_info: Mutex<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
+    cached_info: std::sync::RwLock<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
     next_ping: AtomicU64,
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
     connected_at: std::time::Instant,
@@ -163,18 +163,39 @@ impl DaemonLink {
                 )));
             }
         }
-        if let Some(expected_daemon_name) = &config.expected_daemon_name {
-            let info = link
-                .target_info(config.timeouts.startup_probe_timeout())
-                .await?;
-            if &info.target != expected_daemon_name {
-                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                    "daemon `{target_name}` reported target `{}` instead of expected `{expected_daemon_name}`",
-                    info.target
-                )));
-            }
-        }
+        link.initialize(target_name, config).await?;
+
         Ok(link)
+    }
+
+    pub(crate) async fn initialize(
+        &self,
+        target_name: &str,
+        config: &TargetConfig,
+    ) -> Result<(), DaemonClientError> {
+        let info = self
+            .target_info(config.timeouts.startup_probe_timeout())
+            .await?;
+        let checked = crate::target::ensure_expected_daemon_name(
+            target_name,
+            config.expected_daemon_name.as_deref(),
+            &info.target,
+        )
+        .and_then(|()| {
+            crate::target::ensure_expected_daemon_id(
+                target_name,
+                config.expected_daemon_id.as_deref(),
+                &info.daemon_id,
+            )
+        })
+        .and_then(|()| {
+            anyhow::ensure!(
+                info.daemon_id == self.welcome.daemon_id,
+                "daemon metadata identity differs from Welcome"
+            );
+            Ok(())
+        });
+        checked.map_err(DaemonClientError::ConnectionRejected)
     }
 
     pub(crate) async fn connect_io(
@@ -235,7 +256,7 @@ impl DaemonLink {
             handle,
             control: Mutex::new(control),
             welcome,
-            cached_info: Mutex::new(None),
+            cached_info: std::sync::RwLock::new(None),
             next_ping: AtomicU64::new(1),
             forward_routes,
             connected_at: std::time::Instant::now(),
@@ -412,10 +433,6 @@ impl DaemonLink {
         self.handle.state()
     }
 
-    pub(crate) fn read_bytes(&self) -> u64 {
-        self.handle.read_bytes()
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }
@@ -535,25 +552,14 @@ impl DaemonLink {
         }
     }
 
-    pub(crate) async fn health(
-        &self,
-    ) -> Result<remote_exec_proto::rpc::HealthCheckResponse, DaemonClientError> {
-        self.ping().await?;
-        let cached = self.cached_info.lock().await.clone();
-        let (daemon_version, daemon_instance_id) = match cached {
-            Some(info) => (info.identity.daemon_version, info.daemon_instance_id),
-            None => (
-                self.welcome.daemon_id.clone(),
-                format!("inst_{}", hex_id(&self.welcome.instance_id.0)),
-            ),
-        };
-        Ok(remote_exec_proto::rpc::HealthCheckResponse {
-            status: remote_exec_proto::rpc::HealthStatus::Ok,
-            daemon_version,
-            daemon_instance_id,
-        })
+    pub(crate) fn cached_info(&self) -> Option<remote_exec_proto::rpc::TargetInfoResponse> {
+        self.cached_info
+            .read()
+            .expect("daemon metadata lock poisoned")
+            .clone()
     }
 
+    #[cfg(test)]
     pub(crate) async fn ping(&self) -> Result<(), DaemonClientError> {
         self.ping_with_timeout(CONTROL_TIMEOUT).await
     }
@@ -563,11 +569,11 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<(), DaemonClientError> {
         let sequence = self.next_ping.fetch_add(1, Ordering::Relaxed);
-        let mut control = self.control.lock().await;
-        write_json(&mut *control, MessageKind::Ping, &ControlPing { sequence })
-            .await
-            .map_err(|error| transport_error("daemon", error.into()))?;
         let result = tokio::time::timeout(timeout, async {
+            let mut control = self.control.lock().await;
+            write_json(&mut *control, MessageKind::Ping, &ControlPing { sequence })
+                .await
+                .map_err(|error| transport_error("daemon", error.into()))?;
             loop {
                 let (kind, body) = remote_exec_mux::read_frame(&mut *control)
                     .await
@@ -615,7 +621,10 @@ impl DaemonLink {
         let info: remote_exec_proto::rpc::TargetInfoResponse = self
             .rpc_with_timeout(RpcOperation::TargetInfo, &(), timeout)
             .await?;
-        *self.cached_info.lock().await = Some(info.clone());
+        *self
+            .cached_info
+            .write()
+            .expect("daemon metadata lock poisoned") = Some(info.clone());
         Ok(info)
     }
 
@@ -757,7 +766,7 @@ impl DaemonLink {
     {
         match tokio::time::timeout(timeout, self.rpc_inner(operation, request)).await {
             Ok(result) => result,
-            Err(_) => Err(DaemonClientError::Transport(anyhow::anyhow!(
+            Err(_) => Err(DaemonClientError::RequestTimeout(anyhow::anyhow!(
                 "{operation:?} RPC timed out after {timeout:?}"
             ))),
         }
@@ -1004,6 +1013,7 @@ fn capabilities() -> Vec<String> {
     vec!["mux".to_string(), "rpc".to_string(), "forward".to_string()]
 }
 
+#[cfg(test)]
 fn hex_id(bytes: &[u8; 16]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(32);
@@ -1360,8 +1370,11 @@ mod tests {
             .unwrap();
         assert!(response.output().output.contains("mux-link"));
 
-        let health = link.health().await.unwrap();
-        assert_eq!(health.daemon_instance_id, info.daemon_instance_id);
+        link.ping().await.unwrap();
+        assert_eq!(
+            link.cached_info().unwrap().daemon_instance_id,
+            info.daemon_instance_id
+        );
 
         let _ = shutdown.send(());
         let _ = handle.await;
@@ -1381,6 +1394,78 @@ mod instance_id_tests {
         assert_eq!(
             format!("inst_{}", hex_id(&bytes)),
             "inst_0123456789abcdef0123456789abcdef"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod health_tests {
+    use super::*;
+    use crate::daemon_client::DaemonLinkSlot;
+    use crate::target::CachedTargetHealthStatus;
+
+    pub(crate) async fn idle_link() -> (Arc<DaemonLink>, remote_exec_mux::MuxHandle, MuxStream) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (handle, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server), mux_config());
+        let connecting = tokio::spawn(DaemonLink::connect_io("test", Box::new(client), "broker"));
+        let mut control = inbound.recv().await.unwrap();
+        remote_exec_mux::read_hello(&mut control).await.unwrap();
+        remote_exec_mux::write_welcome(
+            &mut control,
+            &Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_id: "test".to_string(),
+                instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
+                connection_id: "test".to_string(),
+                capabilities: vec!["rpc".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        (
+            Arc::new(connecting.await.unwrap().unwrap()),
+            handle,
+            control,
+        )
+    }
+
+    #[tokio::test]
+    async fn stale_connection_events_cannot_change_replacement_health() {
+        let (old, _old_handle, _old_control) = idle_link().await;
+        let (new, _new_handle, _new_control) = idle_link().await;
+        let slot = DaemonLinkSlot::default();
+        slot.install(old.clone());
+        slot.install(new.clone());
+        slot.update(&old, CachedTargetHealthStatus::MaybeUnhealthy);
+        slot.clear(&old);
+        assert_eq!(
+            slot.snapshot().health,
+            Some(CachedTargetHealthStatus::Healthy)
+        );
+        assert!(Arc::ptr_eq(&slot.snapshot().link.unwrap(), &new));
+        slot.update(&new, CachedTargetHealthStatus::MaybeUnhealthy);
+        assert_eq!(
+            slot.snapshot().health,
+            Some(CachedTargetHealthStatus::MaybeUnhealthy)
+        );
+        slot.clear(&new);
+        assert!(slot.snapshot().link.is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_timeout_includes_control_queue_wait() {
+        let (link, _handle, _control) = idle_link().await;
+        let _held = link.control.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            link.ping_with_timeout(Duration::from_millis(25)),
+        )
+        .await;
+        assert!(
+            result
+                .expect("ping must time out while waiting for the control lock")
+                .is_err()
         );
     }
 }

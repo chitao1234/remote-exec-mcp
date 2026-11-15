@@ -61,8 +61,6 @@ pub struct BrokerConfig {
     #[serde(default = "default_connection_rotate_after_ms")]
     pub connection_rotate_after_ms: u64,
     #[serde(default)]
-    pub health_refresh: BrokerHealthRefreshConfig,
-    #[serde(default)]
     pub liveness: LivenessConfig,
     #[serde(default)]
     pub reverse: Option<ReverseListenerConfig>,
@@ -166,53 +164,6 @@ const fn default_connection_rotate_after_ms() -> u64 {
     600_000
 }
 
-const DEFAULT_TARGET_HEALTHY_REFRESH_INTERVAL_MS: u64 = 60_000;
-const DEFAULT_TARGET_UNHEALTHY_REFRESH_INTERVAL_MS: u64 = 15_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BrokerHealthRefreshConfig {
-    pub healthy_interval_ms: u64,
-    pub unhealthy_interval_ms: u64,
-}
-
-impl Default for BrokerHealthRefreshConfig {
-    fn default() -> Self {
-        Self {
-            healthy_interval_ms: default_target_healthy_health_refresh_interval_ms(),
-            unhealthy_interval_ms: default_target_unhealthy_health_refresh_interval_ms(),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for BrokerHealthRefreshConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct RawBrokerHealthRefreshConfig {
-            #[serde(default)]
-            healthy_interval_ms: Option<u64>,
-            #[serde(default)]
-            unhealthy_interval_ms: Option<u64>,
-            #[serde(default)]
-            interval_ms: Option<u64>,
-        }
-
-        let raw = RawBrokerHealthRefreshConfig::deserialize(deserializer)?;
-        Ok(Self {
-            healthy_interval_ms: raw
-                .healthy_interval_ms
-                .or(raw.interval_ms)
-                .unwrap_or_else(default_target_healthy_health_refresh_interval_ms),
-            unhealthy_interval_ms: raw
-                .unhealthy_interval_ms
-                .or(raw.interval_ms)
-                .unwrap_or_else(default_target_unhealthy_health_refresh_interval_ms),
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub struct LivenessConfig {
     #[serde(default = "default_liveness_interval_ms")]
@@ -256,14 +207,6 @@ impl LivenessConfig {
 
     pub(crate) fn timeout(self) -> Duration {
         Duration::from_millis(self.timeout_ms)
-    }
-
-    pub(crate) fn max_silence(self) -> Duration {
-        Duration::from_millis(
-            self.interval_ms
-                .saturating_mul(u64::from(self.missed_pongs) + 1)
-                .saturating_add(self.timeout_ms),
-        )
     }
 }
 
@@ -333,28 +276,6 @@ impl FileToolConfig {
 impl BrokerToolsConfig {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         self.file.validate()
-    }
-}
-
-impl BrokerHealthRefreshConfig {
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.healthy_interval_ms > 0,
-            "health_refresh.healthy_interval_ms must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.unhealthy_interval_ms > 0,
-            "health_refresh.unhealthy_interval_ms must be greater than zero"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn healthy_interval(self) -> Duration {
-        Duration::from_millis(self.healthy_interval_ms)
-    }
-
-    pub(crate) fn unhealthy_interval(self) -> Duration {
-        Duration::from_millis(self.unhealthy_interval_ms)
     }
 }
 
@@ -431,7 +352,6 @@ pub(crate) enum TargetTransportKind {
 }
 
 const DEFAULT_TARGET_CONNECT_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_TARGET_REQUEST_TIMEOUT_MS: u64 = 310_000;
 const DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS: u64 = 10_000;
 
@@ -439,8 +359,6 @@ const DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS: u64 = 10_000;
 pub struct TargetTimeoutConfig {
     #[serde(default = "default_target_connect_timeout_ms")]
     pub connect_ms: u64,
-    #[serde(default = "default_target_transport_idle_timeout_ms")]
-    pub transport_idle_ms: u64,
     #[serde(default = "default_target_request_timeout_ms")]
     pub request_ms: u64,
     #[serde(default = "default_target_startup_probe_timeout_ms")]
@@ -451,7 +369,6 @@ impl Default for TargetTimeoutConfig {
     fn default() -> Self {
         Self {
             connect_ms: DEFAULT_TARGET_CONNECT_TIMEOUT_MS,
-            transport_idle_ms: DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS,
             request_ms: DEFAULT_TARGET_REQUEST_TIMEOUT_MS,
             startup_probe_ms: DEFAULT_TARGET_STARTUP_PROBE_TIMEOUT_MS,
         }
@@ -476,10 +393,6 @@ impl TargetTimeoutConfig {
 
     pub(crate) fn startup_probe_timeout(self) -> Duration {
         Duration::from_millis(self.startup_probe_ms)
-    }
-
-    pub(crate) fn transport_idle_timeout(self) -> Option<Duration> {
-        (self.transport_idle_ms > 0).then(|| Duration::from_millis(self.transport_idle_ms))
     }
 }
 
@@ -742,7 +655,6 @@ impl BrokerConfig {
             local.transfer_limits.validate()?;
         }
         self.tools.validate()?;
-        self.health_refresh.validate()?;
         self.liveness.validate()?;
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {
@@ -752,13 +664,6 @@ impl BrokerConfig {
                         "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; they would share one daemon link"
                     );
                 }
-            }
-            if target.timeouts.transport_idle_ms > 0 {
-                anyhow::ensure!(
-                    target.timeouts.transport_idle_ms
-                        > self.liveness.max_silence().as_millis() as u64,
-                    "target `{name}` transport_idle_ms must exceed the liveness silence window"
-                );
             }
         }
         if let Some(reverse) = &self.reverse {
@@ -847,7 +752,23 @@ impl BrokerConfig {
         let text = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
-        let mut config: Self = toml::from_str(&text)?;
+        let value: toml::Value = toml::from_str(&text)?;
+        anyhow::ensure!(
+            value.get("health_refresh").is_none(),
+            "health_refresh was removed; use liveness for connection health"
+        );
+        if let Some(targets) = value.get("targets").and_then(toml::Value::as_table) {
+            for (name, target) in targets {
+                anyhow::ensure!(
+                    target
+                        .get("timeouts")
+                        .and_then(|timeouts| timeouts.get("transport_idle_ms"))
+                        .is_none(),
+                    "target `{name}` transport_idle_ms was removed; use liveness for connection health"
+                );
+            }
+        }
+        let mut config: Self = value.try_into()?;
         config.source_path = Some(path.clone());
         if config.broker_id.is_empty() {
             let broker_id = uuid::Uuid::new_v4().to_string();
@@ -916,20 +837,8 @@ fn default_target_connect_timeout_ms() -> u64 {
     DEFAULT_TARGET_CONNECT_TIMEOUT_MS
 }
 
-fn default_target_transport_idle_timeout_ms() -> u64 {
-    DEFAULT_TARGET_TRANSPORT_IDLE_TIMEOUT_MS
-}
-
 fn default_target_request_timeout_ms() -> u64 {
     DEFAULT_TARGET_REQUEST_TIMEOUT_MS
-}
-
-fn default_target_healthy_health_refresh_interval_ms() -> u64 {
-    DEFAULT_TARGET_HEALTHY_REFRESH_INTERVAL_MS
-}
-
-fn default_target_unhealthy_health_refresh_interval_ms() -> u64 {
-    DEFAULT_TARGET_UNHEALTHY_REFRESH_INTERVAL_MS
 }
 
 fn default_target_startup_probe_timeout_ms() -> u64 {

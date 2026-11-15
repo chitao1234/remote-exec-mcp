@@ -48,6 +48,7 @@ pub async fn exec_command(
         "exec command requested"
     );
 
+    let _setup = state.begin_non_resumable_operation();
     let mut admission = state.reserve_exec_mapping().await?;
 
     let request = ExecStartRequest {

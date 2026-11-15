@@ -268,6 +268,8 @@ mod tests {
         ));
         assert_eq!(err.rpc_code(), Some("internal_error"));
         assert_eq!(err.rpc_error_code(), Some(RpcErrorCode::Internal));
-        assert_eq!(err.error_kind(), ErrorKind::Internal);
+        assert!(
+            matches!(err, DaemonClientError::Rpc { error } if error.kind == ErrorKind::Internal)
+        );
     }
 }

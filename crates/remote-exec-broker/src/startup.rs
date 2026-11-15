@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context;
 use remote_exec_proto::rpc::TargetInfoResponse;
@@ -8,14 +8,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BrokerState, config,
-    daemon_client::{DaemonClient, DaemonClientError},
+    daemon_client::DaemonClient,
     local,
     local::backend::LocalDaemonClient,
     port_forward,
     reverse_transport::ReverseTransportManager,
     session_store::SessionStore,
-    state::{BrokerStateInit, TargetHealthRefreshIntervals},
-    target::{TargetBackend, TargetHandle, ensure_expected_daemon_name},
+    state::BrokerStateInit,
+    target::{TargetBackend, TargetHandle},
 };
 
 pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
@@ -29,25 +29,25 @@ pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
         "starting broker"
     );
     let state = build_state(config).await?;
-    let target_refresh = PeriodicTargetRefreshTask::spawn(&state);
+    let maintenance = TargetMaintenanceTask::spawn(&state);
     tracing::info!(
         configured_targets = state.configured_target_count(),
         "broker ready"
     );
     let serve_result = crate::mcp_server::serve(state, &mcp).await;
-    let refresh_result = target_refresh.shutdown().await;
+    let maintenance_result = maintenance.shutdown().await;
 
-    if let Err(err) = &refresh_result {
+    if let Err(err) = &maintenance_result {
         if serve_result.is_err() {
             tracing::warn!(
                 error = %err,
-                "periodic target refresh task shutdown failed after broker serve error"
+                "target maintenance task shutdown failed after broker serve error"
             );
         }
     }
 
     serve_result?;
-    refresh_result
+    maintenance_result
 }
 
 pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Result<BrokerState> {
@@ -96,10 +96,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             .then(|| Duration::from_millis(config.connection_rotate_after_ms)),
         disable_structured_content: config.disable_structured_content,
         prepend_tool_names: config.prepend_tool_names,
-        health_refresh_intervals: TargetHealthRefreshIntervals {
-            healthy: config.health_refresh.healthy_interval(),
-            unhealthy: config.health_refresh.unhealthy_interval(),
-        },
         tools: config.tools,
         port_forward_limits: config.port_forward_limits,
         host_sandbox,
@@ -252,88 +248,19 @@ async fn build_remote_target_handle(
     broker_id: &str,
     liveness: config::LivenessConfig,
 ) -> anyhow::Result<TargetHandle> {
-    let expected_name = target_config.expected_daemon_name.clone();
-    let expected_id = target_config.expected_daemon_id.clone();
-    let reverse_connection =
-        reverse_transport.and_then(|transport| transport.target_connection(name));
     let client = DaemonClient::new(
         name.to_string(),
         target_config,
-        reverse_connection,
+        reverse_transport.and_then(|transport| transport.target_connection(name)),
         broker_id,
         liveness,
     )
     .await?;
-    match tokio::time::timeout(
-        target_config.timeouts.startup_probe_timeout(),
-        client.target_info(),
-    )
-    .await
-    {
-        Err(_) => {
-            let _ = client
-                .recover_connection_after_timeout("startup identity probe")
-                .await;
-            log_remote_target_startup_probe_timeout(name, target_config);
-            Ok(TargetHandle::unavailable(
-                TargetBackend::remote(client),
-                expected_name,
-                expected_id,
-            ))
-        }
-        Ok(Ok(info)) => {
-            let identity_check = ensure_expected_daemon_name(
-                name,
-                target_config.expected_daemon_name.as_deref(),
-                &info.target,
-            )
-            .and_then(|()| {
-                crate::target::ensure_expected_daemon_id(
-                    name,
-                    target_config.expected_daemon_id.as_deref(),
-                    &info.daemon_id,
-                )
-            });
-            if let Err(error) = identity_check {
-                tracing::error!(
-                    target = %name,
-                    %error,
-                    "connected daemon failed target identity verification; reconnecting"
-                );
-                client.request_reconnect();
-                return Ok(TargetHandle::unavailable(
-                    TargetBackend::remote(client),
-                    expected_name,
-                    expected_id,
-                ));
-            }
-            log_remote_target_available(name, target_config, &info);
-            Ok(TargetHandle::verified(
-                TargetBackend::remote(client),
-                expected_name,
-                expected_id,
-                &info,
-            ))
-        }
-        Ok(Err(DaemonClientError::Transport(err)))
-        | Ok(Err(DaemonClientError::ConnectionRejected(err))) => {
-            log_remote_target_unavailable(name, target_config, &err);
-            Ok(TargetHandle::unavailable(
-                TargetBackend::remote(client),
-                expected_name,
-                expected_id,
-            ))
-        }
-        Ok(Err(err)) => {
-            tracing::error!(target = %name, error = %err, "target probe failed; reconnecting");
-            client.request_reconnect();
-            Ok(TargetHandle::unavailable(
-                TargetBackend::remote(client),
-                expected_name,
-                expected_id,
-            ))
-        }
-    }
+    Ok(TargetHandle::unavailable(
+        TargetBackend::remote(client),
+        None,
+        None,
+    ))
 }
 
 fn log_local_target_enabled(info: &TargetInfoResponse) {
@@ -349,47 +276,6 @@ fn log_local_target_enabled(info: &TargetInfoResponse) {
     );
 }
 
-fn log_remote_target_available(
-    name: &str,
-    target_config: &config::TargetConfig,
-    info: &TargetInfoResponse,
-) {
-    tracing::info!(
-        target = %name,
-        base_url = %target_config.base_url,
-        daemon_name = %info.target,
-        daemon_instance_id = %info.daemon_instance_id,
-        platform = %info.identity.platform,
-        arch = %info.identity.arch,
-        hostname = %info.identity.hostname,
-        supports_pty = info.capabilities.supports_pty,
-        supports_transfer_compression = info.supports_transfer_compression,
-        "target available during broker startup"
-    );
-}
-
-fn log_remote_target_unavailable(
-    name: &str,
-    target_config: &config::TargetConfig,
-    err: &anyhow::Error,
-) {
-    tracing::warn!(
-        target = %name,
-        base_url = %target_config.base_url,
-        ?err,
-        "target unavailable during broker startup"
-    );
-}
-
-fn log_remote_target_startup_probe_timeout(name: &str, target_config: &config::TargetConfig) {
-    tracing::warn!(
-        target = %name,
-        base_url = %target_config.base_url,
-        timeout_ms = target_config.timeouts.startup_probe_ms,
-        "target unavailable during broker startup: startup probe timed out"
-    );
-}
-
 fn mcp_transport_name(config: &config::McpServerConfig) -> &'static str {
     match config {
         config::McpServerConfig::Stdio => "stdio",
@@ -397,15 +283,15 @@ fn mcp_transport_name(config: &config::McpServerConfig) -> &'static str {
     }
 }
 
-struct PeriodicTargetRefreshTask {
+struct TargetMaintenanceTask {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
 }
 
-impl PeriodicTargetRefreshTask {
+impl TargetMaintenanceTask {
     fn spawn(state: &BrokerState) -> Self {
         let cancel = CancellationToken::new();
-        let handle = tokio::spawn(periodic_target_refresh_loop(state.clone(), cancel.clone()));
+        let handle = tokio::spawn(periodic_maintenance_loop(state.clone(), cancel.clone()));
         Self { cancel, handle }
     }
 
@@ -418,63 +304,51 @@ impl PeriodicTargetRefreshTask {
     }
 }
 
-async fn periodic_target_refresh_loop(state: BrokerState, cancel: CancellationToken) {
-    let refresh_interval = state.health_refresh_intervals.shortest();
-    let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + refresh_interval,
-        refresh_interval,
-    );
+async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (name, mut changes) in state.connection_watchers() {
+        let state = state.clone();
+        let cancel = cancel.clone();
+        tasks.spawn(async move {
+            let mut previous: Option<String> = None;
+            loop {
+                let snapshot = changes.borrow_and_update().clone();
+                if let Some(info) = snapshot.last_info {
+                    if let Some(old) = previous.as_ref() {
+                        if old != &info.daemon_instance_id { state.retire_previous_instance(&name, old).await; }
+                    }
+                    previous = Some(info.daemon_instance_id);
+                }
+                tokio::select! { _ = cancel.cancelled() => return, changed = changes.changed() => if changed.is_err() { return; } }
+            }
+        });
+    }
+    let period = state
+        .connection_rotate_after
+        .map(|age| age.min(Duration::from_secs(1)))
+        .unwrap_or(Duration::from_secs(1));
+    let mut timer = tokio::time::interval(period.max(Duration::from_millis(1)));
     loop {
         tokio::select! {
-            biased;
             _ = cancel.cancelled() => break,
-            _ = interval.tick() => {}
-        }
-
-        state.rotate_connections_if_due().await;
-        let names = state
-            .remote_targets_due_for_health_refresh(SystemTime::now())
-            .await;
-        for name in names {
-            let refresh =
-                state.refresh_remote_target_health_and_dependents_with_configured_timeout(&name);
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                result = refresh => result,
-            };
-
-            match result {
-                Ok(()) => {}
-                Err(err) => {
-                    tracing::debug!(
-                        target = %name,
-                        error = %err,
-                        "periodic target refresh did not update cached daemon metadata"
-                    );
-                }
-            }
+            _ = timer.tick() => state.rotate_connections_if_due().await,
         }
     }
-
-    tracing::debug!("periodic target refresh task stopped");
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::Duration;
 
-    use tokio::io::AsyncReadExt;
-
-    use crate::config::{
-        BrokerConfig, BrokerHealthRefreshConfig, DEFAULT_MAX_EXEC_SESSIONS, LocalConfig,
-        LocalTargetConfig, TargetConfig, TargetTimeoutConfig,
-    };
+    use crate::config::{BrokerConfig, DEFAULT_MAX_EXEC_SESSIONS, LocalConfig, LocalTargetConfig};
     #[cfg(not(feature = "broker-tls"))]
     use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
-    use super::{PeriodicTargetRefreshTask, build_state};
+    use super::build_state;
+    #[cfg(not(feature = "broker-tls"))]
+    use crate::config::{TargetConfig, TargetTimeoutConfig};
 
     #[tokio::test]
     async fn build_state_rejects_unusable_local_default_shell() {
@@ -507,7 +381,6 @@ mod tests {
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
-                health_refresh: Default::default(),
                 reverse: None,
                 targets: BTreeMap::new(),
                 local: Some(LocalConfig::Embedded(Box::new(LocalTargetConfig {
@@ -541,53 +414,6 @@ mod tests {
         );
     }
 
-    async fn spawn_hung_http_server(
-        delay: Duration,
-    ) -> (
-        std::net::SocketAddr,
-        tokio::sync::mpsc::UnboundedReceiver<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(value) => value,
-                    Err(_) => return,
-                };
-                let request_tx = request_tx.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf).await;
-                    let _ = request_tx.send(());
-                    tokio::time::sleep(delay).await;
-                });
-            }
-        });
-        (addr, request_rx)
-    }
-
-    fn remote_http_target(addr: std::net::SocketAddr, startup_probe_ms: u64) -> TargetConfig {
-        TargetConfig {
-            base_url: format!("http://{addr}"),
-            alternative_addresses: Vec::new(),
-            timeouts: TargetTimeoutConfig {
-                startup_probe_ms,
-                request_ms: 5_000,
-                ..TargetTimeoutConfig::default()
-            },
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-            allow_insecure_http: true,
-            skip_server_name_verification: false,
-            pinned_server_cert_pem: None,
-            expected_daemon_name: Some("refresh-target".to_string()),
-            expected_daemon_id: None,
-        }
-    }
-
     #[tokio::test]
     async fn build_state_uses_local_windows_posix_root_for_broker_host_filesystem() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -617,7 +443,6 @@ mod tests {
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
-                health_refresh: Default::default(),
                 reverse: None,
                 targets: BTreeMap::new(),
                 local: Some(LocalConfig::Embedded(Box::new(LocalTargetConfig {
@@ -646,111 +471,6 @@ mod tests {
             state.host_filesystem.windows_posix_root(),
             Some(windows_posix_root.as_path())
         );
-    }
-
-    #[tokio::test]
-    async fn periodic_target_refresh_task_stops_when_cancelled() {
-        let state = build_state(
-            BrokerConfig {
-                broker_id: String::new(),
-                source_path: None,
-                state_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                ),
-                connection_rotate_after_ms: 0,
-                liveness: Default::default(),
-                mcp: Default::default(),
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
-                health_refresh: BrokerHealthRefreshConfig {
-                    healthy_interval_ms: 50,
-                    unhealthy_interval_ms: 50,
-                },
-                targets: BTreeMap::new(),
-                local: None,
-                reverse: None,
-            }
-            .into_validated()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let refresh = PeriodicTargetRefreshTask::spawn(&state);
-        tokio::time::timeout(Duration::from_secs(1), refresh.shutdown())
-            .await
-            .expect("refresh task should stop promptly")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn periodic_target_refresh_shutdown_cancels_in_flight_health_probe() {
-        let (addr, mut requests) = spawn_hung_http_server(Duration::from_secs(30)).await;
-        let mut targets = BTreeMap::new();
-        targets.insert("refresh-target".to_string(), remote_http_target(addr, 200));
-
-        let state = build_state(
-            BrokerConfig {
-                broker_id: String::new(),
-                source_path: None,
-                state_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                ),
-                connection_rotate_after_ms: 0,
-                liveness: Default::default(),
-                mcp: Default::default(),
-                host_sandbox: None,
-                enable_transfer_compression: true,
-                exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
-                    ..Default::default()
-                },
-                disable_structured_content: false,
-                prepend_tool_names: true,
-                tools: Default::default(),
-                port_forward_limits: Default::default(),
-                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
-                health_refresh: BrokerHealthRefreshConfig {
-                    healthy_interval_ms: 1,
-                    unhealthy_interval_ms: 1,
-                },
-                targets,
-                local: None,
-                reverse: None,
-            }
-            .into_validated()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        requests
-            .recv()
-            .await
-            .expect("startup health probe should reach server");
-
-        let refresh = PeriodicTargetRefreshTask::spawn(&state);
-        tokio::time::timeout(Duration::from_secs(1), requests.recv())
-            .await
-            .expect("periodic health probe should reach server")
-            .expect("hung server should remain available");
-
-        tokio::time::timeout(Duration::from_secs(1), refresh.shutdown())
-            .await
-            .expect("refresh shutdown should not wait for daemon request timeout")
-            .unwrap();
     }
 
     #[cfg(not(feature = "broker-tls"))]
@@ -797,7 +517,6 @@ mod tests {
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
-                health_refresh: Default::default(),
                 reverse: None,
                 targets,
                 local: None,

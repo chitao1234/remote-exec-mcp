@@ -47,7 +47,7 @@ pub async fn transfer_files(
     state: &crate::BrokerState,
     input: TransferFilesInput,
 ) -> anyhow::Result<ToolCallOutput> {
-    let _transfer = state.begin_transfer();
+    let _transfer = state.begin_non_resumable_operation();
     let request = TransferPlanRequest::from_input(input)?;
     crate::request_context::set_current_targets(request.input_targets());
 

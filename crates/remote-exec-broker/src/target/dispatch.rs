@@ -3,8 +3,8 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
-    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, HealthCheckResponse,
-    ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
+    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
+    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -16,8 +16,6 @@ pub(crate) struct TargetBackend {
 }
 
 trait TargetBackendClient: Send + Sync {
-    fn health(&self) -> BoxFuture<'_, Result<HealthCheckResponse, DaemonClientError>>;
-
     fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>>;
 
     fn exec_start<'a>(
@@ -95,14 +93,6 @@ trait TargetBackendClient: Send + Sync {
     fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         None
     }
-
-    fn health_probe_timeout(&self) -> Option<std::time::Duration> {
-        None
-    }
-
-    fn recover_connection_after_timeout(&self) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async { None })
-    }
 }
 
 impl TargetBackend {
@@ -122,10 +112,6 @@ impl TargetBackend {
 
     pub(crate) async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         self.client.target_info().await
-    }
-
-    pub(crate) async fn health(&self) -> Result<HealthCheckResponse, DaemonClientError> {
-        self.client.health().await
     }
 
     pub(crate) async fn exec_start(
@@ -217,21 +203,9 @@ impl TargetBackend {
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         self.client.daemon_link()
     }
-
-    pub(crate) fn health_probe_timeout(&self) -> Option<std::time::Duration> {
-        self.client.health_probe_timeout()
-    }
-
-    pub(crate) async fn recover_connection_after_timeout(&self) -> Option<String> {
-        self.client.recover_connection_after_timeout().await
-    }
 }
 
 impl TargetBackendClient for DaemonClient {
-    fn health(&self) -> BoxFuture<'_, Result<HealthCheckResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::health(self))
-    }
-
     fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
         Box::pin(DaemonClient::target_info(self))
     }
@@ -325,30 +299,9 @@ impl TargetBackendClient for DaemonClient {
     fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         DaemonClient::daemon_link(self)
     }
-
-    fn health_probe_timeout(&self) -> Option<std::time::Duration> {
-        Some(DaemonClient::health_probe_timeout(self))
-    }
-
-    fn recover_connection_after_timeout(&self) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async move {
-            Some(DaemonClient::recover_connection_after_timeout(self, "health probe").await)
-        })
-    }
 }
 
 impl TargetBackendClient for LocalDaemonClient {
-    fn health(&self) -> BoxFuture<'_, Result<HealthCheckResponse, DaemonClientError>> {
-        Box::pin(async move {
-            let info = LocalDaemonClient::target_info(self).await?;
-            Ok(HealthCheckResponse {
-                status: remote_exec_proto::rpc::HealthStatus::Ok,
-                daemon_version: info.identity.daemon_version,
-                daemon_instance_id: info.daemon_instance_id,
-            })
-        })
-    }
-
     fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::target_info(self))
     }

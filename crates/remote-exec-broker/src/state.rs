@@ -2,13 +2,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context;
-use futures_util::future::join_all;
 use remote_exec_host::sandbox::CompiledFilesystemSandbox;
 use remote_exec_proto::error::Error;
-use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
@@ -38,7 +36,6 @@ pub(crate) struct BrokerStateInit {
     pub(crate) local_endpoint: LocalEndpoint,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
-    pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
     pub(crate) tools: crate::config::BrokerToolsConfig,
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
     pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
@@ -78,7 +75,6 @@ pub struct BrokerState {
     pub(crate) local_endpoint: LocalEndpoint,
     pub(crate) disable_structured_content: bool,
     pub(crate) prepend_tool_names: bool,
-    pub(crate) health_refresh_intervals: TargetHealthRefreshIntervals,
     pub(crate) tools: crate::config::BrokerToolsConfig,
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
     pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
@@ -87,16 +83,16 @@ pub struct BrokerState {
     exec_admission: Arc<tokio::sync::Mutex<()>>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
-    transfers_in_flight: Arc<AtomicUsize>,
+    non_resumable_operations: Arc<AtomicUsize>,
     targets: BTreeMap<String, TargetHandle>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
-pub(crate) struct TransferGuard {
+pub(crate) struct OperationGuard {
     counter: Arc<AtomicUsize>,
 }
 
-impl Drop for TransferGuard {
+impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
@@ -107,40 +103,6 @@ pub(crate) struct TargetStatusSnapshot {
     pub(crate) healthy: bool,
     pub(crate) health_status: Option<crate::target::CachedTargetHealthStatus>,
     pub(crate) daemon_info: Option<CachedDaemonInfo>,
-}
-
-const TARGET_STATUS_RECHECK_TIMEOUT: Duration = Duration::from_secs(1);
-const DEFAULT_TARGET_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy)]
-pub(crate) struct TargetHealthRefreshIntervals {
-    pub(crate) healthy: Duration,
-    pub(crate) unhealthy: Duration,
-}
-
-impl TargetHealthRefreshIntervals {
-    pub(crate) fn shortest(self) -> Duration {
-        self.healthy.min(self.unhealthy)
-    }
-
-    pub(crate) fn is_due(
-        self,
-        health: Option<&crate::target::CachedTargetHealth>,
-        now: SystemTime,
-    ) -> bool {
-        let Some(health) = health else {
-            return true;
-        };
-
-        let interval = match health.status {
-            crate::target::CachedTargetHealthStatus::Healthy => self.healthy,
-            crate::target::CachedTargetHealthStatus::MaybeUnhealthy
-            | crate::target::CachedTargetHealthStatus::Unhealthy => self.unhealthy,
-        };
-        now.duration_since(health.last_checked_at)
-            .map(|elapsed| elapsed >= interval)
-            .unwrap_or(false)
-    }
 }
 
 pub(crate) struct StartedExecStream {
@@ -177,7 +139,6 @@ impl BrokerState {
             local_endpoint: init.local_endpoint,
             disable_structured_content: init.disable_structured_content,
             prepend_tool_names: init.prepend_tool_names,
-            health_refresh_intervals: init.health_refresh_intervals,
             tools: init.tools,
             port_forward_limits: init.port_forward_limits,
             host_sandbox: init.host_sandbox,
@@ -186,7 +147,7 @@ impl BrokerState {
             exec_admission: Arc::new(tokio::sync::Mutex::new(())),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
-            transfers_in_flight: Arc::new(AtomicUsize::new(0)),
+            non_resumable_operations: Arc::new(AtomicUsize::new(0)),
             targets: init.targets,
             _reverse_transport: init.reverse_transport,
         }
@@ -267,10 +228,10 @@ impl BrokerState {
         Ok(())
     }
 
-    pub(crate) fn begin_transfer(&self) -> TransferGuard {
-        self.transfers_in_flight.fetch_add(1, Ordering::AcqRel);
-        TransferGuard {
-            counter: self.transfers_in_flight.clone(),
+    pub(crate) fn begin_non_resumable_operation(&self) -> OperationGuard {
+        self.non_resumable_operations.fetch_add(1, Ordering::AcqRel);
+        OperationGuard {
+            counter: self.non_resumable_operations.clone(),
         }
     }
 
@@ -279,7 +240,7 @@ impl BrokerState {
         let Some(min_age) = self.connection_rotate_after else {
             return;
         };
-        if self.transfers_in_flight.load(Ordering::Acquire) > 0 {
+        if self.non_resumable_operations.load(Ordering::Acquire) > 0 {
             return;
         }
         for (name, handle) in &self.targets {
@@ -293,8 +254,6 @@ impl BrokerState {
     }
 
     pub(crate) async fn target_status_snapshots(&self) -> Vec<TargetStatusSnapshot> {
-        self.refresh_status_targets().await;
-
         let mut snapshots = Vec::with_capacity(self.targets.len());
         for (name, handle) in &self.targets {
             let status = handle.cached_status().await;
@@ -308,210 +267,30 @@ impl BrokerState {
         snapshots
     }
 
-    async fn refresh_status_targets(&self) {
-        let mut names = Vec::new();
-        for (name, handle) in &self.targets {
-            if handle.as_remote().is_some() && handle.needs_status_recheck().await {
-                names.push(name.clone());
-            }
-        }
-
-        let refreshes = names.into_iter().map(|name| {
-            let state = self.clone();
-            async move {
-                match state
-                    .refresh_remote_target_health_and_dependents_with_timeout(
-                        &name,
-                        TARGET_STATUS_RECHECK_TIMEOUT,
-                    )
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(err) => {
-                        tracing::debug!(
-                            target = %name,
-                            error = %err,
-                            "target status recheck did not update cached daemon metadata"
-                        );
-                    }
-                }
-            }
-        });
-        join_all(refreshes).await;
-    }
-
-    pub(crate) async fn remote_targets_due_for_health_refresh(
+    pub(crate) fn connection_watchers(
         &self,
-        now: SystemTime,
-    ) -> Vec<String> {
-        let mut names = Vec::new();
-        for (name, handle) in &self.targets {
-            if handle.as_remote().is_none() {
-                continue;
-            }
-            let health = handle.cached_health().await;
-            if self.health_refresh_intervals.is_due(health.as_ref(), now) {
-                names.push(name.clone());
-            }
-        }
-        names
+    ) -> Vec<(
+        String,
+        tokio::sync::watch::Receiver<crate::daemon_client::ConnectionSnapshot>,
+    )> {
+        self.targets
+            .iter()
+            .filter_map(|(name, target)| {
+                target
+                    .backend()
+                    .remote_client()
+                    .map(|client| (name.clone(), client.subscribe_connection()))
+            })
+            .collect()
     }
-
-    pub(crate) async fn refresh_remote_target_health(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let handle = self.configured_target(name)?;
-        anyhow::ensure!(
-            handle.as_remote().is_some(),
-            "target `{name}` is not a remote target"
-        );
-        handle.refresh_health_and_cache(name).await
-    }
-
-    pub(crate) async fn refresh_remote_target_health_and_dependents(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<()> {
-        match self.refresh_remote_target_health(name).await {
-            Ok(Some(previous_daemon_instance_id)) => {
-                let invalidated_sessions = self
-                    .invalidate_target_exec_sessions(name, &previous_daemon_instance_id)
-                    .await;
-                match self
-                    .port_forwards
-                    .close_target_instance(
-                        name,
-                        &previous_daemon_instance_id,
-                        "target daemon instance changed",
-                    )
-                    .await
-                {
-                    Ok(closed) if !closed.is_empty() => {
-                        tracing::info!(
-                            target = %name,
-                            previous_daemon_instance_id = %previous_daemon_instance_id,
-                            closed_forwards = closed.len(),
-                            "closed broker port forwards after daemon instance change"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            target = %name,
-                            previous_daemon_instance_id = %previous_daemon_instance_id,
-                            error = %err,
-                            "failed to close broker port forwards after daemon instance change"
-                        );
-                    }
-                }
-                tracing::info!(
-                    target = %name,
-                    previous_daemon_instance_id = %previous_daemon_instance_id,
-                    invalidated_sessions,
-                    "invalidated broker sessions after daemon instance change"
-                );
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(err) => Err(err),
-        }
-    }
-
-    pub(crate) async fn refresh_remote_target_health_and_dependents_with_configured_timeout(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<()> {
-        let timeout = self.remote_target_health_probe_timeout(name)?;
-        self.refresh_remote_target_health_and_dependents_with_timeout(name, timeout)
+    pub(crate) async fn retire_previous_instance(&self, name: &str, previous: &str) {
+        self.invalidate_target_exec_sessions(name, previous).await;
+        if let Err(error) = self
+            .port_forwards
+            .close_target_instance(name, previous, "target daemon instance changed")
             .await
-    }
-
-    async fn refresh_remote_target_health_and_dependents_with_timeout(
-        &self,
-        name: &str,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        match tokio::time::timeout(
-            timeout,
-            self.refresh_remote_target_health_and_dependents(name),
-        )
-        .await
         {
-            Ok(result) => result,
-            Err(_) => {
-                let handle = self.configured_target(name)?;
-                let recovery = handle
-                    .recover_connection_after_timeout()
-                    .await
-                    .unwrap_or_else(|| "request was not replayed".to_string());
-                let error = format!(
-                    "target health probe timed out after {} ms; {recovery}",
-                    timeout.as_millis()
-                );
-                self.mark_remote_target_health_probe_timed_out(name, error.clone())
-                    .await?;
-                anyhow::bail!(error);
-            }
-        }
-    }
-
-    fn remote_target_health_probe_timeout(&self, name: &str) -> anyhow::Result<Duration> {
-        let handle = self.configured_target(name)?;
-        anyhow::ensure!(
-            handle.as_remote().is_some(),
-            "target `{name}` is not a remote target"
-        );
-        Ok(handle
-            .health_probe_timeout()
-            .unwrap_or(DEFAULT_TARGET_HEALTH_PROBE_TIMEOUT))
-    }
-
-    async fn mark_remote_target_health_probe_timed_out(
-        &self,
-        name: &str,
-        error: String,
-    ) -> anyhow::Result<()> {
-        let handle = self.configured_target(name)?;
-        anyhow::ensure!(
-            handle.as_remote().is_some(),
-            "target `{name}` is not a remote target"
-        );
-        handle.mark_health_probe_timed_out(name, error).await;
-        Ok(())
-    }
-
-    pub(crate) fn trigger_remote_target_health_recheck(&self, name: &str) {
-        let Ok(handle) = self.configured_target(name) else {
-            return;
-        };
-        if handle.as_remote().is_none() {
-            return;
-        }
-
-        let state = self.clone();
-        let name = name.to_string();
-        tokio::spawn(async move {
-            if let Err(err) = state
-                .refresh_remote_target_health_and_dependents_with_configured_timeout(&name)
-                .await
-            {
-                tracing::debug!(
-                    target = %name,
-                    error = %err,
-                    "triggered target health recheck did not update cached daemon metadata"
-                );
-            }
-        });
-    }
-
-    pub(crate) fn trigger_remote_target_health_recheck_if_daemon_error(
-        &self,
-        name: &str,
-        err: &anyhow::Error,
-    ) {
-        if anyhow_error_is_unavailable(err) {
-            self.trigger_remote_target_health_recheck(name);
+            tracing::warn!(target = name, %error, "failed to close forwards from previous daemon instance");
         }
     }
 
@@ -523,26 +302,15 @@ impl BrokerState {
 
     async fn verified_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
         let handle = self.configured_target(name)?;
-        if let Err(err) = handle.ensure_daemon_info_cached(name).await {
-            self.trigger_remote_target_health_recheck_if_daemon_error(name, &err);
-            return Err(err);
-        }
+        handle.ensure_daemon_info_cached(name).await?;
         Ok(handle)
     }
 
     fn normalize_target_result<T>(
         &self,
-        name: &str,
+        _name: &str,
         result: Result<T, DaemonClientError>,
     ) -> anyhow::Result<T> {
-        if let Err(err) = &result {
-            if matches!(
-                err.error_kind(),
-                ErrorKind::Unavailable | ErrorKind::Timeout
-            ) {
-                self.trigger_remote_target_health_recheck(name);
-            }
-        }
         result.map_err(DaemonClientError::into_anyhow)
     }
 
@@ -1000,29 +768,7 @@ impl BrokerState {
                 )
                 .into());
             }
-            Err(err) => {
-                if matches!(
-                    err.error_kind(),
-                    ErrorKind::Unavailable | ErrorKind::Timeout
-                ) {
-                    self.trigger_remote_target_health_recheck(&target_name);
-                }
-                if let Ok(info) = target.target_info().await {
-                    if info.daemon_instance_id != record.daemon_instance_id {
-                        target.invalidate_cached_daemon_info(&target_name).await;
-                        let _ = self.remove_exec_session(&record.session_id).await;
-                        return Err(Error::new(
-                            RpcErrorCode::UnknownSession,
-                            format!(
-                                "write_stdin failed: {}",
-                                unknown_process_id_message(&record.session_id)
-                            ),
-                        )
-                        .into());
-                    }
-                }
-                return Err(err.into_anyhow());
-            }
+            Err(err) => return Err(err.into_anyhow()),
         };
 
         // Keep the mapping and transcript view alive until the caller has
@@ -1160,80 +906,6 @@ impl BrokerState {
     }
 }
 
-fn anyhow_error_is_unavailable(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<DaemonClientError>()
-            .is_some_and(|err| {
-                matches!(
-                    err.error_kind(),
-                    ErrorKind::Unavailable | ErrorKind::Timeout
-                )
-            })
-            || cause
-                .downcast_ref::<Error>()
-                .is_some_and(|err| matches!(err.kind, ErrorKind::Unavailable | ErrorKind::Timeout))
-    })
-}
-
 pub(crate) fn unknown_process_id_message(session_id: &str) -> String {
     format!("Unknown process id {session_id}")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime};
-
-    use super::TargetHealthRefreshIntervals;
-    use crate::target::{CachedTargetHealth, CachedTargetHealthStatus};
-
-    #[test]
-    fn maybe_unhealthy_uses_unhealthy_refresh_interval() {
-        let checked_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-        let now = checked_at + Duration::from_secs(20);
-        let intervals = TargetHealthRefreshIntervals {
-            healthy: Duration::from_secs(60),
-            unhealthy: Duration::from_secs(15),
-        };
-        let health = CachedTargetHealth {
-            status: CachedTargetHealthStatus::MaybeUnhealthy,
-            daemon_version: Some("1.0.0".to_string()),
-            daemon_instance_id: Some("daemon-1".to_string()),
-            last_checked_at: checked_at,
-            last_error: Some("temporary failure".to_string()),
-        };
-
-        assert!(intervals.is_due(Some(&health), now));
-    }
-
-    #[test]
-    fn health_recheck_ignores_client_side_error_kinds() {
-        use super::anyhow_error_is_unavailable;
-        use remote_exec_proto::error::Error;
-        use remote_exec_proto::rpc::RpcErrorCode;
-
-        for code in [
-            RpcErrorCode::NotFound,
-            RpcErrorCode::BadRequest,
-            RpcErrorCode::SandboxDenied,
-            RpcErrorCode::StdinClosed,
-        ] {
-            let err = anyhow::Error::new(Error::new(code, "nope"));
-            assert!(
-                !anyhow_error_is_unavailable(&err),
-                "{code:?} must not trigger a health probe"
-            );
-        }
-
-        for code in [
-            RpcErrorCode::RequestTimeout,
-            RpcErrorCode::ForwardUnavailable,
-        ] {
-            let err = anyhow::Error::new(Error::new(code, "retry"));
-            assert!(
-                anyhow_error_is_unavailable(&err),
-                "{code:?} must trigger a health probe"
-            );
-        }
-    }
 }

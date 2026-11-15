@@ -950,7 +950,7 @@ async fn broker_mapping_capacity_evicts_oldest_live_session_and_keeps_transcript
 #[tokio::test]
 async fn exec_stream_survives_connection_rotation() {
     let cluster = support::spawn_mux_cluster_with_extra_config(
-        "connection_rotate_after_ms = 100\n[health_refresh]\nhealthy_interval_ms = 100\nunhealthy_interval_ms = 100\n",
+        "connection_rotate_after_ms = 100\n[liveness]\ninterval_ms = 100\ntimeout_ms = 1000\nmissed_pongs = 3\n",
     )
     .await;
     let started = cluster
@@ -1057,7 +1057,7 @@ async fn write_stdin_input_that_completes_reports_the_exit() {
 #[tokio::test]
 async fn rotation_defers_while_a_forward_is_open() {
     let cluster = support::spawn_mux_cluster_with_extra_config(
-        "connection_rotate_after_ms = 100\n[health_refresh]\nhealthy_interval_ms = 100\nunhealthy_interval_ms = 100\n",
+        "connection_rotate_after_ms = 100\n[liveness]\ninterval_ms = 100\ntimeout_ms = 1000\nmissed_pongs = 3\n",
     )
     .await;
     let echo_addr = support::spawn_tcp_echo().await;

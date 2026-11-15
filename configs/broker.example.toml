@@ -41,7 +41,9 @@
 #connection_rotate_after_ms = 600000
 
 # Optional. Broker-global liveness policy for direct and reverse mux links.
+# Connection health is maintained only by ping/pong and connection events.
 # A link is treated as dead after `missed_pongs` consecutive ping failures.
+# Tool errors and list_targets calls do not trigger extra health probes.
 # Defaults are shown.
 #[liveness]
 #interval_ms = 10000
@@ -62,16 +64,6 @@ disable_structured_content = true
 # such as `remote_exec_command`. Set to false to expose the legacy unprefixed
 # MCP tool names. This does not change `remote-exec` CLI subcommands.
 #prepend_tool_names = true
-
-# Optional periodic background refresh for cached remote target health and
-# daemon metadata. One failed probe marks a target maybe unhealthy; a second
-# consecutive failure marks it unhealthy. Maybe-unhealthy and unhealthy targets
-# use the shorter unhealthy interval until a probe succeeds.
-# `remote_list_targets` performs a bounded recheck for unavailable or unhealthy remote
-# targets and hides stale daemon metadata while a target remains unhealthy.
-#[health_refresh]
-#healthy_interval_ms = 60000
-#unhealthy_interval_ms = 15000
 
 # Optional default-hidden text file tools. All three are disabled by default
 # and must be explicitly enabled before they are listed or callable through MCP.
@@ -114,17 +106,13 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
 # Optional remote-daemon timeout policy. Defaults are shown.
 #[targets.builder-a.timeouts]
 #connect_ms = 5000
-# Maximum time with zero bytes read from the mux transport before the broker
-# treats it as dead. Must exceed the liveness silence window. Set to 0 to
-# disable. Defaults to 120000 (2 minutes).
-#transport_idle_ms = 120000
 # Bounds the total duration of normal daemon RPCs. The long default avoids
 # aborting legitimate patch, file, and image operations on slower targets.
 # exec_command and write_stdin extend this further when yield_time_ms asks the
 # daemon to wait longer.
 #request_ms = 310000
-# Also bounds broker startup and periodic health probes; a timed-out health
-# probe marks the target unhealthy.
+# Bounds metadata initialization for each connection. Failed initialization
+# leaves the target unavailable while reconnect attempts continue.
 #startup_probe_ms = 10000
 
 [targets.builder-b]

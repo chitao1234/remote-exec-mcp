@@ -87,7 +87,7 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
         .await;
 
     assert!(result.text_output.contains("- builder-a: healthy"));
-    assert!(result.text_output.contains("- builder-b: maybe unhealthy"));
+    assert!(result.text_output.contains("- builder-b: unavailable"));
     assert!(result.text_output.contains("- local:"));
     let targets = result.structured_content["targets"].as_array().unwrap();
     let remote: Vec<_> = targets
@@ -117,7 +117,7 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
             {
                 "name": "builder-b",
                 "healthy": false,
-                "health_status": "maybe_unhealthy",
+                "health_status": "unhealthy",
                 "daemon_info": null
             }
         ])
@@ -548,4 +548,19 @@ async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_s
         assert_eq!(result.structured_content["error"]["kind"], "unsupported");
         assert_eq!(result.structured_content["error"]["code"], code);
     }
+}
+
+#[tokio::test]
+async fn list_targets_reads_connection_snapshot_without_network_requests() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let metadata_before = fixture.target_info_call_count().await;
+    let pings_before = fixture.health_call_count().await;
+    for _ in 0..3 {
+        let listed = fixture
+            .call_tool("list_targets", serde_json::json!({}))
+            .await;
+        assert!(listed.structured_content["targets"][0]["daemon_info"].is_object());
+    }
+    assert_eq!(fixture.target_info_call_count().await, metadata_before);
+    assert_eq!(fixture.health_call_count().await, pings_before);
 }

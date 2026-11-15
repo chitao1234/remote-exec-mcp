@@ -17,11 +17,7 @@ async fn broker_executes_through_an_alternative_after_identity_rejection() {
 
 #[tokio::test]
 async fn broker_recovers_from_initial_identity_rejection_without_restart() {
-    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
-        "expected_daemon_id = \"stub-daemon\"",
-        None,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_initially_rejected_stub_daemon().await;
 
     let rejected = fixture
         .raw_call_tool(
@@ -153,7 +149,7 @@ async fn daemon_client_error_does_not_trigger_health_recheck() {
 }
 
 #[tokio::test]
-async fn daemon_timeout_error_triggers_health_recheck() {
+async fn daemon_timeout_error_does_not_trigger_health_recheck() {
     let fixture = support::spawners::spawn_broker_with_retryable_exec_write_error().await;
     let before = fixture.health_call_count().await;
     let session_id = fixture.start_running_session().await;
@@ -177,11 +173,14 @@ async fn daemon_timeout_error_triggers_health_recheck() {
         || false,
     )
     .await;
-    assert_eq!(outcome, support::test_helpers::ReadinessWaitOutcome::Ready);
+    assert_eq!(
+        outcome,
+        support::test_helpers::ReadinessWaitOutcome::TimedOut
+    );
 }
 
 #[tokio::test]
-async fn list_targets_rechecks_cached_daemon_info_after_daemon_instance_mismatch() {
+async fn request_failure_does_not_probe_for_daemon_instance_changes() {
     let fixture = support::spawners::spawn_broker_with_retryable_exec_write_error().await;
 
     let before = fixture
@@ -204,7 +203,7 @@ async fn list_targets_rechecks_cached_daemon_info_after_daemon_instance_mismatch
             }),
         )
         .await;
-    assert!(error.contains("Unknown process id"));
+    assert!(error.contains("request_timeout"), "{error}");
 
     let after = fixture
         .call_tool("list_targets", serde_json::json!({}))

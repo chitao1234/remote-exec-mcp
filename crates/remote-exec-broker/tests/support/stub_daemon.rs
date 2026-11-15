@@ -51,6 +51,7 @@ pub(crate) struct StubDaemonState {
     pub(super) exec_start_behavior: Arc<Mutex<ExecStartBehavior>>,
     pub(super) exec_start_warnings: Arc<Mutex<Vec<ExecWarning>>>,
     pub(super) exec_start_calls: Arc<Mutex<usize>>,
+    pub(super) target_info_calls: Arc<Mutex<usize>>,
     pub(super) health_calls: Arc<Mutex<usize>>,
     pub(super) health_response: Arc<Mutex<StubHealthResponse>>,
     pub(super) last_exec_write_request: Arc<Mutex<Option<ExecWriteRequest>>>,
@@ -86,7 +87,7 @@ pub(super) fn stub_daemon_state(
 ) -> StubDaemonState {
     StubDaemonState {
         target: target.to_string(),
-        welcome_daemon_id: Arc::new(Mutex::new(target.to_string())),
+        welcome_daemon_id: Arc::new(Mutex::new("stub-daemon".to_string())),
         daemon_instance_id: Arc::new(Mutex::new(remote_exec_host::ids::new_instance_id())),
         daemon_session_id: Arc::new(Mutex::new(remote_exec_host::ids::new_exec_session_id())),
         target_hostname: format!("{target}-host"),
@@ -100,6 +101,7 @@ pub(super) fn stub_daemon_state(
         exec_start_behavior: Arc::new(Mutex::new(ExecStartBehavior::Success)),
         exec_start_warnings: Arc::new(Mutex::new(Vec::new())),
         exec_start_calls: Arc::new(Mutex::new(0)),
+        target_info_calls: Arc::new(Mutex::new(0)),
         health_calls: Arc::new(Mutex::new(0)),
         health_response: Arc::new(Mutex::new(StubHealthResponse::Ok)),
         last_exec_write_request: Arc::new(Mutex::new(None)),
@@ -274,6 +276,7 @@ async fn health(State(state): State<StubDaemonState>) -> Response {
 }
 
 async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoResponse> {
+    *state.target_info_calls.lock().await += 1;
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
     Json(TargetInfoResponse {

@@ -121,10 +121,6 @@ mod tests {
             connection_rotate_after: None,
             disable_structured_content: false,
             prepend_tool_names: true,
-            health_refresh_intervals: crate::state::TargetHealthRefreshIntervals {
-                healthy: std::time::Duration::from_secs(60),
-                unhealthy: std::time::Duration::from_secs(15),
-            },
             tools: crate::config::BrokerToolsConfig::default(),
             port_forward_limits: crate::port_forward::BrokerPortForwardLimits::default(),
             host_sandbox: None,

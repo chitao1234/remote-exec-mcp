@@ -1,25 +1,16 @@
 use remote_exec_proto::error::Error;
-use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 
 #[derive(Debug)]
 pub enum DaemonClientError {
     Transport(anyhow::Error),
+    RequestTimeout(anyhow::Error),
     ConnectionRejected(anyhow::Error),
     Rpc { error: Error },
     Decode(anyhow::Error),
 }
 
 impl DaemonClientError {
-    pub fn error_kind(&self) -> ErrorKind {
-        match self {
-            Self::Transport(_) => ErrorKind::Unavailable,
-            Self::ConnectionRejected(_) => ErrorKind::Unavailable,
-            Self::Rpc { error } => error.kind,
-            Self::Decode(_) => ErrorKind::Internal,
-        }
-    }
-
     pub fn rpc_code(&self) -> Option<&str> {
         match self {
             Self::Rpc { error } => Some(error.code.as_str()),
@@ -43,6 +34,9 @@ impl DaemonClientError {
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Rpc { error } => anyhow::Error::new(error),
+            Self::RequestTimeout(error) => {
+                anyhow::Error::new(Error::new(RpcErrorCode::RequestTimeout, error.to_string()))
+            }
             other => anyhow::Error::new(other),
         }
     }
@@ -52,6 +46,7 @@ impl std::fmt::Display for DaemonClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(err) => write!(f, "daemon transport error: {err:#}"),
+            Self::RequestTimeout(err) => write!(f, "daemon request timeout: {err:#}"),
             Self::ConnectionRejected(err) => write!(f, "daemon connection rejected: {err:#}"),
             Self::Decode(err) => {
                 let message = err.to_string();
@@ -70,9 +65,10 @@ impl std::error::Error for DaemonClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Rpc { error } => Some(error),
-            Self::Transport(err) | Self::ConnectionRejected(err) | Self::Decode(err) => {
-                Some(err.as_ref())
-            }
+            Self::Transport(err)
+            | Self::RequestTimeout(err)
+            | Self::ConnectionRejected(err)
+            | Self::Decode(err) => Some(err.as_ref()),
         }
     }
 }

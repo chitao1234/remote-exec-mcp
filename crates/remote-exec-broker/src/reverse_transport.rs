@@ -20,7 +20,7 @@ type BoxIo = Box<dyn ReverseIo>;
 
 struct ReverseTarget {
     mux_link: crate::daemon_client::DaemonLinkSlot,
-    expected_daemon_id: Option<String>,
+    config: crate::config::TargetConfig,
 }
 
 struct ReverseTransportInner {
@@ -75,8 +75,8 @@ impl ReverseTransportManager {
             targets.insert(
                 name.clone(),
                 ReverseTarget {
-                    mux_link: Arc::new(std::sync::RwLock::new(None)),
-                    expected_daemon_id: target.expected_daemon_id.clone(),
+                    mux_link: crate::daemon_client::DaemonLinkSlot::default(),
+                    config: target.clone(),
                 },
             );
         }
@@ -235,7 +235,7 @@ async fn accept_reverse_connection(
             authenticated_target == &registration.target,
             "reverse TLS client certificate identity does not match registered target"
         );
-        if let Some(expected) = &target.expected_daemon_id {
+        if let Some(expected) = &target.config.expected_daemon_id {
             anyhow::ensure!(
                 daemon_principal == expected,
                 "reverse TLS daemon principal `{daemon_principal}` does not match expected `{expected}`"
@@ -258,7 +258,7 @@ async fn accept_reverse_connection(
     let link =
         crate::daemon_link::DaemonLink::connect_io(&registration.target, io, &inner.broker_id)
             .await?;
-    if let Some(expected) = &target.expected_daemon_id {
+    if let Some(expected) = &target.config.expected_daemon_id {
         anyhow::ensure!(
             &link.welcome().daemon_id == expected,
             "reverse daemon `{}` welcomed as `{}` instead of expected `{expected}`",
@@ -266,10 +266,9 @@ async fn accept_reverse_connection(
             link.welcome().daemon_id
         );
     }
-    *target
-        .mux_link
-        .write()
-        .expect("reverse mux link lock poisoned") = Some(Arc::new(link));
+    link.initialize(&registration.target, &target.config)
+        .await?;
+    target.mux_link.install(Arc::new(link));
     tracing::info!(target = %registration.target, "reverse mux connection established");
     Ok(())
 }
