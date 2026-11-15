@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use remote_exec_daemon::config::ProcessEnvironment;
 #[cfg(unix)]
-use remote_exec_proto::rpc::ExecResponse;
+use support::exec::CollectedExec;
 use support::exec::{ExecStartRequest, ExecWriteRequest};
 #[cfg(windows)]
 use support::spawn::WindowsPtyTestBackend;
@@ -307,7 +307,7 @@ async fn assert_windows_tty_session_answers_terminal_queries(
         .await;
 
     assert!(
-        started.output().running,
+        started.running(),
         "{} start response: {started:#?}",
         backend.name()
     );
@@ -328,12 +328,12 @@ async fn assert_windows_tty_session_answers_terminal_queries(
         .await;
 
     assert!(
-        polled.output().running,
+        polled.running(),
         "{} poll response: {polled:#?}",
         backend.name()
     );
 
-    let combined_output = format!("{}{}", started.output().output, polled.output().output);
+    let combined_output = format!("{}{}", started.output, polled.output);
     let normalized_output = combined_output.to_ascii_lowercase();
     assert!(
         normalized_output.contains("hello"),
@@ -375,7 +375,7 @@ async fn assert_windows_bare_lf_advances_pty_line_reader(
         .await;
 
     assert!(
-        started.output().running,
+        started.running(),
         "{} start response: {started:#?}",
         backend.name()
     );
@@ -385,8 +385,7 @@ async fn assert_windows_bare_lf_advances_pty_line_reader(
         .expect("live session")
         .to_string();
     let (exit_code, combined_output) =
-        write_and_collect_session_output(fixture, &session_id, "ping\n", &started.output().output)
-            .await;
+        write_and_collect_session_output(fixture, &session_id, "ping\n", &started.output).await;
 
     let normalized_output = strip_terminal_noise(&combined_output);
 
@@ -422,17 +421,17 @@ async fn assert_windows_powershell_command_quoting(
         .await;
 
     assert_eq!(
-        response.output().exit_code,
+        response.exit_code,
         Some(0),
         "{} response: {response:#?}",
         backend.name()
     );
     assert_eq!(
-        normalize_windows_pty_completed_output_for_assert(backend, &response.output().output),
+        normalize_windows_pty_completed_output_for_assert(backend, &response.output),
         r#"plain|two words|quote "mark"|trail\|C:\Program Files\Test Folder\"#,
         "{} output: {:?}",
         backend.name(),
-        response.output().output
+        response.output
     );
 }
 
@@ -454,25 +453,25 @@ async fn assert_windows_cmd_command_quoting(
         .await;
 
     assert_eq!(
-        response.output().exit_code,
+        response.exit_code,
         Some(0),
         "{backend_name} response: {response:#?}"
     );
-    let output = strip_terminal_noise(&response.output().output).replace('\r', "");
+    let output = strip_terminal_noise(&response.output).replace('\r', "");
     assert!(
         output.contains("\"A & B\"\n"),
         "{backend_name} output: {:?}",
-        response.output().output
+        response.output
     );
     assert!(
         output.contains("for:alpha:beta\n"),
         "{backend_name} output: {:?}",
-        response.output().output
+        response.output
     );
     assert!(
         !output.contains(r#"\""#),
         "{backend_name} output still has escaped quotes: {:?}",
-        response.output().output
+        response.output
     );
 }
 
@@ -496,7 +495,7 @@ async fn assert_windows_git_bash_tty_read_line(
         .await;
 
     assert!(
-        started.output().running,
+        started.running(),
         "{} start response: {started:#?}",
         backend.name()
     );
@@ -505,8 +504,7 @@ async fn assert_windows_git_bash_tty_read_line(
         .expect("live session")
         .to_string();
     let (exit_code, combined_output) =
-        write_and_collect_session_output(fixture, &session_id, "ping\n", &started.output().output)
-            .await;
+        write_and_collect_session_output(fixture, &session_id, "ping\n", &started.output).await;
 
     let normalized_output = strip_terminal_noise(&combined_output).replace('\r', "");
 
@@ -551,17 +549,17 @@ async fn assert_windows_git_bash_command_quoting(
         .await;
 
     assert_eq!(
-        response.output().exit_code,
+        response.exit_code,
         Some(0),
         "{} response: {response:#?}",
         backend.name()
     );
     assert_eq!(
-        normalize_windows_pty_completed_output_for_assert(backend, &response.output().output),
+        normalize_windows_pty_completed_output_for_assert(backend, &response.output),
         r#"two words|quote "mark"|literal $HOME & | ; * ?|C:\Program Files\Test Folder\"#,
         "{} output: {:?}",
         backend.name(),
-        response.output().output
+        response.output
     );
 }
 
@@ -596,9 +594,9 @@ async fn write_and_collect_session_output(
         .await;
 
     let mut combined_output = initial_output.to_string();
-    combined_output.push_str(&response.output().output);
+    combined_output.push_str(&response.output);
 
-    let exit_code = if response.output().running {
+    let exit_code = if response.running() {
         let tail = fixture
             .exec_and_collect::<ExecWriteRequest>(
                 "/v1/exec/write",
@@ -610,10 +608,10 @@ async fn write_and_collect_session_output(
                 },
             )
             .await;
-        combined_output.push_str(&tail.output().output);
-        tail.output().exit_code
+        combined_output.push_str(&tail.output);
+        tail.exit_code
     } else {
-        response.output().exit_code
+        response.exit_code
     };
 
     (exit_code, combined_output)

@@ -185,27 +185,27 @@ pub(crate) async fn assert_no_stub_task_panics(state: &StubDaemonState) {
     .await;
 }
 
-pub(super) async fn spawn_plain_http_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_plain_http_daemon(ExecWriteBehavior::Success).await
+pub(super) async fn spawn_plain_mux_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
+    spawn_plain_mux_daemon(ExecWriteBehavior::Success).await
 }
 
-pub(super) async fn spawn_plain_http_retryable_exec_write_daemon()
+pub(super) async fn spawn_plain_mux_retryable_exec_write_daemon()
 -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_plain_http_daemon(ExecWriteBehavior::TemporaryFailureOnce).await
+    spawn_plain_mux_daemon(ExecWriteBehavior::TemporaryFailureOnce).await
 }
 
-pub(super) async fn spawn_plain_http_unknown_session_exec_write_daemon()
+pub(super) async fn spawn_plain_mux_unknown_session_exec_write_daemon()
 -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_plain_http_daemon(ExecWriteBehavior::UnknownSession).await
+    spawn_plain_mux_daemon(ExecWriteBehavior::UnknownSession).await
 }
 
-async fn spawn_plain_http_daemon(
+async fn spawn_plain_mux_daemon(
     exec_write_behavior: ExecWriteBehavior,
 ) -> (std::net::SocketAddr, StubDaemonState) {
-    spawn_plain_http_daemon_with_platform(exec_write_behavior, "linux", true).await
+    spawn_plain_mux_daemon_with_platform(exec_write_behavior, "linux", true).await
 }
 
-pub(super) async fn spawn_plain_http_daemon_with_platform(
+pub(super) async fn spawn_plain_mux_daemon_with_platform(
     exec_write_behavior: ExecWriteBehavior,
     platform: &str,
     supports_pty: bool,
@@ -218,19 +218,19 @@ pub(super) async fn spawn_plain_http_daemon_with_platform(
         platform,
         supports_pty,
     );
-    spawn_named_plain_http_daemon_on_listener(listener, state.clone()).await;
+    spawn_named_plain_mux_daemon_on_listener(listener, state.clone()).await;
     (addr, state)
 }
 
-pub(super) async fn spawn_named_plain_http_daemon_on_addr(
+pub(super) async fn spawn_named_plain_mux_daemon_on_addr(
     addr: std::net::SocketAddr,
     state: StubDaemonState,
 ) {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    spawn_named_plain_http_daemon_on_listener(listener, state).await;
+    spawn_named_plain_mux_daemon_on_listener(listener, state).await;
 }
 
-pub(super) async fn spawn_named_plain_http_daemon_on_listener(
+pub(super) async fn spawn_named_plain_mux_daemon_on_listener(
     listener: tokio::net::TcpListener,
     state: StubDaemonState,
 ) {
@@ -253,11 +253,11 @@ pub(super) async fn spawn_named_plain_http_daemon_on_listener(
     assert_no_stub_task_panics(&task_state).await;
 }
 
-pub(crate) async fn spawn_plain_http_stub_on_listener(
+pub(crate) async fn spawn_plain_mux_stub_on_listener(
     listener: tokio::net::TcpListener,
     state: StubDaemonState,
 ) {
-    spawn_named_plain_http_daemon_on_listener(listener, state).await;
+    spawn_named_plain_mux_daemon_on_listener(listener, state).await;
 }
 
 async fn target_info(state: StubDaemonState) -> TargetInfoResponse {

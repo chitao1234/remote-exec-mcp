@@ -51,7 +51,7 @@ pub(super) async fn exec_start(
     let daemon_session_id = state.daemon_session_id.lock().await.clone();
 
     state.exec_finished.send_replace(false);
-    let body = match behavior {
+    match behavior {
         ExecStartBehavior::Success => serde_json::to_value(ExecControlResponse {
             daemon_session_id,
             daemon_instance_id,
@@ -61,9 +61,7 @@ pub(super) async fn exec_start(
         ExecStartBehavior::RunningMissingDaemonSessionId => {
             serde_json::json!({ "daemon_session_id": "", "daemon_instance_id": daemon_instance_id, "warnings": warnings })
         }
-    };
-
-    body
+    }
 }
 
 // Keep malformed payload injection separate from ordinary typed RPC helpers.

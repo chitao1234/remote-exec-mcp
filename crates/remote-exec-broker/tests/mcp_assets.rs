@@ -32,7 +32,7 @@ async fn apply_patch_returns_plain_text_without_structured_output() {
 
 #[tokio::test]
 async fn apply_patch_forwards_to_explicitly_enabled_insecure_http_target() {
-    let fixture = support::spawn_broker_with_plain_http_stub_daemon().await;
+    let fixture = support::spawn_broker_with_plain_mux_stub_daemon().await;
     let result = fixture
         .call_tool(
             "apply_patch",

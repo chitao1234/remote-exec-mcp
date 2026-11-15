@@ -71,15 +71,7 @@ impl CppDaemonBrokerFixture {
         extra_daemon_config: &str,
         extra_broker_config: &str,
     ) -> Option<Self> {
-        Self::spawn_with_transport(
-            extra_daemon_config,
-            extra_broker_config,
-            true,
-            None,
-            None,
-            None,
-        )
-        .await
+        Self::spawn_with_transport(extra_daemon_config, extra_broker_config, None, None, None).await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -98,15 +90,7 @@ impl CppDaemonBrokerFixture {
             daemon_cert: cert_dir.join("server.pem"),
             daemon_key: cert_dir.join("server.key"),
         };
-        Self::spawn_with_transport(
-            extra_daemon_config,
-            "",
-            true,
-            Some((None, certs)),
-            None,
-            None,
-        )
-        .await
+        Self::spawn_with_transport(extra_daemon_config, "", Some((None, certs)), None, None).await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -139,7 +123,6 @@ impl CppDaemonBrokerFixture {
         Self::spawn_with_transport(
             &daemon_extra,
             "",
-            true,
             Some((Some(cert_dir), certs)),
             Some(daemon_id),
             Some(broker_id),
@@ -148,27 +131,26 @@ impl CppDaemonBrokerFixture {
     }
 
     pub async fn spawn_mux() -> Option<Self> {
-        Self::spawn_with_transport("", "", true, None, None, None).await
+        Self::spawn_with_transport("", "", None, None, None).await
     }
 
     pub async fn spawn_mux_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
-        Self::spawn_with_transport(extra_daemon_config, "", true, None, None, None).await
+        Self::spawn_with_transport(extra_daemon_config, "", None, None, None).await
     }
 
     pub async fn spawn_mux_with_daemon_config_for_workdir(
         config: impl FnOnce(&Path) -> String,
     ) -> Option<Self> {
-        Self::spawn_with_transport_config(config, "", true, None, None, None).await
+        Self::spawn_with_transport_config(config, "", None, None, None).await
     }
 
     pub async fn spawn_mux_with_broker_config(extra_broker_config: &str) -> Option<Self> {
-        Self::spawn_with_transport("", extra_broker_config, true, None, None, None).await
+        Self::spawn_with_transport("", extra_broker_config, None, None, None).await
     }
 
     async fn spawn_with_transport(
         extra_daemon_config: &str,
         extra_broker_config: &str,
-        mux: bool,
         #[cfg(feature = "broker-tls")] tls: Option<(Option<TempDir>, TestCerts)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
         expected_daemon_id: Option<&str>,
@@ -177,7 +159,6 @@ impl CppDaemonBrokerFixture {
         Self::spawn_with_transport_config(
             |_| extra_daemon_config.to_string(),
             extra_broker_config,
-            mux,
             #[cfg(feature = "broker-tls")]
             tls,
             #[cfg(not(feature = "broker-tls"))]
@@ -191,7 +172,6 @@ impl CppDaemonBrokerFixture {
     async fn spawn_with_transport_config(
         build_daemon_config: impl FnOnce(&Path) -> String,
         extra_broker_config: &str,
-        mux: bool,
         #[cfg(feature = "broker-tls")] tls: Option<(Option<TempDir>, TestCerts)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
         expected_daemon_id: Option<&str>,
@@ -269,24 +249,23 @@ impl CppDaemonBrokerFixture {
         #[cfg(feature = "broker-tls")]
         let broker_target = if let Some(certs) = certs.as_ref() {
             format!(
-                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\nmux = {}\n{}",
+                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\n{}",
                 daemon_addr.port(),
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_key.display().to_string()),
-                mux,
                 expected_daemon_id
                     .map(|id| format!("expected_daemon_id = \"{id}\""))
                     .unwrap_or_else(|| format!("expected_daemon_name = \"{CPP_TARGET}\"")),
             )
         } else {
             format!(
-                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = {mux}\nexpected_daemon_name = \"{CPP_TARGET}\""
+                "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{CPP_TARGET}\""
             )
         };
         #[cfg(not(feature = "broker-tls"))]
         let broker_target = format!(
-            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = {mux}\nexpected_daemon_name = \"{CPP_TARGET}\""
+            "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{CPP_TARGET}\""
         );
 
         write_broker_config(
@@ -487,7 +466,7 @@ impl CppMuxPairBrokerFixture {
             )
             .await;
             target_configs.push(format!(
-                "[targets.{target}]\nbase_url = \"http://{}\"\nallow_insecure_http = true\nmux = true\nexpected_daemon_name = \"{target}\"",
+                "[targets.{target}]\nbase_url = \"http://{}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{target}\"",
                 proxy.listen_addr
             ));
             proxies.push(proxy);
@@ -690,7 +669,6 @@ impl CrashableCppDaemonBrokerFixture {
                 r#"[targets.{target}]
 base_url = "http://{daemon_addr}"
 allow_insecure_http = true
-mux = true
 expected_daemon_name = "{target}"
 
 [local]

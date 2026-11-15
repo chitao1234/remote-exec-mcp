@@ -7,14 +7,11 @@ use anyhow::Context;
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinInput};
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::rpc::{
-    ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
-    ExecWarning,
-};
+use remote_exec_proto::rpc::{ExecStartRequest, ExecWarning};
 
 use crate::exec_transcripts::{ExecFetch, ExecViewStatus};
 use crate::mcp_server::ToolCallOutput;
-use format::{format_exec_text_with_status, prepend_warning_text};
+use format::{format_exec_text, prepend_warning_text};
 
 struct WriteStdinCompletion {
     output: ToolCallOutput,
@@ -192,63 +189,29 @@ fn push_output(
     fetch: &ExecFetch,
     warnings: Vec<ExecWarning>,
 ) -> anyhow::Result<ToolCallOutput> {
-    let chunk_id = new_chunk_id();
-    let output = ExecOutputResponse {
-        daemon_instance_id: String::new(),
-        running: fetch.running,
-        chunk_id: Some(chunk_id),
+    let result = CommandToolResult {
+        target,
+        chunk_id: Some(new_chunk_id()),
         wall_time_seconds: fetch.wall_time_seconds,
         exit_code: fetch.exit_code,
+        session_id: fetch
+            .running
+            .then(|| session_id.unwrap_or_default().to_string()),
+        session_command: Some(session_command),
         original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
         output: fetch.text.clone(),
-        warnings: warnings.clone(),
+        status: fetch.status.wire_value().to_string(),
+        output_path: fetch.output_path.clone(),
+        next_offset: fetch.to_offset,
+        total_bytes: fetch.total_bytes,
+        gap: fetch.gap,
+        earliest_offset: fetch.earliest_offset,
+        warnings,
     };
-    let response = if fetch.running {
-        ExecResponse::Running(ExecRunningResponse {
-            daemon_session_id: session_id.unwrap_or_default().to_string(),
-            output,
-        })
-    } else {
-        ExecResponse::Completed(ExecCompletedResponse { output })
-    };
-    let status_note = match fetch.status {
-        ExecViewStatus::Running => None,
-        ExecViewStatus::Exited if fetch.exit_code.is_some() => None,
-        ExecViewStatus::Exited => Some("Process exited".to_string()),
-        ExecViewStatus::Lost => {
-            Some("Process lost: the daemon no longer has this session".to_string())
-        }
-    };
-    let text = prepend_warning_text(
-        format_exec_text_with_status(
-            Some(session_command.as_str()),
-            &response,
-            session_id,
-            status_note.as_deref(),
-        ),
-        &warnings,
-    );
+    let text = prepend_warning_text(format_exec_text(&result), &result.warnings);
     Ok(ToolCallOutput::text_and_structured(
         text,
-        serde_json::to_value(CommandToolResult {
-            target,
-            chunk_id: response.output().chunk_id.clone(),
-            wall_time_seconds: fetch.wall_time_seconds,
-            exit_code: fetch.exit_code,
-            session_id: fetch
-                .running
-                .then(|| session_id.unwrap_or_default().to_string()),
-            session_command: Some(session_command),
-            original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
-            output: fetch.text.clone(),
-            status: fetch.status.wire_value().to_string(),
-            output_path: fetch.output_path.clone(),
-            next_offset: fetch.to_offset,
-            total_bytes: fetch.total_bytes,
-            gap: fetch.gap,
-            earliest_offset: fetch.earliest_offset,
-            warnings,
-        })?,
+        serde_json::to_value(result)?,
     ))
 }
 

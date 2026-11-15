@@ -36,12 +36,12 @@ fn pty_size_output_matches(output: &str, rows: u16, cols: u16) -> bool {
 
 async fn collect_exec_output_until_exit(
     fixture: &support::fixture::DaemonFixture,
-    mut response: ExecResponse,
+    mut response: CollectedExec,
 ) -> (Option<i32>, String) {
-    let mut output = response.output().output.clone();
+    let mut output = response.output.clone();
     for _ in 0..4 {
         if !response.running() {
-            return (response.output().exit_code, output);
+            return (response.exit_code, output);
         }
 
         let next = fixture
@@ -58,7 +58,7 @@ async fn collect_exec_output_until_exit(
                 },
             )
             .await;
-        output.push_str(&next.output().output);
+        output.push_str(&next.output);
         response = next;
     }
 
@@ -75,9 +75,9 @@ async fn exec_start_returns_a_live_session_for_long_running_tty_processes() {
         )
         .await;
 
-    assert!(response.output().running);
+    assert!(response.running());
     assert!(response.daemon_session_id().is_some());
-    assert!(response.output().output.contains("ready"));
+    assert!(response.output.contains("ready"));
 }
 
 #[tokio::test]
@@ -133,14 +133,14 @@ async fn exec_start_includes_session_limit_warning_when_threshold_crossed() {
         )
         .await;
 
-    assert!(response.output().running, "{response:#?}");
-    assert_eq!(response.output().warnings.len(), 1);
+    assert!(response.running(), "{response:#?}");
+    assert_eq!(response.warnings.len(), 1);
     assert_eq!(
-        response.output().warnings[0].wire_code(),
+        response.warnings[0].wire_code(),
         "exec_session_limit_approaching"
     );
     assert_eq!(
-        response.output().warnings[0].message,
+        response.warnings[0].message,
         format!("Target `{DEFAULT_TEST_TARGET}` now has 1 open exec sessions.")
     );
 }
@@ -178,11 +178,8 @@ async fn exec_start_uses_login_shell_by_default_when_login_is_omitted() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0), "{response:#?}");
-    assert!(
-        response.output().output.contains("from_profile"),
-        "{response:#?}"
-    );
+    assert_eq!(response.exit_code, Some(0), "{response:#?}");
+    assert!(response.output.contains("from_profile"), "{response:#?}");
 }
 
 #[tokio::test]
@@ -210,8 +207,8 @@ async fn exec_start_uses_configured_default_shell_when_shell_is_omitted() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "default-ready");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "default-ready");
 }
 
 #[cfg(target_os = "macos")]
@@ -247,9 +244,9 @@ async fn macos_login_profiles_work_in_pipe_and_pty_modes() {
                         ),
                     )
                     .await;
-                assert_eq!(response.output().exit_code, Some(0), "{response:#?}");
+                assert_eq!(response.exit_code, Some(0), "{response:#?}");
                 assert_eq!(
-                    response.output().output,
+                    response.output,
                     if login == Some(false) {
                         "unset"
                     } else {
@@ -310,8 +307,8 @@ async fn exec_start_uses_non_login_shell_when_policy_disabled_and_login_is_omitt
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0), "{response:#?}");
-    assert_eq!(response.output().output, "");
+    assert_eq!(response.exit_code, Some(0), "{response:#?}");
+    assert_eq!(response.output, "");
 }
 
 #[tokio::test]
@@ -366,8 +363,8 @@ async fn env_overlay_is_applied_in_pipe_mode() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, EXPECTED_ENV_OVERLAY_OUTPUT);
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, EXPECTED_ENV_OVERLAY_OUTPUT);
 }
 
 #[tokio::test]
@@ -412,8 +409,8 @@ async fn env_overlay_prefers_lang_c_plus_lc_ctype_when_c_utf8_is_unavailable() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "C|en_US.UTF-8|");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "C|en_US.UTF-8|");
 }
 
 #[tokio::test]
@@ -438,8 +435,8 @@ async fn env_overlay_falls_back_to_lang_c_only_when_no_utf8_locale_is_available(
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "C||");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "C||");
 }
 
 #[tokio::test]
@@ -457,9 +454,9 @@ async fn exec_push_preserves_output_larger_than_the_default_preview() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().original_token_count, Some(12_500));
-    assert_eq!(response.output().output, "x ".repeat(25_000));
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.original_token_count, Some(12_500));
+    assert_eq!(response.output, "x ".repeat(25_000));
 }
 
 #[tokio::test]
@@ -477,8 +474,8 @@ async fn exec_push_preserves_complete_output() {
         )
         .await;
 
-    assert_eq!(response.output().original_token_count, Some(25));
-    assert_eq!(response.output().output, "a".repeat(100));
+    assert_eq!(response.original_token_count, Some(25));
+    assert_eq!(response.output, "a".repeat(100));
 }
 
 #[tokio::test]
@@ -496,8 +493,8 @@ async fn exec_push_preserves_trailing_newline() {
         )
         .await;
 
-    assert_eq!(response.output().original_token_count, Some(2));
-    assert_eq!(response.output().output, "one two\n");
+    assert_eq!(response.original_token_count, Some(2));
+    assert_eq!(response.output, "one two\n");
 }
 
 #[tokio::test]
@@ -515,9 +512,9 @@ async fn exec_output_drains_late_output_after_exit() {
         )
         .await;
 
-    assert!(!response.output().running);
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "late tail");
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "late tail");
 }
 
 #[tokio::test]
@@ -535,9 +532,9 @@ async fn exec_output_preserves_pipe_mode_output_after_external_pipeline_steps() 
         )
         .await;
 
-    assert!(!response.output().running);
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "marker\nexternal\ndone\n");
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "marker\nexternal\ndone\n");
 }
 
 #[tokio::test]
@@ -553,7 +550,7 @@ async fn exec_push_preserves_all_pty_output_between_collections() {
             ),
         )
         .await;
-    assert!(started.output().running);
+    assert!(started.running());
 
     let response = fixture
         .exec_and_collect::<ExecWriteRequest>(
@@ -570,9 +567,9 @@ async fn exec_push_preserves_all_pty_output_between_collections() {
         )
         .await;
 
-    assert!(response.output().running);
-    assert_eq!(response.output().original_token_count, Some(7));
-    assert_eq!(response.output().output, "one two three four five six");
+    assert!(response.running());
+    assert_eq!(response.original_token_count, Some(7));
+    assert_eq!(response.output, "one two three four five six");
 }
 
 #[tokio::test]
@@ -619,7 +616,7 @@ async fn exec_write_round_trips_pty_input_without_echo_assumptions() {
         )
         .await;
 
-    assert!(started.output().running);
+    assert!(started.running());
 
     let response = fixture
         .exec_and_collect::<ExecWriteRequest>(
@@ -636,13 +633,8 @@ async fn exec_write_round_trips_pty_input_without_echo_assumptions() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert!(
-        response
-            .output()
-            .output
-            .contains("__RESULT__:ping pong:__END__")
-    );
+    assert_eq!(response.exit_code, Some(0));
+    assert!(response.output.contains("__RESULT__:ping pong:__END__"));
 }
 
 #[tokio::test]
@@ -658,7 +650,7 @@ async fn exec_write_resizes_pty_before_polling_output() {
             ),
         )
         .await;
-    assert!(started.output().running);
+    assert!(started.running());
 
     let response = fixture
         .exec_and_collect::<ExecWriteRequest>(
@@ -678,11 +670,11 @@ async fn exec_write_resizes_pty_before_polling_output() {
         )
         .await;
 
-    assert!(response.output().running);
+    assert!(response.running());
     assert!(
-        pty_size_output_matches(&response.output().output, 33, 101),
+        pty_size_output_matches(&response.output, 33, 101),
         "PTY size output did not include resized dimensions: {:?}",
-        response.output().output
+        response.output
     );
 }
 
@@ -695,7 +687,7 @@ async fn exec_write_rejects_zero_pty_size() {
             &unix_start_request("sleep 30", true, Some(250)),
         )
         .await;
-    assert!(started.output().running);
+    assert!(started.running());
 
     let err = fixture
         .rpc_error(

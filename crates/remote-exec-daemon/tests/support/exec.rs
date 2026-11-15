@@ -2,10 +2,7 @@
 #![allow(dead_code, reason = "shared by daemon integration tests")]
 use remote_exec_mux::{read_frame, read_response_json, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::{
-    ExecCompletedResponse, ExecControlResponse, ExecOutputResponse, ExecResponse,
-    ExecRunningResponse,
-};
+use remote_exec_proto::rpc::{ExecControlResponse, ExecWarning};
 use remote_exec_proto::wire_contract::{ExecAck, ExecAttach, ExecExit, ExecOutputChunk, GapInfo};
 use serde::Serialize;
 use std::time::Duration;
@@ -43,12 +40,31 @@ impl CollectRequest for ExecWriteRequest {
     }
 }
 
+/// Captured push output for daemon behavior assertions; never serialized.
+#[derive(Debug)]
+pub struct CollectedExec {
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub original_token_count: Option<u32>,
+    pub warnings: Vec<ExecWarning>,
+    session_id: Option<String>,
+}
+
+impl CollectedExec {
+    pub fn running(&self) -> bool {
+        self.session_id.is_some()
+    }
+    pub fn daemon_session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+}
+
 impl super::fixture::DaemonFixture {
     pub async fn exec_and_collect<Req: CollectRequest>(
         &self,
         path: &str,
         body: &Req,
-    ) -> ExecResponse {
+    ) -> CollectedExec {
         let operation = match path {
             "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecStart,
             "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
@@ -111,25 +127,12 @@ impl super::fixture::DaemonFixture {
         tokio::io::AsyncWriteExt::shutdown(&mut stream)
             .await
             .unwrap();
-        let output = ExecOutputResponse {
-            daemon_instance_id: ack.daemon_instance_id,
-            running: exit.is_none(),
-            chunk_id: None,
-            wall_time_seconds: exit
-                .as_ref()
-                .map_or(0.0, |event| event.wall_time_ms as f64 / 1000.0),
-            exit_code: exit.map(|event| event.code),
+        CollectedExec {
             original_token_count: Some(text.len().div_ceil(4) as u32),
             output: text,
+            exit_code: exit.as_ref().map(|event| event.code),
             warnings: ack.warnings,
-        };
-        if output.running {
-            ExecResponse::Running(ExecRunningResponse {
-                daemon_session_id: ack.daemon_session_id,
-                output,
-            })
-        } else {
-            ExecResponse::Completed(ExecCompletedResponse { output })
+            session_id: exit.is_none().then_some(ack.daemon_session_id),
         }
     }
 }

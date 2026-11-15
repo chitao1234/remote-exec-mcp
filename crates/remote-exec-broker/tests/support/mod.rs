@@ -28,7 +28,7 @@ pub mod test_helpers {
     unused_imports,
     reason = "Some broker integration test crates use this root re-export"
 )]
-pub use spawners::spawn_broker_with_plain_http_stub_daemon;
+pub use spawners::spawn_broker_with_plain_mux_stub_daemon;
 
 pub fn assert_correlated_tool_error(
     error: &str,

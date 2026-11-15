@@ -13,9 +13,9 @@ use super::streamable_http_child::{
 };
 use super::stub_daemon::{
     ExecWriteBehavior, StubDaemonState, set_file_tool_support, set_port_forward_support,
-    set_transfer_compression_support, spawn_plain_http_daemon_with_platform,
-    spawn_plain_http_retryable_exec_write_daemon, spawn_plain_http_stub_daemon,
-    spawn_plain_http_stub_on_listener, spawn_plain_http_unknown_session_exec_write_daemon,
+    set_transfer_compression_support, spawn_plain_mux_daemon_with_platform,
+    spawn_plain_mux_retryable_exec_write_daemon, spawn_plain_mux_stub_daemon,
+    spawn_plain_mux_stub_on_listener, spawn_plain_mux_unknown_session_exec_write_daemon,
     stub_daemon_state,
 };
 use super::test_helpers::{DEFAULT_TEST_TARGET, XP_TEST_TARGET, toml_string};
@@ -38,7 +38,7 @@ impl DelayedTargetFixture {
             .await
             .take()
             .expect("late target listener should only be consumed once");
-        spawn_plain_http_stub_on_listener(
+        spawn_plain_mux_stub_on_listener(
             listener,
             stub_daemon_state(target, ExecWriteBehavior::Success, "linux", true),
         )
@@ -81,7 +81,7 @@ struct LocalBrokerConfig<'a> {
     extra_config: Option<&'a str>,
 }
 
-async fn spawn_unavailable_plain_http_target() -> std::net::SocketAddr {
+async fn spawn_unavailable_plain_mux_target() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -111,7 +111,6 @@ fn render_broker_target(target: &BrokerConfigTarget<'_>) -> String {
             r#"[targets.{name}]
 base_url = {base_url}
 allow_insecure_http = true
-mux = false
 expected_daemon_name = {expected_daemon_name}
 {extra_config}"#,
             name = target.name,
@@ -126,7 +125,6 @@ base_url = {base_url}
 ca_pem = {ca_pem}
 client_cert_pem = {client_cert_pem}
 client_key_pem = {client_key_pem}
-mux = false
 expected_daemon_name = {expected_daemon_name}
 {extra_config}"#,
             name = target.name,
@@ -339,13 +337,13 @@ async fn serve_broker_child_stdio(
 }
 
 pub async fn spawn_broker_with_stub_daemon() -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
 pub async fn spawn_broker_with_alternative_stub_daemon() -> BrokerFixture {
-    let (primary_addr, primary_state) = spawn_plain_http_stub_daemon().await;
-    let (alternative_addr, alternative_state) = spawn_plain_http_stub_daemon().await;
+    let (primary_addr, primary_state) = spawn_plain_mux_stub_daemon().await;
+    let (alternative_addr, alternative_state) = spawn_plain_mux_stub_daemon().await;
     *primary_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
     *alternative_state.welcome_daemon_id.lock().await = "stub-daemon".to_string();
     spawn_broker_fixture_with_stub_target(
@@ -362,12 +360,12 @@ pub async fn spawn_broker_with_alternative_stub_daemon() -> BrokerFixture {
 pub async fn spawn_broker_with_stub_daemon_and_extra_config(
     extra_top_level: &str,
 ) -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, Some(extra_top_level)).await
 }
 
 pub async fn spawn_broker_with_initially_rejected_stub_daemon() -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     *stub_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
     spawn_broker_fixture_with_stub_target(
         addr,
@@ -382,7 +380,7 @@ pub async fn spawn_broker_with_stub_daemon_and_extra_target_config(
     extra_target_config: &str,
     extra_top_level: Option<&str>,
 ) -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     spawn_broker_fixture_with_stub_target(
         addr,
         stub_state,
@@ -404,13 +402,13 @@ pub async fn spawn_broker_with_stub_daemon_without_file_tool_support(
         true,
     );
     set_file_tool_support(&mut stub_state, false);
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, Some(extra_top_level)).await
 }
 
 pub async fn spawn_broker_config_with_stub_daemon() -> BrokerConfigFixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     broker_config_fixture_from_config(
         tempdir,
         &[BrokerConfigTarget {
@@ -484,7 +482,7 @@ pub async fn spawn_broker_local_only_with_port_forward_limits(
 
 pub async fn spawn_streamable_http_broker_with_stub_daemon() -> HttpBrokerFixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let (daemon_addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (daemon_addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     let broker_config = write_broker_fixture_config(
         &tempdir,
         &[BrokerConfigTarget {
@@ -529,7 +527,7 @@ pub async fn spawn_broker_with_stub_daemon_platform(
     supports_pty: bool,
 ) -> BrokerFixture {
     let (addr, stub_state) =
-        spawn_plain_http_daemon_with_platform(ExecWriteBehavior::Success, platform, supports_pty)
+        spawn_plain_mux_daemon_with_platform(ExecWriteBehavior::Success, platform, supports_pty)
             .await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
@@ -544,7 +542,7 @@ pub async fn spawn_broker_with_stub_port_forward_version(version: u32) -> Broker
         true,
     );
     set_port_forward_support(&mut stub_state, true, version);
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
@@ -564,7 +562,7 @@ pub async fn spawn_broker_with_stub_port_forward_version_and_extra_config(
         true,
     );
     set_port_forward_support(&mut stub_state, true, version);
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
 
     spawn_broker_fixture_from_config(
         tempdir,
@@ -614,7 +612,7 @@ async fn spawn_broker_with_local_and_stub_port_forward_version_and_extra_config(
         true,
     );
     set_port_forward_support(&mut stub_state, true, version);
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
 
     spawn_broker_fixture_from_config(
         tempdir,
@@ -636,14 +634,14 @@ async fn spawn_broker_with_local_and_stub_port_forward_version_and_extra_config(
     .await
 }
 
-pub async fn spawn_broker_with_plain_http_stub_daemon() -> BrokerFixture {
+pub async fn spawn_broker_with_plain_mux_stub_daemon() -> BrokerFixture {
     let tempdir = tempfile::tempdir().unwrap();
     let mut stub_state =
         stub_daemon_state(XP_TEST_TARGET, ExecWriteBehavior::Success, "windows", false);
     set_transfer_compression_support(&mut stub_state, false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    spawn_plain_http_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
 
     spawn_broker_fixture_from_config(
         tempdir,
@@ -663,9 +661,9 @@ pub async fn spawn_broker_with_plain_http_stub_daemon() -> BrokerFixture {
 
 async fn spawn_broker_with_live_and_dead_targets_in_order(reverse: bool) -> BrokerFixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let (live_addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (live_addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     // Keep builder-b structurally unavailable without guessing a future free port.
-    let unavailable_addr = spawn_unavailable_plain_http_target().await;
+    let unavailable_addr = spawn_unavailable_plain_mux_target().await;
     let mut targets = vec![
         BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
@@ -698,20 +696,20 @@ pub async fn spawn_broker_with_live_and_dead_targets() -> BrokerFixture {
 
 #[allow(dead_code, reason = "Shared across broker integration test crates")]
 pub async fn spawn_broker_with_retryable_exec_write_error() -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_retryable_exec_write_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_retryable_exec_write_daemon().await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
 #[allow(dead_code, reason = "Shared across broker integration test crates")]
 pub async fn spawn_broker_with_unknown_session_exec_write_error() -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_unknown_session_exec_write_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_unknown_session_exec_write_daemon().await;
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
 #[allow(dead_code, reason = "Shared across broker integration test crates")]
 pub async fn spawn_broker_with_late_target() -> DelayedTargetFixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let (live_addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (live_addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let delayed_addr = delayed_listener.local_addr().unwrap();
     let late_target_extra_config = r#"[targets.builder-b.timeouts]
@@ -850,7 +848,7 @@ async fn wait_until_ready_mcp_http(url: &str) {
 }
 
 pub async fn spawn_broker_with_stub_daemon_and_structured_content_disabled() -> BrokerFixture {
-    let (addr, stub_state) = spawn_plain_http_stub_daemon().await;
+    let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     spawn_broker_fixture_with_stub_target(
         addr,
         stub_state,

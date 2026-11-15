@@ -1,4 +1,5 @@
-use remote_exec_proto::rpc::{ExecResponse, ExecWarning};
+use remote_exec_proto::public::CommandToolResult;
+use remote_exec_proto::rpc::ExecWarning;
 
 pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> String {
     if warnings.is_empty() {
@@ -21,70 +22,58 @@ pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> St
     format!("{warning_text}\n\n{text}")
 }
 
-#[cfg(test)]
-pub(super) fn format_exec_text(
-    cmd: Option<&str>,
-    response: &ExecResponse,
-    session_id: Option<&str>,
-) -> String {
-    format_exec_text_with_status(cmd, response, session_id, None)
-}
-
-pub(super) fn format_exec_text_with_status(
-    cmd: Option<&str>,
-    response: &ExecResponse,
-    session_id: Option<&str>,
-    status_override: Option<&str>,
-) -> String {
-    let response = response.output();
-    let command = cmd
+pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
+    let command = result
+        .session_command
+        .as_deref()
         .map(|cmd| format!("Command: {cmd}\n"))
         .unwrap_or_default();
-    let original = response
+    let original = result
         .original_token_count
         .map(|count| format!("\nOriginal token count: {count}"))
         .unwrap_or_default();
-    let status = match status_override {
-        Some(status) => status.to_string(),
-        None => match (response.exit_code, session_id) {
-            (Some(code), _) => format!("Process exited with code {code}"),
-            (None, Some(id)) => format!("Process running with session ID {id}"),
-            (None, None) => "Process running".to_string(),
-        },
+    let status = match result.status.as_str() {
+        "lost" => "Process lost: the daemon no longer has this session".to_string(),
+        "exited" => result.exit_code.map_or_else(
+            || "Process exited".to_string(),
+            |code| format!("Process exited with code {code}"),
+        ),
+        _ => result.session_id.as_deref().map_or_else(
+            || "Process running".to_string(),
+            |id| format!("Process running with session ID {id}"),
+        ),
     };
-
     format!(
         "{command}Chunk ID: {}\nWall time: {:.3} seconds\n{status}{original}\nOutput:\n{}",
-        response.chunk_id.as_deref().unwrap_or("n/a"),
-        response.wall_time_seconds,
-        response.output
+        result.chunk_id.as_deref().unwrap_or("n/a"),
+        result.wall_time_seconds,
+        result.output
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{format_exec_text, prepend_warning_text};
-    use remote_exec_proto::rpc::{
-        ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecWarning,
-    };
+    use remote_exec_proto::public::CommandToolResult;
+    use remote_exec_proto::rpc::ExecWarning;
 
     #[test]
     fn format_command_text_includes_original_token_count_when_present() {
-        let text = format_exec_text(Some("printf hi"), &completed_response(), None);
+        let text = format_exec_text(&completed_response());
 
         assert!(text.contains("Original token count: 6"));
     }
 
     #[test]
     fn format_poll_text_includes_original_token_count_when_present() {
-        let text = format_exec_text(None, &completed_response(), None);
+        let text = format_exec_text(&completed_response());
 
         assert!(text.contains("Original token count: 6"));
     }
 
     #[test]
     fn format_poll_text_includes_command_when_present() {
-        let text = format_exec_text(Some("printf hi"), &completed_response(), None);
+        let text = format_exec_text(&completed_response());
 
         assert!(text.starts_with("Command: printf hi\n"));
     }
@@ -105,18 +94,32 @@ mod tests {
         );
     }
 
-    fn completed_response() -> ExecResponse {
-        ExecResponse::Completed(ExecCompletedResponse {
-            output: ExecOutputResponse {
-                daemon_instance_id: remote_exec_host::ids::new_instance_id(),
-                running: false,
-                chunk_id: Some("abc123".to_string()),
-                wall_time_seconds: 0.25,
-                exit_code: Some(0),
-                original_token_count: Some(6),
-                output: "one two three".to_string(),
-                warnings: Vec::new(),
-            },
-        })
+    #[test]
+    fn terminal_status_does_not_infer_liveness_from_a_missing_exit_code() {
+        let mut result = completed_response();
+        result.exit_code = None;
+        assert!(format_exec_text(&result).contains("Process exited\n"));
+        result.status = "lost".to_string();
+        assert!(format_exec_text(&result).contains("Process lost:"));
+    }
+
+    fn completed_response() -> CommandToolResult {
+        CommandToolResult {
+            target: "builder-a".to_string(),
+            chunk_id: Some("abc123".to_string()),
+            wall_time_seconds: 0.25,
+            exit_code: Some(0),
+            session_id: None,
+            session_command: Some("printf hi".to_string()),
+            original_token_count: Some(6),
+            output: "one two three".to_string(),
+            status: "exited".to_string(),
+            output_path: None,
+            next_offset: 13,
+            total_bytes: 13,
+            gap: false,
+            earliest_offset: 0,
+            warnings: Vec::new(),
+        }
     }
 }

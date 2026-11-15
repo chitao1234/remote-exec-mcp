@@ -8,10 +8,7 @@ mod transfer;
 mod warning;
 
 pub use error::RpcErrorCode;
-pub use exec::{
-    ExecCompletedResponse, ExecControlResponse, ExecOutputResponse, ExecPtySize, ExecResponse,
-    ExecRunningResponse, ExecStartRequest, ExecWarning, ExecWriteRequest,
-};
+pub use exec::{ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest};
 pub use file::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
     FileWriteResponse,

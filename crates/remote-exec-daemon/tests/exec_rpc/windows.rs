@@ -35,10 +35,9 @@ async fn exec_start_allows_login_requests_on_windows_when_enabled() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
+    assert_eq!(response.exit_code, Some(0));
     assert!(
         response
-            .output()
             .output
             .to_ascii_lowercase()
             .contains("windows-ready")
@@ -93,11 +92,8 @@ async fn exec_start_runs_quoted_cmd_script_path_with_spaces_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0), "{response:#?}");
-    assert_eq!(
-        response.output().output.replace('\r', ""),
-        "quoted-path-ok\n"
-    );
+    assert_eq!(response.exit_code, Some(0), "{response:#?}");
+    assert_eq!(response.output.replace('\r', ""), "quoted-path-ok\n");
 }
 
 #[tokio::test]
@@ -115,8 +111,8 @@ async fn exec_start_preserves_default_powershell_nested_cmd_quotes_on_windows() 
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0), "{response:#?}");
-    assert_eq!(response.output().output.replace('\r', ""), "hello world\n");
+    assert_eq!(response.exit_code, Some(0), "{response:#?}");
+    assert_eq!(response.output.replace('\r', ""), "hello world\n");
 }
 
 #[tokio::test]
@@ -165,10 +161,9 @@ async fn exec_start_uses_configured_default_shell_when_shell_is_omitted() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
+    assert_eq!(response.exit_code, Some(0));
     assert!(
         response
-            .output()
             .output
             .to_ascii_lowercase()
             .contains("windows-ready")
@@ -195,8 +190,8 @@ async fn exec_start_prefers_git_bash_when_shell_is_omitted_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "git-bash-ready");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "git-bash-ready");
 }
 
 #[tokio::test]
@@ -219,8 +214,8 @@ async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "explicit-git-bash");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "explicit-git-bash");
 }
 
 #[tokio::test]
@@ -247,9 +242,9 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
+    assert_eq!(response.exit_code, Some(0));
     assert_eq!(
-        response.output().output.replace('\\', "/"),
+        response.output.replace('\\', "/"),
         workdir.display().to_string().replace('\\', "/")
     );
 }
@@ -274,11 +269,8 @@ async fn exec_start_accepts_msys_style_workdir_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(
-        response.output().output.trim(),
-        workdir.display().to_string(),
-    );
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output.trim(), workdir.display().to_string(),);
 }
 
 #[tokio::test]
@@ -312,11 +304,8 @@ async fn exec_start_accepts_windows_posix_root_workdirs_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(
-        response.output().output.trim(),
-        workdir.display().to_string()
-    );
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output.trim(), workdir.display().to_string());
 }
 
 #[tokio::test]
@@ -350,8 +339,8 @@ async fn exec_start_resolves_windows_posix_root_shells_and_sets_chere_invoking()
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "1");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "1");
 }
 
 #[tokio::test]
@@ -386,8 +375,8 @@ async fn exec_start_uses_git_bash_login_profiles_when_shell_is_omitted() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().output, "from_git_bash_profile");
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output, "from_git_bash_profile");
 }
 
 #[tokio::test]
@@ -440,17 +429,17 @@ async fn exec_start_prefers_git_bash_for_windows_pty_when_shell_is_omitted() {
             .await;
 
         assert_eq!(
-            response.output().exit_code,
+            response.exit_code,
             Some(0),
             "{} response: {response:#?}",
             backend.name()
         );
         assert_eq!(
-            normalize_windows_pty_completed_output_for_assert(backend, &response.output().output),
+            normalize_windows_pty_completed_output_for_assert(backend, &response.output),
             "git-bash-pty-ready",
             "{} output: {:?}",
             backend.name(),
-            response.output().output
+            response.output
         );
     });
 }
@@ -493,18 +482,18 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_over_windows_pty
             .await;
 
         assert_eq!(
-            response.output().exit_code,
+            response.exit_code,
             Some(0),
             "{} response: {response:#?}",
             backend.name()
         );
         assert_eq!(
-            normalize_windows_pty_completed_output_for_assert(backend, &response.output().output)
+            normalize_windows_pty_completed_output_for_assert(backend, &response.output)
                 .replace('\\', "/"),
             workdir.display().to_string().replace('\\', "/"),
             "{} output: {:?}",
             backend.name(),
-            response.output().output
+            response.output
         );
     });
 }
@@ -528,14 +517,11 @@ async fn env_overlay_is_applied_in_pipe_mode_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
+    assert_eq!(response.exit_code, Some(0));
     assert!(
-        response
-            .output()
-            .output
-            .ends_with(WINDOWS_ENV_OVERLAY_OUTPUT),
+        response.output.ends_with(WINDOWS_ENV_OVERLAY_OUTPUT),
         "unexpected pty output: {:?}",
-        response.output().output
+        response.output
     );
 }
 
@@ -555,18 +541,18 @@ async fn env_overlay_is_applied_in_pty_mode_on_windows() {
             .await;
 
         assert_eq!(
-            response.output().exit_code,
+            response.exit_code,
             Some(0),
             "{} response: {response:#?}",
             backend.name()
         );
         let normalized_output =
-            normalize_windows_pty_completed_output_for_assert(backend, &response.output().output);
+            normalize_windows_pty_completed_output_for_assert(backend, &response.output);
         assert!(
             normalized_output.ends_with(WINDOWS_ENV_OVERLAY_OUTPUT),
             "{} unexpected pty output: {:?}",
             backend.name(),
-            response.output().output
+            response.output
         );
     });
 }
@@ -586,9 +572,9 @@ async fn exec_push_preserves_output_larger_than_the_default_preview_on_windows()
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    assert_eq!(response.output().original_token_count, Some(12_500));
-    assert_eq!(response.output().output, "x ".repeat(25_000));
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.original_token_count, Some(12_500));
+    assert_eq!(response.output, "x ".repeat(25_000));
 }
 
 #[tokio::test]
@@ -606,8 +592,8 @@ async fn exec_push_preserves_complete_output_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().original_token_count, Some(25));
-    assert_eq!(response.output().output, "a".repeat(100));
+    assert_eq!(response.original_token_count, Some(25));
+    assert_eq!(response.output, "a".repeat(100));
 }
 
 #[tokio::test]
@@ -625,8 +611,8 @@ async fn exec_push_preserves_trailing_newline_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().original_token_count, Some(2));
-    assert_eq!(response.output().output, "one two\n");
+    assert_eq!(response.original_token_count, Some(2));
+    assert_eq!(response.output, "one two\n");
 }
 
 #[tokio::test]
@@ -639,7 +625,7 @@ async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
             )
             .await;
         assert!(
-            started.output().running,
+            started.running(),
             "{} start response: {started:#?}",
             backend.name()
         );
@@ -660,12 +646,12 @@ async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
             .await;
 
         assert!(
-            response.output().running,
+            response.running(),
             "{} poll response: {response:#?}",
             backend.name()
         );
         assert_eq!(
-            response.output().original_token_count,
+            response.original_token_count,
             Some(if backend == WindowsPtyTestBackend::Winpty {
                 7
             } else {
@@ -675,7 +661,7 @@ async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
             backend.name()
         );
         assert!(
-            strip_terminal_noise(&response.output().output).contains("one two three four five six"),
+            strip_terminal_noise(&response.output).contains("one two three four five six"),
             "{} response: {response:#?}",
             backend.name()
         );
@@ -701,8 +687,8 @@ async fn exec_start_normalizes_winpty_repainted_split_lines_on_windows() {
         )
         .await;
 
-    assert_eq!(response.output().exit_code, Some(0));
-    let output = response.output().output.replace('\r', "");
+    assert_eq!(response.exit_code, Some(0));
+    let output = response.output.replace('\r', "");
     assert_eq!(
         output, "hello\n",
         "winpty output did not normalize to one logical line"
@@ -740,7 +726,7 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
         )
         .await;
 
-    assert!(started.output().running, "start response: {started:#?}");
+    assert!(started.running(), "start response: {started:#?}");
     let session_id = started
         .daemon_session_id()
         .expect("live session")
@@ -760,9 +746,9 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
         )
         .await;
 
-    let mut output = format!("{}{}", started.output().output, response.output().output);
+    let mut output = format!("{}{}", started.output, response.output);
     for _ in 0..5 {
-        if output.contains("SIZE:33:101") || !response.output().running {
+        if output.contains("SIZE:33:101") || !response.running() {
             break;
         }
         response = fixture
@@ -776,7 +762,7 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
                 },
             )
             .await;
-        output.push_str(&response.output().output);
+        output.push_str(&response.output);
     }
 
     assert!(
@@ -830,10 +816,10 @@ async fn exec_output_preserves_pipe_mode_output_after_external_pipeline_steps_on
         )
         .await;
 
-    assert!(!response.output().running);
-    assert_eq!(response.output().exit_code, Some(0));
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(0));
     assert_eq!(
-        response.output().output.replace('\r', ""),
+        response.output.replace('\r', ""),
         "marker\nexternal\ndone\n"
     );
 }
@@ -853,10 +839,10 @@ async fn exec_output_uses_one_pipe_for_stdout_and_stderr_in_pipe_mode_on_windows
         )
         .await;
 
-    assert!(!response.output().running);
-    assert_eq!(response.output().exit_code, Some(0));
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(0));
     assert_eq!(
-        response.output().output.replace('\r', ""),
+        response.output.replace('\r', ""),
         "stdout-1\nstderr-1\nstdout-2\nstderr-2\n"
     );
 }
@@ -933,8 +919,8 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
             backend.name(),
             started.elapsed()
         );
-        let mut fast_output = fast_response.output().output.clone();
-        if fast_output.is_empty() && fast_response.output().running {
+        let mut fast_output = fast_response.output.clone();
+        if fast_output.is_empty() && fast_response.running() {
             let poll = fixture
                 .exec_and_collect::<ExecWriteRequest>(
                     "/v1/exec/write",
@@ -946,7 +932,7 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
                     },
                 )
                 .await;
-            fast_output.push_str(&poll.output().output);
+            fast_output.push_str(&poll.output);
         }
         assert!(
             fast_output.contains("ping"),
@@ -1010,15 +996,14 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
             .await;
 
         assert_eq!(
-            response.output().exit_code,
+            response.exit_code,
             Some(0),
             "alias {alias} response: {response:#?}"
         );
         assert_eq!(
-            response.output().output,
-            "alias-ok",
+            response.output, "alias-ok",
             "alias {alias} output: {:?}",
-            response.output().output
+            response.output
         );
     }
 }

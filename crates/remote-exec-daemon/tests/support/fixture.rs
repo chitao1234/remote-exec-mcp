@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use remote_exec_mux::{BoxedIo, read_response_json};
-use remote_exec_proto::rpc::RpcErrorBody;
+use remote_exec_proto::error::Error as DomainError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
@@ -124,7 +124,7 @@ impl DaemonFixture {
         Ok(response)
     }
 
-    pub async fn rpc_error<Req>(&self, path: &str, body: &Req) -> RpcErrorBody
+    pub async fn rpc_error<Req>(&self, path: &str, body: &Req) -> DomainError
     where
         Req: Serialize,
     {
@@ -138,9 +138,7 @@ impl DaemonFixture {
         match read_response_json::<serde_json::Value>(&mut stream, operation).await {
             Ok(value) => panic!("expected an RPC error, got {value}"),
             Err(error) => match error {
-                remote_exec_mux::RpcError::Remote(error) => {
-                    RpcErrorBody::new_raw(error.code.as_str().to_string(), error.message)
-                }
+                remote_exec_mux::RpcError::Remote(error) => error,
                 other => panic!("unexpected RPC failure: {other}"),
             },
         }
