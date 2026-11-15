@@ -119,7 +119,7 @@ private:
     std::vector<TransferWarning> warnings_;
     std::unique_ptr<transfer_glob::Matcher> matcher_;
     std::vector<std::shared_ptr<ExportDirectoryFrame>> dir_stack_;
-    std::set<std::pair<unsigned long long, unsigned long long>> followed_inodes_;
+    std::set<std::pair<unsigned long long, unsigned long long>> ancestor_inodes_;
     std::size_t root_index_;
     bool root_started_;
     bool root_entry_emitted_;
@@ -160,9 +160,15 @@ public:
     ImportWriter& operator=(const ImportWriter&) = delete;
 
 private:
+    struct PendingDirectory {
+        std::string path;
+        remote_exec::wire::Optional<std::uint32_t> mode;
+        std::size_t depth;
+    };
     void close_current(bool checked = false);
     void check_active() const;
     void commit_current_root();
+    void finalize_directories(std::size_t root_index, bool best_effort = false);
     void ensure_parent(const std::string& path);
     void remove_existing(const std::string& path);
     void remove_unwritten(const std::string& root, const std::set<std::string>& written);
@@ -193,6 +199,8 @@ private:
     bool finished_;
     remote_exec::wire::DestinationState terminal_state_;
     std::unique_ptr<DestinationNames> names_;
+    std::vector<std::vector<PendingDirectory>> pending_directories_;
+    std::vector<remote_exec::wire::TransferWarning> warnings_;
 };
 
 } // namespace transfer_stream

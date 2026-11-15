@@ -288,9 +288,7 @@ fn stream_entry(
                 let target = std::fs::metadata(current_path)
                     .map_err(|err| map_source_error(current_path, err))?;
                 if target.is_dir() {
-                    if !mark_visited(current_path, visited) {
-                        return Ok(());
-                    }
+                    let ancestor = mark_visited(current_path, visited)?;
                     send_entry_dir(sender, root_index, &rel_text, &target, counters)?;
                     stream_directory(
                         export,
@@ -304,6 +302,7 @@ fn stream_entry(
                         counters,
                         visited,
                     )?;
+                    visited.remove(&ancestor);
                 } else if target.is_file() {
                     send_file(
                         export,
@@ -343,9 +342,7 @@ fn stream_entry(
     }
 
     if metadata.is_dir() {
-        if !mark_visited(current_path, visited) {
-            return Ok(());
-        }
+        let ancestor = mark_visited(current_path, visited)?;
         send_entry_dir(sender, root_index, &rel_text, &metadata, counters)?;
         stream_directory(
             export,
@@ -359,6 +356,7 @@ fn stream_entry(
             counters,
             visited,
         )?;
+        visited.remove(&ancestor);
         return Ok(());
     }
     if metadata.is_file() {
@@ -644,9 +642,15 @@ fn root_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-fn mark_visited(path: &Path, visited: &mut HashSet<PathBuf>) -> bool {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    visited.insert(key)
+fn mark_visited(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<PathBuf, TransferError> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| map_source_error(path, error))?;
+    if !visited.insert(canonical.clone()) {
+        return Err(TransferError::source_unsupported(format!(
+            "transfer source contains a symlink cycle at `{}`",
+            path.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 #[cfg(unix)]

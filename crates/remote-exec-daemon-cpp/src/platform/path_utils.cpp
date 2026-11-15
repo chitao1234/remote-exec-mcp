@@ -213,7 +213,11 @@ bool parse_absolute_path_prefix(
 }
 
 std::string parent_directory(const std::string& path) {
+#ifdef _WIN32
     const std::size_t slash = path.find_last_of("/\\");
+#else
+    const std::size_t slash = path.find_last_of('/');
+#endif
     if (slash == std::string::npos) {
         return "";
     }
@@ -232,7 +236,7 @@ std::string join_path(const std::string& base, const std::string& child) {
 #ifdef _WIN32
     std::replace(joined.begin(), joined.end(), '/', '\\');
 #endif
-    if (joined[joined.size() - 1] != '/' && joined[joined.size() - 1] != '\\') {
+    if (joined[joined.size() - 1] != native_separator()) {
         joined.push_back(native_separator());
     }
     joined += normalized_child;
@@ -269,7 +273,11 @@ void create_parent_directories(const std::string& path) {
     for (std::size_t i = 0; i < parent.size(); ++i) {
         const char ch = parent[i];
         current.push_back(ch);
+#ifdef _WIN32
         if (ch != '/' && ch != '\\') {
+#else
+        if (ch != '/') {
+#endif
             continue;
         }
         if (current.size() == 1) {

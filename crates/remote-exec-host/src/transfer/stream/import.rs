@@ -429,12 +429,13 @@ fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBu
     let mut seen = BTreeSet::new();
     let mut paths = Vec::with_capacity(roots.len());
     for root in roots {
-        let name = root.name.trim_end_matches(['/', '\\']);
+        let name = root.name.as_str();
+        validate_wire_component(name)?;
         if name.is_empty()
             || name == "."
             || name == ".."
             || name.contains('/')
-            || name.contains('\\')
+            || (cfg!(windows) && name.contains('\\'))
         {
             return Err(TransferError::invalid_sequence(format!(
                 "source root name `{}` is not a valid destination name",
@@ -464,11 +465,17 @@ struct Writer {
     current_root: Option<usize>,
     auth_cache: PathAuthorizationCache,
     stop: CancellationToken,
-    entry_kind: Option<EntryKind>,
     destination_paths: DestinationPaths,
+    directory_modes: Vec<Vec<(PathBuf, Option<u32>)>>,
 }
 
-struct CurrentEntry {
+enum CurrentEntry {
+    File(FileEntry),
+    Directory { path: PathBuf, mode: Option<u32> },
+    Symlink,
+}
+
+struct FileEntry {
     rel_path: String,
     path: PathBuf,
     size: u64,
@@ -493,8 +500,8 @@ impl Writer {
             current_root: None,
             auth_cache: PathAuthorizationCache::default(),
             stop,
-            entry_kind: None,
             destination_paths: DestinationPaths::default(),
+            directory_modes: vec![Vec::new(); root_count],
         }
     }
 
@@ -540,6 +547,11 @@ impl Writer {
 
     fn failure(&mut self, error: DomainError) -> DomainError {
         self.current.take();
+        if !self.stop.is_cancelled() {
+            for index in 0..self.directory_modes.len() {
+                let _ = self.finalize_directories(index);
+            }
+        }
         remote_exec_proto::transfer::with_partial(error, &self.partial())
     }
 
@@ -560,7 +572,7 @@ impl Writer {
                 "transfer root name does not match the plan",
             ));
         }
-        if self.entry_kind.is_some() {
+        if self.current.is_some() {
             return Err(TransferError::invalid_sequence(
                 "transfer root changed during an open entry",
             ));
@@ -582,7 +594,7 @@ impl Writer {
             }
         }
         if self.plan.overwrite != TransferOverwrite::Replace {
-            self.commit_current_root();
+            self.commit_current_root()?;
         }
         self.roots_started[index] = true;
         self.current_root = Some(index);
@@ -591,7 +603,7 @@ impl Writer {
 
     fn begin_entry(&mut self, entry: EntryStart) -> Result<(), TransferError> {
         check_cancel(&self.stop)?;
-        if self.entry_kind.is_some() {
+        if self.current.is_some() {
             return Err(TransferError::invalid_sequence(
                 "transfer entry already open",
             ));
@@ -624,7 +636,6 @@ impl Writer {
             )));
         }
         self.ensure_parent(&path)?;
-        self.entry_kind = Some(entry.kind);
 
         let existing = match fs::symlink_metadata(&path) {
             Ok(metadata) => Some(metadata),
@@ -662,21 +673,23 @@ impl Writer {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 fs::create_dir_all(&path).map_err(destination_path_error)?;
-                check_cancel(&self.stop)?;
-                set_path_mode(&path, entry.mode)?;
+                self.current = Some(CurrentEntry::Directory {
+                    path: path.clone(),
+                    mode: entry.mode,
+                });
             }
             EntryKind::File => {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 let file = fs::File::create(&path).map_err(destination_path_error)?;
-                self.current = Some(CurrentEntry {
+                self.current = Some(CurrentEntry::File(FileEntry {
                     rel_path: entry.rel_path,
                     path: path.clone(),
                     size: entry.size,
                     written: 0,
                     file,
                     mode: entry.mode,
-                });
+                }));
             }
             EntryKind::Symlink => {
                 let target = entry.symlink_target.ok_or_else(|| {
@@ -685,6 +698,7 @@ impl Writer {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 create_symlink(&target, &path)?;
+                self.current = Some(CurrentEntry::Symlink);
             }
         }
         self.destination_paths
@@ -716,7 +730,7 @@ impl Writer {
                 TransferError::invalid_sequence(format!("transfer decompression failed: {error}"))
             })?,
         };
-        let Some(current) = self.current.as_mut() else {
+        let Some(CurrentEntry::File(current)) = self.current.as_mut() else {
             return Err(TransferError::invalid_sequence(
                 "transfer data arrived without an entry",
             ));
@@ -755,43 +769,37 @@ impl Writer {
     }
 
     fn end_entry(&mut self) -> Result<(), TransferError> {
-        if self.entry_kind.is_none() {
-            return Err(TransferError::invalid_sequence(
-                "transfer entry ended without starting",
-            ));
-        }
         check_cancel(&self.stop)?;
-        if let Some(mut current) = self.current.take() {
-            if current.written != current.size {
-                return Err(TransferError::invalid_sequence(format!(
-                    "transfer entry `{}` ended at {} bytes but declared {}",
-                    current.rel_path, current.written, current.size
-                )));
+        match self.current.take().ok_or_else(|| {
+            TransferError::invalid_sequence("transfer entry ended without starting")
+        })? {
+            CurrentEntry::File(mut current) => {
+                if current.written != current.size {
+                    return Err(TransferError::invalid_sequence(format!(
+                        "transfer entry `{}` ended at {} bytes but declared {}",
+                        current.rel_path, current.written, current.size
+                    )));
+                }
+                current.file.flush().map_err(destination_path_error)?;
+                check_cancel(&self.stop)?;
+                set_path_mode(&current.path, current.mode)?;
             }
-            current.file.flush().map_err(|err| {
-                TransferError::internal(format!(
-                    "unable to flush destination file `{}`: {err}",
-                    current.path.display()
-                ))
-            })?;
-            check_cancel(&self.stop)?;
-            set_path_mode(&current.path, current.mode)?;
-        }
-        match self.entry_kind.take() {
-            Some(EntryKind::Directory) => self.directories += 1,
-            Some(_) => self.files += 1,
-            None => {
-                return Err(TransferError::invalid_sequence(
-                    "transfer entry has no kind",
-                ));
+            CurrentEntry::Directory { path, mode } => {
+                let index = self
+                    .current_root
+                    .ok_or_else(|| TransferError::internal("directory has no current root"))?;
+                self.directory_modes[index].push((path, mode));
+                return Ok(());
             }
+            CurrentEntry::Symlink => {}
         }
+        self.files += 1;
         self.entries += 1;
         Ok(())
     }
 
     fn finish(&mut self) -> Result<TransferComplete, TransferError> {
-        if self.entry_kind.is_some() {
+        if self.current.is_some() {
             return Err(TransferError::invalid_sequence(
                 "transfer ended during an open entry",
             ));
@@ -813,12 +821,13 @@ impl Writer {
                     self.plan.sandbox.as_ref(),
                     &mut self.auth_cache,
                 )?;
+                self.finalize_directories(index)?;
                 self.committed_roots
                     .push(self.plan.root_paths[index].to_string_lossy().into_owned());
             }
             self.current_root = None;
         } else {
-            self.commit_current_root();
+            self.commit_current_root()?;
         }
         let destination_state = if !self.plan.destination_existed {
             DestinationState::Created
@@ -839,11 +848,26 @@ impl Writer {
         })
     }
 
-    fn commit_current_root(&mut self) {
-        if let Some(index) = self.current_root.take() {
+    fn finalize_directories(&mut self, index: usize) -> Result<(), TransferError> {
+        self.directory_modes[index].sort_by_key(|(path, _)| path.components().count());
+        while let Some((path, mode)) = self.directory_modes[index].last() {
+            check_cancel(&self.stop)?;
+            set_path_mode(path, *mode)?;
+            self.directory_modes[index].pop();
+            self.directories += 1;
+            self.entries += 1;
+        }
+        Ok(())
+    }
+
+    fn commit_current_root(&mut self) -> Result<(), TransferError> {
+        if let Some(index) = self.current_root {
+            self.finalize_directories(index)?;
+            self.current_root = None;
             self.committed_roots
                 .push(self.plan.root_paths[index].to_string_lossy().into_owned());
         }
+        Ok(())
     }
 
     fn partial(&mut self) -> TransferComplete {
@@ -903,6 +927,11 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
     if value.is_empty() {
         return Ok(PathBuf::new());
     }
+    if cfg!(windows) && value.contains('\\') {
+        return Err(TransferError::invalid_sequence(
+            "Windows destination cannot represent a backslash component",
+        ));
+    }
     let path = Path::new(value);
     if path.is_absolute() {
         return Err(TransferError::invalid_sequence(
@@ -912,7 +941,10 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
     let mut safe = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(value) => safe.push(value),
+            Component::Normal(value) => {
+                validate_wire_component(&value.to_string_lossy())?;
+                safe.push(value);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(TransferError::invalid_sequence(
@@ -922,6 +954,29 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
         }
     }
     Ok(safe)
+}
+
+fn validate_wire_component(value: &str) -> Result<(), TransferError> {
+    if cfg!(windows) {
+        let stem = value
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if device
+            || value.ends_with(['.', ' '])
+            || value.chars().any(|c| c < ' ' || "\\<>:\"|?*".contains(c))
+        {
+            return Err(TransferError::destination_unsupported(format!(
+                "Windows destination cannot represent source component `{value}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn destination_path_error(error: std::io::Error) -> TransferError {

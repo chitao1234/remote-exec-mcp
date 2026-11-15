@@ -312,3 +312,181 @@ async fn transfer_files_cpp_replaces_symlink_leaf_and_fail_preserves_dangling_li
     );
     assert!(!referent.exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_cpp_followed_root_file_delivers_the_whole_target() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+    let source = fixture.daemon_workdir().join("link");
+    let target = fixture.daemon_workdir().join("target");
+    let contents = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    std::fs::write(&target, contents).unwrap();
+    std::os::unix::fs::symlink("target", &source).unwrap();
+    let destination = fixture.local_workdir().join("copied.txt");
+    let mut input = support::transfer::exact_transfer(
+        CPP_TARGET,
+        &source,
+        "local",
+        &destination,
+        "fail",
+        false,
+    );
+    input["symlink_mode"] = "follow".into();
+    let result = fixture
+        .client
+        .call_tool("transfer_files", &input)
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    assert_eq!(std::fs::read(&destination).unwrap(), contents);
+    assert_eq!(result.structured_content["bytes_copied"], 36);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_cpp_follow_copies_sibling_aliases_and_rejects_a_cycle() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+    let source = fixture.daemon_workdir().join("source");
+    std::fs::create_dir_all(source.join("real")).unwrap();
+    std::fs::write(source.join("real/contents.txt"), "contents").unwrap();
+    std::os::unix::fs::symlink("real", source.join("first-alias")).unwrap();
+    std::os::unix::fs::symlink("real", source.join("second-alias")).unwrap();
+    let destination = fixture.local_workdir().join("copied");
+    let mut input = support::transfer::exact_transfer(
+        CPP_TARGET,
+        &source,
+        "local",
+        &destination,
+        "fail",
+        false,
+    );
+    input["symlink_mode"] = "follow".into();
+    let result = fixture
+        .client
+        .call_tool("transfer_files", &input)
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    for directory in ["real", "first-alias", "second-alias"] {
+        assert_eq!(
+            std::fs::read(destination.join(directory).join("contents.txt")).unwrap(),
+            b"contents"
+        );
+    }
+    std::os::unix::fs::symlink("..", source.join("real/cycle")).unwrap();
+    let mut input = support::transfer::exact_transfer(
+        CPP_TARGET,
+        &source,
+        "local",
+        &fixture.local_workdir().join("cycle-copy"),
+        "fail",
+        false,
+    );
+    input["symlink_mode"] = "follow".into();
+    let result = fixture
+        .client
+        .call_tool("transfer_files", &input)
+        .await
+        .unwrap();
+    assert!(result.is_error, "{}", result.text_output);
+    assert!(
+        result.text_output.contains("cycle"),
+        "{}",
+        result.text_output
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_preserves_posix_backslash_names_in_both_cpp_directions() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+    let source = fixture.local_workdir().join("root\\name");
+    std::fs::create_dir_all(source.join("a")).unwrap();
+    std::fs::write(source.join("a\\b"), "backslash").unwrap();
+    std::fs::write(source.join("a/b"), "nested").unwrap();
+    let container = fixture.daemon_workdir().join("container");
+    let mut input =
+        support::transfer::exact_transfer("local", &source, CPP_TARGET, &container, "fail", true);
+    input["destination_mode"] = "into_directory".into();
+    let result = fixture
+        .client
+        .call_tool("transfer_files", &input)
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    let remote = container.join("root\\name");
+    assert_eq!(std::fs::read(remote.join("a\\b")).unwrap(), b"backslash");
+    assert_eq!(std::fs::read(remote.join("a/b")).unwrap(), b"nested");
+    let restored = fixture.local_workdir().join("restored");
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                CPP_TARGET, &remote, "local", &restored, "fail", false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    assert_eq!(std::fs::read(restored.join("a\\b")).unwrap(), b"backslash");
+    assert_eq!(std::fs::read(restored.join("a/b")).unwrap(), b"nested");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_directions() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+    let source = fixture.local_workdir().join("readonly-tree");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("nested/contents.txt"), "contents").unwrap();
+    support::transfer::make_directory_readonly(&source.join("nested"));
+    support::transfer::make_directory_readonly(&source);
+    let remote = fixture.daemon_workdir().join("copied");
+    std::fs::create_dir_all(remote.join("nested/stale")).unwrap();
+    std::fs::write(remote.join("nested/stale/old.txt"), "old").unwrap();
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                "local", &source, CPP_TARGET, &remote, "replace", false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    assert!(!remote.join("nested/stale").exists());
+    support::transfer::assert_readonly_directory(&remote);
+    support::transfer::assert_readonly_directory(&remote.join("nested"));
+    let restored = fixture.local_workdir().join("restored");
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                CPP_TARGET, &remote, "local", &restored, "fail", false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files");
+    assert_eq!(
+        std::fs::read(restored.join("nested/contents.txt")).unwrap(),
+        b"contents"
+    );
+    support::transfer::assert_readonly_directory(&restored);
+    support::transfer::assert_readonly_directory(&restored.join("nested"));
+    for tree in [&source, &remote, &restored] {
+        support::transfer::restore_writable_directory(tree);
+        support::transfer::restore_writable_directory(&tree.join("nested"));
+    }
+}

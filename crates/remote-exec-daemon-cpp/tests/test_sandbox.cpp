@@ -760,6 +760,222 @@ void run_transfer_destination_boundary_cases() {
     fs::remove_all(root);
 }
 
+#ifndef _WIN32
+remote_exec::wire::TransferComplete copy_streamed_tree(
+    const DaemonConfig& config,
+    const PathResolutionContext& paths,
+    const fs::path& source,
+    const fs::path& destination,
+    remote_exec::wire::TransferSymlinkMode symlink_mode =
+        remote_exec::wire::TransferSymlinkMode::Preserve
+) {
+    remote_exec::wire::ExportOpen request;
+    request.sources.push_back(source.string());
+    request.symlink_mode = symlink_mode;
+    const auto prepared =
+        transfer_stream::prepare_export(config, paths, "source-instance", request);
+    auto incoming = transfer_destination(destination);
+    incoming.roots = prepared.roots;
+    const auto plan = transfer_stream::prepare_import(config, paths, incoming);
+    transfer_stream::ImportWriter writer(plan);
+    transfer_stream::ExportStream stream(prepared, plan.accept.root_plan, {});
+    transfer_stream::ExportStep step;
+    std::string error;
+    for (;;) {
+        TEST_ASSERT(stream.next(&step, &error));
+        TEST_ASSERT(error.empty());
+        switch (step.kind) {
+        case transfer_stream::ExportStep::RootStart:
+            writer.begin_root(step.root_start.root_index, step.root_start.name);
+            break;
+        case transfer_stream::ExportStep::EntryStart:
+            writer.begin_entry(step.entry_start);
+            break;
+        case transfer_stream::ExportStep::Data:
+            writer.data(step.data);
+            break;
+        case transfer_stream::ExportStep::EntryEnd:
+            writer.end_entry();
+            break;
+        case transfer_stream::ExportStep::Complete:
+            return writer.finish();
+        }
+    }
+}
+
+#endif
+
+void run_transfer_content_and_completion_cases() {
+    const fs::path root = fs::unique_test_root("cpp-transfer-content-completion");
+    fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+#ifdef _WIN32
+    const auto destination = root / "unrepresentable";
+    auto request = transfer_destination(destination);
+    const auto plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    for (const std::string name :
+         {"a\\b", "name:stream", "trailing.", "NUL", "COM1.txt", "has?wildcard"}) {
+        bool rejected = false;
+        try {
+            transfer_entry(writer, remote_exec::wire::EntryKind::File, name, "data");
+        } catch (const TransferFailure& failure) {
+            rejected = failure.code == TransferRpcCode::DestinationUnsupported;
+        }
+        TEST_ASSERT(rejected);
+    }
+    TEST_ASSERT(writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged);
+    TEST_ASSERT(!fs::exists(destination));
+    request.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    request.roots[0].name = "a\\b";
+    bool root_rejected = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request);
+    } catch (const TransferFailure& failure) {
+        root_rejected = failure.code == TransferRpcCode::DestinationUnsupported;
+    }
+    TEST_ASSERT(root_rejected && !fs::exists(destination));
+#else
+    const auto file = root / "full-file";
+    const std::string contents = "0123456789abcdefghijklmnopqrstuvwxyz";
+    fs::write_file_bytes(file, contents);
+    fs::create_symlink("full-file", root / "link");
+    const auto follow = copy_streamed_tree(
+        config,
+        paths,
+        root / "link",
+        root / "follow-copy",
+        remote_exec::wire::TransferSymlinkMode::Follow
+    );
+    TEST_ASSERT(follow.bytes == contents.size());
+    TEST_ASSERT(fs::read_file_bytes(root / "follow-copy") == contents);
+
+    const auto source = root / "source";
+    fs::create_directories(source / "real");
+    fs::write_file_bytes(source / "real" / "child", "child");
+    fs::create_symlink("real", source / "alias-one");
+    fs::create_symlink("real", source / "alias-two");
+    const auto aliases = copy_streamed_tree(
+        config,
+        paths,
+        source,
+        root / "aliases",
+        remote_exec::wire::TransferSymlinkMode::Follow
+    );
+    TEST_ASSERT(aliases.files == 3U);
+    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "real" / "child") == "child");
+    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "alias-one" / "child") == "child");
+    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "alias-two" / "child") == "child");
+    fs::create_symlink("..", source / "real" / "cycle");
+    bool cycle_rejected = false;
+    try {
+        (void)copy_streamed_tree(
+            config,
+            paths,
+            source,
+            root / "cycle-copy",
+            remote_exec::wire::TransferSymlinkMode::Follow
+        );
+    } catch (const TransferFailure& failure) {
+        cycle_rejected = failure.code == TransferRpcCode::SourceUnsupported;
+    }
+    TEST_ASSERT(cycle_rejected);
+
+    const auto readonly_source = root / "readonly-source";
+    fs::create_directories(readonly_source / "child-dir");
+    fs::write_file_bytes(readonly_source / "child-dir" / "file", "readable");
+    TEST_ASSERT(path_utils::set_path_mode(readonly_source.string(), 0555U));
+    TEST_ASSERT(path_utils::set_path_mode((readonly_source / "child-dir").string(), 0555U));
+    const auto readonly_destination = root / "readonly-copy";
+    fs::create_directories(readonly_destination);
+    fs::write_file_bytes(readonly_destination / "stale", "remove after reception");
+    const auto copied = copy_streamed_tree(config, paths, readonly_source, readonly_destination);
+    TEST_ASSERT(copied.directories == 2U && copied.files == 1U);
+    TEST_ASSERT(fs::read_file_bytes(readonly_destination / "child-dir" / "file") == "readable");
+    TEST_ASSERT(!fs::exists(readonly_destination / "stale"));
+    path_utils::PathMetadata metadata;
+    TEST_ASSERT(path_utils::path_metadata(readonly_destination.string(), &metadata));
+    TEST_ASSERT((metadata.mode_bits & 0777U) == 0555U);
+    TEST_ASSERT(
+        path_utils::path_metadata((readonly_destination / "child-dir").string(), &metadata)
+    );
+    TEST_ASSERT((metadata.mode_bits & 0777U) == 0555U);
+
+    const auto names = root / "native-names";
+    fs::create_directories(names / "a");
+    fs::create_directories(names / "directory\\");
+    fs::write_file_bytes(names / "a\\b", "backslash");
+    fs::write_file_bytes(names / "a" / "b", "slash");
+    fs::write_file_bytes(names / "directory\\" / "child", "child");
+    (void)copy_streamed_tree(config, paths, names, root / "native-copy");
+    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "a\\b") == "backslash");
+    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "a" / "b") == "slash");
+    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "directory\\" / "child") == "child");
+    auto incoming = transfer_destination(root / "native-multiple");
+    incoming.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    incoming.roots[0].name = "a\\b";
+    incoming.roots[0].kind = remote_exec::wire::RootKind::File;
+    const auto placement = transfer_stream::prepare_import(config, paths, incoming);
+    transfer_stream::ImportWriter named_root(placement);
+    named_root.begin_root(0U, placement.accept.root_plan[0]);
+    transfer_entry(named_root, remote_exec::wire::EntryKind::File, "", "root-backslash");
+    (void)named_root.finish();
+    TEST_ASSERT(fs::read_file_bytes(root / "native-multiple" / "a\\b") == "root-backslash");
+
+    // Root completion includes mode application. A mode failure cannot mark
+    // that root committed or count its directory as completed.
+    const auto failed_path = root / "mode-failure";
+    auto failed_request = transfer_destination(failed_path);
+    const auto failed_plan = transfer_stream::prepare_import(config, paths, failed_request);
+    transfer_stream::ImportWriter failed(failed_plan);
+    failed.begin_root(0U, failed_plan.accept.root_plan[0]);
+    remote_exec::wire::EntryStart directory;
+    directory.kind = remote_exec::wire::EntryKind::Directory;
+    directory.mode.has = true;
+    directory.mode.value = 0555U;
+    failed.begin_entry(directory);
+    failed.end_entry();
+    fs::remove_all(failed_path);
+    bool mode_failed = false;
+    try {
+        (void)failed.finish();
+    } catch (const TransferFailure& failure) {
+        mode_failed = failure.code == TransferRpcCode::Internal;
+    }
+    TEST_ASSERT(mode_failed);
+    const auto partial = failed.abort();
+    TEST_ASSERT(partial.directories == 0U && partial.committed_roots.empty());
+    TEST_ASSERT(!partial.warnings.empty());
+
+    // Cleanup after an ordinary failure restores already-ended directory
+    // modes, while cancellation never starts new mode changes.
+    const auto stop = std::make_shared<transfer_stream::StopSignal>();
+    auto cancelled_plan = transfer_stream::prepare_import(
+        config,
+        paths,
+        transfer_destination(root / "cancelled-modes"),
+        stop
+    );
+    transfer_stream::ImportWriter cancelled(cancelled_plan);
+    cancelled.begin_root(0U, cancelled_plan.accept.root_plan[0]);
+    cancelled.begin_entry(directory);
+    cancelled.end_entry();
+    stop->cancel();
+    const auto cancelled_result = cancelled.abort();
+    TEST_ASSERT(cancelled_result.directories == 0U);
+    TEST_ASSERT(path_utils::path_metadata((root / "cancelled-modes").string(), &metadata));
+    TEST_ASSERT((metadata.mode_bits & 0200U) != 0U);
+    TEST_ASSERT(path_utils::set_path_mode(readonly_source.string(), 0755U));
+    TEST_ASSERT(path_utils::set_path_mode((readonly_source / "child-dir").string(), 0755U));
+    TEST_ASSERT(path_utils::set_path_mode(readonly_destination.string(), 0755U));
+    TEST_ASSERT(path_utils::set_path_mode((readonly_destination / "child-dir").string(), 0755U));
+#endif
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -898,6 +1114,7 @@ int main() {
 #endif
 
     run_transfer_destination_boundary_cases();
+    run_transfer_content_and_completion_cases();
     run_shared_path_policy_cases();
     run_shared_path_compare_cases();
     run_shared_sandbox_cases();

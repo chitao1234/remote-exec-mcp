@@ -155,16 +155,7 @@ void check_stop(const std::shared_ptr<StopSignal>& stop) {
 }
 
 std::string basename_of(const std::string& path) {
-    std::string trimmed = path;
-    while (!trimmed.empty()
-           && (trimmed[trimmed.size() - 1] == '/' || trimmed[trimmed.size() - 1] == '\\')) {
-        trimmed.erase(trimmed.size() - 1);
-    }
-    const std::size_t slash = trimmed.find_last_of("/\\");
-    if (slash == std::string::npos) {
-        return trimmed;
-    }
-    return trimmed.substr(slash + 1);
+    return DestinationNames::leaf(path);
 }
 
 std::string parent_of(const std::string& path) {
@@ -188,27 +179,59 @@ std::string normalize_relative(const std::string& rel, const std::string& name) 
     return rel + "/" + name;
 }
 
+void validate_component(const std::string& part) {
+    if (part.find('\0') != std::string::npos) {
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer path contains NUL");
+    }
+#ifdef _WIN32
+    if (part.find_first_of("\\<>:\"|?*") != std::string::npos
+        || (!part.empty() && (part.back() == '.' || part.back() == ' '))) {
+        throw TransferFailure(
+            TransferRpcCode::DestinationUnsupported,
+            "transfer path component cannot be represented on Windows: `" + part + "`"
+        );
+    }
+    for (const unsigned char ch : part) {
+        if (ch < 32U)
+            throw TransferFailure(
+                TransferRpcCode::DestinationUnsupported,
+                "transfer path component contains a Windows control character"
+            );
+    }
+    std::string stem = part.substr(0U, part.find('.'));
+    for (char& ch : stem)
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL"
+        || (stem.size() == 4U && (stem.substr(0U, 3U) == "COM" || stem.substr(0U, 3U) == "LPT")
+            && stem[3] >= '1' && stem[3] <= '9')) {
+        throw TransferFailure(
+            TransferRpcCode::DestinationUnsupported,
+            "transfer path component is a reserved Windows device name"
+        );
+    }
+#endif
+}
+
 std::string trim_relative(const std::string& value) {
     std::string result;
     std::size_t index = 0U;
     while (index < value.size()) {
-        std::size_t end = index;
-        while (end < value.size() && value[end] != '/' && value[end] != '\\') {
-            ++end;
-        }
-        const std::string part = value.substr(index, end - index);
+        const std::size_t end = value.find('/', index);
+        const std::size_t length = end == std::string::npos ? value.size() - index : end - index;
+        const std::string part = value.substr(index, length);
         if (!part.empty() && part != ".") {
-            if (part == "..") {
+            if (part == "..")
                 throw TransferFailure(
-                    TransferRpcCode::TransferFailed,
+                    TransferRpcCode::BadRequest,
                     "transfer entry path escapes its root"
                 );
-            }
-            if (!result.empty()) {
+            validate_component(part);
+            if (!result.empty())
                 result.push_back('/');
-            }
             result += part;
         }
+        if (end == std::string::npos)
+            break;
         index = end + 1U;
     }
     return result;
@@ -257,10 +280,18 @@ void fill_file_entry(
     }
 }
 
-void fill_directory_entry(remote_exec::wire::EntryStart* entry, const std::string& rel) {
+void fill_directory_entry(
+    remote_exec::wire::EntryStart* entry,
+    const std::string& rel,
+    const path_utils::PathMetadata& metadata
+) {
     entry->rel_path = rel;
     entry->kind = remote_exec::wire::EntryKind::Directory;
     entry->size = 0U;
+    if (metadata.has_mode_bits) {
+        entry->mode.has = true;
+        entry->mode.value = metadata.mode_bits;
+    }
 }
 
 void fill_symlink_entry(
@@ -479,13 +510,16 @@ struct ExportDirectoryFrame {
         std::size_t depth_value
     )
         : path(std::move(path_value)), rel(std::move(rel_value)),
-          children(std::move(children_value)), index(0U), depth(depth_value) {}
+          children(std::move(children_value)), index(0U), depth(depth_value), identity(),
+          has_identity(false) {}
 
     std::string path;
     std::string rel;
     std::vector<transfer_filesystem::DirectoryEntry> children;
     std::size_t index;
     std::size_t depth;
+    std::pair<unsigned long long, unsigned long long> identity;
+    bool has_identity;
 };
 
 ExportStream::ExportStream(
@@ -495,7 +529,7 @@ ExportStream::ExportStream(
 )
     : error_(), export_request_(export_request), root_plan_(root_plan),
       warnings_(std::move(warnings)), matcher_(new transfer_glob::Matcher(export_request.exclude)),
-      dir_stack_(), followed_inodes_(), root_index_(0U), root_started_(false),
+      dir_stack_(), ancestor_inodes_(), root_index_(0U), root_started_(false),
       root_entry_emitted_(false), pending_directory_entry_end_(false), entry_open_(false),
       entry_is_file_(false), entry_path_(), file_(nullptr), entry_remaining_(0U), bytes_(0U),
       entries_(0U), max_bytes_(export_request.limits.max_archive_bytes),
@@ -538,224 +572,140 @@ bool ExportStream::begin_next_root(ExportStep* step) {
     step->root_start.name = root_plan_[root_index_];
     root_started_ = true;
     root_entry_emitted_ = false;
-    followed_inodes_.clear();
+    ancestor_inodes_.clear();
     return true;
 }
 
 bool ExportStream::next_entry(ExportStep* step, std::string* error) {
-    check_stop(export_request_.stop);
-    if (!root_entry_emitted_) {
-        const ExportRoot& root = export_request_.prepared[root_index_];
-        if (export_request_.authorizer) {
-            export_request_.authorizer(root.path);
-        }
-        path_utils::PathMetadata metadata;
-        (void)path_utils::path_metadata_no_follow(root.path, &metadata);
-        if (root.kind == remote_exec::wire::RootKind::File) {
-            if (metadata.size > max_entry_bytes_) {
-                throw TransferFailure(
-                    TransferRpcCode::LimitExceeded,
-                    "transfer entry exceeds transfer_limits.max_entry_bytes"
-                );
-            }
-            step->kind = ExportStep::EntryStart;
-            step->entry_start = remote_exec::wire::EntryStart();
-            step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-            fill_file_entry(&step->entry_start, std::string(), metadata);
-            ++entries_;
-            entry_open_ = true;
-            entry_is_file_ = true;
-            entry_path_ = root.path;
-            entry_remaining_ = metadata.size;
-            file_ = path_utils::open_file(root.path, "rb");
-            if (file_ == nullptr) {
-                *error = "unable to open transfer source file `" + root.path + "`";
-                return false;
-            }
-            root_entry_emitted_ = true;
-            return true;
-        }
-        if (root.kind == remote_exec::wire::RootKind::Symlink) {
-            std::string target;
-            if (!path_utils::read_symlink_target(root.path, &target)) {
-                *error = "unable to read symlink " + root.path;
-                return false;
-            }
-            step->kind = ExportStep::EntryStart;
-            step->entry_start = remote_exec::wire::EntryStart();
-            step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-            fill_symlink_entry(&step->entry_start, std::string(), target);
-            ++entries_;
-            entry_open_ = true;
-            entry_is_file_ = false;
-            entry_path_ = root.path;
-            root_entry_emitted_ = true;
-            return true;
-        }
-        step->kind = ExportStep::EntryStart;
-        step->entry_start = remote_exec::wire::EntryStart();
-        step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-        fill_directory_entry(&step->entry_start, std::string());
-        ++entries_;
-        std::shared_ptr<ExportDirectoryFrame> frame(new ExportDirectoryFrame(
-            root.path,
-            std::string(),
-            transfer_filesystem::list_directory_entries(root.path),
-            0U
-        ));
-        dir_stack_.push_back(frame);
-        pending_directory_entry_end_ = true;
-        root_entry_emitted_ = true;
-        return true;
-    }
-
-    while (!dir_stack_.empty()) {
+    for (;;) {
         check_stop(export_request_.stop);
-        std::shared_ptr<ExportDirectoryFrame> frame = dir_stack_.back();
-        if (frame->index >= frame->children.size()) {
-            dir_stack_.pop_back();
-            continue;
-        }
-        const transfer_filesystem::DirectoryEntry child = frame->children[frame->index++];
-        const std::string child_path = transfer_filesystem::join_path(frame->path, child.name);
-        const std::string child_rel = normalize_relative(frame->rel, child.name);
-        if (child.is_directory) {
-            if (matcher_->is_excluded_directory(child_rel)) {
-                continue;
+        std::string path;
+        std::string relative;
+        std::size_t depth = 0U;
+        if (!root_entry_emitted_) {
+            path = export_request_.prepared[root_index_].path;
+            root_entry_emitted_ = true;
+        } else {
+            while (!dir_stack_.empty()
+                   && dir_stack_.back()->index >= dir_stack_.back()->children.size()) {
+                const auto completed = dir_stack_.back();
+                if (completed->has_identity)
+                    ancestor_inodes_.erase(completed->identity);
+                dir_stack_.pop_back();
             }
-        } else if (matcher_->is_excluded_path(child_rel)) {
-            continue;
+            if (dir_stack_.empty())
+                return false;
+            const auto parent = dir_stack_.back();
+            const auto child = parent->children[parent->index++];
+            path = path_utils::join_path(parent->path, child.name);
+            relative = normalize_relative(parent->rel, child.name);
+            depth = parent->depth + 1U;
+            if ((child.is_directory && matcher_->is_excluded_directory(relative))
+                || (!child.is_directory && matcher_->is_excluded_path(relative)))
+                continue;
         }
-        if (export_request_.authorizer) {
-            export_request_.authorizer(child_path);
+        if (export_request_.authorizer)
+            export_request_.authorizer(path);
+        path_utils::PathMetadata metadata;
+        if (!path_utils::path_metadata_no_follow(path, &metadata)) {
+            *error = "unable to inspect transfer source `" + path + "`";
+            return false;
         }
-        if (child.is_directory) {
-            step->kind = ExportStep::EntryStart;
-            step->entry_start = remote_exec::wire::EntryStart();
-            step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-            fill_directory_entry(&step->entry_start, child_rel);
-            ++entries_;
-            dir_stack_.push_back(
-                std::shared_ptr<ExportDirectoryFrame>(new ExportDirectoryFrame(
-                    child_path,
-                    child_rel,
-                    transfer_filesystem::list_directory_entries(child_path),
-                    frame->depth + 1U
-                ))
-            );
-            pending_directory_entry_end_ = true;
-            return true;
-        }
-        if (child.is_symlink) {
+        if (metadata.is_symlink) {
             if (export_request_.symlink_mode == TransferSymlinkMode::Skip) {
-                add_skipped_symlink(&warnings_, child_rel);
+                add_skipped_symlink(&warnings_, relative);
                 continue;
             }
             if (export_request_.symlink_mode == TransferSymlinkMode::Preserve) {
                 std::string target;
-                if (!path_utils::read_symlink_target(child_path, &target)) {
-                    *error = "unable to read symlink " + child_path;
+                if (!path_utils::read_symlink_target(path, &target)) {
+                    *error = "unable to read symlink `" + path + "`";
                     return false;
                 }
                 step->kind = ExportStep::EntryStart;
                 step->entry_start = remote_exec::wire::EntryStart();
                 step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-                fill_symlink_entry(&step->entry_start, child_rel, target);
+                fill_symlink_entry(&step->entry_start, relative, target);
                 ++entries_;
                 entry_open_ = true;
                 entry_is_file_ = false;
-                entry_path_ = child_path;
+                entry_path_ = path;
                 return true;
             }
-            if (transfer_filesystem::is_directory_follow(child_path)) {
-                if (frame->depth >= 256U) {
-                    add_skipped_symlink(&warnings_, child_rel);
-                    continue;
-                }
-                path_utils::FileIdentity identity;
-                if (path_utils::file_identity(child_path, &identity) && identity.valid) {
-                    const std::pair<unsigned long long, unsigned long long> key(
-                        identity.device,
-                        identity.file
-                    );
-                    if (followed_inodes_.count(key) != 0U) {
-                        add_skipped_symlink(&warnings_, child_rel);
-                        continue;
-                    }
-                    followed_inodes_.insert(key);
-                }
-                step->kind = ExportStep::EntryStart;
-                step->entry_start = remote_exec::wire::EntryStart();
-                step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-                fill_directory_entry(&step->entry_start, child_rel);
-                ++entries_;
-                dir_stack_.push_back(
-                    std::shared_ptr<ExportDirectoryFrame>(new ExportDirectoryFrame(
-                        child_path,
-                        child_rel,
-                        transfer_filesystem::list_directory_entries(child_path),
-                        frame->depth + 1U
-                    ))
-                );
-                pending_directory_entry_end_ = true;
-                return true;
+            if (!path_utils::path_metadata(path, &metadata)) {
+                *error = "unable to follow transfer source `" + path + "`";
+                return false;
             }
-            if (transfer_filesystem::is_regular_file_follow(child_path)) {
-                path_utils::PathMetadata followed;
-                (void)path_utils::path_metadata(child_path, &followed);
-                if (followed.size > max_entry_bytes_) {
-                    throw TransferFailure(
-                        TransferRpcCode::LimitExceeded,
-                        "transfer entry exceeds transfer_limits.max_entry_bytes"
-                    );
-                }
-                step->kind = ExportStep::EntryStart;
-                step->entry_start = remote_exec::wire::EntryStart();
-                step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-                fill_file_entry(&step->entry_start, child_rel, followed);
-                ++entries_;
-                entry_open_ = true;
-                entry_is_file_ = true;
-                entry_path_ = child_path;
-                entry_remaining_ = followed.size;
-                file_ = path_utils::open_file(child_path, "rb");
-                if (file_ == nullptr) {
-                    *error = "unable to open transfer source file `" + child_path + "`";
-                    return false;
-                }
-                return true;
-            }
-            add_skipped_unsupported(&warnings_, child_rel);
-            continue;
         }
-        if (child.is_regular_file) {
-            path_utils::PathMetadata metadata;
-            (void)path_utils::path_metadata_no_follow(child_path, &metadata);
-            if (metadata.size > max_entry_bytes_) {
+        if (metadata.is_directory) {
+            if (depth > 256U) {
                 throw TransferFailure(
-                    TransferRpcCode::LimitExceeded,
-                    "transfer entry exceeds transfer_limits.max_entry_bytes"
+                    TransferRpcCode::SourceUnsupported,
+                    "transfer source directory nesting is too deep"
                 );
             }
+            path_utils::FileIdentity identity;
+            const bool has_identity = export_request_.symlink_mode == TransferSymlinkMode::Follow
+                                      && path_utils::file_identity(path, &identity)
+                                      && identity.valid;
+            const std::pair<unsigned long long, unsigned long long> key(
+                identity.device,
+                identity.file
+            );
+            if (has_identity && ancestor_inodes_.count(key) != 0U) {
+                throw TransferFailure(
+                    TransferRpcCode::SourceUnsupported,
+                    "transfer source contains a symlink cycle at `" + path + "`"
+                );
+            }
+            check_stop(export_request_.stop);
+            const auto frame = std::make_shared<ExportDirectoryFrame>(
+                path,
+                relative,
+                transfer_filesystem::list_directory_entries(path),
+                depth
+            );
+            if (has_identity) {
+                frame->identity = key;
+                frame->has_identity = true;
+                ancestor_inodes_.insert(key);
+            }
+            dir_stack_.push_back(frame);
             step->kind = ExportStep::EntryStart;
             step->entry_start = remote_exec::wire::EntryStart();
             step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
-            fill_file_entry(&step->entry_start, child_rel, metadata);
+            fill_directory_entry(&step->entry_start, relative, metadata);
             ++entries_;
-            entry_open_ = true;
-            entry_is_file_ = true;
-            entry_path_ = child_path;
-            entry_remaining_ = metadata.size;
-            file_ = path_utils::open_file(child_path, "rb");
-            if (file_ == nullptr) {
-                *error = "unable to open transfer source file `" + child_path + "`";
-                return false;
-            }
+            pending_directory_entry_end_ = true;
             return true;
         }
-        add_skipped_unsupported(&warnings_, child_rel);
+        if (!metadata.is_regular_file) {
+            add_skipped_unsupported(&warnings_, relative);
+            continue;
+        }
+        if (metadata.size > max_entry_bytes_) {
+            throw TransferFailure(
+                TransferRpcCode::LimitExceeded,
+                "transfer entry exceeds transfer_limits.max_entry_bytes"
+            );
+        }
+        check_stop(export_request_.stop);
+        file_ = path_utils::open_file(path, "rb");
+        if (file_ == nullptr) {
+            *error = "unable to open transfer source file `" + path + "`";
+            return false;
+        }
+        step->kind = ExportStep::EntryStart;
+        step->entry_start = remote_exec::wire::EntryStart();
+        step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
+        fill_file_entry(&step->entry_start, relative, metadata);
+        ++entries_;
+        entry_open_ = true;
+        entry_is_file_ = true;
+        entry_path_ = path;
+        entry_remaining_ = metadata.size;
+        return true;
     }
-    return false;
 }
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
@@ -828,7 +778,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
         ++root_index_;
         root_started_ = false;
         root_entry_emitted_ = false;
-        followed_inodes_.clear();
+        ancestor_inodes_.clear();
     }
 }
 
@@ -910,17 +860,17 @@ PreparedImport prepare_import(
     if (resolved_mode == remote_exec::wire::TransferMode::IntoDirectory) {
         for (std::size_t i = 0U; i < open.roots.size(); ++i) {
             std::string name = open.roots[i].name;
-            while (!name.empty()
-                   && (name[name.size() - 1] == '/' || name[name.size() - 1] == '\\')) {
+            while (!name.empty() && name[name.size() - 1] == '/') {
                 name.erase(name.size() - 1);
             }
-            if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos
-                || name.find('\\') != std::string::npos) {
+            if (name.empty() || name == "." || name == ".."
+                || name.find('/') != std::string::npos) {
                 throw TransferFailure(
                     TransferRpcCode::BadRequest,
                     "source root name is not a valid destination name"
                 );
             }
+            validate_component(name);
             plan.root_paths.push_back(transfer_filesystem::join_path(destination, name));
         }
     }
@@ -1010,7 +960,7 @@ ImportWriter::ImportWriter(const PreparedImport& plan)
       current_size_(0U), current_written_(0U), current_has_mode_(false), current_mode_(0U),
       entries_(0U), files_(0U), directories_(0U), bytes_(0U), committed_roots_(), modified_(false),
       finished_(false), terminal_state_(remote_exec::wire::DestinationState::Unchanged),
-      names_(new DestinationNames()) {
+      names_(new DestinationNames()), pending_directories_(plan.root_paths.size()), warnings_() {
     check_active();
 }
 
@@ -1053,6 +1003,7 @@ void ImportWriter::commit_current_root() {
     if (!has_current_root_) {
         return;
     }
+    finalize_directories(current_root_);
     has_current_root_ = false;
     committed_roots_.push_back(plan_.root_paths[current_root_]);
 }
@@ -1179,16 +1130,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         }
         transfer_filesystem::make_directory_if_missing(path);
         current_is_directory_ = true;
-        if (current_has_mode_) {
-            check_active();
-            modified_ = true;
-            if (!path_utils::set_path_mode(path, current_mode_)) {
-                throw TransferFailure(
-                    TransferRpcCode::Internal,
-                    "unable to set destination directory mode `" + path + "`"
-                );
-            }
-        }
     } else if (entry.kind == remote_exec::wire::EntryKind::File) {
         path_utils::PathMetadata existing;
         if (path_utils::path_metadata_no_follow(path, &existing)) {
@@ -1335,10 +1276,17 @@ void ImportWriter::end_entry() {
         }
         close_current(true);
     }
-    ++entries_;
     if (current_is_directory_) {
-        ++directories_;
+        PendingDirectory pending;
+        pending.path = current_path_;
+        pending.mode.has = current_has_mode_;
+        pending.mode.value = current_mode_;
+        pending.depth =
+            static_cast<std::size_t>(std::count(current_rel_.begin(), current_rel_.end(), '/'))
+            + (current_rel_.empty() ? 0U : 1U);
+        pending_directories_[current_root_].push_back(pending);
     } else {
+        ++entries_;
         ++files_;
     }
     entry_open_ = false;
@@ -1362,19 +1310,69 @@ void ImportWriter::remove_unwritten(const std::string& root, const std::set<std:
             check_active();
             const std::string child = transfer_filesystem::join_path(directory, children[i].name);
             std::string rel = child.substr(root.size());
-            while (!rel.empty() && (rel[0] == '/' || rel[0] == '\\')) {
+            while (!rel.empty() && native_separator(host_path_policy(), rel[0])) {
                 rel.erase(0U, 1U);
             }
-            for (std::size_t c = 0U; c < rel.size(); ++c) {
-                if (rel[c] == '\\')
-                    rel[c] = '/';
-            }
+#ifdef _WIN32
+            std::replace(rel.begin(), rel.end(), '\\', '/');
+#endif
             if (written.find(rel) == written.end()) {
                 remove_existing(child);
             } else if (is_directory_no_follow(child)) {
                 stack.push_back(child);
             }
         }
+    }
+}
+
+void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
+    auto& pending = pending_directories_[index];
+    std::stable_sort(
+        pending.begin(),
+        pending.end(),
+        [](const PendingDirectory& left, const PendingDirectory& right) {
+            return left.depth < right.depth;
+        }
+    );
+    while (!pending.empty()) {
+        if (best_effort && plan_.stop && plan_.stop->stopped())
+            return;
+        if (!best_effort)
+            check_active();
+        const auto directory = pending.back();
+        if (directory.mode.has) {
+            if (plan_.authorizer) {
+                try {
+                    plan_.authorizer(directory.path);
+                } catch (...) {
+                    if (!best_effort)
+                        throw;
+                    pending.pop_back();
+                    continue;
+                }
+            }
+            if (plan_.stop && plan_.stop->stopped()) {
+                if (best_effort)
+                    return;
+                check_active();
+            }
+            modified_ = true;
+            if (!path_utils::set_path_mode(directory.path, directory.mode.value)) {
+                const std::string message =
+                    "unable to set destination directory mode `" + directory.path + "`";
+                if (!best_effort)
+                    throw TransferFailure(TransferRpcCode::Internal, message);
+                remote_exec::wire::TransferWarning warning;
+                warning.code = "transfer_directory_mode_cleanup_failed";
+                warning.message = message;
+                warnings_.push_back(warning);
+                pending.pop_back();
+                continue;
+            }
+        }
+        ++directories_;
+        ++entries_;
+        pending.pop_back();
     }
 }
 
@@ -1388,6 +1386,7 @@ remote_exec::wire::TransferComplete ImportWriter::summary(
     complete.bytes = bytes_;
     complete.destination_state = state;
     complete.committed_roots = committed_roots_;
+    complete.warnings = warnings_;
     return complete;
 }
 
@@ -1406,6 +1405,7 @@ remote_exec::wire::TransferComplete ImportWriter::finish() {
         for (std::size_t i = 0U; i < plan_.root_paths.size(); ++i) {
             check_active();
             remove_unwritten(plan_.root_paths[i], written_[i]);
+            finalize_directories(i);
             committed_roots_.push_back(plan_.root_paths[i]);
         }
         has_current_root_ = false;
@@ -1427,6 +1427,10 @@ remote_exec::wire::TransferComplete ImportWriter::abort() {
         entry_open_ = false;
         current_is_file_ = false;
         current_is_directory_ = false;
+        // An ordinary failure preserves the first cause while restoring modes
+        // best-effort. Cancellation never starts additional mode operations.
+        for (std::size_t i = 0U; i < pending_directories_.size(); ++i)
+            finalize_directories(i, true);
         terminal_state_ = modified_ ? remote_exec::wire::DestinationState::Partial
                                     : remote_exec::wire::DestinationState::Unchanged;
         finished_ = true;

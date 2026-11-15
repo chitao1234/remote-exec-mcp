@@ -177,6 +177,54 @@ async fn same_instance_root_hardlink_is_rejected_before_truncation() {
     assert_eq!(std::fs::read(source).unwrap(), b"original");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_permissions_are_finalized_before_a_root_is_committed() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let mut directory = file(0);
+    directory.kind = EntryKind::Directory;
+    directory.mode = Some(0o555);
+    writer.begin_entry(directory).await.unwrap();
+    writer.end_entry().await.unwrap();
+    assert_ne!(
+        std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o200,
+        0
+    );
+    let mut child = file(4);
+    child.rel_path = "child".into();
+    writer.begin_entry(child).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let summary = writer.finish().await.unwrap();
+    assert_eq!(summary.directories, 1);
+    assert_eq!(summary.files, 1);
+    assert_eq!(
+        summary.committed_roots,
+        vec![destination.display().to_string()]
+    );
+    let mode = std::fs::metadata(&destination)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode, 0o555);
+    assert_eq!(std::fs::read(destination.join("child")).unwrap(), b"done");
+}
+
 #[tokio::test]
 async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_handle() {
     use remote_exec_host::transfer::stream::{prepare_export, stream_export};
