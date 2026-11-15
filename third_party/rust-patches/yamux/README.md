@@ -1,4 +1,4 @@
-# yamux 0.14.1 native probe patch
+# yamux 0.14.1 connection lifecycle patch
 
 This is the source published as `yamux` 0.14.1, under its original Apache-2.0
 or MIT licenses. It is pinned through the workspace `[patch.crates-io]` table.
@@ -9,6 +9,8 @@ It exposes `Connection::request_ping` and `Connection::take_ping_ack`, using
 the existing RTT nonce allocator. Expired or superseded Pongs are ignored.
 The caller owns scheduling and deadlines, and must keep polling the connection
 and drain probe completion even when no application stream was received.
+Local outbound stream capacity returns `TooManyStreams` without tearing down
+existing streams. Other connection failures still use upstream cleanup.
 No timers or runtime dependencies were added to yamux.
 
 When updating this dependency, rebase the patch and run the native-probe and

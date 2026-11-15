@@ -132,6 +132,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
                         self.inner = ConnectionState::Active(active);
                         return Poll::Pending;
                     }
+                    Poll::Ready(Err(e @ ConnectionError::TooManyStreams)) => {
+                        self.inner = ConnectionState::Active(active);
+                        return Poll::Ready(Err(e));
+                    }
                     Poll::Ready(Err(e)) => {
                         self.inner = ConnectionState::Cleanup(active.cleanup(e));
                         continue;

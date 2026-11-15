@@ -341,3 +341,47 @@ async fn pending_outbound_open_does_not_gate_native_ping() {
     client.close();
     drop(streams);
 }
+
+#[tokio::test]
+async fn outbound_stream_capacity_rejects_only_the_open_and_recovers_after_release() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut config = Config::default();
+    config.set_max_num_streams(1);
+    let (client, _inbound, _) = start_client(boxed(client_io), config);
+    let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
+    let mut first = client.open_stream().await.unwrap();
+    first.write_all(b"first").await.unwrap();
+    let mut peer = incoming.recv().await.unwrap();
+    let mut bytes = [0; 5];
+    peer.read_exact(&mut bytes).await.unwrap();
+
+    let Err(error) = client.open_stream().await else {
+        panic!("the local stream capacity must reject another open");
+    };
+    assert!(matches!(
+        error,
+        remote_exec_mux::MuxError::Yamux(yamux::ConnectionError::TooManyStreams)
+    ));
+    assert!(!client.is_closed());
+    client.ping(Duration::from_secs(2)).await.unwrap();
+    first.write_all(b"alive").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"alive");
+
+    drop(first);
+    let mut byte = [0];
+    let reset = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
+        .await
+        .unwrap();
+    assert!(matches!(reset, Err(_) | Ok(0)));
+    let mut next = client.open_stream().await.unwrap();
+    next.write_all(b"next").await.unwrap();
+    let mut peer = incoming.recv().await.unwrap();
+    let mut bytes = [0; 4];
+    peer.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"next");
+    client.close();
+}

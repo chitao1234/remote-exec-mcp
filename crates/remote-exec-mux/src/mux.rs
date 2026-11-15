@@ -250,6 +250,9 @@ async fn run_connection(
                 Some(Ok(stream)) => {
                     let _ = reply.send(Ok(MuxStream::new(stream.compat())));
                 }
+                Some(Err(error @ yamux::ConnectionError::TooManyStreams)) => {
+                    let _ = reply.send(Err(error.into()));
+                }
                 Some(Err(error)) => {
                     let reason = error.to_string();
                     let _ = reply.send(Err(error.into()));

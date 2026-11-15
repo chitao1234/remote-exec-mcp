@@ -25,18 +25,23 @@
 +        }
 +    }
 +
-@@ -303,0 +328,3 @@
+@@ -109,0 +134,4 @@
++                    }
++                    Poll::Ready(Err(e @ ConnectionError::TooManyStreams)) => {
++                        self.inner = ConnectionState::Active(active);
++                        return Poll::Ready(Err(e));
+@@ -303,0 +332,3 @@
 +    pending_probe: Option<Frame<Ping>>,
 +    probe_id: Option<u32>,
 +    probe_ack: Option<(u32, web_time::Duration)>,
-@@ -377,0 +405,3 @@
+@@ -377,0 +409,3 @@
 +            pending_probe: None,
 +            probe_id: None,
 +            probe_ack: None,
-@@ -407 +437 @@
+@@ -407 +441 @@
 -                if let Some(frame) = self.rtt.next_ping() {
 +                if let Some(frame) = self.pending_probe.take().or_else(|| self.rtt.next_ping()) {
-@@ -792 +822,6 @@
+@@ -792 +826,6 @@
 -            return self.rtt.handle_pong(frame.id());
 +            let action = self.rtt.handle_pong(frame.id());
 +            if self.probe_id == Some(frame.id()) {
