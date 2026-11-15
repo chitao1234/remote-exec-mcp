@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
-    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
+    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, TargetInfoResponse,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -22,27 +22,6 @@ trait TargetBackendClient: Send + Sync {
         &'a self,
         req: &'a ExecStartRequest,
     ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>>;
-
-    fn exec_write<'a>(
-        &'a self,
-        req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>>;
-
-    fn exec_terminate<'a>(
-        &'a self,
-        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> BoxFuture<
-        'a,
-        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
-    >;
-
-    fn attach_exec<'a>(
-        &'a self,
-        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
-    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
-        let _ = attach;
-        Box::pin(async { Ok(None) })
-    }
 
     fn open_transcript_sink<'a>(
         &'a self,
@@ -120,27 +99,6 @@ impl TargetBackend {
         self.client.target_info().await
     }
 
-    pub(crate) async fn exec_write(
-        &self,
-        req: &ExecWriteRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        self.client.exec_write(req).await
-    }
-
-    pub(crate) async fn exec_terminate(
-        &self,
-        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
-        self.client.exec_terminate(req).await
-    }
-
-    pub(crate) async fn attach_exec(
-        &self,
-        attach: &remote_exec_proto::wire_contract::ExecAttach,
-    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
-        self.client.attach_exec(attach).await
-    }
-
     pub(crate) async fn open_transcript_sink(
         &self,
         public_session_id: &str,
@@ -215,30 +173,6 @@ impl TargetBackendClient for DaemonClient {
         Box::pin(DaemonClient::target_info(self))
     }
 
-    fn exec_write<'a>(
-        &'a self,
-        req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::exec_write(self, req))
-    }
-
-    fn exec_terminate<'a>(
-        &'a self,
-        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> BoxFuture<
-        'a,
-        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
-    > {
-        Box::pin(DaemonClient::exec_terminate(self, req))
-    }
-
-    fn attach_exec<'a>(
-        &'a self,
-        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
-    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
-        Box::pin(DaemonClient::attach_exec(self, attach))
-    }
-
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
@@ -308,30 +242,6 @@ impl TargetBackendClient for LocalDaemonClient {
     }
     fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::target_info(self))
-    }
-
-    fn exec_write<'a>(
-        &'a self,
-        req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::exec_write(self, req))
-    }
-
-    fn exec_terminate<'a>(
-        &'a self,
-        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> BoxFuture<
-        'a,
-        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
-    > {
-        Box::pin(LocalDaemonClient::exec_terminate(self, req))
-    }
-
-    fn attach_exec<'a>(
-        &'a self,
-        attach: &'a remote_exec_proto::wire_contract::ExecAttach,
-    ) -> BoxFuture<'a, Result<Option<crate::exec_stream::ExecStream>, DaemonClientError>> {
-        Box::pin(async move { LocalDaemonClient::attach_exec(self, attach).await.map(Some) })
     }
 
     fn patch_apply<'a>(

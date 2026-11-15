@@ -2,13 +2,12 @@ use std::sync::Arc;
 
 use remote_exec_mux::BoxedIo;
 use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
-    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
+    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, TargetInfoResponse,
 };
 
 use crate::daemon_client::DaemonClientError;
-use crate::exec_stream::ExecStream;
 
 #[derive(Clone)]
 pub struct LocalDaemonClient {
@@ -86,6 +85,12 @@ impl LocalDaemonClient {
             broker_id,
         )
         .await?;
+        // Session operations pin the identity on the exact mux connection.
+        // The embedded endpoint has no remote supervisor to fill this cache.
+        link.target_info(std::time::Duration::from_millis(
+            remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+        ))
+        .await?;
         Ok(Self {
             state,
             loopback: Arc::new(LocalLoopback {
@@ -106,15 +111,6 @@ impl LocalDaemonClient {
         self.loopback.link.clone()
     }
 
-    pub async fn exec_write(
-        &self,
-        req: &ExecWriteRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        remote_exec_host::exec::exec_write_local(self.state.clone(), req.clone())
-            .await
-            .map_err(map_host_rpc_error)
-    }
-
     pub(crate) async fn start_exec(
         &self,
         req: &ExecStartRequest,
@@ -128,25 +124,6 @@ impl LocalDaemonClient {
                 ),
             )
             .await
-    }
-
-    pub async fn exec_terminate(
-        &self,
-        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
-        remote_exec_host::exec::exec_terminate_local(
-            self.state.clone(),
-            req.daemon_session_id.clone(),
-        )
-        .await
-        .map_err(map_host_rpc_error)
-    }
-
-    pub async fn attach_exec(
-        &self,
-        attach: &remote_exec_proto::wire_contract::ExecAttach,
-    ) -> Result<ExecStream, DaemonClientError> {
-        self.loopback.link.attach_exec(attach).await
     }
 
     pub async fn patch_apply(

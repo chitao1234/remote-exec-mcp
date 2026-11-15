@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use remote_exec_mux::RpcOperation;
 use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
-    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
+    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, TargetInfoResponse,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -135,24 +135,6 @@ impl DaemonClient {
         link.request_rotation();
         true
     }
-    pub(crate) async fn attach_exec(
-        &self,
-        attach: &remote_exec_proto::wire_contract::ExecAttach,
-    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
-        let link = self.rpc_link()?;
-        if link.supports_exec_stream() {
-            tokio::time::timeout(self.request_timeout, link.attach_exec(attach))
-                .await
-                .map_err(|_| {
-                    DaemonClientError::RequestTimeout(anyhow::anyhow!(
-                        "exec attach initialization timed out"
-                    ))
-                })?
-                .map(Some)
-        } else {
-            Ok(None)
-        }
-    }
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         self.rpc_link()?.cached_info().ok_or_else(|| {
             DaemonClientError::Transport(anyhow::anyhow!("daemon metadata is not initialized"))
@@ -163,22 +145,6 @@ impl DaemonClient {
         req: &ExecStartRequest,
     ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
         self.rpc_link()?.start_exec(req, self.request_timeout).await
-    }
-
-    pub async fn exec_write(
-        &self,
-        req: &ExecWriteRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        self.rpc_link()?.exec_write(req, self.request_timeout).await
-    }
-
-    pub async fn exec_terminate(
-        &self,
-        request: &remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
-        self.rpc_link()?
-            .exec_terminate(request, self.request_timeout)
-            .await
     }
 
     pub async fn patch_apply(

@@ -792,6 +792,297 @@ async fn exec_stream_reattaches_after_transport_loss() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_restart_rebinds_exec_to_the_verified_daemon_after_target_rename() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let started = cluster.broker.call_tool("exec_command", serde_json::json!({
+        "target": DEFAULT_TEST_TARGET,
+        "cmd": "printf ready; IFS= read -r line; printf 'got:%s' \"$line\"; IFS= read -r line",
+        "tty": true, "login": false,
+        "shell": "/bin/sh",
+        "yield_time_ms": 250,
+    })).await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+
+    let config_path = cluster.broker._tempdir.path().join("broker.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    // The former name now selects a different verified daemon. Only the pinned
+    // principal may receive the session's input or provide its yield policy.
+    let config = config
+        .replace(
+            &format!("[targets.{DEFAULT_TEST_TARGET}]"),
+            "[targets.renamed]",
+        )
+        .replace(
+            "[targets.builder-b]",
+            &format!("[targets.{DEFAULT_TEST_TARGET}]"),
+        );
+    std::fs::write(&config_path, config).unwrap();
+    cluster.broker.restart().await;
+
+    let empty = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert_eq!(empty.structured_content["status"], "running");
+    assert_eq!(empty.structured_content["target"], "renamed");
+    assert_eq!(empty.structured_content["output_path"], output_path);
+    let rejected = cluster
+        .broker
+        .raw_call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "target": DEFAULT_TEST_TARGET,
+                "chars": "wrong\n", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert!(rejected.is_error && rejected.text_output.contains("does not belong"));
+    let written = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "target": "renamed",
+                "chars": "right\n", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert!(
+        written.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("got:right")
+    );
+    cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "done\n", "yield_time_ms": 1000,
+            }),
+        )
+        .await;
+    let transcript = std::fs::read_to_string(output_path).unwrap();
+    assert!(transcript.contains("got:right") && !transcript.contains("got:wrong"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
+    let mut cluster =
+        support::spawn_mux_cluster_with_extra_config("[local]\ndefault_workdir = \"/tmp\"\n").await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": "local", "cmd": "printf embedded; IFS= read -r line",
+                "tty": true, "login": false, "shell": "/bin/sh", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output_path =
+        std::path::PathBuf::from(started.structured_content["output_path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&output_path).unwrap(), "embedded");
+    let metadata_path = output_path.with_extension("json");
+    cluster.broker.restart().await;
+
+    let lost = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert_eq!(lost.structured_content["status"], "lost");
+    assert!(lost.structured_content["exit_code"].is_null());
+    assert_eq!(
+        lost.structured_content["output_path"].as_str(),
+        output_path.to_str()
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(metadata_path).unwrap()).unwrap();
+    assert_eq!(metadata["status"], "lost");
+    assert_eq!(std::fs::read_to_string(output_path).unwrap(), "embedded");
+    // A terminal result has been accepted, so the existing retirement owner may
+    // now remove the mapping. The first caller did not get a retryable fiction.
+    let retired = remote_exec_test_support::test_helpers::poll_until_ready(
+        50,
+        Duration::from_millis(20),
+        || async {
+            let result = cluster
+                .broker
+                .raw_call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id, "chars": "", "yield_time_ms": 250,
+                    }),
+                )
+                .await;
+            result.structured_content["error"]["code"] == "unknown_session"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        retired,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unavailable_execution_endpoint_after_restart_keeps_the_session_recoverable() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let started = cluster.broker.call_tool("exec_command", serde_json::json!({
+        "target": DEFAULT_TEST_TARGET, "cmd": "printf ready; IFS= read -r line; printf 'restored:%s' \"$line\"",
+        "tty": true, "login": false, "shell": "/bin/sh", "yield_time_ms": 250,
+    })).await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cluster.daemon_a.stop_proxy();
+    cluster.broker.restart().await;
+    let unavailable = cluster
+        .broker
+        .raw_call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "", "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert!(unavailable.is_error);
+    assert_eq!(
+        unavailable.structured_content["error"]["kind"],
+        "unavailable"
+    );
+    assert_eq!(unavailable.structured_content["error"]["retryable"], true);
+    cluster.daemon_a.start_proxy().await;
+    let recovered = remote_exec_test_support::test_helpers::poll_until_ready(
+        100,
+        Duration::from_millis(50),
+        || async {
+            let result = cluster
+                .broker
+                .raw_call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id, "chars": "", "yield_time_ms": 250,
+                    }),
+                )
+                .await;
+            !result.is_error && result.structured_content["status"] == "running"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        recovered,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    let written = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": session_id, "chars": "yes\n", "yield_time_ms": 1000,
+            }),
+        )
+        .await;
+    assert!(
+        written.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("restored:yes")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "printf retained; sleep 300",
+                "tty": false, "login": false, "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output_path =
+        std::path::PathBuf::from(started.structured_content["output_path"].as_str().unwrap());
+    cluster.daemon_a.restart().await;
+    let lost = remote_exec_test_support::test_helpers::poll_until_ready(
+        100,
+        Duration::from_millis(50),
+        || async {
+            let result = cluster
+                .broker
+                .raw_call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id, "chars": "", "yield_time_ms": 250,
+                    }),
+                )
+                .await;
+            assert_ne!(
+                result.structured_content["error"]["code"], "unknown_session",
+                "{}",
+                result.text_output
+            );
+            !result.is_error && result.structured_content["status"] == "lost"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        lost,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    assert_eq!(std::fs::read_to_string(&output_path).unwrap(), "retained");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output_path.with_extension("json")).unwrap())
+            .unwrap();
+    assert_eq!(metadata["status"], "lost");
+}
+
 #[tokio::test]
 async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
     let mut cluster = support::spawn_mux_cluster_with_extra_config("local = \"builder-a\"\n").await;

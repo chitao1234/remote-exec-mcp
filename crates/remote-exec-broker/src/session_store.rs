@@ -465,42 +465,23 @@ impl SessionStore {
         Ok(())
     }
 
-    pub async fn remove_target_instance(
+    pub(crate) async fn records_for_daemon_instance(
         &self,
-        target: &str,
-        daemon_instance_id: &str,
-    ) -> anyhow::Result<Vec<SessionRecord>> {
-        let mut guard = self.inner.lock().await;
-        let mut candidate = guard.clone();
-        let session_ids = candidate
+        daemon_id: &str,
+        instance: &str,
+    ) -> Vec<SessionRecord> {
+        self.inner
+            .lock()
+            .await
             .sessions
-            .iter()
-            .filter(|(_, record)| {
-                record.target == target && record.daemon_instance_id == daemon_instance_id
+            .values()
+            .filter(|record| {
+                !record.finished
+                    && record.daemon_id == daemon_id
+                    && record.daemon_instance_id == instance
             })
-            .map(|(session_id, _)| session_id.clone())
-            .collect::<Vec<_>>();
-        if session_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut removed = Vec::with_capacity(session_ids.len());
-        for session_id in session_ids {
-            if let Some(record) = candidate.sessions.remove(&session_id) {
-                removed.push(record);
-            }
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        for record in &removed {
-            tracing::info!(
-                session_id = %record.session_id,
-                target = %record.target,
-                daemon_session_id = %record.daemon_session_id,
-                daemon_instance_id = %record.daemon_instance_id,
-                "removed broker session mapping after target instance refresh invalidation"
-            );
-        }
-        Ok(removed)
+            .cloned()
+            .collect()
     }
 
     async fn persist(&self, store: &StoreFile) -> anyhow::Result<()> {
@@ -643,39 +624,6 @@ mod tests {
                 .values()
                 .all(|record| record.delivered_offset == 7)
         );
-    }
-
-    #[tokio::test]
-    async fn remove_target_instance_preserves_other_target_and_new_instance_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
-            .await
-            .unwrap();
-        let old = remote_exec_host::ids::new_public_session_id();
-        let new = remote_exec_host::ids::new_public_session_id();
-        let other = remote_exec_host::ids::new_public_session_id();
-        store
-            .insert(record(&old, "target-a", "daemon-old"))
-            .await
-            .unwrap();
-        store
-            .insert(record(&new, "target-a", "daemon-new"))
-            .await
-            .unwrap();
-        store
-            .insert(record(&other, "target-b", "daemon-old"))
-            .await
-            .unwrap();
-
-        let removed = store
-            .remove_target_instance("target-a", "daemon-old")
-            .await
-            .unwrap();
-
-        assert_eq!(removed.len(), 1);
-        assert!(store.get(&old).await.is_none());
-        assert!(store.get(&new).await.is_some());
-        assert!(store.get(&other).await.is_some());
     }
 
     #[tokio::test]

@@ -325,6 +325,12 @@ impl ExecView {
 
     pub(crate) async fn mark_lost(&self) {
         let _guard = self.fetch_lock.lock().await;
+        if self.status() == ExecViewStatus::Exited {
+            return;
+        }
+        // Close the retained archive before exposing the terminal fetch. Losing
+        // a process instance is final, rather than a transient sink outage.
+        self.close("lost").await;
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
         self.notify();
     }
@@ -771,6 +777,7 @@ impl Drop for Inner {
 pub(crate) struct ExecRuntimeStart {
     pub(crate) view: Arc<ExecView>,
     pub(crate) backend: Option<TargetBackend>,
+    pub(crate) daemon_identity: (String, String),
     pub(crate) daemon_session_id: String,
     pub(crate) stream: Option<ExecStream>,
     pub(crate) startup_cancel: Option<CancellationToken>,
@@ -918,6 +925,7 @@ impl ExecTranscripts {
                         let recovery = ExecRuntimeStart {
                             view: runtime.view.clone(),
                             backend: runtime.backend.clone(),
+                            daemon_identity: runtime.daemon_identity.clone(),
                             daemon_session_id: runtime.daemon_session_id.clone(),
                             stream: None,
                             startup_cancel: runtime.startup_cancel.clone(),
@@ -966,6 +974,7 @@ impl ExecTranscripts {
         wait_for_runtime(ready).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn remove(&self, public_session_id: &str) {
         if let Some(entry) = self.inner.views.lock().await.remove(public_session_id) {
             if let Some(view) = entry.ready.borrow().as_ref() {
@@ -993,6 +1002,7 @@ async fn run_owned_runtime(runtime: ExecRuntimeStart) {
     let ExecRuntimeStart {
         view,
         backend,
+        daemon_identity,
         daemon_session_id,
         stream,
         startup_cancel,
@@ -1001,6 +1011,7 @@ async fn run_owned_runtime(runtime: ExecRuntimeStart) {
     let run = run_runtime(
         backend.clone(),
         view.clone(),
+        daemon_identity.clone(),
         daemon_session_id.clone(),
         stream,
         sessions.clone(),
@@ -1014,7 +1025,7 @@ async fn run_owned_runtime(runtime: ExecRuntimeStart) {
                     tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist abandoned exec cleanup intent");
                 }
                 if let Some(backend) = backend {
-                    retire_abandoned_session(&backend, &daemon_session_id).await;
+                    retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
                 }
                 loop {
                     match sessions.remove(&view.public_session_id).await {
@@ -1037,6 +1048,7 @@ async fn run_owned_runtime(runtime: ExecRuntimeStart) {
 async fn run_runtime(
     backend: Option<TargetBackend>,
     view: Arc<ExecView>,
+    daemon_identity: (String, String),
     daemon_session_id: String,
     stream: Option<ExecStream>,
     sessions: SessionStore,
@@ -1045,6 +1057,7 @@ async fn run_runtime(
         let relay = relay_loop(
             backend.clone(),
             view.clone(),
+            daemon_identity.clone(),
             daemon_session_id.clone(),
             stream,
             sessions.clone(),
@@ -1061,7 +1074,14 @@ async fn run_runtime(
                 let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
                     daemon_session_id: daemon_session_id.to_string(),
                 };
-                match backend.exec_terminate(&request).await {
+                let terminated = match bound_exec_link(&backend, &daemon_identity) {
+                    Ok(link) => {
+                        link.exec_terminate(&request, exec_request_timeout(&backend))
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match terminated {
                     Ok(_) => break,
                     Err(error) if is_unknown_session(&error) => break,
                     Err(error) => {
@@ -1071,9 +1091,20 @@ async fn run_runtime(
                 }
             }
         };
+        let lost = async {
+            let mut changes = view.progress.subscribe();
+            while view.status() != ExecViewStatus::Lost {
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
         tokio::select! {
             _ = &mut relay => {},
             _ = close => relay.await,
+            _ = lost => {
+                view.mark_retired();
+            },
         }
     } else {
         view.mark_retired();
@@ -1098,22 +1129,85 @@ async fn run_runtime(
     }
 }
 
+/// Select one verified transport and keep that exact connection for the RPC.
+/// A replacement instance cannot inherit an old daemon-local session ID.
+pub(crate) fn bound_exec_link(
+    backend: &TargetBackend,
+    identity: &(String, String),
+) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {
+    let link = backend.daemon_link().ok_or_else(|| {
+        DaemonClientError::Transport(anyhow::anyhow!("execution endpoint is reconnecting"))
+    })?;
+    let info = link.cached_info().ok_or_else(|| {
+        DaemonClientError::Transport(anyhow::anyhow!(
+            "execution endpoint identity is unavailable"
+        ))
+    })?;
+    if info.daemon_id != identity.0 || info.daemon_instance_id != identity.1 {
+        return Err(DaemonClientError::Rpc {
+            error: remote_exec_proto::error::Error::new(
+                RpcErrorCode::UnknownSession,
+                "execution daemon instance changed",
+            ),
+        });
+    }
+    Ok(link)
+}
+
+async fn bound_exec_attach(
+    backend: &TargetBackend,
+    identity: &(String, String),
+    attach: &ExecAttach,
+) -> Result<Option<ExecStream>, DaemonClientError> {
+    let link = bound_exec_link(backend, identity)?;
+    if !link.supports_exec_stream() {
+        return Ok(None);
+    }
+    tokio::time::timeout(exec_request_timeout(backend), link.attach_exec(attach))
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "exec attach initialization timed out"
+            ))
+        })?
+        .map(Some)
+}
+
+pub(crate) fn exec_request_timeout(backend: &TargetBackend) -> Duration {
+    backend.remote_client().map_or_else(
+        || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
+        crate::daemon_client::DaemonClient::request_timeout,
+    )
+}
+
 /// Abandoning an unpublished creation explicitly discards its output. Cleanup
 /// must work even when the transcript that caused setup to fail is unavailable.
-pub(crate) async fn retire_abandoned_session(backend: &TargetBackend, daemon_session_id: &str) {
+pub(crate) async fn retire_abandoned_session(
+    backend: &TargetBackend,
+    identity: &(String, String),
+    daemon_session_id: &str,
+) {
     let mut backoff = RELAY_MIN_BACKOFF;
     loop {
         let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
             daemon_session_id: daemon_session_id.to_string(),
         };
-        match backend.exec_terminate(&request).await {
+        let terminated = match bound_exec_link(backend, identity) {
+            Ok(link) => {
+                link.exec_terminate(&request, exec_request_timeout(backend))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match terminated {
             Err(error) if is_unknown_session(&error) => return,
             Ok(_) => {
                 let attach = ExecAttach {
                     daemon_session_id: daemon_session_id.to_string(),
                     from_offset: 0,
                 };
-                match backend.attach_exec(&attach).await {
+                let attached = bound_exec_attach(backend, identity, &attach).await;
+                match attached {
                     Err(error) if is_unknown_session(&error) => return,
                     Ok(Some(mut stream)) => {
                         let mut offset = 0;
@@ -1151,6 +1245,7 @@ pub(crate) async fn retire_abandoned_session(backend: &TargetBackend, daemon_ses
 async fn relay_loop(
     backend: TargetBackend,
     view: Arc<ExecView>,
+    daemon_identity: (String, String),
     daemon_session_id: String,
     mut stream: Option<ExecStream>,
     sessions: SessionStore,
@@ -1177,7 +1272,8 @@ async fn relay_loop(
                 daemon_session_id: daemon_session_id.clone(),
                 from_offset: view.received(),
             };
-            match backend.attach_exec(&attach).await {
+            let attached = bound_exec_attach(&backend, &daemon_identity, &attach).await;
+            match attached {
                 Ok(Some(next)) => {
                     tracing::debug!(
                         session_id = %view.public_session_id,
@@ -1495,6 +1591,7 @@ mod tests {
                         Some(ExecRuntimeStart {
                             view,
                             backend: None,
+                            daemon_identity: (String::new(), String::new()),
                             daemon_session_id: "unused".to_string(),
                             stream: None,
                             startup_cancel: None,

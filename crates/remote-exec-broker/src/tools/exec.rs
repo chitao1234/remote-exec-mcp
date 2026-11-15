@@ -118,9 +118,12 @@ async fn write_stdin_inner(
         .touch_exec_session(&input.session_id, input.target.as_deref())
         .await?;
     let view = state.exec_view(&input.session_id).await.ok_or_else(|| {
-        anyhow::anyhow!(
-            "exec output is temporarily unavailable for session `{}`; retry write_stdin",
-            input.session_id
+        DomainError::new(
+            RpcErrorCode::DaemonUnavailable,
+            format!(
+                "exec output is temporarily unavailable for session `{}`; retry write_stdin",
+                input.session_id
+            ),
         )
     })?;
     let chars = input.chars.clone().unwrap_or_default();

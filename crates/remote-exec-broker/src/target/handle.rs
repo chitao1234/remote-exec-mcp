@@ -2,10 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecControlResponse, ExecWriteRequest, FileEditRequest, FileEditResponse,
-    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetCapabilities,
-    TargetInfoResponse,
+    DaemonIdentity, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, TargetCapabilities, TargetInfoResponse,
 };
 
 use crate::daemon_client::DaemonClientError;
@@ -136,13 +135,6 @@ impl TargetHandle {
             supports_transfer_compression: info.supports_transfer_compression,
             supports_image_read: info.supports_image_read,
         }
-    }
-
-    pub(crate) async fn exec_write(
-        &self,
-        req: &ExecWriteRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        self.backend.exec_write(req).await
     }
 
     pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {

@@ -441,7 +441,12 @@ impl BrokerState {
         Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
     }
 
-    async fn resolve_session_target(&self, record: &SessionRecord) -> anyhow::Result<String> {
+    /// None means that the verified daemon has a new instance. Unavailable or
+    /// unverified endpoints remain errors so a later request can recover them.
+    async fn resolve_session_target(
+        &self,
+        record: &SessionRecord,
+    ) -> anyhow::Result<Option<String>> {
         let name = self
             .target_for_daemon_id(&record.daemon_id)
             .await
@@ -460,17 +465,9 @@ impl BrokerState {
             );
         }
         if daemon_instance_id != record.daemon_instance_id {
-            self.remove_exec_session(&record.session_id).await?;
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    unknown_process_id_message(&record.session_id)
-                ),
-            )
-            .into());
+            return Ok(None);
         }
-        Ok(name)
+        Ok(Some(name))
     }
 
     pub(crate) async fn transcript_endpoint_for(&self) -> anyhow::Result<TranscriptEndpoint> {
@@ -667,6 +664,7 @@ impl BrokerState {
         let runtime = crate::exec_transcripts::ExecRuntimeStart {
             view: view.clone(),
             backend: Some(backend),
+            daemon_identity: (record.daemon_id, record.daemon_instance_id),
             daemon_session_id: record.daemon_session_id,
             stream: Some(stream),
             startup_cancel: Some(startup_cancel),
@@ -704,6 +702,7 @@ impl BrokerState {
         let runtime = crate::exec_transcripts::ExecRuntimeStart {
             view,
             backend: Some(backend),
+            daemon_identity: (record.daemon_id.clone(), record.daemon_instance_id.clone()),
             daemon_session_id: record.daemon_session_id.clone(),
             stream: None,
             startup_cancel: Some(cancel),
@@ -744,11 +743,21 @@ impl BrokerState {
         record: SessionRecord,
     ) -> Option<crate::exec_transcripts::ExecRuntimeStart> {
         let transcripts = self.exec_transcripts.as_ref()?;
+        // A running mapping requires a verified binding before opening its
+        // transcript. Offline is recoverable; a known new instance is lost.
+        let resolved = if record.finished {
+            self.resolve_session_target(&record).await.ok().flatten()
+        } else {
+            self.resolve_session_target(&record).await.ok()?
+        };
+        if !record.finished && resolved.is_none() {
+            self.sessions.mark_finished(&record.session_id).await.ok()?;
+        }
         let transcript = self.view_transcript_for(&record).await.ok()?;
         let view = match transcripts
             .open_view(
                 &record.session_id,
-                &record.target,
+                resolved.as_deref().unwrap_or(&record.target),
                 &record.session_command,
                 transcript,
                 Some(record.delivered_offset),
@@ -768,16 +777,16 @@ impl BrokerState {
             };
             view.finish(status, exit.wall_time_ms).await;
             view.close("exited").await;
-            self.configured_target(&record.target)
-                .ok()
-                .map(|target| target.backend())
-        } else if record.finished {
+            resolved.and_then(|name| {
+                self.configured_target(&name)
+                    .ok()
+                    .map(|target| target.backend())
+            })
+        } else if record.finished || resolved.is_none() {
             view.mark_lost().await;
-            view.close("lost").await;
             None
         } else {
-            let target_name = self.resolve_session_target(&record).await.ok()?;
-            Some(self.verified_target(&target_name).await.ok()?.backend())
+            Some(self.configured_target(resolved.as_deref()?).ok()?.backend())
         };
         if record.evicting {
             view.mark_capacity_evicted();
@@ -785,6 +794,7 @@ impl BrokerState {
         Some(crate::exec_transcripts::ExecRuntimeStart {
             view,
             backend,
+            daemon_identity: (record.daemon_id, record.daemon_instance_id),
             daemon_session_id: record.daemon_session_id,
             stream: None,
             startup_cancel: None,
@@ -801,14 +811,6 @@ impl BrokerState {
         self.sessions
             .set_delivered_offset(public_session_id, offset)
             .await
-    }
-
-    pub(crate) async fn remove_exec_session(&self, public_session_id: &str) -> anyhow::Result<()> {
-        self.sessions.remove(public_session_id).await?;
-        if let Some(transcripts) = &self.exec_transcripts {
-            transcripts.remove(public_session_id).await;
-        }
-        Ok(())
     }
 
     pub(crate) async fn write_exec_session(
@@ -836,7 +838,19 @@ impl BrokerState {
             .into());
         }
         self.sessions.record_use(public_session_id).await?;
-        let target_name = self.resolve_session_target(&record).await?;
+        let Some(target_name) = self.resolve_session_target(&record).await? else {
+            self.sessions.mark_finished(public_session_id).await?;
+            if let Some(transcripts) = &self.exec_transcripts {
+                if let Some(view) = transcripts.view(public_session_id).await {
+                    view.mark_lost().await;
+                }
+            }
+            return Err(Error::new(
+                RpcErrorCode::StdinClosed,
+                "execution daemon restarted; poll without input to read the lost session outcome",
+            )
+            .into());
+        };
         record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());
 
@@ -867,15 +881,23 @@ impl BrokerState {
             chars,
             pty_size,
         };
-        let response = target.exec_write(&request).await;
+        let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
+        let link = crate::exec_transcripts::bound_exec_link(&target.backend(), &identity)
+            .map_err(DaemonClientError::into_anyhow)?;
+        let response = link
+            .exec_write(
+                &request,
+                crate::exec_transcripts::exec_request_timeout(&target.backend()),
+            )
+            .await;
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
+                self.sessions.mark_finished(&record.session_id).await?;
                 if let Some(transcripts) = &self.exec_transcripts {
                     if let Some(view) = transcripts.view(&record.session_id).await {
                         if view.status() == crate::exec_transcripts::ExecViewStatus::Running {
                             view.mark_lost().await;
-                            view.close("lost").await;
                         }
                     }
                 }
@@ -939,21 +961,29 @@ impl BrokerState {
         target: &str,
         daemon_instance_id: &str,
     ) -> usize {
-        let removed = self
+        let daemon_id = self.configured_target(target).ok();
+        let Some(daemon_id) = daemon_id else {
+            return 0;
+        };
+        let Some(info) = daemon_id.cached_daemon_info().await else {
+            return 0;
+        };
+        let records = self
             .sessions
-            .remove_target_instance(target, daemon_instance_id)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, target, "failed to persist session invalidation");
-                Vec::new()
-            });
-        let count = removed.len();
-        if let Some(transcripts) = &self.exec_transcripts {
-            for record in removed {
-                transcripts.remove(&record.session_id).await;
+            .records_for_daemon_instance(&info.daemon_id, daemon_instance_id)
+            .await;
+        for record in &records {
+            if let Err(error) = self.sessions.mark_finished(&record.session_id).await {
+                tracing::warn!(%error, target, "failed to persist lost exec outcome");
+                continue;
+            }
+            if let Some(transcripts) = &self.exec_transcripts {
+                if let Some(view) = transcripts.view(&record.session_id).await {
+                    view.mark_lost().await;
+                }
             }
         }
-        count
+        records.len()
     }
 
     pub(crate) async fn transfer_endpoint(
