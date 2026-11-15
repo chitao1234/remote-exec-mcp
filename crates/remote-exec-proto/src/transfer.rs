@@ -41,12 +41,18 @@ pub fn with_partial(
 
 pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_TRANSFER_MAX_ENTRIES: u64 = 1_000_000;
+pub const DEFAULT_TRANSFER_MAX_PATH_BYTES: u64 = 32_768;
+/// Each compressed RawData message represents at most one exporter chunk.
+pub const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(default)]
 pub struct TransferLimits {
     pub max_archive_bytes: u64,
     pub max_entry_bytes: u64,
+    pub max_entries: u64,
+    pub max_path_bytes: u64,
 }
 
 impl Default for TransferLimits {
@@ -54,12 +60,22 @@ impl Default for TransferLimits {
         Self {
             max_archive_bytes: DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES,
             max_entry_bytes: DEFAULT_TRANSFER_MAX_ENTRY_BYTES,
+            max_entries: DEFAULT_TRANSFER_MAX_ENTRIES,
+            max_path_bytes: DEFAULT_TRANSFER_MAX_PATH_BYTES,
         }
     }
 }
 
 impl TransferLimits {
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_entries > 0,
+            "transfer_limits.max_entries must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_path_bytes > 0,
+            "transfer_limits.max_path_bytes must be greater than zero"
+        );
         anyhow::ensure!(
             self.max_archive_bytes > 0,
             "transfer_limits.max_archive_bytes must be greater than zero"

@@ -490,3 +490,150 @@ async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_direction
         support::transfer::restore_writable_directory(&tree.join("nested"));
     }
 }
+
+#[tokio::test]
+async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() {
+    for (source_target, destination_target, daemon_limit, local_limit) in [
+        (CPP_TARGET, "local", 2, 20),
+        ("local", CPP_TARGET, 2, 20),
+        (CPP_TARGET, "local", 20, 2),
+        ("local", CPP_TARGET, 20, 2),
+    ] {
+        let Some(fixture) = CppDaemonBrokerFixture::spawn_with_daemon_and_broker_config(
+            &format!("transfer_max_entries = {daemon_limit}\n"),
+            &format!("[local.transfer_limits]\nmax_entries = {local_limit}\n"),
+        )
+        .await
+        else {
+            return;
+        };
+        let source_root = if source_target == CPP_TARGET {
+            fixture.daemon_workdir()
+        } else {
+            fixture.local_workdir()
+        };
+        let destination_root = if destination_target == CPP_TARGET {
+            fixture.daemon_workdir()
+        } else {
+            fixture.local_workdir()
+        };
+        let source = source_root.join("s");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a"), b"").unwrap();
+        std::fs::write(source.join("b"), b"").unwrap();
+        let destination = destination_root.join("d");
+        let result = fixture
+            .client
+            .call_tool(
+                "transfer_files",
+                &support::transfer::exact_transfer(
+                    source_target,
+                    &source,
+                    destination_target,
+                    &destination,
+                    "fail",
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(
+            result.structured_content["error"]["kind"],
+            "resource_exhausted"
+        );
+        assert!(
+            result.text_output.contains("max_entries"),
+            "{}",
+            result.text_output
+        );
+        let partial = &result.structured_content["error"]["details"]["partial"];
+        assert!(partial.is_object(), "{}", result.structured_content);
+        let completed_files = partial["files"].as_u64().unwrap();
+        assert!(completed_files <= 1, "{}", result.structured_content);
+        let written = [destination.join("a"), destination.join("b")]
+            .iter()
+            .filter(|path| path.exists())
+            .count();
+        assert_eq!(written as u64, completed_files);
+        assert!(written < 2);
+        let listed = fixture
+            .client
+            .call_tool("list_targets", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_tool_ok(&listed, "list_targets");
+        support::transfer::assert_no_transfer_limits(&listed.structured_content);
+    }
+}
+
+#[tokio::test]
+async fn transfer_files_cpp_path_budget_applies_at_source_and_destination() {
+    for (source_target, destination_target) in [(CPP_TARGET, "local"), ("local", CPP_TARGET)] {
+        let Some(fixture) =
+            CppDaemonBrokerFixture::spawn_mux_with_daemon_config("transfer_max_path_bytes = 3\n")
+                .await
+        else {
+            return;
+        };
+        let source_root = if source_target == CPP_TARGET {
+            fixture.daemon_workdir()
+        } else {
+            fixture.local_workdir()
+        };
+        let destination_root = if destination_target == CPP_TARGET {
+            fixture.daemon_workdir()
+        } else {
+            fixture.local_workdir()
+        };
+        let source = source_root.join("s");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("aaa"), "within").unwrap();
+        let destination = destination_root.join("d");
+        let result = fixture
+            .client
+            .call_tool(
+                "transfer_files",
+                &support::transfer::exact_transfer(
+                    source_target,
+                    &source,
+                    destination_target,
+                    &destination,
+                    "fail",
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_tool_ok(&result, "transfer_files");
+        std::fs::write(source.join("long"), "over").unwrap();
+        let destination = destination_root.join("e");
+        let result = fixture
+            .client
+            .call_tool(
+                "transfer_files",
+                &support::transfer::exact_transfer(
+                    source_target,
+                    &source,
+                    destination_target,
+                    &destination,
+                    "fail",
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(
+            result.structured_content["error"]["kind"],
+            "resource_exhausted"
+        );
+        assert!(
+            result.text_output.contains("max_path_bytes"),
+            "{}",
+            result.text_output
+        );
+        assert!(result.structured_content["error"]["details"]["partial"].is_object());
+        assert!(!destination.join("long").exists());
+    }
+}

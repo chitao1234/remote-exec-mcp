@@ -217,6 +217,10 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 #[local.transfer_limits]
 #max_archive_bytes = 536870912
 #max_entry_bytes = 536870912
+# Applies only to broker-host transfers; each remote endpoint enforces its own limits.
+# max_entries also bounds traversal/name metadata; paths count UTF-8 root/relative bytes.
+#max_entries = 1000000
+#max_path_bytes = 32768
 #[local.yield_time.exec_command]
 #default_ms = 10000
 #max_ms = 30000

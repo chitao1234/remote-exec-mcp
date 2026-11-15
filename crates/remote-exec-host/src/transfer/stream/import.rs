@@ -2,9 +2,10 @@
 //!
 //! The destination owns root placement, collision checks, and replace cleanup.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use remote_exec_proto::error::Error as DomainError;
@@ -228,6 +229,20 @@ fn prepare_plan(
     stop: &CancellationToken,
 ) -> Result<ImportPlan, TransferError> {
     check_cancel(stop)?;
+    if request.roots.len() as u64 > context.limits.max_entries {
+        return Err(TransferError::limit_exceeded(
+            "root count exceeds transfer_limits.max_entries",
+        ));
+    }
+    if request
+        .roots
+        .iter()
+        .any(|root| root.name.len() as u64 > context.limits.max_path_bytes)
+    {
+        return Err(TransferError::limit_exceeded(
+            "root name exceeds transfer_limits.max_path_bytes",
+        ));
+    }
     if request.roots.is_empty() {
         return Err(TransferError::invalid_sequence(
             "transfer has no source roots",
@@ -467,6 +482,7 @@ struct Writer {
     stop: CancellationToken,
     destination_paths: DestinationPaths,
     directory_modes: Vec<Vec<(PathBuf, Option<u32>)>>,
+    entries_started: u64,
 }
 
 enum CurrentEntry {
@@ -502,6 +518,7 @@ impl Writer {
             stop,
             destination_paths: DestinationPaths::default(),
             directory_modes: vec![Vec::new(); root_count],
+            entries_started: 0,
         }
     }
 
@@ -619,11 +636,25 @@ impl Writer {
                 "transfer entry exceeds transfer_limits.max_entry_bytes",
             ));
         }
+        self.entries_started = self
+            .entries_started
+            .checked_add(1)
+            .ok_or_else(|| TransferError::limit_exceeded("entry count overflow"))?;
+        if self.entries_started > self.plan.limits.max_entries {
+            return Err(TransferError::limit_exceeded(
+                "transfer exceeds transfer_limits.max_entries",
+            ));
+        }
+        if entry.rel_path.len() as u64 > self.plan.limits.max_path_bytes {
+            return Err(TransferError::limit_exceeded(
+                "transfer path exceeds transfer_limits.max_path_bytes",
+            ));
+        }
         let rel = safe_relative_path(&entry.rel_path)?;
         let root = self.plan.root_paths[index].clone();
         let path = self
             .destination_paths
-            .entry(&root, &rel)
+            .entry(&root, &rel, self.plan.limits.max_entries)
             .map_err(destination_path_error)?;
         let actual_rel = path
             .strip_prefix(&root)
@@ -724,28 +755,68 @@ impl Writer {
 
     fn write_data(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
         check_cancel(&self.stop)?;
-        let data = match self.plan.compression {
-            TransferCompression::None => bytes.to_vec(),
-            TransferCompression::Zstd => zstd::stream::decode_all(bytes).map_err(|error| {
-                TransferError::invalid_sequence(format!("transfer decompression failed: {error}"))
-            })?,
-        };
         let Some(CurrentEntry::File(current)) = self.current.as_mut() else {
             return Err(TransferError::invalid_sequence(
-                "transfer data arrived without an entry",
+                "transfer data arrived without a file entry",
             ));
         };
-        if current.written + data.len() as u64 > current.size {
+        let entry_remaining = current
+            .size
+            .checked_sub(current.written)
+            .ok_or_else(|| TransferError::invalid_sequence("entry exceeds declared bytes"))?;
+        let total_remaining = self
+            .plan
+            .limits
+            .max_archive_bytes
+            .checked_sub(self.bytes)
+            .ok_or_else(|| TransferError::limit_exceeded("transfer byte budget exhausted"))?;
+        let data = match self.plan.compression {
+            TransferCompression::None => Cow::Borrowed(bytes),
+            TransferCompression::Zstd => {
+                let limit = entry_remaining
+                    .min(total_remaining)
+                    .min(remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES as u64);
+                let mut decoder = zstd::stream::read::Decoder::new(bytes).map_err(|error| {
+                    TransferError::invalid_sequence(format!(
+                        "transfer decompression failed: {error}"
+                    ))
+                })?;
+                // encode_all uses a streaming encoder whose default history
+                // window is larger than its 64 KiB payload. Bound that history
+                // to 2 MiB as well as bounding decoded output below.
+                decoder.window_log_max(21).map_err(|error| {
+                    TransferError::invalid_sequence(format!(
+                        "invalid transfer compression window: {error}"
+                    ))
+                })?;
+                let mut data = Vec::with_capacity(limit.min(4096) as usize);
+                decoder
+                    .take(limit + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|error| {
+                        TransferError::invalid_sequence(format!(
+                            "transfer decompression failed: {error}"
+                        ))
+                    })?;
+                if data.len() as u64 > limit {
+                    return Err(TransferError::limit_exceeded(
+                        "decompressed transfer data exceeds its local byte budget",
+                    ));
+                }
+                Cow::Owned(data)
+            }
+        };
+        if data.len() as u64 > entry_remaining {
             return Err(TransferError::invalid_sequence(
                 "transfer entry received more bytes than declared",
             ));
         }
-        if self.bytes + data.len() as u64 > self.plan.limits.max_archive_bytes {
+        if data.len() as u64 > total_remaining {
             return Err(TransferError::limit_exceeded(
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        let mut remaining = data.as_slice();
+        let mut remaining = data.as_ref();
         while !remaining.is_empty() {
             check_cancel(&self.stop)?;
             let written = match current.file.write(remaining) {
@@ -981,6 +1052,7 @@ fn validate_wire_component(value: &str) -> Result<(), TransferError> {
 
 fn destination_path_error(error: std::io::Error) -> TransferError {
     match error.kind() {
+        std::io::ErrorKind::OutOfMemory => TransferError::limit_exceeded(error.to_string()),
         std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(error.to_string()),
         std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(error.to_string()),
         _ => TransferError::internal(error.to_string()),

@@ -226,6 +226,77 @@ async fn directory_permissions_are_finalized_before_a_root_is_committed() {
 }
 
 #[tokio::test]
+async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
+    for budget in [1, 32 * 1024] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("expansion");
+        let mut context = context();
+        context.limits.max_archive_bytes = budget;
+        context.limits.max_entry_bytes = budget;
+        let mut open = request(&destination, 1);
+        open.compression = TransferCompression::Zstd;
+        let (accept, writer) = prepare_import(&context, open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(budget)).await.unwrap();
+        let compressed = zstd::stream::encode_all(&vec![b'x'; 16 * 1024 * 1024][..], 3).unwrap();
+        let error = writer.write_data(compressed).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+        assert_eq!(error.details["partial"]["bytes"], 0);
+        assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn entry_limits_accumulate_across_roots_including_empty_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut context = context();
+    context.limits.max_entries = 2;
+    let (accept, writer) = prepare_import(&context, request(&temp.path().join("dest"), 2))
+        .await
+        .unwrap();
+    for index in 0..2 {
+        writer
+            .begin_root(index, accept.root_plan[index as usize].clone())
+            .await
+            .unwrap();
+        let mut entry = file(0);
+        entry.root_index = index;
+        writer.begin_entry(entry).await.unwrap();
+        writer.end_entry().await.unwrap();
+    }
+    let mut extra = file(0);
+    extra.root_index = 1;
+    extra.rel_path = "extra".into();
+    let error = writer.begin_entry(extra).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+    assert_eq!(error.details["partial"]["files"], 2);
+    assert_eq!(error.details["partial"]["bytes"], 0);
+}
+
+#[tokio::test]
+async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut context = context();
+    context.limits.max_path_bytes = 6;
+    let (accept, writer) = prepare_import(&context, request(&temp.path().join("dest"), 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let mut entry = file(0);
+    entry.rel_path = "中文x".into();
+    let error = writer.begin_entry(entry).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert!(!temp.path().join("dest").exists());
+}
+
+#[tokio::test]
 async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_handle() {
     use remote_exec_host::transfer::stream::{prepare_export, stream_export};
     use remote_exec_proto::transfer::TransferSymlinkMode;

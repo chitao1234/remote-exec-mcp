@@ -976,6 +976,157 @@ void run_transfer_content_and_completion_cases() {
     fs::remove_all(root);
 }
 
+void run_transfer_local_limit_cases() {
+    const auto root = fs::unique_test_root("cpp-transfer-local-limits");
+    fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    config.transfer_limits.max_entries = 2U;
+    config.transfer_limits.max_path_bytes = 8U;
+    config.transfer_limits.max_archive_bytes = 4U;
+    config.transfer_limits.max_entry_bytes = 4U;
+    const PathResolutionContext paths(root.string(), "", nullptr);
+#ifndef _WIN32
+    // Native spelling lookup may enumerate siblings concurrently removed by
+    // another caller. Skip only their no-follow ENOENT, including dangling
+    // symlinks as real directory entries rather than following their targets.
+    const auto disappearing = root / "disappearing";
+    fs::create_directories(disappearing);
+    fs::write_file_bytes(disappearing / "removed", "old");
+    fs::create_symlink("missing", disappearing / "dangling");
+    const auto stable = path_utils::read_directory_entries(
+        disappearing.string(),
+        [&](const std::string& name) {
+            if (name == "removed")
+                TEST_ASSERT(path_utils::remove_path((disappearing / name).string()));
+        },
+        true
+    );
+    TEST_ASSERT(stable.size() == 1U && stable[0].name == "dangling" && stable[0].is_symlink);
+#endif
+    auto request = transfer_destination(root / "incoming");
+    const auto plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    transfer_entry(writer, remote_exec::wire::EntryKind::Directory, "");
+    transfer_entry(writer, remote_exec::wire::EntryKind::File, "12345678", "1234");
+    bool entry_limited = false;
+    try {
+        transfer_entry(writer, remote_exec::wire::EntryKind::File, "extra");
+    } catch (const TransferFailure& failure) {
+        entry_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(entry_limited);
+    const auto partial = writer.abort();
+    TEST_ASSERT(partial.files == 1U && partial.bytes == 4U && partial.directories == 1U);
+    TEST_ASSERT(!fs::exists(root / "incoming" / "extra"));
+
+    request.destination = (root / "long-path").string();
+    auto long_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter long_writer(long_plan);
+    long_writer.begin_root(0U, long_plan.accept.root_plan[0]);
+    bool path_limited = false;
+    try {
+        transfer_entry(long_writer, remote_exec::wire::EntryKind::File, "123456789");
+    } catch (const TransferFailure& failure) {
+        path_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(path_limited && !fs::exists(root / "long-path"));
+    TEST_ASSERT(
+        long_writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    );
+    request.roots[0].name = "123456789";
+    bool root_limited = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request);
+    } catch (const TransferFailure& failure) {
+        root_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(root_limited);
+
+    request = transfer_destination(root / "multiple");
+    request.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    remote_exec::wire::Root second = request.roots[0];
+    second.name = "second";
+    request.roots.push_back(second);
+    config.transfer_limits.max_entries = 3U;
+    const auto multi_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter multi(multi_plan);
+    multi.begin_root(0U, multi_plan.accept.root_plan[0]);
+    transfer_entry(multi, remote_exec::wire::EntryKind::File, "", "123");
+    multi.begin_root(1U, multi_plan.accept.root_plan[1]);
+    remote_exec::wire::EntryStart second_entry;
+    second_entry.kind = remote_exec::wire::EntryKind::File;
+    second_entry.root_index = 1U;
+    second_entry.size = 2U;
+    multi.begin_entry(second_entry);
+    bool byte_limited = false;
+    try {
+        multi.data(std::vector<std::uint8_t>(2U, 'x'));
+    } catch (const TransferFailure& failure) {
+        byte_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(byte_limited);
+    TEST_ASSERT(multi.abort().bytes == 3U);
+
+    // Source directory metadata is admitted before vector append/sort and
+    // before its first EntryStart. Empty files still consume entry budget.
+    const auto source = root / "source";
+    fs::create_directories(source);
+    for (int i = 0; i < 4; ++i)
+        fs::write_file_bytes(source / ("file" + std::to_string(i)), "");
+    config.transfer_limits.max_entries = 2U;
+    remote_exec::wire::ExportOpen outgoing;
+    outgoing.sources.push_back(source.string());
+    const auto prepared = transfer_stream::prepare_export(config, paths, "other", outgoing);
+    transfer_stream::ExportStream exported(prepared, {"source"}, {});
+    transfer_stream::ExportStep step;
+    std::string error;
+    TEST_ASSERT(exported.next(&step, &error));
+    TEST_ASSERT(step.kind == transfer_stream::ExportStep::RootStart);
+    bool enumeration_limited = false;
+    try {
+        (void)exported.next(&step, &error);
+    } catch (const TransferFailure& failure) {
+        enumeration_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(enumeration_limited);
+
+    // Name lookup metadata on an existing directory is bounded too. It must
+    // not first materialize all native names and only then discover overflow.
+    const auto names = root / "names";
+    fs::create_directories(names);
+    for (int i = 0; i < 4; ++i)
+        fs::write_file_bytes(names / ("file" + std::to_string(i)), "old");
+    request = transfer_destination(names);
+    const auto names_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter names_writer(names_plan);
+    names_writer.begin_root(0U, names_plan.accept.root_plan[0]);
+    transfer_entry(names_writer, remote_exec::wire::EntryKind::Directory, "");
+#ifndef _WIN32
+    bool names_limited = false;
+    try {
+        transfer_entry(names_writer, remote_exec::wire::EntryKind::File, "file0", "new");
+    } catch (const TransferFailure& failure) {
+        names_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(names_limited);
+    TEST_ASSERT(fs::read_file_bytes(names / "file0") == "old");
+#endif
+    bool cleanup_limited = false;
+    try {
+        (void)names_writer.finish();
+    } catch (const TransferFailure& failure) {
+        cleanup_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(cleanup_limited);
+    const auto names_partial = names_writer.abort();
+    TEST_ASSERT(names_partial.committed_roots.empty());
+    for (int i = 0; i < 4; ++i)
+        TEST_ASSERT(fs::exists(names / ("file" + std::to_string(i))));
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -1115,6 +1266,7 @@ int main() {
 
     run_transfer_destination_boundary_cases();
     run_transfer_content_and_completion_cases();
+    run_transfer_local_limit_cases();
     run_shared_path_policy_cases();
     run_shared_path_compare_cases();
     run_shared_sandbox_cases();

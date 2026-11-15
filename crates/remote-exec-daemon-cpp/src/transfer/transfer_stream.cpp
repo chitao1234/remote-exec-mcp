@@ -23,6 +23,27 @@ static bool native_separator(PathPolicy policy, char value) {
     return value == '/' || (policy.style == PATH_STYLE_WINDOWS && value == '\\');
 }
 
+static void transfer_path_limit(const TransferLimitConfig& limits, const std::string& path) {
+    if (path.size() > limits.max_path_bytes)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer path exceeds transfer_limits.max_path_bytes"
+        );
+}
+static void metadata_admit(
+    const TransferLimitConfig& limits,
+    std::uint64_t& count,
+    const std::string& name
+) {
+    if (count >= limits.max_entries)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer directory metadata exceeds transfer_limits.max_entries"
+        );
+    transfer_path_limit(limits, name);
+    ++count;
+}
+
 // Resolve native spelling once per directory. POSIX aliases are matched by
 // no-follow identity; exact hardlink names remain distinct directory entries.
 struct DestinationNames {
@@ -37,6 +58,10 @@ struct DestinationNames {
         std::map<std::string, std::string> lookups;
     };
     std::map<std::string, Directory> directories;
+    TransferLimitConfig limits;
+    std::uint64_t metadata_entries;
+    explicit DestinationNames(const TransferLimitConfig& value)
+        : directories(), limits(value), metadata_entries(0U) {}
 
     static std::string parent(const std::string& path) {
         const PathPolicy policy = host_path_policy();
@@ -84,6 +109,7 @@ struct DestinationNames {
 #ifdef _WIN32
         std::string native;
         if (path_utils::native_entry_name(path, &native)) {
+            metadata_admit(limits, metadata_entries, name);
             directory.lookups[name] = native;
             return native;
         }
@@ -95,7 +121,14 @@ struct DestinationNames {
         if (!path_utils::file_identity_no_follow(path, &identity))
             return name;
         if (!directory.loaded) {
-            const auto entries = path_utils::read_directory_entries(parent);
+            const auto entries = path_utils::read_directory_entries(
+                parent,
+                [this, &directory](const std::string& entry) {
+                    if (directory.names.count(entry) == 0U)
+                        metadata_admit(limits, metadata_entries, entry);
+                },
+                true
+            );
             for (std::size_t i = 0; i < entries.size(); ++i)
                 directory.names.insert(entries[i].name);
             directory.loaded = true;
@@ -133,9 +166,14 @@ struct DestinationNames {
         Directory& directory = directories[parent];
 #ifdef _WIN32
         std::string native;
-        if (path_utils::native_entry_name(path, &native))
+        if (path_utils::native_entry_name(path, &native)) {
+            if (directory.lookups.count(name) == 0U)
+                metadata_admit(limits, metadata_entries, name);
             directory.lookups[name] = native;
+        }
 #else
+        if (directory.names.count(name) == 0U)
+            metadata_admit(limits, metadata_entries, name);
         directory.names.insert(name);
         directory.lookups[name] = name;
         if (directory.indexed)
@@ -366,28 +404,35 @@ std::vector<remote_exec::wire::TransferWarning> to_wire_warnings(
 }
 
 std::string actual_components(const std::string& path, DestinationNames& names) {
+#ifdef _WIN32
+    (void)names;
     const PathPolicy policy = host_path_policy();
     path_utils::AbsolutePathPrefix prefix;
-    if (!path_utils::parse_absolute_path_prefix(policy.style, path, &prefix)) {
+    if (!path_utils::parse_absolute_path_prefix(policy.style, path, &prefix))
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer root path is not absolute");
-    }
     std::string result = prefix.value;
-#ifdef _WIN32
     if (result.size() >= 2U && result[1] == ':')
         result[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(result[0])));
-#endif
     std::size_t begin = prefix.start;
     for (std::size_t i = begin; i <= path.size(); ++i) {
         if (i != path.size() && !native_separator(policy, path[i]))
             continue;
         const std::string part = path.substr(begin, i - begin);
         begin = i + 1U;
-        if (part.empty())
-            continue;
-        const std::string probe = path_utils::join_path(result, part);
-        result = path_utils::join_path(result, names.actual(probe));
+        if (!part.empty()) {
+            std::string actual;
+            const std::string probe = path_utils::join_path(result, part);
+            result = path_utils::join_path(
+                result,
+                path_utils::native_entry_name(probe, &actual) ? actual : part
+            );
+        }
     }
     return result;
+#else
+    (void)names;
+    return path;
+#endif
 }
 
 std::string entry_location(const std::string& path, DestinationNames& names) {
@@ -398,7 +443,18 @@ std::string entry_location(const std::string& path, DestinationNames& names) {
     }
     const std::string canonical_parent = actual_components(canonicalize_for_sandbox(parent), names);
     const std::string probe = path_utils::join_path(canonical_parent, leaf);
-    return path_utils::join_path(canonical_parent, names.actual(probe));
+#ifdef _WIN32
+    std::string actual;
+    return path_utils::join_path(
+        canonical_parent,
+        path_utils::native_entry_name(probe, &actual) ? actual : leaf
+    );
+#else
+    path_utils::PathMetadata metadata;
+    if (path_utils::path_metadata_no_follow(probe, &metadata) && !metadata.is_symlink)
+        return canonicalize_for_sandbox(probe);
+    return probe;
+#endif
 }
 
 bool contains_path(const std::string& parent, const std::string& child) {
@@ -460,6 +516,11 @@ PreparedExport prepare_export(
     PreparedExport result;
     result.limits = config.transfer_limits;
     result.stop = stop;
+    if (open.sources.size() > result.limits.max_entries)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer roots exceed transfer_limits.max_entries"
+        );
     result.source_endpoint_id = source_endpoint_id;
     result.symlink_mode = static_cast<TransferSymlinkMode>(open.symlink_mode);
     result.exclude = open.exclude;
@@ -472,7 +533,7 @@ PreparedExport prepare_export(
             (void)authority.resolve_cached_from("", path, SANDBOX_READ, auth_cache.get());
         };
     }
-    DestinationNames names;
+    DestinationNames names(config.transfer_limits);
     for (std::size_t i = 0U; i < open.sources.size(); ++i) {
         check_stop(stop);
         const std::string source =
@@ -487,6 +548,7 @@ PreparedExport prepare_export(
         const remote_exec::wire::RootKind kind = root_kind(source, metadata, result.symlink_mode);
         remote_exec::wire::Root root;
         root.name = basename_of(source);
+        transfer_path_limit(result.limits, root.name);
         root.kind = kind;
         root.source_path.has = true;
         root.source_path.value = kind == remote_exec::wire::RootKind::Symlink
@@ -533,7 +595,8 @@ ExportStream::ExportStream(
       root_entry_emitted_(false), pending_directory_entry_end_(false), entry_open_(false),
       entry_is_file_(false), entry_path_(), file_(nullptr), entry_remaining_(0U), bytes_(0U),
       entries_(0U), max_bytes_(export_request.limits.max_archive_bytes),
-      max_entry_bytes_(export_request.limits.max_entry_bytes), complete_(false) {
+      max_entry_bytes_(export_request.limits.max_entry_bytes), pending_entries_(0U),
+      complete_(false) {
     if (root_plan_.size() != export_request_.prepared.size()) {
         throw TransferFailure(
             TransferRpcCode::Internal,
@@ -591,6 +654,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 const auto completed = dir_stack_.back();
                 if (completed->has_identity)
                     ancestor_inodes_.erase(completed->identity);
+                pending_entries_ -= completed->children.size();
                 dir_stack_.pop_back();
             }
             if (dir_stack_.empty())
@@ -604,6 +668,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 || (!child.is_directory && matcher_->is_excluded_path(relative)))
                 continue;
         }
+        transfer_path_limit(export_request_.limits, relative);
         if (export_request_.authorizer)
             export_request_.authorizer(path);
         path_utils::PathMetadata metadata;
@@ -626,7 +691,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 step->entry_start = remote_exec::wire::EntryStart();
                 step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
                 fill_symlink_entry(&step->entry_start, relative, target);
-                ++entries_;
+                start_entry(relative);
                 entry_open_ = true;
                 entry_is_file_ = false;
                 entry_path_ = path;
@@ -659,12 +724,24 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 );
             }
             check_stop(export_request_.stop);
-            const auto frame = std::make_shared<ExportDirectoryFrame>(
+            start_entry(relative);
+            const auto children = transfer_filesystem::list_directory_entries(
                 path,
-                relative,
-                transfer_filesystem::list_directory_entries(path),
-                depth
+                [this, relative](const std::string& name) {
+                    check_stop(export_request_.stop);
+                    transfer_path_limit(export_request_.limits, normalize_relative(relative, name));
+                    if (pending_entries_ >= export_request_.limits.max_entries) {
+                        throw TransferFailure(
+                            TransferRpcCode::LimitExceeded,
+                            "transfer pending directory metadata exceeds "
+                            "transfer_limits.max_entries"
+                        );
+                    }
+                    ++pending_entries_;
+                }
             );
+            const auto frame =
+                std::make_shared<ExportDirectoryFrame>(path, relative, children, depth);
             if (has_identity) {
                 frame->identity = key;
                 frame->has_identity = true;
@@ -675,7 +752,6 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             step->entry_start = remote_exec::wire::EntryStart();
             step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
             fill_directory_entry(&step->entry_start, relative, metadata);
-            ++entries_;
             pending_directory_entry_end_ = true;
             return true;
         }
@@ -699,13 +775,24 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         step->entry_start = remote_exec::wire::EntryStart();
         step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
         fill_file_entry(&step->entry_start, relative, metadata);
-        ++entries_;
+        start_entry(relative);
         entry_open_ = true;
         entry_is_file_ = true;
         entry_path_ = path;
         entry_remaining_ = metadata.size;
         return true;
     }
+}
+
+void ExportStream::start_entry(const std::string& relative) {
+    transfer_path_limit(export_request_.limits, relative);
+    if (entries_ >= export_request_.limits.max_entries) {
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer exceeds transfer_limits.max_entries"
+        );
+    }
+    ++entries_;
 }
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
@@ -734,13 +821,13 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                     *error = "unable to read transfer source file `" + entry_path_ + "`";
                     return false;
                 }
-                bytes_ += static_cast<std::uint64_t>(received);
-                if (bytes_ > max_bytes_) {
+                if (bytes_ > max_bytes_ || received > max_bytes_ - bytes_) {
                     throw TransferFailure(
                         TransferRpcCode::LimitExceeded,
                         "transfer exceeds transfer_limits.max_archive_bytes"
                     );
                 }
+                bytes_ += static_cast<std::uint64_t>(received);
                 entry_remaining_ -= static_cast<std::uint64_t>(received);
                 step->kind = ExportStep::Data;
                 step->data.assign(
@@ -800,6 +887,13 @@ PreparedImport prepare_import(
         );
     }
     PreparedImport plan;
+    if (open.roots.size() > config.transfer_limits.max_entries)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer roots exceed transfer_limits.max_entries"
+        );
+    for (const auto& root : open.roots)
+        transfer_path_limit(config.transfer_limits, root.name);
     plan.roots = open.roots;
     plan.overwrite = static_cast<TransferOverwrite>(open.overwrite);
     plan.create_parent = open.create_parent;
@@ -875,7 +969,7 @@ PreparedImport prepare_import(
         }
     }
 
-    DestinationNames names;
+    DestinationNames names(config.transfer_limits);
     std::vector<std::string> positions;
     for (std::size_t i = 0U; i < plan.root_paths.size(); ++i) {
         check_stop(stop);
@@ -958,9 +1052,11 @@ ImportWriter::ImportWriter(const PreparedImport& plan)
       current_root_(0U), has_current_root_(false), entry_open_(false), current_is_file_(false),
       current_is_directory_(false), current_file_(nullptr), current_path_(), current_rel_(),
       current_size_(0U), current_written_(0U), current_has_mode_(false), current_mode_(0U),
-      entries_(0U), files_(0U), directories_(0U), bytes_(0U), committed_roots_(), modified_(false),
-      finished_(false), terminal_state_(remote_exec::wire::DestinationState::Unchanged),
-      names_(new DestinationNames()), pending_directories_(plan.root_paths.size()), warnings_() {
+      entries_(0U), accepted_entries_(0U), files_(0U), directories_(0U), bytes_(0U),
+      committed_roots_(), modified_(false), finished_(false),
+      terminal_state_(remote_exec::wire::DestinationState::Unchanged),
+      names_(new DestinationNames(plan.limits)), pending_directories_(plan.root_paths.size()),
+      warnings_() {
     check_active();
 }
 
@@ -1057,7 +1153,12 @@ void ImportWriter::ensure_parent(const std::string& path) {
 void ImportWriter::remove_existing(const std::string& path) {
     check_active();
     modified_ = true;
-    transfer_filesystem::replace_existing_path(path, plan_.authorizer);
+    transfer_filesystem::replace_existing_path(
+        path,
+        plan_.authorizer,
+        [this](const std::string&) { check_active(); },
+        &plan_.limits
+    );
 }
 
 void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
@@ -1073,6 +1174,12 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             "transfer entry referenced an inactive root"
         );
     }
+    transfer_path_limit(plan_.limits, entry.rel_path);
+    if (accepted_entries_ >= plan_.limits.max_entries)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer exceeds transfer_limits.max_entries"
+        );
     if (entry.size > plan_.limits.max_entry_bytes) {
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
@@ -1185,7 +1292,10 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             );
         }
     }
-    names_->remember(path);
+    ++accepted_entries_;
+    // Entry keys, seen sets and pending modes share the admitted entry budget.
+    if (!rel.empty())
+        names_->remember(path);
     written.insert(entry_key(index, rel));
     entry_open_ = true;
 }
@@ -1305,7 +1415,11 @@ void ImportWriter::remove_unwritten(const std::string& root, const std::set<std:
         const std::string directory = stack.back();
         stack.pop_back();
         const std::vector<transfer_filesystem::DirectoryEntry> children =
-            transfer_filesystem::list_directory_entries(directory);
+            transfer_filesystem::list_directory_entries(
+                directory,
+                [this](const std::string&) { check_active(); },
+                &plan_.limits
+            );
         for (std::size_t i = 0U; i < children.size(); ++i) {
             check_active();
             const std::string child = transfer_filesystem::join_path(directory, children[i].name);

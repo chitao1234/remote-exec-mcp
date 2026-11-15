@@ -6,8 +6,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use bytes::Bytes;
-use remote_exec_proto::transfer::{TransferCompression, TransferSymlinkMode};
+use remote_exec_proto::transfer::{
+    TRANSFER_CHUNK_BYTES, TransferCompression, TransferLimits, TransferSymlinkMode,
+};
 use remote_exec_proto::wire_contract::{EntryKind, EntryStart, Root, RootKind, TransferWarning};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -24,7 +25,7 @@ use crate::transfer::exclude::{ExcludeMatcher, normalize_relative_path};
 use crate::transfer::path::host_path;
 use crate::transfer::transfer_error_from_sandbox_error;
 
-const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
+const EXPORT_CHUNK_BYTES: usize = TRANSFER_CHUNK_BYTES;
 const EXPORT_CHANNEL_DEPTH: usize = 8;
 
 pub struct PreparedExportRoot {
@@ -39,8 +40,7 @@ pub struct PreparedExport {
     pub prepared: Vec<PreparedExportRoot>,
     pub symlink_mode: TransferSymlinkMode,
     pub(crate) exclude: ExcludeMatcher,
-    pub(crate) max_archive_bytes: u64,
-    pub(crate) max_entry_bytes: u64,
+    pub(crate) limits: TransferLimits,
     pub(crate) sandbox: Option<CompiledFilesystemSandbox>,
 }
 
@@ -50,7 +50,7 @@ pub enum ExportEvent {
         name: String,
     },
     EntryStart(EntryStart),
-    Data(Bytes),
+    Data(Vec<u8>),
     EntryEnd,
     Complete {
         entries: u64,
@@ -92,6 +92,11 @@ fn prepare_export_sync(
     exclude: Vec<String>,
     stop: &CancellationToken,
 ) -> Result<PreparedExport, TransferError> {
+    if sources.len() as u64 > context.limits.max_entries {
+        return Err(TransferError::limit_exceeded(
+            "source root count exceeds transfer_limits.max_entries",
+        ));
+    }
     let mut prepared = Vec::with_capacity(sources.len());
     let mut roots = Vec::with_capacity(sources.len());
     for source in &sources {
@@ -111,6 +116,7 @@ fn prepare_export_sync(
             std::fs::symlink_metadata(&path).map_err(|err| map_source_error(&path, err))?;
         let kind = root_kind(&path, &metadata, &symlink_mode)?;
         let name = root_name(&path);
+        check_path_budget(&name, context.limits.max_path_bytes)?;
         roots.push(Root {
             name: name.clone(),
             kind,
@@ -134,8 +140,7 @@ fn prepare_export_sync(
         symlink_mode,
         exclude: ExcludeMatcher::compile(&exclude)
             .map_err(|err| TransferError::failed(err.to_string()))?,
-        max_archive_bytes: context.limits.max_archive_bytes,
-        max_entry_bytes: context.limits.max_entry_bytes,
+        limits: context.limits,
         sandbox: context.sandbox.clone(),
     })
 }
@@ -175,8 +180,7 @@ pub fn stream_export(
         let mut counters = Counters {
             entries: 0,
             bytes: 0,
-            max_bytes: export.max_archive_bytes,
-            max_entry_bytes: export.max_entry_bytes,
+            limits: export.limits,
             warnings: Vec::new(),
         };
         let authority = PathAuthority::for_sandbox(export.sandbox.as_ref());
@@ -463,7 +467,7 @@ fn send_file(
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
     let size = metadata.len();
-    if size > export.max_entry_bytes {
+    if size > export.limits.max_entry_bytes {
         return Err(TransferError::limit_exceeded(
             "transfer entry exceeds transfer_limits.max_entry_bytes",
         ));
@@ -488,8 +492,11 @@ fn send_file(
         if read == 0 {
             break;
         }
-        counters.bytes += read as u64;
-        if counters.bytes > counters.max_bytes {
+        counters.bytes = counters
+            .bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| TransferError::limit_exceeded("transfer byte count overflow"))?;
+        if counters.bytes > counters.limits.max_archive_bytes {
             return Err(TransferError::limit_exceeded(
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
@@ -501,16 +508,15 @@ fn send_file(
     Ok(())
 }
 
-fn compress_chunk(compression: &TransferCompression, bytes: &[u8]) -> Result<Bytes, TransferError> {
+fn compress_chunk(
+    compression: &TransferCompression,
+    bytes: &[u8],
+) -> Result<Vec<u8>, TransferError> {
     match compression {
-        TransferCompression::None => Ok(Bytes::copy_from_slice(bytes)),
-        TransferCompression::Zstd => {
-            zstd::stream::encode_all(bytes, 3)
-                .map(Bytes::from)
-                .map_err(|error| {
-                    TransferError::internal(format!("transfer compression failed: {error}"))
-                })
-        }
+        TransferCompression::None => Ok(bytes.to_vec()),
+        TransferCompression::Zstd => zstd::stream::encode_all(bytes, 3).map_err(|error| {
+            TransferError::internal(format!("transfer compression failed: {error}"))
+        }),
     }
 }
 
@@ -538,21 +544,38 @@ fn send_entry_dir(
 struct Counters {
     entries: u64,
     bytes: u64,
-    max_bytes: u64,
-    max_entry_bytes: u64,
+    limits: TransferLimits,
     warnings: Vec<TransferWarning>,
 }
 
 impl Counters {
     fn start_entry(&mut self, entry: &mut EntryStart) -> Result<(), TransferError> {
-        self.entries += 1;
-        if entry.size > self.max_entry_bytes {
+        self.entries = self
+            .entries
+            .checked_add(1)
+            .ok_or_else(|| TransferError::limit_exceeded("transfer entry count overflow"))?;
+        if self.entries > self.limits.max_entries {
+            return Err(TransferError::limit_exceeded(
+                "transfer exceeds transfer_limits.max_entries",
+            ));
+        }
+        check_path_budget(&entry.rel_path, self.limits.max_path_bytes)?;
+        if entry.size > self.limits.max_entry_bytes {
             return Err(TransferError::limit_exceeded(
                 "transfer entry exceeds transfer_limits.max_entry_bytes",
             ));
         }
         Ok(())
     }
+}
+
+fn check_path_budget(value: &str, limit: u64) -> Result<(), TransferError> {
+    if value.len() as u64 > limit {
+        return Err(TransferError::limit_exceeded(
+            "transfer path exceeds transfer_limits.max_path_bytes",
+        ));
+    }
+    Ok(())
 }
 
 fn check_receiver(

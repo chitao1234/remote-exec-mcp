@@ -167,7 +167,7 @@ pub(crate) async fn serve_export(
             Ok(ExportEvent::EntryStart(entry)) => {
                 (MessageKind::EntryStart, serde_json::to_vec(&entry))
             }
-            Ok(ExportEvent::Data(bytes)) => (MessageKind::RawData, Ok(bytes.to_vec())),
+            Ok(ExportEvent::Data(bytes)) => (MessageKind::RawData, Ok(bytes)),
             Ok(ExportEvent::EntryEnd) => (MessageKind::EntryEnd, serde_json::to_vec(&EntryEnd {})),
             Ok(ExportEvent::Complete {
                 entries,

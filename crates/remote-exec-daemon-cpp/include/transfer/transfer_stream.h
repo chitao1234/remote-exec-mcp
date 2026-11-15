@@ -112,6 +112,7 @@ public:
 private:
     bool begin_next_root(ExportStep* step);
     bool next_entry(ExportStep* step, std::string* error);
+    void start_entry(const std::string& relative);
 
     std::string error_;
     PreparedExport export_request_;
@@ -133,6 +134,7 @@ private:
     std::uint64_t entries_;
     std::uint64_t max_bytes_;
     std::uint64_t max_entry_bytes_;
+    std::uint64_t pending_entries_;
     bool complete_;
 };
 
@@ -191,6 +193,7 @@ private:
     bool current_has_mode_;
     std::uint32_t current_mode_;
     std::uint64_t entries_;
+    std::uint64_t accepted_entries_;
     std::uint64_t files_;
     std::uint64_t directories_;
     std::uint64_t bytes_;

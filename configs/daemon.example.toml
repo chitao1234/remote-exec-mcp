@@ -71,13 +71,18 @@ allow_login_shell = true
 #request_timeout_ms = 300000
 
 # Optional. When false, the daemon rejects transfer streams that request
-# `compression = "zstd"` and only accepts uncompressed tar payloads.
+# `compression = "zstd"` and only accepts uncompressed transfer data.
 #enable_transfer_compression = true
 
-# Optional transfer import safety limits.
+# Optional host-local transfer limits, enforced independently for export/import.
+# max_archive_bytes counts logical file bytes across the complete source set.
 #[transfer_limits]
 #max_archive_bytes = 536870912
 #max_entry_bytes = 536870912
+# Local bounds across all roots; max_entries also bounds traversal/name metadata.
+# Path budget counts UTF-8 bytes in root names and relative entry paths.
+#max_entries = 1000000
+#max_path_bytes = 32768
 
 # Optional. If set, daemon startup fails unless this shell is usable.
 # On Windows, omitted default shell now prefers Git Bash when Git for Windows is installed.

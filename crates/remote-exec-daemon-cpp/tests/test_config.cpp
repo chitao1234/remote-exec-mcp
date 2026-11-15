@@ -129,6 +129,8 @@ int main() {
               "request_timeout_ms = 5432\n"
               "transfer_max_archive_bytes = 4096\n"
               "transfer_max_entry_bytes = 1024\n"
+              "transfer_max_entries = 123\n"
+              "transfer_max_path_bytes = 234\n"
               "max_open_sessions = 12\n"
               "port_forward_max_udp_binds = 15\n"
               "port_forward_max_active_tcp_streams = 19\n"
@@ -220,6 +222,8 @@ int main() {
     TEST_ASSERT(config.request_timeout_ms == 5432UL);
     TEST_ASSERT(config.transfer_limits.max_archive_bytes == 4096ULL);
     TEST_ASSERT(config.transfer_limits.max_entry_bytes == 1024ULL);
+    TEST_ASSERT(config.transfer_limits.max_entries == 123ULL);
+    TEST_ASSERT(config.transfer_limits.max_path_bytes == 234ULL);
     TEST_ASSERT(config.max_open_sessions == 12UL);
     TEST_ASSERT(config.port_forward_limits.max_udp_binds == 15UL);
     TEST_ASSERT(config.port_forward_limits.max_active_tcp_streams == 19UL);
@@ -298,6 +302,8 @@ int main() {
         sandbox_config.transfer_limits.max_archive_bytes == DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES
     );
     TEST_ASSERT(sandbox_config.transfer_limits.max_entry_bytes == DEFAULT_TRANSFER_MAX_ENTRY_BYTES);
+    TEST_ASSERT(sandbox_config.transfer_limits.max_entries == DEFAULT_TRANSFER_MAX_ENTRIES);
+    TEST_ASSERT(sandbox_config.transfer_limits.max_path_bytes == DEFAULT_TRANSFER_MAX_PATH_BYTES);
     TEST_ASSERT(sandbox_config.sandbox_configured);
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow_present);
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow.size() == 2);
@@ -394,6 +400,8 @@ int main() {
     TEST_ASSERT(config_rejected(invalid_transfer_bounds_path));
 
     const char* invalid_limit_keys[] = {
+        "transfer_max_entries",
+        "transfer_max_path_bytes",
         "stdin_write_timeout_ms",
         "port_forward_max_udp_binds",
         "port_forward_max_active_tcp_streams",

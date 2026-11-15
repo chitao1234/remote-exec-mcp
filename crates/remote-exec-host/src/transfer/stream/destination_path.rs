@@ -17,10 +17,17 @@ pub(super) struct DestinationPaths {
     // are rejected rather than guessed.
     #[cfg(unix)]
     directories: HashMap<PathBuf, HashMap<(u64, u64), Vec<OsString>>>,
+    #[cfg(unix)]
+    cached_entries: u64,
 }
 
 impl DestinationPaths {
-    pub(super) fn entry(&mut self, root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    pub(super) fn entry(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+        metadata_limit: u64,
+    ) -> io::Result<PathBuf> {
         let mut path = root.to_path_buf();
         if !relative.as_os_str().is_empty()
             && fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink())
@@ -44,7 +51,7 @@ impl DestinationPaths {
                             "destination parent is a symlink",
                         ));
                     }
-                    path.push(self.existing_name(&candidate, &metadata)?);
+                    path.push(self.existing_name(&candidate, &metadata, metadata_limit)?);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => path.push(name),
                 Err(error) => return Err(error),
@@ -54,7 +61,12 @@ impl DestinationPaths {
     }
 
     #[cfg(unix)]
-    fn existing_name(&mut self, path: &Path, metadata: &fs::Metadata) -> io::Result<OsString> {
+    fn existing_name(
+        &mut self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        metadata_limit: u64,
+    ) -> io::Result<OsString> {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("entry has no parent"))?;
@@ -65,7 +77,24 @@ impl DestinationPaths {
             let mut names: HashMap<_, Vec<_>> = HashMap::new();
             for entry in fs::read_dir(parent)? {
                 let entry = entry?;
-                let info = fs::symlink_metadata(entry.path())?;
+                self.cached_entries = self.cached_entries.checked_add(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "transfer metadata count overflow",
+                    )
+                })?;
+                if self.cached_entries > metadata_limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "destination name metadata exceeds transfer_limits.max_entries",
+                    ));
+                }
+                let info = match fs::symlink_metadata(entry.path()) {
+                    Ok(info) => info,
+                    // Siblings can disappear during a normal parallel copy.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
                 names
                     .entry((info.dev(), info.ino()))
                     .or_default()
@@ -104,7 +133,12 @@ impl DestinationPaths {
     }
 
     #[cfg(windows)]
-    fn existing_name(&mut self, path: &Path, _metadata: &fs::Metadata) -> io::Result<OsString> {
+    fn existing_name(
+        &mut self,
+        path: &Path,
+        _metadata: &fs::Metadata,
+        _metadata_limit: u64,
+    ) -> io::Result<OsString> {
         windows_entry_name(path)
     }
 

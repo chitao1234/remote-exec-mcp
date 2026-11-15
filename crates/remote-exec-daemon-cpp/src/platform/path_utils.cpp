@@ -603,9 +603,14 @@ bool create_symlink(const std::string& target, const std::string& path) {
 #endif
 }
 
-std::vector<DirectoryEntryInfo> read_directory_entries(const std::string& path) {
+std::vector<DirectoryEntryInfo> read_directory_entries(
+    const std::string& path,
+    const std::function<void(const std::string&)>& before_append,
+    bool skip_missing
+) {
     std::vector<DirectoryEntryInfo> entries;
 #ifdef _WIN32
+    (void)skip_missing;
     remote_exec_win32::NativeString pattern =
         remote_exec_win32::native_from_utf8(path, "FindFirstFile");
     if (!pattern.empty() && pattern[pattern.size() - 1] != remote_exec_win32::native_char('\\')
@@ -627,6 +632,8 @@ std::vector<DirectoryEntryInfo> read_directory_entries(const std::string& path) 
         if (name == "." || name == "..") {
             continue;
         }
+        if (before_append)
+            before_append(name);
         const bool entry_is_symlink =
             (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         const bool entry_is_directory =
@@ -663,9 +670,13 @@ std::vector<DirectoryEntryInfo> read_directory_entries(const std::string& path) 
         if (name == "." || name == "..") {
             continue;
         }
+        if (before_append)
+            before_append(name);
         const std::string child = join_path(path, name);
         PathMetadata metadata;
         if (!path_metadata_no_follow(child, &metadata)) {
+            if (skip_missing && errno == ENOENT)
+                continue;
             throw std::runtime_error("unable to stat path " + child);
         }
         entries.push_back(

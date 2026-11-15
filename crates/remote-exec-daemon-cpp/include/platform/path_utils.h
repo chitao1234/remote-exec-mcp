@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,11 @@ bool set_path_mode(const std::string& path, unsigned int mode);
 bool add_executable_bits(FILE* file);
 bool read_symlink_target(const std::string& path, std::string* target);
 bool create_symlink(const std::string& target, const std::string& path);
-std::vector<DirectoryEntryInfo> read_directory_entries(const std::string& path);
+std::vector<DirectoryEntryInfo> read_directory_entries(
+    const std::string& path,
+    const std::function<void(const std::string&)>& before_append =
+        std::function<void(const std::string&)>(),
+    bool skip_missing = false
+);
 
 } // namespace path_utils

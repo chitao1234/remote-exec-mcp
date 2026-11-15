@@ -403,6 +403,9 @@ static TransferLimitConfig read_transfer_limits(const ConfigValues& values) {
         read_optional_uint64(values, "transfer_max_archive_bytes", limits.max_archive_bytes);
     limits.max_entry_bytes =
         read_optional_uint64(values, "transfer_max_entry_bytes", limits.max_entry_bytes);
+    limits.max_entries = read_optional_uint64(values, "transfer_max_entries", limits.max_entries);
+    limits.max_path_bytes =
+        read_optional_uint64(values, "transfer_max_path_bytes", limits.max_path_bytes);
     return limits;
 }
 
@@ -413,6 +416,10 @@ static void validate_transfer_limits(const TransferLimitConfig& limits) {
     if (limits.max_entry_bytes == 0ULL) {
         throw std::runtime_error("transfer_max_entry_bytes must be greater than zero");
     }
+    if (limits.max_entries == 0ULL)
+        throw std::runtime_error("transfer_max_entries must be greater than zero");
+    if (limits.max_path_bytes == 0ULL)
+        throw std::runtime_error("transfer_max_path_bytes must be greater than zero");
     if (limits.max_entry_bytes > limits.max_archive_bytes) {
         throw std::runtime_error(
             "transfer_max_entry_bytes must be less than or equal to transfer_max_archive_bytes"

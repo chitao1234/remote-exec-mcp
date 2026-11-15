@@ -36,3 +36,31 @@ pub fn restore_writable_directory(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// Limits are endpoint configuration, never cached target metadata.
+pub fn assert_no_transfer_limits(value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                assert!(
+                    !matches!(
+                        key.as_str(),
+                        "transfer_limits"
+                            | "max_entries"
+                            | "max_path_bytes"
+                            | "max_archive_bytes"
+                            | "max_entry_bytes"
+                    ),
+                    "transfer limit leaked in target metadata: {key}"
+                );
+                assert_no_transfer_limits(value);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                assert_no_transfer_limits(value);
+            }
+        }
+        _ => {}
+    }
+}

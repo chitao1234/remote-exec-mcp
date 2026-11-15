@@ -880,3 +880,160 @@ async fn transfer_files_finalizes_readonly_directory_modes_after_children_and_re
     support::transfer::restore_writable_directory(&source);
     support::transfer::restore_writable_directory(&source.join("nested"));
 }
+
+#[tokio::test]
+async fn transfer_files_counts_empty_entries_across_roots_and_keeps_limits_private() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.transfer_limits]\nmax_entries = 3",
+    )
+    .await;
+    let root = local_dir(&fixture);
+    let first = root.join("first");
+    let second = root.join("second");
+    for directory in [&first, &second] {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("empty.txt"), b"").unwrap();
+    }
+    let mut input = support::transfer::exact_transfer(
+        "local",
+        &first,
+        "local",
+        &root.join("copy"),
+        "fail",
+        true,
+    );
+    fixture.call_tool("transfer_files", input.clone()).await;
+    input.as_object_mut().unwrap().remove("source");
+    input["sources"] = serde_json::json!([
+        {"target": "local", "path": first.display().to_string()},
+        {"target": "local", "path": second.display().to_string()}
+    ]);
+    input["destination"]["path"] = root.join("multi").display().to_string().into();
+    input["destination_mode"] = "into_directory".into();
+    let result = fixture.raw_call_tool("transfer_files", input).await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["kind"],
+        "resource_exhausted"
+    );
+    assert!(
+        result.text_output.contains("max_entries"),
+        "{}",
+        result.text_output
+    );
+    assert!(result.structured_content["error"]["details"]["partial"].is_object());
+    assert_eq!(
+        std::fs::metadata(root.join("multi/first/empty.txt"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(!root.join("multi/second/empty.txt").exists());
+    let targets = fixture
+        .call_tool("list_targets", serde_json::json!({}))
+        .await;
+    support::transfer::assert_no_transfer_limits(&targets.structured_content);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_counts_preserved_symlinks_as_entries() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.transfer_limits]\nmax_entries = 2",
+    )
+    .await;
+    let root = local_dir(&fixture);
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink("missing", source.join("first-link")).unwrap();
+    fixture
+        .call_tool(
+            "transfer_files",
+            support::transfer::exact_transfer(
+                "local",
+                &source,
+                "local",
+                &root.join("one-link"),
+                "fail",
+                false,
+            ),
+        )
+        .await;
+    std::os::unix::fs::symlink("missing", source.join("second-link")).unwrap();
+    let result = fixture
+        .raw_call_tool(
+            "transfer_files",
+            support::transfer::exact_transfer(
+                "local",
+                &source,
+                "local",
+                &root.join("two-links"),
+                "fail",
+                false,
+            ),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["kind"],
+        "resource_exhausted"
+    );
+    assert!(
+        result.text_output.contains("max_entries"),
+        "{}",
+        result.text_output
+    );
+}
+
+#[tokio::test]
+async fn transfer_files_path_budget_counts_wire_utf8_bytes() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.transfer_limits]\nmax_path_bytes = 3",
+    )
+    .await;
+    let root = local_dir(&fixture);
+    let source = root.join("s");
+    std::fs::create_dir_all(&source).unwrap();
+    let within = source.join("éa");
+    std::fs::write(&within, "within").unwrap();
+    fixture
+        .call_tool(
+            "transfer_files",
+            support::transfer::exact_transfer(
+                "local",
+                &source,
+                "local",
+                &root.join("d"),
+                "fail",
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(std::fs::read(root.join("d/éa")).unwrap(), b"within");
+    std::fs::write(source.join("éé"), "over").unwrap();
+    let result = fixture
+        .raw_call_tool(
+            "transfer_files",
+            support::transfer::exact_transfer(
+                "local",
+                &source,
+                "local",
+                &root.join("e"),
+                "fail",
+                false,
+            ),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["kind"],
+        "resource_exhausted"
+    );
+    assert!(
+        result.text_output.contains("max_path_bytes"),
+        "{}",
+        result.text_output
+    );
+    assert!(result.structured_content["error"]["details"]["partial"].is_object());
+    assert!(!root.join("e/éé").exists());
+}

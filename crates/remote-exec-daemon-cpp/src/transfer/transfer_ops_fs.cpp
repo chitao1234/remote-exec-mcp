@@ -29,7 +29,9 @@ static const std::size_t MAX_REMOVE_DEPTH = 256;
 void authorize_existing_path_recursive(
     const std::string& path,
     const TransferPathAuthorizer& authorizer,
-    std::size_t depth
+    std::size_t depth,
+    const std::function<void(const std::string&)>& before_append,
+    const TransferLimitConfig* limits
 ) {
     if (!authorizer || !path_exists(path)) {
         return;
@@ -42,18 +44,26 @@ void authorize_existing_path_recursive(
 
     authorizer(path);
     if (is_directory(path)) {
-        const std::vector<DirectoryEntry> entries = list_directory_entries(path);
+        const std::vector<DirectoryEntry> entries =
+            list_directory_entries(path, before_append, limits);
         for (std::size_t i = 0; i < entries.size(); ++i) {
             authorize_existing_path_recursive(
                 join_path(path, entries[i].name),
                 authorizer,
-                depth + 1
+                depth + 1,
+                before_append,
+                limits
             );
         }
     }
 }
 
-void remove_existing_path_recursive(const std::string& path, std::size_t depth) {
+void remove_existing_path_recursive(
+    const std::string& path,
+    std::size_t depth,
+    const std::function<void(const std::string&)>& before_append,
+    const TransferLimitConfig* limits
+) {
     if (depth > MAX_REMOVE_DEPTH) {
         throw std::runtime_error(
             "remove_existing_path exceeded maximum depth of " + std::to_string(MAX_REMOVE_DEPTH)
@@ -65,9 +75,15 @@ void remove_existing_path_recursive(const std::string& path, std::size_t depth) 
     }
 
     if (is_directory(path)) {
-        const std::vector<DirectoryEntry> entries = list_directory_entries(path);
+        const std::vector<DirectoryEntry> entries =
+            list_directory_entries(path, before_append, limits);
         for (std::size_t i = 0; i < entries.size(); ++i) {
-            remove_existing_path_recursive(join_path(path, entries[i].name), depth + 1);
+            remove_existing_path_recursive(
+                join_path(path, entries[i].name),
+                depth + 1,
+                before_append,
+                limits
+            );
         }
         if (!path_utils::remove_directory(path)) {
             throw std::runtime_error("unable to remove existing directory " + path);
@@ -80,8 +96,12 @@ void remove_existing_path_recursive(const std::string& path, std::size_t depth) 
     }
 }
 
-void remove_existing_path(const std::string& path) {
-    remove_existing_path_recursive(path, 0);
+void remove_existing_path(
+    const std::string& path,
+    const std::function<void(const std::string&)>& before_append,
+    const TransferLimitConfig* limits
+) {
+    remove_existing_path_recursive(path, 0, before_append, limits);
 }
 
 } // namespace
@@ -122,10 +142,26 @@ void make_directory_if_missing(const std::string& path) {
     path_utils::make_directory_if_missing(path);
 }
 
-std::vector<DirectoryEntry> list_directory_entries(const std::string& path) {
+std::vector<DirectoryEntry> list_directory_entries(
+    const std::string& path,
+    const std::function<void(const std::string&)>& before_append,
+    const TransferLimitConfig* limits
+) {
     std::vector<DirectoryEntry> entries;
+    std::uint64_t count = 0U;
     const std::vector<path_utils::DirectoryEntryInfo> platform_entries =
-        path_utils::read_directory_entries(path);
+        path_utils::read_directory_entries(path, [&](const std::string& name) {
+            if (before_append)
+                before_append(name);
+            if (limits != nullptr) {
+                if (count >= limits->max_entries || name.size() > limits->max_path_bytes)
+                    throw TransferFailure(
+                        TransferRpcCode::LimitExceeded,
+                        "transfer directory metadata exceeds local limits"
+                    );
+                ++count;
+            }
+        });
     for (std::size_t i = 0; i < platform_entries.size(); ++i) {
         const path_utils::DirectoryEntryInfo& entry = platform_entries[i];
         entries.push_back(
@@ -143,12 +179,17 @@ std::vector<DirectoryEntry> list_directory_entries(const std::string& path) {
     return entries;
 }
 
-void replace_existing_path(const std::string& path, const TransferPathAuthorizer& authorizer) {
+void replace_existing_path(
+    const std::string& path,
+    const TransferPathAuthorizer& authorizer,
+    const std::function<void(const std::string&)>& before_append,
+    const TransferLimitConfig* limits
+) {
     if (!path_exists(path)) {
         return;
     }
-    authorize_existing_path_recursive(path, authorizer, 0);
-    remove_existing_path(path);
+    authorize_existing_path_recursive(path, authorizer, 0, before_append, limits);
+    remove_existing_path(path, before_append, limits);
 }
 
 } // namespace transfer_filesystem
