@@ -1,64 +1,43 @@
-//! Transfer orchestration over yamux streams.
-//!
-//! The broker only routes frames. The source reports roots, the destination
-//! resolves placement and returns an accept, and entries flow source to
-//! destination until completion.
+//! One coordinator owns each transfer, its cancellation, and both framed streams.
 
-use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
-use bytes::Bytes;
-use remote_exec_host::transfer::stream::{
-    ExportEvent, ImportWriter, TransferContext, prepare_export, prepare_import, stream_export,
-};
-use remote_exec_mux::{read_frame, write_error, write_frame, write_json};
+use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
-use remote_exec_proto::rpc::{RpcErrorCode, TransferImportResponse};
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferSourceType};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryEnd, EntryStart, ExportOpen, ImportOpen, Root, RootKind, RootStart,
-    Roots, TransferComplete, TransferMode, TransferWarning as WireTransferWarning,
+    TransferAccept, TransferComplete, TransferMode,
 };
-use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use crate::daemon_link::{DaemonLink, TrackedMuxStream};
+use crate::daemon_client::DaemonClientError;
+use crate::daemon_link::DaemonLink;
 
 use super::TransferPlanRequest;
 
 pub(super) struct StreamTransferOutcome {
     pub(super) source_type: TransferSourceType,
-    pub(super) summary: TransferImportResponse,
-    pub(super) resolved_destination: TransferEndpoint,
+    pub(super) complete: TransferComplete,
+    pub(super) accept: TransferAccept,
 }
 
-enum Endpoint {
-    Local,
-    Remote(Arc<DaemonLink>),
+struct Endpoint {
+    link: Arc<DaemonLink>,
+    timeout: Duration,
 }
 
-enum SourceSession {
-    Remote(TrackedMuxStream),
-    Local(mpsc::Receiver<Result<ExportEvent, remote_exec_host::TransferError>>),
-}
-
-enum DestinationSink {
-    Remote(TrackedMuxStream),
-    Local(ImportWriter),
-}
-
-enum SourceFrame {
-    RootStart(RootStart),
-    EntryStart(EntryStart),
-    Data(Bytes),
-    EntryEnd,
-    Complete(Vec<WireTransferWarning>),
-}
-
-/// Run the yamux transfer path.
 pub(super) async fn execute_stream_transfer(
     state: &crate::BrokerState,
     request: &TransferPlanRequest,
+    cancel: CancellationToken,
 ) -> anyhow::Result<StreamTransferOutcome> {
     let source_target = request
         .sources
@@ -71,9 +50,7 @@ pub(super) async fn execute_stream_transfer(
         .iter()
         .any(|source| source.target != source_target)
     {
-        return Err(invalid_input(
-            "all transfer sources must name the same target",
-        ));
+        return Err(invalid_input("all transfer sources must name the same target").into());
     }
     let destination_target = request.requested_destination.target.as_str();
     if source_target == destination_target
@@ -82,20 +59,23 @@ pub(super) async fn execute_stream_transfer(
             .iter()
             .any(|source| source.path == request.requested_destination.path)
     {
-        return Err(invalid_input("source and destination must differ"));
+        return Err(invalid_input("source and destination must differ").into());
     }
 
-    let source_endpoint = endpoint(state, source_target).await?;
-    let destination_endpoint = endpoint(state, destination_target).await?;
+    let (source_endpoint, destination_endpoint) = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled().into()),
+        endpoints = async {
+            Ok::<_, anyhow::Error>((endpoint(state, source_target).await?, endpoint(state, destination_target).await?))
+        } => endpoints?,
+    };
     let compression = if state.enable_transfer_compression
-        && source_endpoint.supports_compression()
-        && destination_endpoint.supports_compression()
+        && source_endpoint.link.supports_transfer_compression()
+        && destination_endpoint.link.supports_transfer_compression()
     {
         TransferCompression::Zstd
     } else {
         TransferCompression::None
     };
-
     let export_open = ExportOpen {
         transfer_id: uuid::Uuid::new_v4().to_string(),
         sources: request
@@ -107,384 +87,292 @@ pub(super) async fn execute_stream_transfer(
         exclude: request.exclude.clone(),
         compression,
     };
-
-    let prepared_source = match &source_endpoint {
-        Endpoint::Remote(link) => {
-            let (stream, roots) = link.open_transfer_export(&export_open).await?;
-            OpenedSource::Remote { stream, roots }
-        }
-        Endpoint::Local => {
-            let context = local_context(state);
-            let prepared = prepare_export(
-                &context,
-                export_open.sources.clone(),
-                export_open.symlink_mode,
-                export_open.exclude.clone(),
-            )
-            .await?;
-            let roots = Roots {
-                source_endpoint_id: prepared.source_endpoint_id.clone(),
-                roots: prepared.roots.clone(),
-                compression: export_open.compression,
-            };
-            OpenedSource::Local {
-                prepared: Box::new(prepared),
-                roots,
-            }
+    let (source, roots) = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled().into()),
+        result = source_endpoint.link.open_transfer_export(&export_open, Instant::now() + source_endpoint.timeout) => {
+            result.map_err(client_error)?
         }
     };
-
-    let roots = prepared_source.roots().clone();
+    let source_type = source_type(&request.sources, &roots.roots);
     let import_open = ImportOpen {
-        transfer_id: export_open.transfer_id.clone(),
+        transfer_id: export_open.transfer_id,
         destination: request.requested_destination.path.clone(),
         mode: transfer_mode(&request.destination_mode),
         overwrite: request.overwrite,
         create_parent: request.create_parent,
-        roots: roots.roots.clone(),
-        source_endpoint_id: roots.source_endpoint_id.clone(),
+        roots: roots.roots,
+        source_endpoint_id: roots.source_endpoint_id,
         compression: roots.compression,
     };
-
-    let (accept, mut sink) = match &destination_endpoint {
-        Endpoint::Remote(link) => {
-            let (stream, accept) = link.open_transfer_import(&import_open).await?;
-            (accept, DestinationSink::Remote(stream))
-        }
-        Endpoint::Local => {
-            let context = local_context(state);
-            let (accept, writer) = prepare_import(&context, import_open).await?;
-            (accept, DestinationSink::Local(writer))
+    let (destination, accept) = tokio::select! {
+        _ = cancel.cancelled() => return Err(unconfirmed(cancelled(), None).into()),
+        result = destination_endpoint.link.open_transfer_import(&import_open, Instant::now() + destination_endpoint.timeout) => {
+            result.map_err(|error| {
+                let authoritative = matches!(&error, DaemonClientError::Rpc { .. });
+                let error = client_error(error);
+                if authoritative { error } else { unconfirmed(error, None) }
+            })?
         }
     };
-
-    let mut source = match prepared_source {
-        OpenedSource::Remote { mut stream, .. } => {
-            write_json(&mut stream, MessageKind::TransferAccept, &accept).await?;
-            SourceSession::Remote(stream)
-        }
-        OpenedSource::Local { prepared, .. } => {
-            let events = stream_export(*prepared, accept.root_plan.clone(), accept.compression);
-            SourceSession::Local(events)
-        }
-    };
-
-    let mut warnings = Vec::new();
-    let mut failure = None;
-    loop {
-        match source.next().await {
-            Ok(Some(frame)) => match frame {
-                SourceFrame::RootStart(frame) => {
-                    if let Err(error) = sink.begin_root(frame).await {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                SourceFrame::EntryStart(frame) => {
-                    if let Err(error) = sink.begin_entry(frame).await {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                SourceFrame::Data(bytes) => {
-                    if let Err(error) = sink.data(bytes).await {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                SourceFrame::EntryEnd => {
-                    if let Err(error) = sink.end_entry().await {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                SourceFrame::Complete(source_warnings) => {
-                    warnings = source_warnings;
-                    break;
-                }
-            },
-            Ok(None) => break,
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
-        }
-    }
-
-    if let Some(error) = failure {
-        let partial = sink.abort().await.ok();
-        return Err(partial_error(error, partial));
-    }
-
-    let complete = match sink.finish().await {
-        Ok(complete) if complete.destination_state != DestinationState::Partial => complete,
-        Ok(complete) => {
-            return Err(partial_error(
-                anyhow::anyhow!("transfer destination reported a partial result"),
-                Some(complete),
-            ));
-        }
-        Err(error) => {
-            let partial = sink.abort().await.ok();
-            return Err(partial_error(error, partial));
-        }
-    };
-    let source_type = source_type(&request.sources, &roots.roots);
-    let summary = TransferImportResponse {
-        source_type,
-        bytes_copied: complete.bytes,
-        files_copied: complete.files,
-        directories_copied: complete.directories,
-        replaced: complete.destination_state == DestinationState::Replaced,
-        warnings: warnings
-            .into_iter()
-            .map(|warning| {
-                remote_exec_proto::rpc::TransferWarning::from_wire(warning.code, warning.message)
-            })
-            .collect(),
-    };
-    let resolved_destination = TransferEndpoint {
-        target: request.requested_destination.target.clone(),
-        path: accept.resolved_destination,
-    };
+    let complete = relay(
+        source,
+        destination,
+        &accept,
+        cancel,
+        destination_endpoint.timeout,
+    )
+    .await?;
     Ok(StreamTransferOutcome {
         source_type,
-        summary,
-        resolved_destination,
+        complete,
+        accept,
     })
 }
 
-enum OpenedSource {
-    Remote {
-        stream: TrackedMuxStream,
-        roots: Roots,
-    },
-    Local {
-        prepared: Box<remote_exec_host::transfer::stream::PreparedExport>,
-        roots: Roots,
-    },
+enum Event {
+    Destination(Result<(MessageKind, Vec<u8>), FrameError>),
+    Source(Result<(MessageKind, Vec<u8>), FrameError>),
+    DestinationFlushed(Result<(), FrameError>),
+    SourceFlushed(Result<(), FrameError>),
 }
 
-impl Endpoint {
-    fn supports_compression(&self) -> bool {
-        match self {
-            Self::Local => true,
-            Self::Remote(link) => link.supports_transfer_compression(),
+/// Poll both directions of the destination without splitting ownership or
+/// placing a reader task between the coordinator and its framed state.
+async fn next_event<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
+    source: &mut Option<S>,
+    destination: &mut D,
+) -> Event {
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(frame) = Pin::new(&mut *destination).poll_frame(cx) {
+            return Poll::Ready(Event::Destination(frame));
         }
-    }
-}
-
-impl OpenedSource {
-    fn roots(&self) -> &Roots {
-        match self {
-            Self::Remote { roots, .. } | Self::Local { roots, .. } => roots,
+        if destination.frame_pending() {
+            if let Poll::Ready(result) = Pin::new(&mut *destination).poll_flush_frame(cx) {
+                return Poll::Ready(Event::DestinationFlushed(result));
+            }
         }
-    }
+        if let Some(source) = source {
+            if source.frame_pending() {
+                if let Poll::Ready(result) = Pin::new(source).poll_flush_frame(cx) {
+                    return Poll::Ready(Event::SourceFlushed(result));
+                }
+            } else if !destination.frame_pending() {
+                if let Poll::Ready(frame) = Pin::new(source).poll_frame(cx) {
+                    return Poll::Ready(Event::Source(frame));
+                }
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
-impl SourceSession {
-    async fn next(&mut self) -> anyhow::Result<Option<SourceFrame>> {
-        match self {
-            Self::Remote(stream) => {
-                let (kind, body) = read_frame(stream).await?;
-                match kind {
-                    MessageKind::RootStart => {
-                        Ok(Some(SourceFrame::RootStart(serde_json::from_slice(&body)?)))
-                    }
-                    MessageKind::EntryStart => Ok(Some(SourceFrame::EntryStart(
-                        serde_json::from_slice(&body)?,
-                    ))),
-                    MessageKind::RawData => Ok(Some(SourceFrame::Data(Bytes::from(body)))),
-                    MessageKind::EntryEnd => Ok(Some(SourceFrame::EntryEnd)),
+async fn relay<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
+    mut source: S,
+    mut destination: D,
+    accept: &TransferAccept,
+    cancel: CancellationToken,
+    cleanup_timeout: Duration,
+) -> Result<TransferComplete, DomainError> {
+    let initial = queue_json(&mut source, MessageKind::TransferAccept, accept);
+    let mut source = Some(source);
+    let mut source_complete = false;
+    let mut warnings = Vec::new();
+    let mut failure = initial.err();
+    let mut abort_queued = false;
+    let mut cleanup_deadline = failure.as_ref().map(|_| Instant::now() + cleanup_timeout);
+
+    loop {
+        if cancel.is_cancelled() {
+            // The caller no longer awaits a result. Reset both streams now so
+            // endpoint owners observe cancellation even during Finish work.
+            return Err(unconfirmed(failure.unwrap_or_else(cancelled), None));
+        }
+        if let Some(error) = &failure {
+            // Dropping the source resets it; no producer continues after abort.
+            source.take();
+            if !abort_queued && !destination.frame_pending() {
+                let wire = remote_exec_mux::domain_to_wire(error);
+                if let Err(cleanup_error) = queue_json(&mut destination, MessageKind::Error, &wire)
+                {
+                    return Err(unconfirmed(failure.take().unwrap(), Some(cleanup_error)));
+                }
+                abort_queued = true;
+            }
+        }
+        let event = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(unconfirmed(failure.unwrap_or_else(cancelled), None));
+            }
+            _ = async {
+                match cleanup_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                return Err(unconfirmed(failure.take().unwrap(), Some(DomainError::new(
+                    RpcErrorCode::RequestTimeout, "transfer abort response timed out",
+                ))));
+            }
+            event = next_event(&mut source, &mut destination) => event,
+        };
+        match event {
+            Event::Destination(Ok((MessageKind::Error, body))) => {
+                return Err(
+                    decode_wire_error(&body).unwrap_or_else(|error| unconfirmed(error, None))
+                );
+            }
+            Event::Destination(Ok((MessageKind::TransferComplete, body))) => {
+                let mut complete: TransferComplete =
+                    serde_json::from_slice(&body).map_err(|error| {
+                        unconfirmed(
+                            invalid_input(format!("invalid destination completion: {error}")),
+                            None,
+                        )
+                    })?;
+                if !source_complete
+                    || !matches!(
+                        complete.destination_state,
+                        DestinationState::Created
+                            | DestinationState::Merged
+                            | DestinationState::Replaced
+                    )
+                {
+                    return Err(unconfirmed(
+                        invalid_input("unexpected destination completion"),
+                        None,
+                    ));
+                }
+                // A terminal result fixes the filesystem outcome even if the
+                // caller cancelled while the result was travelling back.
+                complete.warnings.extend(warnings);
+                return Ok(complete);
+            }
+            Event::Destination(Ok((kind, _))) => {
+                let error = invalid_input(format!(
+                    "unexpected transfer destination frame {}",
+                    kind.name()
+                ));
+                return Err(unconfirmed(failure.unwrap_or(error), None));
+            }
+            Event::Destination(Err(error)) | Event::DestinationFlushed(Err(error)) => {
+                let error = frame_error("destination", error);
+                return Err(match failure {
+                    Some(cause) => unconfirmed(cause, Some(error)),
+                    None => unconfirmed(error, None),
+                });
+            }
+            Event::DestinationFlushed(Ok(())) | Event::SourceFlushed(Ok(())) => {}
+            Event::SourceFlushed(Err(error)) | Event::Source(Err(error)) => {
+                failure = Some(frame_error("source", error));
+                cleanup_deadline = Some(Instant::now() + cleanup_timeout);
+            }
+            Event::Source(Ok((kind, body))) => {
+                let validated = match kind {
+                    MessageKind::RootStart => validate_json::<RootStart>(&body),
+                    MessageKind::EntryStart => validate_json::<EntryStart>(&body),
+                    MessageKind::EntryEnd => validate_json::<EntryEnd>(&body),
+                    MessageKind::RawData => Ok(()),
                     MessageKind::TransferComplete => {
-                        let complete: TransferComplete = serde_json::from_slice(&body)?;
-                        Ok(Some(SourceFrame::Complete(complete.warnings)))
+                        match serde_json::from_slice::<TransferComplete>(&body) {
+                            Ok(complete) => {
+                                source_complete = true;
+                                warnings = complete.warnings;
+                                source.take();
+                                Ok(())
+                            }
+                            Err(error) => {
+                                Err(invalid_input(format!("invalid source completion: {error}")))
+                            }
+                        }
                     }
-                    MessageKind::Error => Err(decode_wire_error(&body)),
-                    other => Err(anyhow::anyhow!(
+                    MessageKind::Error => {
+                        Err(decode_wire_error(&body).unwrap_or_else(|error| error))
+                    }
+                    other => Err(invalid_input(format!(
                         "unexpected transfer source frame {}",
                         other.name()
-                    )),
-                }
-            }
-            Self::Local(receiver) => match receiver.recv().await {
-                Some(Ok(event)) => Ok(Some(match event {
-                    ExportEvent::RootStart { root_index, name } => {
-                        SourceFrame::RootStart(RootStart { root_index, name })
-                    }
-                    ExportEvent::EntryStart(entry) => SourceFrame::EntryStart(entry),
-                    ExportEvent::Data(bytes) => SourceFrame::Data(bytes),
-                    ExportEvent::EntryEnd => SourceFrame::EntryEnd,
-                    ExportEvent::Complete { warnings, .. } => SourceFrame::Complete(warnings),
-                })),
-                Some(Err(error)) => Err(error.into()),
-                None => Err(anyhow::anyhow!(
-                    "transfer source stream ended without completion"
-                )),
-            },
-        }
-    }
-}
-
-impl DestinationSink {
-    async fn begin_root(&mut self, frame: RootStart) -> anyhow::Result<()> {
-        match self {
-            Self::Remote(stream) => {
-                write_json(stream, MessageKind::RootStart, &frame).await?;
-            }
-            Self::Local(writer) => {
-                writer.begin_root(frame.root_index, frame.name).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn begin_entry(&mut self, frame: EntryStart) -> anyhow::Result<()> {
-        match self {
-            Self::Remote(stream) => {
-                write_json(stream, MessageKind::EntryStart, &frame).await?;
-            }
-            Self::Local(writer) => {
-                writer.begin_entry(frame).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn data(&mut self, bytes: Bytes) -> anyhow::Result<()> {
-        match self {
-            Self::Remote(stream) => {
-                write_frame(stream, MessageKind::RawData, &bytes).await?;
-            }
-            Self::Local(writer) => {
-                writer.write_data(bytes.to_vec()).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn end_entry(&mut self) -> anyhow::Result<()> {
-        match self {
-            Self::Remote(stream) => {
-                write_json(stream, MessageKind::EntryEnd, &EntryEnd {}).await?;
-            }
-            Self::Local(writer) => {
-                writer.end_entry().await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn abort(&mut self) -> anyhow::Result<TransferComplete> {
-        match self {
-            Self::Remote(stream) => {
-                let error = remote_exec_proto::error::Error::new(
-                    RpcErrorCode::TransferFailed,
-                    "transfer aborted by the broker",
-                );
-                write_error(stream, &error).await?;
-                let (kind, body) = read_frame(stream).await?;
-                match kind {
-                    MessageKind::TransferComplete => Ok(serde_json::from_slice(&body)?),
-                    MessageKind::Error => Err(decode_wire_error(&body)),
-                    other => Err(anyhow::anyhow!(
-                        "unexpected transfer destination frame {}",
-                        other.name()
-                    )),
-                }
-            }
-            Self::Local(writer) => Ok(writer.abort().await?),
-        }
-    }
-
-    async fn finish(&mut self) -> anyhow::Result<TransferComplete> {
-        match self {
-            Self::Remote(stream) => {
-                let marker = TransferComplete {
-                    entries: 0,
-                    files: 0,
-                    directories: 0,
-                    bytes: 0,
-                    destination_state: DestinationState::Merged,
-                    committed_roots: Vec::new(),
-                    warnings: Vec::new(),
+                    ))),
                 };
-                write_json(stream, MessageKind::TransferComplete, &marker).await?;
-                let (kind, body) = read_frame(stream).await?;
-                match kind {
-                    MessageKind::TransferComplete => Ok(serde_json::from_slice(&body)?),
-                    MessageKind::Error => Err(decode_wire_error(&body)),
-                    other => Err(anyhow::anyhow!(
-                        "unexpected transfer destination frame {}",
-                        other.name()
-                    )),
+                if let Err(error) = validated {
+                    failure = Some(error);
+                    cleanup_deadline = Some(Instant::now() + cleanup_timeout);
+                } else if let Err(error) = destination.enqueue_frame(kind, &body) {
+                    return Err(unconfirmed(frame_error("destination", error), None));
                 }
             }
-            Self::Local(writer) => Ok(writer.finish().await?),
         }
     }
 }
 
-fn partial_error(error: anyhow::Error, partial: Option<TransferComplete>) -> anyhow::Error {
-    let mut domain = match error.downcast::<remote_exec_proto::error::Error>() {
-        Ok(domain) => domain,
-        Err(error) => {
-            remote_exec_proto::error::Error::new(RpcErrorCode::TransferFailed, format!("{error:#}"))
+fn validate_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<(), DomainError> {
+    serde_json::from_slice::<T>(body)
+        .map(|_| ())
+        .map_err(|error| invalid_input(format!("invalid transfer source message: {error}")))
+}
+
+fn queue_json<T: serde::Serialize, W: FrameWrite>(
+    writer: &mut W,
+    kind: MessageKind,
+    value: &T,
+) -> Result<(), DomainError> {
+    let body = serde_json::to_vec(value)
+        .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))?;
+    writer
+        .enqueue_frame(kind, &body)
+        .map_err(|error| frame_error("outbound", error))
+}
+
+fn client_error(error: DaemonClientError) -> DomainError {
+    match error {
+        DaemonClientError::Rpc { error } => error,
+        DaemonClientError::RequestTimeout(error) => {
+            DomainError::new(RpcErrorCode::RequestTimeout, error.to_string())
         }
+        DaemonClientError::Transport(error) | DaemonClientError::ConnectionRejected(error) => {
+            DomainError::new(RpcErrorCode::DaemonUnavailable, error.to_string())
+        }
+        DaemonClientError::Decode(error) => {
+            DomainError::new(RpcErrorCode::Internal, error.to_string())
+        }
+    }
+}
+
+fn frame_error(side: &str, error: FrameError) -> DomainError {
+    let code = match error {
+        FrameError::Eof | FrameError::Truncated | FrameError::Io(_) | FrameError::Unusable => {
+            RpcErrorCode::DaemonUnavailable
+        }
+        _ => RpcErrorCode::BadRequest,
     };
-    if let Some(complete) = partial {
-        domain.details = serde_json::json!({
-            "destination_state": destination_state_name(complete.destination_state),
-            "committed_paths": complete.committed_roots,
-            "bytes_copied": complete.bytes,
-            "files_copied": complete.files,
-            "directories_copied": complete.directories,
-        });
-    }
-    domain.into()
+    DomainError::new(code, format!("transfer {side} stream failed: {error}"))
 }
 
-fn destination_state_name(state: DestinationState) -> &'static str {
-    match state {
-        DestinationState::Created => "created",
-        DestinationState::Merged => "merged",
-        DestinationState::Replaced => "replaced",
-        DestinationState::Partial => "partial",
+fn unconfirmed(mut error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
+    let mut details = match error.details {
+        serde_json::Value::Object(details) => details,
+        serde_json::Value::Null => serde_json::Map::new(),
+        original => serde_json::Map::from_iter([("cause_details".into(), original)]),
+    };
+    details.insert("destination_outcome".into(), "unconfirmed".into());
+    details.insert("destination_may_have_changed".into(), true.into());
+    if let Some(cleanup_error) = cleanup_error {
+        details.insert("cleanup_error".into(), serde_json::json!(cleanup_error));
     }
+    error.details = details.into();
+    error
 }
 
 async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
-    if target == crate::local::TARGET_NAME && !state.local_is_relay() {
-        return Ok(Endpoint::Local);
-    }
-    let handle = state.transfer_remote_target(target).await?;
-    let Some(link) = handle.daemon_link() else {
-        return Err(unsupported(
-            "target does not expose a mux connection for transfer",
-        ));
-    };
+    let (link, timeout) = state.transfer_endpoint(target).await?;
     if !link.supports_transfer() {
-        return Err(unsupported("target does not support streamed transfer"));
+        return Err(DomainError::new(
+            RpcErrorCode::UnknownEndpoint,
+            "target does not support streamed transfer",
+        )
+        .into());
     }
-    Ok(Endpoint::Remote(link))
-}
-
-fn unsupported(message: &str) -> anyhow::Error {
-    remote_exec_proto::error::Error::new(RpcErrorCode::UnknownEndpoint, message).into()
-}
-
-fn local_context(state: &crate::BrokerState) -> TransferContext {
-    TransferContext {
-        daemon_id: crate::local::TARGET_NAME.to_string(),
-        daemon_instance_id: format!("embedded-{}", uuid::Uuid::new_v4()),
-        windows_posix_root: state
-            .host_filesystem
-            .windows_posix_root()
-            .map(Path::to_path_buf),
-        sandbox: state.host_sandbox.clone(),
-        limits: state.transfer_limits,
-        supports_compression: state.enable_transfer_compression,
-    }
+    Ok(Endpoint { link, timeout })
 }
 
 fn source_type(sources: &[TransferEndpoint], roots: &[Root]) -> TransferSourceType {
@@ -505,13 +393,19 @@ fn transfer_mode(mode: &TransferDestinationMode) -> TransferMode {
     }
 }
 
-fn invalid_input(message: &str) -> anyhow::Error {
-    remote_exec_proto::error::Error::new(RpcErrorCode::BadRequest, message).into()
+fn invalid_input(message: impl Into<String>) -> DomainError {
+    DomainError::new(RpcErrorCode::BadRequest, message)
 }
 
-fn decode_wire_error(body: &[u8]) -> anyhow::Error {
-    match serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
-        Ok(error) => remote_exec_mux::wire_to_domain(&error).into(),
-        Err(error) => error.into(),
-    }
+fn cancelled() -> DomainError {
+    DomainError::new(RpcErrorCode::TransferFailed, "transfer cancelled by caller")
 }
+
+fn decode_wire_error(body: &[u8]) -> Result<DomainError, DomainError> {
+    serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body)
+        .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
+        .map_err(|error| invalid_input(format!("invalid transfer error: {error}")))
+}
+
+#[cfg(test)]
+mod tests;

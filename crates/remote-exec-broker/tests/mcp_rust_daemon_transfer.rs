@@ -242,7 +242,10 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
         .as_array()
         .unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0], "first.txt");
+    assert_eq!(
+        committed[0],
+        destination.join("first.txt").display().to_string()
+    );
     assert_eq!(
         std::fs::read_to_string(destination.join("first.txt")).unwrap(),
         "first\n"

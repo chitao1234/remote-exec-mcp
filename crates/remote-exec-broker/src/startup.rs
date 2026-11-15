@@ -56,7 +56,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     let state_lock = std::sync::Arc::new(remote_exec_host::state_lock::StateLock::acquire(
         &config.state_dir(),
     )?);
-    let host_sandbox = compile_host_sandbox(&config)?;
     let reverse_transport = ReverseTransportManager::start(&config, &identity.broker_id).await?;
     let mut targets = BTreeMap::new();
 
@@ -83,7 +82,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
 
     let state = BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
-        transfer_limits: local_transfer_limits(&config),
         exec_transcripts: Some(exec_transcripts),
         local_endpoint: match &config.local {
             None => crate::state::LocalEndpoint::None,
@@ -98,10 +96,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         prepend_tool_names: config.prepend_tool_names,
         tools: config.tools,
         port_forward_limits: config.port_forward_limits,
-        host_sandbox,
-        host_filesystem: crate::state::BrokerHostFilesystemConfig::from_local_config(
-            config.local.as_ref(),
-        ),
         sessions,
         state_lock,
         port_forwards: port_forward::PortForwardStore::default(),
@@ -109,16 +103,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         reverse_transport,
     });
     Ok(state)
-}
-
-fn compile_host_sandbox(
-    config: &config::BrokerConfig,
-) -> anyhow::Result<Option<remote_exec_host::sandbox::CompiledFilesystemSandbox>> {
-    Ok(config
-        .host_sandbox
-        .as_ref()
-        .map(remote_exec_host::sandbox::compile_filesystem_sandbox)
-        .transpose()?)
 }
 
 async fn insert_local_target(
@@ -183,17 +167,6 @@ async fn insert_local_target(
         ),
     );
     Ok(())
-}
-
-fn local_transfer_limits(
-    config: &config::BrokerConfig,
-) -> remote_exec_proto::transfer::TransferLimits {
-    config
-        .local
-        .as_ref()
-        .and_then(config::LocalConfig::embedded)
-        .map(|local| local.transfer_limits)
-        .unwrap_or_default()
 }
 
 fn default_local_target_config(_config: &config::BrokerConfig) -> config::LocalTargetConfig {
@@ -415,7 +388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_state_uses_local_windows_posix_root_for_broker_host_filesystem() {
+    async fn build_state_uses_one_stable_local_transfer_runtime() {
         let tempdir = tempfile::tempdir().unwrap();
         let windows_posix_root = tempdir.path().join("msys64");
         std::fs::create_dir(&windows_posix_root).unwrap();
@@ -467,10 +440,23 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            state.host_filesystem.windows_posix_root(),
-            Some(windows_posix_root.as_path())
-        );
+        let source = tempdir.path().join("source.txt");
+        std::fs::write(&source, b"local source").unwrap();
+        let (first, _) = state.transfer_endpoint("local").await.unwrap();
+        let (second, _) = state.transfer_endpoint("local").await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let open = remote_exec_proto::wire_contract::ExportOpen {
+            transfer_id: "stable-local".into(),
+            sources: vec![source.display().to_string()],
+            symlink_mode: remote_exec_proto::transfer::TransferSymlinkMode::Preserve,
+            exclude: vec![],
+            compression: remote_exec_proto::transfer::TransferCompression::None,
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (one, roots_one) = first.open_transfer_export(&open, deadline).await.unwrap();
+        let (two, roots_two) = second.open_transfer_export(&open, deadline).await.unwrap();
+        assert_eq!(roots_one.source_endpoint_id, roots_two.source_endpoint_id);
+        drop((one, two));
     }
 
     #[cfg(not(feature = "broker-tls"))]

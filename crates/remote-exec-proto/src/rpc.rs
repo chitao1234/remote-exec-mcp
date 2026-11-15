@@ -21,7 +21,7 @@ pub use patch::{PatchApplyRequest, PatchApplyResponse};
 pub use target::{
     DaemonIdentity, HealthCheckResponse, HealthStatus, TargetCapabilities, TargetInfoResponse,
 };
-pub use transfer::{TransferImportResponse, TransferWarning};
+pub use transfer::TransferWarning;
 pub use warning::WarningCode;
 
 pub use crate::transfer::{TransferCompression, TransferSourceType};

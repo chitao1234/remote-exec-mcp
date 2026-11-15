@@ -3,6 +3,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire;
 
+/// Transfer relays preserve the endpoint's classification, including new codes.
+pub fn error_from_wire(wire: &crate::wire_contract::Error) -> crate::error::Error {
+    let mut error = crate::error::Error::from_wire(wire);
+    if let Ok(kind) = serde_json::from_value(serde_json::Value::String(wire.kind.clone())) {
+        error.kind = kind;
+    }
+    error
+}
+
+/// Attach an authoritative destination snapshot without replacing the cause.
+pub fn with_partial(
+    mut error: crate::error::Error,
+    partial: &crate::wire_contract::TransferComplete,
+) -> crate::error::Error {
+    let mut details = match error.details {
+        serde_json::Value::Object(details) => details,
+        serde_json::Value::Null => serde_json::Map::new(),
+        original => serde_json::Map::from_iter([("cause_details".into(), original)]),
+    };
+    details.insert("partial".into(), serde_json::json!(partial));
+    // Existing callers consume these public error fields.
+    details.insert(
+        "destination_state".into(),
+        serde_json::json!(partial.destination_state),
+    );
+    details.insert(
+        "committed_paths".into(),
+        serde_json::json!(partial.committed_roots),
+    );
+    details.insert("bytes_copied".into(), partial.bytes.into());
+    details.insert("files_copied".into(), partial.files.into());
+    details.insert("directories_copied".into(), partial.directories.into());
+    error.details = details.into();
+    error
+}
+
 pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 

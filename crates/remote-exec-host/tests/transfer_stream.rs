@@ -1,0 +1,215 @@
+use remote_exec_host::transfer::stream::{TransferContext, prepare_import};
+use remote_exec_proto::generated::contract::ErrorKind;
+use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
+use remote_exec_proto::wire_contract::{
+    EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferMode,
+};
+
+fn context() -> TransferContext {
+    TransferContext {
+        daemon_id: "host-tests".into(),
+        daemon_instance_id: "instance".into(),
+        windows_posix_root: None,
+        sandbox: None,
+        limits: TransferLimits::default(),
+        supports_compression: true,
+    }
+}
+
+fn request(destination: &std::path::Path, roots: usize) -> ImportOpen {
+    ImportOpen {
+        transfer_id: "host-transfer".into(),
+        destination: destination.display().to_string(),
+        mode: if roots == 1 {
+            TransferMode::Exact
+        } else {
+            TransferMode::IntoDirectory
+        },
+        overwrite: TransferOverwrite::Merge,
+        create_parent: true,
+        roots: (0..roots)
+            .map(|index| Root {
+                name: format!("root-{index}"),
+                kind: RootKind::File,
+            })
+            .collect(),
+        source_endpoint_id: "another-host/instance".into(),
+        compression: TransferCompression::None,
+    }
+}
+
+fn file(size: u64) -> EntryStart {
+    EntryStart {
+        root_index: 0,
+        rel_path: String::new(),
+        kind: EntryKind::File,
+        size,
+        mode: None,
+        symlink_target: None,
+    }
+}
+
+#[tokio::test]
+async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("existing");
+    std::fs::write(&destination, b"original").unwrap();
+    let mut open = request(&destination, 1);
+    open.overwrite = TransferOverwrite::Fail;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer.begin_entry(file(4)).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert_eq!(error.details["partial"]["files"], 0);
+    assert_eq!(error.details["partial"]["bytes"], 0);
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("partial");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(8)).await.unwrap();
+    writer.write_data(b"half".to_vec()).await.unwrap();
+    let error = writer.end_entry().await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert_eq!(error.details["partial"]["bytes"], 4);
+    assert_eq!(error.details["partial"]["files"], 0);
+    assert_eq!(error.details["partial"]["destination_state"], "partial");
+    assert_eq!(writer.finish().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(destination).unwrap(), b"half");
+}
+
+#[tokio::test]
+async fn finish_failure_returns_its_snapshot_without_a_second_abort() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("roots");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 2))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let error = writer.finish().await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert_eq!(error.details["partial"]["files"], 1);
+    assert_eq!(error.details["partial"]["bytes"], 4);
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert!(!destination.join("root-1").exists());
+}
+
+#[tokio::test]
+async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("missing-parent/target");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+        .await
+        .unwrap();
+    assert!(
+        !destination.parent().unwrap().exists(),
+        "prepare must not create parents"
+    );
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.cancel();
+    assert!(writer.begin_entry(file(1)).await.is_err());
+    let error = writer.completed().await.unwrap_err();
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert!(!destination.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_handle() {
+    use remote_exec_host::transfer::stream::{prepare_export, stream_export};
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::write(&source, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    let prepared = prepare_export(
+        &context(),
+        vec![source.display().to_string()],
+        TransferSymlinkMode::Preserve,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let mut stream = stream_export(prepared, vec!["source".into()], TransferCompression::None);
+    assert!(stream.recv().await.unwrap().is_ok());
+    assert!(stream.recv().await.unwrap().is_ok());
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.stop())
+        .await
+        .unwrap();
+    // On Windows this also verifies that the producer closed its open file.
+    temp.close().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_root() {
+    use std::os::unix::fs::PermissionsExt;
+    for write_entry in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        let stale = destination.join("stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("old"), b"old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&stale).is_ok() {
+            // An elevated test user cannot exercise this filesystem denial.
+            std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let mut open = request(&destination, 1);
+        open.overwrite = TransferOverwrite::Replace;
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        if write_entry {
+            let mut incoming = file(4);
+            incoming.rel_path = "new".into();
+            writer.begin_entry(incoming).await.unwrap();
+            writer.write_data(b"done".to_vec()).await.unwrap();
+            writer.end_entry().await.unwrap();
+        }
+        let error = writer.finish().await.unwrap_err();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.details["partial"]["files"], u64::from(write_entry));
+        assert_eq!(
+            error.details["partial"]["bytes"],
+            if write_entry { 4 } else { 0 }
+        );
+        assert_eq!(error.details["partial"]["destination_state"], "partial");
+        assert_eq!(
+            error.details["partial"]["committed_roots"],
+            serde_json::json!([])
+        );
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        if write_entry {
+            assert_eq!(std::fs::read(destination.join("new")).unwrap(), b"done");
+        }
+        assert!(stale.join("old").exists());
+    }
+}

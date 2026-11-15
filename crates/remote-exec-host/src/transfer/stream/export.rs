@@ -10,6 +10,7 @@ use bytes::Bytes;
 use remote_exec_proto::transfer::{TransferCompression, TransferSymlinkMode};
 use remote_exec_proto::wire_contract::{EntryKind, EntryStart, Root, RootKind, TransferWarning};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::TransferError,
@@ -64,9 +65,39 @@ pub async fn prepare_export(
     symlink_mode: TransferSymlinkMode,
     exclude: Vec<String>,
 ) -> Result<PreparedExport, TransferError> {
+    let context = context.clone();
+    let stop = CancellationToken::new();
+    let _cancel_on_drop = stop.clone().drop_guard();
+    let worker = tokio::task::spawn_blocking(move || {
+        prepare_export_sync(&context, sources, symlink_mode, exclude, &stop)
+    });
+    let (ready, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = worker.await.unwrap_or_else(|error| {
+            Err(TransferError::internal(format!(
+                "transfer export prepare failed: {error}"
+            )))
+        });
+        let _ = ready.send(result);
+    });
+    receiver
+        .await
+        .map_err(|_| TransferError::internal("transfer export prepare stopped"))?
+}
+
+fn prepare_export_sync(
+    context: &TransferContext,
+    sources: Vec<String>,
+    symlink_mode: TransferSymlinkMode,
+    exclude: Vec<String>,
+    stop: &CancellationToken,
+) -> Result<PreparedExport, TransferError> {
     let mut prepared = Vec::with_capacity(sources.len());
     let mut roots = Vec::with_capacity(sources.len());
     for source in &sources {
+        if stop.is_cancelled() {
+            return Err(TransferError::failed("transfer export cancelled"));
+        }
         let resolved = host_path(source, context.windows_posix_root.as_deref())
             .map_err(|err| TransferError::internal(err.to_string()))?;
         authorize_path(
@@ -76,9 +107,8 @@ pub async fn prepare_export(
         )
         .map_err(|err| transfer_error_from_sandbox_error("transfer source path", source, err))?;
         let path = resolved.into_path_buf();
-        let metadata = tokio::fs::symlink_metadata(&path)
-            .await
-            .map_err(|err| map_source_error(&path, err))?;
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|err| map_source_error(&path, err))?;
         let kind = root_kind(&path, &metadata, &symlink_mode)?;
         let name = root_name(&path);
         roots.push(Root {
@@ -88,6 +118,9 @@ pub async fn prepare_export(
         prepared.push(PreparedExportRoot { path, name, kind });
     }
 
+    if stop.is_cancelled() {
+        return Err(TransferError::failed("transfer export cancelled"));
+    }
     Ok(PreparedExport {
         source_endpoint_id: format!("{}/{}", context.daemon_id, context.daemon_instance_id),
         roots,
@@ -101,13 +134,38 @@ pub async fn prepare_export(
     })
 }
 
+/// The receiver owns cancellation; a supervisor retains the blocking producer
+/// until its current filesystem call returns and all handles have closed.
+pub struct ExportStream {
+    receiver: mpsc::Receiver<Result<ExportEvent, TransferError>>,
+    closed: CancellationToken,
+}
+
+impl ExportStream {
+    pub async fn recv(&mut self) -> Option<Result<ExportEvent, TransferError>> {
+        self.receiver.recv().await
+    }
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<ExportEvent, TransferError>>> {
+        self.receiver.poll_recv(cx)
+    }
+    pub async fn stop(&mut self) {
+        self.receiver.close();
+        self.closed.cancelled().await;
+    }
+}
+
 pub fn stream_export(
     export: PreparedExport,
     root_plan: Vec<String>,
     compression: TransferCompression,
-) -> mpsc::Receiver<Result<ExportEvent, TransferError>> {
+) -> ExportStream {
     let (sender, receiver) = mpsc::channel(EXPORT_CHANNEL_DEPTH);
-    tokio::task::spawn_blocking(move || {
+    let closed = CancellationToken::new();
+    let worker_closed = closed.clone();
+    let worker = tokio::task::spawn_blocking(move || {
         let mut counters = Counters {
             entries: 0,
             bytes: 0,
@@ -136,7 +194,13 @@ pub fn stream_export(
         };
         let _ = sender.blocking_send(terminal);
     });
-    receiver
+    tokio::spawn(async move {
+        if let Err(error) = worker.await {
+            tracing::error!(%error, "transfer export worker failed");
+        }
+        worker_closed.cancel();
+    });
+    ExportStream { receiver, closed }
 }
 
 fn stream_prepared(
@@ -193,6 +257,7 @@ fn stream_entry(
     counters: &mut Counters,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), TransferError> {
+    check_receiver(sender)?;
     let metadata = std::fs::symlink_metadata(current_path)
         .map_err(|err| map_source_error(current_path, err))?;
     let rel_text = normalize_relative_path(rel_path);
@@ -349,6 +414,7 @@ fn stream_directory(
     let entries =
         std::fs::read_dir(directory_path).map_err(|err| map_source_error(directory_path, err))?;
     for entry in entries {
+        check_receiver(sender)?;
         let entry = entry.map_err(|err| map_source_error(directory_path, err))?;
         let path = entry.path();
         let child_rel = path
@@ -412,6 +478,7 @@ fn send_file(
     let mut file = std::fs::File::open(path).map_err(|err| map_source_error(path, err))?;
     let mut buffer = vec![0u8; EXPORT_CHUNK_BYTES];
     loop {
+        check_receiver(sender)?;
         let read = std::io::Read::read(&mut file, &mut buffer)
             .map_err(|err| map_source_error(path, err))?;
         if read == 0 {
@@ -480,6 +547,16 @@ impl Counters {
                 "transfer entry exceeds transfer_limits.max_entry_bytes",
             ));
         }
+        Ok(())
+    }
+}
+
+fn check_receiver(
+    sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
+) -> Result<(), TransferError> {
+    if sender.is_closed() {
+        Err(TransferError::failed("transfer export cancelled"))
+    } else {
         Ok(())
     }
 }

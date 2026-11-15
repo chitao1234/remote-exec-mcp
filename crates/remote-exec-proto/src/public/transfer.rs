@@ -58,6 +58,12 @@ pub struct TransferFilesResult {
     pub destination: TransferEndpoint,
     pub resolved_destination: TransferEndpoint,
     pub destination_mode: TransferDestinationMode,
+    /// Placement chosen after resolving the destination.
+    pub resolved_destination_mode: TransferDestinationMode,
+    /// Actual result of the destination operation.
+    pub destination_state: crate::wire_contract::DestinationState,
+    /// Destination roots that completed writing and finalization.
+    pub committed_paths: Vec<String>,
     pub symlink_mode: TransferSymlinkMode,
     pub source_type: TransferSourceType,
     pub bytes_copied: u64,

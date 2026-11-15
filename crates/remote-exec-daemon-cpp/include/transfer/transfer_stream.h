@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -19,6 +20,14 @@ namespace transfer_stream {
 
 struct ExportDirectoryFrame;
 
+// Shared with queued/running workers, independently of the stream's map entry.
+struct StopSignal {
+    StopSignal() : requested(false) {}
+    void cancel() { requested.store(true); }
+    bool stopped() const { return requested.load(); }
+    std::atomic<bool> requested;
+};
+
 struct ExportRoot {
     ExportRoot() : path(), name(), kind(remote_exec::wire::RootKind::File) {}
 
@@ -30,7 +39,7 @@ struct ExportRoot {
 struct PreparedExport {
     PreparedExport()
         : source_endpoint_id(), roots(), prepared(), symlink_mode(TransferSymlinkMode::Preserve),
-          exclude(), authorizer(), limits() {}
+          exclude(), authorizer(), limits(), stop() {}
 
     std::string source_endpoint_id;
     std::vector<remote_exec::wire::Root> roots;
@@ -39,12 +48,13 @@ struct PreparedExport {
     std::vector<std::string> exclude;
     TransferPathAuthorizer authorizer;
     TransferLimitConfig limits;
+    std::shared_ptr<StopSignal> stop;
 };
 
 struct PreparedImport {
     PreparedImport()
         : accept(), roots(), root_paths(), overwrite(TransferOverwrite::Merge),
-          create_parent(false), destination_existed(false), limits(), authorizer() {}
+          create_parent(false), destination_existed(false), limits(), authorizer(), stop() {}
 
     remote_exec::wire::TransferAccept accept;
     std::vector<remote_exec::wire::Root> roots;
@@ -54,13 +64,15 @@ struct PreparedImport {
     bool destination_existed;
     TransferLimitConfig limits;
     TransferPathAuthorizer authorizer;
+    std::shared_ptr<StopSignal> stop;
 };
 
 PreparedExport prepare_export(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
     const std::string& source_endpoint_id,
-    const remote_exec::wire::ExportOpen& open
+    const remote_exec::wire::ExportOpen& open,
+    const std::shared_ptr<StopSignal>& stop = std::shared_ptr<StopSignal>()
 );
 
 struct ExportStep {
@@ -126,7 +138,8 @@ private:
 PreparedImport prepare_import(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
-    const remote_exec::wire::ImportOpen& open
+    const remote_exec::wire::ImportOpen& open,
+    const std::shared_ptr<StopSignal>& stop = std::shared_ptr<StopSignal>()
 );
 
 class ImportWriter {
@@ -145,11 +158,13 @@ public:
     ImportWriter& operator=(const ImportWriter&) = delete;
 
 private:
-    void close_current();
+    void close_current(bool checked = false);
+    void check_active() const;
     void commit_current_root();
     void ensure_parent(const std::string& path);
     void remove_existing(const std::string& path);
     void remove_unwritten(const std::string& root, const std::set<std::string>& written);
+    remote_exec::wire::TransferComplete summary(remote_exec::wire::DestinationState state) const;
 
     PreparedImport plan_;
     std::vector<bool> roots_started_;
@@ -158,6 +173,7 @@ private:
     bool has_current_root_;
     bool entry_open_;
     bool current_is_file_;
+    bool current_is_directory_;
     FILE* current_file_;
     std::string current_path_;
     std::string current_rel_;
@@ -170,6 +186,9 @@ private:
     std::uint64_t directories_;
     std::uint64_t bytes_;
     std::vector<std::string> committed_roots_;
+    bool modified_;
+    bool finished_;
+    remote_exec::wire::DestinationState terminal_state_;
 };
 
 } // namespace transfer_stream

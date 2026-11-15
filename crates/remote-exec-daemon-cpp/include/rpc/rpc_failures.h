@@ -17,6 +17,7 @@ enum class TransferRpcCode {
     SourceMissing,
     Internal,
     TransferFailed,
+    LimitExceeded,
 };
 
 enum class ImageRpcCode {

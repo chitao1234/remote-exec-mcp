@@ -142,6 +142,8 @@ enum class EntryKind {
 
 // Final destination state.
 enum class DestinationState {
+    // The transfer made no destination changes.
+    Unchanged,
     // The destination did not exist.
     Created,
     // Entries were merged into an existing destination.

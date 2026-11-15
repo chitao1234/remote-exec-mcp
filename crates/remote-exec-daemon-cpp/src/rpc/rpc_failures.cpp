@@ -55,6 +55,9 @@ const remote_exec::contract::ErrorSpec* transfer_spec(TransferRpcCode code) {
     case TransferRpcCode::TransferFailed:
         variant = "TransferFailed";
         break;
+    case TransferRpcCode::LimitExceeded:
+        variant = "TransferLimitExceeded";
+        break;
     }
     return spec_for_variant(variant);
 }

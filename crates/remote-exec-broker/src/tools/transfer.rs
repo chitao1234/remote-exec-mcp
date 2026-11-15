@@ -7,6 +7,7 @@ use remote_exec_proto::transfer::{TransferOverwrite, TransferSourceType, Transfe
 
 use crate::mcp_server::ToolCallOutput;
 
+#[derive(Clone)]
 pub(super) struct TransferPlanRequest {
     pub(super) sources: Vec<TransferEndpoint>,
     pub(super) requested_destination: TransferEndpoint,
@@ -47,24 +48,52 @@ pub async fn transfer_files(
     state: &crate::BrokerState,
     input: TransferFilesInput,
 ) -> anyhow::Result<ToolCallOutput> {
-    let _transfer = state.begin_non_resumable_operation();
     let request = TransferPlanRequest::from_input(input)?;
     crate::request_context::set_current_targets(request.input_targets());
 
-    let outcome = stream::execute_stream_transfer(state, &request).await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _interest = cancel.clone().drop_guard();
+    let owner_state = state.owned_worker_state();
+    let owner_request = request.clone();
+    let outcome = state
+        .run_owned_work(async move {
+            let _transfer = owner_state.begin_non_resumable_operation();
+            stream::execute_stream_transfer(&owner_state, &owner_request, cancel).await
+        })
+        .await?;
     let result = TransferFilesResult {
         source: (request.sources.len() == 1).then(|| request.sources[0].clone()),
         sources: request.sources.clone(),
         destination: request.requested_destination.clone(),
-        resolved_destination: outcome.resolved_destination,
+        resolved_destination: TransferEndpoint {
+            target: request.requested_destination.target.clone(),
+            path: outcome.accept.resolved_destination,
+        },
         destination_mode: request.destination_mode,
+        resolved_destination_mode: match outcome.accept.destination_mode {
+            remote_exec_proto::wire_contract::TransferMode::Auto => TransferDestinationMode::Auto,
+            remote_exec_proto::wire_contract::TransferMode::Exact => TransferDestinationMode::Exact,
+            remote_exec_proto::wire_contract::TransferMode::IntoDirectory => {
+                TransferDestinationMode::IntoDirectory
+            }
+        },
+        destination_state: outcome.complete.destination_state,
+        committed_paths: outcome.complete.committed_roots,
         symlink_mode: request.symlink_mode,
         source_type: outcome.source_type,
-        bytes_copied: outcome.summary.bytes_copied,
-        files_copied: outcome.summary.files_copied,
-        directories_copied: outcome.summary.directories_copied,
-        replaced: outcome.summary.replaced,
-        warnings: outcome.summary.warnings,
+        bytes_copied: outcome.complete.bytes,
+        files_copied: outcome.complete.files,
+        directories_copied: outcome.complete.directories,
+        replaced: outcome.complete.destination_state
+            == remote_exec_proto::wire_contract::DestinationState::Replaced,
+        warnings: outcome
+            .complete
+            .warnings
+            .into_iter()
+            .map(|warning| {
+                remote_exec_proto::rpc::TransferWarning::from_wire(warning.code, warning.message)
+            })
+            .collect(),
     };
 
     tracing::info!(
@@ -91,14 +120,26 @@ fn format_transfer_text(result: &TransferFilesResult) -> String {
         _ => format!("{} sources", result.sources.len()),
     };
 
+    let state = match result.destination_state {
+        remote_exec_proto::wire_contract::DestinationState::Unchanged => "unchanged",
+        remote_exec_proto::wire_contract::DestinationState::Created => "created",
+        remote_exec_proto::wire_contract::DestinationState::Merged => "merged",
+        remote_exec_proto::wire_contract::DestinationState::Replaced => "replaced",
+        remote_exec_proto::wire_contract::DestinationState::Partial => "partial",
+    };
+    let mode = match result.resolved_destination_mode {
+        TransferDestinationMode::Auto => "auto",
+        TransferDestinationMode::Exact => "exact",
+        TransferDestinationMode::IntoDirectory => "into_directory",
+    };
     let summary = format!(
-        "Transfer complete.\nSource: {source_summary}\nDestination: `{}` on `{}`\nFiles copied: {}\nDirectories copied: {}\nBytes copied: {}\nReplaced existing destination: {}",
+        "Transfer complete.\nSource: {source_summary}\nDestination: `{}` on `{}`\nDestination state: {state}\nResolved destination mode: {mode}\nCommitted paths: {}\nFiles copied: {}\nDirectories copied: {}\nBytes copied: {}",
         result.resolved_destination.path,
         result.resolved_destination.target,
+        result.committed_paths.join(", "),
         result.files_copied,
         result.directories_copied,
         result.bytes_copied,
-        if result.replaced { "yes" } else { "no" }
     );
 
     if result.warnings.is_empty() {

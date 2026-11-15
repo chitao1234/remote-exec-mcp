@@ -190,6 +190,8 @@ pub struct EntryEnd {}
 #[serde(rename_all = "snake_case")]
 #[schemars(rename_all = "snake_case")]
 pub enum DestinationState {
+    /// The transfer made no destination changes.
+    Unchanged,
     /// The destination did not exist.
     Created,
     /// Entries were merged into an existing destination.

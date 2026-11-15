@@ -563,6 +563,10 @@ bool decode(const Json& value, DestinationState* out, std::string* error) {
         return fail("DestinationState must be a string", error);
     }
     const std::string text = value.get<std::string>();
+    if (text == "unchanged") {
+        *out = DestinationState::Unchanged;
+        return true;
+    }
     if (text == "created") {
         *out = DestinationState::Created;
         return true;
@@ -584,6 +588,8 @@ bool decode(const Json& value, DestinationState* out, std::string* error) {
 
 Json encode(DestinationState value) {
     switch (value) {
+    case DestinationState::Unchanged:
+        return "unchanged";
     case DestinationState::Created:
         return "created";
     case DestinationState::Merged:

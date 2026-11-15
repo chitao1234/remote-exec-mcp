@@ -43,10 +43,6 @@ pub struct TargetHandle {
     pub(super) backend: TargetBackend,
     local_info: Option<CachedDaemonInfo>,
 }
-#[derive(Clone, Copy)]
-pub(crate) struct RemoteTargetHandle<'a> {
-    handle: &'a TargetHandle,
-}
 impl TargetHandle {
     pub(crate) fn backend(&self) -> TargetBackend {
         self.backend.clone()
@@ -188,19 +184,7 @@ impl TargetHandle {
         self.backend.file_edit(req).await
     }
 
-    pub(crate) fn as_remote(&self) -> Option<RemoteTargetHandle<'_>> {
-        self.backend
-            .remote_client()
-            .map(|_| RemoteTargetHandle { handle: self })
-    }
-
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         self.backend.daemon_link()
-    }
-}
-
-impl RemoteTargetHandle<'_> {
-    pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
-        self.handle.daemon_link()
     }
 }

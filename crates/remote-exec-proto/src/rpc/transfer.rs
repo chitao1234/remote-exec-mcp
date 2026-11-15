@@ -2,7 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::WarningCode;
-use crate::transfer::TransferSourceType;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TransferWarning {
@@ -37,15 +36,4 @@ impl TransferWarning {
             message: format!("Skipped symlink transfer source entry `{path}`."),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TransferImportResponse {
-    pub source_type: TransferSourceType,
-    pub bytes_copied: u64,
-    pub files_copied: u64,
-    pub directories_copied: u64,
-    pub replaced: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<TransferWarning>,
 }

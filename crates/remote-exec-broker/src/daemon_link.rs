@@ -414,51 +414,65 @@ impl DaemonLink {
     pub(crate) async fn open_transfer_export(
         &self,
         open: &ExportOpen,
+        deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, Roots), DaemonClientError> {
-        let mut stream = self.open_stream().await?;
-        write_json(&mut stream, MessageKind::ExportOpen, open)
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        let (kind, body) = read_frame(&mut stream)
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        match kind {
-            MessageKind::Roots => {
-                let roots = serde_json::from_slice(&body)
-                    .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
-                Ok((stream, roots))
+        tokio::time::timeout_at(deadline, async {
+            let mut stream = self.open_stream().await?;
+            write_json(&mut stream, MessageKind::ExportOpen, open)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let (kind, body) = read_frame(&mut stream)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            match kind {
+                MessageKind::Roots => {
+                    let roots = serde_json::from_slice(&body)
+                        .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                    Ok((stream, roots))
+                }
+                MessageKind::Error => Err(transfer_wire_error(&body)),
+                other => Err(DaemonClientError::Decode(anyhow::anyhow!(
+                    "unexpected transfer export response {}",
+                    other.name()
+                ))),
             }
-            MessageKind::Error => Err(remote_wire_error(&body)),
-            other => Err(DaemonClientError::Decode(anyhow::anyhow!(
-                "unexpected transfer export response {}",
-                other.name()
-            ))),
-        }
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("transfer export setup timed out"))
+        })?
     }
 
     pub(crate) async fn open_transfer_import(
         &self,
         open: &ImportOpen,
+        deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, TransferAccept), DaemonClientError> {
-        let mut stream = self.open_stream().await?;
-        write_json(&mut stream, MessageKind::ImportOpen, open)
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        let (kind, body) = read_frame(&mut stream)
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        match kind {
-            MessageKind::TransferAccept => {
-                let accept = serde_json::from_slice(&body)
-                    .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
-                Ok((stream, accept))
+        tokio::time::timeout_at(deadline, async {
+            let mut stream = self.open_stream().await?;
+            write_json(&mut stream, MessageKind::ImportOpen, open)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let (kind, body) = read_frame(&mut stream)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            match kind {
+                MessageKind::TransferAccept => {
+                    let accept = serde_json::from_slice(&body)
+                        .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                    Ok((stream, accept))
+                }
+                MessageKind::Error => Err(transfer_wire_error(&body)),
+                other => Err(DaemonClientError::Decode(anyhow::anyhow!(
+                    "unexpected transfer import response {}",
+                    other.name()
+                ))),
             }
-            MessageKind::Error => Err(remote_wire_error(&body)),
-            other => Err(DaemonClientError::Decode(anyhow::anyhow!(
-                "unexpected transfer import response {}",
-                other.name()
-            ))),
-        }
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("transfer import setup timed out"))
+        })?
     }
 
     pub(crate) async fn open_transcript_sink(
@@ -1124,6 +1138,15 @@ fn hex_id(bytes: &[u8; 16]) -> String {
         text.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     text
+}
+
+fn transfer_wire_error(body: &[u8]) -> DaemonClientError {
+    match serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
+        Ok(error) => DaemonClientError::Rpc {
+            error: remote_exec_proto::transfer::error_from_wire(&error),
+        },
+        Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
+    }
 }
 
 fn remote_wire_error(body: &[u8]) -> DaemonClientError {

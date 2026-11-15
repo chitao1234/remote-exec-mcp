@@ -115,7 +115,6 @@ mod tests {
     async fn list_targets_returns_empty_text_and_array_for_empty_state() {
         let state = BrokerState::new(BrokerStateInit {
             enable_transfer_compression: true,
-            transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
             exec_transcripts: None,
             local_endpoint: crate::state::LocalEndpoint::None,
             connection_rotate_after: None,
@@ -123,8 +122,6 @@ mod tests {
             prepend_tool_names: true,
             tools: crate::config::BrokerToolsConfig::default(),
             port_forward_limits: crate::port_forward::BrokerPortForwardLimits::default(),
-            host_sandbox: None,
-            host_filesystem: Default::default(),
             sessions: SessionStore::default(),
             state_lock: std::sync::Arc::new(
                 remote_exec_host::state_lock::StateLock::acquire(

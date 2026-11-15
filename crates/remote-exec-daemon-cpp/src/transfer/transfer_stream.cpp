@@ -23,6 +23,12 @@ namespace {
 
 const std::size_t EXPORT_CHUNK_BYTES = 64U * 1024U;
 
+void check_stop(const std::shared_ptr<StopSignal>& stop) {
+    if (stop && stop->stopped()) {
+        throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+    }
+}
+
 std::string basename_of(const std::string& path) {
     std::string trimmed = path;
     while (!trimmed.empty()
@@ -226,8 +232,10 @@ PreparedExport prepare_export(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
     const std::string& source_endpoint_id,
-    const remote_exec::wire::ExportOpen& open
+    const remote_exec::wire::ExportOpen& open,
+    const std::shared_ptr<StopSignal>& stop
 ) {
+    check_stop(stop);
     if (open.compression != remote_exec::wire::TransferCompression::None) {
         throw TransferFailure(
             TransferRpcCode::CompressionUnsupported,
@@ -239,6 +247,7 @@ PreparedExport prepare_export(
     }
     PreparedExport result;
     result.limits = config.transfer_limits;
+    result.stop = stop;
     result.source_endpoint_id = source_endpoint_id;
     result.symlink_mode = static_cast<TransferSymlinkMode>(open.symlink_mode);
     result.exclude = open.exclude;
@@ -246,11 +255,13 @@ PreparedExport prepare_export(
         const PathAuthority authority(paths);
         const std::shared_ptr<std::map<std::string, std::string>> auth_cache =
             std::make_shared<std::map<std::string, std::string>>();
-        result.authorizer = [authority, auth_cache](const std::string& path) {
+        result.authorizer = [authority, auth_cache, stop](const std::string& path) {
+            check_stop(stop);
             (void)authority.resolve_cached_from("", path, SANDBOX_READ, auth_cache.get());
         };
     }
     for (std::size_t i = 0U; i < open.sources.size(); ++i) {
+        check_stop(stop);
         const std::string source =
             resolve_authorized_transfer_path(paths, open.sources[i], SANDBOX_READ);
         path_utils::PathMetadata metadata;
@@ -309,6 +320,7 @@ ExportStream::ExportStream(
             "destination root plan does not match source roots"
         );
     }
+    check_stop(export_request_.stop);
 }
 
 ExportStream::~ExportStream() {
@@ -319,6 +331,7 @@ ExportStream::~ExportStream() {
 }
 
 bool ExportStream::begin_next_root(ExportStep* step) {
+    check_stop(export_request_.stop);
     if (root_index_ >= root_plan_.size()) {
         step->kind = ExportStep::Complete;
         step->complete.entries = entries_;
@@ -344,6 +357,7 @@ bool ExportStream::begin_next_root(ExportStep* step) {
 }
 
 bool ExportStream::next_entry(ExportStep* step, std::string* error) {
+    check_stop(export_request_.stop);
     if (!root_entry_emitted_) {
         const ExportRoot& root = export_request_.prepared[root_index_];
         if (export_request_.authorizer) {
@@ -353,8 +367,10 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         (void)path_utils::path_metadata_no_follow(root.path, &metadata);
         if (root.kind == remote_exec::wire::RootKind::File) {
             if (metadata.size > max_entry_bytes_) {
-                *error = "transfer entry exceeds transfer_limits.max_entry_bytes";
-                return false;
+                throw TransferFailure(
+                    TransferRpcCode::LimitExceeded,
+                    "transfer entry exceeds transfer_limits.max_entry_bytes"
+                );
             }
             step->kind = ExportStep::EntryStart;
             step->entry_start = remote_exec::wire::EntryStart();
@@ -408,6 +424,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
     }
 
     while (!dir_stack_.empty()) {
+        check_stop(export_request_.stop);
         std::shared_ptr<ExportDirectoryFrame> frame = dir_stack_.back();
         if (frame->index >= frame->children.size()) {
             dir_stack_.pop_back();
@@ -501,8 +518,10 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 path_utils::PathMetadata followed;
                 (void)path_utils::path_metadata(child_path, &followed);
                 if (followed.size > max_entry_bytes_) {
-                    *error = "transfer entry exceeds transfer_limits.max_entry_bytes";
-                    return false;
+                    throw TransferFailure(
+                        TransferRpcCode::LimitExceeded,
+                        "transfer entry exceeds transfer_limits.max_entry_bytes"
+                    );
                 }
                 step->kind = ExportStep::EntryStart;
                 step->entry_start = remote_exec::wire::EntryStart();
@@ -527,8 +546,10 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             path_utils::PathMetadata metadata;
             (void)path_utils::path_metadata_no_follow(child_path, &metadata);
             if (metadata.size > max_entry_bytes_) {
-                *error = "transfer entry exceeds transfer_limits.max_entry_bytes";
-                return false;
+                throw TransferFailure(
+                    TransferRpcCode::LimitExceeded,
+                    "transfer entry exceeds transfer_limits.max_entry_bytes"
+                );
             }
             step->kind = ExportStep::EntryStart;
             step->entry_start = remote_exec::wire::EntryStart();
@@ -552,10 +573,12 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
 }
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
+    check_stop(export_request_.stop);
     if (complete_) {
         return false;
     }
     for (;;) {
+        check_stop(export_request_.stop);
         if (!root_started_) {
             return begin_next_root(step);
         }
@@ -577,8 +600,10 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 }
                 bytes_ += static_cast<std::uint64_t>(received);
                 if (bytes_ > max_bytes_) {
-                    *error = "transfer exceeds transfer_limits.max_archive_bytes";
-                    return false;
+                    throw TransferFailure(
+                        TransferRpcCode::LimitExceeded,
+                        "transfer exceeds transfer_limits.max_archive_bytes"
+                    );
                 }
                 entry_remaining_ -= static_cast<std::uint64_t>(received);
                 step->kind = ExportStep::Data;
@@ -624,8 +649,10 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
 PreparedImport prepare_import(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
-    const remote_exec::wire::ImportOpen& open
+    const remote_exec::wire::ImportOpen& open,
+    const std::shared_ptr<StopSignal>& stop
 ) {
+    check_stop(stop);
     if (open.roots.empty()) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer has no source roots");
     }
@@ -640,11 +667,13 @@ PreparedImport prepare_import(
     plan.overwrite = static_cast<TransferOverwrite>(open.overwrite);
     plan.create_parent = open.create_parent;
     plan.limits = config.transfer_limits;
+    plan.stop = stop;
     if (paths.active_sandbox != nullptr) {
         const PathAuthority authority(paths);
         const std::shared_ptr<std::map<std::string, std::string>> auth_cache =
             std::make_shared<std::map<std::string, std::string>>();
-        plan.authorizer = [authority, auth_cache](const std::string& path) {
+        plan.authorizer = [authority, auth_cache, stop](const std::string& path) {
+            check_stop(stop);
             (void)authority.resolve_cached_from("", path, SANDBOX_WRITE, auth_cache.get());
         };
     }
@@ -726,7 +755,7 @@ PreparedImport prepare_import(
                 "destination parent `" + parent + "` does not exist"
             );
         }
-        path_utils::create_parent_directories(destination);
+        // Preparation is read-only; the first accepted entry creates parents.
     }
 
     plan.accept.destination_mode = resolved_mode;
@@ -742,23 +771,46 @@ PreparedImport prepare_import(
 ImportWriter::ImportWriter(const PreparedImport& plan)
     : plan_(plan), roots_started_(plan.root_paths.size(), false), written_(plan.root_paths.size()),
       current_root_(0U), has_current_root_(false), entry_open_(false), current_is_file_(false),
-      current_file_(nullptr), current_path_(), current_rel_(), current_size_(0U),
-      current_written_(0U), current_has_mode_(false), current_mode_(0U), entries_(0U), files_(0U),
-      directories_(0U), bytes_(0U), committed_roots_() {
+      current_is_directory_(false), current_file_(nullptr), current_path_(), current_rel_(),
+      current_size_(0U), current_written_(0U), current_has_mode_(false), current_mode_(0U),
+      entries_(0U), files_(0U), directories_(0U), bytes_(0U), committed_roots_(), modified_(false),
+      finished_(false), terminal_state_(remote_exec::wire::DestinationState::Unchanged) {
+    check_active();
 }
 
 ImportWriter::~ImportWriter() {
     close_current();
 }
 
-void ImportWriter::close_current() {
-    if (current_file_ != nullptr) {
-        std::fclose(current_file_);
-        current_file_ = nullptr;
-        if (current_has_mode_) {
-            path_utils::set_path_mode(current_path_, current_mode_);
+void ImportWriter::close_current(bool checked) {
+    if (current_file_ == nullptr) {
+        return;
+    }
+    const bool flush_failed = checked && std::fflush(current_file_) != 0;
+    const bool close_failed = std::fclose(current_file_) != 0;
+    current_file_ = nullptr;
+    if (checked && (flush_failed || close_failed)) {
+        throw TransferFailure(
+            TransferRpcCode::Internal,
+            "unable to close destination file `" + current_path_ + "`"
+        );
+    }
+    if (checked && current_has_mode_) {
+        check_active();
+        if (!path_utils::set_path_mode(current_path_, current_mode_)) {
+            throw TransferFailure(
+                TransferRpcCode::Internal,
+                "unable to set destination file mode `" + current_path_ + "`"
+            );
         }
     }
+}
+
+void ImportWriter::check_active() const {
+    if (finished_) {
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer writer already finished");
+    }
+    check_stop(plan_.stop);
 }
 
 void ImportWriter::commit_current_root() {
@@ -766,65 +818,72 @@ void ImportWriter::commit_current_root() {
         return;
     }
     has_current_root_ = false;
-    committed_roots_.push_back(plan_.roots[current_root_].name);
+    committed_roots_.push_back(plan_.root_paths[current_root_]);
 }
 
 void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name) {
+    check_active();
+    if (entry_open_ || current_file_ != nullptr) {
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root changed during an entry");
+    }
     if (root_index >= plan_.root_paths.size()) {
-        throw TransferFailure(
-            TransferRpcCode::TransferFailed,
-            "transfer referenced an unknown root"
-        );
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer referenced an unknown root");
     }
     if (roots_started_[root_index]) {
-        throw TransferFailure(TransferRpcCode::TransferFailed, "transfer root started twice");
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root started twice");
     }
     if (root_index >= plan_.accept.root_plan.size() || plan_.accept.root_plan[root_index] != name) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
+            TransferRpcCode::BadRequest,
             "transfer root name does not match the plan"
         );
     }
-    commit_current_root();
+    if (plan_.overwrite != TransferOverwrite::Replace) {
+        commit_current_root();
+    }
     roots_started_[root_index] = true;
     current_root_ = root_index;
     has_current_root_ = true;
 }
 
 void ImportWriter::ensure_parent(const std::string& path) {
+    check_active();
     const std::string parent = parent_of(path);
     if (parent.empty() || path_exists_no_follow(parent)) {
         return;
     }
+    check_active();
+    modified_ = true;
     path_utils::create_parent_directories(path);
 }
 
 void ImportWriter::remove_existing(const std::string& path) {
+    check_active();
+    modified_ = true;
     transfer_filesystem::replace_existing_path(path, plan_.authorizer);
 }
 
 void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
+    check_active();
     if (entry_open_ || current_file_ != nullptr) {
-        throw TransferFailure(TransferRpcCode::TransferFailed, "transfer entry already open");
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry already open");
     }
     const std::size_t index = entry.root_index;
-    if (index >= plan_.root_paths.size() || !roots_started_[index]) {
+    if (index >= plan_.root_paths.size() || !roots_started_[index] || !has_current_root_
+        || index != current_root_) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
-            "transfer entry referenced an unknown root"
+            TransferRpcCode::BadRequest,
+            "transfer entry referenced an inactive root"
         );
     }
     if (entry.size > plan_.limits.max_entry_bytes) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
+            TransferRpcCode::LimitExceeded,
             "transfer entry exceeds transfer_limits.max_entry_bytes"
         );
     }
     if (transfer_filesystem::is_absolute_path(entry.rel_path)) {
-        throw TransferFailure(
-            TransferRpcCode::TransferFailed,
-            "transfer entry path must be relative"
-        );
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry path must be relative");
     }
     const std::string rel = path_key(entry.rel_path);
     std::set<std::string>& written = written_[index];
@@ -834,7 +893,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             "duplicate transfer entry `" + entry.rel_path + "`"
         );
     }
-    written.insert(rel);
     const std::string path = rel.empty()
                                  ? plan_.root_paths[index]
                                  : transfer_filesystem::join_path(plan_.root_paths[index], rel);
@@ -842,17 +900,16 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         plan_.authorizer(path);
     }
     ensure_parent(path);
-
     current_path_ = path;
     current_rel_ = rel;
     current_size_ = entry.size;
     current_written_ = 0U;
     current_is_file_ = false;
+    current_is_directory_ = false;
     current_has_mode_ = entry.mode.has;
     current_mode_ = entry.mode.has ? entry.mode.value : 0U;
 
     if (entry.kind == remote_exec::wire::EntryKind::Directory) {
-        ++directories_;
         if (path_exists_no_follow(path) && !is_directory_no_follow(path)) {
             if (plan_.overwrite != TransferOverwrite::Replace) {
                 throw TransferFailure(
@@ -862,12 +919,23 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             }
             remove_existing(path);
         }
+        check_active();
+        if (!path_exists_no_follow(path)) {
+            modified_ = true;
+        }
         transfer_filesystem::make_directory_if_missing(path);
+        current_is_directory_ = true;
         if (current_has_mode_) {
-            path_utils::set_path_mode(path, current_mode_);
+            check_active();
+            modified_ = true;
+            if (!path_utils::set_path_mode(path, current_mode_)) {
+                throw TransferFailure(
+                    TransferRpcCode::Internal,
+                    "unable to set destination directory mode `" + path + "`"
+                );
+            }
         }
     } else if (entry.kind == remote_exec::wire::EntryKind::File) {
-        ++files_;
         if (path_exists_no_follow(path)) {
             if (is_directory_no_follow(path)) {
                 if (plan_.overwrite != TransferOverwrite::Replace) {
@@ -884,6 +952,8 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
                 );
             }
         }
+        check_active();
+        modified_ = true;
         current_file_ = path_utils::open_file(path, "wb");
         if (current_file_ == nullptr) {
             throw TransferFailure(
@@ -894,10 +964,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         current_is_file_ = true;
     } else {
         if (!entry.symlink_target.has) {
-            throw TransferFailure(
-                TransferRpcCode::TransferFailed,
-                "symlink entry is missing a target"
-            );
+            throw TransferFailure(TransferRpcCode::BadRequest, "symlink entry is missing a target");
         }
         if (path_exists_no_follow(path)) {
             if (plan_.overwrite == TransferOverwrite::Fail) {
@@ -908,149 +975,177 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             }
             remove_existing(path);
         }
+        check_active();
+        modified_ = true;
         if (!path_utils::create_symlink(entry.symlink_target.value, path)) {
             throw TransferFailure(
                 TransferRpcCode::DestinationUnsupported,
                 "destination symlink `" + path + "` is not supported on this host"
             );
         }
-        ++files_;
     }
-    ++entries_;
+    written.insert(rel);
     entry_open_ = true;
 }
 
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
+    check_active();
     if (!entry_open_ || !current_is_file_ || current_file_ == nullptr) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
+            TransferRpcCode::BadRequest,
             "transfer data arrived without a file entry"
         );
     }
-    if (current_written_ + static_cast<std::uint64_t>(bytes.size()) > current_size_) {
+    if (bytes.size() > current_size_ - current_written_) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
+            TransferRpcCode::BadRequest,
             "transfer entry received more bytes than declared"
         );
     }
-    if (bytes_ + static_cast<std::uint64_t>(bytes.size()) > plan_.limits.max_archive_bytes) {
+    if (bytes_ > plan_.limits.max_archive_bytes
+        || bytes.size() > plan_.limits.max_archive_bytes - bytes_) {
         throw TransferFailure(
-            TransferRpcCode::TransferFailed,
+            TransferRpcCode::LimitExceeded,
             "transfer exceeds transfer_limits.max_archive_bytes"
         );
     }
-    if (!bytes.empty()
-        && !stdio_retry::fwrite_all(
-            current_file_,
-            reinterpret_cast<const char*>(&bytes[0]),
-            bytes.size()
-        )) {
-        throw TransferFailure(
-            TransferRpcCode::Internal,
-            "unable to write destination file `" + current_path_ + "`"
-        );
+    std::size_t offset = 0U;
+    while (offset < bytes.size()) {
+        check_active();
+        errno = 0;
+        const std::size_t accepted =
+            std::fwrite(&bytes[offset], 1U, bytes.size() - offset, current_file_);
+        current_written_ += static_cast<std::uint64_t>(accepted);
+        bytes_ += static_cast<std::uint64_t>(accepted);
+        offset += accepted;
+        if (std::ferror(current_file_)) {
+#ifndef _WIN32
+            if (errno == EINTR) {
+                std::clearerr(current_file_);
+                continue;
+            }
+#endif
+        }
+        if (accepted == 0U || std::ferror(current_file_)) {
+            throw TransferFailure(
+                TransferRpcCode::Internal,
+                "unable to write destination file `" + current_path_ + "`"
+            );
+        }
     }
-    current_written_ += static_cast<std::uint64_t>(bytes.size());
-    bytes_ += static_cast<std::uint64_t>(bytes.size());
 }
 
 void ImportWriter::end_entry() {
+    check_active();
     if (!entry_open_) {
-        throw TransferFailure(
-            TransferRpcCode::TransferFailed,
-            "transfer entry ended without starting"
-        );
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry ended without starting");
     }
     if (current_is_file_) {
         if (current_written_ != current_size_) {
             throw TransferFailure(
-                TransferRpcCode::TransferFailed,
+                TransferRpcCode::BadRequest,
                 "transfer entry ended before all declared bytes arrived"
             );
         }
-        close_current();
+        close_current(true);
+    }
+    ++entries_;
+    if (current_is_directory_) {
+        ++directories_;
+    } else {
+        ++files_;
     }
     entry_open_ = false;
     current_is_file_ = false;
+    current_is_directory_ = false;
 }
 
 void ImportWriter::remove_unwritten(const std::string& root, const std::set<std::string>& written) {
+    check_active();
     if (!is_directory_no_follow(root)) {
         return;
     }
-    std::vector<std::string> stack;
-    stack.push_back(root);
+    std::vector<std::string> stack(1U, root);
     while (!stack.empty()) {
+        check_active();
         const std::string directory = stack.back();
         stack.pop_back();
         const std::vector<transfer_filesystem::DirectoryEntry> children =
             transfer_filesystem::list_directory_entries(directory);
         for (std::size_t i = 0U; i < children.size(); ++i) {
+            check_active();
             const std::string child = transfer_filesystem::join_path(directory, children[i].name);
             std::string rel = child.substr(root.size());
             while (!rel.empty() && (rel[0] == '/' || rel[0] == '\\')) {
                 rel.erase(0U, 1U);
             }
             for (std::size_t c = 0U; c < rel.size(); ++c) {
-                if (rel[c] == '\\') {
+                if (rel[c] == '\\')
                     rel[c] = '/';
-                }
             }
             if (written.find(rel) == written.end()) {
                 remove_existing(child);
-                continue;
-            }
-            if (is_directory_no_follow(child)) {
+            } else if (is_directory_no_follow(child)) {
                 stack.push_back(child);
             }
         }
     }
 }
 
-remote_exec::wire::TransferComplete ImportWriter::finish() {
-    if (entry_open_ || current_file_ != nullptr) {
-        throw TransferFailure(
-            TransferRpcCode::TransferFailed,
-            "transfer ended during an open entry"
-        );
-    }
-    commit_current_root();
-    if (plan_.overwrite == TransferOverwrite::Replace) {
-        for (std::size_t i = 0U; i < plan_.root_paths.size(); ++i) {
-            if (!roots_started_[i]) {
-                continue;
-            }
-            remove_unwritten(plan_.root_paths[i], written_[i]);
-        }
-    }
+remote_exec::wire::TransferComplete ImportWriter::summary(
+    remote_exec::wire::DestinationState state
+) const {
     remote_exec::wire::TransferComplete complete;
     complete.entries = entries_;
     complete.files = files_;
-    complete.directories = directories_ + (plan_.root_paths.size() > 1U ? 1U : 0U);
+    complete.directories = directories_;
     complete.bytes = bytes_;
-    if (!plan_.destination_existed) {
-        complete.destination_state = remote_exec::wire::DestinationState::Created;
-    } else if (plan_.overwrite == TransferOverwrite::Replace) {
-        complete.destination_state = remote_exec::wire::DestinationState::Replaced;
-    } else {
-        complete.destination_state = remote_exec::wire::DestinationState::Merged;
-    }
+    complete.destination_state = state;
     complete.committed_roots = committed_roots_;
     return complete;
 }
 
+remote_exec::wire::TransferComplete ImportWriter::finish() {
+    check_active();
+    if (entry_open_ || current_file_ != nullptr) {
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer ended during an open entry");
+    }
+    if (std::find(roots_started_.begin(), roots_started_.end(), false) != roots_started_.end()) {
+        throw TransferFailure(
+            TransferRpcCode::BadRequest,
+            "transfer ended before every source root arrived"
+        );
+    }
+    if (plan_.overwrite == TransferOverwrite::Replace) {
+        for (std::size_t i = 0U; i < plan_.root_paths.size(); ++i) {
+            check_active();
+            remove_unwritten(plan_.root_paths[i], written_[i]);
+            committed_roots_.push_back(plan_.root_paths[i]);
+        }
+        has_current_root_ = false;
+    } else {
+        commit_current_root();
+    }
+    check_active();
+    terminal_state_ = !plan_.destination_existed ? remote_exec::wire::DestinationState::Created
+                      : plan_.overwrite == TransferOverwrite::Replace
+                          ? remote_exec::wire::DestinationState::Replaced
+                          : remote_exec::wire::DestinationState::Merged;
+    finished_ = true;
+    return summary(terminal_state_);
+}
+
 remote_exec::wire::TransferComplete ImportWriter::abort() {
-    close_current();
-    entry_open_ = false;
-    current_is_file_ = false;
-    remote_exec::wire::TransferComplete complete;
-    complete.entries = entries_;
-    complete.files = files_;
-    complete.directories = directories_ + (plan_.root_paths.size() > 1U ? 1U : 0U);
-    complete.bytes = bytes_;
-    complete.destination_state = remote_exec::wire::DestinationState::Partial;
-    complete.committed_roots = committed_roots_;
-    return complete;
+    if (!finished_) {
+        close_current();
+        entry_open_ = false;
+        current_is_file_ = false;
+        current_is_directory_ = false;
+        terminal_state_ = modified_ ? remote_exec::wire::DestinationState::Partial
+                                    : remote_exec::wire::DestinationState::Unchanged;
+        finished_ = true;
+    }
+    return summary(terminal_state_);
 }
 
 } // namespace transfer_stream

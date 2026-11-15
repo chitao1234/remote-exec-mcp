@@ -38,10 +38,12 @@
 #include "platform/platform.h"
 #include "platform/socket.h"
 #include "rpc/mux_rpc.h"
+#include "rpc/rpc_failures.h"
 #include "runtime/app_state.h"
 #include "runtime/route_context.h"
 #include "test_commands.h"
 #include "test_filesystem.h"
+#include "transfer/transfer_stream.h"
 
 #ifndef _WIN32
 
@@ -994,6 +996,85 @@ void test_transcript_rotation_releases_quota_over_mux() {
     test_fs::remove_all(root);
 }
 
+void test_transfer_writer_terminal_ownership() {
+    const auto root = test_fs::unique_test_root("cpp-transfer-owner");
+    test_fs::create_directories(root);
+    const auto stop = std::make_shared<transfer_stream::StopSignal>();
+    const auto plan_for = [&](const std::string& destination) {
+        transfer_stream::PreparedImport plan;
+        plan.overwrite = TransferOverwrite::Replace;
+        plan.destination_existed = true;
+        plan.root_paths.push_back(destination);
+        remote_exec::wire::Root source;
+        source.name = "root";
+        source.kind = remote_exec::wire::RootKind::Directory;
+        plan.roots.push_back(source);
+        plan.accept.root_plan.push_back("root");
+        plan.limits = default_transfer_limit_config();
+        plan.stop = stop;
+        return plan;
+    };
+    const auto destination = root / "destination";
+    test_fs::create_directories(destination);
+    test_fs::write_file_bytes(destination / "stale-a", "keep");
+    test_fs::write_file_bytes(destination / "stale-b", "keep");
+    auto plan = plan_for(destination.string());
+    plan.authorizer = [stop](const std::string& path) {
+        if (path.find("stale-") != std::string::npos)
+            stop->cancel();
+    };
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, "root");
+    remote_exec::wire::EntryStart entry;
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.rel_path = "new";
+    entry.size = 3U;
+    writer.begin_entry(entry);
+    writer.data(string_bytes("abc"));
+    writer.end_entry();
+    bool cancelled = false;
+    try {
+        (void)writer.finish();
+    } catch (const TransferFailure&) {
+        cancelled = true;
+    }
+    TEST_ASSERT(cancelled);
+    const auto partial = writer.abort();
+    TEST_ASSERT(partial.destination_state == remote_exec::wire::DestinationState::Partial);
+    TEST_ASSERT(partial.files == 1U && partial.bytes == 3U);
+    TEST_ASSERT(partial.committed_roots.empty());
+    TEST_ASSERT(
+        test_fs::exists(destination / "stale-a") || test_fs::exists(destination / "stale-b")
+    );
+    TEST_ASSERT(read_text_file(destination / "new") == "abc");
+    TEST_ASSERT(
+        remote_exec::wire::encode(writer.abort()).dump()
+        == remote_exec::wire::encode(partial).dump()
+    );
+
+    // A delayed buffered-write error is a failed entry, with its accepted
+    // bytes retained in the one terminal snapshot.
+    stop->requested.store(false);
+    auto full_plan = plan_for("/dev/full");
+    full_plan.overwrite = TransferOverwrite::Merge;
+    transfer_stream::ImportWriter full(full_plan);
+    full.begin_root(0U, "root");
+    entry.rel_path.clear();
+    full.begin_entry(entry);
+    full.data(string_bytes("abc"));
+    bool close_failed = false;
+    try {
+        full.end_entry();
+    } catch (const TransferFailure& failure) {
+        close_failed = failure.code == TransferRpcCode::Internal;
+    }
+    TEST_ASSERT(close_failed);
+    const auto failed = full.abort();
+    TEST_ASSERT(failed.files == 0U && failed.bytes == 3U);
+    TEST_ASSERT(failed.committed_roots.empty());
+    test_fs::remove_all(root);
+}
+
 void test_transfer_roundtrip_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-transfer");
     test_fs::create_directories(root);
@@ -1025,7 +1106,7 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(loop.valid());
     std::vector<EventLoop*> loops;
     loops.push_back(&loop);
-    BlockingPool pool(4U, 64U);
+    BlockingPool pool(1U, 64U);
     MuxService service(
         config,
         metadata,
@@ -1170,6 +1251,273 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(import_complete);
     TEST_ASSERT(read_text_file(destination / "source" / "a.txt") == "hello");
     TEST_ASSERT(read_text_file(destination / "source" / "sub" / "b.txt") == "world");
+
+    const auto open_import = [&](const remote_exec::wire::ImportOpen& request,
+                                 remote_exec::wire::TransferAccept* accepted) {
+        std::uint32_t id = 0U;
+        TEST_ASSERT(client.open_stream(&id));
+        send_json(
+            client,
+            client_fd,
+            id,
+            MessageKind::ImportOpen,
+            remote_exec::wire::encode(request).dump()
+        );
+        std::vector<std::uint8_t> received;
+        MessageKind received_kind = MessageKind::Error;
+        std::vector<std::uint8_t> received_body;
+        TEST_ASSERT(
+            read_buffered(client, client_fd, id, &received, &received_kind, &received_body)
+        );
+        TEST_ASSERT(received_kind == MessageKind::TransferAccept);
+        std::string error;
+        TEST_ASSERT(
+            remote_exec::wire::decode(Json::parse(bytes_string(received_body)), accepted, &error)
+        );
+        return id;
+    };
+    const auto expect_error = [&](std::uint32_t id, const std::string& code) {
+        std::vector<std::uint8_t> received;
+        MessageKind received_kind = MessageKind::TransferComplete;
+        std::vector<std::uint8_t> received_body;
+        TEST_ASSERT(
+            read_buffered(client, client_fd, id, &received, &received_kind, &received_body)
+        );
+        TEST_ASSERT(received_kind == MessageKind::Error);
+        const Json error = Json::parse(bytes_string(received_body));
+        TEST_ASSERT(error["code"] == code);
+        TEST_ASSERT(error["details"].contains("partial"));
+        TEST_ASSERT(error["details"]["partial"]["files"] == error["details"]["files_copied"]);
+        return error;
+    };
+    const auto root_start = [&](std::uint32_t id, std::uint32_t index, const std::string& name) {
+        remote_exec::wire::RootStart frame;
+        frame.root_index = index;
+        frame.name = name;
+        send_json(
+            client,
+            client_fd,
+            id,
+            MessageKind::RootStart,
+            remote_exec::wire::encode(frame).dump()
+        );
+    };
+    const auto drain_pool = [&]() {
+        const auto done = std::make_shared<std::promise<void>>();
+        auto ready = done->get_future();
+        TEST_ASSERT(pool.post([done]() { done->set_value(); }));
+        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        on_loop(loop, []() {});
+    };
+    remote_exec::wire::ImportOpen request = import_open;
+    request.destination = (root / "invalid-import").string();
+    request.mode = remote_exec::wire::TransferMode::Exact;
+    request.overwrite = remote_exec::wire::TransferOverwrite::Replace;
+    remote_exec::wire::TransferAccept accepted;
+
+    // Complete is a business result, not permission to omit planned roots.
+    std::uint32_t id = open_import(request, &accepted);
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::TransferComplete,
+        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+    );
+    TEST_ASSERT(
+        expect_error(id, "bad_request")["details"]["partial"]["destination_state"] == "unchanged"
+    );
+    TEST_ASSERT(!test_fs::exists(root / "invalid-import"));
+
+    id = open_import(request, &accepted);
+    send_json(client, client_fd, id, MessageKind::TransferComplete, "null");
+    (void)expect_error(id, "bad_request");
+    id = open_import(request, &accepted);
+    send_json(client, client_fd, id, MessageKind::Roots, "{}");
+    (void)expect_error(id, "bad_request");
+    id = open_import(request, &accepted);
+    root_start(id, 0U, "wrong-root-name");
+    (void)expect_error(id, "bad_request");
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    root_start(id, 0U, accepted.root_plan[0]);
+    (void)expect_error(id, "bad_request");
+
+    request.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    remote_exec::wire::Root second_root = request.roots[0];
+    second_root.name = "second-root";
+    request.roots.push_back(second_root);
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::TransferComplete,
+        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+    );
+    (void)expect_error(id, "bad_request");
+    request.roots.pop_back();
+    request.mode = remote_exec::wire::TransferMode::Exact;
+
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.size = 5U;
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    send_json(client, client_fd, id, MessageKind::EntryEnd, "null");
+    TEST_ASSERT(expect_error(id, "bad_request")["details"]["partial"]["files"] == 0U);
+
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    entry.size = config.transfer_limits.max_entry_bytes + 1U;
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    const Json limited = expect_error(id, "transfer_limit_exceeded");
+    TEST_ASSERT(limited["kind"] == "resource_exhausted");
+    TEST_ASSERT(limited["details"]["partial"]["files"] == 0U);
+    entry.size = 5U;
+
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    TEST_ASSERT(client.finish_stream(id));
+    pump(client, client_fd);
+    TEST_ASSERT(expect_error(id, "bad_request")["details"]["partial"]["files"] == 0U);
+
+    // Preserve an upstream error and unknown details while attaching the final
+    // destination snapshot; an unfinished file must not count as copied.
+    request.destination = (root / "partial-import").string();
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    const auto data = remote_exec::mux::encode_envelope(MessageKind::RawData, string_bytes("abc"));
+    TEST_ASSERT(client.write_stream(id, data.data(), data.size()));
+    remote_exec::wire::Error upstream;
+    upstream.kind = "unavailable";
+    upstream.code = "source_test_failure";
+    upstream.message = "original source failure";
+    upstream.retryable = true;
+    upstream.details = Json::object();
+    upstream.details["original"] = "preserved";
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::Error,
+        remote_exec::wire::encode(upstream).dump()
+    );
+    const Json error = expect_error(id, upstream.code);
+    TEST_ASSERT(error["kind"] == upstream.kind && error["message"] == upstream.message);
+    TEST_ASSERT(error["retryable"] == true);
+    TEST_ASSERT(error["details"]["original"] == "preserved");
+    TEST_ASSERT(error["details"]["partial"]["bytes"] == 3U);
+    TEST_ASSERT(error["details"]["partial"]["files"] == 0U);
+    TEST_ASSERT(read_text_file(root / "partial-import") == "abc");
+
+    request.destination = (destination / "source" / "a.txt").string();
+    request.overwrite = remote_exec::wire::TransferOverwrite::Fail;
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    send_json(
+        client,
+        client_fd,
+        id,
+        MessageKind::EntryStart,
+        remote_exec::wire::encode(entry).dump()
+    );
+    const Json collision = expect_error(id, "transfer_destination_exists");
+    TEST_ASSERT(collision["kind"] == "conflict");
+    TEST_ASSERT(collision["details"]["partial"]["destination_state"] == "unchanged");
+    TEST_ASSERT(collision["details"]["files_copied"] == 0U);
+    TEST_ASSERT(read_text_file(destination / "source" / "a.txt") == "hello");
+
+    // A queued ImportOpen remains read-only after reset, even though the pool
+    // subsequently executes its accepted task.
+    request.destination = (root / "queued-parent" / "out").string();
+    request.overwrite = remote_exec::wire::TransferOverwrite::Replace;
+    {
+        PoolGate gate(pool, 1U);
+        TEST_ASSERT(client.open_stream(&id));
+        send_json(
+            client,
+            client_fd,
+            id,
+            MessageKind::ImportOpen,
+            remote_exec::wire::encode(request).dump()
+        );
+        native_ping(client, client_fd, 701U);
+        TEST_ASSERT(client.reset_stream(id));
+        pump(client, client_fd);
+        native_ping(client, client_fd, 702U);
+        gate.release();
+        drain_pool();
+    }
+    TEST_ASSERT(!test_fs::exists(root / "queued-parent"));
+
+    // RST while a complete batch (including Finish/prune) is queued must stop
+    // the worker, not merely suppress its eventual response.
+    request.destination = (root / "cancelled-batch").string();
+    test_fs::create_directories(root / "cancelled-batch");
+    test_fs::write_file_bytes(root / "cancelled-batch" / "stale.txt", "keep");
+    id = open_import(request, &accepted);
+    {
+        PoolGate gate(pool, 1U);
+        remote_exec::wire::RootStart begin;
+        begin.name = accepted.root_plan[0];
+        std::vector<std::uint8_t> batch =
+            request_frame(MessageKind::RootStart, remote_exec::wire::encode(begin).dump());
+        entry.rel_path = "late.txt";
+        entry.size = 0U;
+        const auto start =
+            request_frame(MessageKind::EntryStart, remote_exec::wire::encode(entry).dump());
+        batch.insert(batch.end(), start.begin(), start.end());
+        const auto end = request_frame(
+            MessageKind::EntryEnd,
+            remote_exec::wire::encode(remote_exec::wire::EntryEnd()).dump()
+        );
+        batch.insert(batch.end(), end.begin(), end.end());
+        const auto finish = request_frame(
+            MessageKind::TransferComplete,
+            remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+        );
+        batch.insert(batch.end(), finish.begin(), finish.end());
+        TEST_ASSERT(client.write_stream(id, batch.data(), batch.size()));
+        pump(client, client_fd);
+        native_ping(client, client_fd, 703U);
+        TEST_ASSERT(client.reset_stream(id));
+        pump(client, client_fd);
+        native_ping(client, client_fd, 704U);
+        gate.release();
+        drain_pool();
+    }
+    TEST_ASSERT(!test_fs::exists(root / "cancelled-batch" / "late.txt"));
+    TEST_ASSERT(read_text_file(root / "cancelled-batch" / "stale.txt") == "keep");
 
     loop.post([&service, &loop]() {
         service.close_all();
@@ -2737,6 +3085,7 @@ int main(int argc, char** argv) {
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
     test_transcript_rotation_releases_quota_over_mux();
+    test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
     test_exec_global_cap_reports_daemon_details();

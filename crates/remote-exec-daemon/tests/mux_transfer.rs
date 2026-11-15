@@ -281,10 +281,15 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         .unwrap();
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
     import.shutdown().await.unwrap();
-    assert!(
-        read_frame(&mut import).await.is_err(),
-        "an incomplete payload must not produce TransferComplete"
+    let (kind, body) = read_frame(&mut import).await.unwrap();
+    assert_eq!(
+        kind,
+        MessageKind::Error,
+        "a truncated payload cannot complete"
     );
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "bad_request");
+    assert_eq!(error.details["partial"]["bytes"], 0);
     assert_eq!(
         std::fs::read(destination.join("stale.txt")).unwrap(),
         b"keep until complete"
@@ -296,4 +301,166 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         );
     }
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}
+
+async fn open_single_root_import(
+    mux: &support::mux_client::TestMux,
+    destination: &Path,
+) -> remote_exec_mux::MuxStream {
+    use remote_exec_proto::wire_contract::{Root, RootKind};
+    let mut stream = mux.client.open_stream().await.unwrap();
+    write_json(
+        &mut stream,
+        MessageKind::ImportOpen,
+        &ImportOpen {
+            transfer_id: "terminal-test".into(),
+            destination: destination.display().to_string(),
+            mode: TransferMode::Exact,
+            overwrite: TransferOverwrite::Replace,
+            create_parent: false,
+            roots: vec![Root {
+                name: "root".into(),
+                kind: RootKind::File,
+            }],
+            source_endpoint_id: "another-endpoint".into(),
+            compression: TransferCompression::None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut stream).await.unwrap().0,
+        MessageKind::TransferAccept
+    );
+    stream
+}
+
+#[tokio::test]
+async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-invalid-transfer").await;
+    let complete = serde_json::json!({
+        "entries": 0, "files": 0, "directories": 0, "bytes": 0,
+        "destination_state": "merged", "committed_roots": [], "warnings": [],
+    });
+    for (index, (kind, body)) in [
+        (
+            MessageKind::TransferComplete,
+            serde_json::to_vec(&complete).unwrap(),
+        ),
+        (MessageKind::TransferComplete, b"{}".to_vec()),
+        (MessageKind::EntryEnd, b"{}".to_vec()),
+        (MessageKind::EntryEnd, b"invalid-json".to_vec()),
+        (MessageKind::Roots, b"{}".to_vec()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let destination = fixture.workdir.join(format!("invalid-{index}"));
+        let mut stream = open_single_root_import(&mux, &destination).await;
+        write_frame(&mut stream, kind, &body).await.unwrap();
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::Error);
+        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.code, "bad_request");
+        assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+        assert!(!destination.exists());
+        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    }
+}
+
+#[tokio::test]
+async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
+    use remote_exec_proto::error::Error;
+    use remote_exec_proto::rpc::RpcErrorCode;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-source-error").await;
+    let destination = fixture.workdir.join("source-error");
+    let mut unknown = Error::unknown("upstream_unavailable", "source timed out");
+    unknown.kind = remote_exec_proto::generated::contract::ErrorKind::Unavailable;
+    for mut cause in [
+        Error::new(RpcErrorCode::RequestTimeout, "source timed out"),
+        unknown,
+    ] {
+        let mut stream = open_single_root_import(&mux, &destination).await;
+        cause.details = serde_json::json!({"origin": "source", "retry_context": 7});
+        remote_exec_mux::write_error(&mut stream, &cause)
+            .await
+            .unwrap();
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::Error);
+        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.code, cause.code.as_str());
+        assert_eq!(error.kind, cause.kind.as_str());
+        assert_eq!(error.message, cause.message);
+        assert_eq!(error.retryable, cause.retryable);
+        assert_eq!(error.details["origin"], "source");
+        assert_eq!(error.details["retry_context"], 7);
+        assert_eq!(error.details["partial"]["bytes"], 0);
+        assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+        assert!(!destination.exists());
+    }
+}
+
+#[tokio::test]
+async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-export-sequence").await;
+    let source = fixture.workdir.join("source");
+    std::fs::write(&source, vec![b'x'; 128 * 1024]).unwrap();
+    for duplicate in [true, false] {
+        let mut export = mux.client.open_stream().await.unwrap();
+        write_json(
+            &mut export,
+            MessageKind::ExportOpen,
+            &ExportOpen {
+                transfer_id: "accept-sequence".into(),
+                sources: vec![source.display().to_string()],
+                symlink_mode: TransferSymlinkMode::Preserve,
+                exclude: Vec::new(),
+                compression: TransferCompression::None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_frame(&mut export).await.unwrap().0, MessageKind::Roots);
+        let accept = TransferAccept {
+            destination_mode: TransferMode::Exact,
+            resolved_destination: "unused".into(),
+            root_plan: vec!["output".into()],
+            compression: TransferCompression::None,
+        };
+        let frame = remote_exec_proto::envelope::encode_frame(
+            MessageKind::TransferAccept,
+            &serde_json::to_vec(&accept).unwrap(),
+        )
+        .unwrap();
+        let frames = if duplicate {
+            [frame.clone(), frame].concat()
+        } else {
+            frame
+        };
+        export.write_all(&frames).await.unwrap();
+        if !duplicate {
+            export.shutdown().await.unwrap();
+        }
+        loop {
+            let (kind, body) = read_frame(&mut export).await.unwrap();
+            match kind {
+                MessageKind::Error => {
+                    assert!(duplicate);
+                    let error: remote_exec_proto::wire_contract::Error =
+                        serde_json::from_slice(&body).unwrap();
+                    assert_eq!(error.code, "bad_request");
+                    break;
+                }
+                MessageKind::TransferComplete => {
+                    assert!(!duplicate, "a duplicate Accept cannot succeed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
 }

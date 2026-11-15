@@ -289,7 +289,6 @@ mod tool_router_contract_tests {
     fn default_server_hides_hidden_file_tools() {
         let state = crate::BrokerState::new(crate::state::BrokerStateInit {
             enable_transfer_compression: true,
-            transfer_limits: Default::default(),
             exec_transcripts: None,
             local_endpoint: crate::state::LocalEndpoint::None,
             connection_rotate_after: None,
@@ -297,8 +296,6 @@ mod tool_router_contract_tests {
             prepend_tool_names: true,
             tools: Default::default(),
             port_forward_limits: Default::default(),
-            host_sandbox: None,
-            host_filesystem: Default::default(),
             sessions: Default::default(),
             state_lock: std::sync::Arc::new(
                 remote_exec_host::state_lock::StateLock::acquire(

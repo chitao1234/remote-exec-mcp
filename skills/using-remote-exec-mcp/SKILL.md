@@ -232,9 +232,14 @@ unsupported format when necessary.
   multiple sources, preserve unrelated top-level entries.
 - Match `exclude` patterns relative to each source root with `/` separators.
 - Choose `symlink_mode` from `preserve`, `follow`, or `skip`.
+- Read `resolved_destination` and `resolved_destination_mode` for actual
+  placement, and `destination_state` for created, merged, or replaced results.
+  `committed_paths` lists destination roots that completed successfully.
 - Treat transfer failure as potentially partial and inspect the destination
-  before retrying. Error details may include `destination_state` and
-  `committed_paths` when part of the destination was already written.
+  before retrying. `error.details.partial`, when present, is the confirmed
+  destination snapshot; copied bytes can include part of an unfinished file.
+  `destination_outcome: "unconfirmed"` means the destination result was not
+  received, so do not assume it was unchanged.
 
 Prefer this tool over shell redirection, `scp`, or temporary archives for
 cross-endpoint copies.

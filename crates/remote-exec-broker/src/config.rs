@@ -403,6 +403,7 @@ pub enum LocalConfig {
     Embedded(Box<LocalTargetConfig>),
 }
 
+#[cfg(test)]
 impl LocalConfig {
     pub(crate) fn embedded(&self) -> Option<&LocalTargetConfig> {
         match self {

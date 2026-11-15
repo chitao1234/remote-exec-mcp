@@ -7,12 +7,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferAccept,
     TransferComplete, TransferMode,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::TransferError,
@@ -29,7 +32,6 @@ const WRITER_COMMAND_DEPTH: usize = 4;
 
 pub struct ImportPlan {
     accept: TransferAccept,
-    roots: Vec<Root>,
     root_paths: Vec<PathBuf>,
     overwrite: TransferOverwrite,
     create_parent: bool,
@@ -37,103 +39,201 @@ pub struct ImportPlan {
     compression: TransferCompression,
     limits: TransferLimits,
     sandbox: Option<crate::sandbox::CompiledFilesystemSandbox>,
+    changed: bool,
 }
 
-pub enum WriterCommand {
-    BeginRoot {
-        root_index: u32,
-        name: String,
-        ack: oneshot::Sender<Result<(), TransferError>>,
-    },
-    BeginEntry {
-        entry: EntryStart,
-        ack: oneshot::Sender<Result<(), TransferError>>,
-    },
-    Data {
-        bytes: Vec<u8>,
-        ack: oneshot::Sender<Result<(), TransferError>>,
-    },
-    EndEntry {
-        ack: oneshot::Sender<Result<(), TransferError>>,
-    },
-    Finish {
-        ack: oneshot::Sender<Result<TransferComplete, TransferError>>,
-    },
-    Abort {
-        ack: oneshot::Sender<Result<TransferComplete, TransferError>>,
-    },
+enum WriterOperation {
+    BeginRoot(u32, String),
+    BeginEntry(EntryStart),
+    Data(Vec<u8>),
+    EndEntry,
+    Finish,
+    Stop(DomainError),
+    Wake,
 }
 
+struct WriterCommand {
+    operation: WriterOperation,
+    ack: oneshot::Sender<Result<(), DomainError>>,
+}
+
+type ImportOutcome = Result<TransferComplete, DomainError>;
+
+/// Dropping the caller requests stopping; the supervised blocking worker owns
+/// closing files and publishing its immutable outcome after it actually exits.
 pub struct ImportWriter {
     command_tx: mpsc::Sender<WriterCommand>,
+    stop: CancellationToken,
+    outcome: watch::Receiver<Option<ImportOutcome>>,
+}
+
+impl Drop for ImportWriter {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl ImportWriter {
-    pub async fn begin_root(&self, root_index: u32, name: String) -> Result<(), TransferError> {
-        let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::BeginRoot {
-            root_index,
-            name,
+    pub async fn begin_root(&self, index: u32, name: String) -> Result<(), DomainError> {
+        self.command(WriterOperation::BeginRoot(index, name)).await
+    }
+    pub async fn begin_entry(&self, entry: EntryStart) -> Result<(), DomainError> {
+        self.command(WriterOperation::BeginEntry(entry)).await
+    }
+    pub async fn write_data(&self, bytes: Vec<u8>) -> Result<(), DomainError> {
+        self.command(WriterOperation::Data(bytes)).await
+    }
+    pub async fn end_entry(&self) -> Result<(), DomainError> {
+        self.command(WriterOperation::EndEntry).await
+    }
+    pub async fn finish(&self) -> ImportOutcome {
+        self.command(WriterOperation::Finish).await?;
+        self.completed().await
+    }
+    pub fn cancel(&self) {
+        self.stop.cancel();
+        let (ack, _) = oneshot::channel();
+        // Wake an idle blocking receiver. A full queue is already a wakeup.
+        let _ = self.command_tx.try_send(WriterCommand {
+            operation: WriterOperation::Wake,
             ack,
-        })
-        .await?;
-        receive(rx).await
+        });
     }
-
-    pub async fn begin_entry(&self, entry: EntryStart) -> Result<(), TransferError> {
+    pub async fn completed(&self) -> ImportOutcome {
+        let mut outcome = self.outcome.clone();
+        loop {
+            if let Some(result) = outcome.borrow_and_update().clone() {
+                return result;
+            }
+            if outcome.changed().await.is_err() {
+                return Err(DomainError::internal(
+                    RpcErrorCode::Internal,
+                    "transfer writer outcome unavailable",
+                ));
+            }
+        }
+    }
+    pub async fn fail(&self, error: DomainError) -> DomainError {
+        let _ = self.command(WriterOperation::Stop(error)).await;
+        match self.completed().await {
+            Err(error) => error,
+            Ok(summary) => remote_exec_proto::transfer::with_partial(
+                DomainError::new(
+                    RpcErrorCode::TransferFailed,
+                    "transfer ended before failure was received",
+                ),
+                &summary,
+            ),
+        }
+    }
+    async fn command(&self, operation: WriterOperation) -> Result<(), DomainError> {
+        if let Some(result) = self.outcome.borrow().as_ref() {
+            return result.clone().map(|_| ());
+        }
         let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::BeginEntry { entry, ack }).await?;
-        receive(rx).await
-    }
-
-    pub async fn write_data(&self, bytes: Vec<u8>) -> Result<(), TransferError> {
-        let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::Data { bytes, ack }).await?;
-        receive(rx).await
-    }
-
-    pub async fn end_entry(&self) -> Result<(), TransferError> {
-        let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::EndEntry { ack }).await?;
-        receive(rx).await
-    }
-
-    pub async fn finish(&self) -> Result<TransferComplete, TransferError> {
-        let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::Finish { ack }).await?;
-        receive(rx).await
-    }
-
-    /// Finalize with a `partial` destination state after a failure.
-    pub async fn abort(&self) -> Result<TransferComplete, TransferError> {
-        let (ack, rx) = oneshot::channel();
-        self.send(WriterCommand::Abort { ack }).await?;
-        receive(rx).await
-    }
-
-    async fn send(&self, command: WriterCommand) -> Result<(), TransferError> {
-        self.command_tx
-            .send(command)
+        if self
+            .command_tx
+            .send(WriterCommand { operation, ack })
             .await
-            .map_err(|_| TransferError::internal("transfer import writer stopped"))
+            .is_err()
+        {
+            return self.completed().await.map(|_| ());
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => self.completed().await.map(|_| ()),
+        }
     }
 }
 
-async fn receive<T>(rx: oneshot::Receiver<Result<T, TransferError>>) -> Result<T, TransferError> {
-    rx.await
-        .map_err(|_| TransferError::internal("transfer import writer stopped"))?
+fn cancelled_error() -> DomainError {
+    DomainError::new(RpcErrorCode::TransferFailed, "transfer cancelled")
 }
 
-/// Resolve the destination and start the writer task.
-///
-/// Returns the negotiated [`TransferAccept`] plus a handle for the frame
-/// stream.
+fn check_cancel(stop: &CancellationToken) -> Result<(), TransferError> {
+    if stop.is_cancelled() {
+        Err(TransferError::failed("transfer cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Prepare and run on the same owned blocking worker, including create-parent.
 pub async fn prepare_import(
     context: &TransferContext,
     request: ImportOpen,
-) -> Result<(TransferAccept, ImportWriter), TransferError> {
+) -> Result<(TransferAccept, ImportWriter), DomainError> {
+    let context = context.clone();
+    let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (outcome_tx, outcome) = watch::channel(None);
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let plan = match prepare_plan(&context, request, &worker_stop) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let error =
+                    remote_exec_proto::transfer::with_partial(error.into(), &empty_partial(false));
+                let _ = ready_tx.send(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let accept = plan.accept.clone();
+        let mut writer = Writer::new(plan, worker_stop);
+        if ready_tx.send(Ok(accept)).is_err() {
+            return Err(writer.failure(cancelled_error()));
+        }
+        writer.run(command_rx)
+    });
+    // This owner survives dropping prepare_import or the stream handler. It
+    // keeps the blocking task owned until all in-flight filesystem calls return.
+    tokio::spawn(async move {
+        let result = task.await.unwrap_or_else(|error| {
+            Err(DomainError::internal(
+                RpcErrorCode::Internal,
+                format!("transfer writer task failed: {error}"),
+            ))
+        });
+        outcome_tx.send_replace(Some(result));
+    });
+    let writer = ImportWriter {
+        command_tx,
+        stop,
+        outcome,
+    };
+    let accept = ready_rx
+        .await
+        .map_err(|_| DomainError::internal(RpcErrorCode::Internal, "transfer prepare stopped"))??;
+    Ok((accept, writer))
+}
+
+fn empty_partial(changed: bool) -> TransferComplete {
+    TransferComplete {
+        entries: 0,
+        files: 0,
+        directories: 0,
+        bytes: 0,
+        destination_state: if changed {
+            DestinationState::Partial
+        } else {
+            DestinationState::Unchanged
+        },
+        committed_roots: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn prepare_plan(
+    context: &TransferContext,
+    request: ImportOpen,
+    stop: &CancellationToken,
+) -> Result<ImportPlan, TransferError> {
+    check_cancel(stop)?;
     if request.roots.is_empty() {
-        return Err(TransferError::failed("transfer has no source roots"));
+        return Err(TransferError::invalid_sequence(
+            "transfer has no source roots",
+        ));
     }
     if matches!(request.compression, TransferCompression::Zstd) && !context.supports_compression {
         return Err(TransferError::compression_unsupported(
@@ -169,6 +269,7 @@ pub async fn prepare_import(
         destination_mode,
         destination_existed,
         request.create_parent,
+        stop,
     )?;
 
     let root_plan = root_plan(&root_paths);
@@ -185,7 +286,6 @@ pub async fn prepare_import(
     };
     let plan = ImportPlan {
         accept: accept.clone(),
-        roots: request.roots,
         root_paths,
         overwrite: request.overwrite,
         create_parent: request.create_parent,
@@ -193,11 +293,9 @@ pub async fn prepare_import(
         compression: request.compression,
         limits: context.limits,
         sandbox: context.sandbox.clone(),
+        changed: false,
     };
-    let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
-    let mut writer = Writer::new(plan);
-    tokio::task::spawn_blocking(move || writer.run(command_rx));
-    Ok((accept, ImportWriter { command_tx }))
+    Ok(plan)
 }
 
 fn resolve_destination(
@@ -209,7 +307,7 @@ fn resolve_destination(
     match mode {
         TransferMode::Exact => {
             if roots.len() != 1 {
-                return Err(TransferError::failed(
+                return Err(TransferError::invalid_sequence(
                     "exact transfer destination accepts one source root",
                 ));
             }
@@ -235,7 +333,7 @@ fn resolve_destination(
                 ))
             } else {
                 if roots.len() != 1 {
-                    return Err(TransferError::failed(
+                    return Err(TransferError::invalid_sequence(
                         "auto transfer destination accepts one source root unless the destination is a directory",
                     ));
                 }
@@ -250,10 +348,11 @@ fn prepare_destination(
     mode: TransferMode,
     destination_existed: bool,
     create_parent: bool,
+    stop: &CancellationToken,
 ) -> Result<(), TransferError> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| TransferError::failed("transfer destination has no parent directory"))?;
+    let parent = destination.parent().ok_or_else(|| {
+        TransferError::invalid_sequence("transfer destination has no parent directory")
+    })?;
     let _ = (mode, destination_existed);
     if !parent.as_os_str().is_empty() && !parent.exists() {
         if !create_parent {
@@ -262,12 +361,9 @@ fn prepare_destination(
                 parent.display()
             )));
         }
-        fs::create_dir_all(parent).map_err(|err| {
-            TransferError::internal(format!(
-                "unable to create destination parent `{}`: {err}",
-                parent.display()
-            ))
-        })?;
+        // Creation is deferred until the first accepted entry. Preparation and
+        // overlap validation therefore cannot modify the destination.
+        check_cancel(stop)?;
     }
     Ok(())
 }
@@ -286,7 +382,7 @@ fn root_plan(root_paths: &[PathBuf]) -> Vec<String> {
 
 fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBuf>, TransferError> {
     if roots.iter().any(|root| root.kind == RootKind::Multiple) {
-        return Err(TransferError::failed(
+        return Err(TransferError::invalid_sequence(
             "multiple sources must be expanded before the import",
         ));
     }
@@ -300,7 +396,7 @@ fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBu
             || name.contains('/')
             || name.contains('\\')
         {
-            return Err(TransferError::failed(format!(
+            return Err(TransferError::invalid_sequence(format!(
                 "source root name `{}` is not a valid destination name",
                 root.name
             )));
@@ -336,8 +432,9 @@ struct Writer {
     bytes: u64,
     committed_roots: Vec<String>,
     current_root: Option<usize>,
-    entry_open: bool,
     auth_cache: PathAuthorizationCache,
+    stop: CancellationToken,
+    entry_kind: Option<EntryKind>,
 }
 
 struct CurrentEntry {
@@ -350,7 +447,7 @@ struct CurrentEntry {
 }
 
 impl Writer {
-    fn new(plan: ImportPlan) -> Self {
+    fn new(plan: ImportPlan, stop: CancellationToken) -> Self {
         let root_count = plan.root_paths.len();
         Self {
             plan,
@@ -363,68 +460,98 @@ impl Writer {
             bytes: 0,
             committed_roots: Vec::new(),
             current_root: None,
-            entry_open: false,
             auth_cache: PathAuthorizationCache::default(),
+            stop,
+            entry_kind: None,
         }
     }
 
-    fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) {
+    fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) -> ImportOutcome {
         while let Some(command) = rx.blocking_recv() {
-            match command {
-                WriterCommand::BeginRoot {
-                    root_index,
-                    name,
-                    ack,
-                } => {
-                    let _ = ack.send(self.begin_root(root_index, &name));
+            if self.stop.is_cancelled() || command.ack.is_closed() {
+                let error = self.failure(cancelled_error());
+                let _ = command.ack.send(Err(error.clone()));
+                return Err(error);
+            }
+            let result = match command.operation {
+                WriterOperation::BeginRoot(index, name) => self.begin_root(index, &name),
+                WriterOperation::BeginEntry(entry) => self.begin_entry(entry),
+                WriterOperation::Data(bytes) => self.write_data(&bytes),
+                WriterOperation::EndEntry => self.end_entry(),
+                WriterOperation::Finish => {
+                    let result = self.finish().map_err(|error| self.failure(error.into()));
+                    let _ = command
+                        .ack
+                        .send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                    return result;
                 }
-                WriterCommand::BeginEntry { entry, ack } => {
-                    let _ = ack.send(self.begin_entry(entry));
+                WriterOperation::Stop(error) => {
+                    let error = self.failure(error);
+                    let _ = command.ack.send(Err(error.clone()));
+                    return Err(error);
                 }
-                WriterCommand::Data { bytes, ack } => {
-                    let _ = ack.send(self.write_data(&bytes));
+                WriterOperation::Wake => Err(TransferError::failed("transfer cancelled")),
+            };
+            match result {
+                Ok(()) => {
+                    let _ = command.ack.send(Ok(()));
                 }
-                WriterCommand::EndEntry { ack } => {
-                    let _ = ack.send(self.end_entry());
-                }
-                WriterCommand::Finish { ack } => {
-                    let _ = ack.send(self.finish());
-                    return;
-                }
-                WriterCommand::Abort { ack } => {
-                    let _ = ack.send(Ok(self.abort()));
-                    return;
+                Err(error) => {
+                    let error = self.failure(error.into());
+                    let _ = command.ack.send(Err(error.clone()));
+                    return Err(error);
                 }
             }
         }
+        Err(self.failure(cancelled_error()))
+    }
+
+    fn failure(&mut self, error: DomainError) -> DomainError {
+        self.current.take();
+        remote_exec_proto::transfer::with_partial(error, &self.partial())
     }
 
     fn begin_root(&mut self, root_index: u32, name: &str) -> Result<(), TransferError> {
         let index = root_index as usize;
         if index >= self.plan.root_paths.len() {
-            return Err(TransferError::failed("transfer referenced an unknown root"));
+            return Err(TransferError::invalid_sequence(
+                "transfer referenced an unknown root",
+            ));
         }
         if self.roots_started[index] {
-            return Err(TransferError::failed("transfer root started twice"));
+            return Err(TransferError::invalid_sequence(
+                "transfer root started twice",
+            ));
         }
         if self.plan.accept.root_plan.get(index).map(String::as_str) != Some(name) {
-            return Err(TransferError::failed(
+            return Err(TransferError::invalid_sequence(
                 "transfer root name does not match the plan",
             ));
         }
-        self.commit_current_root();
+        if self.entry_kind.is_some() {
+            return Err(TransferError::invalid_sequence(
+                "transfer root changed during an open entry",
+            ));
+        }
+        check_cancel(&self.stop)?;
+        if self.plan.overwrite != TransferOverwrite::Replace {
+            self.commit_current_root();
+        }
         self.roots_started[index] = true;
         self.current_root = Some(index);
         Ok(())
     }
 
     fn begin_entry(&mut self, entry: EntryStart) -> Result<(), TransferError> {
-        if self.current.is_some() {
-            return Err(TransferError::failed("transfer entry already open"));
+        check_cancel(&self.stop)?;
+        if self.entry_kind.is_some() {
+            return Err(TransferError::invalid_sequence(
+                "transfer entry already open",
+            ));
         }
         let index = entry.root_index as usize;
-        if index >= self.plan.root_paths.len() || !self.roots_started[index] {
-            return Err(TransferError::failed(
+        if index >= self.plan.root_paths.len() || self.current_root != Some(index) {
+            return Err(TransferError::invalid_sequence(
                 "transfer entry referenced an unknown root",
             ));
         }
@@ -448,32 +575,37 @@ impl Writer {
             )));
         }
         self.ensure_parent(&path)?;
-        self.entry_open = true;
+        self.entry_kind = Some(entry.kind);
 
         match entry.kind {
             EntryKind::Directory => {
-                self.directories += 1;
                 if path.exists() && !path.is_dir() {
                     if self.plan.overwrite != TransferOverwrite::Replace {
                         return self.collision(&path);
                     }
+                    check_cancel(&self.stop)?;
+                    self.plan.changed = true;
                     remove_existing(&path)?;
                 }
+                check_cancel(&self.stop)?;
+                self.plan.changed = true;
                 fs::create_dir_all(&path).map_err(|err| {
                     TransferError::internal(format!(
                         "unable to create destination directory `{}`: {err}",
                         path.display()
                     ))
                 })?;
+                check_cancel(&self.stop)?;
                 set_path_mode(&path, entry.mode)?;
             }
             EntryKind::File => {
-                self.files += 1;
                 if path.exists() {
                     if path.is_dir() {
                         if self.plan.overwrite != TransferOverwrite::Replace {
                             return self.collision(&path);
                         }
+                        check_cancel(&self.stop)?;
+                        self.plan.changed = true;
                         remove_existing(&path)?;
                     } else if self.plan.overwrite == TransferOverwrite::Fail {
                         return Err(TransferError::destination_exists(format!(
@@ -482,6 +614,8 @@ impl Writer {
                         )));
                     }
                 }
+                check_cancel(&self.stop)?;
+                self.plan.changed = true;
                 let file = fs::File::create(&path).map_err(|err| {
                     TransferError::internal(format!(
                         "unable to create destination file `{}`: {err}",
@@ -498,9 +632,9 @@ impl Writer {
                 });
             }
             EntryKind::Symlink => {
-                let target = entry
-                    .symlink_target
-                    .ok_or_else(|| TransferError::failed("symlink entry is missing a target"))?;
+                let target = entry.symlink_target.ok_or_else(|| {
+                    TransferError::invalid_sequence("symlink entry is missing a target")
+                })?;
                 if path.exists() {
                     if self.plan.overwrite == TransferOverwrite::Fail {
                         return Err(TransferError::destination_exists(format!(
@@ -508,13 +642,15 @@ impl Writer {
                             path.display()
                         )));
                     }
+                    check_cancel(&self.stop)?;
+                    self.plan.changed = true;
                     remove_existing(&path)?;
                 }
+                check_cancel(&self.stop)?;
+                self.plan.changed = true;
                 create_symlink(&target, &path)?;
-                self.files += 1;
             }
         }
-        self.entries += 1;
         Ok(())
     }
 
@@ -538,19 +674,20 @@ impl Writer {
     }
 
     fn write_data(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
+        check_cancel(&self.stop)?;
         let data = match self.plan.compression {
             TransferCompression::None => bytes.to_vec(),
             TransferCompression::Zstd => zstd::stream::decode_all(bytes).map_err(|error| {
-                TransferError::failed(format!("transfer decompression failed: {error}"))
+                TransferError::invalid_sequence(format!("transfer decompression failed: {error}"))
             })?,
         };
         let Some(current) = self.current.as_mut() else {
-            return Err(TransferError::failed(
+            return Err(TransferError::invalid_sequence(
                 "transfer data arrived without an entry",
             ));
         };
         if current.written + data.len() as u64 > current.size {
-            return Err(TransferError::failed(
+            return Err(TransferError::invalid_sequence(
                 "transfer entry received more bytes than declared",
             ));
         }
@@ -559,54 +696,92 @@ impl Writer {
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        current.file.write_all(&data).map_err(|err| {
-            TransferError::internal(format!(
-                "unable to write destination file `{}`: {err}",
-                current.path.display()
-            ))
-        })?;
-        current.written += data.len() as u64;
-        self.bytes += data.len() as u64;
+        let mut remaining = data.as_slice();
+        while !remaining.is_empty() {
+            check_cancel(&self.stop)?;
+            let written = match current.file.write(remaining) {
+                Ok(written) => written,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(TransferError::internal(format!(
+                        "unable to write destination file `{}`: {error}",
+                        current.path.display()
+                    )));
+                }
+            };
+            if written == 0 {
+                return Err(TransferError::internal("destination write returned zero"));
+            }
+            current.written += written as u64;
+            self.bytes += written as u64;
+            remaining = &remaining[written..];
+        }
         Ok(())
     }
 
     fn end_entry(&mut self) -> Result<(), TransferError> {
-        if !self.entry_open {
-            return Err(TransferError::failed(
+        if self.entry_kind.is_none() {
+            return Err(TransferError::invalid_sequence(
                 "transfer entry ended without starting",
             ));
         }
-        self.entry_open = false;
-        let Some(mut current) = self.current.take() else {
-            return Ok(());
-        };
-        if current.written != current.size {
-            return Err(TransferError::failed(format!(
-                "transfer entry `{}` ended at {} bytes but declared {}",
-                current.rel_path, current.written, current.size
-            )));
+        check_cancel(&self.stop)?;
+        if let Some(mut current) = self.current.take() {
+            if current.written != current.size {
+                return Err(TransferError::invalid_sequence(format!(
+                    "transfer entry `{}` ended at {} bytes but declared {}",
+                    current.rel_path, current.written, current.size
+                )));
+            }
+            current.file.flush().map_err(|err| {
+                TransferError::internal(format!(
+                    "unable to flush destination file `{}`: {err}",
+                    current.path.display()
+                ))
+            })?;
+            check_cancel(&self.stop)?;
+            set_path_mode(&current.path, current.mode)?;
         }
-        current.file.flush().map_err(|err| {
-            TransferError::internal(format!(
-                "unable to flush destination file `{}`: {err}",
-                current.path.display()
-            ))
-        })?;
-        set_path_mode(&current.path, current.mode)
+        match self.entry_kind.take() {
+            Some(EntryKind::Directory) => self.directories += 1,
+            Some(_) => self.files += 1,
+            None => {
+                return Err(TransferError::invalid_sequence(
+                    "transfer entry has no kind",
+                ));
+            }
+        }
+        self.entries += 1;
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<TransferComplete, TransferError> {
-        if self.current.is_some() || self.entry_open {
-            return Err(TransferError::failed("transfer ended during an open entry"));
+        if self.entry_kind.is_some() {
+            return Err(TransferError::invalid_sequence(
+                "transfer ended during an open entry",
+            ));
         }
-        self.commit_current_root();
-        for index in 0..self.plan.root_paths.len() {
-            if !self.roots_started[index] {
-                continue;
+        check_cancel(&self.stop)?;
+        if self.roots_started.iter().any(|started| !started) {
+            return Err(TransferError::invalid_sequence(
+                "transfer ended without all negotiated roots",
+            ));
+        }
+        if self.plan.overwrite == TransferOverwrite::Replace {
+            for index in 0..self.plan.root_paths.len() {
+                check_cancel(&self.stop)?;
+                remove_unwritten(
+                    &self.plan.root_paths[index],
+                    &self.written[index],
+                    &self.stop,
+                    &mut self.plan.changed,
+                )?;
+                self.committed_roots
+                    .push(self.plan.root_paths[index].to_string_lossy().into_owned());
             }
-            if self.plan.overwrite == TransferOverwrite::Replace {
-                remove_unwritten(&self.plan.root_paths[index], &self.written[index])?;
-            }
+            self.current_root = None;
+        } else {
+            self.commit_current_root();
         }
         let destination_state = if !self.plan.destination_existed {
             DestinationState::Created
@@ -615,7 +790,7 @@ impl Writer {
         } else {
             DestinationState::Merged
         };
-        let directories = self.directories + u64::from(self.plan.root_paths.len() > 1);
+        let directories = self.directories;
         Ok(TransferComplete {
             entries: self.entries,
             files: self.files,
@@ -629,30 +804,29 @@ impl Writer {
 
     fn commit_current_root(&mut self) {
         if let Some(index) = self.current_root.take() {
-            self.committed_roots.push(
-                self.plan
-                    .roots
-                    .get(index)
-                    .map(|root| root.name.clone())
-                    .unwrap_or_default(),
-            );
+            self.committed_roots
+                .push(self.plan.root_paths[index].to_string_lossy().into_owned());
         }
     }
 
-    fn abort(&mut self) -> TransferComplete {
-        let directories = self.directories + u64::from(self.plan.root_paths.len() > 1);
+    fn partial(&mut self) -> TransferComplete {
+        let directories = self.directories;
         TransferComplete {
             entries: self.entries,
             files: self.files,
             directories,
             bytes: self.bytes,
-            destination_state: DestinationState::Partial,
+            destination_state: if self.plan.changed {
+                DestinationState::Partial
+            } else {
+                DestinationState::Unchanged
+            },
             committed_roots: std::mem::take(&mut self.committed_roots),
             warnings: Vec::new(),
         }
     }
 
-    fn ensure_parent(&self, path: &Path) -> Result<(), TransferError> {
+    fn ensure_parent(&mut self, path: &Path) -> Result<(), TransferError> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
@@ -660,6 +834,8 @@ impl Writer {
             return Ok(());
         }
         let _ = self.plan.create_parent;
+        check_cancel(&self.stop)?;
+        self.plan.changed = true;
         fs::create_dir_all(parent).map_err(|err| {
             TransferError::internal(format!(
                 "unable to create destination parent `{}`: {err}",
@@ -692,7 +868,7 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
     }
     let path = Path::new(value);
     if path.is_absolute() {
-        return Err(TransferError::failed(
+        return Err(TransferError::invalid_sequence(
             "transfer entry path must be relative",
         ));
     }
@@ -702,7 +878,7 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
             Component::Normal(value) => safe.push(value),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(TransferError::failed(
+                return Err(TransferError::invalid_sequence(
                     "transfer entry path escapes its root",
                 ));
             }
@@ -729,7 +905,12 @@ fn remove_existing(path: &Path) -> Result<(), TransferError> {
     }
 }
 
-fn remove_unwritten(root: &Path, written: &BTreeSet<String>) -> Result<(), TransferError> {
+fn remove_unwritten(
+    root: &Path,
+    written: &BTreeSet<String>,
+    stop: &CancellationToken,
+    changed: &mut bool,
+) -> Result<(), TransferError> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -738,13 +919,15 @@ fn remove_unwritten(root: &Path, written: &BTreeSet<String>) -> Result<(), Trans
     if !metadata.is_dir() {
         return Ok(());
     }
-    remove_unwritten_children(root, root, written)
+    remove_unwritten_children(root, root, written, stop, changed)
 }
 
 fn remove_unwritten_children(
     root: &Path,
     directory: &Path,
     written: &BTreeSet<String>,
+    stop: &CancellationToken,
+    changed: &mut bool,
 ) -> Result<(), TransferError> {
     let entries = fs::read_dir(directory).map_err(|err| {
         TransferError::internal(format!(
@@ -753,19 +936,21 @@ fn remove_unwritten_children(
         ))
     })?;
     for entry in entries {
+        check_cancel(stop)?;
         let entry = entry.map_err(|err| TransferError::internal(err.to_string()))?;
         let path = entry.path();
         let rel = path
             .strip_prefix(root)
             .map_err(|_| TransferError::internal("destination entry escaped its root"))?;
         if !written.contains(&path_key(rel)) {
+            *changed = true;
             remove_existing(&path)?;
             continue;
         }
         let metadata =
             fs::symlink_metadata(&path).map_err(|err| TransferError::internal(err.to_string()))?;
         if metadata.is_dir() {
-            remove_unwritten_children(root, &path, written)?;
+            remove_unwritten_children(root, &path, written, stop, changed)?;
         }
     }
     Ok(())

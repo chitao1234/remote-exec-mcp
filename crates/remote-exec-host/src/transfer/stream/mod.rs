@@ -8,5 +8,7 @@ mod export;
 mod import;
 
 pub use context::TransferContext;
-pub use export::{ExportEvent, PreparedExport, PreparedExportRoot, prepare_export, stream_export};
+pub use export::{
+    ExportEvent, ExportStream, PreparedExport, PreparedExportRoot, prepare_export, stream_export,
+};
 pub use import::{ImportWriter, prepare_import};

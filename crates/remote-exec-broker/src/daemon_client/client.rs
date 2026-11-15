@@ -84,6 +84,10 @@ impl DaemonClient {
         })
     }
 
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     pub(crate) fn connection_snapshot(&self) -> ConnectionSnapshot {
         self.link.snapshot()
     }

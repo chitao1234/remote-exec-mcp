@@ -6,12 +6,13 @@
 //! writes the incoming entry stream.
 
 use std::sync::Arc;
+use std::task::Poll;
 
 use remote_exec_host::TransferError;
 use remote_exec_host::transfer::stream::{
     ExportEvent, TransferContext, prepare_export, prepare_import, stream_export,
 };
-use remote_exec_mux::{MuxStream, read_frame, write_error, write_json};
+use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, read_frame, write_error, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -30,14 +31,19 @@ pub(crate) async fn serve_export(
     cancel: CancellationToken,
 ) {
     let context = TransferContext::from_state(&state);
-    let prepared =
-        match prepare_export(&context, open.sources, open.symlink_mode, open.exclude).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                reject_transfer(&mut stream, error).await;
-                return;
-            }
-        };
+    let preparation = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        prepared = prepare_export(&context, open.sources, open.symlink_mode, open.exclude) => prepared,
+    };
+    let prepared = match preparation {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            reject_transfer(&mut stream, error).await;
+            return;
+        }
+    };
     let roots = Roots {
         source_endpoint_id: prepared.source_endpoint_id.clone(),
         roots: prepared.roots.clone(),
@@ -59,7 +65,9 @@ pub(crate) async fn serve_export(
             }
         },
         Ok((MessageKind::Error, body)) => {
-            log_remote_error(&body);
+            if let Err(error) = log_remote_error(&body) {
+                reject_invalid(&mut stream, &format!("invalid transfer error: {error}")).await;
+            }
             return;
         }
         Ok((kind, _)) => {
@@ -77,74 +85,131 @@ pub(crate) async fn serve_export(
     };
 
     let mut events = stream_export(prepared, accept.root_plan.clone(), accept.compression);
+    enum Sending {
+        Idle,
+        Frame,
+        Complete,
+    }
+    enum Step {
+        Input(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
+        Event(Option<Result<ExportEvent, TransferError>>),
+        Flushed(Result<(), remote_exec_mux::FrameError>),
+        Reset,
+    }
+    let mut sending = Sending::Idle;
+    let mut peer_fin = false;
     loop {
-        let event = tokio::select! {
+        let step = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
-            event = events.recv() => event,
+            step = std::future::poll_fn(|cx| {
+                if stream.get_ref().get_ref().poll_closed(cx).is_ready() {
+                    return Poll::Ready(Step::Reset);
+                }
+                if !peer_fin {
+                    if let Poll::Ready(frame) = std::pin::Pin::new(&mut stream).poll_frame(cx) {
+                        return Poll::Ready(Step::Input(frame));
+                    }
+                }
+                if !matches!(sending, Sending::Idle) {
+                    return std::pin::Pin::new(&mut stream).poll_flush_frame(cx).map(Step::Flushed);
+                }
+                events.poll_recv(cx).map(Step::Event)
+            }) => step,
         };
-        let Some(event) = event else {
-            let error = TransferError::internal("transfer export stream ended unexpectedly");
-            reject_transfer(&mut stream, error).await;
-            return;
-        };
-        match event {
-            Ok(ExportEvent::RootStart { root_index, name }) => {
-                let frame = RootStart { root_index, name };
-                if write_json(&mut stream, MessageKind::RootStart, &frame)
-                    .await
-                    .is_err()
+        let event = match step {
+            Step::Reset | Step::Flushed(Err(_)) => break,
+            Step::Flushed(Ok(())) => {
+                if matches!(sending, Sending::Complete) {
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                    return;
+                }
+                sending = Sending::Idle;
+                continue;
+            }
+            Step::Input(Err(remote_exec_mux::FrameError::Eof)) => {
+                // The request direction may FIN after Accept. The output
+                // direction remains available until our terminal result.
+                peer_fin = true;
+                continue;
+            }
+            Step::Input(Err(remote_exec_mux::FrameError::Io(_))) => break,
+            Step::Input(Ok((MessageKind::Error, body))) if log_remote_error(&body).is_ok() => break,
+            Step::Input(frame) => {
+                events.stop().await;
+                if !matches!(sending, Sending::Idle)
+                    && remote_exec_mux::flush_frame(&mut stream).await.is_err()
                 {
                     return;
                 }
+                let reason = match frame {
+                    Ok((kind, _)) => format!("unexpected transfer export frame {}", kind.name()),
+                    Err(error) => format!("invalid transfer export input: {error}"),
+                };
+                reject_invalid(&mut stream, &reason).await;
+                return;
             }
+            Step::Event(Some(event)) => event,
+            Step::Event(None) => {
+                reject_transfer(
+                    &mut stream,
+                    TransferError::internal("transfer export stream ended unexpectedly"),
+                )
+                .await;
+                return;
+            }
+        };
+        let (kind, body) = match event {
+            Ok(ExportEvent::RootStart { root_index, name }) => (
+                MessageKind::RootStart,
+                serde_json::to_vec(&RootStart { root_index, name }),
+            ),
             Ok(ExportEvent::EntryStart(entry)) => {
-                if write_json(&mut stream, MessageKind::EntryStart, &entry)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+                (MessageKind::EntryStart, serde_json::to_vec(&entry))
             }
-            Ok(ExportEvent::Data(bytes)) => {
-                if remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, &bytes)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Ok(ExportEvent::EntryEnd) => {
-                if write_json(&mut stream, MessageKind::EntryEnd, &EntryEnd {})
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
+            Ok(ExportEvent::Data(bytes)) => (MessageKind::RawData, Ok(bytes.to_vec())),
+            Ok(ExportEvent::EntryEnd) => (MessageKind::EntryEnd, serde_json::to_vec(&EntryEnd {})),
             Ok(ExportEvent::Complete {
                 entries,
                 bytes,
                 warnings,
             }) => {
-                let complete = TransferComplete {
-                    entries,
-                    files: 0,
-                    directories: 0,
-                    bytes,
-                    destination_state: remote_exec_proto::wire_contract::DestinationState::Merged,
-                    committed_roots: Vec::new(),
-                    warnings,
-                };
-                let _ = write_json(&mut stream, MessageKind::TransferComplete, &complete).await;
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-                return;
+                sending = Sending::Complete;
+                (
+                    MessageKind::TransferComplete,
+                    serde_json::to_vec(&TransferComplete {
+                        entries,
+                        bytes,
+                        files: 0,
+                        directories: 0,
+                        destination_state:
+                            remote_exec_proto::wire_contract::DestinationState::Merged,
+                        committed_roots: Vec::new(),
+                        warnings,
+                    }),
+                )
             }
             Err(error) => {
                 reject_transfer(&mut stream, error).await;
                 return;
             }
+        };
+        let Ok(body) = body else {
+            reject_transfer(
+                &mut stream,
+                TransferError::internal("unable to encode transfer event"),
+            )
+            .await;
+            return;
+        };
+        if stream.enqueue_frame(kind, &body).is_err() {
+            break;
+        }
+        if !matches!(sending, Sending::Complete) {
+            sending = Sending::Frame;
         }
     }
+    events.stop().await;
 }
 
 pub(crate) async fn serve_import(
@@ -154,97 +219,113 @@ pub(crate) async fn serve_import(
     cancel: CancellationToken,
 ) {
     let context = TransferContext::from_state(&state);
-    let (accept, writer) = match prepare_import(&context, open).await {
+    let prepared = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        prepared = prepare_import(&context, open) => prepared,
+    };
+    let (accept, writer) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             reject_transfer(&mut stream, error).await;
             return;
         }
     };
-    if write_json(&mut stream, MessageKind::TransferAccept, &accept)
-        .await
-        .is_err()
-    {
+    let accepted = tokio::select! {
+        _ = cancel.cancelled() => false,
+        result = write_json(&mut stream, MessageKind::TransferAccept, &accept) => result.is_ok(),
+    };
+    if !accepted {
         return;
     }
-
     loop {
         let frame = tokio::select! {
             _ = cancel.cancelled() => break,
             frame = read_frame(&mut stream) => frame,
         };
-        let Ok((kind, body)) = frame else {
-            break;
-        };
-        let result = match kind {
-            MessageKind::RootStart => match serde_json::from_slice::<RootStart>(&body) {
-                Ok(frame) => writer.begin_root(frame.root_index, frame.name).await,
-                Err(error) => {
-                    reject_invalid(&mut stream, &format!("invalid root start: {error}")).await;
-                    return;
-                }
-            },
-            MessageKind::EntryStart => match serde_json::from_slice::<EntryStart>(&body) {
-                Ok(frame) => writer.begin_entry(frame).await,
-                Err(error) => {
-                    reject_invalid(&mut stream, &format!("invalid entry start: {error}")).await;
-                    return;
-                }
-            },
-            MessageKind::RawData => writer.write_data(body).await,
-            MessageKind::EntryEnd => writer.end_entry().await,
-            MessageKind::TransferComplete => {
-                match writer.finish().await {
-                    Ok(summary) => {
-                        let _ =
-                            write_json(&mut stream, MessageKind::TransferComplete, &summary).await;
-                    }
-                    Err(error) => {
-                        send_partial(&mut stream, &writer, error).await;
-                    }
-                }
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-                return;
-            }
-            MessageKind::Error => {
-                log_remote_error(&body);
-                let error = TransferError::failed("transfer aborted by the broker");
-                send_partial(&mut stream, &writer, error).await;
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-                return;
-            }
-            other => {
-                reject_invalid(
-                    &mut stream,
-                    &format!("unexpected transfer frame {}", other.name()),
-                )
-                .await;
+        let (kind, body) = match frame {
+            Ok(frame) => frame,
+            Err(remote_exec_mux::FrameError::Io(_)) => break,
+            Err(error) => {
+                let error = writer
+                    .fail(DomainError::new(
+                        RpcErrorCode::BadRequest,
+                        format!("transfer input ended before completion: {error}"),
+                    ))
+                    .await;
+                reject_transfer(&mut stream, error).await;
                 return;
             }
         };
-        if let Err(error) = result {
-            send_partial(&mut stream, &writer, error).await;
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-            return;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => break,
+            result = apply_import_frame(&writer, kind, body) => result,
+        };
+        match result {
+            Ok(Some(summary)) => {
+                let _ = write_json(&mut stream, MessageKind::TransferComplete, &summary).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let error = writer.fail(error).await;
+                reject_transfer(&mut stream, error).await;
+                return;
+            }
         }
     }
+    writer.cancel();
+    let _ = writer.completed().await;
 }
 
-async fn send_partial(
-    stream: &mut MuxStream,
+async fn apply_import_frame(
     writer: &remote_exec_host::transfer::stream::ImportWriter,
-    error: TransferError,
-) {
-    match writer.abort().await {
-        Ok(summary) => {
-            let _ = write_json(stream, MessageKind::TransferComplete, &summary).await;
-        }
-        Err(_) => reject_transfer(stream, error).await,
+    kind: MessageKind,
+    body: Vec<u8>,
+) -> Result<Option<TransferComplete>, DomainError> {
+    fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, DomainError> {
+        serde_json::from_slice(body).map_err(|error| {
+            DomainError::new(
+                RpcErrorCode::BadRequest,
+                format!("invalid transfer message: {error}"),
+            )
+        })
     }
+    match kind {
+        MessageKind::RootStart => {
+            let frame: RootStart = decode(&body)?;
+            writer.begin_root(frame.root_index, frame.name).await?;
+        }
+        MessageKind::EntryStart => writer.begin_entry(decode::<EntryStart>(&body)?).await?,
+        MessageKind::RawData => writer.write_data(body).await?,
+        MessageKind::EntryEnd => {
+            let _: EntryEnd = decode(&body)?;
+            writer.end_entry().await?;
+        }
+        MessageKind::TransferComplete => {
+            let _: TransferComplete = decode(&body)?;
+            return writer.finish().await.map(Some);
+        }
+        MessageKind::Error => {
+            let error: remote_exec_proto::wire_contract::Error = decode(&body)?;
+            return Err(remote_exec_proto::transfer::error_from_wire(&error));
+        }
+        other => {
+            return Err(DomainError::new(
+                RpcErrorCode::BadRequest,
+                format!("unexpected transfer frame {}", other.name()),
+            ));
+        }
+    }
+    Ok(None)
 }
 
-async fn reject_transfer(stream: &mut MuxStream, error: TransferError) {
-    let error: DomainError = error.into();
+async fn reject_transfer(stream: &mut MuxStream, error: impl Into<DomainError>) {
+    let error = error.into();
     let _ = write_error(stream, &error).await;
     let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
@@ -255,9 +336,9 @@ async fn reject_invalid(stream: &mut MuxStream, message: &str) {
     let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
 
-fn log_remote_error(body: &[u8]) {
-    if let Ok(error) = serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
-        let error = remote_exec_mux::wire_to_domain(&error);
-        tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
-    }
+fn log_remote_error(body: &[u8]) -> Result<(), serde_json::Error> {
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(body)?;
+    let error = remote_exec_proto::transfer::error_from_wire(&error);
+    tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
+    Ok(())
 }

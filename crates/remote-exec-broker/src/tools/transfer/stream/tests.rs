@@ -1,0 +1,407 @@
+use super::*;
+
+use remote_exec_mux::{Framed, read_frame, write_error, write_frame, write_json};
+use remote_exec_proto::wire_contract::{Roots, TransferWarning};
+use tokio::io::DuplexStream;
+
+type TestStream = Framed<DuplexStream>;
+
+fn pair(capacity: usize) -> (TestStream, TestStream) {
+    let (left, right) = tokio::io::duplex(capacity);
+    (Framed::new(left), Framed::new(right))
+}
+
+fn accept() -> TransferAccept {
+    TransferAccept {
+        destination_mode: TransferMode::Exact,
+        resolved_destination: "/destination".into(),
+        root_plan: vec!["destination".into()],
+        compression: TransferCompression::None,
+    }
+}
+
+fn complete() -> TransferComplete {
+    TransferComplete {
+        entries: 1,
+        files: 1,
+        directories: 0,
+        bytes: 3,
+        destination_state: DestinationState::Created,
+        committed_roots: vec!["/destination".into()],
+        warnings: vec![],
+    }
+}
+
+async fn result<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("coordinator made progress")
+        .unwrap()
+}
+
+fn unknown_unavailable() -> DomainError {
+    let mut error = DomainError::new(RpcErrorCode::DaemonUnavailable, "endpoint backend paused");
+    error.code = remote_exec_proto::error::DomainCode::raw("backend_paused");
+    error.details = serde_json::json!({"operator_detail": 17, "raw_code": "backend_paused"});
+    error
+}
+
+#[tokio::test]
+async fn destination_failure_is_read_while_source_accept_is_blocked() {
+    for cause in [
+        DomainError::new(RpcErrorCode::TransferLimitExceeded, "destination limit")
+            .with_details(serde_json::json!({"operator_detail": 17})),
+        unknown_unavailable(),
+    ] {
+        let (source, _unread_source) = pair(1);
+        let (destination, mut peer) = pair(64);
+        let task = tokio::spawn(async move {
+            relay(
+                source,
+                destination,
+                &accept(),
+                CancellationToken::new(),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        let expected = remote_exec_proto::transfer::with_partial(
+            cause,
+            &TransferComplete {
+                destination_state: DestinationState::Unchanged,
+                bytes: 0,
+                files: 0,
+                entries: 0,
+                committed_roots: vec![],
+                ..complete()
+            },
+        );
+        write_error(&mut peer, &expected).await.unwrap();
+        assert_eq!(result(task).await.unwrap_err(), expected);
+    }
+}
+
+#[tokio::test]
+async fn destination_failure_is_read_during_outbound_data_backpressure() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(1);
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await
+    });
+    assert_eq!(
+        read_frame(&mut source_peer).await.unwrap().0,
+        MessageKind::TransferAccept
+    );
+    // The source frame must be fully received before forwarding starts. Its
+    // outbound copy then blocks because the destination does not read data.
+    write_frame(&mut source_peer, MessageKind::RawData, &[b'x'; 64 * 1024])
+        .await
+        .unwrap();
+    let expected = DomainError::new(RpcErrorCode::SandboxDenied, "destination denied");
+    write_error(&mut destination_peer, &expected).await.unwrap();
+    assert_eq!(result(task).await.unwrap_err(), expected);
+}
+
+#[tokio::test]
+async fn source_error_receives_one_authoritative_destination_partial() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(64);
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    let cause = DomainError::new(RpcErrorCode::TransferSourceMissing, "source disappeared")
+        .with_details(serde_json::json!({"source_detail": "keep"}));
+    write_error(&mut source_peer, &cause).await.unwrap();
+    let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    assert_eq!(decode_wire_error(&body).unwrap(), cause);
+    let partial = TransferComplete {
+        destination_state: DestinationState::Partial,
+        committed_roots: vec![],
+        ..complete()
+    };
+    let expected = remote_exec_proto::transfer::with_partial(cause, &partial);
+    write_error(&mut destination_peer, &expected).await.unwrap();
+    assert_eq!(result(task).await.unwrap_err(), expected);
+}
+
+#[tokio::test]
+async fn lost_source_and_silent_abort_return_retryable_unconfirmed_outcome() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(64);
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_millis(20),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    drop(source_peer);
+    assert_eq!(
+        read_frame(&mut destination_peer).await.unwrap().0,
+        MessageKind::Error
+    );
+    let error = result(task).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "unavailable");
+    assert!(error.retryable);
+    assert_eq!(error.details["destination_outcome"], "unconfirmed");
+    assert!(error.details.get("bytes_copied").is_none());
+    assert!(error.details.get("partial").is_none());
+}
+
+#[tokio::test]
+async fn caller_cancellation_resets_both_streams_despite_outbound_backpressure() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(1);
+    let cancel = CancellationToken::new();
+    let owner_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            owner_cancel,
+            Duration::from_secs(60),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    write_frame(&mut source_peer, MessageKind::RawData, &[b'x'; 64 * 1024])
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    cancel.cancel();
+    let error = result(task).await.unwrap_err();
+    assert_eq!(error.details["destination_outcome"], "unconfirmed");
+    assert!(read_frame(&mut source_peer).await.is_err());
+    assert!(read_frame(&mut destination_peer).await.is_err());
+}
+
+#[tokio::test]
+async fn caller_cancellation_resets_destination_while_finish_is_running() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(64);
+    let cancel = CancellationToken::new();
+    let owner_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            owner_cancel,
+            Duration::from_secs(60),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut destination_peer).await.unwrap().0,
+        MessageKind::TransferComplete
+    );
+    cancel.cancel();
+    assert_eq!(
+        result(task).await.unwrap_err().details["destination_outcome"],
+        "unconfirmed"
+    );
+    assert!(read_frame(&mut destination_peer).await.is_err());
+}
+
+#[tokio::test]
+async fn normal_finish_is_not_limited_by_abort_timeout_and_preserves_both_warnings() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(64);
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_millis(5),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    let mut source_complete = complete();
+    source_complete.warnings.push(TransferWarning {
+        code: "source_warning".into(),
+        message: "source warning".into(),
+    });
+    write_json(
+        &mut source_peer,
+        MessageKind::TransferComplete,
+        &source_complete,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut destination_peer).await.unwrap().0,
+        MessageKind::TransferComplete
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!task.is_finished());
+    let mut destination_complete = complete();
+    destination_complete.warnings.push(TransferWarning {
+        code: "destination_warning".into(),
+        message: "destination warning".into(),
+    });
+    write_json(
+        &mut destination_peer,
+        MessageKind::TransferComplete,
+        &destination_complete,
+    )
+    .await
+    .unwrap();
+    let complete = result(task).await.unwrap();
+    assert_eq!(complete.warnings.len(), 2);
+    assert_eq!(complete.committed_roots, ["/destination"]);
+}
+
+#[tokio::test]
+async fn source_completion_body_is_validated_before_forwarding() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer) = pair(64);
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    write_frame(&mut source_peer, MessageKind::TransferComplete, b"{}")
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error = decode_wire_error(&body).unwrap();
+    assert!(error.message.contains("invalid source completion"));
+    write_error(&mut destination_peer, &error).await.unwrap();
+    assert_eq!(result(task).await.unwrap_err(), error);
+}
+
+#[tokio::test]
+async fn setup_deadline_drops_only_that_stream_and_later_transfer_recovers() {
+    let (link, _handle, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+    let open = ExportOpen {
+        transfer_id: "timeout".into(),
+        sources: vec!["/source".into()],
+        symlink_mode: remote_exec_proto::transfer::TransferSymlinkMode::Preserve,
+        exclude: vec![],
+        compression: TransferCompression::None,
+    };
+    let requester = link.clone();
+    let first_open = open.clone();
+    let first = tokio::spawn(async move {
+        requester
+            .open_transfer_export(&first_open, Instant::now() + Duration::from_millis(20))
+            .await
+    });
+    let mut silent = inbound.recv().await.unwrap();
+    assert_eq!(
+        read_frame(&mut silent).await.unwrap().0,
+        MessageKind::ExportOpen
+    );
+    assert!(matches!(
+        result(first).await,
+        Err(DaemonClientError::RequestTimeout(_))
+    ));
+    let requester = link.clone();
+    let second = tokio::spawn(async move {
+        requester
+            .open_transfer_export(&open, Instant::now() + Duration::from_secs(1))
+            .await
+    });
+    let mut next = inbound.recv().await.unwrap();
+    assert_eq!(
+        read_frame(&mut next).await.unwrap().0,
+        MessageKind::ExportOpen
+    );
+    let roots = Roots {
+        source_endpoint_id: "daemon/instance".into(),
+        roots: vec![],
+        compression: TransferCompression::None,
+    };
+    write_json(&mut next, MessageKind::Roots, &roots)
+        .await
+        .unwrap();
+    let (_stream, received) = result(second).await.unwrap();
+    assert_eq!(received, roots);
+    assert!(!link.is_closed());
+}
+
+#[tokio::test]
+async fn import_setup_timeout_leaves_connection_usable() {
+    let (link, _handle, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+    let open = ImportOpen {
+        transfer_id: "timeout".into(),
+        destination: "/destination".into(),
+        mode: TransferMode::Exact,
+        overwrite: remote_exec_proto::transfer::TransferOverwrite::Merge,
+        create_parent: false,
+        roots: vec![Root {
+            name: "source".into(),
+            kind: RootKind::File,
+        }],
+        source_endpoint_id: "daemon/instance".into(),
+        compression: TransferCompression::None,
+    };
+    let requester = link.clone();
+    let first_open = open.clone();
+    let task = tokio::spawn(async move {
+        requester
+            .open_transfer_import(&first_open, Instant::now() + Duration::from_millis(20))
+            .await
+    });
+    let mut silent = inbound.recv().await.unwrap();
+    assert_eq!(
+        read_frame(&mut silent).await.unwrap().0,
+        MessageKind::ImportOpen
+    );
+    assert!(matches!(
+        result(task).await,
+        Err(DaemonClientError::RequestTimeout(_))
+    ));
+    assert!(!link.is_closed());
+    let requester = link.clone();
+    let task = tokio::spawn(async move {
+        requester
+            .open_transfer_import(&open, Instant::now() + Duration::from_secs(1))
+            .await
+    });
+    let mut next = inbound.recv().await.unwrap();
+    assert_eq!(
+        read_frame(&mut next).await.unwrap().0,
+        MessageKind::ImportOpen
+    );
+    let expected = unknown_unavailable();
+    write_error(&mut next, &expected).await.unwrap();
+    match result(task).await {
+        Err(DaemonClientError::Rpc { error }) => assert_eq!(error, expected),
+        _ => panic!("expected the endpoint's structured setup error"),
+    }
+}

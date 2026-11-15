@@ -99,6 +99,7 @@ define_domain_error!(
     "daemon internal transfer error",
     {
         sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
+        invalid_sequence => InvalidSequence => RpcErrorCode::BadRequest,
         path_not_absolute => PathNotAbsolute => RpcErrorCode::TransferPathNotAbsolute,
         destination_exists => DestinationExists => RpcErrorCode::TransferDestinationExists,
         parent_missing => ParentMissing => RpcErrorCode::TransferParentMissing,

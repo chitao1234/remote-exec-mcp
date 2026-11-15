@@ -1,24 +1,21 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use remote_exec_host::sandbox::CompiledFilesystemSandbox;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::{
     ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorCode,
 };
-use remote_exec_proto::transfer::TransferLimits;
 
 use crate::{
     daemon_client::DaemonClientError,
     port_forward,
     session_store::{SessionRecord, SessionReservation, SessionStore, TranscriptEndpoint},
-    target::{CachedDaemonInfo, RemoteTargetHandle, TargetHandle},
+    target::{CachedDaemonInfo, TargetHandle},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +27,6 @@ pub(crate) enum LocalEndpoint {
 
 pub(crate) struct BrokerStateInit {
     pub(crate) enable_transfer_compression: bool,
-    pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
     pub(crate) local_endpoint: LocalEndpoint,
@@ -38,8 +34,6 @@ pub(crate) struct BrokerStateInit {
     pub(crate) prepend_tool_names: bool,
     pub(crate) tools: crate::config::BrokerToolsConfig,
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
-    pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
-    pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
     pub(crate) state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
@@ -47,29 +41,9 @@ pub(crate) struct BrokerStateInit {
     pub(crate) reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BrokerHostFilesystemConfig {
-    windows_posix_root: Option<PathBuf>,
-}
-
-impl BrokerHostFilesystemConfig {
-    pub(crate) fn from_local_config(local: Option<&crate::config::LocalConfig>) -> Self {
-        Self {
-            windows_posix_root: local
-                .and_then(crate::config::LocalConfig::embedded)
-                .and_then(|config| config.windows_posix_root.clone()),
-        }
-    }
-
-    pub(crate) fn windows_posix_root(&self) -> Option<&Path> {
-        self.windows_posix_root.as_deref()
-    }
-}
-
 #[derive(Clone)]
 pub struct BrokerState {
     pub(crate) enable_transfer_compression: bool,
-    pub(crate) transfer_limits: TransferLimits,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
     pub(crate) local_endpoint: LocalEndpoint,
@@ -77,11 +51,9 @@ pub struct BrokerState {
     pub(crate) prepend_tool_names: bool,
     pub(crate) tools: crate::config::BrokerToolsConfig,
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
-    pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
-    pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
     exec_admission: Arc<tokio::sync::Mutex<()>>,
-    exec_work: Arc<StdMutex<tokio::task::JoinSet<()>>>,
+    owned_work: Arc<StdMutex<tokio::task::JoinSet<()>>>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     non_resumable_operations: Arc<AtomicUsize>,
@@ -135,7 +107,6 @@ impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
         let state = Self {
             enable_transfer_compression: init.enable_transfer_compression,
-            transfer_limits: init.transfer_limits,
             exec_transcripts: init.exec_transcripts,
             connection_rotate_after: init.connection_rotate_after,
             local_endpoint: init.local_endpoint,
@@ -143,11 +114,9 @@ impl BrokerState {
             prepend_tool_names: init.prepend_tool_names,
             tools: init.tools,
             port_forward_limits: init.port_forward_limits,
-            host_sandbox: init.host_sandbox,
-            host_filesystem: init.host_filesystem,
             sessions: init.sessions,
             exec_admission: Arc::new(tokio::sync::Mutex::new(())),
-            exec_work: Arc::new(StdMutex::new(tokio::task::JoinSet::new())),
+            owned_work: Arc::new(StdMutex::new(tokio::task::JoinSet::new())),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             non_resumable_operations: Arc::new(AtomicUsize::new(0)),
@@ -162,8 +131,8 @@ impl BrokerState {
         if !self.sessions.needs_retirement_recovery() {
             return;
         }
-        let state = self.exec_worker_state();
-        self.exec_work
+        let state = self.owned_worker_state();
+        self.owned_work
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .spawn(async move {
@@ -191,9 +160,9 @@ impl BrokerState {
 
     /// A task is owned by the caller's work group; its working state must not
     /// own that same group, otherwise a pending recovery keeps itself alive.
-    fn exec_worker_state(&self) -> Self {
+    pub(crate) fn owned_worker_state(&self) -> Self {
         let mut state = self.clone();
-        state.exec_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
+        state.owned_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
         state
     }
 
@@ -519,17 +488,17 @@ impl BrokerState {
         }
     }
 
-    async fn run_exec_work<T, F>(&self, work: F) -> anyhow::Result<T>
+    pub(crate) async fn run_owned_work<T, F>(&self, work: F) -> anyhow::Result<T>
     where
         T: Send + 'static,
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     {
         let (send, result) = tokio::sync::oneshot::channel();
         {
-            let mut tasks = self.exec_work.lock().unwrap_or_else(|p| p.into_inner());
+            let mut tasks = self.owned_work.lock().unwrap_or_else(|p| p.into_inner());
             while let Some(result) = tasks.try_join_next() {
                 if let Err(error) = result {
-                    tracing::error!(%error, "exec setup owner stopped unexpectedly");
+                    tracing::error!(%error, "operation owner stopped unexpectedly");
                 }
             }
             tasks.spawn(async move {
@@ -538,7 +507,7 @@ impl BrokerState {
         }
         result
             .await
-            .context("exec owner stopped before returning its result")?
+            .context("operation owner stopped before returning its result")?
     }
 
     pub(crate) async fn start_exec_command(
@@ -547,8 +516,8 @@ impl BrokerState {
         request: ExecStartRequest,
         startup_cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<StartedExecStream> {
-        let state = self.exec_worker_state();
-        self.run_exec_work(async move {
+        let state = self.owned_worker_state();
+        self.run_owned_work(async move {
             state
                 .start_exec_command_owned(target, request, startup_cancel)
                 .await
@@ -983,18 +952,20 @@ impl BrokerState {
         count
     }
 
-    pub(crate) async fn transfer_remote_target<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> anyhow::Result<RemoteTargetHandle<'a>> {
+    pub(crate) async fn transfer_endpoint(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<(Arc<crate::daemon_link::DaemonLink>, Duration)> {
         let target = self.verified_target(name).await?;
-        target
-            .as_remote()
-            .with_context(|| format!("target `{name}` is not a remote target"))
-    }
-
-    pub(crate) fn local_is_relay(&self) -> bool {
-        matches!(self.local_endpoint, LocalEndpoint::Relay(_))
+        let backend = target.backend();
+        let timeout = backend.remote_client().map_or_else(
+            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
+            crate::daemon_client::DaemonClient::request_timeout,
+        );
+        let link = target.daemon_link().with_context(|| {
+            format!("target `{name}` does not expose a mux connection for transfer")
+        })?;
+        Ok((link, timeout))
     }
 
     pub(crate) async fn port_forward_side(
@@ -1026,6 +997,54 @@ mod recovery_tests {
     use crate::config::BrokerConfig;
     use crate::exec_transcripts::ExecViewStatus;
     use crate::session_store::TranscriptEndpoint;
+
+    #[tokio::test]
+    async fn cancelled_waiter_retains_rotation_guard_until_owned_cleanup_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id": "a30fbd32-9e0a-48ab-a42a-90cdf032596e",
+            "state_dir": dir.path().join("state"),
+            "exec_output": { "dir": dir.path().join("transcripts") },
+        }))
+        .unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let owner_state = state.owned_worker_state();
+        let caller_state = state.clone();
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (cleanup, cleanup_rx) = tokio::sync::oneshot::channel();
+        let (finished, finished_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            caller_state
+                .run_owned_work(async move {
+                    let guard = owner_state.begin_non_resumable_operation();
+                    let _ = started.send(());
+                    let _ = cleanup_rx.await;
+                    drop(guard);
+                    let _ = finished.send(());
+                    Ok(())
+                })
+                .await
+        });
+        started_rx.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            state
+                .non_resumable_operations
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        cleanup.send(()).unwrap();
+        finished_rx.await.unwrap();
+        assert_eq!(
+            state
+                .non_resumable_operations
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
 
     #[tokio::test]
     async fn dropping_state_cancels_unavailable_retirement_recovery_without_a_reference_cycle() {

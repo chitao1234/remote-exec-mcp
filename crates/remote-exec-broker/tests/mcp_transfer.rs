@@ -84,10 +84,20 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
     assert_eq!(
         result.text_output,
         format!(
-            "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6\nReplaced existing destination: no",
+            "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nDestination state: created\nResolved destination mode: exact\nCommitted paths: {}\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6",
             authorized_path(&source),
+            authorized_path(&destination),
             authorized_path(&destination)
         )
+    );
+    assert_eq!(result.structured_content["destination_state"], "created");
+    assert_eq!(
+        result.structured_content["resolved_destination_mode"],
+        "exact"
+    );
+    assert_eq!(
+        result.structured_content["committed_paths"],
+        serde_json::json!([authorized_path(&destination)])
     );
     assert_eq!(result.structured_content["source_type"], "file");
     assert_eq!(result.structured_content["files_copied"], 1);
@@ -114,6 +124,7 @@ async fn transfer_files_defaults_to_merge_overwrite() {
 
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new\n");
     assert_eq!(result.structured_content["replaced"], false);
+    assert_eq!(result.structured_content["destination_state"], "merged");
 }
 
 #[tokio::test]
@@ -154,6 +165,14 @@ async fn transfer_files_into_directory_resolves_single_source_basename() {
     assert_eq!(
         result.structured_content["destination_mode"],
         "into_directory"
+    );
+    assert_eq!(
+        result.structured_content["resolved_destination_mode"],
+        "into_directory"
+    );
+    assert_eq!(
+        result.structured_content["committed_paths"],
+        serde_json::json!([authorized_path(&destination.join("artifact.txt"))])
     );
 }
 
@@ -310,7 +329,7 @@ async fn transfer_files_bundles_multiple_local_sources_into_destination_director
     );
     assert_eq!(result.structured_content["source_type"], "multiple");
     assert_eq!(result.structured_content["files_copied"], 2);
-    assert_eq!(result.structured_content["directories_copied"], 2);
+    assert_eq!(result.structured_content["directories_copied"], 1);
 }
 
 #[tokio::test]
@@ -512,4 +531,31 @@ async fn transfer_files_round_trips_a_large_file() {
         result.structured_content["resolved_destination"]["path"],
         authorized_path(&destination)
     );
+}
+
+#[tokio::test]
+async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snapshot() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.transfer_limits]\nmax_archive_bytes = 4\nmax_entry_bytes = 2",
+    )
+    .await;
+    let source = local_dir(&fixture).join("too-large.txt");
+    let destination = local_dir(&fixture).join("dest.txt");
+    std::fs::write(&source, "three").unwrap();
+    let result = fixture
+        .raw_call_tool(
+            "transfer_files",
+            transfer_payload(&source, &destination, None, false),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["kind"],
+        "resource_exhausted"
+    );
+    let partial = &result.structured_content["error"]["details"]["partial"];
+    assert_eq!(partial["destination_state"], "unchanged");
+    assert_eq!(partial["files"], 0);
+    assert_eq!(partial["bytes"], 0);
+    assert!(!destination.exists());
 }
