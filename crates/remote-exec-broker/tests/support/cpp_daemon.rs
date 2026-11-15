@@ -21,6 +21,30 @@ const CPP_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const CPP_READY_POLL: Duration = Duration::from_millis(50);
 static MISSING_CPP_DAEMON_WARNING: Once = Once::new();
 
+// Every broker fixture owns its transcript directory as well as its state.
+// Concurrent fixtures must not load/rotate the operator's default store.
+fn write_broker_config(path: &Path, body: String) -> std::io::Result<()> {
+    let mut config: toml::Table = toml::from_str(&body).expect("valid broker fixture config");
+    let output = config
+        .entry("exec_output")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("exec_output fixture table");
+    output.entry("dir").or_insert_with(|| {
+        toml::Value::String(
+            path.parent()
+                .expect("fixture directory")
+                .join("broker-transcripts")
+                .display()
+                .to_string(),
+        )
+    });
+    std::fs::write(
+        path,
+        toml::to_string(&config).expect("serialize broker fixture config"),
+    )
+}
+
 pub struct CppDaemonBrokerFixture {
     _tempdir: TempDir,
     #[cfg(feature = "broker-tls")]
@@ -235,7 +259,7 @@ impl CppDaemonBrokerFixture {
             "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nmux = {mux}\nexpected_daemon_name = \"{CPP_TARGET}\""
         );
 
-        std::fs::write(
+        write_broker_config(
             &broker_config,
             format!(
                 r#"{broker_id_line}state_dir = {state_dir}
@@ -443,7 +467,7 @@ impl CppMuxPairBrokerFixture {
         let state_dir = super::test_helpers::toml_string(
             &tempdir.path().join("broker-state").display().to_string(),
         );
-        std::fs::write(
+        write_broker_config(
             &broker_config,
             format!("state_dir = {state_dir}\n") + &target_configs.join("\n\n") + "\n",
         )
@@ -630,7 +654,7 @@ impl CrashableCppDaemonBrokerFixture {
         )
         .await;
 
-        std::fs::write(
+        write_broker_config(
             &broker_config,
             format!(
                 r#"[targets.{target}]
@@ -776,7 +800,7 @@ impl CppReverseBrokerFixture {
         let daemon_config = tempdir.path().join("daemon-cpp.ini");
         let daemon_workdir = tempdir.path().join("daemon-workdir");
         std::fs::create_dir_all(&daemon_workdir).unwrap();
-        std::fs::write(
+        write_broker_config(
             &broker_config,
             format!(
                 r#"[targets.{CPP_TARGET}]
