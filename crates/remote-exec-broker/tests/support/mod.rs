@@ -8,6 +8,7 @@ pub mod blocking_child_process;
 pub mod certs;
 pub mod cpp_daemon;
 pub mod fixture;
+pub mod forward_stub;
 pub mod reverse_peer;
 pub mod spawners;
 pub mod streamable_http_child;

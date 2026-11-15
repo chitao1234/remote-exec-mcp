@@ -36,6 +36,7 @@ pub(crate) use stub_daemon_image::set_image_read_response;
 
 #[derive(Clone)]
 pub(crate) struct StubDaemonState {
+    pub(super) forward: Arc<super::forward_stub::ForwardStub>,
     pub(super) transcript_dir: Arc<tempfile::TempDir>,
     pub(super) transcripts:
         Arc<tokio::sync::OnceCell<remote_exec_host::exec::transcript_store::TranscriptStore>>,
@@ -93,6 +94,7 @@ pub(super) fn stub_daemon_state(
     supports_pty: bool,
 ) -> StubDaemonState {
     StubDaemonState {
+        forward: Arc::new(super::forward_stub::ForwardStub::default()),
         transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
         transcripts: Arc::new(tokio::sync::OnceCell::new()),
         exec_attach_delay: Arc::new(Mutex::new(Duration::ZERO)),
@@ -395,6 +397,9 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
     if state.target_supports_file_tools {
         capabilities.push("file".to_string());
     }
+    if state.target_supports_port_forward {
+        capabilities.push("forward".to_string());
+    }
     capabilities.push("exec".to_string());
     capabilities.push("exec_stream".to_string());
     capabilities.push("transcript_sink".to_string());
@@ -439,6 +444,12 @@ async fn handle_stub_stream(
     state: StubDaemonState,
 ) -> anyhow::Result<()> {
     let (kind, body) = remote_exec_mux::read_frame(stream).await?;
+    if matches!(
+        kind,
+        MessageKind::ForwardRegister | MessageKind::ForwardRemove
+    ) {
+        return state.forward.handle(stream, kind, &body).await;
+    }
     if kind == MessageKind::ExecAttach {
         return stub_daemon_exec::attach(stream, state, &body).await;
     }

@@ -20,6 +20,10 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub fn forward_stub(&self) -> std::sync::Arc<super::forward_stub::ForwardStub> {
+        self.stub_state.forward.clone()
+    }
+
     pub fn exec_session_active(&self) -> bool {
         self.stub_state
             .exec_active
