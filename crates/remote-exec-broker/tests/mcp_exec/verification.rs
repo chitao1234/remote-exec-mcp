@@ -120,66 +120,6 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
 }
 
 #[tokio::test]
-async fn daemon_client_error_does_not_trigger_health_recheck() {
-    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
-    let before = fixture.health_call_count().await;
-
-    let error = fixture
-        .call_tool_error(
-            "apply_patch",
-            serde_json::json!({
-                "target": DEFAULT_TEST_TARGET,
-                "input": "*** Begin Patch\n*** Add File: missing-footer.txt\n+hello\n"
-            }),
-        )
-        .await;
-    assert!(error.contains("invalid patch footer"));
-
-    let outcome = support::test_helpers::poll_until_ready(
-        10,
-        Duration::from_millis(20),
-        || async { fixture.health_call_count().await > before },
-        || false,
-    )
-    .await;
-    assert_eq!(
-        outcome,
-        support::test_helpers::ReadinessWaitOutcome::TimedOut
-    );
-}
-
-#[tokio::test]
-async fn daemon_timeout_error_does_not_trigger_health_recheck() {
-    let fixture = support::spawners::spawn_broker_with_retryable_exec_write_error().await;
-    let before = fixture.health_call_count().await;
-    let session_id = fixture.start_running_session().await;
-
-    let error = fixture
-        .call_tool_error(
-            "write_stdin",
-            serde_json::json!({
-                "session_id": session_id,
-                "chars": "next",
-                "yield_time_ms": 10
-            }),
-        )
-        .await;
-    assert!(error.contains("request_timeout"), "{error}");
-
-    let outcome = support::test_helpers::poll_until_ready(
-        50,
-        Duration::from_millis(20),
-        || async { fixture.health_call_count().await > before },
-        || false,
-    )
-    .await;
-    assert_eq!(
-        outcome,
-        support::test_helpers::ReadinessWaitOutcome::TimedOut
-    );
-}
-
-#[tokio::test]
 async fn request_failure_does_not_probe_for_daemon_instance_changes() {
     let fixture = support::spawners::spawn_broker_with_retryable_exec_write_error().await;
 

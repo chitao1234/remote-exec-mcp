@@ -1,13 +1,9 @@
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::response::Response;
 use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWriteRequest, RpcErrorBody, RpcErrorCode,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, RpcErrorCode,
 };
 
 use super::StubDaemonState;
+use remote_exec_proto::error::Error as DomainError;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ExecWriteBehavior {
@@ -35,10 +31,11 @@ pub(crate) async fn set_exec_write_behavior(state: &StubDaemonState, behavior: E
     *state.exec_write_behavior.lock().await = behavior;
 }
 
+// Values are intentional here: malformed control payloads exercise decoding.
 pub(super) async fn exec_start(
-    State(state): State<StubDaemonState>,
-    Json(_req): Json<ExecStartRequest>,
-) -> Response {
+    state: StubDaemonState,
+    _req: ExecStartRequest,
+) -> serde_json::Value {
     let mut calls = state.exec_start_calls.lock().await;
     *calls += 1;
     if *calls > 1 {
@@ -66,21 +63,19 @@ pub(super) async fn exec_start(
         }
     };
 
-    (StatusCode::OK, Json(body)).into_response()
+    body
 }
 
+// Keep malformed payload injection separate from ordinary typed RPC helpers.
 pub(super) async fn exec_write(
-    State(state): State<StubDaemonState>,
-    Json(req): Json<ExecWriteRequest>,
-) -> Result<Response, (StatusCode, Json<RpcErrorBody>)> {
+    state: StubDaemonState,
+    req: ExecWriteRequest,
+) -> Result<serde_json::Value, DomainError> {
     let expected_daemon_session_id = state.daemon_session_id.lock().await.clone();
     if req.daemon_session_id != expected_daemon_session_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(RpcErrorBody::new(
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            )),
+        return Err(DomainError::new(
+            RpcErrorCode::UnknownSession,
+            "Unknown daemon session",
         ));
     }
 
@@ -91,21 +86,15 @@ pub(super) async fn exec_write(
         ExecWriteBehavior::Success => {}
         ExecWriteBehavior::TemporaryFailureOnce => {
             *behavior = ExecWriteBehavior::Success;
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RpcErrorBody::new_raw(
-                    "request_timeout",
-                    "temporary failure",
-                )),
+            return Err(DomainError::new(
+                RpcErrorCode::RequestTimeout,
+                "temporary failure",
             ));
         }
         ExecWriteBehavior::UnknownSession => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(RpcErrorBody::new(
-                    RpcErrorCode::UnknownSession,
-                    "Unknown daemon session",
-                )),
+            return Err(DomainError::new(
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
             ));
         }
         ExecWriteBehavior::MalformedCompletedMissingExitCode => {}
@@ -128,7 +117,7 @@ pub(super) async fn exec_write(
         }
     };
 
-    Ok((StatusCode::OK, Json(body)).into_response())
+    Ok(body)
 }
 
 pub(super) async fn attach(
@@ -231,6 +220,22 @@ pub(super) async fn attach(
     }
 }
 
+async fn wait_transcript_response(
+    stream: &mut remote_exec_mux::MuxStream,
+    state: &StubDaemonState,
+    kind: remote_exec_proto::generated::contract::MessageKind,
+) -> anyhow::Result<()> {
+    let mut blocked = state.transcript_blocked.subscribe();
+    let mut byte = [0u8; 1];
+    while *blocked.borrow_and_update() == Some(kind) {
+        tokio::select! {
+            changed = blocked.changed() => { changed?; }
+            _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => anyhow::bail!("transcript request cancelled"),
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn transcript(
     stream: &mut remote_exec_mux::MuxStream,
     state: StubDaemonState,
@@ -253,6 +258,10 @@ pub(super) async fn transcript(
     let opened = store
         .open_session(&open.public_session_id, "running")
         .await?;
+    state
+        .transcript_open_calls
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    wait_transcript_response(stream, &state, MessageKind::TranscriptOpen).await?;
     write_json(stream, MessageKind::TranscriptOpenResult, &opened).await?;
     loop {
         let (kind, body) = read_frame(stream).await?;
@@ -267,6 +276,11 @@ pub(super) async fn transcript(
                 store
                     .append(&open.public_session_id, header.from_offset, &bytes)
                     .await?;
+                state
+                    .transcript_append_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                wait_transcript_response(stream, &state, MessageKind::TranscriptAppendHeader)
+                    .await?;
                 write_json(
                     stream,
                     MessageKind::TranscriptAck,
@@ -278,6 +292,10 @@ pub(super) async fn transcript(
             }
             MessageKind::TranscriptRead => {
                 let request: TranscriptRead = serde_json::from_slice(&body)?;
+                state
+                    .transcript_read_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                wait_transcript_response(stream, &state, MessageKind::TranscriptRead).await?;
                 let (earliest, total) = store.offsets(&open.public_session_id).await?;
                 let from = request.from_offset.max(earliest).min(total);
                 let bytes = store

@@ -78,8 +78,6 @@ mod tests {
                 last_error: Some("transport loss".to_string()),
             },
             active_tcp_streams: 1,
-            dropped_tcp_streams: 2,
-            dropped_udp_datagrams: 3,
             reconnect_attempts: 4,
             last_reconnect_at: Some(Timestamp::from_unix_secs(1715126400)),
             limits: ForwardPortLimitSummary {

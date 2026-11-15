@@ -160,26 +160,6 @@ template <std::size_t N> std::string encode_hex(const std::array<std::uint8_t, N
 
 } // namespace
 
-bool decode(const Json& value, HealthStatus* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("HealthStatus must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "ok") {
-        *out = HealthStatus::Ok;
-        return true;
-    }
-    return fail("unknown HealthStatus value", error);
-}
-
-Json encode(HealthStatus value) {
-    switch (value) {
-    case HealthStatus::Ok:
-        return "ok";
-    }
-    return "";
-}
-
 bool decode(const Json& value, ForwardProtocol* out, std::string* error) {
     if (!value.is_string()) {
         return fail("ForwardProtocol must be a string", error);
@@ -1065,58 +1045,6 @@ Json encode(const PatchApplyResponse& value) {
     if (value.environment_id.has) {
         out["environment_id"] = value.environment_id.value;
     }
-    return out;
-}
-
-bool decode(const Json& value, HealthCheckResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("HealthCheckResponse must be an object", error);
-    }
-    {
-        const auto it = value.find("status");
-        if (it == value.end()) {
-            return fail("HealthCheckResponse.status is required", error);
-        }
-        if (!decode(*it, &out->status, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("daemon_version");
-        if (it == value.end()) {
-            return fail("HealthCheckResponse.daemon_version is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_version,
-                "HealthCheckResponse.daemon_version",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("daemon_instance_id");
-        if (it == value.end()) {
-            return fail("HealthCheckResponse.daemon_instance_id is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_instance_id,
-                "HealthCheckResponse.daemon_instance_id",
-                error
-            )) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const HealthCheckResponse& value) {
-    Json out = Json::object();
-    out["status"] = encode(value.status);
-    out["daemon_version"] = value.daemon_version;
-    out["daemon_instance_id"] = value.daemon_instance_id;
     return out;
 }
 

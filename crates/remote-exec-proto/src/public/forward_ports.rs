@@ -125,12 +125,6 @@ pub struct ForwardPortEntry {
     pub listen_state: ForwardPortSideState,
     pub connect_state: ForwardPortSideState,
     pub active_tcp_streams: u64,
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub dropped_tcp_streams: u64,
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub dropped_udp_datagrams: u64,
     pub reconnect_attempts: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reconnect_at: Option<Timestamp>,
@@ -243,8 +237,6 @@ impl ForwardPortEntry {
                 last_error: None,
             },
             active_tcp_streams: 0,
-            dropped_tcp_streams: 0,
-            dropped_udp_datagrams: 0,
             reconnect_attempts: 0,
             last_reconnect_at: None,
             limits,

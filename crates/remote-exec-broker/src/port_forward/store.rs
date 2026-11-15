@@ -496,15 +496,6 @@ impl PortForwardStore {
         });
     }
 
-    pub(super) async fn record_dropped_tcp_streams(&self, forward_id: &str, count: u64) {
-        if count == 0 {
-            return;
-        }
-        self.mutate_entry(forward_id, |entry| {
-            entry.dropped_tcp_streams = entry.dropped_tcp_streams.saturating_add(count);
-        });
-    }
-
     pub(super) fn release_active_tcp_stream(&self, forward_id: &str) {
         self.mutate_entry(forward_id, |entry| {
             release_active_tcp_streams(entry, 1);

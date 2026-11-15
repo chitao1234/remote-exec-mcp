@@ -7,7 +7,7 @@ mod target;
 mod transfer;
 mod warning;
 
-pub use error::{RpcErrorBody, RpcErrorCode};
+pub use error::RpcErrorCode;
 pub use exec::{
     ExecCompletedResponse, ExecControlResponse, ExecOutputResponse, ExecPtySize, ExecResponse,
     ExecRunningResponse, ExecStartRequest, ExecWarning, ExecWriteRequest,
@@ -18,9 +18,7 @@ pub use file::{
 };
 pub use image::{ImageReadRequest, ImageReadResponse};
 pub use patch::{PatchApplyRequest, PatchApplyResponse};
-pub use target::{
-    DaemonIdentity, HealthCheckResponse, HealthStatus, TargetCapabilities, TargetInfoResponse,
-};
+pub use target::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
 pub use transfer::TransferWarning;
 pub use warning::WarningCode;
 

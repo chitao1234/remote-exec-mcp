@@ -7,9 +7,9 @@ use tempfile::TempDir;
 
 use super::stub_daemon::{
     ExecStartBehavior, ExecWriteBehavior, StubDaemonState, StubFileEditResponse,
-    StubFileReadResponse, StubFileWriteResponse, StubHealthResponse, StubImageReadResponse,
-    set_exec_start_behavior, set_exec_write_behavior, set_file_edit_response,
-    set_file_read_response, set_file_write_response, set_health_response, set_image_read_response,
+    StubFileReadResponse, StubFileWriteResponse, StubImageReadResponse, set_exec_start_behavior,
+    set_exec_write_behavior, set_file_edit_response, set_file_read_response,
+    set_file_write_response, set_image_read_response,
 };
 use super::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -20,6 +20,31 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub fn block_transcript(
+        &self,
+        kind: Option<remote_exec_proto::generated::contract::MessageKind>,
+    ) {
+        self.stub_state.transcript_blocked.send_replace(kind);
+    }
+
+    pub fn transcript_open_count(&self) -> usize {
+        self.stub_state
+            .transcript_open_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn transcript_append_count(&self) -> usize {
+        self.stub_state
+            .transcript_append_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn transcript_read_count(&self) -> usize {
+        self.stub_state
+            .transcript_read_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn forward_stub(&self) -> std::sync::Arc<super::forward_stub::ForwardStub> {
         self.stub_state.forward.clone()
     }
@@ -179,14 +204,6 @@ impl BrokerFixture {
 
     pub async fn exec_start_calls(&self) -> usize {
         *self.stub_state.exec_start_calls.lock().await
-    }
-
-    pub async fn health_call_count(&self) -> usize {
-        *self.stub_state.health_calls.lock().await
-    }
-
-    pub async fn set_health_response(&self, response: StubHealthResponse) {
-        set_health_response(&self.stub_state, response).await;
     }
 
     pub async fn last_patch_request(&self) -> Option<remote_exec_proto::rpc::PatchApplyRequest> {

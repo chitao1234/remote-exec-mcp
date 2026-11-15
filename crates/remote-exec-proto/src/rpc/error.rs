@@ -1,11 +1,3 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RpcErrorBody {
-    code: String,
-    pub message: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcErrorCode {
     BadRequest,
@@ -267,30 +259,6 @@ impl RpcErrorCode {
     /// Whether a retry may succeed.
     pub fn retryable(self) -> bool {
         self.spec().retryable
-    }
-}
-
-impl RpcErrorBody {
-    pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code: code.wire_value().to_string(),
-            message: message.into(),
-        }
-    }
-
-    pub fn new_raw(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-
-    pub fn code(&self) -> Option<RpcErrorCode> {
-        RpcErrorCode::from_wire_value(&self.code)
-    }
-
-    pub fn wire_code(&self) -> &str {
-        &self.code
     }
 }
 

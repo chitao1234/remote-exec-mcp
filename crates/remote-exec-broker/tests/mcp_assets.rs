@@ -1,8 +1,8 @@
 mod support;
 
-use axum::http::StatusCode;
 use image::{ImageBuffer, Rgba};
-use remote_exec_proto::rpc::{RpcErrorBody, RpcErrorCode};
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_test_support::test_helpers::{
     DEFAULT_TEST_TARGET, XP_TEST_TARGET, utf16le_bom_bytes,
 };
@@ -421,13 +421,11 @@ async fn view_image_keeps_input_image_content_when_broker_disables_structured_co
 async fn view_image_returns_text_only_errors_without_input_image_content() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture
-        .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error {
-            status: StatusCode::BAD_REQUEST,
-            body: RpcErrorBody::new(
+        .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error(DomainError::new(
                 RpcErrorCode::ImageMissing,
                 "unable to locate image at `/tmp/chart.png`: No such file or directory (os error 2)",
-            ),
-        })
+            ))
+        )
         .await;
 
     let result = fixture
@@ -460,13 +458,11 @@ async fn view_image_returns_text_only_errors_without_input_image_content() {
 async fn view_image_invalid_detail_matches_daemon_message() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture
-        .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error {
-            status: StatusCode::BAD_REQUEST,
-            body: RpcErrorBody::new(
+        .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error(DomainError::new(
                 RpcErrorCode::InvalidDetail,
                 "view_image.detail only supports `original`; omit `detail` for default resized behavior, got `low`",
-            ),
-        })
+            ).with_details(serde_json::json!({"accepted_detail": "original"})))
+        )
         .await;
 
     let result = fixture
@@ -481,6 +477,10 @@ async fn view_image_invalid_detail_matches_daemon_message() {
         .await;
 
     assert!(result.is_error);
+    assert_eq!(
+        result.structured_content["error"]["details"]["accepted_detail"],
+        "original"
+    );
     support::assert_correlated_tool_error(
         &result.text_output,
         "view_image",
@@ -574,7 +574,6 @@ async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_s
 async fn list_targets_reads_connection_snapshot_without_network_requests() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let metadata_before = fixture.target_info_call_count().await;
-    let pings_before = fixture.health_call_count().await;
     for _ in 0..3 {
         let listed = fixture
             .call_tool("list_targets", serde_json::json!({}))
@@ -582,5 +581,4 @@ async fn list_targets_reads_connection_snapshot_without_network_requests() {
         assert!(listed.structured_content["targets"][0]["daemon_info"].is_object());
     }
     assert_eq!(fixture.target_info_call_count().await, metadata_before);
-    assert_eq!(fixture.health_call_count().await, pings_before);
 }

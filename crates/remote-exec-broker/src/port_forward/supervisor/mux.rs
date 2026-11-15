@@ -535,9 +535,6 @@ async fn run_relay(
                 .try_reserve_active_tcp_stream(forward_id.as_str(), max_streams)
                 .await
             {
-                store
-                    .record_dropped_tcp_streams(forward_id.as_str(), 1)
-                    .await;
                 continue;
             }
             let connect_link = connect_link.clone();

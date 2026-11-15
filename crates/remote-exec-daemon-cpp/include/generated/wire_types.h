@@ -17,10 +17,6 @@ template <typename T> struct Optional {
     T value{};
 };
 
-enum class HealthStatus {
-    Ok,
-};
-
 // Transport protocol of a forward.
 enum class ForwardProtocol {
     // Stream-oriented TCP.
@@ -213,12 +209,6 @@ struct PatchApplyResponse {
     Optional<std::string> daemon_instance_id{};
     std::vector<std::string> updated_paths{};
     Optional<std::string> environment_id{};
-};
-
-struct HealthCheckResponse {
-    HealthStatus status{};
-    std::string daemon_version{};
-    std::string daemon_instance_id{};
 };
 
 struct DaemonIdentity {

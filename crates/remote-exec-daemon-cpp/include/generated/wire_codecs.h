@@ -10,9 +10,6 @@
 namespace remote_exec {
 namespace wire {
 
-bool decode(const Json& value, HealthStatus* out, std::string* error);
-Json encode(HealthStatus value);
-
 bool decode(const Json& value, ForwardProtocol* out, std::string* error);
 Json encode(ForwardProtocol value);
 
@@ -81,9 +78,6 @@ Json encode(const PatchApplyRequest& value);
 
 bool decode(const Json& value, PatchApplyResponse* out, std::string* error);
 Json encode(const PatchApplyResponse& value);
-
-bool decode(const Json& value, HealthCheckResponse* out, std::string* error);
-Json encode(const HealthCheckResponse& value);
 
 bool decode(const Json& value, DaemonIdentity* out, std::string* error);
 Json encode(const DaemonIdentity& value);

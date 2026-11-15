@@ -2,22 +2,18 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use futures_util::FutureExt;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
     DaemonIdentity, ExecStartRequest, ExecWarning, ExecWriteRequest, FileEditRequest,
-    FileReadRequest, FileWriteRequest, HealthCheckResponse, HealthStatus, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorBody, RpcErrorCode,
-    TargetCapabilities, TargetInfoResponse,
+    FileReadRequest, FileWriteRequest, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use super::test_helpers::DEFAULT_TEST_TARGET;
+use remote_exec_proto::error::Error as DomainError;
 
 #[path = "stub_daemon_exec.rs"]
 mod stub_daemon_exec;
@@ -38,6 +34,10 @@ pub(crate) use stub_daemon_image::set_image_read_response;
 pub(crate) struct StubDaemonState {
     pub(super) forward: Arc<super::forward_stub::ForwardStub>,
     pub(super) transcript_dir: Arc<tempfile::TempDir>,
+    pub(super) transcript_blocked: tokio::sync::watch::Sender<Option<MessageKind>>,
+    pub(super) transcript_open_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) transcript_append_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) transcript_read_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) transcripts:
         Arc<tokio::sync::OnceCell<remote_exec_host::exec::transcript_store::TranscriptStore>>,
     pub(super) exec_attach_delay: Arc<Mutex<Duration>>,
@@ -64,8 +64,6 @@ pub(crate) struct StubDaemonState {
     pub(super) exec_start_warnings: Arc<Mutex<Vec<ExecWarning>>>,
     pub(super) exec_start_calls: Arc<Mutex<usize>>,
     pub(super) target_info_calls: Arc<Mutex<usize>>,
-    pub(super) health_calls: Arc<Mutex<usize>>,
-    pub(super) health_response: Arc<Mutex<StubHealthResponse>>,
     pub(super) last_exec_write_request: Arc<Mutex<Option<ExecWriteRequest>>>,
     pub(super) last_patch_request: Arc<Mutex<Option<PatchApplyRequest>>>,
     pub(super) last_file_read_request: Arc<Mutex<Option<remote_exec_proto::rpc::FileReadRequest>>>,
@@ -79,18 +77,6 @@ pub(crate) struct StubDaemonState {
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum StubHealthResponse {
-    Ok,
-    DelayedOk {
-        delay: Duration,
-    },
-    RpcError {
-        status: StatusCode,
-        body: RpcErrorBody,
-    },
-}
-
 pub(super) fn stub_daemon_state(
     target: &str,
     exec_write_behavior: ExecWriteBehavior,
@@ -100,6 +86,10 @@ pub(super) fn stub_daemon_state(
     StubDaemonState {
         forward: Arc::new(super::forward_stub::ForwardStub::default()),
         transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
+        transcript_blocked: tokio::sync::watch::channel(None).0,
+        transcript_open_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        transcript_append_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        transcript_read_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         transcripts: Arc::new(tokio::sync::OnceCell::new()),
         exec_attach_delay: Arc::new(Mutex::new(Duration::ZERO)),
         exec_attach_blocked: tokio::sync::watch::channel(false).0,
@@ -125,8 +115,6 @@ pub(super) fn stub_daemon_state(
         exec_start_warnings: Arc::new(Mutex::new(Vec::new())),
         exec_start_calls: Arc::new(Mutex::new(0)),
         target_info_calls: Arc::new(Mutex::new(0)),
-        health_calls: Arc::new(Mutex::new(0)),
-        health_response: Arc::new(Mutex::new(StubHealthResponse::Ok)),
         last_exec_write_request: Arc::new(Mutex::new(None)),
         last_patch_request: Arc::new(Mutex::new(None)),
         last_file_read_request: Arc::new(Mutex::new(None)),
@@ -172,10 +160,6 @@ pub(super) fn set_port_forward_support(state: &mut StubDaemonState, enabled: boo
 
 pub(super) fn set_file_tool_support(state: &mut StubDaemonState, enabled: bool) {
     state.target_supports_file_tools = enabled;
-}
-
-pub(crate) async fn set_health_response(state: &StubDaemonState, response: StubHealthResponse) {
-    *state.health_response.lock().await = response;
 }
 
 async fn spawn_stub_task(
@@ -276,33 +260,11 @@ pub(crate) async fn spawn_plain_http_stub_on_listener(
     spawn_named_plain_http_daemon_on_listener(listener, state).await;
 }
 
-async fn health(State(state): State<StubDaemonState>) -> Response {
-    *state.health_calls.lock().await += 1;
-    match state.health_response.lock().await.clone() {
-        StubHealthResponse::Ok => Json(HealthCheckResponse {
-            status: HealthStatus::Ok,
-            daemon_version: "0.1.0".to_string(),
-            daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
-        })
-        .into_response(),
-        StubHealthResponse::DelayedOk { delay } => {
-            tokio::time::sleep(delay).await;
-            Json(HealthCheckResponse {
-                status: HealthStatus::Ok,
-                daemon_version: "0.1.0".to_string(),
-                daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
-            })
-            .into_response()
-        }
-        StubHealthResponse::RpcError { status, body } => (status, Json(body)).into_response(),
-    }
-}
-
-async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoResponse> {
+async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
     *state.target_info_calls.lock().await += 1;
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
-    Json(TargetInfoResponse {
+    TargetInfoResponse {
         exec_yield_policy: remote_exec_host::config::YieldTimeConfig::default().into(),
         daemon_id: "stub-daemon".to_string(),
         target: state.target,
@@ -322,41 +284,35 @@ async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoRes
         },
         supports_image_read: true,
         supports_transfer_compression: state.target_supports_transfer_compression,
-    })
+    }
 }
 
 async fn patch_apply(
-    State(state): State<StubDaemonState>,
-    Json(req): Json<PatchApplyRequest>,
-) -> Result<Json<PatchApplyResponse>, (StatusCode, Json<RpcErrorBody>)> {
+    state: StubDaemonState,
+    req: PatchApplyRequest,
+) -> Result<PatchApplyResponse, DomainError> {
     *state.last_patch_request.lock().await = Some(req.clone());
     let lines = req.patch.lines().collect::<Vec<_>>();
     if lines.first().copied().map(trim_horizontal) != Some("*** Begin Patch") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(RpcErrorBody::new(
-                RpcErrorCode::PatchFailed,
-                "invalid patch header",
-            )),
+        return Err(DomainError::new(
+            RpcErrorCode::PatchFailed,
+            "invalid patch header",
         ));
     }
     if lines.last().copied().map(trim_horizontal) != Some("*** End Patch") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(RpcErrorBody::new(
-                RpcErrorCode::PatchFailed,
-                "invalid patch footer",
-            )),
+        return Err(DomainError::new(
+            RpcErrorCode::PatchFailed,
+            "invalid patch footer",
         ));
     }
 
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
-    Ok(Json(PatchApplyResponse {
+    Ok(PatchApplyResponse {
         output: "Success. Updated the following files:\nA hello.txt\n".to_string(),
         daemon_instance_id: Some(daemon_instance_id),
         updated_paths: vec!["A hello.txt".to_string()],
         environment_id: None,
-    }))
+    })
 }
 
 fn trim_horizontal(value: &str) -> &str {
@@ -475,17 +431,17 @@ async fn handle_stub_stream(
     let response_kind = operation.response_kind();
     match operation {
         remote_exec_mux::RpcOperation::TargetInfo => {
-            let Json(response) = target_info(State(state)).await;
+            let response = target_info(state).await;
             remote_exec_mux::write_json(stream, response_kind, &response).await?;
         }
         remote_exec_mux::RpcOperation::ExecStart => {
             let request: ExecStartRequest = serde_json::from_slice(&body)?;
-            let response = stub_daemon_exec::exec_start(State(state.clone()), Json(request)).await;
+            let response = stub_daemon_exec::exec_start(state.clone(), request).await;
             let session_id = state.daemon_session_id.lock().await.clone();
             let delay = *state.exec_start_delay.lock().await;
             let mut byte = [0u8; 1];
             let response_sent = tokio::select! {
-                _ = tokio::time::sleep(delay) => write_stub_response(stream, response_kind, response).await,
+                _ = tokio::time::sleep(delay) => remote_exec_mux::write_json(stream, response_kind, &response).await.map_err(anyhow::Error::from),
                 _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => Err(anyhow::anyhow!("start cancelled before response")),
             };
             let accepted = match response_sent {
@@ -517,14 +473,12 @@ async fn handle_stub_stream(
         }
         remote_exec_mux::RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = serde_json::from_slice(&body)?;
-            match stub_daemon_exec::exec_write(State(state), Json(request)).await {
-                Ok(response) => {
-                    write_stub_response(stream, response_kind, response).await?;
-                }
-                Err((_, Json(body))) => {
-                    write_stub_error(stream, body).await?;
-                }
-            }
+            write_stub_result(
+                stream,
+                response_kind,
+                stub_daemon_exec::exec_write(state, request).await,
+            )
+            .await?;
         }
         remote_exec_mux::RpcOperation::ExecTerminate => {
             state
@@ -555,79 +509,57 @@ async fn handle_stub_stream(
         }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = serde_json::from_slice(&body)?;
-            match patch_apply(State(state), Json(request)).await {
-                Ok(Json(response)) => {
-                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
-                }
-                Err((_, Json(body))) => write_stub_error(stream, body).await?,
-            }
+            write_stub_result(stream, response_kind, patch_apply(state, request).await).await?;
         }
         remote_exec_mux::RpcOperation::ImageRead => {
             let request: ImageReadRequest = serde_json::from_slice(&body)?;
-            match stub_daemon_image::image_read(State(state), Json(request)).await {
-                Ok(Json(response)) => {
-                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
-                }
-                Err((_, Json(body))) => write_stub_error(stream, body).await?,
-            }
+            write_stub_result(
+                stream,
+                response_kind,
+                stub_daemon_image::image_read(state, request).await,
+            )
+            .await?;
         }
         remote_exec_mux::RpcOperation::FileRead => {
             let request: FileReadRequest = serde_json::from_slice(&body)?;
-            match stub_daemon_file::file_read(State(state), Json(request)).await {
-                Ok(Json(response)) => {
-                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
-                }
-                Err((_, Json(body))) => write_stub_error(stream, body).await?,
-            }
+            write_stub_result(
+                stream,
+                response_kind,
+                stub_daemon_file::file_read(state, request).await,
+            )
+            .await?;
         }
         remote_exec_mux::RpcOperation::FileWrite => {
             let request: FileWriteRequest = serde_json::from_slice(&body)?;
-            match stub_daemon_file::file_write(State(state), Json(request)).await {
-                Ok(Json(response)) => {
-                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
-                }
-                Err((_, Json(body))) => write_stub_error(stream, body).await?,
-            }
+            write_stub_result(
+                stream,
+                response_kind,
+                stub_daemon_file::file_write(state, request).await,
+            )
+            .await?;
         }
         remote_exec_mux::RpcOperation::FileEdit => {
             let request: FileEditRequest = serde_json::from_slice(&body)?;
-            match stub_daemon_file::file_edit(State(state), Json(request)).await {
-                Ok(Json(response)) => {
-                    remote_exec_mux::write_json(stream, response_kind, &response).await?;
-                }
-                Err((_, Json(body))) => write_stub_error(stream, body).await?,
-            }
+            write_stub_result(
+                stream,
+                response_kind,
+                stub_daemon_file::file_edit(state, request).await,
+            )
+            .await?;
         }
     }
     let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
     Ok(())
 }
 
-async fn write_stub_response(
+async fn write_stub_result<T: serde::Serialize>(
     stream: &mut remote_exec_mux::MuxStream,
     kind: MessageKind,
-    response: axum::response::Response,
+    result: Result<T, DomainError>,
 ) -> anyhow::Result<()> {
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    if status.is_success() {
-        remote_exec_mux::write_frame(stream, kind, &bytes).await?;
-        Ok(())
-    } else {
-        let body: RpcErrorBody = serde_json::from_slice(&bytes)?;
-        write_stub_error(stream, body).await
+    match result {
+        Ok(response) => remote_exec_mux::write_json(stream, kind, &response).await?,
+        Err(error) => remote_exec_mux::write_error(stream, &error).await?,
     }
-}
-
-async fn write_stub_error(
-    stream: &mut remote_exec_mux::MuxStream,
-    body: RpcErrorBody,
-) -> anyhow::Result<()> {
-    let wire_code = body.wire_code().to_string();
-    let error = match body.code() {
-        Some(code) => remote_exec_proto::error::Error::new(code, body.message),
-        None => remote_exec_proto::error::Error::unknown(wire_code, body.message),
-    };
-    remote_exec_mux::write_error(stream, &error).await?;
     Ok(())
 }
