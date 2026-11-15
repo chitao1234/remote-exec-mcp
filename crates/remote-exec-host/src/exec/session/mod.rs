@@ -26,8 +26,6 @@ pub use live::LiveSession;
 pub use output_pump::{OutputState, ReplaySnapshot, SessionAttachment, SessionExit, SessionOutput};
 pub use session_tail::{SessionEvent, SessionTail};
 
-pub(crate) use live::OutputWait;
-
 #[cfg(windows)]
 use capability::portable_pty_probe;
 #[cfg(all(windows, feature = "winpty"))]
@@ -46,7 +44,6 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::config::PtyMode;
-    use crate::exec::output;
 
     #[cfg(all(windows, not(feature = "winpty")))]
     use super::capability::validate_pty_mode;
@@ -176,7 +173,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_after_exit_waits_for_delayed_pipe_output_until_channel_closes() {
+    async fn capture_keeps_delayed_pipe_output_after_exit() {
         let (sender, receiver) = unbounded_channel();
         let mut session = finished_pipe_session(receiver).await;
 
@@ -191,9 +188,10 @@ mod tests {
                 .expect("second delayed chunk");
         });
 
-        let output = output::drain_after_exit(&mut session)
-            .await
-            .expect("exit drain should succeed");
+        let capture = session.output_handle();
+        capture.report_exit(super::SessionExit::Exited(0));
+        assert!(capture.wait_finished(Duration::from_secs(5)).await);
+        let output = session.read_available().await.expect("captured output");
 
         assert_eq!(output, "delayed tail");
     }

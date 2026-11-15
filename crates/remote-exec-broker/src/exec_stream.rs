@@ -7,7 +7,7 @@ pub(crate) struct ExecAckRequest {
     pub(crate) through_offset: u64,
     pub(crate) terminal: bool,
     pub(crate) caller_fetch: bool,
-    pub(crate) written: Option<oneshot::Sender<()>>,
+    pub(crate) confirmed: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -22,7 +22,7 @@ impl ExecAcker {
                 through_offset,
                 terminal: false,
                 caller_fetch: true,
-                written: None,
+                confirmed: None,
             })
             .await
             .is_ok()
@@ -61,7 +61,7 @@ impl ExecStream {
                 through_offset,
                 terminal: false,
                 caller_fetch: false,
-                written: None,
+                confirmed: None,
             })
             .await;
     }
@@ -74,7 +74,7 @@ impl ExecStream {
                 through_offset,
                 terminal: true,
                 caller_fetch: false,
-                written: Some(written),
+                confirmed: Some(written),
             })
             .await
             .is_err()

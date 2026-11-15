@@ -143,11 +143,13 @@ pub struct ReplayInfo {
 }
 
 /// Acknowledge output the broker has durably forwarded.
+/// The daemon echoes a terminal acknowledgement after retiring the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecAck {
     /// Durable logical offset.
     pub through_offset: u64,
-    /// The broker received the terminal exit event after all output through this offset.
+    /// Broker: all output and the exit event were received. Daemon reply: the
+    /// session and its ownership slot have been retired.
     pub terminal: bool,
     /// The broker completed a caller fetch and advanced its durable cursor.
     #[serde(default)]

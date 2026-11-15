@@ -162,3 +162,22 @@ const fn default_write_stdin_poll_yield_time() -> YieldTimeOperationConfig {
 const fn default_write_stdin_input_yield_time() -> YieldTimeOperationConfig {
     YieldTimeOperationConfig::new(250, 30_000, 250)
 }
+
+impl From<YieldTimeConfig> for remote_exec_proto::wire_contract::ExecYieldPolicy {
+    fn from(config: YieldTimeConfig) -> Self {
+        fn bucket(
+            config: YieldTimeOperationConfig,
+        ) -> remote_exec_proto::wire_contract::ExecYieldTime {
+            remote_exec_proto::wire_contract::ExecYieldTime {
+                default_ms: config.default_ms,
+                min_ms: config.min_ms,
+                max_ms: config.max_ms,
+            }
+        }
+        Self {
+            exec_command: bucket(config.exec_command),
+            write_stdin_poll: bucket(config.write_stdin_poll),
+            write_stdin_input: bucket(config.write_stdin_input),
+        }
+    }
+}

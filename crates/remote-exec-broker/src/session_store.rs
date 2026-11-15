@@ -32,6 +32,8 @@ pub struct SessionRecord {
     pub last_used_order: u64,
     #[serde(default)]
     pub finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_exit: Option<remote_exec_proto::wire_contract::ExecExit>,
     #[serde(default)]
     pub evicting: bool,
     pub transcript_endpoint: TranscriptEndpoint,
@@ -213,6 +215,29 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Keep the terminal event before acknowledging retirement at the daemon.
+    pub async fn mark_exited(
+        &self,
+        session_id: &str,
+        exit: remote_exec_proto::wire_contract::ExecExit,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock().await;
+        let Some(existing) = guard.sessions.get(session_id) else {
+            return Ok(());
+        };
+        if existing.finished && existing.terminal_exit.as_ref() == Some(&exit) {
+            return Ok(());
+        }
+        let mut candidate = guard.clone();
+        if let Some(record) = candidate.sessions.get_mut(session_id) {
+            record.finished = true;
+            record.terminal_exit = Some(exit);
+        }
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(())
+    }
+
     fn bump_use_order(store: &mut StoreFile) -> u64 {
         store.next_use_order = store.next_use_order.saturating_add(1);
         store.next_use_order
@@ -261,6 +286,7 @@ impl SessionStore {
             delivered_offset: 0,
             last_used_order: Self::bump_use_order(&mut candidate),
             finished: false,
+            terminal_exit: None,
             evicting: false,
             transcript_endpoint,
         };
@@ -398,6 +424,7 @@ mod tests {
             delivered_offset: 0,
             last_used_order: 0,
             finished: false,
+            terminal_exit: None,
             evicting: false,
             transcript_endpoint: TranscriptEndpoint::EmbeddedLocal,
         }

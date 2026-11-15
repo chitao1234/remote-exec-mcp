@@ -159,7 +159,7 @@ async fn daemon_timeout_error_does_not_trigger_health_recheck() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 10
             }),
         )
@@ -198,7 +198,7 @@ async fn request_failure_does_not_probe_for_daemon_instance_changes() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 10
             }),
         )

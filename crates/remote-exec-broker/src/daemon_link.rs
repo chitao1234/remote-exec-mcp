@@ -176,6 +176,19 @@ impl DaemonLink {
         let info = self
             .target_info(config.timeouts.startup_probe_timeout())
             .await?;
+        for bucket in [
+            info.exec_yield_policy.exec_command,
+            info.exec_yield_policy.write_stdin_poll,
+            info.exec_yield_policy.write_stdin_input,
+        ] {
+            if bucket.min_ms > bucket.max_ms
+                || !(bucket.min_ms..=bucket.max_ms).contains(&bucket.default_ms)
+            {
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "daemon advertised an invalid exec yield policy"
+                )));
+            }
+        }
         let checked = crate::target::ensure_expected_daemon_name(
             target_name,
             config.expected_daemon_name.as_deref(),
@@ -658,37 +671,39 @@ impl DaemonLink {
                 first_kind.name()
             ))
         })?;
-        let first_terminal = matches!(first_event, SessionEvent::Exit { .. });
-
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (event_tx, event_rx) = mpsc::channel(64);
         let (ack_tx, mut ack_rx) = mpsc::channel::<crate::exec_stream::ExecAckRequest>(64);
+        let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel::<ExecAck>();
         let _ = event_tx.send(first_event).await;
 
-        let reader_task = if first_terminal {
-            tokio::spawn(async move {})
-        } else {
-            tokio::spawn(async move {
-                loop {
-                    let Ok((kind, body)) = read_frame(&mut reader).await else {
-                        break;
-                    };
-                    if kind == MessageKind::Error {
-                        break;
-                    }
-                    let Some(event) = decode_exec_event(kind, &body) else {
-                        continue;
-                    };
-                    let terminal = matches!(event, SessionEvent::Exit { .. });
-                    if event_tx.send(event).await.is_err() {
-                        break;
-                    }
-                    if terminal {
-                        break;
-                    }
+        // ExecExit completes output delivery. The stream stays readable until
+        // the daemon confirms that terminal ACK retired its ownership slot.
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let Ok((kind, body)) = read_frame(&mut reader).await else {
+                    break;
+                };
+                if kind == MessageKind::Error {
+                    break;
                 }
-            })
-        };
+                if kind == MessageKind::ExecAck {
+                    if let Ok(ack) = serde_json::from_slice::<ExecAck>(&body) {
+                        if ack.terminal {
+                            let _ = terminal_tx.send(ack);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Some(event) = decode_exec_event(kind, &body) else {
+                    continue;
+                };
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
 
         let ack_task = tokio::spawn(async move {
             while let Some(request) = ack_rx.recv().await {
@@ -697,23 +712,33 @@ impl DaemonLink {
                     terminal: request.terminal,
                     caller_fetch: request.caller_fetch,
                 };
+                if request.terminal {
+                    let retired = tokio::time::timeout(CONTROL_TIMEOUT, async {
+                        write_json(&mut writer, MessageKind::ExecAck, &ack)
+                            .await
+                            .ok()?;
+                        let peer = terminal_rx.await.ok()?;
+                        if !peer.terminal || peer.through_offset < request.through_offset {
+                            return None;
+                        }
+                        tokio::io::AsyncWriteExt::shutdown(&mut writer).await.ok()?;
+                        Some(())
+                    })
+                    .await;
+                    if matches!(retired, Ok(Some(()))) {
+                        if let Some(confirmed) = request.confirmed {
+                            let _ = confirmed.send(());
+                        }
+                    }
+                    return;
+                }
                 if write_json(&mut writer, MessageKind::ExecAck, &ack)
                     .await
                     .is_err()
                 {
                     break;
                 }
-                if let Some(written) = request.written {
-                    if request.terminal {
-                        if tokio::io::AsyncWriteExt::shutdown(&mut writer)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let _ = written.send(());
-                        return;
-                    }
+                if let Some(written) = request.confirmed {
                     let _ = written.send(());
                 }
             }
@@ -731,7 +756,7 @@ impl DaemonLink {
         &self,
         request: &remote_exec_proto::rpc::ExecStartRequest,
         timeout: Duration,
-    ) -> Result<remote_exec_proto::rpc::ExecResponse, DaemonClientError> {
+    ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
         self.rpc_with_timeout(RpcOperation::ExecStart, request, timeout)
             .await
     }
@@ -740,7 +765,7 @@ impl DaemonLink {
         &self,
         request: &remote_exec_proto::rpc::ExecWriteRequest,
         timeout: Duration,
-    ) -> Result<remote_exec_proto::rpc::ExecResponse, DaemonClientError> {
+    ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
         self.rpc_with_timeout(RpcOperation::ExecWrite, request, timeout)
             .await
     }
@@ -1360,15 +1385,30 @@ mod tests {
                     workdir: None,
                     shell: None,
                     tty: false,
-                    yield_time_ms: Some(250),
-                    max_output_tokens: None,
                     login: None,
                 },
                 std::time::Duration::from_secs(10),
             )
             .await
             .unwrap();
-        assert!(response.output().output.contains("mux-link"));
+        let mut output = link
+            .attach_exec(&remote_exec_proto::wire_contract::ExecAttach {
+                daemon_session_id: response.daemon_session_id,
+                from_offset: 0,
+            })
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(event) = output.recv().await {
+            match event {
+                remote_exec_host::exec::session::SessionEvent::Output { text: chunk, .. } => {
+                    text.push_str(&chunk)
+                }
+                remote_exec_host::exec::session::SessionEvent::Exit { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(text, "mux-link");
 
         link.ping().await.unwrap();
         assert_eq!(

@@ -35,14 +35,6 @@ bool decode_bool(const Json& value, bool* out, const char* field, std::string* e
     return true;
 }
 
-bool decode_f64(const Json& value, double* out, const char* field, std::string* error) {
-    if (!value.is_number()) {
-        return fail(std::string(field) + " must be a number", error);
-    }
-    *out = value.get<double>();
-    return true;
-}
-
 bool require_integer(const Json& value, const char* field, std::string* error) {
     if (!value.is_number_integer() && !value.is_number_unsigned()) {
         return fail(std::string(field) + " must be an integer", error);
@@ -1252,9 +1244,102 @@ Json encode(const TargetCapabilities& value) {
     return out;
 }
 
+bool decode(const Json& value, ExecYieldTime* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecYieldTime must be an object", error);
+    }
+    {
+        const auto it = value.find("default_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.default_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->default_ms, "ExecYieldTime.default_ms", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("min_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.min_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->min_ms, "ExecYieldTime.min_ms", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.max_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->max_ms, "ExecYieldTime.max_ms", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecYieldTime& value) {
+    Json out = Json::object();
+    out["default_ms"] = value.default_ms;
+    out["min_ms"] = value.min_ms;
+    out["max_ms"] = value.max_ms;
+    return out;
+}
+
+bool decode(const Json& value, ExecYieldPolicy* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecYieldPolicy must be an object", error);
+    }
+    {
+        const auto it = value.find("exec_command");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.exec_command is required", error);
+        }
+        if (!decode(*it, &out->exec_command, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("write_stdin_poll");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.write_stdin_poll is required", error);
+        }
+        if (!decode(*it, &out->write_stdin_poll, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("write_stdin_input");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.write_stdin_input is required", error);
+        }
+        if (!decode(*it, &out->write_stdin_input, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecYieldPolicy& value) {
+    Json out = Json::object();
+    out["exec_command"] = encode(value.exec_command);
+    out["write_stdin_poll"] = encode(value.write_stdin_poll);
+    out["write_stdin_input"] = encode(value.write_stdin_input);
+    return out;
+}
+
 bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TargetInfoResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("exec_yield_policy");
+        if (it == value.end()) {
+            return fail("TargetInfoResponse.exec_yield_policy is required", error);
+        }
+        if (!decode(*it, &out->exec_yield_policy, error)) {
+            return false;
+        }
     }
     {
         const auto it = value.find("target");
@@ -1329,6 +1414,7 @@ bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
 
 Json encode(const TargetInfoResponse& value) {
     Json out = Json::object();
+    out["exec_yield_policy"] = encode(value.exec_yield_policy);
     out["target"] = value.target;
     out["daemon_id"] = value.daemon_id;
     out["daemon_instance_id"] = value.daemon_instance_id;
@@ -1422,34 +1508,6 @@ bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("yield_time_ms");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->yield_time_ms.value,
-                    "ExecStartRequest.yield_time_ms",
-                    error
-                )) {
-                return false;
-            }
-            out->yield_time_ms.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_output_tokens");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(
-                    *it,
-                    &out->max_output_tokens.value,
-                    "ExecStartRequest.max_output_tokens",
-                    error
-                )) {
-                return false;
-            }
-            out->max_output_tokens.has = true;
-        }
-    }
-    {
         const auto it = value.find("login");
         if (it != value.end() && !it->is_null()) {
             if (!decode_bool(*it, &out->login.value, "ExecStartRequest.login", error)) {
@@ -1471,12 +1529,6 @@ Json encode(const ExecStartRequest& value) {
         out["shell"] = value.shell.value;
     }
     out["tty"] = value.tty;
-    if (value.yield_time_ms.has) {
-        out["yield_time_ms"] = value.yield_time_ms.value;
-    }
-    if (value.max_output_tokens.has) {
-        out["max_output_tokens"] = value.max_output_tokens.value;
-    }
     if (value.login.has) {
         out["login"] = value.login.value;
     }
@@ -1511,34 +1563,6 @@ bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("yield_time_ms");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->yield_time_ms.value,
-                    "ExecWriteRequest.yield_time_ms",
-                    error
-                )) {
-                return false;
-            }
-            out->yield_time_ms.has = true;
-        }
-    }
-    {
-        const auto it = value.find("max_output_tokens");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(
-                    *it,
-                    &out->max_output_tokens.value,
-                    "ExecWriteRequest.max_output_tokens",
-                    error
-                )) {
-                return false;
-            }
-            out->max_output_tokens.has = true;
-        }
-    }
-    {
         const auto it = value.find("pty_size");
         if (it != value.end() && !it->is_null()) {
             if (!decode(*it, &out->pty_size.value, error)) {
@@ -1554,12 +1578,6 @@ Json encode(const ExecWriteRequest& value) {
     Json out = Json::object();
     out["daemon_session_id"] = value.daemon_session_id;
     out["chars"] = value.chars;
-    if (value.yield_time_ms.has) {
-        out["yield_time_ms"] = value.yield_time_ms.value;
-    }
-    if (value.max_output_tokens.has) {
-        out["max_output_tokens"] = value.max_output_tokens.value;
-    }
     if (value.pty_size.has) {
         out["pty_size"] = encode(value.pty_size.value);
     }
@@ -1647,85 +1665,35 @@ Json encode(const ExecWarning& value) {
     return out;
 }
 
-bool decode(const Json& value, ExecOutputResponse* out, std::string* error) {
+bool decode(const Json& value, ExecControlResponse* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("ExecOutputResponse must be an object", error);
+        return fail("ExecControlResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecControlResponse.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecControlResponse.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
     }
     {
         const auto it = value.find("daemon_instance_id");
         if (it == value.end()) {
-            return fail("ExecOutputResponse.daemon_instance_id is required", error);
+            return fail("ExecControlResponse.daemon_instance_id is required", error);
         }
         if (!decode_string(
                 *it,
                 &out->daemon_instance_id,
-                "ExecOutputResponse.daemon_instance_id",
+                "ExecControlResponse.daemon_instance_id",
                 error
             )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("running");
-        if (it == value.end()) {
-            return fail("ExecOutputResponse.running is required", error);
-        }
-        if (!decode_bool(*it, &out->running, "ExecOutputResponse.running", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("chunk_id");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->chunk_id.value, "ExecOutputResponse.chunk_id", error)) {
-                return false;
-            }
-            out->chunk_id.has = true;
-        }
-    }
-    {
-        const auto it = value.find("wall_time_seconds");
-        if (it == value.end()) {
-            return fail("ExecOutputResponse.wall_time_seconds is required", error);
-        }
-        if (!decode_f64(
-                *it,
-                &out->wall_time_seconds,
-                "ExecOutputResponse.wall_time_seconds",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("exit_code");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_i32(*it, &out->exit_code.value, "ExecOutputResponse.exit_code", error)) {
-                return false;
-            }
-            out->exit_code.has = true;
-        }
-    }
-    {
-        const auto it = value.find("original_token_count");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(
-                    *it,
-                    &out->original_token_count.value,
-                    "ExecOutputResponse.original_token_count",
-                    error
-                )) {
-                return false;
-            }
-            out->original_token_count.has = true;
-        }
-    }
-    {
-        const auto it = value.find("output");
-        if (it == value.end()) {
-            return fail("ExecOutputResponse.output is required", error);
-        }
-        if (!decode_string(*it, &out->output, "ExecOutputResponse.output", error)) {
             return false;
         }
     }
@@ -1733,7 +1701,7 @@ bool decode(const Json& value, ExecOutputResponse* out, std::string* error) {
         const auto it = value.find("warnings");
         if (it != value.end()) {
             if (!(*it).is_array()) {
-                return fail("ExecOutputResponse.warnings must be an array", error);
+                return fail("ExecControlResponse.warnings must be an array", error);
             }
             out->warnings.clear();
             for (const auto& item : (*it)) {
@@ -1748,63 +1716,14 @@ bool decode(const Json& value, ExecOutputResponse* out, std::string* error) {
     return true;
 }
 
-Json encode(const ExecOutputResponse& value) {
+Json encode(const ExecControlResponse& value) {
     Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
     out["daemon_instance_id"] = value.daemon_instance_id;
-    out["running"] = value.running;
-    if (value.chunk_id.has) {
-        out["chunk_id"] = value.chunk_id.value;
-    }
-    out["wall_time_seconds"] = value.wall_time_seconds;
-    if (value.exit_code.has) {
-        out["exit_code"] = value.exit_code.value;
-    }
-    if (value.original_token_count.has) {
-        out["original_token_count"] = value.original_token_count.value;
-    }
-    out["output"] = value.output;
     if (!value.warnings.empty()) {
         out["warnings"] = Json::array();
         for (const auto& item : value.warnings) {
             out["warnings"].push_back(encode(item));
-        }
-    }
-    return out;
-}
-
-bool decode(const Json& value, ExecResponseEnvelope* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecResponseEnvelope must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(
-                    *it,
-                    &out->daemon_session_id.value,
-                    "ExecResponseEnvelope.daemon_session_id",
-                    error
-                )) {
-                return false;
-            }
-            out->daemon_session_id.has = true;
-        }
-    }
-    if (!decode(value, &out->output, error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const ExecResponseEnvelope& value) {
-    Json out = Json::object();
-    if (value.daemon_session_id.has) {
-        out["daemon_session_id"] = value.daemon_session_id.value;
-    }
-    {
-        const Json flat = encode(value.output);
-        for (auto it = flat.begin(); it != flat.end(); ++it) {
-            out[it.key()] = it.value();
         }
     }
     return out;

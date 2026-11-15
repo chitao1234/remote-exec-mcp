@@ -21,6 +21,7 @@ pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> St
     format!("{warning_text}\n\n{text}")
 }
 
+#[cfg(test)]
 pub(super) fn format_exec_text(
     cmd: Option<&str>,
     response: &ExecResponse,

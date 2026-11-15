@@ -2,14 +2,14 @@ use std::time::Duration;
 
 use remote_exec_mux::{MuxStream, read_frame, read_response_json, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::{ExecResponse, ExecStartRequest, ExecWriteRequest};
+use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWriteRequest};
 use remote_exec_proto::wire_contract::{
-    ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExecTerminateRequest, ExecTerminateResponse,
-    ReplayInfo,
+    ExecAck, ExecOutputChunk, ExecTerminateRequest, ExecTerminateResponse, ReplayInfo,
 };
 
 mod support;
 
+use support::exec::{attach, collect_to_exit as pump_to_exit};
 use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -22,64 +22,21 @@ async fn start_detached(mux: &support::mux_client::TestMux, cmd: &str) -> String
                 workdir: None,
                 shell: None,
                 tty: false,
-                yield_time_ms: Some(250),
-                max_output_tokens: None,
                 login: None,
             },
         )
         .await;
-    let response: ExecResponse =
+    let response: ExecControlResponse =
         read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecStart)
             .await
             .unwrap();
-    assert!(
-        matches!(response, ExecResponse::Running(_)),
-        "command should still be running"
-    );
-    response
-        .daemon_session_id()
-        .expect("running response carries the daemon session id")
-        .to_string()
-}
-
-async fn attach(mux: &support::mux_client::TestMux, session_id: &str, from: u64) -> MuxStream {
-    let mut stream = mux.client.open_stream().await.unwrap();
-    write_json(
-        &mut stream,
-        MessageKind::ExecAttach,
-        &ExecAttach {
-            daemon_session_id: session_id.to_string(),
-            from_offset: from,
-        },
-    )
-    .await
-    .unwrap();
-    stream
+    response.daemon_session_id
 }
 
 async fn read_replay_info(stream: &mut MuxStream) -> ReplayInfo {
     let (kind, body) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ReplayInfo);
     serde_json::from_slice(&body).unwrap()
-}
-
-/// Read output chunks until the exit frame, returning the combined text.
-async fn pump_to_exit(stream: &mut MuxStream) -> (String, ExecExit) {
-    let mut text = String::new();
-    loop {
-        let (kind, body) = read_frame(stream).await.unwrap();
-        match kind {
-            MessageKind::ExecOutputChunk => {
-                let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
-                text.push_str(&chunk.text);
-            }
-            MessageKind::ExecExit => {
-                let exit: ExecExit = serde_json::from_slice(&body).unwrap();
-                return (text, exit);
-            }
-            other => panic!("unexpected attach frame: {}", other.name()),
-        }
-    }
 }
 
 #[tokio::test]
@@ -108,7 +65,7 @@ async fn attach_ack_trims_the_replay_window() {
     let mut stream = attach(&mux, &session_id, 0).await;
     let info = read_replay_info(&mut stream).await;
     assert_eq!(info.earliest_offset, 0);
-    assert_eq!(info.total_bytes, 8);
+    assert!(info.total_bytes <= 8);
 
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
@@ -119,7 +76,7 @@ async fn attach_ack_trims_the_replay_window() {
         &mut stream,
         MessageKind::ExecAck,
         &ExecAck {
-            through_offset: info.total_bytes,
+            through_offset: first.seq + first.text.len() as u64,
             terminal: false,
             caller_fetch: false,
         },
@@ -130,9 +87,9 @@ async fn attach_ack_trims_the_replay_window() {
     // The ack is applied asynchronously by the daemon.
     let reached = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let mut probe = attach(&mux, &session_id, info.total_bytes).await;
+            let mut probe = attach(&mux, &session_id, 8).await;
             let probe_info = read_replay_info(&mut probe).await;
-            if probe_info.earliest_offset >= info.total_bytes {
+            if probe_info.earliest_offset >= 8 {
                 return probe_info;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -140,7 +97,7 @@ async fn attach_ack_trims_the_replay_window() {
     })
     .await
     .expect("ack should trim the replay window");
-    assert!(reached.earliest_offset >= info.total_bytes);
+    assert!(reached.earliest_offset >= 8);
     assert!(reached.total_bytes >= reached.earliest_offset);
 }
 
@@ -148,7 +105,15 @@ async fn attach_ack_trims_the_replay_window() {
 async fn finished_exec_write_stays_attachable_until_terminal_ack() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
-    let session_id = start_detached(&mux, "printf head; sleep 0.5; printf tail").await;
+    let session_id = start_detached(&mux, "printf headtail; exit 7").await;
+    let mut initial = attach(&mux, &session_id, 0).await;
+    read_replay_info(&mut initial).await;
+    let (initial_output, initial_exit) = pump_to_exit(&mut initial).await;
+    assert_eq!(initial_output, "headtail");
+    assert_eq!(initial_exit.code, 7);
+    // Without terminal ACK a finished command must remain available to write
+    // control and to a subsequent replay attachment.
+    drop(initial);
 
     let mut write = mux
         .write_request(
@@ -156,23 +121,21 @@ async fn finished_exec_write_stays_attachable_until_terminal_ack() {
             &ExecWriteRequest {
                 daemon_session_id: session_id.clone(),
                 chars: String::new(),
-                yield_time_ms: Some(2000),
-                max_output_tokens: None,
                 pty_size: None,
             },
         )
         .await;
-    let completed: ExecResponse =
+    let completed: ExecControlResponse =
         read_response_json(&mut write, remote_exec_mux::RpcOperation::ExecWrite)
             .await
             .unwrap();
-    assert!(!completed.running());
+    assert_eq!(completed.daemon_session_id, session_id);
 
     let mut stream = attach(&mux, &session_id, 0).await;
     let replay = read_replay_info(&mut stream).await;
     let (output, exit) = pump_to_exit(&mut stream).await;
     assert_eq!(output, "headtail");
-    assert_eq!(exit.code, 0);
+    assert_eq!(exit.code, 7);
     write_json(
         &mut stream,
         MessageKind::ExecAck,
@@ -184,28 +147,21 @@ async fn finished_exec_write_stays_attachable_until_terminal_ack() {
     )
     .await
     .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecAck);
+    let retired: ExecAck = serde_json::from_slice(&body).unwrap();
+    assert!(retired.terminal);
+    assert_eq!(retired.through_offset, output.len() as u64);
     tokio::io::AsyncWriteExt::shutdown(&mut stream)
         .await
         .unwrap();
 
-    let mut terminal = None;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let mut probe = attach(&mux, &session_id, output.len() as u64).await;
-            let (kind, body) = read_frame(&mut probe).await.unwrap();
-            if kind == MessageKind::Error {
-                terminal = Some(
-                    serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(&body)
-                        .unwrap(),
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("terminal ack should release the finished session");
-    assert_eq!(terminal.unwrap().code, "unknown_session");
+    // Confirmation means the slot is already retired, without a settling wait.
+    let mut probe = attach(&mux, &session_id, output.len() as u64).await;
+    let (kind, body) = read_frame(&mut probe).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let terminal: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(terminal.code, "unknown_session");
 }
 
 #[tokio::test]
@@ -225,6 +181,17 @@ async fn terminate_owned_exec_waits_for_output_capture_to_finish() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
     let session_id = start_detached(&mux, "printf before; sleep 30").await;
+    let mut prefix = attach(&mux, &session_id, 0).await;
+    read_replay_info(&mut prefix).await;
+    let (kind, body) = read_frame(&mut prefix).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    assert_eq!(
+        serde_json::from_slice::<ExecOutputChunk>(&body)
+            .unwrap()
+            .text,
+        "before"
+    );
+    drop(prefix);
 
     let mut terminate = mux
         .write_request(

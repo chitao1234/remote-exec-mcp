@@ -1,7 +1,7 @@
 use remote_exec_mux::{MuxState, RpcOperation, read_response_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
-    ExecResponse, ExecStartRequest, ExecWriteRequest, TargetInfoResponse,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, TargetInfoResponse,
 };
 
 mod support;
@@ -30,16 +30,17 @@ async fn mux_target_info_and_exec_round_trip() {
                 workdir: None,
                 shell: None,
                 tty: false,
-                yield_time_ms: Some(250),
-                max_output_tokens: None,
                 login: None,
             },
         )
         .await;
-    let response: ExecResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
+    let response: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
         .await
         .unwrap();
-    assert!(response.output().output.contains("mux-ok"));
+    let mut output = support::exec::attach(&mux, &response.daemon_session_id, 0).await;
+    let (text, exit) = support::exec::collect_to_exit(&mut output).await;
+    assert_eq!(text, "mux-ok");
+    assert_eq!(exit.code, 0);
 }
 
 #[tokio::test]
@@ -94,19 +95,14 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
                 workdir: None,
                 shell: None,
                 tty: false,
-                yield_time_ms: Some(100),
-                max_output_tokens: None,
                 login: None,
             },
         )
         .await;
-    let started: ExecResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
+    let started: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
         .await
         .unwrap();
-    let daemon_session_id = started
-        .daemon_session_id()
-        .expect("broker A should own a live session")
-        .to_string();
+    let daemon_session_id = started.daemon_session_id.clone();
 
     let mut stream = broker_b
         .write_request(
@@ -114,13 +110,11 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             &ExecWriteRequest {
                 daemon_session_id: daemon_session_id.clone(),
                 chars: String::new(),
-                yield_time_ms: Some(0),
-                max_output_tokens: None,
                 pty_size: None,
             },
         )
         .await;
-    let error = read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+    let error = read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
         .await
         .expect_err("broker B must not access broker A's session");
     assert!(error.to_string().contains("unauthorized"), "{error}");
@@ -131,18 +125,16 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             &ExecWriteRequest {
                 daemon_session_id,
                 chars: String::new(),
-                yield_time_ms: Some(0),
-                max_output_tokens: None,
                 pty_size: None,
             },
         )
         .await;
-    read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+    read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
         .await
         .expect("broker A should still access its own session");
 }
 
-async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecResponse {
+async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecControlResponse {
     let mut stream = mux
         .write_request(
             RpcOperation::ExecStart,
@@ -151,8 +143,6 @@ async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecRespo
                 workdir: None,
                 shell: None,
                 tty: false,
-                yield_time_ms: Some(100),
-                max_output_tokens: None,
                 login: None,
             },
         )
@@ -178,10 +168,10 @@ async fn global_session_cap_evicts_same_broker_session() {
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
     let first = start_sleeping_session(&mux).await;
-    let first_session_id = first.daemon_session_id().unwrap().to_string();
+    let first_session_id = first.daemon_session_id.clone();
 
     let second = start_sleeping_session(&mux).await;
-    assert!(second.running());
+    assert!(!second.daemon_session_id.is_empty());
 
     let mut stream = mux
         .write_request(
@@ -189,14 +179,12 @@ async fn global_session_cap_evicts_same_broker_session() {
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
-                yield_time_ms: Some(0),
-                max_output_tokens: None,
                 pty_size: None,
             },
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+        read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );
@@ -212,10 +200,10 @@ async fn broker_session_quota_evicts_same_broker_session() {
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
     let first = start_sleeping_session(&mux).await;
-    let first_session_id = first.daemon_session_id().unwrap().to_string();
+    let first_session_id = first.daemon_session_id.clone();
 
     let second = start_sleeping_session(&mux).await;
-    assert!(second.running());
+    assert!(!second.daemon_session_id.is_empty());
 
     let mut stream = mux
         .write_request(
@@ -223,14 +211,12 @@ async fn broker_session_quota_evicts_same_broker_session() {
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
-                yield_time_ms: Some(0),
-                max_output_tokens: None,
                 pty_size: None,
             },
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
+        read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );

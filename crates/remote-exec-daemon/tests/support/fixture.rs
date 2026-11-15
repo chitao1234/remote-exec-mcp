@@ -29,6 +29,7 @@ impl TlsClientConfig {
 }
 
 pub struct DaemonFixture {
+    pub(super) exec_offsets: tokio::sync::Mutex<std::collections::HashMap<String, u64>>,
     pub _tempdir: TempDir,
     pub addr: SocketAddr,
     broker_id: String,
@@ -71,6 +72,7 @@ impl DaemonFixture {
         broker_id: String,
     ) -> Self {
         Self {
+            exec_offsets: Default::default(),
             _tempdir: tempdir,
             addr,
             broker_id,

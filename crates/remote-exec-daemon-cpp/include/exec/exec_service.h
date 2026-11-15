@@ -19,7 +19,7 @@
 
 class BlockingPool;
 struct ExecSession;
-struct ExecWaiter;
+struct ExecTerminationWaiter;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
 
@@ -27,7 +27,7 @@ struct ExecRpcOutcome {
     ExecRpcOutcome() : has_error(false), response(), error() {}
 
     bool has_error;
-    remote_exec::wire::ExecResponseEnvelope response;
+    remote_exec::wire::ExecControlResponse response;
     remote_exec::wire::Error error;
 };
 
@@ -35,15 +35,14 @@ using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
 using ExecTerminateCallback = std::function<void(bool, const std::string&)>;
 
 // Owns command sessions and advances them from one loop. Process spawn and
-// stdin writes run on the blocking pool; output, exit detection, and waiter
-// deadlines run on the session loop.
+// stdin writes run on the blocking pool; output, exit detection, and termination
+// completion run on the session loop.
 class ExecService {
 public:
     ExecService(
         const ExecRequestContext& request_context,
         const std::string& target,
         const std::string& daemon_instance_id,
-        const YieldTimeConfig& yield_time,
         unsigned long stdin_write_timeout_ms,
         unsigned long max_open_sessions,
         bool allow_exec,
@@ -80,42 +79,18 @@ private:
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     bool reserve_start_slot();
-    bool acquire_poll_slot(const std::shared_ptr<ExecSession>& session);
-    void release_poll_slot(const std::shared_ptr<ExecSession>& session);
-    void register_start(
-        const std::shared_ptr<ExecSession>& session,
-        unsigned long max_output_tokens,
-        unsigned long yield_ms,
-        const std::vector<ExecSessionWarning>& warnings,
-        const ExecCallback& done
-    );
-    void register_write(
-        const std::shared_ptr<ExecSession>& session,
-        unsigned long max_output_tokens,
-        unsigned long yield_ms,
-        const ExecCallback& done
-    );
+    bool acquire_control_slot(const std::shared_ptr<ExecSession>& session);
+    void release_control_slot(const std::shared_ptr<ExecSession>& session);
     void drain_all();
     void drain_session(const std::shared_ptr<ExecSession>& session);
-    std::shared_ptr<ExecWaiter> make_waiter(
-        const std::shared_ptr<ExecSession>& session,
-        unsigned long max_output_tokens,
-        unsigned long yield_ms,
-        const ExecCallback& done
-    );
-    void enqueue_waiter(const std::shared_ptr<ExecWaiter>& waiter);
-    void sync_waiter_output(const std::shared_ptr<ExecWaiter>& waiter);
-    void complete_waiters_for_session(const std::shared_ptr<ExecSession>& session);
-    void complete_waiter(const std::shared_ptr<ExecWaiter>& waiter);
+    void complete_terminations(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
-    void remove_session(const std::shared_ptr<ExecSession>& session);
-    void retire_session(const std::shared_ptr<ExecSession>& session);
-    ExecRpcOutcome make_response(
-        const ExecSessionResult& result,
-        unsigned long max_output_tokens
+    ExecRpcOutcome acknowledgement(
+        const std::shared_ptr<ExecSession>& session,
+        const std::vector<ExecSessionWarning>& warnings = std::vector<ExecSessionWarning>()
     ) const;
     ExecRpcOutcome disabled_response() const;
     ExecRpcOutcome busy_response() const;
@@ -123,7 +98,6 @@ private:
     ExecRequestContext request_;
     std::string target_;
     std::string daemon_instance_id_;
-    YieldTimeConfig yield_time_;
     unsigned long stdin_write_timeout_ms_;
     unsigned long max_open_sessions_;
     bool allow_exec_;
@@ -136,7 +110,7 @@ private:
     unsigned long pending_starts_;
 
     // Session-loop-only state.
-    std::map<std::uint64_t, std::shared_ptr<ExecWaiter>> waiters_;
-    std::uint64_t next_waiter_id_;
+    std::map<std::uint64_t, std::shared_ptr<ExecTerminationWaiter>> terminations_;
+    std::uint64_t next_termination_id_;
     std::atomic<bool> cancelled_;
 };

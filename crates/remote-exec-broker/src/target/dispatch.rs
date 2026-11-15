@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use remote_exec_proto::rpc::{
-    ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
@@ -21,12 +21,12 @@ trait TargetBackendClient: Send + Sync {
     fn exec_start<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>>;
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>>;
 
     fn exec_write<'a>(
         &'a self,
         req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>>;
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>>;
 
     fn exec_terminate<'a>(
         &'a self,
@@ -117,14 +117,14 @@ impl TargetBackend {
     pub(crate) async fn exec_start(
         &self,
         req: &ExecStartRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         self.client.exec_start(req).await
     }
 
     pub(crate) async fn exec_write(
         &self,
         req: &ExecWriteRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         self.client.exec_write(req).await
     }
 
@@ -213,14 +213,14 @@ impl TargetBackendClient for DaemonClient {
     fn exec_start<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
         Box::pin(DaemonClient::exec_start(self, req))
     }
 
     fn exec_write<'a>(
         &'a self,
         req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
         Box::pin(DaemonClient::exec_write(self, req))
     }
 
@@ -309,14 +309,14 @@ impl TargetBackendClient for LocalDaemonClient {
     fn exec_start<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::exec_start(self, req))
     }
 
     fn exec_write<'a>(
         &'a self,
         req: &'a ExecWriteRequest,
-    ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::exec_write(self, req))
     }
 

@@ -34,17 +34,11 @@ struct ExecStartRequestSpec {
     std::string windows_posix_root;
     bool login_requested;
     bool tty_requested;
-    bool has_yield_time_ms;
-    unsigned long yield_time_ms;
-    unsigned long max_output_tokens;
 };
 
 struct ExecWriteRequestSpec {
     std::string daemon_session_id;
     std::string chars;
-    bool has_yield_time_ms;
-    unsigned long yield_time_ms;
-    unsigned long max_output_tokens;
     ExecPtySizeSpec pty_size;
 };
 

@@ -9,10 +9,6 @@
 
 namespace {
 
-unsigned long requested_max_output_tokens(bool has_value, std::uint32_t value) {
-    return has_value ? static_cast<unsigned long>(value) : DEFAULT_MAX_OUTPUT_TOKENS;
-}
-
 ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecPtySize& size) {
     ExecPtySizeSpec result;
     result.present = false;
@@ -50,11 +46,6 @@ ExecStartRequestSpec prepare_exec_start_request(
     const remote_exec::wire::ExecStartRequest& request
 ) {
     ExecStartRequestSpec parsed;
-    parsed.has_yield_time_ms = request.yield_time_ms.has;
-    parsed.yield_time_ms =
-        request.yield_time_ms.has ? static_cast<unsigned long>(request.yield_time_ms.value) : 0UL;
-    parsed.max_output_tokens =
-        requested_max_output_tokens(request.max_output_tokens.has, request.max_output_tokens.value);
     parsed.cmd = request.cmd;
     parsed.tty_requested = request.tty;
     if (parsed.tty_requested && !context.capabilities.supports_pty) {
@@ -91,11 +82,6 @@ ExecWriteRequestSpec prepare_exec_write_request(
     const remote_exec::wire::ExecWriteRequest& request
 ) {
     ExecWriteRequestSpec parsed;
-    parsed.has_yield_time_ms = request.yield_time_ms.has;
-    parsed.yield_time_ms =
-        request.yield_time_ms.has ? static_cast<unsigned long>(request.yield_time_ms.value) : 0UL;
-    parsed.max_output_tokens =
-        requested_max_output_tokens(request.max_output_tokens.has, request.max_output_tokens.value);
     parsed.daemon_session_id = request.daemon_session_id;
     parsed.chars = request.chars;
     parsed.pty_size = requested_pty_size(request.pty_size.has, request.pty_size.value);

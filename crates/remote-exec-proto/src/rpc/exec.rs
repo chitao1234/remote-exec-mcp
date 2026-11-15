@@ -1,9 +1,44 @@
 pub use crate::wire_contract::{
-    ExecOutputResponse, ExecPtySize, ExecResponseEnvelope, ExecStartRequest, ExecWarning,
-    ExecWriteRequest,
+    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest,
 };
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+// Broker formatting and test collection types; daemon control RPCs return ExecControlResponse.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct ExecOutputResponse {
+    /// Daemon instance that owns the session.
+    pub daemon_instance_id: String,
+    /// Whether the process is still running.
+    pub running: bool,
+    /// Response correlation hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    /// Wall-clock duration in seconds.
+    pub wall_time_seconds: f64,
+    /// Exit code when the process has exited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Approximate token count of the produced output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_token_count: Option<u32>,
+    /// Output preview.
+    pub output: String,
+    /// Non-fatal warnings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ExecWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct ExecResponseEnvelope {
+    /// Daemon-local session identifier when the command is still running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_session_id: Option<String>,
+    /// Response fields.
+    #[serde(flatten)]
+    pub output: ExecOutputResponse,
+}
 
 use super::WarningCode;
 
@@ -124,17 +159,6 @@ impl ExecResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExecStartResponse {
-    pub daemon_session_id: String,
-    pub response: ExecResponse,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExecWriteResponse {
-    pub response: ExecResponse,
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -148,8 +172,6 @@ mod tests {
             workdir: None,
             shell: None,
             tty: false,
-            yield_time_ms: None,
-            max_output_tokens: None,
             login: None,
         };
 
@@ -169,8 +191,6 @@ mod tests {
         let request = ExecWriteRequest {
             daemon_session_id: "daemon-session-1".to_string(),
             chars: String::new(),
-            yield_time_ms: None,
-            max_output_tokens: None,
             pty_size: None,
         };
 
@@ -190,8 +210,6 @@ mod tests {
         let request = ExecWriteRequest {
             daemon_session_id: "daemon-session-1".to_string(),
             chars: String::new(),
-            yield_time_ms: None,
-            max_output_tokens: None,
             pty_size: Some(super::ExecPtySize {
                 rows: 33,
                 cols: 101,

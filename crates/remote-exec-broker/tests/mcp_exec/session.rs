@@ -25,7 +25,7 @@ async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 5000
             }),
         )
@@ -75,7 +75,7 @@ async fn write_stdin_forwards_pty_size_to_daemon_session() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "pty_size": {
                     "rows": 33,
                     "cols": 101,
@@ -127,7 +127,7 @@ async fn write_stdin_uses_generated_daemon_session_id_from_stub() {
             serde_json::json!({
                 "session_id": session_id,
                 "target": DEFAULT_TEST_TARGET,
-                "chars": ""
+                "chars": "next"
             }),
         )
         .await;
@@ -168,7 +168,7 @@ async fn write_stdin_wraps_stub_stale_daemon_session_as_unknown_process_id() {
             serde_json::json!({
                 "session_id": public_session_id,
                 "target": DEFAULT_TEST_TARGET,
-                "chars": ""
+                "chars": "next"
             }),
         )
         .await;
@@ -190,7 +190,7 @@ async fn write_stdin_wraps_unknown_public_session_as_unknown_process_id() {
             "write_stdin",
             serde_json::json!({
                 "session_id": "sess_missing",
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 5000
             }),
         )
@@ -229,7 +229,7 @@ async fn write_stdin_wraps_daemon_unknown_session_as_unknown_process_id() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 5000
             }),
         )
@@ -271,7 +271,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 250
             }),
         )
@@ -289,10 +289,78 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
             "write_stdin",
             serde_json::json!({
                 "session_id": started.structured_content["session_id"],
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 250
             }),
         )
         .await;
     assert_eq!(second.structured_content["target"], DEFAULT_TEST_TARGET);
+}
+
+#[tokio::test]
+async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
+        "[targets.builder-a.timeouts]\nrequest_ms = 150",
+        None,
+    )
+    .await;
+    let began = std::time::Instant::now();
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 600
+            }),
+        )
+        .await;
+    assert!(began.elapsed() >= std::time::Duration::from_millis(550));
+    assert_eq!(started.structured_content["output"], "ready");
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    let before = fixture.last_exec_write_request().await;
+    let began = std::time::Instant::now();
+    let polled = fixture.call_tool("write_stdin", serde_json::json!({"session_id": id, "yield_time_ms": 5000, "pty_size": {"rows": 40, "cols": 100}})).await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    assert!(before.is_none());
+    let wire = serde_json::to_value(fixture.last_exec_write_request().await.unwrap()).unwrap();
+    assert!(wire.get("yield_time_ms").is_none());
+    assert!(wire.get("max_output_tokens").is_none());
+    assert!(
+        polled.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("poll output")
+    );
+}
+
+#[tokio::test]
+async fn initial_attach_timeout_keeps_the_session_and_recovers_without_restart() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
+        "[targets.builder-a.timeouts]\nrequest_ms = 100",
+        None,
+    )
+    .await;
+    fixture
+        .set_exec_attach_delay(std::time::Duration::from_secs(1))
+        .await;
+    let began = std::time::Instant::now();
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 300,
+            }),
+        )
+        .await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(started.structured_content["status"], "running");
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    fixture
+        .set_exec_attach_delay(std::time::Duration::ZERO)
+        .await;
+    let recovered = fixture
+        .call_tool("write_stdin", serde_json::json!({"session_id": id}))
+        .await;
+    assert_eq!(recovered.structured_content["session_id"], id);
+    assert_eq!(recovered.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 1);
 }

@@ -91,6 +91,12 @@ Json encode(const DaemonIdentity& value);
 bool decode(const Json& value, TargetCapabilities* out, std::string* error);
 Json encode(const TargetCapabilities& value);
 
+bool decode(const Json& value, ExecYieldTime* out, std::string* error);
+Json encode(const ExecYieldTime& value);
+
+bool decode(const Json& value, ExecYieldPolicy* out, std::string* error);
+Json encode(const ExecYieldPolicy& value);
+
 bool decode(const Json& value, TargetInfoResponse* out, std::string* error);
 Json encode(const TargetInfoResponse& value);
 
@@ -112,11 +118,8 @@ Json encode(const ExecTerminateResponse& value);
 bool decode(const Json& value, ExecWarning* out, std::string* error);
 Json encode(const ExecWarning& value);
 
-bool decode(const Json& value, ExecOutputResponse* out, std::string* error);
-Json encode(const ExecOutputResponse& value);
-
-bool decode(const Json& value, ExecResponseEnvelope* out, std::string* error);
-Json encode(const ExecResponseEnvelope& value);
+bool decode(const Json& value, ExecControlResponse* out, std::string* error);
+Json encode(const ExecControlResponse& value);
 
 bool decode(const Json& value, FetchRequest* out, std::string* error);
 Json encode(const FetchRequest& value);

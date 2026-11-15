@@ -4,8 +4,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use remote_exec_proto::rpc::{
-    ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
-    ExecWriteRequest, RpcErrorBody, RpcErrorCode,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, RpcErrorBody, RpcErrorCode,
 };
 
 use super::StubDaemonState;
@@ -46,33 +45,17 @@ pub(super) async fn exec_start(
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
     let daemon_session_id = state.daemon_session_id.lock().await.clone();
 
+    state.exec_finished.send_replace(false);
     let body = match behavior {
-        ExecStartBehavior::Success => {
-            serde_json::to_value(ExecResponse::Running(ExecRunningResponse {
-                daemon_session_id,
-                output: ExecOutputResponse {
-                    daemon_instance_id,
-                    running: true,
-                    chunk_id: Some("chunk-start".to_string()),
-                    wall_time_seconds: 0.25,
-                    exit_code: None,
-                    original_token_count: Some(1),
-                    output: "ready".to_string(),
-                    warnings,
-                },
-            }))
-            .unwrap()
+        ExecStartBehavior::Success => serde_json::to_value(ExecControlResponse {
+            daemon_session_id,
+            daemon_instance_id,
+            warnings,
+        })
+        .unwrap(),
+        ExecStartBehavior::RunningMissingDaemonSessionId => {
+            serde_json::json!({ "daemon_session_id": "", "daemon_instance_id": daemon_instance_id, "warnings": warnings })
         }
-        ExecStartBehavior::RunningMissingDaemonSessionId => serde_json::json!({
-            "daemon_instance_id": daemon_instance_id,
-            "running": true,
-            "chunk_id": "chunk-start",
-            "wall_time_seconds": 0.25,
-            "exit_code": null,
-            "original_token_count": 1,
-            "output": "ready",
-            "warnings": warnings,
-        }),
     };
 
     (StatusCode::OK, Json(body)).into_response()
@@ -123,31 +106,175 @@ pub(super) async fn exec_write(
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
     let body = match response_behavior {
-        ExecWriteBehavior::MalformedCompletedMissingExitCode => serde_json::json!({
-            "daemon_session_id": null,
-            "daemon_instance_id": daemon_instance_id,
-            "running": false,
-            "chunk_id": "chunk-write",
-            "wall_time_seconds": 0.5,
-            "exit_code": null,
-            "original_token_count": 2,
-            "output": "poll output",
-            "warnings": [],
-        }),
-        _ => serde_json::to_value(ExecResponse::Completed(ExecCompletedResponse {
-            output: ExecOutputResponse {
+        ExecWriteBehavior::MalformedCompletedMissingExitCode => {
+            serde_json::json!({"daemon_session_id": req.daemon_session_id, "warnings": []})
+        }
+        _ => {
+            state.exec_finished.send_replace(true);
+            serde_json::to_value(ExecControlResponse {
+                daemon_session_id: req.daemon_session_id,
                 daemon_instance_id,
-                running: false,
-                chunk_id: Some("chunk-write".to_string()),
-                wall_time_seconds: 0.5,
-                exit_code: Some(0),
-                original_token_count: Some(2),
-                output: "poll output".to_string(),
                 warnings: Vec::new(),
-            },
-        }))
-        .unwrap(),
+            })
+            .unwrap()
+        }
     };
 
     Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+pub(super) async fn attach(
+    stream: &mut remote_exec_mux::MuxStream,
+    state: StubDaemonState,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::wire_contract::{
+        ExecAck, ExecAttach, ExecExit, ExecOutputChunk, OutputStream, ReplayInfo,
+    };
+    let delay = *state.exec_attach_delay.lock().await;
+    tokio::time::sleep(delay).await;
+    let request: ExecAttach = serde_json::from_slice(body)?;
+    if request.daemon_session_id != *state.daemon_session_id.lock().await {
+        remote_exec_mux::write_error(
+            stream,
+            &remote_exec_proto::error::Error::new(
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+    let mut finished = state.exec_finished.subscribe();
+    let initial = *finished.borrow_and_update();
+    remote_exec_mux::write_json(
+        stream,
+        MessageKind::ReplayInfo,
+        &ReplayInfo {
+            gaps: Vec::new(),
+            earliest_offset: 0,
+            total_bytes: if initial { 16 } else { 5 },
+        },
+    )
+    .await?;
+    let mut offset = request.from_offset;
+    let chunks = [(0, "ready"), (5, "poll output")];
+    for (index, (start, text)) in chunks.into_iter().enumerate() {
+        if index == 1 && !initial {
+            while !*finished.borrow_and_update() {
+                tokio::select! {
+                    changed = finished.changed() => { changed?; }
+                    frame = remote_exec_mux::read_frame(stream) => { frame?; }
+                }
+            }
+        }
+        let end = start + text.len() as u64;
+        if offset < end {
+            let skip = offset.saturating_sub(start) as usize;
+            remote_exec_mux::write_json(
+                stream,
+                MessageKind::ExecOutputChunk,
+                &ExecOutputChunk {
+                    seq: start + skip as u64,
+                    stream: OutputStream::Stdout,
+                    text: text[skip..].to_string(),
+                },
+            )
+            .await?;
+            offset = end;
+        }
+    }
+    remote_exec_mux::write_json(
+        stream,
+        MessageKind::ExecExit,
+        &ExecExit {
+            code: 0,
+            signal: None,
+            wall_time_ms: 500,
+        },
+    )
+    .await?;
+    loop {
+        let (kind, body) = remote_exec_mux::read_frame(stream).await?;
+        if kind == MessageKind::ExecAck && serde_json::from_slice::<ExecAck>(&body)?.terminal {
+            let ack: ExecAck = serde_json::from_slice(&body)?;
+            remote_exec_mux::write_json(stream, MessageKind::ExecAck, &ack).await?;
+            return Ok(());
+        }
+    }
+}
+
+pub(super) async fn transcript(
+    stream: &mut remote_exec_mux::MuxStream,
+    state: StubDaemonState,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore};
+    use remote_exec_mux::{read_frame, write_frame, write_json};
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::wire_contract::*;
+    let open: TranscriptOpen = serde_json::from_slice(body)?;
+    let store = state
+        .transcripts
+        .get_or_try_init(|| {
+            TranscriptStore::open(TranscriptConfig {
+                dir: state.transcript_dir.path().to_path_buf(),
+                ..TranscriptConfig::default()
+            })
+        })
+        .await?;
+    let opened = store
+        .open_session(&open.public_session_id, "running")
+        .await?;
+    write_json(stream, MessageKind::TranscriptOpenResult, &opened).await?;
+    loop {
+        let (kind, body) = read_frame(stream).await?;
+        match kind {
+            MessageKind::TranscriptAppendHeader => {
+                let header: TranscriptAppendHeader = serde_json::from_slice(&body)?;
+                let (kind, bytes) = read_frame(stream).await?;
+                anyhow::ensure!(
+                    kind == MessageKind::RawData && bytes.len() as u64 == header.length,
+                    "invalid transcript append"
+                );
+                store
+                    .append(&open.public_session_id, header.from_offset, &bytes)
+                    .await?;
+                write_json(
+                    stream,
+                    MessageKind::TranscriptAck,
+                    &TranscriptAck {
+                        through_offset: store.offsets(&open.public_session_id).await?.1,
+                    },
+                )
+                .await?;
+            }
+            MessageKind::TranscriptRead => {
+                let request: TranscriptRead = serde_json::from_slice(&body)?;
+                let (earliest, total) = store.offsets(&open.public_session_id).await?;
+                let from = request.from_offset.max(earliest).min(total);
+                let bytes = store
+                    .read(&open.public_session_id, from, request.max_bytes as usize)
+                    .await?;
+                write_json(
+                    stream,
+                    MessageKind::TranscriptReadResult,
+                    &TranscriptReadResult {
+                        from_offset: from,
+                        file_offset: from - earliest,
+                        length: bytes.len() as u64,
+                        total_bytes: total,
+                    },
+                )
+                .await?;
+                write_frame(stream, MessageKind::RawData, &bytes).await?;
+            }
+            MessageKind::TranscriptClose => {
+                store.close(&open.public_session_id, "exited").await?;
+                return Ok(());
+            }
+            other => anyhow::bail!("unexpected transcript request {other:?}"),
+        }
+    }
 }

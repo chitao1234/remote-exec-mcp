@@ -93,7 +93,7 @@ allow_login_shell = true
 # existing target file's text encoding instead of requiring UTF-8.
 #experimental_apply_patch_target_encoding_autodetect = true
 
-# Optional. Per-operation yield-time policy overrides. `min_ms` silently raises
+# Optional. Per-operation output wait policy advertised to the broker. `min_ms` silently raises
 # smaller caller-provided values, `default_ms` applies when the caller omits
 # `yield_time_ms`, and `max_ms` caps larger values.
 #[yield_time.exec_command]

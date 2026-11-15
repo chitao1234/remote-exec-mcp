@@ -111,6 +111,7 @@ pub(crate) struct ExecView {
     delivered: AtomicU64,
     wall_time_ms: AtomicU64,
     status: StdMutex<ExecViewStatus>,
+    retired: AtomicBool,
     exit_code: StdMutex<Option<i32>>,
     delta: StdMutex<DeltaBuffer>,
     gap: AtomicBool,
@@ -157,6 +158,7 @@ impl ExecView {
             delivered: AtomicU64::new(effective_delivered),
             wall_time_ms: AtomicU64::new(0),
             status: StdMutex::new(ExecViewStatus::Running),
+            retired: AtomicBool::new(false),
             exit_code: StdMutex::new(None),
             delta: StdMutex::new(delta),
             gap: AtomicBool::new(start.gap),
@@ -179,6 +181,27 @@ impl ExecView {
 
     pub(crate) fn status(&self) -> ExecViewStatus {
         *self.status.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.notify();
+    }
+
+    pub(crate) async fn wait_until_retired(&self, timeout: Duration) -> bool {
+        let mut changes = self.progress.subscribe();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if self.retired.load(Ordering::Acquire) {
+                    return true;
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) fn cancel(&self) {
@@ -302,7 +325,7 @@ impl ExecView {
         self.notify();
     }
 
-    async fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
+    pub(crate) async fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
         let _guard = self.fetch_lock.lock().await;
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Exited;
         *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit.code();
@@ -310,7 +333,7 @@ impl ExecView {
         self.notify();
     }
 
-    async fn mark_lost(&self) {
+    pub(crate) async fn mark_lost(&self) {
         let _guard = self.fetch_lock.lock().await;
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
         self.notify();
@@ -322,26 +345,6 @@ impl ExecView {
             finished: self.status() != ExecViewStatus::Running,
             ready: self.seen_replay.load(Ordering::Acquire),
         });
-    }
-
-    pub(crate) async fn wait_until_ready(&self, timeout: Duration) -> bool {
-        let mut changes = self.progress.subscribe();
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.seen_replay.load(Ordering::Acquire) || self.status() != ExecViewStatus::Running
-            {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            match tokio::time::timeout(remaining, changes.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => return self.seen_replay.load(Ordering::Acquire),
-            }
-        }
     }
 
     pub(crate) async fn wait_until_finished(&self, timeout: Duration) -> bool {
@@ -377,29 +380,6 @@ impl ExecView {
                 Ok(Err(_)) | Err(_) => return self.received() > after_received,
             }
         }
-    }
-
-    pub(crate) async fn wait_until_received(&self, target: u64, timeout: Duration) -> bool {
-        let mut changes = self.progress.subscribe();
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.received() >= target || self.status() != ExecViewStatus::Running {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            match tokio::time::timeout(remaining, changes.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => return self.received() >= target,
-            }
-        }
-    }
-
-    pub(crate) fn target_total(&self) -> u64 {
-        self.total.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -548,6 +528,13 @@ impl DeltaBuffer {
         let limit_tokens = u64::from(max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS as u32))
             .min(limits::MAX_PREVIEW_TOKENS);
         let budget = (limit_tokens * BYTES_PER_TOKEN) as usize;
+        if budget == 0 {
+            return Rendered {
+                text: String::new(),
+                from_offset: self.start_offset,
+                omitted: self.end_offset.saturating_sub(self.start_offset),
+            };
+        }
         let head_len = self.head.len().min(budget / 2);
         let tail_len = self.tail.len().min(budget - head_len);
         let total = (self.end_offset - self.start_offset) as usize;
@@ -771,7 +758,7 @@ pub(crate) fn spawn_relay(
     backend: TargetBackend,
     view: Arc<ExecView>,
     daemon_session_id: String,
-    stream: ExecStream,
+    stream: Option<ExecStream>,
     sessions: SessionStore,
 ) {
     tokio::spawn(async move {
@@ -783,20 +770,23 @@ async fn relay_loop(
     backend: TargetBackend,
     view: Arc<ExecView>,
     daemon_session_id: String,
-    mut stream: ExecStream,
+    mut stream: Option<ExecStream>,
     sessions: SessionStore,
 ) {
     loop {
-        match relay_stream(&view, stream, &sessions).await {
-            StreamEnd::Exit => return,
-            StreamEnd::Closed => {
-                tracing::debug!(
-                    session_id = %view.public_session_id,
-                    "exec relay stream closed; reattaching"
-                );
+        if let Some(attached) = stream.take() {
+            view.set_acker(attached.acker());
+            match relay_stream(&view, attached, &sessions).await {
+                StreamEnd::Exit => return,
+                StreamEnd::Closed => {
+                    tracing::debug!(
+                        session_id = %view.public_session_id,
+                        "exec relay stream closed; reattaching"
+                    );
+                }
             }
         }
-        if view.cancel.is_cancelled() {
+        if view.cancel.is_cancelled() && view.status() != ExecViewStatus::Exited {
             return;
         }
         let mut backoff = RELAY_MIN_BACKOFF;
@@ -812,7 +802,7 @@ async fn relay_loop(
                         from_offset = attach.from_offset,
                         "exec relay reattached"
                     );
-                    stream = next;
+                    stream = Some(next);
                     break;
                 }
                 Ok(None) => {
@@ -821,6 +811,7 @@ async fn relay_loop(
                         "exec relay attach unsupported"
                     );
                     view.mark_lost().await;
+                    view.mark_retired();
                     view.close("lost").await;
                     return;
                 }
@@ -830,8 +821,13 @@ async fn relay_loop(
                         session_id = %view.public_session_id,
                         "exec relay session is gone"
                     );
-                    view.mark_lost().await;
-                    view.close("lost").await;
+                    // An interrupted terminal handshake may have retired the
+                    // daemon slot before its confirmation reached the broker.
+                    if view.status() != ExecViewStatus::Exited {
+                        view.mark_lost().await;
+                        view.close("lost").await;
+                    }
+                    view.mark_retired();
                     return;
                 }
                 Err(error) => {
@@ -841,9 +837,15 @@ async fn relay_loop(
                         session_id = %view.public_session_id,
                         "exec relay reattach failed"
                     );
-                    tokio::select! {
-                        _ = view.cancel.cancelled() => return,
-                        _ = tokio::time::sleep(backoff) => {}
+                    if view.status() == ExecViewStatus::Exited {
+                        // Fetching terminal output may remove its public
+                        // mapping before the daemon receives terminal ACK.
+                        tokio::time::sleep(backoff).await;
+                    } else {
+                        tokio::select! {
+                            _ = view.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
                     }
                     backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
                 }
@@ -885,16 +887,30 @@ async fn relay_stream(
                 to_offset,
             }) => view.record_gap(from_offset, to_offset).await,
             Some(SessionEvent::Exit { exit, wall_time_ms }) => {
-                view.finish(exit, wall_time_ms).await;
-                if let Err(error) = sessions.mark_finished(&view.public_session_id).await {
-                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec completion");
-                }
-                view.close("exited").await;
-                return if stream.acknowledge_terminal(view.received()).await {
-                    StreamEnd::Exit
-                } else {
-                    StreamEnd::Closed
+                let terminal = ExecExit {
+                    code: exit.code().unwrap_or(0),
+                    signal: match exit {
+                        SessionExit::Signaled(signal) => Some(signal),
+                        SessionExit::Exited(_) | SessionExit::Unknown => None,
+                    },
+                    wall_time_ms,
                 };
+                if let Err(error) = sessions
+                    .mark_exited(&view.public_session_id, terminal)
+                    .await
+                {
+                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec completion");
+                    return StreamEnd::Closed;
+                }
+                // Publishing completion can wake a caller that removes the
+                // mapping, so save its terminal event before making it visible.
+                view.finish(exit, wall_time_ms).await;
+                view.close("exited").await;
+                if stream.acknowledge_terminal(view.received()).await {
+                    view.mark_retired();
+                    return StreamEnd::Exit;
+                }
+                return StreamEnd::Closed;
             }
             None => return StreamEnd::Closed,
         }

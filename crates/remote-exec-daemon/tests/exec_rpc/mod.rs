@@ -10,7 +10,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use remote_exec_daemon::config::ProcessEnvironment;
-use remote_exec_proto::rpc::{ExecResponse, ExecStartRequest, ExecWriteRequest};
+#[cfg(unix)]
+use remote_exec_proto::rpc::ExecResponse;
+use support::exec::{ExecStartRequest, ExecWriteRequest};
 #[cfg(windows)]
 use support::spawn::WindowsPtyTestBackend;
 use support::test_helpers::DEFAULT_TEST_TARGET;
@@ -25,10 +27,8 @@ const WINDOWS_CMD_SHELL: &str = "cmd.exe";
 const WINDOWS_GIT_BASH_COMMON_PATH: &str = r"C:\Program Files\Git\bin\bash.exe";
 #[cfg(windows)]
 const WINDOWS_ENV_OVERLAY_OUTPUT: &str = "dumb|1|cat|cat|1|C.UTF-8|C.UTF-8|C.UTF-8";
-// Commands in these tests are expected to finish in a single RPC response, but the daemon only
-// guarantees a minimum 250 ms wait and may legitimately return a live session under heavy load.
-// Use a generous window so large-output assertions do not become timing-sensitive.
-const COMPLETED_COMMAND_YIELD_MS: u64 = 10_000;
+// The shared collector waits on pushed output with a generous deadline for shell behavior tests.
+const COMPLETED_COMMAND_WAIT_MS: u64 = 10_000;
 
 #[tokio::test]
 async fn disabled_exec_rejects_start_and_write_before_request_processing() {
@@ -39,7 +39,7 @@ async fn disabled_exec_rejects_start_and_write_before_request_processing() {
     let start_error = fixture
         .rpc_error(
             "/v1/exec/start",
-            &test_exec_start_request(None, "ignored", false, None, None, None),
+            &test_exec_start_request(None, "ignored", false, None, None),
         )
         .await;
     assert_eq!(start_error.wire_code(), "exec_disabled");
@@ -54,8 +54,7 @@ async fn disabled_exec_rejects_start_and_write_before_request_processing() {
             &ExecWriteRequest {
                 daemon_session_id: "unknown-session".to_string(),
                 chars: String::new(),
-                yield_time_ms: None,
-                max_output_tokens: None,
+                collect_wait_ms: None,
                 pty_size: None,
             },
         )
@@ -67,8 +66,7 @@ fn test_exec_start_request(
     shell: Option<&str>,
     cmd: &str,
     tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
+    collect_wait_ms: Option<u64>,
     login: Option<bool>,
 ) -> ExecStartRequest {
     ExecStartRequest {
@@ -76,38 +74,24 @@ fn test_exec_start_request(
         workdir: None,
         shell: shell.map(str::to_owned),
         tty,
-        yield_time_ms,
-        max_output_tokens,
+        collect_wait_ms,
         login,
     }
 }
 
 #[cfg(unix)]
-fn unix_start_request(
-    cmd: &str,
-    tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
-) -> ExecStartRequest {
-    unix_start_request_with_login(cmd, tty, yield_time_ms, max_output_tokens, Some(false))
+fn unix_start_request(cmd: &str, tty: bool, collect_wait_ms: Option<u64>) -> ExecStartRequest {
+    unix_start_request_with_login(cmd, tty, collect_wait_ms, Some(false))
 }
 
 #[cfg(unix)]
 fn unix_start_request_with_login(
     cmd: &str,
     tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
+    collect_wait_ms: Option<u64>,
     login: Option<bool>,
 ) -> ExecStartRequest {
-    test_exec_start_request(
-        Some(TEST_SHELL),
-        cmd,
-        tty,
-        yield_time_ms,
-        max_output_tokens,
-        login,
-    )
+    test_exec_start_request(Some(TEST_SHELL), cmd, tty, collect_wait_ms, login)
 }
 
 #[cfg(windows)]
@@ -151,20 +135,8 @@ macro_rules! for_each_windows_pty_backend_with_environment {
 }
 
 #[cfg(windows)]
-fn windows_start_request(
-    cmd: &str,
-    tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
-) -> ExecStartRequest {
-    windows_start_request_with_shell(
-        Some(TEST_SHELL),
-        cmd,
-        tty,
-        yield_time_ms,
-        max_output_tokens,
-        false,
-    )
+fn windows_start_request(cmd: &str, tty: bool, collect_wait_ms: Option<u64>) -> ExecStartRequest {
+    windows_start_request_with_shell(Some(TEST_SHELL), cmd, tty, collect_wait_ms, false)
 }
 
 #[cfg(windows)]
@@ -172,35 +144,19 @@ fn windows_start_request_with_shell(
     shell: Option<&str>,
     cmd: &str,
     tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
+    collect_wait_ms: Option<u64>,
     login: bool,
 ) -> ExecStartRequest {
-    test_exec_start_request(
-        shell,
-        cmd,
-        tty,
-        yield_time_ms,
-        max_output_tokens,
-        Some(login),
-    )
+    test_exec_start_request(shell, cmd, tty, collect_wait_ms, Some(login))
 }
 
 #[cfg(windows)]
 fn windows_cmd_start_request(
     cmd: &str,
     tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
+    collect_wait_ms: Option<u64>,
 ) -> ExecStartRequest {
-    windows_start_request_with_shell(
-        Some(WINDOWS_CMD_SHELL),
-        cmd,
-        tty,
-        yield_time_ms,
-        max_output_tokens,
-        false,
-    )
+    windows_start_request_with_shell(Some(WINDOWS_CMD_SHELL), cmd, tty, collect_wait_ms, false)
 }
 
 #[cfg(windows)]
@@ -208,11 +164,10 @@ fn windows_git_bash_start_request(
     shell: Option<&str>,
     cmd: &str,
     tty: bool,
-    yield_time_ms: Option<u64>,
-    max_output_tokens: Option<u32>,
+    collect_wait_ms: Option<u64>,
     login: bool,
 ) -> ExecStartRequest {
-    windows_start_request_with_shell(shell, cmd, tty, yield_time_ms, max_output_tokens, login)
+    windows_start_request_with_shell(shell, cmd, tty, collect_wait_ms, login)
 }
 
 #[cfg(windows)]
@@ -338,15 +293,14 @@ async fn assert_windows_tty_session_answers_terminal_queries(
     backend: WindowsPtyTestBackend,
 ) {
     let started = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &ExecStartRequest {
                 cmd: "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
                 workdir: None,
                 shell: Some("cmd.exe".to_string()),
                 tty: true,
-                yield_time_ms: Some(250),
-                max_output_tokens: Some(2_000),
+                collect_wait_ms: Some(250),
                 login: Some(false),
             },
         )
@@ -362,13 +316,12 @@ async fn assert_windows_tty_session_answers_terminal_queries(
         .expect("tty start should create a live session");
 
     let polled = fixture
-        .rpc::<ExecWriteRequest, ExecResponse>(
+        .exec_and_collect::<ExecWriteRequest>(
             "/v1/exec/write",
             &ExecWriteRequest {
                 daemon_session_id: session_id.to_string(),
                 chars: String::new(),
-                yield_time_ms: Some(5_000),
-                max_output_tokens: Some(2_000),
+                collect_wait_ms: Some(5_000),
                 pty_size: None,
             },
         )
@@ -415,9 +368,9 @@ async fn assert_windows_bare_lf_advances_pty_line_reader(
     backend: WindowsPtyTestBackend,
 ) {
     let started = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
-            &windows_start_request(&windows_probe_command("read_line"), true, Some(250), None),
+            &windows_start_request(&windows_probe_command("read_line"), true, Some(250)),
         )
         .await;
 
@@ -458,13 +411,12 @@ async fn assert_windows_powershell_command_quoting(
     backend: WindowsPtyTestBackend,
 ) {
     let response = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &windows_start_request(
                 r#"$items = @('plain', 'two words', 'quote "mark"', 'trail\', 'C:\Program Files\Test Folder\'); [Console]::Out.Write(($items -join '|'))"#,
                 true,
-                Some(COMPLETED_COMMAND_YIELD_MS),
-                None,
+                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
         )
         .await;
@@ -491,13 +443,12 @@ async fn assert_windows_cmd_command_quoting(
     backend_name: &str,
 ) {
     let response = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &windows_cmd_start_request(
                 r#"echo "A & B"&for /f "tokens=1,2" %A in ("alpha beta") do @echo for:%A:%B"#,
                 tty,
-                Some(COMPLETED_COMMAND_YIELD_MS),
-                None,
+                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
         )
         .await;
@@ -532,14 +483,13 @@ async fn assert_windows_git_bash_tty_read_line(
     shell: Option<&str>,
 ) {
     let started = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &windows_git_bash_start_request(
                 shell,
                 "printf 'READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"",
                 true,
                 Some(250),
-                None,
                 false,
             ),
         )
@@ -588,14 +538,13 @@ async fn assert_windows_git_bash_command_quoting(
     shell: Option<&str>,
 ) {
     let response = fixture
-        .rpc::<ExecStartRequest, ExecResponse>(
+        .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &windows_git_bash_start_request(
                 shell,
                 "first='two words'; second='quote \"mark\"'; third='literal $HOME & | ; * ?'; fourth='C:\\Program Files\\Test Folder\\'; printf '%s' \"$first|$second|$third|$fourth\"",
                 true,
-                Some(COMPLETED_COMMAND_YIELD_MS),
-                None,
+                Some(COMPLETED_COMMAND_WAIT_MS),
                 false,
             ),
         )
@@ -635,13 +584,12 @@ async fn write_and_collect_session_output(
     initial_output: &str,
 ) -> (Option<i32>, String) {
     let response = fixture
-        .rpc::<ExecWriteRequest, ExecResponse>(
+        .exec_and_collect::<ExecWriteRequest>(
             "/v1/exec/write",
             &ExecWriteRequest {
                 daemon_session_id: session_id.to_string(),
                 chars: chars.to_string(),
-                yield_time_ms: Some(COMPLETED_COMMAND_YIELD_MS),
-                max_output_tokens: None,
+                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 pty_size: None,
             },
         )
@@ -652,13 +600,12 @@ async fn write_and_collect_session_output(
 
     let exit_code = if response.output().running {
         let tail = fixture
-            .rpc::<ExecWriteRequest, ExecResponse>(
+            .exec_and_collect::<ExecWriteRequest>(
                 "/v1/exec/write",
                 &ExecWriteRequest {
                     daemon_session_id: session_id.to_string(),
                     chars: String::new(),
-                    yield_time_ms: Some(COMPLETED_COMMAND_YIELD_MS),
-                    max_output_tokens: None,
+                    collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                     pty_size: None,
                 },
             )

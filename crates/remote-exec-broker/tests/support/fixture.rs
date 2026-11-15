@@ -20,6 +20,10 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub async fn set_exec_attach_delay(&self, delay: std::time::Duration) {
+        *self.stub_state.exec_attach_delay.lock().await = delay;
+    }
+
     pub async fn target_info_call_count(&self) -> usize {
         *self.stub_state.target_info_calls.lock().await
     }

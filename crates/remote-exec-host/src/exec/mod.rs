@@ -1,13 +1,13 @@
 mod canonical;
 mod handlers;
 mod locale;
-mod output;
 mod policy;
 pub mod replay_log;
 pub(crate) mod replay_root;
 pub mod session;
 pub(crate) mod shell;
 pub mod store;
+#[cfg(windows)]
 mod timing;
 pub mod transcript_store;
 #[cfg(all(windows, feature = "winpty"))]

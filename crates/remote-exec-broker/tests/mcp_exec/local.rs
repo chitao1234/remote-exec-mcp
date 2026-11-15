@@ -257,3 +257,119 @@ async fn streamed_output_preserves_pipe_order_and_never_repeats() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_previews_pushed_output_and_keeps_the_full_transcript() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    for (tokens, expected_count) in [(None, 12_500), (Some(15), 25), (Some(0), 25)] {
+        let bytes = if tokens.is_none() { 50_000 } else { 100 };
+        let mut input = serde_json::json!({"target": "local", "shell": "/bin/sh", "login": false,
+            "cmd": format!("head -c {bytes} /dev/zero | tr '\\0' a"), "yield_time_ms": 5000});
+        if let Some(tokens) = tokens {
+            input["max_output_tokens"] = tokens.into();
+        }
+        let result = fixture.call_tool("exec_command", input).await;
+        assert_eq!(result.structured_content["exit_code"], 0);
+        assert_eq!(
+            result.structured_content["original_token_count"],
+            expected_count
+        );
+        let preview = result.structured_content["output"].as_str().unwrap();
+        if tokens == Some(0) {
+            assert!(preview.is_empty());
+        } else {
+            assert!(
+                preview.contains("bytes omitted") && preview.contains("full output:"),
+                "preview length {} for {bytes} output bytes",
+                preview.len()
+            );
+        }
+        let path = result.structured_content["output_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), vec![b'a'; bytes]);
+        assert_eq!(result.structured_content["next_offset"], bytes);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn input_waits_for_its_budget_and_empty_poll_returns_available_push_output() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let started = fixture.call_tool("exec_command", serde_json::json!({
+        "target": "local", "cmd": "read line; printf 'received:%s' \"$line\"; sleep 0.9; printf later; sleep 2",
+        "shell": "/bin/sh", "login": false, "tty": true, "yield_time_ms": 250
+    })).await;
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    let began = std::time::Instant::now();
+    let written = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "chars": "ping\n", "yield_time_ms": 500}),
+        )
+        .await;
+    assert!(began.elapsed() >= std::time::Duration::from_millis(450));
+    assert!(
+        written.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("received:ping")
+    );
+    assert!(written.structured_content["session_id"].is_string());
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let began = std::time::Instant::now();
+    let polled = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "chars": "", "yield_time_ms": 5000}),
+        )
+        .await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    assert!(
+        polled.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("later")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_applies_default_and_maximum_output_wait_policy() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.yield_time.exec_command]\ndefault_ms = 300\nmin_ms = 100\nmax_ms = 400\n",
+    )
+    .await;
+    for (requested, minimum) in [(None, 250), (Some(10000), 350)] {
+        let mut input = serde_json::json!({"target": "local", "cmd": "sleep 2", "shell": "/bin/sh", "login": false});
+        if let Some(requested) = requested {
+            input["yield_time_ms"] = requested.into();
+        }
+        let began = std::time::Instant::now();
+        let result = fixture.call_tool("exec_command", input).await;
+        assert!(began.elapsed() >= std::time::Duration::from_millis(minimum));
+        assert!(began.elapsed() < std::time::Duration::from_millis(1500));
+        assert_eq!(result.structured_content["status"], "running");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_error_after_exit_keeps_unfetched_terminal_output() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let started = fixture.call_tool("exec_command", serde_json::json!({"target": "local", "cmd": "sleep 0.5; printf final; exit 7", "shell": "/bin/sh", "login": false, "yield_time_ms": 250})).await;
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let error = fixture
+        .call_tool_error(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "chars": "unwritable"}),
+        )
+        .await;
+    assert!(error.contains("stdin_closed"), "{error}");
+    let tail = fixture
+        .call_tool("write_stdin", serde_json::json!({"session_id": id}))
+        .await;
+    assert_eq!(tail.structured_content["output"], "final");
+    assert_eq!(tail.structured_content["exit_code"], 7);
+    assert!(tail.structured_content["session_id"].is_null());
+}

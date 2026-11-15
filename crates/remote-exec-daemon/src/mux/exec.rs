@@ -81,19 +81,29 @@ pub(crate) async fn serve_attach(
                     if ack.terminal && output_state.finished() {
                         ack_state.retire_exec_session(&ack_session_id).await;
                         ack_ownership.release_session(&ack_session_id);
-                        break;
+                        return Some(ExecAck {
+                            through_offset: output_state.total_bytes,
+                            terminal: true,
+                            caller_fetch: false,
+                        });
                     }
                 }
             }
         }
+        None
     });
 
     let mut tail = output.tail(attachment, attach.from_offset);
     let result = push_events(&mut writer, &mut tail, &cancel).await;
-    let _ = writer.shutdown().await;
     drop(tail);
     match result {
-        Ok(true) => {}
+        Ok(true) => {
+            // Keep the write half open after ExecExit. The final acknowledgement
+            // confirms that both the session and its ownership slot are gone.
+            if let Ok(Some(retired)) = ack_task.await {
+                let _ = write_json(&mut writer, MessageKind::ExecAck, &retired).await;
+            }
+        }
         Ok(false) => ack_task.abort(),
         Err(error) => {
             ack_task.abort();
@@ -104,6 +114,7 @@ pub(crate) async fn serve_attach(
             );
         }
     }
+    let _ = writer.shutdown().await;
 }
 
 async fn reject(stream: &mut MuxStream, code: RpcErrorCode, message: &str) {

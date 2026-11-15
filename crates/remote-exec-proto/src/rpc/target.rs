@@ -40,6 +40,7 @@ impl TargetCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetInfoResponse {
+    pub exec_yield_policy: crate::wire_contract::ExecYieldPolicy,
     pub target: String,
     /// Stable daemon principal.
     #[serde(default)]

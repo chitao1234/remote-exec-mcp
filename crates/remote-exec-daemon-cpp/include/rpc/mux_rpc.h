@@ -50,6 +50,7 @@ private:
     std::string hostname_;
     const DaemonCapabilities& capabilities_;
     bool allow_apply_patch_;
+    YieldTimeConfig yield_time_;
     std::string windows_posix_root_;
     PathResolutionContext paths_;
     TextDecodeSettings text_decode_;

@@ -1,5 +1,6 @@
 #[cfg(feature = "tls")]
 mod certs;
+pub mod exec;
 pub mod fixture;
 pub mod mux_client;
 pub mod spawn;

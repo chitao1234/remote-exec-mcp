@@ -1,6 +1,6 @@
 mod format;
 
-use std::time::Duration;
+use tokio::time::Instant;
 
 use anyhow::Context;
 
@@ -9,19 +9,12 @@ use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinI
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::rpc::{
     ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
-    ExecStartResponse, ExecWarning,
+    ExecWarning,
 };
 
 use crate::exec_transcripts::{ExecFetch, ExecViewStatus};
 use crate::mcp_server::ToolCallOutput;
-use format::{format_exec_text, format_exec_text_with_status, prepend_warning_text};
-
-const DEFAULT_POLL_WAIT_MS: u64 = 5_000;
-const DEFAULT_INPUT_WAIT_MS: u64 = 250;
-const MAX_WAIT_MS: u64 = 300_000;
-const INITIAL_REPLAY_WAIT: Duration = Duration::from_millis(100);
-const INITIAL_READY_WAIT: Duration = Duration::from_millis(100);
-const INPUT_RELAY_WAIT: Duration = Duration::from_millis(50);
+use format::{format_exec_text_with_status, prepend_warning_text};
 
 struct WriteStdinCompletion {
     output: ToolCallOutput,
@@ -48,7 +41,7 @@ pub async fn exec_command(
         "exec command requested"
     );
 
-    let _setup = state.begin_non_resumable_operation();
+    let setup = state.begin_non_resumable_operation();
     let mut admission = state.reserve_exec_mapping().await?;
 
     let request = ExecStartRequest {
@@ -56,8 +49,6 @@ pub async fn exec_command(
         workdir: input.workdir.clone(),
         shell: input.shell.clone(),
         tty: input.tty,
-        yield_time_ms: input.yield_time_ms,
-        max_output_tokens: input.max_output_tokens,
         login: input.login,
     };
     let response = match state.exec_start(&input.target, &request).await {
@@ -83,105 +74,55 @@ pub async fn exec_command(
         }
         Err(error) => return Err(error),
     };
-    validate_exec_response(&response)?;
-
-    let session_command = input.cmd.clone();
-    let mut registered_session_id = None;
-    if response.running() {
-        let start = exec_start_response(response.clone())?;
-        let daemon_instance_id = start.response.output().daemon_instance_id.clone();
-        let mut warnings = start.response.output().warnings.clone();
-        warnings.extend(
-            admission
-                .evicted_session_ids
-                .iter()
-                .map(|session_id| ExecWarning::session_evicted(session_id)),
-        );
-        if let Some(stream) = state
-            .attach_exec(&input.target, &start.daemon_session_id, 0)
-            .await?
-        {
-            if let Some(started) = state
-                .start_exec_stream(
-                    &input.target,
-                    &start.daemon_session_id,
-                    &daemon_instance_id,
-                    &session_command,
-                    stream,
-                    &mut admission,
-                )
-                .await?
-            {
-                let view = started.view;
-                view.wait_until_ready(INITIAL_READY_WAIT).await;
-                view.wait_until_received(view.target_total(), INITIAL_REPLAY_WAIT)
-                    .await;
-                let fetch = view
-                    .fetch_and_persist(input.max_output_tokens, |offset| {
-                        state.record_exec_delivered(&started.public_session_id, offset)
-                    })
-                    .await?;
-                let running = fetch.running;
-                let output = push_output(
-                    input.target.clone(),
-                    session_command.clone(),
-                    Some(started.public_session_id.as_str()),
-                    &fetch,
-                    warnings,
-                )?;
-                tracing::info!(
-                    tool = "exec_command",
-                    target = %input.target,
-                    running,
-                    exit_code = fetch.exit_code,
-                    public_session_id = %started.public_session_id,
-                    total_bytes = fetch.total_bytes,
-                    "exec command streamed"
-                );
-                if !running {
-                    state
-                        .remove_exec_session(&started.public_session_id)
-                        .await?;
-                }
-                return Ok(output);
-            }
-        }
-        let record = state
-            .register_exec_session(
-                &input.target,
-                &start.daemon_session_id,
-                &daemon_instance_id,
-                &session_command,
-            )
-            .await?;
-        admission.commit_slot();
-        registered_session_id = Some(record.session_id);
-    }
-
-    let session_id = registered_session_id;
-    let output = response.output().clone();
-
-    tracing::info!(
-        tool = "exec_command",
-        target = %input.target,
-        running = output.running,
-        exit_code = output.exit_code,
-        public_session_id = session_id.as_deref().unwrap_or("-"),
-        daemon_instance_id = %output.daemon_instance_id,
-        "exec command completed"
+    let acknowledged_at = Instant::now();
+    anyhow::ensure!(
+        !response.daemon_session_id.is_empty() && !response.daemon_instance_id.is_empty(),
+        "daemon returned malformed exec acknowledgement: missing session or instance identifier"
     );
-
-    exec_command_output(
-        input.target,
-        session_command,
-        response,
-        session_id,
+    let policy = state.exec_yield_policy(&input.target).await?;
+    let deadline = acknowledged_at
+        + std::time::Duration::from_millis(policy.exec_command.resolve_ms(input.yield_time_ms));
+    let mut warnings = response.warnings;
+    warnings.extend(
         admission
             .evicted_session_ids
             .iter()
-            .map(|session_id| ExecWarning::session_evicted(session_id))
-            .collect(),
-    )
+            .map(|id| ExecWarning::session_evicted(id)),
+    );
+    let started = state
+        .start_exec_stream(
+            &input.target,
+            &response.daemon_session_id,
+            &response.daemon_instance_id,
+            &input.cmd,
+            &mut admission,
+        )
+        .await?
+        .context("exec transcript service is unavailable")?;
+    drop(setup);
+    started
+        .view
+        .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
+        .await;
+    let fetch = started
+        .view
+        .fetch_and_persist(input.max_output_tokens, |offset| {
+            state.record_exec_delivered(&started.public_session_id, offset)
+        })
+        .await?;
+    let output = push_output(
+        input.target,
+        input.cmd,
+        Some(&started.public_session_id),
+        &fetch,
+        warnings,
+    )?;
+    if !fetch.running {
+        state
+            .remove_exec_session(&started.public_session_id)
+            .await?;
+    }
+    Ok(output)
 }
 
 fn daemon_reports_owned_session_capacity(error: &anyhow::Error) -> bool {
@@ -231,195 +172,73 @@ async fn write_stdin_inner(
     state: &crate::BrokerState,
     input: WriteStdinInput,
 ) -> anyhow::Result<WriteStdinCompletion> {
-    if let Some(view) = state.exec_view(&input.session_id).await {
-        return write_stdin_streamed(state, input, view).await;
-    }
-
-    let written = state
-        .write_exec_session(
-            &input.session_id,
-            input.target.as_deref(),
-            input.chars.unwrap_or_default(),
-            input.yield_time_ms,
-            input.max_output_tokens,
-            input.pty_size,
-        )
+    state
+        .touch_exec_session(&input.session_id, input.target.as_deref())
         .await?;
-    validate_exec_response(&written.response)?;
-
-    let completion =
-        write_stdin_output(written.record, written.response, written.public_session_id)?;
-    if !completion.running {
-        let _ = state.remove_exec_session(&input.session_id).await;
-    }
-    Ok(completion)
-}
-
-async fn write_stdin_streamed(
-    state: &crate::BrokerState,
-    input: WriteStdinInput,
-    view: std::sync::Arc<crate::exec_transcripts::ExecView>,
-) -> anyhow::Result<WriteStdinCompletion> {
-    if let Some(target) = &input.target {
-        anyhow::ensure!(
-            target == &view.target,
-            "session does not belong to target `{target}`"
-        );
-    }
+    let view = state.exec_view(&input.session_id).await.ok_or_else(|| {
+        anyhow::anyhow!(
+            "exec output is temporarily unavailable for session `{}`; retry write_stdin",
+            input.session_id
+        )
+    })?;
     let chars = input.chars.clone().unwrap_or_default();
     let mut warnings = Vec::new();
-    if !chars.is_empty() {
-        let written = match state
+    if !chars.is_empty() || input.pty_size.is_some() {
+        if view.status() != ExecViewStatus::Running {
+            return Err(DomainError::new(
+                RpcErrorCode::StdinClosed,
+                "exec session has finished; poll without input to read remaining output",
+            )
+            .into());
+        }
+        let written = state
             .write_exec_session(
                 &input.session_id,
                 input.target.as_deref(),
                 chars.clone(),
-                Some(0),
-                Some(0),
                 input.pty_size,
             )
-            .await
-        {
-            Ok(written) => written,
-            Err(error) => {
-                let _ = state.remove_exec_session(&input.session_id).await;
-                return Err(error);
-            }
+            .await?;
+        warnings = written.response.warnings;
+    }
+    let acknowledged_at = Instant::now();
+    if view.status() == ExecViewStatus::Running
+        && (!chars.is_empty() || view.received() <= view.delivered())
+    {
+        let policy = state.exec_yield_policy(&view.target).await?;
+        let bucket = if chars.is_empty() {
+            policy.write_stdin_poll
+        } else {
+            policy.write_stdin_input
         };
-        validate_exec_response(&written.response)?;
-        warnings = written.response.output().warnings.clone();
+        let deadline = acknowledged_at
+            + std::time::Duration::from_millis(bucket.resolve_ms(input.yield_time_ms));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if chars.is_empty() {
+            view.wait_for_change(view.delivered(), remaining).await;
+        } else {
+            view.wait_until_finished(remaining).await;
+        }
     }
-
-    let delivered = view.delivered();
-    let wait_ms = input.yield_time_ms.unwrap_or(if chars.is_empty() {
-        DEFAULT_POLL_WAIT_MS
-    } else {
-        DEFAULT_INPUT_WAIT_MS
-    });
-    let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
-    if chars.is_empty() {
-        view.wait_for_change(delivered, wait).await;
-    } else {
-        view.wait_for_change(delivered, INPUT_RELAY_WAIT).await;
-    }
-
     let fetch = view
         .fetch_and_persist(input.max_output_tokens, |offset| {
             state.record_exec_delivered(&input.session_id, offset)
         })
         .await?;
-    let running = fetch.running;
     let output = push_output(
         view.target.clone(),
         view.session_command.clone(),
-        Some(input.session_id.as_str()),
+        Some(&input.session_id),
         &fetch,
         warnings,
     )?;
-    if !running {
+    if !fetch.running {
         state.remove_exec_session(&input.session_id).await?;
     }
     Ok(WriteStdinCompletion {
         output,
-        running,
+        running: fetch.running,
         exit_code: fetch.exit_code,
-    })
-}
-
-fn exec_command_output(
-    target: String,
-    session_command: String,
-    response: ExecResponse,
-    session_id: Option<String>,
-    additional_warnings: Vec<ExecWarning>,
-) -> anyhow::Result<ToolCallOutput> {
-    let response = with_additional_warnings(response, additional_warnings);
-    let output = response.output().clone();
-    let text = prepend_warning_text(
-        format_exec_text(
-            Some(session_command.as_str()),
-            &response,
-            session_id.as_deref(),
-        ),
-        &output.warnings,
-    );
-    let (next_offset, total_bytes) = chunk_offsets(&output);
-    let status = legacy_status(&output);
-    Ok(ToolCallOutput::text_and_structured(
-        text,
-        serde_json::to_value(CommandToolResult {
-            target,
-            chunk_id: output.chunk_id,
-            wall_time_seconds: output.wall_time_seconds,
-            exit_code: output.exit_code,
-            session_id,
-            session_command: Some(session_command),
-            original_token_count: output.original_token_count,
-            output: output.output,
-            status,
-            output_path: None,
-            next_offset,
-            total_bytes,
-            gap: false,
-            earliest_offset: 0,
-            warnings: output.warnings,
-        })?,
-    ))
-}
-
-fn with_additional_warnings(
-    response: ExecResponse,
-    additional_warnings: Vec<ExecWarning>,
-) -> ExecResponse {
-    match response {
-        ExecResponse::Running(mut response) => {
-            response.output.warnings.extend(additional_warnings);
-            ExecResponse::Running(response)
-        }
-        ExecResponse::Completed(mut response) => {
-            response.output.warnings.extend(additional_warnings);
-            ExecResponse::Completed(response)
-        }
-    }
-}
-
-fn write_stdin_output(
-    record: crate::session_store::SessionRecord,
-    response: ExecResponse,
-    session_id: Option<String>,
-) -> anyhow::Result<WriteStdinCompletion> {
-    let output = response.output().clone();
-    let text = prepend_warning_text(
-        format_exec_text(
-            Some(record.session_command.as_str()),
-            &response,
-            session_id.as_deref(),
-        ),
-        &output.warnings,
-    );
-    let (next_offset, total_bytes) = chunk_offsets(&output);
-    let status = legacy_status(&output);
-    let result = CommandToolResult {
-        target: record.target,
-        chunk_id: output.chunk_id,
-        wall_time_seconds: output.wall_time_seconds,
-        exit_code: output.exit_code,
-        session_id,
-        session_command: Some(record.session_command),
-        original_token_count: output.original_token_count,
-        output: output.output,
-        status,
-        output_path: None,
-        next_offset,
-        total_bytes,
-        gap: false,
-        earliest_offset: 0,
-        warnings: output.warnings,
-    };
-    Ok(WriteStdinCompletion {
-        running: result.session_id.is_some(),
-        exit_code: result.exit_code,
-        output: ToolCallOutput::text_and_structured(text, serde_json::to_value(result)?),
     })
 }
 
@@ -490,65 +309,7 @@ fn push_output(
     ))
 }
 
-fn chunk_offsets(output: &ExecOutputResponse) -> (u64, u64) {
-    let len = output.output.len() as u64;
-    (len, len)
-}
-
-fn legacy_status(output: &ExecOutputResponse) -> String {
-    if output.exit_code.is_some() {
-        "exited".to_string()
-    } else {
-        "running".to_string()
-    }
-}
-
 fn new_chunk_id() -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
     id[..6].to_string()
-}
-
-fn exec_start_response(response: ExecResponse) -> anyhow::Result<ExecStartResponse> {
-    match response {
-        ExecResponse::Running(ExecRunningResponse {
-            daemon_session_id,
-            output,
-        }) => Ok(ExecStartResponse {
-            daemon_session_id: daemon_session_id.clone(),
-            response: ExecResponse::Running(ExecRunningResponse {
-                daemon_session_id,
-                output,
-            }),
-        }),
-        ExecResponse::Completed(_) => Err(anyhow::anyhow!(
-            "daemon returned malformed exec response: running response missing daemon_session_id"
-        )),
-    }
-}
-
-fn validate_exec_response(response: &ExecResponse) -> anyhow::Result<()> {
-    match response {
-        ExecResponse::Running(ExecRunningResponse { output, .. }) => {
-            validate_running_output(output)
-        }
-        ExecResponse::Completed(ExecCompletedResponse { output }) => {
-            validate_completed_output(output)
-        }
-    }
-}
-
-fn validate_running_output(response: &ExecOutputResponse) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        response.exit_code.is_none(),
-        "daemon returned malformed exec response: running response unexpectedly included exit_code"
-    );
-    Ok(())
-}
-
-fn validate_completed_output(response: &ExecOutputResponse) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        response.exit_code.is_some(),
-        "daemon returned malformed exec response: completed response missing exit_code"
-    );
-    Ok(())
 }

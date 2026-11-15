@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -21,6 +23,7 @@ pub struct LiveSession {
     pub(super) exit_code: Option<i32>,
 }
 
+#[cfg(test)]
 pub(crate) enum OutputWait {
     Chunk(String),
     Closed,
@@ -122,6 +125,7 @@ impl LiveSession {
         Ok(output)
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait_for_output(
         &mut self,
         timeout: Duration,
@@ -155,6 +159,7 @@ impl LiveSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn output_closed(&self) -> bool {
         self.output.state().finished()
     }

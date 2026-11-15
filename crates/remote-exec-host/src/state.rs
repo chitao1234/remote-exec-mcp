@@ -213,6 +213,7 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
 
 pub fn target_info_response(state: &HostRuntimeState, daemon_version: &str) -> TargetInfoResponse {
     TargetInfoResponse {
+        exec_yield_policy: state.config.yield_time.into(),
         daemon_id: state.config.daemon_id.clone(),
         target: state.config.target.clone(),
         daemon_instance_id: state.daemon_instance_id.clone(),

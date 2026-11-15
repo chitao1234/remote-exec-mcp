@@ -9,8 +9,8 @@ mod warning;
 
 pub use error::{RpcErrorBody, RpcErrorCode};
 pub use exec::{
-    ExecCompletedResponse, ExecOutputResponse, ExecPtySize, ExecResponse, ExecRunningResponse,
-    ExecStartRequest, ExecStartResponse, ExecWarning, ExecWriteRequest, ExecWriteResponse,
+    ExecCompletedResponse, ExecControlResponse, ExecOutputResponse, ExecPtySize, ExecResponse,
+    ExecRunningResponse, ExecStartRequest, ExecWarning, ExecWriteRequest,
 };
 pub use file::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,

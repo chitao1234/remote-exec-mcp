@@ -16,8 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
-const EXEC_RPC_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
-
 #[allow(
     clippy::too_many_arguments,
     reason = "mux request dispatch threads connection identity alongside the stream"
@@ -44,7 +42,7 @@ pub(crate) async fn handle_frame(
         }
     };
     let _ = cancel;
-    let timeout = operation_timeout(operation, &body, request_timeout);
+    let timeout = request_timeout;
     let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id);
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
@@ -76,24 +74,6 @@ pub(crate) async fn handle_frame(
         }
     }
     let _ = stream.shutdown().await;
-}
-
-fn operation_timeout(operation: RpcOperation, body: &[u8], base: Duration) -> Duration {
-    if !matches!(operation, RpcOperation::ExecStart | RpcOperation::ExecWrite) {
-        return base;
-    }
-    #[derive(serde::Deserialize)]
-    struct YieldTime {
-        #[serde(default)]
-        yield_time_ms: Option<u64>,
-    }
-    let Ok(yield_time) = serde_json::from_slice::<YieldTime>(body) else {
-        return base;
-    };
-    let Some(yield_time_ms) = yield_time.yield_time_ms else {
-        return base;
-    };
-    base.max(Duration::from_millis(yield_time_ms).saturating_add(EXEC_RPC_TIMEOUT_MARGIN))
 }
 
 async fn dispatch(
@@ -128,10 +108,8 @@ async fn dispatch(
             .await
             {
                 Ok(response) => {
-                    if let Some(daemon_session_id) = response.daemon_session_id() {
-                        ownership.record_session(broker_id, daemon_session_id);
-                        reservation.commit();
-                    }
+                    ownership.record_session(broker_id, &response.daemon_session_id);
+                    reservation.commit();
                     to_value(response)
                 }
                 Err(mut error) => {
@@ -299,33 +277,4 @@ fn to_value<T: Serialize>(value: T) -> Result<serde_json::Value, DomainError> {
             format!("failed to encode RPC response: {error}"),
         )
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{EXEC_RPC_TIMEOUT_MARGIN, operation_timeout};
-    use remote_exec_mux::RpcOperation;
-    use std::time::Duration;
-
-    #[test]
-    fn bounded_rpc_timeout_uses_the_daemon_cap() {
-        let body = br#"{"path":"x","limit":1,"max_bytes":1024}"#;
-        assert_eq!(
-            operation_timeout(RpcOperation::FileRead, body, Duration::from_millis(300_000)),
-            Duration::from_millis(300_000)
-        );
-    }
-
-    #[test]
-    fn exec_timeout_extends_for_long_yields() {
-        let body = br#"{"cmd":"x","yield_time_ms":600000}"#;
-        assert_eq!(
-            operation_timeout(
-                RpcOperation::ExecStart,
-                body,
-                Duration::from_millis(300_000)
-            ),
-            Duration::from_millis(600_000) + EXEC_RPC_TIMEOUT_MARGIN
-        );
-    }
 }

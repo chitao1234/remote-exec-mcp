@@ -259,15 +259,14 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
 
     let fixture = support::spawn::spawn_daemon("builder-a").await;
     let start = fixture
-        .rpc::<remote_exec_proto::rpc::ExecStartRequest, remote_exec_proto::rpc::ExecResponse>(
+        .exec_and_collect::<support::exec::ExecStartRequest>(
             "/v1/exec/start",
-            &remote_exec_proto::rpc::ExecStartRequest {
+            &support::exec::ExecStartRequest {
                 cmd: "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
                 workdir: None,
                 shell: Some("cmd.exe".to_string()),
                 tty: true,
-                yield_time_ms: Some(250),
-                max_output_tokens: Some(2_000),
+                collect_wait_ms: Some(250),
                 login: Some(false),
             },
         )
@@ -275,13 +274,12 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
     println!("daemon exec_start response: {start:#?}");
     if let Some(session_id) = start.daemon_session_id() {
         let poll = fixture
-            .rpc::<remote_exec_proto::rpc::ExecWriteRequest, remote_exec_proto::rpc::ExecResponse>(
+            .exec_and_collect::<support::exec::ExecWriteRequest>(
                 "/v1/exec/write",
-                &remote_exec_proto::rpc::ExecWriteRequest {
+                &support::exec::ExecWriteRequest {
                     daemon_session_id: session_id.to_string(),
                     chars: "".to_string(),
-                    yield_time_ms: Some(250),
-                    max_output_tokens: Some(2_000),
+                    collect_wait_ms: Some(250),
                     pty_size: None,
                 },
             )

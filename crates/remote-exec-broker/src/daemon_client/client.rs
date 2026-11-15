@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use remote_exec_mux::RpcOperation;
 use remote_exec_proto::rpc::{
-    ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
@@ -13,8 +13,6 @@ use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
 use crate::config::{LivenessConfig, TargetConfig};
 use crate::reverse_transport::ReverseTargetConnection;
 use crate::target::CachedTargetHealthStatus;
-
-const EXEC_RPC_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
 struct ConnectionLifetime(CancellationToken);
 impl Drop for ConnectionLifetime {
@@ -139,7 +137,14 @@ impl DaemonClient {
     ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
         let link = self.rpc_link()?;
         if link.supports_exec_stream() {
-            link.attach_exec(attach).await.map(Some)
+            tokio::time::timeout(self.request_timeout, link.attach_exec(attach))
+                .await
+                .map_err(|_| {
+                    DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                        "exec attach initialization timed out"
+                    ))
+                })?
+                .map(Some)
         } else {
             Ok(None)
         }
@@ -152,19 +157,21 @@ impl DaemonClient {
     pub async fn exec_start(
         &self,
         req: &ExecStartRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
-        self.rpc_link()?
-            .exec_start(req, self.exec_rpc_timeout(req.yield_time_ms))
-            .await
+    ) -> Result<ExecControlResponse, DaemonClientError> {
+        let link = self.rpc_link()?;
+        if !link.supports_exec_stream() {
+            return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "daemon does not support exec output streams"
+            )));
+        }
+        link.exec_start(req, self.request_timeout).await
     }
 
     pub async fn exec_write(
         &self,
         req: &ExecWriteRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
-        self.rpc_link()?
-            .exec_write(req, self.exec_rpc_timeout(req.yield_time_ms))
-            .await
+    ) -> Result<ExecControlResponse, DaemonClientError> {
+        self.rpc_link()?.exec_write(req, self.request_timeout).await
     }
 
     pub async fn exec_terminate(
@@ -219,15 +226,6 @@ impl DaemonClient {
         self.rpc_link()?
             .rpc_with_timeout(RpcOperation::FileEdit, req, self.request_timeout)
             .await
-    }
-
-    fn exec_rpc_timeout(&self, yield_time_ms: Option<u64>) -> Duration {
-        let Some(yield_time_ms) = yield_time_ms else {
-            return self.request_timeout;
-        };
-        let requested =
-            Duration::from_millis(yield_time_ms).saturating_add(EXEC_RPC_TIMEOUT_MARGIN);
-        self.request_timeout.max(requested)
     }
 }
 

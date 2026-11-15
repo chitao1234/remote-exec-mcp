@@ -110,7 +110,8 @@ Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
 
 - Use only a live `session_id` returned by `remote_exec_command` or the previous
   `remote_write_stdin` call.
-- Omit `chars` or send an empty string to poll without writing.
+- Omit `chars` or send an empty string to poll without writing. A poll returns
+  when output is available, the command finishes, or the wait budget expires.
 - Use `pty_size` only for a TTY session.
 - Omit `chars` to perform a resize-only poll.
 - Omit `target`, or supply the target that created the session.

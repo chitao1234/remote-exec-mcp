@@ -2,7 +2,7 @@ use super::*;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
-async fn exec_command_reports_malformed_running_response_without_daemon_session_id() {
+async fn exec_command_reports_malformed_acknowledgement_without_daemon_session_id() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture.set_malformed_exec_start_missing_session_id().await;
 
@@ -22,12 +22,12 @@ async fn exec_command_reports_malformed_running_response_without_daemon_session_
         &error,
         "exec_command",
         Some(DEFAULT_TEST_TARGET),
-        "daemon returned malformed exec response: running response missing daemon_session_id",
+        "daemon returned malformed exec acknowledgement: missing session or instance identifier",
     );
 }
 
 #[tokio::test]
-async fn write_stdin_reports_malformed_completed_response_without_exit_code() {
+async fn write_stdin_reports_malformed_acknowledgement_without_instance_id() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let session_id = fixture.start_running_session().await;
     fixture.set_malformed_exec_write_missing_exit_code().await;
@@ -37,16 +37,15 @@ async fn write_stdin_reports_malformed_completed_response_without_exit_code() {
             "write_stdin",
             serde_json::json!({
                 "session_id": session_id,
-                "chars": "",
+                "chars": "next",
                 "yield_time_ms": 5000
             }),
         )
         .await;
 
-    support::assert_correlated_tool_error(
-        &error,
-        "write_stdin",
-        Some(DEFAULT_TEST_TARGET),
-        "write_stdin failed: daemon returned malformed exec response: completed response missing exit_code",
+    assert!(error.contains("tool=remote_write_stdin"), "{error}");
+    assert!(
+        error.contains("missing field `daemon_instance_id`"),
+        "{error}"
     );
 }

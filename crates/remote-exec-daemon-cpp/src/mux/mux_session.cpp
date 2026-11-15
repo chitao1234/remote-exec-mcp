@@ -1627,7 +1627,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                     remote_exec::contract::MessageKind::ExecExit,
                     captured_stream,
                     string_to_bytes(remote_exec::wire::encode(result->exit).dump()),
-                    true
+                    false
                 );
                 held->terminal_sent = true;
                 return;
@@ -1773,6 +1773,10 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                 }
                 if (result->terminal_ack && held->terminal_sent && held->output->finished()) {
                     const std::string session_id = held->daemon_session_id;
+                    remote_exec::wire::ExecAck retired;
+                    retired.through_offset = held->output->snapshot().total_bytes;
+                    retired.terminal = true;
+                    retired.caller_fetch = false;
                     owner->drop_exec_attach(captured_stream);
                     if (owner->options_.exec != nullptr) {
                         owner->options_.exec->retire_finished(session_id);
@@ -1780,6 +1784,12 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     if (owner->options_.ownership) {
                         owner->options_.ownership->release_session(session_id);
                     }
+                    owner->send_stream(
+                        remote_exec::contract::MessageKind::ExecAck,
+                        captured_stream,
+                        string_to_bytes(remote_exec::wire::encode(retired).dump()),
+                        true
+                    );
                     return;
                 }
                 if (held->peer_fin_received) {
@@ -1912,14 +1922,6 @@ void MuxSession::dispatch_exec(
                       : remote_exec::contract::MessageKind::ExecWriteResponse;
     std::uint64_t timeout_ms =
         options_.config != nullptr ? options_.config->request_timeout_ms : 300000UL;
-    const remote_exec::wire::Optional<std::uint64_t>& yield_time =
-        start_request ? start.yield_time_ms : write.yield_time_ms;
-    if (yield_time.has) {
-        const std::uint64_t margin_ms = 5000U;
-        timeout_ms = yield_time.value > UINT64_MAX - margin_ms
-                         ? UINT64_MAX
-                         : std::max(timeout_ms, yield_time.value + margin_ms);
-    }
     std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
     const EventLoop::TimerId timer =
@@ -1942,8 +1944,8 @@ void MuxSession::dispatch_exec(
                          owning_broker](const ExecRpcOutcome& outcome) {
         ExecRpcOutcome held = outcome;
         if (ownership != nullptr) {
-            if (!held.has_error && held.response.daemon_session_id.has) {
-                ownership->record_session(owning_broker, held.response.daemon_session_id.value);
+            if (!held.has_error && start_request) {
+                ownership->record_session(owning_broker, held.response.daemon_session_id);
             } else if (start_request) {
                 if (reserved_slot) {
                     ownership->release_reservation(owning_broker);
@@ -2054,17 +2056,9 @@ void MuxSession::dispatch_exec_terminate(
                 self->on_rpc_timeout(stream_id);
             }
         });
-    std::shared_ptr<MuxOwnership> ownership = options_.ownership;
-    const std::string daemon_session_id = request.daemon_session_id;
     options_.exec->terminate_async(
         request.daemon_session_id,
-        [weak, loop, stream_id, ownership, daemon_session_id](
-            bool terminated,
-            const std::string& error
-        ) {
-            if (terminated && ownership) {
-                ownership->release_session(daemon_session_id);
-            }
+        [weak, loop, stream_id](bool terminated, const std::string& error) {
             loop->post([weak, stream_id, terminated, error]() {
                 std::shared_ptr<MuxSession> self = weak.lock();
                 if (!self) {

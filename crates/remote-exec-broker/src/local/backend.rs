@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use remote_exec_mux::BoxedIo;
 use remote_exec_proto::rpc::{
-    ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
@@ -109,7 +109,7 @@ impl LocalDaemonClient {
     pub async fn exec_start(
         &self,
         req: &ExecStartRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         remote_exec_host::exec::exec_start_local(self.state.clone(), req.clone())
             .await
             .map_err(map_host_rpc_error)
@@ -118,7 +118,7 @@ impl LocalDaemonClient {
     pub async fn exec_write(
         &self,
         req: &ExecWriteRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         remote_exec_host::exec::exec_write_local(self.state.clone(), req.clone())
             .await
             .map_err(map_host_rpc_error)
@@ -177,12 +177,12 @@ impl LocalDaemonClient {
                 let output_state = ack_output.state();
                 if request.terminal && output_state.finished() {
                     let _ = ack_state.retire_exec_session(&ack_session_id).await;
-                    if let Some(written) = request.written {
+                    if let Some(written) = request.confirmed {
                         let _ = written.send(());
                     }
                     break;
                 }
-                if let Some(written) = request.written {
+                if let Some(written) = request.confirmed {
                     let _ = written.send(());
                 }
             }

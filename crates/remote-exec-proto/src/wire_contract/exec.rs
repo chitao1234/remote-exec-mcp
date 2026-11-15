@@ -23,12 +23,6 @@ pub struct ExecStartRequest {
     pub shell: Option<String>,
     /// Whether to allocate a PTY.
     pub tty: bool,
-    /// Initial wait in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yield_time_ms: Option<u64>,
-    /// Preview token cap for the legacy response window.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
     /// Whether to load login profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<bool>,
@@ -40,13 +34,7 @@ pub struct ExecWriteRequest {
     pub daemon_session_id: String,
     /// Bytes to write to stdin.
     pub chars: String,
-    /// Poll wait in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yield_time_ms: Option<u64>,
-    /// Preview token cap for the legacy response window.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    /// Live TTY resize applied before writing or polling.
+    /// Live TTY resize applied before writing, including resize-only controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_size: Option<ExecPtySize>,
 }
@@ -72,36 +60,34 @@ pub struct ExecWarning {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-pub struct ExecOutputResponse {
-    /// Daemon instance that owns the session.
+/// Control acknowledgement. Output and completion are delivered by exec attach.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExecControlResponse {
+    pub daemon_session_id: String,
     pub daemon_instance_id: String,
-    /// Whether the process is still running.
-    pub running: bool,
-    /// Response correlation hint.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chunk_id: Option<String>,
-    /// Wall-clock duration in seconds.
-    pub wall_time_seconds: f64,
-    /// Exit code when the process has exited.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// Approximate token count of the produced output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub original_token_count: Option<u32>,
-    /// Output preview.
-    pub output: String,
-    /// Non-fatal warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ExecWarning>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-pub struct ExecResponseEnvelope {
-    /// Daemon-local session identifier when the command is still running.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_session_id: Option<String>,
-    /// Response fields.
-    #[serde(flatten)]
-    pub output: ExecOutputResponse,
+/// Broker wait policy advertised by the target.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExecYieldTime {
+    pub default_ms: u64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+}
+
+impl ExecYieldTime {
+    pub fn resolve_ms(self, requested: Option<u64>) -> u64 {
+        requested
+            .unwrap_or(self.default_ms)
+            .clamp(self.min_ms, self.max_ms)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExecYieldPolicy {
+    pub exec_command: ExecYieldTime,
+    pub write_stdin_poll: ExecYieldTime,
+    pub write_stdin_input: ExecYieldTime,
 }

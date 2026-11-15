@@ -637,7 +637,6 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         exec_request,
         config_.target,
         metadata_.daemon_instance_id,
-        config_.yield_time,
         config_.stdin_write_timeout_ms,
         config_.max_open_sessions,
         config_.allow_exec,

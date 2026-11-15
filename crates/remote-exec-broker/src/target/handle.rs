@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest,
+    DaemonIdentity, ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest,
     FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse,
     ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetCapabilities,
     TargetInfoResponse,
@@ -14,6 +14,7 @@ use super::TargetBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedDaemonInfo {
+    pub exec_yield_policy: remote_exec_proto::wire_contract::ExecYieldPolicy,
     pub target: String,
     pub daemon_id: String,
     pub daemon_instance_id: String,
@@ -130,6 +131,7 @@ impl TargetHandle {
 
     fn cache_from_target_info(info: &TargetInfoResponse) -> CachedDaemonInfo {
         CachedDaemonInfo {
+            exec_yield_policy: info.exec_yield_policy,
             target: info.target.clone(),
             daemon_id: info.daemon_id.clone(),
             daemon_instance_id: info.daemon_instance_id.clone(),
@@ -143,14 +145,14 @@ impl TargetHandle {
     pub(crate) async fn exec_start(
         &self,
         req: &ExecStartRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         self.backend.exec_start(req).await
     }
 
     pub(crate) async fn exec_write(
         &self,
         req: &ExecWriteRequest,
-    ) -> Result<ExecResponse, DaemonClientError> {
+    ) -> Result<ExecControlResponse, DaemonClientError> {
         self.backend.exec_write(req).await
     }
 

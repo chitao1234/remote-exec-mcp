@@ -234,7 +234,21 @@ struct TargetCapabilities {
     bool supports_file_tools{};
 };
 
+// Broker wait policy advertised by the target.
+struct ExecYieldTime {
+    std::uint64_t default_ms{};
+    std::uint64_t min_ms{};
+    std::uint64_t max_ms{};
+};
+
+struct ExecYieldPolicy {
+    ExecYieldTime exec_command{};
+    ExecYieldTime write_stdin_poll{};
+    ExecYieldTime write_stdin_input{};
+};
+
 struct TargetInfoResponse {
+    ExecYieldPolicy exec_yield_policy{};
     std::string target{};
     // Stable daemon principal.
     std::string daemon_id{};
@@ -261,10 +275,6 @@ struct ExecStartRequest {
     Optional<std::string> shell{};
     // Whether to allocate a PTY.
     bool tty{};
-    // Initial wait in milliseconds.
-    Optional<std::uint64_t> yield_time_ms{};
-    // Preview token cap for the legacy response window.
-    Optional<std::uint32_t> max_output_tokens{};
     // Whether to load login profiles.
     Optional<bool> login{};
 };
@@ -274,11 +284,7 @@ struct ExecWriteRequest {
     std::string daemon_session_id{};
     // Bytes to write to stdin.
     std::string chars{};
-    // Poll wait in milliseconds.
-    Optional<std::uint64_t> yield_time_ms{};
-    // Preview token cap for the legacy response window.
-    Optional<std::uint32_t> max_output_tokens{};
-    // Live TTY resize applied before writing or polling.
+    // Live TTY resize applied before writing, including resize-only controls.
     Optional<ExecPtySize> pty_size{};
 };
 
@@ -300,30 +306,11 @@ struct ExecWarning {
     std::string message{};
 };
 
-struct ExecOutputResponse {
-    // Daemon instance that owns the session.
+// Control acknowledgement. Output and completion are delivered by exec attach.
+struct ExecControlResponse {
+    std::string daemon_session_id{};
     std::string daemon_instance_id{};
-    // Whether the process is still running.
-    bool running{};
-    // Response correlation hint.
-    Optional<std::string> chunk_id{};
-    // Wall-clock duration in seconds.
-    double wall_time_seconds{};
-    // Exit code when the process has exited.
-    Optional<std::int32_t> exit_code{};
-    // Approximate token count of the produced output.
-    Optional<std::uint32_t> original_token_count{};
-    // Output preview.
-    std::string output{};
-    // Non-fatal warnings.
     std::vector<ExecWarning> warnings{};
-};
-
-struct ExecResponseEnvelope {
-    // Daemon-local session identifier when the command is still running.
-    Optional<std::string> daemon_session_id{};
-    // Response fields.
-    ExecOutputResponse output{};
 };
 
 // Request for the output delta since `delivered_offset`.
@@ -602,10 +589,12 @@ struct ReplayInfo {
 };
 
 // Acknowledge output the broker has durably forwarded.
+// The daemon echoes a terminal acknowledgement after retiring the session.
 struct ExecAck {
     // Durable logical offset.
     std::uint64_t through_offset{};
-    // The broker received the terminal exit event after all output through this offset.
+    // Broker: all output and the exit event were received. Daemon reply: the
+    // session and its ownership slot have been retired.
     bool terminal{};
     // The broker completed a caller fetch and advanced its durable cursor.
     bool caller_fetch{};

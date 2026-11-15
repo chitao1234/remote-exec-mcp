@@ -108,8 +108,7 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
 #connect_ms = 5000
 # Bounds the total duration of normal daemon RPCs. The long default avoids
 # aborting legitimate patch, file, and image operations on slower targets.
-# exec_command and write_stdin extend this further when yield_time_ms asks the
-# daemon to wait longer.
+# Exec output waits use a separate broker deadline and do not extend this timeout.
 #request_ms = 310000
 # Bounds metadata initialization for each connection. Failed initialization
 # leaves the target unavailable while reconnect attempts continue.

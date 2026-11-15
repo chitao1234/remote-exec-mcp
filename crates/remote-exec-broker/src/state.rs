@@ -8,7 +8,7 @@ use anyhow::Context;
 use remote_exec_host::sandbox::CompiledFilesystemSandbox;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::{
-    ExecResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
     ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorCode,
 };
@@ -111,9 +111,7 @@ pub(crate) struct StartedExecStream {
 }
 
 pub(crate) struct ExecSessionWrite {
-    pub(crate) record: SessionRecord,
-    pub(crate) response: ExecResponse,
-    pub(crate) public_session_id: Option<String>,
+    pub(crate) response: ExecControlResponse,
 }
 
 pub(crate) struct ExecMappingReservation {
@@ -193,16 +191,16 @@ impl BrokerState {
     }
 
     async fn evict_exec_mapping(&self, victim: &SessionRecord) -> anyhow::Result<()> {
+        let view = self
+            .exec_view_inner(&victim.session_id, true)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not attach while evicting session `{}`",
+                    victim.session_id
+                )
+            })?;
         if !victim.finished {
-            let view = self
-                .exec_view_inner(&victim.session_id, true)
-                .await
-                .with_context(|| {
-                    format!(
-                        "could not attach while evicting session `{}`",
-                        victim.session_id
-                    )
-                })?;
             if view.status() == crate::exec_transcripts::ExecViewStatus::Running {
                 self.sessions.set_evicting(&victim.session_id, true).await?;
                 view.mark_capacity_evicted();
@@ -212,6 +210,8 @@ impl BrokerState {
                     return Err(error);
                 }
                 if !view.wait_until_finished(Duration::from_secs(10)).await {
+                    view.clear_capacity_evicted();
+                    let _ = self.sessions.set_evicting(&victim.session_id, false).await;
                     anyhow::bail!(
                         "timed out waiting for evicted session `{}` to finish",
                         victim.session_id
@@ -220,6 +220,14 @@ impl BrokerState {
             } else {
                 self.sessions.mark_finished(&victim.session_id).await?;
             }
+        }
+        if !view.wait_until_retired(Duration::from_secs(10)).await {
+            view.clear_capacity_evicted();
+            let _ = self.sessions.set_evicting(&victim.session_id, false).await;
+            anyhow::bail!(
+                "timed out waiting for evicted session `{}` retirement",
+                victim.session_id
+            );
         }
         self.sessions.remove(&victim.session_id).await?;
         if let Some(transcripts) = &self.exec_transcripts {
@@ -314,11 +322,49 @@ impl BrokerState {
         result.map_err(DaemonClientError::into_anyhow)
     }
 
+    pub(crate) async fn exec_yield_policy(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<remote_exec_proto::wire_contract::ExecYieldPolicy> {
+        self.configured_target(target)?
+            .cached_daemon_info()
+            .await
+            .map(|info| info.exec_yield_policy)
+            .ok_or_else(|| anyhow::anyhow!("target `{target}` metadata is unavailable"))
+    }
+
+    pub(crate) async fn touch_exec_session(
+        &self,
+        session_id: &str,
+        requested_target: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let record = self.sessions.get(session_id).await.ok_or_else(|| {
+            Error::new(
+                RpcErrorCode::UnknownSession,
+                format!(
+                    "write_stdin failed: {}",
+                    unknown_process_id_message(session_id)
+                ),
+            )
+        })?;
+        crate::request_context::set_current_target(&record.target);
+        if let Some(target) = requested_target {
+            let info = self.configured_target(target)?.cached_daemon_info().await;
+            anyhow::ensure!(
+                info.is_some_and(|info| info.daemon_id == record.daemon_id),
+                "session does not belong to target `{target}`"
+            );
+        }
+        anyhow::ensure!(!record.evicting, "session `{session_id}` is being retired");
+        self.sessions.record_use(session_id).await?;
+        Ok(())
+    }
+
     pub(crate) async fn exec_start(
         &self,
         name: &str,
         req: &ExecStartRequest,
-    ) -> anyhow::Result<ExecResponse> {
+    ) -> anyhow::Result<ExecControlResponse> {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
         if !info.capabilities.supports_exec {
@@ -475,7 +521,12 @@ impl BrokerState {
     pub(crate) async fn transcript_endpoint_for(&self) -> anyhow::Result<TranscriptEndpoint> {
         match &self.local_endpoint {
             LocalEndpoint::Relay(_) => {
-                let (daemon_id, _) = self.target_daemon_identity("local").await?;
+                let daemon_id = self
+                    .configured_target("local")?
+                    .cached_daemon_info()
+                    .await
+                    .context("local endpoint metadata is unavailable")?
+                    .daemon_id;
                 Ok(TranscriptEndpoint::Daemon { daemon_id })
             }
             LocalEndpoint::None | LocalEndpoint::Embedded => Ok(TranscriptEndpoint::EmbeddedLocal),
@@ -490,13 +541,12 @@ impl BrokerState {
         daemon_session_id: &str,
         daemon_instance_id: &str,
         session_command: &str,
-        stream: crate::exec_stream::ExecStream,
         reservation: &mut ExecMappingReservation,
     ) -> anyhow::Result<Option<StartedExecStream>> {
         let Some(transcripts) = &self.exec_transcripts else {
             return Ok(None);
         };
-        let backend = self.verified_target(target).await?.backend();
+        let backend = self.configured_target(target)?.backend();
         let record = self
             .register_exec_session(
                 target,
@@ -531,12 +581,11 @@ impl BrokerState {
                 return Err(error.into());
             }
         };
-        view.set_acker(stream.acker());
         crate::exec_transcripts::spawn_relay(
             backend,
             view.clone(),
             daemon_session_id.to_string(),
-            stream,
+            None,
             self.sessions.clone(),
         );
         Ok(Some(StartedExecStream {
@@ -598,6 +647,35 @@ impl BrokerState {
                 return None;
             }
         };
+        if let Some(exit) = &record.terminal_exit {
+            let status = match exit.signal {
+                Some(signal) => remote_exec_host::exec::session::SessionExit::Signaled(signal),
+                None => remote_exec_host::exec::session::SessionExit::Exited(exit.code),
+            };
+            view.finish(status, exit.wall_time_ms).await;
+            view.close("exited").await;
+            if let Ok(target) = self.configured_target(&record.target) {
+                crate::exec_transcripts::spawn_relay(
+                    target.backend(),
+                    view.clone(),
+                    record.daemon_session_id.clone(),
+                    None,
+                    self.sessions.clone(),
+                );
+            } else {
+                // There is no configured daemon slot to free in this broker.
+                view.mark_retired();
+            }
+            return Some(view);
+        }
+        if record.finished {
+            // Old state files only recorded completion. Preserve their output
+            // without inventing an exit code or waiting on a retired daemon ID.
+            view.mark_lost().await;
+            view.mark_retired();
+            view.close("lost").await;
+            return Some(view);
+        }
         let target_name = match self.resolve_session_target(&record).await {
             Ok(name) => name,
             Err(error) => {
@@ -619,6 +697,19 @@ impl BrokerState {
             Ok(None) => {
                 transcripts.remove(public_session_id).await;
                 return None;
+            }
+            Err(error)
+                if error.downcast_ref::<Error>().is_some_and(|error| {
+                    error.code.as_str() == RpcErrorCode::UnknownSession.wire_value()
+                }) =>
+            {
+                view.mark_lost().await;
+                view.mark_retired();
+                view.close("lost").await;
+                if let Err(error) = self.sessions.mark_finished(public_session_id).await {
+                    tracing::warn!(%error, session_id = public_session_id, "failed to persist lost exec completion");
+                }
+                return Some(view);
             }
             Err(error) => {
                 transcripts.remove(public_session_id).await;
@@ -649,7 +740,7 @@ impl BrokerState {
             backend,
             view.clone(),
             record.daemon_session_id.clone(),
-            stream,
+            Some(stream),
             self.sessions.clone(),
         );
         Some(view)
@@ -680,7 +771,12 @@ impl BrokerState {
         daemon_instance_id: &str,
         session_command: &str,
     ) -> anyhow::Result<SessionRecord> {
-        let (daemon_id, _) = self.target_daemon_identity(target).await?;
+        let daemon_id = self
+            .configured_target(target)?
+            .cached_daemon_info()
+            .await
+            .context("target metadata is unavailable")?
+            .daemon_id;
         let transcript_endpoint = self.transcript_endpoint_for().await?;
         self.sessions
             .insert_new(
@@ -699,8 +795,6 @@ impl BrokerState {
         public_session_id: &str,
         requested_target: Option<&str>,
         chars: String,
-        yield_time_ms: Option<u64>,
-        max_output_tokens: Option<u32>,
         pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
     ) -> anyhow::Result<ExecSessionWrite> {
         let Some(mut record) = self.sessions.get(public_session_id).await else {
@@ -750,15 +844,20 @@ impl BrokerState {
         let request = ExecWriteRequest {
             daemon_session_id: record.daemon_session_id.clone(),
             chars,
-            yield_time_ms,
-            max_output_tokens,
             pty_size,
         };
         let response = target.exec_write(&request).await;
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                let _ = self.remove_exec_session(&record.session_id).await;
+                if let Some(transcripts) = &self.exec_transcripts {
+                    if let Some(view) = transcripts.view(&record.session_id).await {
+                        if view.status() == crate::exec_transcripts::ExecViewStatus::Running {
+                            view.mark_lost().await;
+                            view.close("lost").await;
+                        }
+                    }
+                }
                 return Err(Error::new(
                     RpcErrorCode::UnknownSession,
                     format!(
@@ -771,20 +870,7 @@ impl BrokerState {
             Err(err) => return Err(err.into_anyhow()),
         };
 
-        // Keep the mapping and transcript view alive until the caller has
-        // fetched the terminal output. Removing here cancels the relay before
-        // it can observe the daemon's exit, which reports a false `running`.
-        let public_session_id = if response.running() {
-            Some(record.session_id.clone())
-        } else {
-            None
-        };
-
-        Ok(ExecSessionWrite {
-            record,
-            response,
-            public_session_id,
-        })
+        Ok(ExecSessionWrite { response })
     }
 
     pub(crate) async fn terminate_mapped_session(
@@ -908,4 +994,99 @@ impl BrokerState {
 
 pub(crate) fn unknown_process_id_message(session_id: &str) -> String {
     format!("Unknown process id {session_id}")
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use remote_exec_proto::wire_contract::ExecExit;
+
+    use crate::config::BrokerConfig;
+    use crate::exec_transcripts::ExecViewStatus;
+    use crate::session_store::TranscriptEndpoint;
+
+    #[tokio::test]
+    async fn restart_preserves_unfetched_terminal_output_without_a_daemon() {
+        for terminal in [
+            Some(ExecExit {
+                code: 23,
+                signal: None,
+                wall_time_ms: 1234,
+            }),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+                "broker_id": "a30fbd32-9e0a-48ab-a42a-90cdf032596e",
+                "state_dir": dir.path().join("state"),
+                "exec_output": { "dir": dir.path().join("transcripts") },
+            }))
+            .unwrap();
+            let config = config.into_validated().unwrap();
+            let state = crate::build_state(config.clone()).await.unwrap();
+            let record = state
+                .sessions
+                .insert_new(
+                    "removed-target".to_string(),
+                    "retired-daemon".to_string(),
+                    "retired-daemon-session".to_string(),
+                    "old-instance".to_string(),
+                    "printf seen:tail; exit 23".to_string(),
+                    TranscriptEndpoint::EmbeddedLocal,
+                )
+                .await
+                .unwrap();
+            let store = state.exec_transcripts.as_ref().unwrap().local_store();
+            store
+                .open_session(&record.session_id, "running")
+                .await
+                .unwrap();
+            store
+                .append(&record.session_id, 0, b"seen:tail")
+                .await
+                .unwrap();
+            state
+                .sessions
+                .set_delivered_offset(&record.session_id, 5)
+                .await
+                .unwrap();
+            if let Some(exit) = &terminal {
+                state
+                    .sessions
+                    .mark_exited(&record.session_id, exit.clone())
+                    .await
+                    .unwrap();
+            } else {
+                // A pre-upgrade mapping knows completion but has no exit event.
+                state
+                    .sessions
+                    .mark_finished(&record.session_id)
+                    .await
+                    .unwrap();
+            }
+            store.close(&record.session_id, "exited").await.unwrap();
+            drop(store);
+            drop(state);
+
+            let restarted = crate::build_state(config).await.unwrap();
+            let view = restarted.exec_view(&record.session_id).await.unwrap();
+            let fetch = view
+                .fetch_and_persist(Some(100), |offset| {
+                    restarted.record_exec_delivered(&record.session_id, offset)
+                })
+                .await
+                .unwrap();
+            assert_eq!(fetch.text, "tail");
+            assert_eq!(fetch.to_offset, 9);
+            assert_eq!(fetch.total_bytes, 9);
+            assert!(!fetch.running);
+            if terminal.is_some() {
+                assert_eq!(fetch.status, ExecViewStatus::Exited);
+                assert_eq!(fetch.exit_code, Some(23));
+                assert_eq!(fetch.wall_time_seconds, 1.234);
+            } else {
+                assert_eq!(fetch.status, ExecViewStatus::Lost);
+                assert_eq!(fetch.exit_code, None);
+            }
+        }
+    }
 }

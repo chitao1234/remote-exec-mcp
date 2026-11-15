@@ -36,6 +36,11 @@ pub(crate) use stub_daemon_image::set_image_read_response;
 
 #[derive(Clone)]
 pub(crate) struct StubDaemonState {
+    pub(super) transcript_dir: Arc<tempfile::TempDir>,
+    pub(super) transcripts:
+        Arc<tokio::sync::OnceCell<remote_exec_host::exec::transcript_store::TranscriptStore>>,
+    pub(super) exec_attach_delay: Arc<Mutex<Duration>>,
+    pub(super) exec_finished: tokio::sync::watch::Sender<bool>,
     pub(super) target: String,
     pub(super) welcome_daemon_id: Arc<Mutex<String>>,
     pub(super) daemon_instance_id: Arc<Mutex<String>>,
@@ -86,6 +91,10 @@ pub(super) fn stub_daemon_state(
     supports_pty: bool,
 ) -> StubDaemonState {
     StubDaemonState {
+        transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
+        transcripts: Arc::new(tokio::sync::OnceCell::new()),
+        exec_attach_delay: Arc::new(Mutex::new(Duration::ZERO)),
+        exec_finished: tokio::sync::watch::channel(false).0,
         target: target.to_string(),
         welcome_daemon_id: Arc::new(Mutex::new("stub-daemon".to_string())),
         daemon_instance_id: Arc::new(Mutex::new(remote_exec_host::ids::new_instance_id())),
@@ -280,6 +289,7 @@ async fn target_info(State(state): State<StubDaemonState>) -> Json<TargetInfoRes
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
     Json(TargetInfoResponse {
+        exec_yield_policy: remote_exec_host::config::YieldTimeConfig::default().into(),
         daemon_id: "stub-daemon".to_string(),
         target: state.target,
         daemon_instance_id,
@@ -394,6 +404,8 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
         capabilities.push("file".to_string());
     }
     capabilities.push("exec".to_string());
+    capabilities.push("exec_stream".to_string());
+    capabilities.push("transcript_sink".to_string());
     capabilities.push("apply_patch".to_string());
     capabilities.push("image".to_string());
     if state.target_supports_pty {
@@ -435,6 +447,12 @@ async fn handle_stub_stream(
     state: StubDaemonState,
 ) -> anyhow::Result<()> {
     let (kind, body) = remote_exec_mux::read_frame(stream).await?;
+    if kind == MessageKind::ExecAttach {
+        return stub_daemon_exec::attach(stream, state, &body).await;
+    }
+    if kind == MessageKind::TranscriptOpen {
+        return stub_daemon_exec::transcript(stream, state, &body).await;
+    }
     let Some(operation) = remote_exec_mux::RpcOperation::from_request_kind(kind) else {
         let error = remote_exec_proto::error::Error::new(
             remote_exec_proto::rpc::RpcErrorCode::BadRequest,
