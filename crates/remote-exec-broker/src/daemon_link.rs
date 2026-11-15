@@ -44,12 +44,21 @@ pub(crate) struct InboundForward {
 
 pub(crate) struct TrackedMuxStream {
     inner: MuxStream,
-    active_streams: Arc<AtomicU64>,
+    _activity: StreamActivity,
 }
 
-impl Drop for TrackedMuxStream {
+struct StreamActivity(Arc<AtomicU64>);
+
+impl StreamActivity {
+    fn new(counter: Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for StreamActivity {
     fn drop(&mut self) {
-        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -462,17 +471,16 @@ impl DaemonLink {
     }
 
     pub(crate) async fn open_stream(&self) -> Result<TrackedMuxStream, DaemonClientError> {
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
-        match self.handle.open_stream().await {
-            Ok(inner) => Ok(TrackedMuxStream {
-                inner,
-                active_streams: self.active_streams.clone(),
-            }),
-            Err(error) => {
-                self.active_streams.fetch_sub(1, Ordering::AcqRel);
-                Err(DaemonClientError::Transport(error.into()))
-            }
-        }
+        let activity = StreamActivity::new(self.active_streams.clone());
+        let inner = self
+            .handle
+            .open_stream()
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        Ok(TrackedMuxStream {
+            inner,
+            _activity: activity,
+        })
     }
 
     pub(crate) fn state(&self) -> tokio::sync::watch::Receiver<remote_exec_mux::MuxState> {
@@ -974,19 +982,37 @@ async fn run_inbound_dispatcher(
     inbound: &mut mpsc::Receiver<MuxStream>,
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
 ) {
-    while let Some(mut stream) = inbound.recv().await {
-        match read_frame(&mut stream).await {
+    const MAX_PENDING_PREFACES: usize = 64;
+    let mut pending = tokio::task::JoinSet::new();
+    loop {
+        let mut stream = tokio::select! {
+            completed = pending.join_next(), if !pending.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    tracing::debug!(%error, "inbound mux preface task ended");
+                }
+                continue;
+            }
+            stream = inbound.recv() => {
+                let Some(stream) = stream else { break; };
+                stream
+            }
+        };
+        if pending.len() >= MAX_PENDING_PREFACES {
+            tracing::debug!("rejecting inbound mux stream: too many pending prefaces");
+            continue;
+        }
+        let routes = routes.clone();
+        pending.spawn(async move {
+        match tokio::time::timeout(CONTROL_TIMEOUT, read_frame(&mut stream)).await {
+            Err(_) => tracing::debug!("inbound mux stream preface timed out"),
+            Ok(result) => match result {
             Ok((MessageKind::ForwardAccept, body)) => {
                 match serde_json::from_slice::<ForwardAccept>(&body) {
                     Ok(accept) => {
                         let sender = routes.lock().await.get(&accept.forward_id).cloned();
                         if let Some(sender) = sender {
-                            if sender
-                                .send(InboundForward { stream, accept })
-                                .await
-                                .is_err()
-                            {
-                                tracing::debug!("forward route receiver dropped");
+                            if let Err(error) = sender.try_send(InboundForward { stream, accept }) {
+                                tracing::debug!(%error, "forward route unavailable; rejecting stream");
                             }
                         } else {
                             tracing::debug!(
@@ -1006,7 +1032,9 @@ async fn run_inbound_dispatcher(
             Err(error) => {
                 tracing::debug!(%error, "inbound mux stream preface failed");
             }
+            }
         }
+        });
     }
 }
 
@@ -1132,6 +1160,84 @@ fn remote_wire_error(body: &[u8]) -> DaemonClientError {
             error: remote_exec_mux::wire_to_domain(&error),
         },
         Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
+    }
+}
+
+#[cfg(test)]
+mod inbound_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    async fn check_routes(partial_preface: bool) {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let (client, mut inbound, _) = start_client(Box::new(client_io), Config::default());
+        let (server, _incoming, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Config::default());
+        let (blocked_tx, mut blocked_rx) = mpsc::channel(1);
+        let (ready_tx, mut ready_rx) = mpsc::channel(1);
+        let routes = Arc::new(Mutex::new(HashMap::from([
+            ("blocked".to_string(), blocked_tx),
+            ("ready".to_string(), ready_tx),
+        ])));
+        let dispatcher = tokio::spawn(async move {
+            run_inbound_dispatcher(&mut inbound, routes).await;
+        });
+        let mut held = Vec::new();
+        if partial_preface {
+            let mut stream = server.open_stream().await.unwrap();
+            stream.write_all(&[0x80]).await.unwrap();
+            held.push(stream);
+        } else {
+            for sequence in 0..2 {
+                let mut stream = server.open_stream().await.unwrap();
+                write_json(
+                    &mut stream,
+                    MessageKind::ForwardAccept,
+                    &ForwardAccept {
+                        forward_id: "blocked".into(),
+                        stream_seq: sequence,
+                        peer: "127.0.0.1:1234".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                held.push(stream);
+            }
+        }
+        let mut healthy = server.open_stream().await.unwrap();
+        write_json(
+            &mut healthy,
+            MessageKind::ForwardAccept,
+            &ForwardAccept {
+                forward_id: "ready".into(),
+                stream_seq: 10,
+                peer: "127.0.0.1:1234".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let accepted = tokio::time::timeout(Duration::from_secs(2), ready_rx.recv())
+            .await
+            .expect("a blocked stream or route must not prevent another route dispatch")
+            .unwrap();
+        assert_eq!(accepted.accept.forward_id, "ready");
+        if !partial_preface {
+            assert_eq!(blocked_rx.len(), 1);
+            let _ = blocked_rx.recv().await;
+        }
+        client.close();
+        server.close();
+        dispatcher.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_preface_does_not_block_other_forward_routes() {
+        check_routes(true).await;
+    }
+
+    #[tokio::test]
+    async fn congested_route_does_not_block_other_forward_routes() {
+        check_routes(false).await;
     }
 }
 
