@@ -746,6 +746,7 @@ impl BrokerState {
         Some(view)
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_exec_delivered(
         &self,
         public_session_id: &str,

@@ -5,6 +5,7 @@
 //! head/tail delta so each fetch can render a compact preview.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -15,7 +16,7 @@ use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore
 use remote_exec_proto::generated::contract::limits;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{ExecAttach, ExecExit, TerminalReason};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::DaemonClientError;
@@ -112,13 +113,16 @@ pub(crate) struct ExecView {
     wall_time_ms: AtomicU64,
     status: StdMutex<ExecViewStatus>,
     retired: AtomicBool,
+    terminal_published: AtomicBool,
     exit_code: StdMutex<Option<i32>>,
     delta: StdMutex<DeltaBuffer>,
-    gap: AtomicBool,
+    gap_generation: AtomicU64,
+    reported_gap_generation: AtomicU64,
     seen_replay: AtomicBool,
     progress: watch::Sender<Progress>,
     cancel: CancellationToken,
     fetch_lock: Mutex<()>,
+    fetch_gate: Arc<Mutex<()>>,
     forced_terminal_reason: StdMutex<Option<TerminalReason>>,
     acker: StdMutex<Option<crate::exec_stream::ExecAcker>>,
 }
@@ -159,13 +163,16 @@ impl ExecView {
             wall_time_ms: AtomicU64::new(0),
             status: StdMutex::new(ExecViewStatus::Running),
             retired: AtomicBool::new(false),
+            terminal_published: AtomicBool::new(false),
             exit_code: StdMutex::new(None),
             delta: StdMutex::new(delta),
-            gap: AtomicBool::new(start.gap),
+            gap_generation: AtomicU64::new(u64::from(start.gap)),
+            reported_gap_generation: AtomicU64::new(0),
             seen_replay: AtomicBool::new(false),
             progress,
             cancel: CancellationToken::new(),
             fetch_lock: Mutex::new(()),
+            fetch_gate: Arc::new(Mutex::new(())),
             forced_terminal_reason: StdMutex::new(None),
             acker: StdMutex::new(None),
         }
@@ -235,7 +242,7 @@ impl ExecView {
             .fetch_max(snapshot.earliest_offset, Ordering::AcqRel);
         self.total.fetch_max(snapshot.total_bytes, Ordering::AcqRel);
         if snapshot.earliest_offset > self.received() {
-            self.gap.store(true, Ordering::Release);
+            self.gap_generation.fetch_add(1, Ordering::AcqRel);
         }
         self.notify();
     }
@@ -319,7 +326,7 @@ impl ExecView {
     async fn record_gap(&self, from_offset: u64, to_offset: u64) {
         let _guard = self.fetch_lock.lock().await;
         if from_offset < to_offset {
-            self.gap.store(true, Ordering::Release);
+            self.gap_generation.fetch_add(1, Ordering::AcqRel);
         }
         self.earliest.fetch_max(to_offset, Ordering::AcqRel);
         self.notify();
@@ -386,10 +393,29 @@ impl ExecView {
     async fn fetch(&self, max_output_tokens: Option<u32>) -> ExecFetch {
         let _guard = self.fetch_lock.lock().await;
         let fetch = self.fetch_snapshot(max_output_tokens);
-        self.commit_fetch(fetch.to_offset);
+        self.commit_fetch(fetch.to_offset, self.gap_generation.load(Ordering::Acquire));
         fetch
     }
 
+    /// A snapshot is only consumed when the complete tool result is handed out.
+    /// Holding this gate serializes consuming callers without blocking capture.
+    pub(crate) async fn prepare_fetch(
+        self: &Arc<Self>,
+        max_output_tokens: Option<u32>,
+        sessions: SessionStore,
+    ) -> ExecFetchHandoff {
+        let gate = self.fetch_gate.clone().lock_owned().await;
+        let _capture = self.fetch_lock.lock().await;
+        ExecFetchHandoff {
+            fetch: self.fetch_snapshot(max_output_tokens),
+            gap_generation: self.gap_generation.load(Ordering::Acquire),
+            view: self.clone(),
+            sessions,
+            _gate: gate,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn fetch_and_persist<F, Fut>(
         &self,
         max_output_tokens: Option<u32>,
@@ -402,7 +428,7 @@ impl ExecView {
         let _guard = self.fetch_lock.lock().await;
         let fetch = self.fetch_snapshot(max_output_tokens);
         persist(fetch.to_offset).await?;
-        self.commit_fetch(fetch.to_offset);
+        self.commit_fetch(fetch.to_offset, self.gap_generation.load(Ordering::Acquire));
         let acker = self.acker.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(acker) = acker {
             let _ = acker.acknowledge_fetch(fetch.to_offset).await;
@@ -428,7 +454,8 @@ impl ExecView {
             earliest_offset: self.earliest.load(Ordering::Acquire),
             delta_token_count: delta_bytes.div_ceil(BYTES_PER_TOKEN),
             truncated: rendered.omitted > 0,
-            gap: self.gap.swap(false, Ordering::AcqRel),
+            gap: self.gap_generation.load(Ordering::Acquire)
+                > self.reported_gap_generation.load(Ordering::Acquire),
             output_path: Some(self.transcript_path.clone()),
             status,
             exit_code,
@@ -441,9 +468,50 @@ impl ExecView {
         }
     }
 
-    fn commit_fetch(&self, to_offset: u64) {
-        self.delta.lock().unwrap_or_else(|p| p.into_inner()).reset();
-        self.delivered.store(to_offset, Ordering::Release);
+    fn commit_fetch(&self, to_offset: u64, gap_generation: u64) {
+        self.delta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .discard_through(to_offset);
+        self.delivered.fetch_max(to_offset, Ordering::AcqRel);
+        self.reported_gap_generation
+            .fetch_max(gap_generation, Ordering::AcqRel);
+    }
+}
+
+/// Unaccepted results release only the consuming-caller gate. Capture, gaps and
+/// delivered cursors are unchanged, including when a ready future is dropped.
+pub(crate) struct ExecFetchHandoff {
+    fetch: ExecFetch,
+    gap_generation: u64,
+    view: Arc<ExecView>,
+    sessions: SessionStore,
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl ExecFetchHandoff {
+    pub(crate) fn fetch(&self) -> &ExecFetch {
+        &self.fetch
+    }
+
+    pub(crate) fn accept(self) {
+        self.view
+            .commit_fetch(self.fetch.to_offset, self.gap_generation);
+        self.sessions
+            .publish_delivered(&self.view.public_session_id, self.fetch.to_offset);
+        if !self.fetch.running {
+            self.view.terminal_published.store(true, Ordering::Release);
+            self.view.notify();
+        }
+        if let Some(acker) = self
+            .view
+            .acker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            acker.notify_fetch(self.fetch.to_offset);
+        }
     }
 }
 
@@ -491,7 +559,9 @@ impl DeltaBuffer {
     fn push(&mut self, bytes: &[u8]) {
         let head_limit = max_head_bytes();
         let mut remaining = bytes;
-        if self.head.len() < head_limit {
+        if self.head.len() < head_limit
+            && self.start_offset + self.head.len() as u64 == self.end_offset
+        {
             let take = (head_limit - self.head.len()).min(remaining.len());
             self.head.extend_from_slice(&remaining[..take]);
             remaining = &remaining[take..];
@@ -518,10 +588,23 @@ impl DeltaBuffer {
         self.end_offset += bytes.len() as u64;
     }
 
-    fn reset(&mut self) {
-        self.head.clear();
-        self.tail.clear();
-        self.start_offset = self.end_offset;
+    fn discard_through(&mut self, offset: u64) {
+        let offset = offset.clamp(self.start_offset, self.end_offset);
+        let head_end = self.start_offset + self.head.len() as u64;
+        let head_remove = offset
+            .saturating_sub(self.start_offset)
+            .min(self.head.len() as u64);
+        self.head.drain(..head_remove as usize);
+        let tail_start = self.end_offset - self.tail.len() as u64;
+        let tail_remove = offset
+            .saturating_sub(tail_start)
+            .min(self.tail.len() as u64);
+        self.tail.drain(..tail_remove as usize);
+        self.start_offset = offset;
+        if offset >= head_end && offset >= tail_start {
+            let take = self.tail.len().min(max_head_bytes());
+            self.head.extend(self.tail.drain(..take));
+        }
     }
 
     fn render(&self, path: &str, max_output_tokens: Option<u32>) -> Rendered {
@@ -762,7 +845,32 @@ pub(crate) fn spawn_relay(
     sessions: SessionStore,
 ) {
     tokio::spawn(async move {
-        relay_loop(backend, view, daemon_session_id, stream, sessions).await;
+        relay_loop(
+            backend,
+            view.clone(),
+            daemon_session_id,
+            stream,
+            sessions.clone(),
+        )
+        .await;
+        if !view.retired.load(Ordering::Acquire) {
+            return;
+        }
+        let mut changes = view.progress.subscribe();
+        loop {
+            if view.terminal_published.load(Ordering::Acquire) {
+                if let Err(error) = sessions.remove(&view.public_session_id).await {
+                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove retired exec mapping; retrying");
+                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                    continue;
+                }
+                return;
+            }
+            tokio::select! {
+                _ = view.cancel.cancelled() => return,
+                changed = changes.changed() => if changed.is_err() { return },
+            }
+        }
     });
 }
 
@@ -1016,6 +1124,73 @@ mod tests {
         let fetch = view.fetch(Some(100)).await;
         assert_eq!(fetch.text, "retry me");
         assert_eq!(fetch.to_offset, 8);
+    }
+
+    #[tokio::test]
+    async fn abandoned_tool_result_does_not_consume_output_or_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.append("retry me").await.unwrap();
+        view.record_gap(0, 1).await;
+
+        let offered = view
+            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
+            .await;
+        assert_eq!(offered.fetch().text, "retry me");
+        assert!(offered.fetch().gap);
+        drop(offered);
+        assert_eq!(view.delivered(), 0);
+
+        let retry = view
+            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
+            .await;
+        assert_eq!(retry.fetch().text, "retry me");
+        assert!(retry.fetch().gap);
+        retry.accept();
+        assert_eq!(view.delivered(), 8);
+    }
+
+    #[tokio::test]
+    async fn published_snapshot_preserves_output_and_gaps_arriving_during_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.append("first").await.unwrap();
+        view.record_gap(0, 1).await;
+        let offered = view
+            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
+            .await;
+        assert_eq!(offered.fetch().to_offset, 5);
+
+        view.append(" second").await.unwrap();
+        view.record_gap(5, 6).await;
+        offered.accept();
+        assert_eq!(view.delivered(), 5);
+
+        let next = view
+            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
+            .await;
+        assert_eq!(next.fetch().text, " second");
+        assert_eq!(next.fetch().from_offset, 5);
+        assert_eq!(next.fetch().to_offset, 12);
+        assert!(next.fetch().gap);
+        next.accept();
+    }
+
+    #[tokio::test]
+    async fn consuming_fetches_serialize_without_blocking_capture() {
+        use futures_util::FutureExt;
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.append("first").await.unwrap();
+        let sessions = crate::session_store::SessionStore::default();
+        let first = view.prepare_fetch(Some(100), sessions.clone()).await;
+        let second = view.prepare_fetch(Some(100), sessions);
+        tokio::pin!(second);
+        assert!(second.as_mut().now_or_never().is_none());
+        view.append(" second").await.unwrap();
+        drop(first);
+        let second = second.await;
+        assert_eq!(second.fetch().text, "first second");
     }
 
     #[tokio::test]

@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 pub(crate) const STORE_VERSION: u32 = 1;
 
@@ -55,6 +55,27 @@ pub struct SessionStore {
     path: Arc<PathBuf>,
     capacity: usize,
     pending: Arc<AtomicUsize>,
+    delivery: Arc<DeliveryUpdates>,
+}
+
+#[derive(Default)]
+struct DeliveryUpdates {
+    pending: StdMutex<BTreeMap<String, u64>>,
+    notify: Arc<Notify>,
+    task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for DeliveryUpdates {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 pub(crate) struct SessionReservation {
@@ -93,6 +114,7 @@ impl Default for SessionStore {
             ),
             capacity: crate::config::DEFAULT_MAX_EXEC_SESSIONS,
             pending: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryUpdates::default()),
         }
     }
 }
@@ -144,6 +166,7 @@ impl SessionStore {
             path: Arc::new(path),
             capacity,
             pending: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryUpdates::default()),
         })
     }
 
@@ -302,6 +325,7 @@ impl SessionStore {
         self.inner.lock().await.sessions.get(session_id).cloned()
     }
 
+    #[cfg(test)]
     pub async fn set_delivered_offset(&self, session_id: &str, offset: u64) -> anyhow::Result<()> {
         let mut guard = self.inner.lock().await;
         if !guard.sessions.contains_key(session_id) {
@@ -316,6 +340,67 @@ impl SessionStore {
         self.persist(&candidate).await?;
         *guard = candidate;
         Ok(())
+    }
+
+    /// Publish a caller-visible cursor without waiting for persistence at the
+    /// tool-result boundary. One store-owned worker coalesces monotonic updates.
+    pub(crate) fn publish_delivered(&self, session_id: &str, offset: u64) {
+        self.delivery
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_id.to_string())
+            .and_modify(|current| *current = (*current).max(offset))
+            .or_insert(offset);
+        let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
+        if task.is_none() {
+            let delivery = Arc::downgrade(&self.delivery);
+            let notify = self.delivery.notify.clone();
+            let inner = self.inner.clone();
+            let path = self.path.clone();
+            *task = Some(tokio::spawn(async move {
+                loop {
+                    let notified = notify.notified();
+                    let Some(updates) = delivery.upgrade() else {
+                        return;
+                    };
+                    let batch = std::mem::take(
+                        &mut *updates.pending.lock().unwrap_or_else(|p| p.into_inner()),
+                    );
+                    drop(updates);
+                    if batch.is_empty() {
+                        notified.await;
+                        continue;
+                    }
+                    let mut guard = inner.lock().await;
+                    let mut candidate = guard.clone();
+                    for (session_id, offset) in &batch {
+                        if let Some(record) = candidate.sessions.get_mut(session_id) {
+                            record.delivered_offset = record.delivered_offset.max(*offset);
+                        }
+                    }
+                    match persist_file(&path, &candidate) {
+                        Ok(()) => *guard = candidate,
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to persist published exec cursors; retrying");
+                            drop(guard);
+                            if let Some(updates) = delivery.upgrade() {
+                                let mut pending =
+                                    updates.pending.lock().unwrap_or_else(|p| p.into_inner());
+                                for (session_id, offset) in batch {
+                                    pending
+                                        .entry(session_id)
+                                        .and_modify(|current| *current = (*current).max(offset))
+                                        .or_insert(offset);
+                                }
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        self.delivery.notify.notify_one();
     }
 
     pub async fn record_use(&self, session_id: &str) -> anyhow::Result<()> {
@@ -392,10 +477,14 @@ impl SessionStore {
     }
 
     async fn persist(&self, store: &StoreFile) -> anyhow::Result<()> {
-        let bytes = serde_json::to_vec_pretty(store).context("encoding broker session state")?;
-        remote_exec_host::state_lock::write_atomic(&self.path, &bytes)
-            .with_context(|| format!("persisting broker session state `{}`", self.path.display()))
+        persist_file(&self.path, store)
     }
+}
+
+fn persist_file(path: &std::path::Path, store: &StoreFile) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(store).context("encoding broker session state")?;
+    remote_exec_host::state_lock::write_atomic(path, &bytes)
+        .with_context(|| format!("persisting broker session state `{}`", path.display()))
 }
 
 fn eviction_order(record: &&SessionRecord) -> (u8, u64) {

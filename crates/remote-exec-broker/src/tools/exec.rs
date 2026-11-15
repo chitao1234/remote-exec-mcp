@@ -104,24 +104,18 @@ pub async fn exec_command(
         .view
         .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
         .await;
-    let fetch = started
+    let handoff = started
         .view
-        .fetch_and_persist(input.max_output_tokens, |offset| {
-            state.record_exec_delivered(&started.public_session_id, offset)
-        })
-        .await?;
+        .prepare_fetch(input.max_output_tokens, state.sessions.clone())
+        .await;
     let output = push_output(
         input.target,
         input.cmd,
         Some(&started.public_session_id),
-        &fetch,
+        handoff.fetch(),
         warnings,
-    )?;
-    if !fetch.running {
-        state
-            .remove_exec_session(&started.public_session_id)
-            .await?;
-    }
+    )?
+    .with_exec_handoff(handoff);
     Ok(output)
 }
 
@@ -220,25 +214,23 @@ async fn write_stdin_inner(
             view.wait_until_finished(remaining).await;
         }
     }
-    let fetch = view
-        .fetch_and_persist(input.max_output_tokens, |offset| {
-            state.record_exec_delivered(&input.session_id, offset)
-        })
-        .await?;
+    let handoff = view
+        .prepare_fetch(input.max_output_tokens, state.sessions.clone())
+        .await;
+    let running = handoff.fetch().running;
+    let exit_code = handoff.fetch().exit_code;
     let output = push_output(
         view.target.clone(),
         view.session_command.clone(),
         Some(&input.session_id),
-        &fetch,
+        handoff.fetch(),
         warnings,
-    )?;
-    if !fetch.running {
-        state.remove_exec_session(&input.session_id).await?;
-    }
+    )?
+    .with_exec_handoff(handoff);
     Ok(WriteStdinCompletion {
         output,
-        running: fetch.running,
-        exit_code: fetch.exit_code,
+        running,
+        exit_code,
     })
 }
 

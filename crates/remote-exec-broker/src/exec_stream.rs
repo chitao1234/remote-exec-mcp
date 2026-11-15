@@ -16,6 +16,18 @@ pub(crate) struct ExecAcker {
 }
 
 impl ExecAcker {
+    pub(crate) fn notify_fetch(&self, through_offset: u64) {
+        // Caller LRU notifications do not gate output delivery. Capture ACKs
+        // remain owned by the relay and carry the actual saved offset.
+        let _ = self.acks.try_send(ExecAckRequest {
+            through_offset,
+            terminal: false,
+            caller_fetch: true,
+            confirmed: None,
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) async fn acknowledge_fetch(&self, through_offset: u64) -> bool {
         self.acks
             .send(ExecAckRequest {

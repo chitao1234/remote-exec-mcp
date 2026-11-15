@@ -20,6 +20,7 @@ use remote_exec_proto::rpc::RpcErrorCode;
 pub struct ToolCallOutput {
     pub content: Vec<ContentBlock>,
     pub structured: Option<serde_json::Value>,
+    exec_handoff: Option<crate::exec_transcripts::ExecFetchHandoff>,
 }
 
 pub(crate) type ToolCallFuture<'a> =
@@ -30,6 +31,7 @@ impl ToolCallOutput {
         Self {
             content: vec![ContentBlock::text(text)],
             structured: Some(structured),
+            exec_handoff: None,
         }
     }
 
@@ -37,6 +39,7 @@ impl ToolCallOutput {
         Self {
             content: vec![ContentBlock::text(text)],
             structured: None,
+            exec_handoff: None,
         }
     }
 
@@ -47,13 +50,25 @@ impl ToolCallOutput {
         Self {
             content,
             structured: Some(structured),
+            exec_handoff: None,
         }
+    }
+
+    pub(crate) fn with_exec_handoff(
+        mut self,
+        handoff: crate::exec_transcripts::ExecFetchHandoff,
+    ) -> Self {
+        self.exec_handoff = Some(handoff);
+        self
     }
 
     pub fn into_call_tool_result(self, include_structured_content: bool) -> CallToolResult {
         let mut result = CallToolResult::success(self.content);
         if include_structured_content {
             result.structured_content = self.structured;
+        }
+        if let Some(handoff) = self.exec_handoff {
+            handoff.accept();
         }
         result
     }
