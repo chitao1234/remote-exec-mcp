@@ -22,6 +22,25 @@ MCP-visible behavior, operator-facing configuration, and maintained external
 documentation are the compatibility boundary. Nothing else in source code is
 guaranteed to be stable unless a task explicitly changes that assumption.
 
+## README Content Boundary
+
+The root `README.md` is a project overview and getting-started guide. Keep it
+focused on what the project does, the main programs and tools, basic setup and
+CLI examples, configuration entry points, and essential usage and security
+boundaries.
+
+Do not add protocol messages, wire fields, internal algorithms, retry or
+reconnect timing, cache or persistence mechanics, exhaustive defaults, platform
+implementation details, audit history, or long build/test matrices to the root
+README. Ordinary fixes and implementation changes do not require README edits.
+Update it only when the overview, setup, or a common usage workflow changes.
+
+Keep setting details in config examples, tool inputs in schemas and CLI help,
+platform build instructions in the component guide, and implementation details
+in source comments or maintainer instructions. Link to those sources from the
+README instead of duplicating them. Do not move deleted README details into
+another document without a concrete need.
+
 ## Skill Content Boundary
 
 `skills/using-remote-exec-mcp/SKILL.md` is for a user or agent operating an
@@ -55,10 +74,11 @@ performing a normal tool or CLI workflow:
 - historical compatibility details or internal switches that a normal caller
   does not select
 
-Document excluded material in `README.md`, `configs/*.example.toml`, source
-comments, or maintainer instructions as appropriate. For optional tools, teach
-the caller how to use them when exposed, but keep the configuration that exposes
-them outside the skill.
+Document excluded material in config examples, component guides, source
+comments, or maintainer instructions as appropriate. Keep root README updates
+within the content boundary above. For optional tools, teach the caller how to
+use them when exposed, but keep the configuration that exposes them outside the
+skill.
 
 ## Project Overview
 
@@ -75,8 +95,8 @@ compile the C++ daemon as C++11 and target Windows XP.
 
 For legacy Windows compatibility work, keep daemon-owned Win32 API usage
 separate from compiler target libraries and vendored `winpty` compatibility
-concerns. Public README text should describe supported build paths and tested
-daemon behavior without exposing that implementation boundary.
+concerns. The root README should summarize platform support; detailed build
+paths and compatibility notes belong in the C++ daemon guide.
 
 The default MCP tool surface is:
 
@@ -216,10 +236,10 @@ structured-content behavior, update these together:
 - Rust daemon RPC routes/handlers when daemon behavior changes
 - `crates/remote-exec-daemon-cpp` for behavior or broker-daemon protocol
   changes
-- `README.md` and `configs/*.example.toml` when configuration or behavior
-  changes, and `skills/using-remote-exec-mcp/SKILL.md` only when the change
-  affects a normal caller's tool or CLI workflow under the skill content
-  boundary above
+- `configs/*.example.toml` when configuration changes; update `README.md` only
+  within its content boundary above, and
+  `skills/using-remote-exec-mcp/SKILL.md` only when the change affects a normal
+  caller's tool or CLI workflow under its content boundary above
 - MCP/broker tests, not only daemon internals
 
 When changing broker-daemon RPC contracts:
@@ -244,9 +264,8 @@ When changing `remote_forward_ports`:
 - update `crates/remote-exec-daemon/src/mux/` for daemon-side forwarding
 - update `crates/remote-exec-daemon-cpp/include/mux/` and
   `crates/remote-exec-daemon-cpp/src/mux/` for C++ daemon forwarding behavior
-- update broker, daemon, C++ tests, README, and config examples; update the skill
-  only for caller-visible workflow changes that qualify under its content
-  boundary
+- update broker, daemon, C++ tests, and config examples; update README and skill
+  content only when their respective content boundaries above call for it
 
 When changing transfer behavior or capability reporting:
 
@@ -256,9 +275,8 @@ When changing transfer behavior or capability reporting:
 - update `crates/remote-exec-daemon/src/mux/transfer.rs`
 - update `crates/remote-exec-daemon-cpp/src/mux/mux_session.*` and
   `crates/remote-exec-daemon-cpp/src/transfer/transfer_stream.*`
-- update README, C++ README, config comments, and transfer tests; update the
-  skill only for caller-visible workflow changes that qualify under its content
-  boundary
+- update config comments and transfer tests; update the C++ guide for platform
+  workflow changes, and README and skill content within their boundaries above
 
 When changing sandbox behavior:
 
@@ -266,13 +284,13 @@ When changing sandbox behavior:
 - update broker `host_sandbox` config/enforcement
 - update Rust daemon sandbox config/enforcement
 - update C++ daemon sandbox config/enforcement
-- update README and config examples
+- update config examples; update README only within its content boundary above
 
 When changing certificate/bootstrap behavior:
 
 - update `crates/remote-exec-admin`
 - update `crates/remote-exec-pki`
-- update README TLS/bootstrap instructions and config examples
+- update config examples; update README when the TLS/bootstrap workflow changes
 
 ## Testing Expectations
 
@@ -338,8 +356,8 @@ Useful Windows cross-target compile gates from Linux:
 
 Do test under wine if that is needed and wine is available.
 
-For cross-cutting or MCP/user-facing changes, finish with the quality gate from
-`README.md`:
+For cross-cutting or MCP/user-facing behavior changes, finish with this quality
+gate:
 
 - `cargo test --workspace`
 - `cargo fmt --all --check`
@@ -359,6 +377,8 @@ committing C++ changes, and expect
 
 ## Editing Notes
 
+- Commit each completed change after appropriate validation, before moving on
+  to another task. Include only changes belonging to the task.
 - Keep generated artifacts out of the repo. Do not commit `target/`,
   `crates/remote-exec-daemon-cpp/build/`, generated certificates, private keys,
   or ad hoc test output.
