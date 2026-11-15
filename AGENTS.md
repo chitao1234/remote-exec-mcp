@@ -131,7 +131,7 @@ The architecture is intentionally split:
   BoringSSL mTLS, an explicit plain transport, and native POSIX and Windows
   builds.
 - `remote-exec-proto`: shared MCP tool schemas, broker-daemon RPC payloads,
-  path helpers, sandbox helpers, and port-forward protocol types.
+  sandbox configuration types, and port-forward protocol types.
 - `remote-exec-admin`: operator CLI for certificate/bootstrap workflows.
 - `remote-exec-pki`: reusable certificate generation, manifest, and secure
   private-key write helpers.
@@ -167,8 +167,10 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   request/response and typed error contracts.
 - `crates/remote-exec-proto/src/port_forward.rs`: forward endpoint normalization
   and protocol helpers.
-- `crates/remote-exec-proto/src/path.rs`: cross-platform path policy helpers.
-- `crates/remote-exec-proto/src/sandbox.rs`: shared allow/deny sandbox helpers.
+- `crates/remote-exec-host/src/host_path.rs` and `src/path_policy.rs`: endpoint
+  path resolution and native path syntax.
+- `crates/remote-exec-proto/src/sandbox.rs`: shared allow/deny configuration types;
+  compilation and enforcement belong to `remote-exec-host/src/sandbox.rs`.
 - `crates/remote-exec-admin/src/`: certificate/bootstrap CLI.
 - `crates/remote-exec-pki/src/`: PKI generation and manifest helpers.
 - `configs/*.example.toml`: canonical Rust broker/daemon config examples.

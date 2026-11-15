@@ -1,9 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
-use remote_exec_proto::path::windows_path_policy;
+use crate::path_policy::windows_path_policy;
 
-pub use remote_exec_proto::path::host_policy as host_path_policy;
+pub(crate) use crate::path_policy::host_policy as host_path_policy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHostPath {

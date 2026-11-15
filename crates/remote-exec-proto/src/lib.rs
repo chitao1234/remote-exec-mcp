@@ -1,7 +1,6 @@
 pub mod envelope;
 pub mod error;
 pub mod generated;
-pub mod path;
 pub mod port_forward;
 pub mod public;
 pub mod request_id;
