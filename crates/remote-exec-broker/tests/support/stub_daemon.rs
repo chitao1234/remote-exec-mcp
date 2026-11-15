@@ -41,6 +41,8 @@ pub(crate) struct StubDaemonState {
         Arc<tokio::sync::OnceCell<remote_exec_host::exec::transcript_store::TranscriptStore>>,
     pub(super) exec_attach_delay: Arc<Mutex<Duration>>,
     pub(super) exec_finished: tokio::sync::watch::Sender<bool>,
+    pub(super) exec_active: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) exec_attach_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) target: String,
     pub(super) welcome_daemon_id: Arc<Mutex<String>>,
     pub(super) daemon_instance_id: Arc<Mutex<String>>,
@@ -95,6 +97,8 @@ pub(super) fn stub_daemon_state(
         transcripts: Arc::new(tokio::sync::OnceCell::new()),
         exec_attach_delay: Arc::new(Mutex::new(Duration::ZERO)),
         exec_finished: tokio::sync::watch::channel(false).0,
+        exec_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        exec_attach_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         target: target.to_string(),
         welcome_daemon_id: Arc::new(Mutex::new("stub-daemon".to_string())),
         daemon_instance_id: Arc::new(Mutex::new(remote_exec_host::ids::new_instance_id())),
@@ -360,6 +364,7 @@ async fn serve_mux_connection(
     };
     let _hello = remote_exec_mux::read_hello(&mut control).await?;
     remote_exec_mux::write_welcome(&mut control, &stub_welcome(&state).await).await?;
+    tokio::io::AsyncWriteExt::shutdown(&mut control).await?;
 
     loop {
         tokio::select! {
@@ -368,19 +373,6 @@ async fn serve_mux_connection(
                     || matches!(&*connection_state.borrow(), remote_exec_mux::MuxState::Closed(_))
                 {
                     break;
-                }
-            }
-            frame = remote_exec_mux::read_frame(&mut control) => {
-                match frame {
-                    Ok((MessageKind::Ping, body)) => {
-                        *state.health_calls.lock().await += 1;
-                        let ping: remote_exec_proto::wire_contract::ControlPing =
-                            serde_json::from_slice(&body)?;
-                        remote_exec_mux::write_json(&mut control, MessageKind::Pong, &ping).await?;
-                    }
-                    Ok((MessageKind::Pong | MessageKind::Error, _)) => {}
-                    Ok(_) => {}
-                    Err(_) => break,
                 }
             }
             stream = inbound.recv() => {
@@ -469,8 +461,29 @@ async fn handle_stub_stream(
         }
         remote_exec_mux::RpcOperation::ExecStart => {
             let request: ExecStartRequest = serde_json::from_slice(&body)?;
-            let response = stub_daemon_exec::exec_start(State(state), Json(request)).await;
+            let response = stub_daemon_exec::exec_start(State(state.clone()), Json(request)).await;
+            let session_id = state.daemon_session_id.lock().await.clone();
             write_stub_response(stream, response_kind, response).await?;
+            let accepted = remote_exec_mux::read_frame(stream).await;
+            let valid = accepted.as_ref().ok().is_some_and(|(kind, body)| {
+                *kind == MessageKind::ExecAck
+                    && serde_json::from_slice::<remote_exec_proto::wire_contract::ExecAck>(body)
+                        .is_ok_and(|ack| ack.through_offset == 0 && !ack.terminal)
+            });
+            if !valid {
+                if *state.daemon_session_id.lock().await == session_id {
+                    state
+                        .exec_active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    state.exec_finished.send_replace(true);
+                }
+                return Ok(());
+            }
+            let attach = remote_exec_proto::wire_contract::ExecAttach {
+                daemon_session_id: session_id,
+                from_offset: 0,
+            };
+            return stub_daemon_exec::attach(stream, state, &serde_json::to_vec(&attach)?).await;
         }
         remote_exec_mux::RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = serde_json::from_slice(&body)?;
@@ -484,11 +497,28 @@ async fn handle_stub_stream(
             }
         }
         remote_exec_mux::RpcOperation::ExecTerminate => {
-            let error = remote_exec_proto::error::Error::new(
-                remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            );
-            remote_exec_mux::write_error(stream, &error).await?;
+            let request: remote_exec_proto::wire_contract::ExecTerminateRequest =
+                serde_json::from_slice(&body)?;
+            if request.daemon_session_id == *state.daemon_session_id.lock().await
+                && state.exec_active.load(std::sync::atomic::Ordering::Acquire)
+            {
+                state.exec_finished.send_replace(true);
+                remote_exec_mux::write_json(
+                    stream,
+                    MessageKind::ExecTerminateResponse,
+                    &remote_exec_proto::wire_contract::ExecTerminateResponse { terminated: true },
+                )
+                .await?;
+            } else {
+                remote_exec_mux::write_error(
+                    stream,
+                    &remote_exec_proto::error::Error::new(
+                        RpcErrorCode::UnknownSession,
+                        "Unknown daemon session",
+                    ),
+                )
+                .await?;
+            }
         }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = serde_json::from_slice(&body)?;

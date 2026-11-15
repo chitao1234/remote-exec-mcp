@@ -268,11 +268,19 @@ impl SessionStore {
 
     #[cfg(test)]
     pub async fn insert(&self, record: SessionRecord) -> anyhow::Result<SessionRecord> {
+        self.insert_allocated(record).await
+    }
+
+    pub(crate) async fn insert_allocated(
+        &self,
+        mut record: SessionRecord,
+    ) -> anyhow::Result<SessionRecord> {
         let mut guard = self.inner.lock().await;
         if guard.sessions.contains_key(&record.session_id) {
             bail!("public session id `{}` already exists", record.session_id);
         }
         let mut candidate = guard.clone();
+        record.last_used_order = Self::bump_use_order(&mut candidate);
         candidate
             .sessions
             .insert(record.session_id.clone(), record.clone());
@@ -282,6 +290,7 @@ impl SessionStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub async fn insert_new(
         &self,
         target: String,
@@ -323,6 +332,24 @@ impl SessionStore {
 
     pub async fn get(&self, session_id: &str) -> Option<SessionRecord> {
         self.inner.lock().await.sessions.get(session_id).cloned()
+    }
+
+    pub(crate) async fn evicting_records(&self) -> Vec<SessionRecord> {
+        self.inner
+            .lock()
+            .await
+            .sessions
+            .values()
+            .filter(|record| record.evicting)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn needs_retirement_recovery(&self) -> bool {
+        self.inner
+            .try_lock()
+            .map(|store| store.sessions.values().any(|record| record.evicting))
+            .unwrap_or(true)
     }
 
     #[cfg(test)]

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use remote_exec_host::exec::session::{ReplaySnapshot, SessionEvent, SessionExit};
 use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore};
 use remote_exec_proto::generated::contract::limits;
@@ -121,6 +122,7 @@ pub(crate) struct ExecView {
     seen_replay: AtomicBool,
     progress: watch::Sender<Progress>,
     cancel: CancellationToken,
+    close_requested: CancellationToken,
     fetch_lock: Mutex<()>,
     fetch_gate: Arc<Mutex<()>>,
     forced_terminal_reason: StdMutex<Option<TerminalReason>>,
@@ -171,6 +173,7 @@ impl ExecView {
             seen_replay: AtomicBool::new(false),
             progress,
             cancel: CancellationToken::new(),
+            close_requested: CancellationToken::new(),
             fetch_lock: Mutex::new(()),
             fetch_gate: Arc::new(Mutex::new(())),
             forced_terminal_reason: StdMutex::new(None),
@@ -195,22 +198,6 @@ impl ExecView {
         self.notify();
     }
 
-    pub(crate) async fn wait_until_retired(&self, timeout: Duration) -> bool {
-        let mut changes = self.progress.subscribe();
-        tokio::time::timeout(timeout, async {
-            loop {
-                if self.retired.load(Ordering::Acquire) {
-                    return true;
-                }
-                if changes.changed().await.is_err() {
-                    return false;
-                }
-            }
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
     }
@@ -220,16 +207,12 @@ impl ExecView {
             .forced_terminal_reason
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(TerminalReason::CapacityEvicted);
+        self.close_requested.cancel();
+        self.notify();
     }
 
-    pub(crate) fn clear_capacity_evicted(&self) {
-        let mut reason = self
-            .forced_terminal_reason
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if *reason == Some(TerminalReason::CapacityEvicted) {
-            *reason = None;
-        }
+    pub(crate) fn is_closing(&self) -> bool {
+        self.close_requested.is_cancelled()
     }
 
     pub(crate) fn set_acker(&self, acker: crate::exec_stream::ExecAcker) {
@@ -412,6 +395,7 @@ impl ExecView {
             view: self.clone(),
             sessions,
             _gate: gate,
+            creation: None,
         }
     }
 
@@ -487,6 +471,7 @@ pub(crate) struct ExecFetchHandoff {
     view: Arc<ExecView>,
     sessions: SessionStore,
     _gate: OwnedMutexGuard<()>,
+    creation: Option<ExecCreationInterest>,
 }
 
 impl ExecFetchHandoff {
@@ -494,7 +479,15 @@ impl ExecFetchHandoff {
         &self.fetch
     }
 
-    pub(crate) fn accept(self) {
+    pub(crate) fn with_creation(mut self, creation: ExecCreationInterest) -> Self {
+        self.creation = Some(creation);
+        self
+    }
+
+    pub(crate) fn accept(mut self) {
+        if let Some(creation) = self.creation.take() {
+            creation.accept();
+        }
         self.view
             .commit_fetch(self.fetch.to_offset, self.gap_generation);
         self.sessions
@@ -511,6 +504,36 @@ impl ExecFetchHandoff {
             .as_ref()
         {
             acker.notify_fetch(self.fetch.to_offset);
+        }
+    }
+}
+
+pub(crate) struct ExecCreationInterest {
+    cancel: CancellationToken,
+    accepted: bool,
+}
+
+impl ExecCreationInterest {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancel: CancellationToken::new(),
+            accepted: false,
+        }
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for ExecCreationInterest {
+    fn drop(&mut self) {
+        if !self.accepted {
+            self.cancel.cancel();
         }
     }
 }
@@ -726,7 +749,32 @@ pub(crate) struct ExecTranscripts {
 
 struct Inner {
     store: Arc<TranscriptStore>,
-    views: Mutex<HashMap<String, Arc<ExecView>>>,
+    views: Mutex<HashMap<String, ExecRuntimeEntry>>,
+}
+
+struct ExecRuntimeEntry {
+    ready: watch::Receiver<Option<Arc<ExecView>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for (_, entry) in self.views.get_mut().drain() {
+            if let Some(view) = entry.ready.borrow().as_ref() {
+                view.cancel();
+            }
+            entry.task.abort();
+        }
+    }
+}
+
+pub(crate) struct ExecRuntimeStart {
+    pub(crate) view: Arc<ExecView>,
+    pub(crate) backend: Option<TargetBackend>,
+    pub(crate) daemon_session_id: String,
+    pub(crate) stream: Option<ExecStream>,
+    pub(crate) startup_cancel: Option<CancellationToken>,
+    pub(crate) sessions: SessionStore,
 }
 
 impl ExecTranscripts {
@@ -812,66 +860,292 @@ impl ExecTranscripts {
             start,
             initial_delivered,
         ));
-        self.inner
-            .views
-            .lock()
-            .await
-            .insert(public_session_id.to_string(), view.clone());
         Ok(view)
     }
 
     pub(crate) async fn view(&self, public_session_id: &str) -> Option<Arc<ExecView>> {
-        self.inner
+        let ready = self
+            .inner
             .views
             .lock()
             .await
             .get(public_session_id)
-            .cloned()
+            .map(|entry| entry.ready.clone())?;
+        wait_for_runtime(ready).await
+    }
+
+    pub(crate) async fn wait_closed(&self, public_session_id: &str, timeout: Duration) -> bool {
+        let Some(mut ready) = self
+            .inner
+            .views
+            .lock()
+            .await
+            .get(public_session_id)
+            .map(|entry| entry.ready.clone())
+        else {
+            return true;
+        };
+        tokio::time::timeout(timeout, async { while ready.changed().await.is_ok() {} })
+            .await
+            .is_ok()
+    }
+
+    /// Insert ownership before polling initialization. A dropped waiter cannot
+    /// strand a published Running view or launch a second restore operation.
+    pub(crate) async fn get_or_start<F>(
+        &self,
+        public_session_id: &str,
+        initialize: F,
+    ) -> Option<Arc<ExecView>>
+    where
+        F: std::future::Future<Output = Option<ExecRuntimeStart>> + Send + 'static,
+    {
+        let mut entries = self.inner.views.lock().await;
+        let ready = if let Some(entry) = entries.get(public_session_id) {
+            entry.ready.clone()
+        } else {
+            let (publish, ready) = watch::channel(None);
+            let identity = ready.clone();
+            let inner = Arc::downgrade(&self.inner);
+            let session_id = public_session_id.to_string();
+            let task = tokio::spawn(async move {
+                let initialized = std::panic::AssertUnwindSafe(initialize)
+                    .catch_unwind()
+                    .await;
+                if let Ok(Some(mut runtime)) = initialized {
+                    publish.send_replace(Some(runtime.view.clone()));
+                    loop {
+                        let recovery = ExecRuntimeStart {
+                            view: runtime.view.clone(),
+                            backend: runtime.backend.clone(),
+                            daemon_session_id: runtime.daemon_session_id.clone(),
+                            stream: None,
+                            startup_cancel: runtime.startup_cancel.clone(),
+                            sessions: runtime.sessions.clone(),
+                        };
+                        if std::panic::AssertUnwindSafe(run_owned_runtime(runtime))
+                            .catch_unwind()
+                            .await
+                            .is_ok()
+                        {
+                            break;
+                        }
+                        tracing::error!(
+                            session_id,
+                            "exec runtime panicked; restoring its owned session"
+                        );
+                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                        runtime = recovery;
+                    }
+                } else if initialized.is_err() {
+                    tracing::error!(
+                        session_id,
+                        "exec runtime initialization panicked; removing failed entry"
+                    );
+                }
+                if let Some(inner) = inner.upgrade() {
+                    let mut entries = inner.views.lock().await;
+                    if entries
+                        .get(&session_id)
+                        .is_some_and(|entry| entry.ready.same_channel(&identity))
+                    {
+                        entries.remove(&session_id);
+                    }
+                }
+            });
+            entries.insert(
+                public_session_id.to_string(),
+                ExecRuntimeEntry {
+                    ready: ready.clone(),
+                    task,
+                },
+            );
+            ready
+        };
+        drop(entries);
+        wait_for_runtime(ready).await
     }
 
     pub(crate) async fn remove(&self, public_session_id: &str) {
-        if let Some(view) = self.inner.views.lock().await.remove(public_session_id) {
-            view.cancel();
+        if let Some(entry) = self.inner.views.lock().await.remove(public_session_id) {
+            if let Some(view) = entry.ready.borrow().as_ref() {
+                view.cancel();
+            }
+            entry.task.abort();
         }
     }
 }
 
-/// Start relaying a pushed session into its transcript.
-pub(crate) fn spawn_relay(
-    backend: TargetBackend,
+async fn wait_for_runtime(
+    mut ready: watch::Receiver<Option<Arc<ExecView>>>,
+) -> Option<Arc<ExecView>> {
+    loop {
+        if let Some(view) = ready.borrow().clone() {
+            return Some(view);
+        }
+        if ready.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+async fn run_owned_runtime(runtime: ExecRuntimeStart) {
+    let ExecRuntimeStart {
+        view,
+        backend,
+        daemon_session_id,
+        stream,
+        startup_cancel,
+        sessions,
+    } = runtime;
+    let run = run_runtime(
+        backend.clone(),
+        view.clone(),
+        daemon_session_id.clone(),
+        stream,
+        sessions.clone(),
+    );
+    if let Some(cancel) = startup_cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                *view.forced_terminal_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(TerminalReason::Abandoned);
+                if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
+                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist abandoned exec cleanup intent");
+                }
+                if let Some(backend) = backend {
+                    retire_abandoned_session(&backend, &daemon_session_id).await;
+                }
+                loop {
+                    match sessions.remove(&view.public_session_id).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove abandoned exec mapping; retrying");
+                            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                        }
+                    }
+                }
+                view.close("abandoned").await;
+            }
+            _ = run => {}
+        }
+    } else {
+        run.await;
+    }
+}
+
+async fn run_runtime(
+    backend: Option<TargetBackend>,
     view: Arc<ExecView>,
     daemon_session_id: String,
     stream: Option<ExecStream>,
     sessions: SessionStore,
 ) {
-    tokio::spawn(async move {
-        relay_loop(
-            backend,
+    if let Some(backend) = backend {
+        let relay = relay_loop(
+            backend.clone(),
             view.clone(),
-            daemon_session_id,
+            daemon_session_id.clone(),
             stream,
             sessions.clone(),
-        )
-        .await;
-        if !view.retired.load(Ordering::Acquire) {
-            return;
-        }
-        let mut changes = view.progress.subscribe();
-        loop {
-            if view.terminal_published.load(Ordering::Acquire) {
-                if let Err(error) = sessions.remove(&view.public_session_id).await {
-                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove retired exec mapping; retrying");
+        );
+        tokio::pin!(relay);
+        let close = async {
+            view.close_requested.cancelled().await;
+            loop {
+                if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
+                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec retirement; retrying");
                     tokio::time::sleep(RELAY_MIN_BACKOFF).await;
                     continue;
                 }
-                return;
+                let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
+                    daemon_session_id: daemon_session_id.to_string(),
+                };
+                match backend.exec_terminate(&request).await {
+                    Ok(_) => break,
+                    Err(error) if is_unknown_session(&error) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, session_id = %view.public_session_id, "exec retirement terminate failed; retrying");
+                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                    }
+                }
             }
-            tokio::select! {
-                _ = view.cancel.cancelled() => return,
-                changed = changes.changed() => if changed.is_err() { return },
+        };
+        tokio::select! {
+            _ = &mut relay => {},
+            _ = close => relay.await,
+        }
+    } else {
+        view.mark_retired();
+    }
+    if !view.retired.load(Ordering::Acquire) {
+        return;
+    }
+    let mut changes = view.progress.subscribe();
+    loop {
+        if view.terminal_published.load(Ordering::Acquire) || view.is_closing() {
+            if let Err(error) = sessions.remove(&view.public_session_id).await {
+                tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove retired exec mapping; retrying");
+                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                continue;
+            }
+            return;
+        }
+        tokio::select! {
+            _ = view.cancel.cancelled() => return,
+            changed = changes.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
+/// Abandoning an unpublished creation explicitly discards its output. Cleanup
+/// must work even when the transcript that caused setup to fail is unavailable.
+pub(crate) async fn retire_abandoned_session(backend: &TargetBackend, daemon_session_id: &str) {
+    let mut backoff = RELAY_MIN_BACKOFF;
+    loop {
+        let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
+            daemon_session_id: daemon_session_id.to_string(),
+        };
+        match backend.exec_terminate(&request).await {
+            Err(error) if is_unknown_session(&error) => return,
+            Ok(_) => {
+                let attach = ExecAttach {
+                    daemon_session_id: daemon_session_id.to_string(),
+                    from_offset: 0,
+                };
+                match backend.attach_exec(&attach).await {
+                    Err(error) if is_unknown_session(&error) => return,
+                    Ok(Some(mut stream)) => {
+                        let mut offset = 0;
+                        while let Some(event) = stream.recv().await {
+                            match event {
+                                SessionEvent::ReplayInfo(_) => {}
+                                SessionEvent::Output { text, .. } => offset += text.len() as u64,
+                                SessionEvent::Gap { to_offset, .. } => {
+                                    offset = offset.max(to_offset)
+                                }
+                                SessionEvent::Exit { .. } => {
+                                    if stream.acknowledge_terminal(offset).await {
+                                        return;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::debug!(%error, daemon_session_id, "abandoned exec attach failed; retrying")
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, daemon_session_id, "abandoned exec terminate failed; retrying")
             }
         }
-    });
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
+    }
 }
 
 async fn relay_loop(
@@ -919,6 +1193,7 @@ async fn relay_loop(
                         "exec relay attach unsupported"
                     );
                     view.mark_lost().await;
+                    let _ = sessions.mark_finished(&view.public_session_id).await;
                     view.mark_retired();
                     view.close("lost").await;
                     return;
@@ -934,6 +1209,7 @@ async fn relay_loop(
                     if view.status() != ExecViewStatus::Exited {
                         view.mark_lost().await;
                         view.close("lost").await;
+                        let _ = sessions.mark_finished(&view.public_session_id).await;
                     }
                     view.mark_retired();
                     return;
@@ -1191,6 +1467,59 @@ mod tests {
         drop(first);
         let second = second.await;
         assert_eq!(second.fetch().text, "first second");
+    }
+
+    #[tokio::test]
+    async fn cancelled_resume_waiter_keeps_one_runtime_initialization_owner() {
+        use super::ExecRuntimeStart;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let (transcripts, view) = view(root.path()).await;
+        view.finish(SessionExit::Exited(0), 1).await;
+        let sessions = crate::session_store::SessionStore::default();
+        let initialized = Arc::new(AtomicUsize::new(0));
+        let (began, started) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let transcripts = transcripts.clone();
+            let view = view.clone();
+            let initialized = initialized.clone();
+            async move {
+                transcripts
+                    .get_or_start("sess_owned", async move {
+                        initialized.fetch_add(1, Ordering::AcqRel);
+                        let _ = began.send(());
+                        let _ = released.await;
+                        Some(ExecRuntimeStart {
+                            view,
+                            backend: None,
+                            daemon_session_id: "unused".to_string(),
+                            stream: None,
+                            startup_cancel: None,
+                            sessions,
+                        })
+                    })
+                    .await
+            }
+        });
+        started.await.unwrap();
+        first.abort();
+        assert!(matches!(first.await, Err(error) if error.is_cancelled()));
+        let second = tokio::spawn({
+            let transcripts = transcripts.clone();
+            async move {
+                transcripts
+                    .get_or_start("sess_owned", async { panic!("duplicate initialization") })
+                    .await
+            }
+        });
+        release.send(()).unwrap();
+        let restored = second.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&restored, &view));
+        assert_eq!(initialized.load(Ordering::Acquire), 1);
+        transcripts.remove("sess_owned").await;
     }
 
     #[tokio::test]

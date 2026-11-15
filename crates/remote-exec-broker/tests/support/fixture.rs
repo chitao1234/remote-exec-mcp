@@ -20,6 +20,39 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub fn exec_session_active(&self) -> bool {
+        self.stub_state
+            .exec_active
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn exec_attach_count(&self) -> usize {
+        self.stub_state
+            .exec_attach_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn finish_exec_session(&self) {
+        self.stub_state.exec_finished.send_replace(true);
+    }
+
+    pub async fn cancellable_tool_call(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> rmcp::service::RequestHandle<RoleClient> {
+        self.client
+            .send_cancellable_request(
+                rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
+                    CallToolRequestParams::new(mcp_tool_name(name))
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )),
+                rmcp::service::PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap()
+    }
+
     pub async fn set_exec_attach_delay(&self, delay: std::time::Duration) {
         *self.stub_state.exec_attach_delay.lock().await = delay;
     }

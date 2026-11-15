@@ -39,7 +39,15 @@ pub(super) async fn exec_start(
     State(state): State<StubDaemonState>,
     Json(_req): Json<ExecStartRequest>,
 ) -> Response {
-    *state.exec_start_calls.lock().await += 1;
+    let mut calls = state.exec_start_calls.lock().await;
+    *calls += 1;
+    if *calls > 1 {
+        *state.daemon_session_id.lock().await = remote_exec_host::ids::new_exec_session_id();
+    }
+    drop(calls);
+    state
+        .exec_active
+        .store(true, std::sync::atomic::Ordering::Release);
     let behavior = *state.exec_start_behavior.lock().await;
     let warnings = state.exec_start_warnings.lock().await.clone();
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
@@ -135,7 +143,9 @@ pub(super) async fn attach(
     let delay = *state.exec_attach_delay.lock().await;
     tokio::time::sleep(delay).await;
     let request: ExecAttach = serde_json::from_slice(body)?;
-    if request.daemon_session_id != *state.daemon_session_id.lock().await {
+    if request.daemon_session_id != *state.daemon_session_id.lock().await
+        || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)
+    {
         remote_exec_mux::write_error(
             stream,
             &remote_exec_proto::error::Error::new(
@@ -147,6 +157,9 @@ pub(super) async fn attach(
         return Ok(());
     }
     let mut finished = state.exec_finished.subscribe();
+    state
+        .exec_attach_calls
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let initial = *finished.borrow_and_update();
     remote_exec_mux::write_json(
         stream,
@@ -199,6 +212,11 @@ pub(super) async fn attach(
         let (kind, body) = remote_exec_mux::read_frame(stream).await?;
         if kind == MessageKind::ExecAck && serde_json::from_slice::<ExecAck>(&body)?.terminal {
             let ack: ExecAck = serde_json::from_slice(&body)?;
+            if request.daemon_session_id == *state.daemon_session_id.lock().await {
+                state
+                    .exec_active
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
             remote_exec_mux::write_json(stream, MessageKind::ExecAck, &ack).await?;
             return Ok(());
         }

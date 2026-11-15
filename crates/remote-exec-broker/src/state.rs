@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -81,6 +81,7 @@ pub struct BrokerState {
     pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
     exec_admission: Arc<tokio::sync::Mutex<()>>,
+    exec_work: Arc<StdMutex<tokio::task::JoinSet<()>>>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     non_resumable_operations: Arc<AtomicUsize>,
@@ -108,6 +109,9 @@ pub(crate) struct TargetStatusSnapshot {
 pub(crate) struct StartedExecStream {
     pub(crate) public_session_id: String,
     pub(crate) view: std::sync::Arc<crate::exec_transcripts::ExecView>,
+    pub(crate) warnings: Vec<remote_exec_proto::rpc::ExecWarning>,
+    pub(crate) acknowledged_at: tokio::time::Instant,
+    pub(crate) yield_policy: remote_exec_proto::wire_contract::ExecYieldPolicy,
 }
 
 pub(crate) struct ExecSessionWrite {
@@ -129,7 +133,7 @@ impl ExecMappingReservation {
 
 impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
-        Self {
+        let state = Self {
             enable_transfer_compression: init.enable_transfer_compression,
             transfer_limits: init.transfer_limits,
             exec_transcripts: init.exec_transcripts,
@@ -143,12 +147,46 @@ impl BrokerState {
             host_filesystem: init.host_filesystem,
             sessions: init.sessions,
             exec_admission: Arc::new(tokio::sync::Mutex::new(())),
+            exec_work: Arc::new(StdMutex::new(tokio::task::JoinSet::new())),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             non_resumable_operations: Arc::new(AtomicUsize::new(0)),
             targets: init.targets,
             _reverse_transport: init.reverse_transport,
+        };
+        state.restore_exec_retirements();
+        state
+    }
+
+    fn restore_exec_retirements(&self) {
+        if !self.sessions.needs_retirement_recovery() {
+            return;
         }
+        let state = self.clone();
+        self.exec_work
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .spawn(async move {
+                let mut pending = state.sessions.evicting_records().await;
+                while !pending.is_empty() {
+                    let mut retry = Vec::new();
+                    for record in pending {
+                        if state
+                            .exec_view_inner(&record.session_id, true)
+                            .await
+                            .is_none()
+                            && state.sessions.get(&record.session_id).await.is_some()
+                        {
+                            retry.push(record);
+                        }
+                    }
+                    if retry.is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    pending = retry;
+                }
+            });
     }
 
     pub(crate) fn configured_target_count(&self) -> usize {
@@ -200,39 +238,20 @@ impl BrokerState {
                     victim.session_id
                 )
             })?;
-        if !victim.finished {
-            if view.status() == crate::exec_transcripts::ExecViewStatus::Running {
-                self.sessions.set_evicting(&victim.session_id, true).await?;
-                view.mark_capacity_evicted();
-                if let Err(error) = self.terminate_mapped_session(victim).await {
-                    view.clear_capacity_evicted();
-                    let _ = self.sessions.set_evicting(&victim.session_id, false).await;
-                    return Err(error);
-                }
-                if !view.wait_until_finished(Duration::from_secs(10)).await {
-                    view.clear_capacity_evicted();
-                    let _ = self.sessions.set_evicting(&victim.session_id, false).await;
-                    anyhow::bail!(
-                        "timed out waiting for evicted session `{}` to finish",
-                        victim.session_id
-                    );
-                }
-            } else {
-                self.sessions.mark_finished(&victim.session_id).await?;
-            }
-        }
-        if !view.wait_until_retired(Duration::from_secs(10)).await {
-            view.clear_capacity_evicted();
-            let _ = self.sessions.set_evicting(&victim.session_id, false).await;
-            anyhow::bail!(
-                "timed out waiting for evicted session `{}` retirement",
-                victim.session_id
-            );
-        }
-        self.sessions.remove(&victim.session_id).await?;
-        if let Some(transcripts) = &self.exec_transcripts {
-            transcripts.remove(&victim.session_id).await;
-        }
+        // The runtime accepts a monotonic close intent. Cancelling this waiter
+        // never cancels termination, output capture or remote retirement.
+        view.mark_capacity_evicted();
+        let transcripts = self
+            .exec_transcripts
+            .as_ref()
+            .context("exec transcripts are disabled")?;
+        anyhow::ensure!(
+            transcripts
+                .wait_closed(&victim.session_id, Duration::from_secs(10))
+                .await,
+            "timed out waiting for evicted session `{}` retirement; cleanup continues",
+            victim.session_id
+        );
         Ok(())
     }
 
@@ -360,23 +379,6 @@ impl BrokerState {
         Ok(())
     }
 
-    pub(crate) async fn exec_start(
-        &self,
-        name: &str,
-        req: &ExecStartRequest,
-    ) -> anyhow::Result<ExecControlResponse> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
-        if !info.capabilities.supports_exec {
-            return Err(Error::new(
-                RpcErrorCode::ExecDisabled,
-                format!("target `{name}` does not support command execution"),
-            )
-            .into());
-        }
-        self.normalize_target_result(name, target.exec_start(req).await)
-    }
-
     pub(crate) async fn patch_apply(
         &self,
         name: &str,
@@ -409,30 +411,6 @@ impl BrokerState {
             .into());
         }
         self.normalize_target_result(name, target.image_read(req).await)
-    }
-
-    /// Attach to a daemon session's pushed output when the target supports it.
-    pub(crate) async fn attach_exec(
-        &self,
-        name: &str,
-        daemon_session_id: &str,
-        from_offset: u64,
-    ) -> anyhow::Result<Option<crate::exec_stream::ExecStream>> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
-        if !info.capabilities.supports_exec {
-            return Err(Error::new(
-                RpcErrorCode::ExecDisabled,
-                format!("target `{name}` does not support command execution"),
-            )
-            .into());
-        }
-        let attach = remote_exec_proto::wire_contract::ExecAttach {
-            daemon_session_id: daemon_session_id.to_string(),
-            from_offset,
-        };
-        let stream = self.normalize_target_result(name, target.attach_exec(&attach).await)?;
-        Ok(stream)
     }
 
     async fn view_transcript_for(
@@ -533,65 +511,205 @@ impl BrokerState {
         }
     }
 
-    /// Register a public session and start relaying its pushed output.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn start_exec_stream(
+    async fn run_exec_work<T, F>(&self, work: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let (send, result) = tokio::sync::oneshot::channel();
+        {
+            let mut tasks = self.exec_work.lock().unwrap_or_else(|p| p.into_inner());
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(async move {
+                let _ = send.send(work.await);
+            });
+        }
+        result
+            .await
+            .context("exec owner stopped before returning its result")?
+    }
+
+    pub(crate) async fn start_exec_command(
         &self,
-        target: &str,
-        daemon_session_id: &str,
-        daemon_instance_id: &str,
-        session_command: &str,
-        reservation: &mut ExecMappingReservation,
-    ) -> anyhow::Result<Option<StartedExecStream>> {
-        let Some(transcripts) = &self.exec_transcripts else {
-            return Ok(None);
-        };
-        let backend = self.configured_target(target)?.backend();
-        let record = self
-            .register_exec_session(
-                target,
-                daemon_session_id,
-                daemon_instance_id,
-                session_command,
-            )
+        target: String,
+        request: ExecStartRequest,
+        startup_cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<StartedExecStream> {
+        let state = self.clone();
+        self.run_exec_work(async move {
+            state
+                .start_exec_command_owned(target, request, startup_cancel)
+                .await
+        })
+        .await
+    }
+
+    async fn start_exec_command_owned(
+        &self,
+        target_name: String,
+        request: ExecStartRequest,
+        startup_cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<StartedExecStream> {
+        let _setup = self.begin_non_resumable_operation();
+        let mut admission = self.reserve_exec_mapping().await?;
+        anyhow::ensure!(
+            !startup_cancel.is_cancelled(),
+            "exec creation was cancelled"
+        );
+        let target = self.verified_target(&target_name).await?;
+        let info = target
+            .cached_daemon_info_after_verification(&target_name)
             .await?;
-        reservation.commit_slot();
-        let transcript = match self.view_transcript_for(&record).await {
-            Ok(transcript) => transcript,
-            Err(error) => {
-                tracing::warn!(%error, target, "failed to resolve exec transcript endpoint");
-                let _ = self.remove_exec_session(&record.session_id).await;
-                return Err(error);
-            }
+        let yield_policy = info.exec_yield_policy;
+        if !info.capabilities.supports_exec {
+            return Err(Error::new(
+                RpcErrorCode::ExecDisabled,
+                format!("target `{target_name}` does not support command execution"),
+            )
+            .into());
+        }
+        let transcripts = self
+            .exec_transcripts
+            .as_ref()
+            .context("exec transcripts are disabled")?;
+        let mut record = SessionRecord {
+            session_id: remote_exec_host::ids::new_public_session_id(),
+            target: target_name.clone(),
+            daemon_id: info.daemon_id.clone(),
+            daemon_session_id: String::new(),
+            daemon_instance_id: info.daemon_instance_id,
+            session_command: request.cmd.clone(),
+            delivered_offset: 0,
+            last_used_order: 0,
+            finished: false,
+            terminal_exit: None,
+            evicting: false,
+            transcript_endpoint: self.transcript_endpoint_for().await?,
         };
-        let view = match transcripts
+        // Prepare the sink before creating a process. A local disk/path failure
+        // cannot leave a daemon session with no mapping or transcript owner.
+        let transcript = self.view_transcript_for(&record).await?;
+        let view = transcripts
             .open_view(
                 &record.session_id,
-                target,
-                session_command,
+                &target_name,
+                &request.cmd,
                 transcript,
-                Some(record.delivered_offset),
+                Some(0),
             )
-            .await
-        {
-            Ok(view) => view,
+            .await?;
+        anyhow::ensure!(
+            !startup_cancel.is_cancelled(),
+            "exec creation was cancelled"
+        );
+        let backend = target.backend();
+        let pending = match backend.start_exec(&request).await {
+            Ok(pending) => pending,
+            Err(error) if error.is_rpc_error_code(RpcErrorCode::ExecSessionLimitExceeded) => {
+                let same_owner = match &error {
+                    DaemonClientError::Rpc { error } => error
+                        .details
+                        .get("same_owner_sessions")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                if same_owner == 0 {
+                    return Err(error.into_anyhow());
+                }
+                let Some(evicted) = self
+                    .evict_lru_exec_mapping_for_daemon(&info.daemon_id)
+                    .await?
+                else {
+                    return Err(error.into_anyhow());
+                };
+                admission.evicted_session_ids.push(evicted);
+                anyhow::ensure!(
+                    !startup_cancel.is_cancelled(),
+                    "exec creation was cancelled"
+                );
+                backend
+                    .start_exec(&request)
+                    .await
+                    .map_err(DaemonClientError::into_anyhow)?
+            }
+            Err(error) => return Err(error.into_anyhow()),
+        };
+        let acknowledged_at = tokio::time::Instant::now();
+        let response = pending.response().clone();
+        anyhow::ensure!(
+            !response.daemon_session_id.is_empty() && !response.daemon_instance_id.is_empty(),
+            "daemon returned malformed exec acknowledgement: missing session or instance identifier"
+        );
+        record.daemon_session_id = response.daemon_session_id.clone();
+        record.daemon_instance_id = response.daemon_instance_id;
+        let record = self.sessions.insert_allocated(record).await?;
+        admission.commit_slot();
+        if startup_cancel.is_cancelled() {
+            drop(pending);
+            self.abandon_exec_start(&record, view, backend).await;
+            anyhow::bail!("exec creation was cancelled");
+        }
+        let stream = match pending.accept().await {
+            Ok(stream) => stream,
             Err(error) => {
-                tracing::warn!(%error, target, "failed to open exec transcript");
-                let _ = self.remove_exec_session(&record.session_id).await;
-                return Err(error.into());
+                // ACK0 may have reached the daemon. Keep the known ID and the
+                // owner until explicit cleanup finishes; caller cancellation
+                // cannot interrupt this continuation.
+                self.abandon_exec_start(&record, view, backend).await;
+                return Err(error.into_anyhow());
             }
         };
-        crate::exec_transcripts::spawn_relay(
-            backend,
-            view.clone(),
-            daemon_session_id.to_string(),
-            None,
-            self.sessions.clone(),
+        let mut warnings = response.warnings;
+        warnings.extend(
+            admission
+                .evicted_session_ids
+                .iter()
+                .map(|id| remote_exec_proto::rpc::ExecWarning::session_evicted(id)),
         );
-        Ok(Some(StartedExecStream {
+        let runtime = crate::exec_transcripts::ExecRuntimeStart {
+            view: view.clone(),
+            backend: Some(backend),
+            daemon_session_id: record.daemon_session_id,
+            stream: Some(stream),
+            startup_cancel: Some(startup_cancel),
+            sessions: self.sessions.clone(),
+        };
+        let view = transcripts
+            .get_or_start(&record.session_id, async move { Some(runtime) })
+            .await
+            .context("exec runtime stopped during creation")?;
+        Ok(StartedExecStream {
             public_session_id: record.session_id,
             view,
-        }))
+            warnings,
+            acknowledged_at,
+            yield_policy,
+        })
+    }
+
+    async fn abandon_exec_start(
+        &self,
+        record: &SessionRecord,
+        view: Arc<crate::exec_transcripts::ExecView>,
+        backend: crate::target::TargetBackend,
+    ) {
+        let Some(transcripts) = &self.exec_transcripts else {
+            return;
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let runtime = crate::exec_transcripts::ExecRuntimeStart {
+            view,
+            backend: Some(backend),
+            daemon_session_id: record.daemon_session_id.clone(),
+            stream: None,
+            startup_cancel: Some(cancel),
+            sessions: self.sessions.clone(),
+        };
+        let _ = transcripts
+            .get_or_start(&record.session_id, async move { Some(runtime) })
+            .await;
     }
 
     pub(crate) async fn exec_view(
@@ -611,21 +729,20 @@ impl BrokerState {
         if record.evicting && !allow_evicting {
             return None;
         }
-        if let Some(view) = transcripts.view(public_session_id).await {
-            return Some(view);
-        }
-        let transcript = match self.view_transcript_for(&record).await {
-            Ok(transcript) => transcript,
-            Err(error) => {
-                tracing::debug!(
-                    session_id = %public_session_id,
-                    target = %record.target,
-                    %error,
-                    "failed to open transcript while resuming exec stream"
-                );
-                return None;
-            }
-        };
+        let state = self.clone();
+        transcripts
+            .get_or_start(public_session_id, async move {
+                state.prepare_exec_resume(record).await
+            })
+            .await
+    }
+
+    async fn prepare_exec_resume(
+        &self,
+        record: SessionRecord,
+    ) -> Option<crate::exec_transcripts::ExecRuntimeStart> {
+        let transcripts = self.exec_transcripts.as_ref()?;
+        let transcript = self.view_transcript_for(&record).await.ok()?;
         let view = match transcripts
             .open_view(
                 &record.session_id,
@@ -638,112 +755,39 @@ impl BrokerState {
         {
             Ok(view) => view,
             Err(error) => {
-                tracing::warn!(
-                    session_id = %public_session_id,
-                    target = %record.target,
-                    %error,
-                    "failed to resume exec transcript view"
-                );
+                tracing::warn!(%error, session_id = %record.session_id, "failed to resume exec transcript");
                 return None;
             }
         };
-        if let Some(exit) = &record.terminal_exit {
+        let backend = if let Some(exit) = &record.terminal_exit {
             let status = match exit.signal {
                 Some(signal) => remote_exec_host::exec::session::SessionExit::Signaled(signal),
                 None => remote_exec_host::exec::session::SessionExit::Exited(exit.code),
             };
             view.finish(status, exit.wall_time_ms).await;
             view.close("exited").await;
-            if let Ok(target) = self.configured_target(&record.target) {
-                crate::exec_transcripts::spawn_relay(
-                    target.backend(),
-                    view.clone(),
-                    record.daemon_session_id.clone(),
-                    None,
-                    self.sessions.clone(),
-                );
-            } else {
-                // There is no configured daemon slot to free in this broker.
-                view.mark_retired();
-            }
-            return Some(view);
-        }
-        if record.finished {
-            // Old state files only recorded completion. Preserve their output
-            // without inventing an exit code or waiting on a retired daemon ID.
+            self.configured_target(&record.target)
+                .ok()
+                .map(|target| target.backend())
+        } else if record.finished {
             view.mark_lost().await;
-            view.mark_retired();
             view.close("lost").await;
-            return Some(view);
+            None
+        } else {
+            let target_name = self.resolve_session_target(&record).await.ok()?;
+            Some(self.verified_target(&target_name).await.ok()?.backend())
+        };
+        if record.evicting {
+            view.mark_capacity_evicted();
         }
-        let target_name = match self.resolve_session_target(&record).await {
-            Ok(name) => name,
-            Err(error) => {
-                tracing::debug!(
-                    session_id = %public_session_id,
-                    target = %record.target,
-                    %error,
-                    "failed to resolve session daemon binding"
-                );
-                transcripts.remove(public_session_id).await;
-                return None;
-            }
-        };
-        let stream = match self
-            .attach_exec(&target_name, &record.daemon_session_id, view.received())
-            .await
-        {
-            Ok(Some(stream)) => stream,
-            Ok(None) => {
-                transcripts.remove(public_session_id).await;
-                return None;
-            }
-            Err(error)
-                if error.downcast_ref::<Error>().is_some_and(|error| {
-                    error.code.as_str() == RpcErrorCode::UnknownSession.wire_value()
-                }) =>
-            {
-                view.mark_lost().await;
-                view.mark_retired();
-                view.close("lost").await;
-                if let Err(error) = self.sessions.mark_finished(public_session_id).await {
-                    tracing::warn!(%error, session_id = public_session_id, "failed to persist lost exec completion");
-                }
-                return Some(view);
-            }
-            Err(error) => {
-                transcripts.remove(public_session_id).await;
-                tracing::debug!(
-                    session_id = %public_session_id,
-                    target = %record.target,
-                    %error,
-                    "failed to resume exec stream after broker restart"
-                );
-                return None;
-            }
-        };
-        let backend = match self.verified_target(&target_name).await {
-            Ok(target) => target.backend(),
-            Err(error) => {
-                transcripts.remove(public_session_id).await;
-                tracing::debug!(
-                    session_id = %public_session_id,
-                    target = %record.target,
-                    %error,
-                    "failed to resolve target while resuming exec stream"
-                );
-                return None;
-            }
-        };
-        view.set_acker(stream.acker());
-        crate::exec_transcripts::spawn_relay(
+        Some(crate::exec_transcripts::ExecRuntimeStart {
+            view,
             backend,
-            view.clone(),
-            record.daemon_session_id.clone(),
-            Some(stream),
-            self.sessions.clone(),
-        );
-        Some(view)
+            daemon_session_id: record.daemon_session_id,
+            stream: None,
+            startup_cancel: None,
+            sessions: self.sessions.clone(),
+        })
     }
 
     #[cfg(test)]
@@ -763,32 +807,6 @@ impl BrokerState {
             transcripts.remove(public_session_id).await;
         }
         Ok(())
-    }
-
-    pub(crate) async fn register_exec_session(
-        &self,
-        target: &str,
-        daemon_session_id: &str,
-        daemon_instance_id: &str,
-        session_command: &str,
-    ) -> anyhow::Result<SessionRecord> {
-        let daemon_id = self
-            .configured_target(target)?
-            .cached_daemon_info()
-            .await
-            .context("target metadata is unavailable")?
-            .daemon_id;
-        let transcript_endpoint = self.transcript_endpoint_for().await?;
-        self.sessions
-            .insert_new(
-                target.to_string(),
-                daemon_id,
-                daemon_session_id.to_string(),
-                daemon_instance_id.to_string(),
-                session_command.to_string(),
-                transcript_endpoint,
-            )
-            .await
     }
 
     pub(crate) async fn write_exec_session(
@@ -872,35 +890,6 @@ impl BrokerState {
         };
 
         Ok(ExecSessionWrite { response })
-    }
-
-    pub(crate) async fn terminate_mapped_session(
-        &self,
-        record: &SessionRecord,
-    ) -> anyhow::Result<()> {
-        let target_name = self.resolve_session_target(record).await?;
-        let target = self.verified_target(&target_name).await?;
-        let info = target
-            .cached_daemon_info_after_verification(&target_name)
-            .await?;
-        anyhow::ensure!(
-            info.capabilities.supports_exec,
-            "target `{target_name}` does not support command execution"
-        );
-        let result = target
-            .exec_terminate(&remote_exec_proto::wire_contract::ExecTerminateRequest {
-                daemon_session_id: record.daemon_session_id.clone(),
-            })
-            .await;
-        match result {
-            Ok(response) if response.terminated => {}
-            Ok(_) => anyhow::bail!("daemon did not confirm exec termination"),
-            Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {}
-            Err(error) => {
-                self.normalize_target_result(&target_name, Err(error))?;
-            }
-        }
-        Ok(())
     }
 
     async fn file_tool_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {

@@ -333,7 +333,7 @@ async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
 }
 
 #[tokio::test]
-async fn initial_attach_timeout_keeps_the_session_and_recovers_without_restart() {
+async fn initial_output_setup_timeout_fails_before_publication_and_next_start_recovers() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
         "[targets.builder-a.timeouts]\nrequest_ms = 100",
         None,
@@ -343,8 +343,8 @@ async fn initial_attach_timeout_keeps_the_session_and_recovers_without_restart()
         .set_exec_attach_delay(std::time::Duration::from_secs(1))
         .await;
     let began = std::time::Instant::now();
-    let started = fixture
-        .call_tool(
+    let failed = fixture
+        .raw_call_tool(
             "exec_command",
             serde_json::json!({
                 "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 300,
@@ -352,15 +352,141 @@ async fn initial_attach_timeout_keeps_the_session_and_recovers_without_restart()
         )
         .await;
     assert!(began.elapsed() < std::time::Duration::from_secs(1));
-    assert_eq!(started.structured_content["status"], "running");
-    let id = started.structured_content["session_id"].as_str().unwrap();
+    assert!(failed.is_error, "{}", failed.text_output);
+    assert_eq!(
+        failed.structured_content["error"]["code"],
+        "request_timeout"
+    );
+    assert!(failed.structured_content.get("session_id").is_none());
     fixture
         .set_exec_attach_delay(std::time::Duration::ZERO)
         .await;
     let recovered = fixture
-        .call_tool("write_stdin", serde_json::json!({"session_id": id}))
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target": DEFAULT_TEST_TARGET, "cmd": "next", "yield_time_ms": 300}),
+        )
         .await;
-    assert_eq!(recovered.structured_content["session_id"], id);
     assert_eq!(recovered.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 2);
+}
+
+#[tokio::test]
+async fn mcp_cancelled_new_exec_reclaims_the_session_without_restart() {
+    let fixture =
+        support::spawners::spawn_broker_with_stub_daemon_and_extra_config("max_exec_sessions = 1")
+            .await;
+    let request = fixture
+        .cancellable_tool_call(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 30000,
+            }),
+        )
+        .await;
+    let ready = support::test_helpers::poll_until_ready(
+        100,
+        std::time::Duration::from_millis(10),
+        || async { fixture.exec_attach_count() > 0 },
+        || false,
+    )
+    .await;
+    assert_eq!(ready, support::test_helpers::ReadinessWaitOutcome::Ready);
+    request
+        .cancel(Some("cancel unpublished exec".to_string()))
+        .await
+        .unwrap();
+    let reclaimed = support::test_helpers::poll_until_ready(
+        100,
+        std::time::Duration::from_millis(10),
+        || async { !fixture.exec_session_active() },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        reclaimed,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    let result = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "next", "yield_time_ms": 100,
+            }),
+        )
+        .await;
+    assert_eq!(result.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 2);
+}
+
+#[tokio::test]
+async fn mcp_cancelled_poll_keeps_existing_session_and_its_output() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 100,
+            }),
+        )
+        .await;
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    assert_eq!(started.structured_content["output"], "ready");
+    let request = fixture
+        .cancellable_tool_call(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": id, "yield_time_ms": 30000,
+            }),
+        )
+        .await;
+    request
+        .cancel(Some("stop waiting".to_string()))
+        .await
+        .unwrap();
+    assert!(fixture.exec_session_active());
+    fixture.finish_exec_session();
+    let finished = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": id, "yield_time_ms": 1000,
+            }),
+        )
+        .await;
+    assert_eq!(finished.structured_content["output"], "poll output");
+    assert_eq!(fixture.exec_start_calls().await, 1);
+}
+
+#[tokio::test]
+async fn unavailable_transcript_fails_before_spawn_and_recovers_without_restart() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let transcripts = fixture._tempdir.path().join("transcripts");
+    let saved = fixture._tempdir.path().join("transcripts-saved");
+    tokio::fs::rename(&transcripts, &saved).await.unwrap();
+    tokio::fs::write(&transcripts, b"not a directory")
+        .await
+        .unwrap();
+    let failed = fixture
+        .raw_call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "must not start",
+            }),
+        )
+        .await;
+    assert!(failed.is_error);
+    assert_eq!(fixture.exec_start_calls().await, 0);
+    tokio::fs::remove_file(&transcripts).await.unwrap();
+    tokio::fs::rename(&saved, &transcripts).await.unwrap();
+    let next = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "recovered", "yield_time_ms": 100,
+            }),
+        )
+        .await;
+    assert_eq!(next.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
 }

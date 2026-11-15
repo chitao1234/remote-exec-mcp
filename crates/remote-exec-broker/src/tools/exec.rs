@@ -41,9 +41,7 @@ pub async fn exec_command(
         "exec command requested"
     );
 
-    let setup = state.begin_non_resumable_operation();
-    let mut admission = state.reserve_exec_mapping().await?;
-
+    let creation = crate::exec_transcripts::ExecCreationInterest::new();
     let request = ExecStartRequest {
         cmd: input.cmd.clone(),
         workdir: input.workdir.clone(),
@@ -51,55 +49,16 @@ pub async fn exec_command(
         tty: input.tty,
         login: input.login,
     };
-    let response = match state.exec_start(&input.target, &request).await {
-        Ok(response) => response,
-        Err(error) if daemon_reports_owned_session_capacity(&error) => {
-            let (daemon_id, _) = state.target_daemon_identity(&input.target).await?;
-            let Some(evicted_session_id) =
-                state.evict_lru_exec_mapping_for_daemon(&daemon_id).await?
-            else {
-                return Err(error);
-            };
-            admission
-                .evicted_session_ids
-                .push(evicted_session_id.clone());
-            state
-                .exec_start(&input.target, &request)
-                .await
-                .with_context(|| {
-                    format!(
-                        "evicted mapped exec session `{evicted_session_id}` while recovering from daemon session capacity; retry failed"
-                    )
-                })?
-        }
-        Err(error) => return Err(error),
-    };
-    let acknowledged_at = Instant::now();
-    anyhow::ensure!(
-        !response.daemon_session_id.is_empty() && !response.daemon_instance_id.is_empty(),
-        "daemon returned malformed exec acknowledgement: missing session or instance identifier"
-    );
-    let policy = state.exec_yield_policy(&input.target).await?;
-    let deadline = acknowledged_at
-        + std::time::Duration::from_millis(policy.exec_command.resolve_ms(input.yield_time_ms));
-    let mut warnings = response.warnings;
-    warnings.extend(
-        admission
-            .evicted_session_ids
-            .iter()
-            .map(|id| ExecWarning::session_evicted(id)),
-    );
     let started = state
-        .start_exec_stream(
-            &input.target,
-            &response.daemon_session_id,
-            &response.daemon_instance_id,
-            &input.cmd,
-            &mut admission,
-        )
-        .await?
-        .context("exec transcript service is unavailable")?;
-    drop(setup);
+        .start_exec_command(input.target.clone(), request, creation.cancellation())
+        .await?;
+    let deadline = started.acknowledged_at
+        + std::time::Duration::from_millis(
+            started
+                .yield_policy
+                .exec_command
+                .resolve_ms(input.yield_time_ms),
+        );
     started
         .view
         .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
@@ -113,21 +72,10 @@ pub async fn exec_command(
         input.cmd,
         Some(&started.public_session_id),
         handoff.fetch(),
-        warnings,
+        started.warnings,
     )?
-    .with_exec_handoff(handoff);
+    .with_exec_handoff(handoff.with_creation(creation));
     Ok(output)
-}
-
-fn daemon_reports_owned_session_capacity(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<DomainError>().is_some_and(|error| {
-        error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value()
-            && error
-                .details
-                .get("same_owner_sessions")
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|count| count > 0)
-    })
 }
 
 pub async fn write_stdin(
@@ -178,7 +126,7 @@ async fn write_stdin_inner(
     let chars = input.chars.clone().unwrap_or_default();
     let mut warnings = Vec::new();
     if !chars.is_empty() || input.pty_size.is_some() {
-        if view.status() != ExecViewStatus::Running {
+        if view.status() != ExecViewStatus::Running || view.is_closing() {
             return Err(DomainError::new(
                 RpcErrorCode::StdinClosed,
                 "exec session has finished; poll without input to read remaining output",
