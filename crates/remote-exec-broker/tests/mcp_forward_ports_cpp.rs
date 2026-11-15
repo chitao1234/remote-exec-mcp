@@ -1190,8 +1190,25 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let close = fixture.close_forward(forward_id).await;
-    assert!(!close.is_error, "close failed: {}", close.text_output);
+    let close = fixture.close_forward(forward_id.clone()).await;
+    assert!(close.is_error, "offline side cannot confirm cleanup yet");
+    assert_eq!(close.structured_content["error"]["code"], "request_timeout");
+    let closing = fixture
+        .client
+        .call_tool(
+            "forward_ports",
+            &ForwardPortsInput::List {
+                listen_side: None,
+                connect_side: None,
+                forward_ids: vec![ForwardId::new(forward_id.clone())],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        closing.structured_content["forwards"][0]["phase"],
+        "closing"
+    );
 
     let started = std::time::Instant::now();
     loop {
@@ -1208,6 +1225,38 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
+    }
+
+    // The retained owner finishes the unavailable side when the same daemon
+    // reconnects; no second close or broker restart is required.
+    fixture.start_target_proxy(1).await;
+    let started = std::time::Instant::now();
+    loop {
+        let listed = fixture
+            .client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::List {
+                    listen_side: None,
+                    connect_side: None,
+                    forward_ids: vec![ForwardId::new(forward_id.clone())],
+                },
+            )
+            .await
+            .unwrap();
+        if listed.structured_content["forwards"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "closing forward did not finish cleanup: {}",
+            listed.text_output
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

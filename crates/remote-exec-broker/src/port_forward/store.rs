@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use futures_util::{StreamExt, stream};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{
@@ -10,13 +12,13 @@ use remote_exec_proto::public::{
     ForwardPortSideState, ForwardPortStatus, Timestamp,
 };
 use remote_exec_proto::rpc::RpcErrorCode;
-use tokio::sync::Mutex;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::BrokerPortForwardLimits;
+use super::FORWARD_TASK_STOP_TIMEOUT;
 use super::side::SideOwner;
-use super::supervisor::wait_for_forward_task_stop;
 
 const RECONNECT_LIMIT_EXCEEDED: &str =
     "port_forward_limit_exceeded: broker reconnecting forward limit reached";
@@ -124,7 +126,6 @@ fn write_store_state(state: &StoreStateLock) -> RwLockWriteGuard<'_, PortForward
 #[derive(Clone, Default)]
 pub struct PortForwardStore {
     state: Arc<StoreStateLock>,
-    close_lock: Arc<Mutex<()>>,
 }
 
 impl PortForwardStore {
@@ -178,11 +179,11 @@ impl PortForwardStore {
         Ok(reservations)
     }
 
-    pub async fn commit_open(
+    pub(super) fn stage_open(
         &self,
         mut reservation: OpenForwardReservation,
-        record: PortForwardRecord,
-    ) -> Result<(), PortForwardCommitError> {
+        mut record: PortForwardRecord,
+    ) -> anyhow::Result<PortForwardRecord> {
         let validation_error = if record.entry().forward_id != *reservation.forward_id() {
             Some(anyhow::anyhow!(
                 "port forward open reservation does not match opened forward"
@@ -194,14 +195,10 @@ impl PortForwardStore {
         } else {
             None
         };
-        let mut state = write_store_state(&self.state);
+        let mut state = self.state_write();
         if let Some(error) = validation_error {
-            state
-                .accounting
-                .pending_opens
-                .remove(reservation.forward_id());
-            reservation.disarm();
-            return Err(PortForwardCommitError::new(record, error));
+            drop(state);
+            return Err(error);
         }
         if state
             .accounting
@@ -209,19 +206,154 @@ impl PortForwardStore {
             .remove(reservation.forward_id())
             .is_none()
         {
-            let forward_id = reservation.forward_id().clone();
-            reservation.disarm();
-            return Err(PortForwardCommitError::new(
-                record,
-                anyhow::anyhow!(
-                    "port forward open reservation `{}` is not pending",
-                    forward_id
-                ),
+            drop(state);
+            return Err(anyhow::anyhow!(
+                "port forward open reservation `{}` is not pending",
+                reservation.forward_id()
             ));
         }
         reservation.disarm();
-        state.insert_record(record);
+        record.entry.phase = ForwardPortPhase::Opening;
+        record.entry.listen_state.health = ForwardPortSideHealth::Starting;
+        record.entry.connect_state.health = ForwardPortSideHealth::Starting;
+        record.lifecycle.completion.send_replace(None);
+        state.insert_forward(record.entry.clone(), record.lifecycle.clone());
+        Ok(record)
+    }
+
+    #[cfg(test)]
+    pub async fn commit_open(
+        &self,
+        reservation: OpenForwardReservation,
+        record: PortForwardRecord,
+    ) -> anyhow::Result<()> {
+        let entry = record.entry.clone();
+        let record = self.stage_open(reservation, record)?;
+        record.lifecycle.completion.send_replace(Some(Ok(())));
+        self.prepared(record.entry.forward_id.as_str(), entry.listen_endpoint);
+        self.commit_open_batch(&[record.entry.forward_id.clone()])
+    }
+
+    pub(super) fn prepared(
+        &self,
+        forward_id: &str,
+        listen_endpoint: String,
+    ) -> Option<ForwardPortEntry> {
+        let mut state = self.state_write();
+        let entry = state.public_entries.get_mut(forward_id)?;
+        if entry.phase != ForwardPortPhase::Opening {
+            return None;
+        }
+        entry.listen_endpoint = listen_endpoint;
+        entry.listen_state.health = ForwardPortSideHealth::Ready;
+        entry.connect_state.health = ForwardPortSideHealth::Ready;
+        let mut prepared = entry.clone();
+        prepared.phase = ForwardPortPhase::Ready;
+        Some(prepared)
+    }
+
+    pub(crate) fn commit_open_batch(&self, forward_ids: &[ForwardId]) -> anyhow::Result<()> {
+        let mut state = self.state_write();
+        for id in forward_ids {
+            let entry = state
+                .public_entries
+                .get(id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("forward `{id}` ended before commit"))?;
+            let lifecycle = state
+                .lifecycle_entries
+                .get(id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing lifecycle for forward_id `{id}`"))?;
+            anyhow::ensure!(
+                entry.phase == ForwardPortPhase::Opening
+                    && entry.listen_state.health == ForwardPortSideHealth::Ready
+                    && entry.connect_state.health == ForwardPortSideHealth::Ready
+                    && !lifecycle.cancel.is_cancelled(),
+                "forward `{id}` is not ready to commit"
+            );
+        }
+        for id in forward_ids {
+            state.public_entries.get_mut(id.as_str()).unwrap().phase = ForwardPortPhase::Ready;
+            state
+                .lifecycle_entries
+                .get(id.as_str())
+                .unwrap()
+                .committed
+                .notify_waiters();
+        }
         Ok(())
+    }
+
+    pub(super) async fn wait_committed(
+        &self,
+        forward_id: &str,
+        cancel: &CancellationToken,
+    ) -> bool {
+        loop {
+            let lifecycle = self.state_read().lifecycle_entries.get(forward_id).cloned();
+            let Some(lifecycle) = lifecycle else {
+                return false;
+            };
+            let notified = lifecycle.committed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let phase = self
+                .state_read()
+                .public_entries
+                .get(forward_id)
+                .map(|entry| entry.phase);
+            match phase {
+                Some(ForwardPortPhase::Opening) => {}
+                Some(ForwardPortPhase::Closing) | None => return false,
+                _ => return !cancel.is_cancelled(),
+            }
+            tokio::select! { _ = cancel.cancelled() => return false, _ = notified => {} }
+        }
+    }
+
+    pub(super) fn abandon_open(&self, forward_id: &str) {
+        let mut state = self.state_write();
+        if state
+            .public_entries
+            .get(forward_id)
+            .is_some_and(|entry| entry.phase == ForwardPortPhase::Opening)
+        {
+            let lifecycle = state.lifecycle_entries.get(forward_id).cloned();
+            if let Some(lifecycle) = lifecycle {
+                with_closing_entry(&mut state, forward_id);
+                lifecycle.cancel.cancel();
+            }
+        }
+    }
+
+    fn owner_finished(
+        &self,
+        forward_id: &ForwardId,
+        lifecycle: &Arc<PortForwardLifecycle>,
+        result: Result<(), String>,
+    ) {
+        let mut state = self.state_write();
+        if state
+            .lifecycle_entries
+            .get(forward_id)
+            .is_some_and(|current| Arc::ptr_eq(current, lifecycle))
+        {
+            let closing = state.public_entries.get(forward_id).is_some_and(|entry| {
+                matches!(
+                    entry.phase,
+                    ForwardPortPhase::Opening | ForwardPortPhase::Closing
+                )
+            });
+            if result.is_ok() && closing {
+                state.public_entries.remove(forward_id);
+                state.lifecycle_entries.remove(forward_id);
+            } else if let Err(error) = &result {
+                if let Some(entry) = state.public_entries.get_mut(forward_id) {
+                    entry.last_error = Some(error.clone());
+                    entry.phase = ForwardPortPhase::Closing;
+                }
+            }
+        }
+        lifecycle.completion.send_replace(Some(result));
     }
 
     #[cfg(test)]
@@ -247,6 +379,7 @@ impl PortForwardStore {
         state.lifecycle_entries.remove(forward_id);
     }
 
+    #[cfg(test)]
     pub async fn exists(&self, forward_id: &str) -> bool {
         read_store_state(&self.state)
             .public_entries
@@ -258,7 +391,7 @@ impl PortForwardStore {
             .state_read()
             .public_entries
             .values()
-            .filter(|entry| filter.matches(entry))
+            .filter(|entry| entry.phase != ForwardPortPhase::Opening && filter.matches(entry))
             .cloned()
             .collect::<Vec<_>>();
         entries.sort_by(|left, right| left.forward_id.cmp(&right.forward_id));
@@ -266,11 +399,8 @@ impl PortForwardStore {
     }
 
     pub async fn close(&self, forward_ids: &[ForwardId]) -> anyhow::Result<Vec<ForwardPortEntry>> {
-        let _close_guard = self.close_lock.lock().await;
-        let candidates = self.take_close_candidates(forward_ids).await?;
-        drop(_close_guard);
-
-        self.close_candidates(candidates).await
+        let candidates = self.begin_close(forward_ids)?;
+        self.wait_closed(candidates).await
     }
 
     pub async fn close_target_instance(
@@ -279,138 +409,92 @@ impl PortForwardStore {
         daemon_instance_id: &str,
         reason: &str,
     ) -> anyhow::Result<Vec<ForwardPortEntry>> {
-        let _close_guard = self.close_lock.lock().await;
-        let candidates = self
-            .take_target_instance_close_candidates(target, daemon_instance_id)
-            .await;
-        drop(_close_guard);
-
-        let closed = self.close_candidates(candidates).await?;
+        let candidates = {
+            let mut state = self.state_write();
+            let ids = state
+                .lifecycle_entries
+                .iter()
+                .filter(|(_, lifecycle)| {
+                    lifecycle.owned_by_target_instance(target, daemon_instance_id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            begin_close_locked(&mut state, &ids)?
+        };
+        let closed = self.wait_closed(candidates).await?;
         for entry in &closed {
-            tracing::info!(
-                forward_id = %entry.forward_id,
-                target,
-                daemon_instance_id,
-                reason,
-                "closed port forward after target daemon instance invalidation"
-            );
+            tracing::info!(forward_id = %entry.forward_id, target, daemon_instance_id, reason,
+                "closed port forward after target daemon instance invalidation");
         }
         Ok(closed)
     }
 
-    async fn validated_unique_close_ids(
-        &self,
-        forward_ids: &[ForwardId],
-    ) -> anyhow::Result<Vec<ForwardId>> {
-        let state = self.state_read();
-        let mut seen = HashSet::with_capacity(forward_ids.len());
-        let mut unique = Vec::with_capacity(forward_ids.len());
-        for forward_id in forward_ids {
-            anyhow::ensure!(
-                state.public_entries.contains_key(forward_id.as_str()),
-                "unknown forward_id `{forward_id}`"
-            );
-            if seen.insert(forward_id) {
-                unique.push(forward_id.clone());
-            }
-        }
-        Ok(unique)
-    }
-
-    async fn take_close_candidates(
+    fn begin_close(
         &self,
         forward_ids: &[ForwardId],
     ) -> anyhow::Result<Vec<PortForwardCloseCandidate>> {
-        let forward_ids = self.validated_unique_close_ids(forward_ids).await?;
-        let mut state = self.state_write();
-        let mut candidates = Vec::with_capacity(forward_ids.len());
-        for forward_id in forward_ids {
-            candidates.push(state.take_forward(forward_id)?);
-        }
-        Ok(candidates)
+        begin_close_locked(&mut self.state_write(), forward_ids)
     }
 
-    async fn take_target_instance_close_candidates(
+    async fn wait_closed(
         &self,
-        target: &str,
-        daemon_instance_id: &str,
-    ) -> Vec<PortForwardCloseCandidate> {
-        let mut state = self.state_write();
-        let forward_ids = state
-            .public_entries
-            .iter()
-            .filter_map(|(forward_id, _)| {
-                state
-                    .lifecycle_entries
-                    .get(forward_id.as_str())
-                    .filter(|lifecycle| {
-                        lifecycle.owned_by_target_instance(target, daemon_instance_id)
-                    })
-                    .map(|_| forward_id.clone())
-            })
-            .collect::<Vec<_>>();
-
-        forward_ids
-            .into_iter()
-            .filter_map(|forward_id| match state.take_forward(forward_id.clone()) {
-                Ok(candidate) => Some(candidate),
-                Err(err) => {
-                    tracing::warn!(
-                        forward_id = %forward_id,
-                        target,
-                        daemon_instance_id,
-                        error = %err,
-                        "failed to take port forward for target daemon instance invalidation"
-                    );
-                    None
-                }
-            })
-            .collect()
-    }
-
-    async fn close_candidates(
-        &self,
-        mut candidates: Vec<PortForwardCloseCandidate>,
+        candidates: Vec<PortForwardCloseCandidate>,
     ) -> anyhow::Result<Vec<ForwardPortEntry>> {
-        // Reverse once so popping from the back still closes candidates in
-        // their original order while the not-yet-tried remainder stays owned.
-        candidates.reverse();
-        let mut closed = Vec::with_capacity(candidates.len());
-        while let Some(candidate) = candidates.pop() {
-            let PortForwardCloseCandidate {
-                forward_id,
-                mut entry,
-                lifecycle,
-            } = candidate;
-            if let Err(err) = close_lifecycle(&lifecycle).await {
-                let error = format!("closing port forward `{}`: {err:#}", forward_id);
-                mark_entry_failed(&mut entry, error.clone());
-                let mut restore_candidates = vec![PortForwardCloseCandidate {
-                    forward_id,
-                    entry,
-                    lifecycle,
-                }];
-                restore_candidates.extend(candidates.drain(..).rev());
-                self.restore_close_candidates(restore_candidates).await;
-                return Err(anyhow::anyhow!(error));
+        let mut pending = stream::iter(candidates.into_iter().enumerate().map(
+            |(index, candidate)| async move {
+                let result = tokio::time::timeout(
+                    FORWARD_TASK_STOP_TIMEOUT,
+                    wait_lifecycle(&candidate.lifecycle),
+                )
+                .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) => Err(DomainError::new(
+                        RpcErrorCode::RequestTimeout,
+                        format!(
+                            "forward cleanup is still pending after {FORWARD_TASK_STOP_TIMEOUT:?}"
+                        ),
+                    )
+                    .into()),
+                };
+                (index, candidate, result)
+            },
+        ))
+        .buffer_unordered(16);
+        let mut closed = Vec::new();
+        let mut first_error = None;
+        while let Some((index, candidate, result)) = pending.next().await {
+            match result {
+                Ok(()) => closed.push((index, closed_entry(candidate.entry))),
+                Err(error) => {
+                    let message =
+                        format!("closing port forward `{}`: {error:#}", candidate.forward_id);
+                    self.mutate_entry(candidate.forward_id.as_str(), |entry| {
+                        entry.last_error = Some(message.clone())
+                    });
+                    if first_error.is_none() {
+                        first_error =
+                            Some(error.context(format!(
+                                "closing port forward `{}`",
+                                candidate.forward_id
+                            )));
+                    }
+                }
             }
-            closed.push(closed_entry(entry));
         }
-        Ok(closed)
-    }
-
-    async fn restore_close_candidates(&self, candidates: Vec<PortForwardCloseCandidate>) {
-        if candidates.is_empty() {
-            return;
+        if let Some(error) = first_error {
+            return Err(error);
         }
-        let mut state = self.state_write();
-        for candidate in candidates {
-            state.insert_forward(candidate.entry, candidate.lifecycle);
-        }
+        closed.sort_by_key(|(index, _)| *index);
+        Ok(closed.into_iter().map(|(_, entry)| entry).collect())
     }
 
     pub async fn mark_failed(&self, forward_id: &str, error: String) {
         self.mutate_entry(forward_id, |entry| {
+            if entry.phase == ForwardPortPhase::Closing {
+                entry.last_error = Some(error);
+                return;
+            }
             mark_entry_failed(entry, error);
         });
     }
@@ -424,7 +508,7 @@ impl PortForwardStore {
         });
     }
 
-    pub(super) async fn release_active_tcp_stream(&self, forward_id: &str) {
+    pub(super) fn release_active_tcp_stream(&self, forward_id: &str) {
         self.mutate_entry(forward_id, |entry| {
             release_active_tcp_streams(entry, 1);
         });
@@ -435,16 +519,16 @@ impl PortForwardStore {
         forward_id: &str,
         max_active_tcp_streams: u64,
     ) -> bool {
-        let mut saw_entry = false;
         let mut reserved = false;
         self.mutate_entry(forward_id, |entry| {
-            saw_entry = true;
-            if entry.active_tcp_streams < max_active_tcp_streams {
+            if entry.phase != ForwardPortPhase::Closing
+                && entry.active_tcp_streams < max_active_tcp_streams
+            {
                 entry.active_tcp_streams += 1;
                 reserved = true;
             }
         });
-        !saw_entry || reserved
+        reserved
     }
 
     pub async fn mark_reconnecting(
@@ -466,7 +550,7 @@ impl PortForwardStore {
 
     pub async fn mark_ready(&self, forward_id: &str, role: ForwardPortSideRole) {
         self.mutate_entry(forward_id, |entry| {
-            if entry.status != ForwardPortStatus::Open {
+            if entry.status != ForwardPortStatus::Open || entry.phase == ForwardPortPhase::Closing {
                 return;
             }
             let side = match role {
@@ -477,12 +561,6 @@ impl PortForwardStore {
             side.last_error = None;
             entry.phase = derive_phase(entry);
         });
-    }
-
-    pub async fn drain(&self) -> Vec<PortForwardRecord> {
-        let mut state = self.state_write();
-        state.accounting.reconnecting_count = 0;
-        state.drain_records()
     }
 
     fn state_read(&self) -> RwLockReadGuard<'_, PortForwardStoreState> {
@@ -507,7 +585,7 @@ impl PortForwardStore {
 #[derive(Default)]
 struct PortForwardStoreState {
     public_entries: HashMap<ForwardId, ForwardPortEntry>,
-    lifecycle_entries: HashMap<ForwardId, PortForwardLifecycle>,
+    lifecycle_entries: HashMap<ForwardId, Arc<PortForwardLifecycle>>,
     accounting: ForwardLimitAccounting,
 }
 
@@ -549,12 +627,13 @@ impl PortForwardStoreState {
                 .count()
     }
 
+    #[cfg(test)]
     fn insert_record(&mut self, record: PortForwardRecord) {
         let (entry, lifecycle) = record.into_parts();
         self.insert_forward(entry, lifecycle);
     }
 
-    fn insert_forward(&mut self, entry: ForwardPortEntry, lifecycle: PortForwardLifecycle) {
+    fn insert_forward(&mut self, entry: ForwardPortEntry, lifecycle: Arc<PortForwardLifecycle>) {
         let forward_id = entry.forward_id.clone();
         let is_reconnecting = is_reconnecting_entry(&entry);
         if let Some(old) = self.public_entries.insert(forward_id.clone(), entry) {
@@ -568,55 +647,6 @@ impl PortForwardStoreState {
             self.accounting.reconnecting_count += 1;
         }
     }
-
-    fn take_forward(&mut self, forward_id: ForwardId) -> anyhow::Result<PortForwardCloseCandidate> {
-        let entry = self
-            .public_entries
-            .remove(forward_id.as_str())
-            .ok_or_else(|| anyhow::anyhow!("unknown forward_id `{forward_id}`"))?;
-        let Some(lifecycle) = self.lifecycle_entries.remove(forward_id.as_str()) else {
-            self.public_entries.insert(forward_id.clone(), entry);
-            return Err(anyhow::anyhow!(
-                "missing lifecycle for forward_id `{forward_id}`"
-            ));
-        };
-        if is_reconnecting_entry(&entry) {
-            self.accounting.reconnecting_count =
-                self.accounting.reconnecting_count.saturating_sub(1);
-        }
-        Ok(PortForwardCloseCandidate {
-            forward_id,
-            entry,
-            lifecycle,
-        })
-    }
-
-    fn drain_records(&mut self) -> Vec<PortForwardRecord> {
-        let mut lifecycles = std::mem::take(&mut self.lifecycle_entries);
-        let records = self
-            .public_entries
-            .drain()
-            .filter_map(
-                |(forward_id, entry)| match lifecycles.remove(forward_id.as_str()) {
-                    Some(lifecycle) => Some(PortForwardRecord::from_parts(entry, lifecycle)),
-                    None => {
-                        tracing::warn!(
-                            forward_id = %forward_id,
-                            "missing lifecycle while draining port-forward store"
-                        );
-                        None
-                    }
-                },
-            )
-            .collect::<Vec<_>>();
-        for forward_id in lifecycles.keys() {
-            tracing::warn!(
-                forward_id = %forward_id,
-                "missing public state while draining port-forward store"
-            );
-        }
-        records
-    }
 }
 
 fn ensure_reconnect_capacity(
@@ -627,7 +657,7 @@ fn ensure_reconnect_capacity(
     let Some(entry) = state.public_entries.get(forward_id) else {
         return Ok(());
     };
-    if entry.status != ForwardPortStatus::Open {
+    if entry.status != ForwardPortStatus::Open || entry.phase == ForwardPortPhase::Closing {
         return Ok(());
     }
 
@@ -665,7 +695,12 @@ fn release_active_tcp_streams(entry: &mut ForwardPortEntry, count: u64) {
 }
 
 fn is_reconnecting_entry(entry: &ForwardPortEntry) -> bool {
-    entry.status == ForwardPortStatus::Open && derive_phase(entry) == ForwardPortPhase::Reconnecting
+    entry.status == ForwardPortStatus::Open
+        && !matches!(
+            entry.phase,
+            ForwardPortPhase::Opening | ForwardPortPhase::Closing
+        )
+        && derive_phase(entry) == ForwardPortPhase::Reconnecting
 }
 
 fn adjust_reconnecting_count(count: &mut usize, before: bool, after: bool) {
@@ -682,7 +717,7 @@ fn with_phase_adjustment(
     mutate: impl FnOnce(&mut ForwardPortEntry),
 ) {
     if let Some(entry) = state.public_entries.get_mut(forward_id) {
-        if entry.status != ForwardPortStatus::Open {
+        if entry.status != ForwardPortStatus::Open || entry.phase == ForwardPortPhase::Closing {
             return;
         }
         let before = is_reconnecting_entry(entry);
@@ -716,7 +751,7 @@ impl PortForwardFilter {
 
 pub struct PortForwardRecord {
     entry: ForwardPortEntry,
-    lifecycle: PortForwardLifecycle,
+    lifecycle: Arc<PortForwardLifecycle>,
 }
 
 impl PortForwardRecord {
@@ -728,7 +763,11 @@ impl PortForwardRecord {
     ) -> Self {
         Self {
             entry,
-            lifecycle: PortForwardLifecycle::new(cancel, listen_owner, connect_owner),
+            lifecycle: Arc::new(PortForwardLifecycle::new(
+                cancel,
+                listen_owner,
+                connect_owner,
+            )),
         }
     }
 
@@ -736,69 +775,41 @@ impl PortForwardRecord {
         &self.entry
     }
 
-    pub(super) async fn set_task(&self, task: JoinHandle<()>) {
-        self.lifecycle.set_task(task).await;
+    pub(super) fn spawn_task<F>(&self, store: PortForwardStore, future: F)
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let lifecycle = self.lifecycle.clone();
+        lifecycle.completion.send_replace(None);
+        let forward_id = self.entry.forward_id.clone();
+        let task = tokio::spawn(async move {
+            let result = future.await.map_err(|error| format!("{error:#}"));
+            store.owner_finished(&forward_id, &lifecycle, result);
+        });
+        *self
+            .lifecycle
+            .task
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(task);
     }
 
     #[cfg(test)]
-    async fn take_task_for_test(&self) -> Option<JoinHandle<()>> {
-        self.lifecycle.take_task().await
-    }
-
-    fn from_parts(entry: ForwardPortEntry, lifecycle: PortForwardLifecycle) -> Self {
-        Self { entry, lifecycle }
-    }
-
-    fn into_parts(self) -> (ForwardPortEntry, PortForwardLifecycle) {
+    fn into_parts(self) -> (ForwardPortEntry, Arc<PortForwardLifecycle>) {
         (self.entry, self.lifecycle)
-    }
-}
-
-pub struct PortForwardCommitError {
-    record: PortForwardRecord,
-    error: anyhow::Error,
-}
-
-impl PortForwardCommitError {
-    fn new(record: PortForwardRecord, error: anyhow::Error) -> Self {
-        Self { record, error }
-    }
-
-    pub(super) fn into_record(self) -> PortForwardRecord {
-        self.record
-    }
-}
-
-impl fmt::Debug for PortForwardCommitError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PortForwardCommitError")
-            .field("error", &self.error)
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Display for PortForwardCommitError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.error, formatter)
-    }
-}
-
-impl std::error::Error for PortForwardCommitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.error.source()
     }
 }
 
 struct PortForwardCloseCandidate {
     forward_id: ForwardId,
     entry: ForwardPortEntry,
-    lifecycle: PortForwardLifecycle,
+    lifecycle: Arc<PortForwardLifecycle>,
 }
 
 struct PortForwardLifecycle {
     cancel: CancellationToken,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    completion: watch::Sender<Option<Result<(), String>>>,
+    committed: Notify,
     listen_owner: SideOwner,
     connect_owner: SideOwner,
 }
@@ -807,18 +818,12 @@ impl PortForwardLifecycle {
     fn new(cancel: CancellationToken, listen_owner: SideOwner, connect_owner: SideOwner) -> Self {
         Self {
             cancel,
-            task: Mutex::new(None),
+            task: std::sync::Mutex::new(None),
+            completion: watch::channel(Some(Ok(()))).0,
+            committed: Notify::new(),
             listen_owner,
             connect_owner,
         }
-    }
-
-    async fn set_task(&self, task: JoinHandle<()>) {
-        *self.task.lock().await = Some(task);
-    }
-
-    async fn take_task(&self) -> Option<JoinHandle<()>> {
-        self.task.lock().await.take()
     }
 
     fn owned_by_target_instance(&self, target: &str, daemon_instance_id: &str) -> bool {
@@ -841,25 +846,69 @@ fn side_owned_by_target_instance(
     )
 }
 
-pub async fn close_record(record: PortForwardRecord) -> ForwardPortEntry {
-    let PortForwardRecord { entry, lifecycle } = record;
-    let result = close_lifecycle(&lifecycle).await;
-    if let Err(err) = result {
-        tracing::warn!(
-            forward_id = %entry.forward_id,
-            error = %err,
-            "failed to close port forward cleanly"
-        );
+fn begin_close_locked(
+    state: &mut PortForwardStoreState,
+    forward_ids: &[ForwardId],
+) -> anyhow::Result<Vec<PortForwardCloseCandidate>> {
+    let mut seen = HashSet::with_capacity(forward_ids.len());
+    let mut candidates = Vec::with_capacity(forward_ids.len());
+    for id in forward_ids {
+        let entry = state
+            .public_entries
+            .get(id.as_str())
+            .ok_or_else(|| anyhow::anyhow!("unknown forward_id `{id}`"))?;
+        let lifecycle = state
+            .lifecycle_entries
+            .get(id.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing lifecycle for forward_id `{id}`"))?;
+        if seen.insert(id.clone()) {
+            candidates.push(PortForwardCloseCandidate {
+                forward_id: id.clone(),
+                entry: entry.clone(),
+                lifecycle: lifecycle.clone(),
+            });
+        }
     }
-    closed_entry(entry)
+    // Accept and cancel the entire batch before any caller can suspend.
+    for candidate in &candidates {
+        with_closing_entry(state, candidate.forward_id.as_str());
+        candidate.lifecycle.cancel.cancel();
+        if candidate
+            .lifecycle
+            .completion
+            .borrow()
+            .as_ref()
+            .is_some_and(Result::is_ok)
+        {
+            state.public_entries.remove(&candidate.forward_id);
+            state.lifecycle_entries.remove(&candidate.forward_id);
+        }
+    }
+    Ok(candidates)
 }
 
-async fn close_lifecycle(lifecycle: &PortForwardLifecycle) -> anyhow::Result<()> {
-    lifecycle.cancel.cancel();
-    if let Some(task) = lifecycle.take_task().await {
-        wait_for_forward_task_stop(task).await?;
+async fn wait_lifecycle(lifecycle: &PortForwardLifecycle) -> anyhow::Result<()> {
+    let mut completion = lifecycle.completion.subscribe();
+    loop {
+        if let Some(result) = completion.borrow_and_update().clone() {
+            return result.map_err(anyhow::Error::msg);
+        }
+        completion
+            .changed()
+            .await
+            .map_err(|_| anyhow::anyhow!("forward owner ended without completion"))?;
     }
-    Ok(())
+}
+
+fn with_closing_entry(state: &mut PortForwardStoreState, forward_id: &str) {
+    if let Some(entry) = state.public_entries.get_mut(forward_id) {
+        let was_reconnecting = is_reconnecting_entry(entry);
+        entry.phase = ForwardPortPhase::Closing;
+        if was_reconnecting {
+            state.accounting.reconnecting_count =
+                state.accounting.reconnecting_count.saturating_sub(1);
+        }
+    }
 }
 
 fn closed_entry(mut entry: ForwardPortEntry) -> ForwardPortEntry {
@@ -898,8 +947,18 @@ fn derive_phase(entry: &ForwardPortEntry) -> ForwardPortPhase {
 }
 
 pub async fn close_all(store: &PortForwardStore) {
-    for record in store.drain().await {
-        let _ = close_record(record).await;
+    let candidates = {
+        let mut state = store.state_write();
+        let ids = state.public_entries.keys().cloned().collect::<Vec<_>>();
+        begin_close_locked(&mut state, &ids)
+    };
+    match candidates {
+        Ok(candidates) => {
+            if let Err(error) = store.wait_closed(candidates).await {
+                tracing::warn!(%error, "port forward shutdown is still pending");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "failed to begin port forward shutdown"),
     }
 }
 
@@ -1053,7 +1112,7 @@ mod tests {
         let reserved = store.list(&filter_one("fwd_streams")).await.remove(0);
         assert_eq!(reserved.active_tcp_streams, 1);
 
-        store.release_active_tcp_stream("fwd_streams").await;
+        store.release_active_tcp_stream("fwd_streams");
         let released = store.list(&filter_one("fwd_streams")).await.remove(0);
         assert_eq!(released.active_tcp_streams, 0);
     }
@@ -1095,21 +1154,6 @@ mod tests {
         let listed = store.list(&filter_one("fwd_incomplete")).await;
         assert_eq!(listed.len(), 1);
         assert_eq!(store.counts_for_test().await, (1, 0, 0, 0));
-    }
-
-    #[tokio::test]
-    async fn forward_task_handle_is_consumed_once() {
-        let record = test_record("fwd_task");
-        let task = tokio::spawn(async {});
-        record.set_task(task).await;
-
-        let first = record.take_task_for_test().await;
-        assert!(first.is_some());
-        if let Some(task) = first {
-            task.await.unwrap();
-        }
-
-        assert!(record.take_task_for_test().await.is_none());
     }
 
     #[tokio::test]
@@ -1243,11 +1287,10 @@ mod tests {
         let ready = test_record("fwd_ready");
         let (release_tx, release_rx) = oneshot::channel();
 
-        blocked
-            .set_task(tokio::spawn(async move {
-                let _ = release_rx.await;
-            }))
-            .await;
+        blocked.spawn_task(store.clone(), async move {
+            let _ = release_rx.await;
+            Ok(())
+        });
         store.insert(blocked).await;
         store.insert(ready).await;
 
@@ -1269,6 +1312,165 @@ mod tests {
 
         release_tx.send(()).unwrap();
         assert!(blocked_close.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_close_keeps_ownership_until_every_listener_stops() {
+        let store = PortForwardStore::default();
+        let first = test_record("fwd_cancel_first");
+        let second = test_record("fwd_cancel_second");
+        let first_cancel = first.lifecycle.cancel.clone();
+        let second_cancel = second.lifecycle.cancel.clone();
+        let first_lifecycle = first.lifecycle.clone();
+        let second_lifecycle = second.lifecycle.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = oneshot::channel();
+        first.spawn_task(store.clone(), {
+            let cancel = first_cancel.clone();
+            async move {
+                cancel.cancelled().await;
+                let _ = release_rx.await;
+                Ok(())
+            }
+        });
+        second.spawn_task(store.clone(), {
+            let cancel = second_cancel.clone();
+            async move {
+                cancel.cancelled().await;
+                drop(listener);
+                Ok(())
+            }
+        });
+        store.insert(first).await;
+        store.insert(second).await;
+        let closing = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .close(&[
+                        ForwardId::new("fwd_cancel_first"),
+                        ForwardId::new("fwd_cancel_second"),
+                    ])
+                    .await
+            }
+        });
+        first_cancel.cancelled().await;
+        // The whole batch is cancelled before close waits for the first owner.
+        assert!(second_cancel.is_cancelled());
+        let first_entry = store.list(&filter_one("fwd_cancel_first")).await.remove(0);
+        assert_eq!(first_entry.phase, ForwardPortPhase::Closing);
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), wait_lifecycle(&second_lifecycle))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(!store.exists("fwd_cancel_second").await);
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait_lifecycle(&first_lifecycle))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.list(&filter_all()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn abandoned_open_keeps_quota_until_late_owner_cleanup_finishes() {
+        let store = PortForwardStore::default();
+        let limits = test_limits(1, 1);
+        let reservation = store
+            .reserve_open_batch("local", DEFAULT_TEST_TARGET, 1, limits)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let id = reservation.forward_id().clone();
+        let record = store
+            .stage_open(reservation, test_record(id.as_str()))
+            .unwrap();
+        let interest =
+            super::super::supervisor::OpenedForward::new(record.entry.clone(), store.clone());
+        let completion = record.lifecycle.clone();
+        let cancel = record.lifecycle.cancel.clone();
+        let (release_tx, release_rx) = oneshot::channel();
+        record.spawn_task(store.clone(), async move {
+            // Model an uncancellable in-flight registration completing late.
+            let _ = release_rx.await;
+            assert!(cancel.is_cancelled());
+            Ok(())
+        });
+        assert!(store.list(&filter_all()).await.is_empty());
+        drop(interest);
+        assert_eq!(
+            store.list(&filter_one(id.as_str())).await[0].phase,
+            ForwardPortPhase::Closing
+        );
+        assert!(
+            store
+                .reserve_open_batch("local", DEFAULT_TEST_TARGET, 1, limits)
+                .await
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        wait_lifecycle(&completion).await.unwrap();
+        assert!(!store.exists(id.as_str()).await);
+        assert!(
+            store
+                .reserve_open_batch("local", DEFAULT_TEST_TARGET, 1, limits)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_commit_is_explicit_and_cannot_publish_a_cancelled_member() {
+        let store = PortForwardStore::default();
+        let mut reservations = store
+            .reserve_open_batch("local", DEFAULT_TEST_TARGET, 2, test_limits(2, 2))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut completions = Vec::new();
+        for reservation in reservations.drain(..) {
+            let id = reservation.forward_id().clone();
+            let record = store
+                .stage_open(reservation, test_record(id.as_str()))
+                .unwrap();
+            completions.push(record.lifecycle.clone());
+            let owner_store = store.clone();
+            let owner_id = id.clone();
+            let cancel = record.lifecycle.cancel.clone();
+            record.spawn_task(store.clone(), async move {
+                assert!(!owner_store.wait_committed(owner_id.as_str(), &cancel).await);
+                Ok(())
+            });
+            store
+                .prepared(id.as_str(), "127.0.0.1:10000".to_string())
+                .unwrap();
+            ids.push(id);
+        }
+        assert!(store.list(&filter_all()).await.is_empty());
+        // A prepared item has no deadline waiting for a later item's commit.
+        tokio::task::yield_now().await;
+        assert!(completions[0].completion.borrow().is_none());
+        store.abandon_open(ids[1].as_str());
+        assert!(store.commit_open_batch(&ids).is_err());
+        assert_eq!(
+            store
+                .state_read()
+                .public_entries
+                .get(&ids[0])
+                .unwrap()
+                .phase,
+            ForwardPortPhase::Opening
+        );
+        store.abandon_open(ids[0].as_str());
+        for completion in completions {
+            wait_lifecycle(&completion).await.unwrap();
+        }
+        assert!(store.list(&filter_all()).await.is_empty());
     }
 
     #[tokio::test]

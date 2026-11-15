@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{
@@ -116,43 +117,42 @@ async fn open_forwards(
             Ok(forward) => opened.push(forward),
             Err(err) => {
                 drop(reservations);
-                for forward in opened {
-                    let _ = forward.close_unregistered().await;
+                for forward in &opened {
+                    forward.cancel();
                 }
+                futures_util::stream::iter(opened)
+                    .for_each_concurrent(16, |forward| async move {
+                        let _ = forward.close_unregistered().await;
+                    })
+                    .await;
                 return Err(err);
             }
         }
     }
 
-    let mut result_entries = Vec::with_capacity(opened.len());
-    let mut registered_ids = Vec::with_capacity(opened.len());
-    let mut opened = opened.into_iter();
-    while let Some(forward) = opened.next() {
-        result_entries.push(forward.entry().clone());
-        let forward_id = forward.entry().forward_id.clone();
-        if let Err(err) = forward
-            .register_and_start(state.port_forwards.clone())
-            .await
-        {
-            for remaining in opened {
-                let _ = remaining.close_unregistered().await;
-            }
-            if !registered_ids.is_empty() {
-                let _ = state.port_forwards.close(&registered_ids).await;
-            }
-            return Err(err);
-        }
-        registered_ids.push(forward_id);
+    let result_entries = opened
+        .iter()
+        .map(|forward| forward.entry().clone())
+        .collect::<Vec<_>>();
+    let ids = result_entries
+        .iter()
+        .map(|entry| entry.forward_id.clone())
+        .collect::<Vec<_>>();
+    // Build the fallible response before making the batch externally visible.
+    let output = finish_forward_ports(ForwardPortsAction::Open, result_entries)?;
+    state.port_forwards.commit_open_batch(&ids)?;
+    for forward in &mut opened {
+        forward.accept();
     }
 
     tracing::info!(
         tool = "forward_ports",
         action = "open",
-        opened_forwards = result_entries.len(),
+        opened_forwards = ids.len(),
         "port forwards opened"
     );
 
-    finish_forward_ports(ForwardPortsAction::Open, result_entries)
+    Ok(output)
 }
 
 async fn list_forwards(

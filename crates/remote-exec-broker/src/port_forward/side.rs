@@ -49,6 +49,44 @@ impl SideHandle {
         }
     }
 
+    pub(super) async fn instance_changed(&self) -> bool {
+        match self {
+            Self::Target {
+                handle,
+                daemon_instance_id,
+                ..
+            } => handle
+                .cached_daemon_info()
+                .await
+                .is_some_and(|info| info.daemon_instance_id != *daemon_instance_id),
+        }
+    }
+
+    pub(super) async fn cleanup_link(
+        &self,
+    ) -> Result<Option<Arc<crate::daemon_link::DaemonLink>>, ()> {
+        match self {
+            Self::Target {
+                handle,
+                daemon_instance_id,
+                ..
+            } => {
+                let link = handle.daemon_link();
+                let current_instance = match &link {
+                    Some(link) => link.cached_info().map(|info| info.daemon_instance_id),
+                    None => handle
+                        .cached_daemon_info()
+                        .await
+                        .map(|info| info.daemon_instance_id),
+                };
+                if current_instance.is_some_and(|current| current != *daemon_instance_id) {
+                    return Err(());
+                }
+                Ok(link)
+            }
+        }
+    }
+
     pub(super) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         match self {
             Self::Target { handle, .. } => handle.daemon_link(),
