@@ -123,7 +123,7 @@ async fn insert_local_target(
         return Ok(());
     }
 
-    let (client, exec_capable) = match &config.local {
+    let (client, local_enabled) = match &config.local {
         Some(config::LocalConfig::Embedded(local_config)) => (
             LocalDaemonClient::new(
                 local_daemon_id,
@@ -150,11 +150,12 @@ async fn insert_local_target(
     };
 
     let mut info = client.target_info().await?;
-    if !exec_capable {
+    if !local_enabled {
         info.capabilities.supports_exec = false;
         info.capabilities.supports_apply_patch = false;
         info.capabilities.supports_pty = false;
         info.supports_image_read = false;
+        info.capabilities.supports_file_tools = false;
     }
     log_local_target_enabled(&info);
     targets.insert(

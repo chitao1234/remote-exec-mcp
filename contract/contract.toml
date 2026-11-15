@@ -114,6 +114,11 @@ kind = "unavailable"
 retryable = true
 
 [[error]]
+variant = "ForwardUnsupported"
+wire = "forward_unsupported"
+kind = "unsupported"
+
+[[error]]
 variant = "ForwardLimitExceeded"
 wire = "forward_limit_exceeded"
 kind = "resource_exhausted"
@@ -212,6 +217,11 @@ kind = "unsupported"
 [[error]]
 variant = "PatchDisabled"
 wire = "patch_disabled"
+kind = "unsupported"
+
+[[error]]
+variant = "FileToolsDisabled"
+wire = "file_tools_disabled"
 kind = "unsupported"
 
 [[error]]

@@ -247,23 +247,78 @@ async fn hidden_file_tools_route_local_relay_to_backing_remote() {
 
 #[tokio::test]
 async fn remote_file_tools_reject_targets_without_file_capability() {
-    let fixture = support::spawners::spawn_broker_with_stub_daemon_without_file_tool_support(
+    for target in [DEFAULT_TEST_TARGET, "local"] {
+        let extra = format!(
+            "{}\n{}",
+            if target == "local" {
+                "local = \"builder-a\""
+            } else {
+                ""
+            },
+            hidden_file_tools_config()
+        );
+        let fixture =
+            support::spawners::spawn_broker_with_stub_daemon_without_file_tool_support(&extra)
+                .await;
+        for (tool, arguments) in file_calls(target, "sample.txt") {
+            let result = fixture.raw_call_tool(tool, arguments).await;
+            assert!(result.is_error, "{}", result.text_output);
+            assert_eq!(result.structured_content["error"]["kind"], "unsupported");
+            assert_eq!(
+                result.structured_content["error"]["code"],
+                "file_tools_disabled"
+            );
+            assert_eq!(result.structured_content["error"]["target"], target);
+        }
+        assert!(fixture.last_file_read_request().await.is_none());
+        assert!(fixture.last_file_write_request().await.is_none());
+        assert!(fixture.last_file_edit_request().await.is_none());
+    }
+}
+
+fn file_calls(target: &str, path: &str) -> [(&'static str, serde_json::Value); 3] {
+    [
+        (
+            "read",
+            serde_json::json!({"target": target, "file_path": path}),
+        ),
+        (
+            "write",
+            serde_json::json!({"target": target, "file_path": path, "content": "changed"}),
+        ),
+        (
+            "edit",
+            serde_json::json!({"target": target, "file_path": path, "old_string": "original", "new_string": "changed"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn exposing_file_tools_does_not_enable_an_unconfigured_local_endpoint() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_config(
         hidden_file_tools_config(),
     )
     .await;
-
-    let err = fixture
-        .call_tool_error(
+    let path = fixture._tempdir.path().join("protected.txt");
+    std::fs::write(&path, "original").unwrap();
+    for (tool, arguments) in file_calls("local", &path.display().to_string()) {
+        let result = fixture.raw_call_tool(tool, arguments).await;
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(result.structured_content["error"]["kind"], "unsupported");
+        assert_eq!(
+            result.structured_content["error"]["code"],
+            "file_tools_disabled"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    // The global tool switch still enables file tools on capable remote targets.
+    fixture
+        .call_tool(
             "read",
-            serde_json::json!({
-                "target": DEFAULT_TEST_TARGET,
-                "file_path": "sample.txt"
-            }),
+            serde_json::json!({"target": DEFAULT_TEST_TARGET, "file_path": "sample.txt"}),
         )
         .await;
-
-    assert!(err.contains("does not support file tools"));
-    assert!(fixture.last_file_read_request().await.is_none());
+    assert!(fixture.last_file_read_request().await.is_some());
 }
 
 #[tokio::test]

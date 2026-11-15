@@ -78,12 +78,14 @@ pub struct ListTargetDaemonInfo {
     pub supports_pty: bool,
     pub supports_port_forward: bool,
     pub supports_file_tools: bool,
+    pub supports_image_read: bool,
 }
 
 impl ListTargetDaemonInfo {
     pub fn from_identity_and_capabilities(
         identity: DaemonIdentity,
         capabilities: &TargetCapabilities,
+        supports_image_read: bool,
     ) -> Self {
         Self {
             identity,
@@ -92,6 +94,7 @@ impl ListTargetDaemonInfo {
             supports_pty: capabilities.supports_pty,
             supports_port_forward: capabilities.supports_compatible_port_forward(),
             supports_file_tools: capabilities.supports_file_tools,
+            supports_image_read,
         }
     }
 }

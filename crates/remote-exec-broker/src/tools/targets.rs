@@ -39,7 +39,11 @@ pub async fn list_targets(
 }
 
 fn public_daemon_info(info: CachedDaemonInfo) -> ListTargetDaemonInfo {
-    ListTargetDaemonInfo::from_identity_and_capabilities(info.identity, &info.capabilities)
+    ListTargetDaemonInfo::from_identity_and_capabilities(
+        info.identity,
+        &info.capabilities,
+        info.supports_image_read,
+    )
 }
 
 fn public_health_status(status: Option<CachedTargetHealthStatus>) -> TargetHealthStatus {
@@ -71,7 +75,7 @@ fn format_targets_text(targets: &[ListTargetEntry]) -> String {
                             "maybe unhealthy"
                         };
                     format!(
-                        "- {}: {status_label}, {}/{}, host={}, version={}, exec={}, apply_patch={}, pty={}, forward_ports={}",
+                        "- {}: {status_label}, {}/{}, host={}, version={}, exec={}, apply_patch={}, pty={}, forward_ports={}, file_tools={}, view_image={}",
                         target.name,
                         info.identity.platform.as_str(),
                         info.identity.arch.as_str(),
@@ -85,6 +89,8 @@ fn format_targets_text(targets: &[ListTargetEntry]) -> String {
                         } else {
                             "no"
                         },
+                        if info.supports_file_tools { "yes" } else { "no" },
+                        if info.supports_image_read { "yes" } else { "no" },
                     )
                 }
                 (TargetHealthStatus::MaybeUnhealthy, None) => {

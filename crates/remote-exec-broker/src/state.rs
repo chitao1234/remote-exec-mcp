@@ -898,7 +898,11 @@ impl BrokerState {
         let target = self.verified_target(name).await?;
         let info = target.cached_daemon_info_after_verification(name).await?;
         if !info.capabilities.supports_file_tools {
-            anyhow::bail!("target `{name}` does not support file tools");
+            return Err(Error::new(
+                RpcErrorCode::FileToolsDisabled,
+                format!("target `{name}` does not support file tools"),
+            )
+            .into());
         }
         Ok(target)
     }
@@ -974,10 +978,13 @@ impl BrokerState {
     ) -> anyhow::Result<port_forward::SideHandle> {
         let handle = self.verified_target(name).await?;
         let info = handle.cached_daemon_info_after_verification(name).await?;
-        anyhow::ensure!(
-            info.capabilities.supports_compatible_port_forward(),
-            "target `{name}` does not support port forwarding"
-        );
+        if !info.capabilities.supports_compatible_port_forward() {
+            return Err(Error::new(
+                RpcErrorCode::ForwardUnsupported,
+                format!("target `{name}` does not support port forwarding"),
+            )
+            .into());
+        }
         Ok(port_forward::SideHandle::target(
             name.to_string(),
             handle.clone(),

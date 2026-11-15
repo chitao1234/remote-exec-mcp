@@ -361,6 +361,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: true,
     },
     ErrorSpec {
+        variant: "ForwardUnsupported",
+        wire: "forward_unsupported",
+        kind: ErrorKind::Unsupported,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "ForwardLimitExceeded",
         wire: "forward_limit_exceeded",
         kind: ErrorKind::ResourceExhausted,
@@ -471,6 +477,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
     ErrorSpec {
         variant: "PatchDisabled",
         wire: "patch_disabled",
+        kind: ErrorKind::Unsupported,
+        retryable: false,
+    },
+    ErrorSpec {
+        variant: "FileToolsDisabled",
+        wire: "file_tools_disabled",
         kind: ErrorKind::Unsupported,
         retryable: false,
     },

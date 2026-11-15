@@ -73,6 +73,12 @@
       "wire": "forward_unavailable"
     },
     {
+      "kind": "unsupported",
+      "retryable": false,
+      "variant": "ForwardUnsupported",
+      "wire": "forward_unsupported"
+    },
+    {
       "kind": "resource_exhausted",
       "retryable": true,
       "variant": "ForwardLimitExceeded",
@@ -185,6 +191,12 @@
       "retryable": false,
       "variant": "PatchDisabled",
       "wire": "patch_disabled"
+    },
+    {
+      "kind": "unsupported",
+      "retryable": false,
+      "variant": "FileToolsDisabled",
+      "wire": "file_tools_disabled"
     },
     {
       "kind": "invalid_input",

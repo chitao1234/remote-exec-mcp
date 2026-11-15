@@ -184,6 +184,7 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 # When neither form is configured, exec/patch/image/file operations cannot use
 # `target: "local"`, while transfer and forwarding retain their broker-host
 # compatibility behavior.
+# Enabling `[tools.file]` exposes tools globally; it does not enable local access.
 #[local]
 #default_workdir = "/srv/local-work"
 

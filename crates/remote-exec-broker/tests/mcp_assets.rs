@@ -111,7 +111,8 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
                     "supports_apply_patch": true,
                     "supports_pty": true,
                     "supports_port_forward": false,
-                    "supports_file_tools": true
+                    "supports_file_tools": true,
+                    "supports_image_read": true
                 }
             },
             {
@@ -127,7 +128,9 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
     );
     assert!(targets.iter().any(|target| target["name"] == "local"
         && target["daemon_info"]["supports_exec"] == serde_json::json!(false)
-        && target["daemon_info"]["supports_apply_patch"] == serde_json::json!(false)));
+        && target["daemon_info"]["supports_apply_patch"] == serde_json::json!(false)
+        && target["daemon_info"]["supports_file_tools"] == serde_json::json!(false)
+        && target["daemon_info"]["supports_image_read"] == serde_json::json!(false)));
 }
 
 #[tokio::test]
@@ -189,6 +192,14 @@ async fn list_targets_includes_enabled_local_target() {
     assert_eq!(result.structured_content["targets"][0]["name"], "local");
     assert_eq!(result.structured_content["targets"][0]["healthy"], true);
     assert_eq!(
+        result.structured_content["targets"][0]["daemon_info"]["supports_image_read"],
+        true
+    );
+    assert_eq!(
+        result.structured_content["targets"][0]["daemon_info"]["supports_file_tools"],
+        true
+    );
+    assert_eq!(
         result.structured_content["targets"][0]["daemon_info"]["platform"],
         std::env::consts::OS
     );
@@ -232,6 +243,15 @@ async fn local_relay_routes_patch_and_image_to_backing_remote() {
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("local = \"builder-a\"")
             .await;
+
+    let listed = fixture
+        .call_tool("list_targets", serde_json::json!({}))
+        .await;
+    assert_eq!(listed.structured_content["targets"][0]["name"], "local");
+    assert_eq!(
+        listed.structured_content["targets"][0]["daemon_info"]["supports_image_read"],
+        true
+    );
 
     let patch = fixture
         .call_tool(

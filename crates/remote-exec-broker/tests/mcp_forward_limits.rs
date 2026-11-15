@@ -16,6 +16,66 @@ fn local_forward(echo: std::net::SocketAddr) -> ForwardPortsInput {
 }
 
 #[tokio::test]
+async fn missing_forward_capability_is_unsupported_on_remote_and_relay_local() {
+    for side in ["builder-a", "local"] {
+        let fixture =
+            support::spawners::spawn_broker_with_stub_daemon_and_extra_config(if side == "local" {
+                "local = \"builder-a\""
+            } else {
+                ""
+            })
+            .await;
+        let result = fixture.raw_call_tool("forward_ports", serde_json::json!({
+            "action": "open", "listen_side": side, "connect_side": side,
+            "forwards": [{ "listen_endpoint": "127.0.0.1:0", "connect_endpoint": "127.0.0.1:9", "protocol": "tcp" }],
+        })).await;
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(result.structured_content["error"]["kind"], "unsupported");
+        assert_eq!(
+            result.structured_content["error"]["code"],
+            "forward_unsupported"
+        );
+        let listed = fixture
+            .call_tool("forward_ports", serde_json::json!({ "action": "list" }))
+            .await;
+        assert_eq!(listed.structured_content["forwards"], serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
+async fn unconfigured_local_still_forwards_ports() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let echo = support::spawn_tcp_echo().await;
+    let opened = fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+    let forward = &opened.structured_content["forwards"][0];
+    let mut stream = tokio::net::TcpStream::connect(forward["listen_endpoint"].as_str().unwrap())
+        .await
+        .unwrap();
+    stream.write_all(b"local").await.unwrap();
+    let mut received = [0; 5];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&received, b"local");
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({ "action": "close", "forward_ids": [forward["forward_id"]] }),
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn broker_open_limit_returns_resource_exhausted_details() {
     let fixture = support::spawners::spawn_broker_local_only_with_port_forward_limit(1).await;
     let echo = support::spawn_tcp_echo().await;
