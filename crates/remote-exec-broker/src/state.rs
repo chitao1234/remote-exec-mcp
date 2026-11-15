@@ -567,15 +567,17 @@ impl BrokerState {
         // Prepare the sink before creating a process. A local disk/path failure
         // cannot leave a daemon session with no mapping or transcript owner.
         let transcript = self.view_transcript_for(&record).await?;
-        let view = transcripts
-            .open_view(
+        let view = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            result = transcripts.open_view(
                 &record.session_id,
                 &target_name,
                 &request.cmd,
                 transcript,
                 Some(0),
-            )
-            .await?;
+            ) => result?,
+        };
         let unpublished_view = view.clone();
         let result = async {
         anyhow::ensure!(

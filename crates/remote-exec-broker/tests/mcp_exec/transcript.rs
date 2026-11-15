@@ -1,0 +1,147 @@
+use std::time::Duration;
+
+use remote_exec_proto::generated::contract::MessageKind;
+
+use super::support;
+
+async fn fixture(request_ms: u64) -> support::fixture::BrokerFixture {
+    support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
+        &format!("[targets.builder-a.timeouts]\nrequest_ms = {request_ms}"),
+        Some("local = \"builder-a\"\nmax_exec_sessions = 1"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn transcript_open_timeout_keeps_the_endpoint_usable_without_starting_a_process() {
+    let fixture = fixture(100).await;
+    fixture.block_transcript(Some(MessageKind::TranscriptOpen));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.raw_call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "must not start"}),
+        ),
+    )
+    .await
+    .expect("a healthy connection must not keep transcript setup waiting forever");
+    assert!(failed.is_error, "{}", failed.text_output);
+    assert_eq!(
+        failed.structured_content["error"]["code"],
+        "request_timeout"
+    );
+    assert_eq!(fixture.exec_start_calls().await, 0);
+    assert_eq!(fixture.transcript_open_count(), 1);
+
+    // A business timeout must not mark the whole endpoint unhealthy.
+    let targets = fixture
+        .call_tool("list_targets", serde_json::json!({}))
+        .await;
+    assert_eq!(targets.structured_content["targets"][0]["healthy"], true);
+    fixture.block_transcript(None);
+    let recovered = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "next", "yield_time_ms": 300}),
+        )
+        .await;
+    assert_eq!(recovered.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 1);
+    assert!(fixture.transcript_open_count() >= 2);
+    fixture.finish_exec_session();
+}
+
+#[tokio::test]
+async fn cancelling_transcript_setup_releases_admission_before_the_request_deadline() {
+    let fixture = fixture(5000).await;
+    fixture.block_transcript(Some(MessageKind::TranscriptOpen));
+    for expected in 1..=2 {
+        let request = fixture
+            .cancellable_tool_call(
+                "exec_command",
+                serde_json::json!({"target": "local", "cmd": "cancel during sink setup"}),
+            )
+            .await;
+        let ready = support::test_helpers::poll_until_ready(
+            100,
+            Duration::from_millis(10),
+            || async { fixture.transcript_open_count() >= expected },
+            || false,
+        )
+        .await;
+        assert_eq!(ready, support::test_helpers::ReadinessWaitOutcome::Ready);
+        request
+            .cancel(Some("stop sink setup".to_string()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(fixture.exec_start_calls().await, 0);
+    fixture.block_transcript(None);
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "next", "yield_time_ms": 300}),
+        ),
+    )
+    .await
+    .expect("cancelled setup must release the only admission slot promptly");
+    assert_eq!(recovered.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.finish_exec_session();
+}
+
+#[tokio::test]
+async fn transcript_append_timeout_reattaches_without_duplicate_output() {
+    let fixture = fixture(100).await;
+    fixture.block_transcript(Some(MessageKind::TranscriptAppendHeader));
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "stub", "yield_time_ms": 300}),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"].as_str().unwrap();
+    let path = started.structured_content["output_path"].as_str().unwrap();
+    let retried = support::test_helpers::poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async { fixture.transcript_open_count() >= 2 && fixture.transcript_append_count() >= 2 },
+        || false,
+    )
+    .await;
+    assert_eq!(retried, support::test_helpers::ReadinessWaitOutcome::Ready);
+    fixture.block_transcript(None);
+    let output = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": session_id, "yield_time_ms": 1000}),
+        )
+        .await;
+    assert_eq!(output.structured_content["output"], "ready");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "ready");
+    assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.finish_exec_session();
+    let mut final_output = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let fetched = fixture
+                .call_tool(
+                    "write_stdin",
+                    serde_json::json!({"session_id": session_id, "yield_time_ms": 1000}),
+                )
+                .await;
+            final_output.push_str(fetched.structured_content["output"].as_str().unwrap());
+            if fetched.structured_content["status"] == "exited" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("output and terminal event must both remain deliverable after reattach");
+    assert_eq!(final_output, "poll output");
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "readypoll output"
+    );
+}

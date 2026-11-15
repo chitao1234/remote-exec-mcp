@@ -242,7 +242,9 @@ impl ExecView {
                     .map_err(|error| error.to_string())?;
             }
             ViewTranscript::Remote(sink) => {
-                sink.append(offset, bytes).await?;
+                sink.append(offset, bytes)
+                    .await
+                    .map_err(|error| error.to_string())?;
             }
         }
         self.record_output(text);
@@ -683,15 +685,16 @@ impl DeltaBuffer {
     }
 }
 
-async fn recover_preview<F, Fut>(
+async fn recover_preview<F, Fut, E>(
     earliest_offset: u64,
     received_offset: u64,
     initial_delivered: Option<u64>,
     mut read: F,
-) -> std::io::Result<(u64, Vec<u8>, Vec<u8>, bool)>
+) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, bool)>
 where
     F: FnMut(u64, u64) -> Fut,
-    Fut: std::future::Future<Output = std::io::Result<(u64, Vec<u8>)>>,
+    Fut: std::future::Future<Output = Result<(u64, Vec<u8>), E>>,
+    E: Into<anyhow::Error>,
 {
     let Some(delivered) = initial_delivered else {
         return Ok((received_offset, Vec::new(), Vec::new(), false));
@@ -700,7 +703,8 @@ where
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "broker delivery cursor is past the transcript end",
-        ));
+        )
+        .into());
     }
 
     let mut start = delivered.max(earliest_offset);
@@ -713,24 +717,25 @@ where
     let tail_limit = max_tail_bytes() as u64;
     let available = received_offset - start;
     if available <= head_limit + tail_limit {
-        let (actual_start, bytes) = read(start, available).await?;
+        let (actual_start, bytes) = read(start, available).await.map_err(Into::into)?;
         if actual_start > start {
             start = actual_start;
         }
         return Ok((start, bytes, Vec::new(), gap || actual_start > delivered));
     }
 
-    let (actual_start, head) = read(start, head_limit).await?;
+    let (actual_start, head) = read(start, head_limit).await.map_err(Into::into)?;
     if actual_start > start {
         start = actual_start;
     }
     let tail_start = received_offset - tail_limit;
-    let (actual_tail_start, tail) = read(tail_start, tail_limit).await?;
+    let (actual_tail_start, tail) = read(tail_start, tail_limit).await.map_err(Into::into)?;
     if actual_tail_start < tail_start {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "transcript read returned bytes before the requested tail",
-        ));
+        )
+        .into());
     }
     Ok((
         start,
@@ -806,7 +811,7 @@ impl ExecTranscripts {
         session_command: &str,
         transcript: ViewTranscript,
         initial_delivered: Option<u64>,
-    ) -> std::io::Result<Arc<ExecView>> {
+    ) -> anyhow::Result<Arc<ExecView>> {
         let start = match &transcript {
             ViewTranscript::Local(store) => {
                 let opened = store.open_session(public_session_id, "running").await?;
@@ -834,7 +839,7 @@ impl ExecTranscripts {
                 }
             }
             ViewTranscript::Remote(sink) => {
-                let location = sink.open().await.map_err(std::io::Error::other)?;
+                let location = sink.open().await?;
                 let (delta_start, delta_head, delta_tail, gap) = recover_preview(
                     location.earliest_offset,
                     location.received_offset,
@@ -843,7 +848,6 @@ impl ExecTranscripts {
                         sink.read(offset, max_bytes)
                             .await
                             .map(|(actual_offset, _, bytes)| (actual_offset, bytes))
-                            .map_err(std::io::Error::other)
                     },
                 )
                 .await?;

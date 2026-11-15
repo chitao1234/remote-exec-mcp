@@ -1,5 +1,8 @@
 //! Broker client for the local endpoint's transcript sink.
 
+use std::future::Future;
+use std::time::Duration;
+
 use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
@@ -12,7 +15,7 @@ use crate::target::TargetBackend;
 
 const SINK_QUEUE: usize = 32;
 
-type SinkReadResult = Result<(u64, u64, Vec<u8>), String>;
+type SinkReadResult = anyhow::Result<(u64, u64, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,16 +29,17 @@ pub(crate) struct TranscriptLocation {
 #[derive(Clone)]
 pub(crate) struct RemoteTranscriptSink {
     requests: mpsc::Sender<SinkRequest>,
+    request_timeout: Duration,
 }
 
 enum SinkRequest {
     Open {
-        reply: oneshot::Sender<Result<TranscriptLocation, String>>,
+        reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Append {
         from_offset: u64,
         bytes: Vec<u8>,
-        reply: oneshot::Sender<Result<TranscriptLocation, String>>,
+        reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Read {
         from_offset: u64,
@@ -45,64 +49,74 @@ enum SinkRequest {
     Close {
         exit: ExecExit,
         terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<anyhow::Result<()>>,
     },
 }
 
 impl RemoteTranscriptSink {
     pub(crate) fn spawn(backend: TargetBackend, public_session_id: String) -> Self {
         let (requests, receiver) = mpsc::channel(SINK_QUEUE);
+        let request_timeout = backend.remote_client().map_or_else(
+            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
+            crate::daemon_client::DaemonClient::request_timeout,
+        );
         tokio::spawn(run(receiver, backend, public_session_id));
-        Self { requests }
+        Self {
+            requests,
+            request_timeout,
+        }
     }
 
-    pub(crate) async fn open(&self) -> Result<TranscriptLocation, String> {
+    // One deadline covers queue admission, stream setup, retries and the full
+    // response. Dropping the waiter closes its reply so the manager resets any
+    // partially used stream instead of reusing an ambiguous frame boundary.
+    async fn request<T>(
+        &self,
+        make_request: impl FnOnce(oneshot::Sender<anyhow::Result<T>>) -> SinkRequest,
+    ) -> anyhow::Result<T> {
         let (reply, response) = oneshot::channel();
-        self.requests
-            .send(SinkRequest::Open { reply })
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?;
-        response
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?
+        tokio::time::timeout(self.request_timeout, async {
+            self.requests
+                .send(make_request(reply))
+                .await
+                .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?;
+            response
+                .await
+                .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?
+        })
+        .await
+        .map_err(|_| {
+            remote_exec_proto::error::Error::new(
+                remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
+                "transcript sink request timed out",
+            )
+        })?
+    }
+
+    pub(crate) async fn open(&self) -> anyhow::Result<TranscriptLocation> {
+        self.request(|reply| SinkRequest::Open { reply }).await
     }
 
     pub(crate) async fn append(
         &self,
         from_offset: u64,
         bytes: &[u8],
-    ) -> Result<TranscriptLocation, String> {
-        let (reply, response) = oneshot::channel();
-        self.requests
-            .send(SinkRequest::Append {
-                from_offset,
-                bytes: bytes.to_vec(),
-                reply,
-            })
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?;
-        response
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?
+    ) -> anyhow::Result<TranscriptLocation> {
+        self.request(|reply| SinkRequest::Append {
+            from_offset,
+            bytes: bytes.to_vec(),
+            reply,
+        })
+        .await
     }
 
-    pub(crate) async fn read(
-        &self,
-        from_offset: u64,
-        max_bytes: u64,
-    ) -> Result<(u64, u64, Vec<u8>), String> {
-        let (reply, response) = oneshot::channel();
-        self.requests
-            .send(SinkRequest::Read {
-                from_offset,
-                max_bytes,
-                reply,
-            })
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?;
-        response
-            .await
-            .map_err(|_| "transcript sink is closed".to_string())?
+    pub(crate) async fn read(&self, from_offset: u64, max_bytes: u64) -> SinkReadResult {
+        self.request(|reply| SinkRequest::Read {
+            from_offset,
+            max_bytes,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn close(
@@ -110,18 +124,15 @@ impl RemoteTranscriptSink {
         exit: ExecExit,
         terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
     ) {
-        let (reply, response) = oneshot::channel();
-        if self
-            .requests
-            .send(SinkRequest::Close {
+        if let Err(error) = self
+            .request(|reply| SinkRequest::Close {
                 exit,
                 terminal_reason,
                 reply,
             })
             .await
-            .is_ok()
         {
-            let _ = response.await;
+            tracing::debug!(%error, "failed to close remote transcript");
         }
     }
 }
@@ -146,59 +157,98 @@ async fn run(
     };
     while let Some(request) = requests.recv().await {
         match request {
-            SinkRequest::Open { reply } => {
-                let _ = reply.send(ensure_open(&mut manager).await);
+            SinkRequest::Open { mut reply } => {
+                let result = serve_request(&mut reply, ensure_open(&mut manager)).await;
+                manager.complete(reply, result);
             }
             SinkRequest::Append {
                 from_offset,
                 bytes,
-                reply,
+                mut reply,
             } => {
-                let _ = reply.send(append(&mut manager, from_offset, &bytes).await);
+                let result =
+                    serve_request(&mut reply, append(&mut manager, from_offset, &bytes)).await;
+                manager.complete(reply, result);
             }
             SinkRequest::Read {
                 from_offset,
                 max_bytes,
-                reply,
+                mut reply,
             } => {
-                let _ = reply.send(read(&mut manager, from_offset, max_bytes).await);
+                let result =
+                    serve_request(&mut reply, read(&mut manager, from_offset, max_bytes)).await;
+                manager.complete(reply, result);
             }
             SinkRequest::Close {
                 exit,
                 terminal_reason,
-                reply,
+                mut reply,
             } => {
-                if let Some(mut stream) = manager.stream.take() {
-                    let total_bytes = manager
-                        .location
-                        .as_ref()
-                        .map(|location| location.received_offset)
-                        .unwrap_or(0);
-                    let _ = write_json(
-                        &mut stream,
-                        MessageKind::TranscriptClose,
-                        &TranscriptClose {
-                            total_bytes,
-                            exit,
-                            terminal_reason,
-                        },
-                    )
-                    .await;
-                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-                }
-                let _ = reply.send(());
+                let result =
+                    serve_request(&mut reply, close(&mut manager, exit, terminal_reason)).await;
+                manager.complete(reply, result);
                 return;
             }
         }
     }
 }
 
-async fn read(
+impl Manager {
+    fn complete<T>(
+        &mut self,
+        reply: oneshot::Sender<anyhow::Result<T>>,
+        result: Option<anyhow::Result<T>>,
+    ) {
+        if !matches!(result, Some(Ok(_))) {
+            // A timed-out or cancelled request can leave a partial response.
+            // Drop resets this business stream; the next request opens a new one.
+            self.stream = None;
+            self.location = None;
+        }
+        if let Some(result) = result {
+            let _ = reply.send(result);
+        }
+    }
+}
+
+async fn serve_request<T>(
+    reply: &mut oneshot::Sender<anyhow::Result<T>>,
+    operation: impl Future<Output = anyhow::Result<T>>,
+) -> Option<anyhow::Result<T>> {
+    tokio::select! {
+        biased;
+        _ = reply.closed() => None,
+        result = operation => Some(result),
+    }
+}
+
+async fn close(
     manager: &mut Manager,
-    from_offset: u64,
-    max_bytes: u64,
-) -> Result<(u64, u64, Vec<u8>), String> {
-    let mut last_error = String::new();
+    exit: ExecExit,
+    terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
+) -> anyhow::Result<()> {
+    if let Some(mut stream) = manager.stream.take() {
+        let total_bytes = manager
+            .location
+            .as_ref()
+            .map_or(0, |location| location.received_offset);
+        write_json(
+            &mut stream,
+            MessageKind::TranscriptClose,
+            &TranscriptClose {
+                total_bytes,
+                exit,
+                terminal_reason,
+            },
+        )
+        .await?;
+        tokio::io::AsyncWriteExt::shutdown(&mut stream).await?;
+    }
+    Ok(())
+}
+
+async fn read(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkReadResult {
+    let mut last_error = anyhow::anyhow!("transcript sink request failed");
     for attempt in 0..2 {
         ensure_open(manager).await?;
         let result = read_once(manager, from_offset, max_bytes).await;
@@ -217,15 +267,11 @@ async fn read(
     Err(last_error)
 }
 
-async fn read_once(
-    manager: &mut Manager,
-    from_offset: u64,
-    max_bytes: u64,
-) -> Result<(u64, u64, Vec<u8>), String> {
+async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkReadResult {
     let stream = manager
         .stream
         .as_mut()
-        .ok_or_else(|| "transcript sink stream is missing".to_string())?;
+        .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
     write_json(
         stream,
         MessageKind::TranscriptRead,
@@ -234,33 +280,26 @@ async fn read_once(
             max_bytes,
         },
     )
-    .await
-    .map_err(|error| error.to_string())?;
-    let (kind, body) = read_frame(stream)
-        .await
-        .map_err(|error| error.to_string())?;
+    .await?;
+    let (kind, body) = read_frame(stream).await?;
     match kind {
         MessageKind::TranscriptReadResult => {
-            let result: TranscriptReadResult =
-                serde_json::from_slice(&body).map_err(|error| error.to_string())?;
-            let (kind, bytes) = read_frame(stream)
-                .await
-                .map_err(|error| error.to_string())?;
+            let result: TranscriptReadResult = serde_json::from_slice(&body)?;
+            let (kind, bytes) = read_frame(stream).await?;
             if kind != MessageKind::RawData || bytes.len() as u64 != result.length {
-                return Err("invalid transcript read payload".to_string());
+                anyhow::bail!("invalid transcript read payload");
             }
             Ok((result.from_offset, result.total_bytes, bytes))
         }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error =
-                serde_json::from_slice(&body).map_err(|error| error.to_string())?;
-            Err(format!("{}: {}", error.code, error.message))
+            let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)?;
+            Err(remote_exec_mux::wire_to_domain(&error).into())
         }
-        other => Err(format!("unexpected transcript read frame {}", other.name())),
+        other => anyhow::bail!("unexpected transcript read frame {}", other.name()),
     }
 }
 
-async fn ensure_open(manager: &mut Manager) -> Result<TranscriptLocation, String> {
+async fn ensure_open(manager: &mut Manager) -> anyhow::Result<TranscriptLocation> {
     if let Some(location) = &manager.location {
         return Ok(location.clone());
     }
@@ -268,8 +307,8 @@ async fn ensure_open(manager: &mut Manager) -> Result<TranscriptLocation, String
         .backend
         .open_transcript_sink(&manager.public_session_id)
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "local endpoint does not support transcript sinks".to_string())?;
+        .map_err(crate::daemon_client::DaemonClientError::into_anyhow)?
+        .ok_or_else(|| anyhow::anyhow!("local endpoint does not support transcript sinks"))?;
     let (stream, result) = opened;
     let location = location_from(&result);
     manager.stream = Some(stream);
@@ -281,20 +320,20 @@ async fn append(
     manager: &mut Manager,
     from_offset: u64,
     bytes: &[u8],
-) -> Result<TranscriptLocation, String> {
-    let mut last_error = String::new();
+) -> anyhow::Result<TranscriptLocation> {
+    let mut last_error = anyhow::anyhow!("transcript sink request failed");
     for attempt in 0..2 {
         ensure_open(manager).await?;
         let stream = manager
             .stream
             .as_mut()
-            .ok_or_else(|| "transcript sink stream is missing".to_string())?;
+            .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
         match append_once(stream, from_offset, bytes).await {
             Ok(through_offset) => {
                 let location = manager
                     .location
                     .as_mut()
-                    .ok_or_else(|| "transcript location is missing".to_string())?;
+                    .ok_or_else(|| anyhow::anyhow!("transcript location is missing"))?;
                 location.received_offset = through_offset;
                 location.total_bytes = location.total_bytes.max(through_offset);
                 return Ok(location.clone());
@@ -316,7 +355,7 @@ async fn append_once(
     stream: &mut MuxStream,
     from_offset: u64,
     bytes: &[u8],
-) -> Result<u64, String> {
+) -> anyhow::Result<u64> {
     write_json(
         stream,
         MessageKind::TranscriptAppendHeader,
@@ -325,26 +364,19 @@ async fn append_once(
             length: bytes.len() as u64,
         },
     )
-    .await
-    .map_err(|error| error.to_string())?;
-    write_frame(stream, MessageKind::RawData, bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    let (kind, body) = read_frame(stream)
-        .await
-        .map_err(|error| error.to_string())?;
+    .await?;
+    write_frame(stream, MessageKind::RawData, bytes).await?;
+    let (kind, body) = read_frame(stream).await?;
     match kind {
         MessageKind::TranscriptAck => {
-            let ack: TranscriptAck =
-                serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+            let ack: TranscriptAck = serde_json::from_slice(&body)?;
             Ok(ack.through_offset)
         }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error =
-                serde_json::from_slice(&body).map_err(|error| error.to_string())?;
-            Err(format!("{}: {}", error.code, error.message))
+            let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)?;
+            Err(remote_exec_mux::wire_to_domain(&error).into())
         }
-        other => Err(format!("unexpected transcript sink frame {}", other.name())),
+        other => anyhow::bail!("unexpected transcript sink frame {}", other.name()),
     }
 }
 
