@@ -611,6 +611,10 @@ for normal Rust targets. Plain transport requires explicit opt-in.
   at capacity, the broker evicts one matching mapping and retries once. Neither
   path selects sessions belonging to other brokers.
 - `forward_ports open` is all-or-nothing for a single tool call.
+- Broker forwarding limits default to 1,000,000 each for open forwards, forwards
+  per side pair, active TCP streams per forward, and reconnecting forwards. These
+  high defaults let daemon resource limits take effect first; configure lower
+  values in `[port_forward_limits]` to impose additional broker limits.
 - `forward_ports close` cancels the broker relay and requests daemon removal.
   During a link loss, daemon-side grace may retain the listener or UDP socket
   until the grace window expires.

@@ -162,12 +162,14 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 
 # Optional broker-owned forwarding limits.
 # These are separate from daemon-side mux forward limits and are enforced by the
-# broker while it bridges traffic between the two forwarding sides.
+# broker while it bridges traffic between the two forwarding sides. High defaults
+# let daemon-side resource limits take effect first. Lower these to impose an
+# additional broker-wide or per-forward cap.
 #[port_forward_limits]
-#max_open_forwards_total = 64
-#max_forwards_per_side_pair = 16
-#max_active_tcp_streams_per_forward = 256
-#max_reconnecting_forwards = 16
+#max_open_forwards_total = 1000000
+#max_forwards_per_side_pair = 1000000
+#max_active_tcp_streams_per_forward = 1000000
+#max_reconnecting_forwards = 1000000
 
 # Optional broker-host sandbox for broker-local filesystem access.
 # This applies to `remote_transfer_files` endpoints with `target: "local"` and, when `[local]`

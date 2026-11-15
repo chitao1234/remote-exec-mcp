@@ -13,10 +13,10 @@ pub struct BrokerPortForwardLimits {
 impl Default for BrokerPortForwardLimits {
     fn default() -> Self {
         Self {
-            max_open_forwards_total: 64,
-            max_forwards_per_side_pair: 16,
-            max_active_tcp_streams_per_forward: 256,
-            max_reconnecting_forwards: 16,
+            max_open_forwards_total: 1_000_000,
+            max_forwards_per_side_pair: 1_000_000,
+            max_active_tcp_streams_per_forward: 1_000_000,
+            max_reconnecting_forwards: 1_000_000,
         }
     }
 }
