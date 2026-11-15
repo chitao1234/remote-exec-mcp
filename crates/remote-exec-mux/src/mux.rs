@@ -42,6 +42,9 @@ pub struct MuxHandle {
 impl MuxHandle {
     /// Open one outbound stream.
     pub async fn open_stream(&self) -> Result<MuxStream, MuxError> {
+        if self.is_closed() {
+            return Err(MuxError::Closed);
+        }
         let (reply, response) = oneshot::channel();
         self.command_tx
             .send(Command::Open { reply })
@@ -194,6 +197,9 @@ async fn run_connection(
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
     let reason = loop {
         if let Some(reply) = pending_open.take() {
+            if reply.is_closed() {
+                continue;
+            }
             match futures_util::future::poll_fn(|cx| connection.poll_new_outbound(cx))
                 .now_or_never()
             {
@@ -220,8 +226,18 @@ async fn run_connection(
             inbound = futures_util::future::poll_fn(|cx| connection.poll_next_inbound(cx)) => {
                 match inbound {
                     Some(Ok(stream)) => {
-                        if inbound_tx.send(MuxStream::new(stream.compat())).await.is_err() {
-                            break Some("inbound stream receiver dropped".to_string());
+                        // The socket driver must keep polling every stream and
+                        // local shutdown even when an application stops accepting.
+                        // Dropping only this stream makes yamux reset it.
+                        match inbound_tx.try_send(MuxStream::new(stream.compat())) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(stream)) => {
+                                drop(stream);
+                                tracing::debug!("rejecting inbound mux stream: dispatch queue full");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                break Some("inbound stream receiver dropped".to_string());
+                            }
                         }
                     }
                     Some(Err(error)) => break Some(error.to_string()),

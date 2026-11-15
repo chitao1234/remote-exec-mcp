@@ -120,3 +120,56 @@ async fn dropping_the_handle_closes_the_connection() {
     .await
     .expect("connection should close");
 }
+
+#[tokio::test]
+async fn full_inbound_queue_rejects_streams_without_stalling_io_or_close() {
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let (client, _undrained, mut state) = start_client(boxed(client_io), Config::default());
+    let (server, mut incoming, _) = start_server(boxed(server_io), Config::default());
+    let mut control = client.open_stream().await.unwrap();
+    control.write_all(b"initial").await.unwrap();
+    let mut peer = incoming.recv().await.unwrap();
+    let mut initial = [0; 7];
+    peer.read_exact(&mut initial).await.unwrap();
+
+    let mut held = Vec::new();
+    for _ in 0..96 {
+        let mut stream = server.open_stream().await.unwrap();
+        stream.write_all(&[0x80]).await.unwrap();
+        held.push(stream);
+    }
+    let mut byte = [0];
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        held.last_mut().unwrap().read(&mut byte),
+    )
+    .await
+    .expect("excess stream must be rejected even with an undrained inbound queue");
+    assert!(matches!(rejected, Err(_) | Ok(0)));
+    assert!(!client.is_closed());
+
+    control.write_all(b"alive").await.unwrap();
+    let mut message = [0; 5];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.read_exact(&mut message),
+    )
+    .await
+    .expect("an existing stream must keep making progress")
+    .unwrap();
+    assert_eq!(&message, b"alive");
+    let _outbound = tokio::time::timeout(std::time::Duration::from_secs(2), client.open_stream())
+        .await
+        .expect("unrelated outbound opens must keep making progress")
+        .unwrap();
+
+    client.close();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.wait_for(|state| matches!(state, MuxState::Closed(_))),
+    )
+    .await
+    .expect("close must finish without draining inbound")
+    .unwrap();
+    assert!(client.open_stream().await.is_err());
+}
