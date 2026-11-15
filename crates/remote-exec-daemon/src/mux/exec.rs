@@ -64,7 +64,7 @@ pub(crate) async fn serve_attach(
         return;
     };
 
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = stream.into_split();
     let ack_output = output.clone();
     let ack_state = state.clone();
     let ack_ownership = ownership.clone();
@@ -129,7 +129,7 @@ async fn push_events<W>(
     cancel: &CancellationToken,
 ) -> Result<bool, MuxError>
 where
-    W: tokio::io::AsyncWrite + Unpin,
+    W: remote_exec_mux::FrameWrite + Unpin,
 {
     loop {
         let event = tokio::select! {

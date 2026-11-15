@@ -955,7 +955,7 @@ async fn exec_stream_survives_connection_rotation() {
     .await;
     let started = cluster
         .broker
-        .call_tool(
+        .call_tool_when_connected(
             "exec_command",
             serde_json::json!({
                 "target": DEFAULT_TEST_TARGET,
@@ -1063,11 +1063,12 @@ async fn rotation_defers_while_a_forward_is_open() {
     let echo_addr = support::spawn_tcp_echo().await;
     let open = cluster
         .broker
-        .open_tcp_forward(
-            "local",
-            DEFAULT_TEST_TARGET,
-            "127.0.0.1:0",
-            &echo_addr.to_string(),
+        .call_tool_when_connected(
+            "forward_ports",
+            serde_json::json!({
+                "action": "open", "listen_side": "local", "connect_side": DEFAULT_TEST_TARGET,
+                "forwards": [{"listen_endpoint": "127.0.0.1:0", "connect_endpoint": echo_addr.to_string(), "protocol": "tcp"}],
+            }),
         )
         .await;
     let forward_id = open.structured_content["forwards"][0]["forward_id"]

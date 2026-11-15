@@ -314,6 +314,7 @@ bool MuxConnection::drain_network() {
         );
         if (result.status == IoStatus::Ok) {
             if (result.bytes == 0U) {
+                close();
                 return false;
             }
             output_offset_ += result.bytes;

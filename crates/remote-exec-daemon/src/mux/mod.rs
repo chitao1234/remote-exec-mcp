@@ -15,8 +15,6 @@ use remote_exec_proto::wire_contract::{
     ExecAttach, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove,
     ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
-use tokio::io::WriteHalf;
-use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use yamux::Config;
@@ -182,17 +180,7 @@ pub(crate) async fn serve_stream(
             max_udp_peers: state.config().port_forward_limits.max_udp_binds,
         },
     ));
-    let (mut control_reader, mut control_writer) = tokio::io::split(control);
-    let (control_tx, mut control_rx) = mpsc::channel(16);
-    let control_reader_task = tokio::spawn(async move {
-        loop {
-            let frame = remote_exec_mux::read_frame(&mut control_reader).await;
-            let ended = frame.is_err();
-            if control_tx.send(frame).await.is_err() || ended {
-                break;
-            }
-        }
-    });
+    let (mut control_reader, mut control_writer) = control.into_split();
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -273,9 +261,9 @@ pub(crate) async fn serve_stream(
                 }
                 None => break,
             },
-            frame = control_rx.recv() => {
+            frame = read_frame(&mut control_reader) => {
                 match frame {
-                    Some(Ok((kind, body))) => {
+                    Ok((kind, body)) => {
                         if let Err(error) =
                             handle_control(&mut control_writer, kind, &body, &forwards).await
                         {
@@ -283,17 +271,15 @@ pub(crate) async fn serve_stream(
                             break;
                         }
                     }
-                    Some(Err(error)) => {
+                    Err(error) => {
                         tracing::debug!(%error, "mux control stream read failed");
                         break;
                     }
-                    None => break,
                 }
             }
         }
     }
 
-    control_reader_task.abort();
     requests.abort_all();
     connection_cancel.cancel();
     forwards.release_all().await;
@@ -307,8 +293,8 @@ pub(crate) async fn serve_stream(
     true
 }
 
-async fn handle_control(
-    control: &mut WriteHalf<remote_exec_mux::MuxStream>,
+async fn handle_control<W: remote_exec_mux::FrameWrite + Unpin>(
+    control: &mut W,
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
     forwards: &ForwardManager,

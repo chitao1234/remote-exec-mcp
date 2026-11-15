@@ -24,11 +24,14 @@ VarintStatus read_varint(
             return VarintStatus::Truncated;
         }
         const std::uint8_t byte = input[index];
-        if (index == 9U && (byte & 0x80U) != 0U) {
+        if (index == 9U && byte > 1U) {
             return VarintStatus::Invalid;
         }
         result |= static_cast<std::uint64_t>(byte & 0x7fU) << (index * 7U);
         if ((byte & 0x80U) == 0U) {
+            if (index != 0U && byte == 0U) {
+                return VarintStatus::Invalid;
+            }
             *value = result;
             *prefix = index + 1U;
             return VarintStatus::Ok;

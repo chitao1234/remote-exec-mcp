@@ -84,3 +84,46 @@ impl TestMux {
         stream
     }
 }
+
+/// Encode a frame for deliberate byte fragmentation and truncation tests.
+pub fn frame_bytes<T: Serialize>(kind: MessageKind, value: &T) -> Vec<u8> {
+    remote_exec_proto::envelope::encode_frame(kind, &serde_json::to_vec(value).unwrap()).unwrap()
+}
+
+/// Send each byte independently without inventing a second protocol decoder.
+pub async fn write_fragmented_frame<T: Serialize>(
+    stream: &mut MuxStream,
+    kind: MessageKind,
+    value: &T,
+) {
+    write_fragmented_bytes(stream, &frame_bytes(kind, value)).await;
+}
+
+pub async fn write_fragmented_bytes(stream: &mut MuxStream, frame: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    for byte in frame {
+        stream.write_all(std::slice::from_ref(byte)).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    stream.flush().await.unwrap();
+}
+
+impl TestMux {
+    /// An unrelated request proves that a partial business stream did not poison
+    /// the connection or prevent the connection loop from accepting new work.
+    pub async fn target_info(&self) -> remote_exec_proto::rpc::TargetInfoResponse {
+        let mut stream = self
+            .write_request(remote_exec_mux::RpcOperation::TargetInfo, &())
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            remote_exec_mux::read_response_json(
+                &mut stream,
+                remote_exec_mux::RpcOperation::TargetInfo,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+}

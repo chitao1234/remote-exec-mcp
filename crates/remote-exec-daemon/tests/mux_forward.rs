@@ -678,3 +678,127 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
     assert!(ack.error.is_none(), "{:?}", ack.error);
     assert_eq!(ack.listen_endpoint.as_deref(), Some(bound.as_str()));
 }
+
+#[tokio::test]
+async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
+    use remote_exec_proto::wire_contract::DatagramHeader;
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    register(
+        &mut mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Udp,
+        "127.0.0.1:0".into(),
+        destination.local_addr().unwrap().to_string(),
+    )
+    .await;
+    let mut stream = mux.client.open_stream().await.unwrap();
+    support::mux_client::write_fragmented_frame(
+        &mut stream,
+        MessageKind::ForwardDial,
+        &ForwardDial {
+            forward_id: "fwd-test".into(),
+            stream_seq: 0,
+            peer: "".into(),
+        },
+    )
+    .await;
+    let data = [b'x'; 130];
+    support::mux_client::write_fragmented_frame(
+        &mut stream,
+        MessageKind::DatagramHeader,
+        &DatagramHeader {
+            peer: "peer-one".into(),
+            length: data.len() as u32,
+        },
+    )
+    .await;
+    let payload = remote_exec_proto::envelope::encode_frame(MessageKind::RawData, &data).unwrap();
+    stream
+        .write_all(&payload[..payload.len() - 1])
+        .await
+        .unwrap();
+    let mut received = [0u8; 256];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            destination.recv_from(&mut received)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    stream
+        .write_all(&payload[payload.len() - 1..])
+        .await
+        .unwrap();
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(5), destination.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&received[..length], &data);
+    // A declared-length mismatch is a stream error, not a shorter UDP datagram.
+    write_json(
+        &mut stream,
+        MessageKind::DatagramHeader,
+        &DatagramHeader {
+            peer: "peer-one".into(),
+            length: 4,
+        },
+    )
+    .await
+    .unwrap();
+    remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, b"bad")
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            destination.recv_from(&mut received)
+        )
+        .await
+        .is_err()
+    );
+    // The registration remains usable on a clean stream, including empty UDP.
+    let mut resumed = mux.client.open_stream().await.unwrap();
+    write_json(
+        &mut resumed,
+        MessageKind::ForwardDial,
+        &ForwardDial {
+            forward_id: "fwd-test".into(),
+            stream_seq: 1,
+            peer: "".into(),
+        },
+    )
+    .await
+    .unwrap();
+    write_json(
+        &mut resumed,
+        MessageKind::DatagramHeader,
+        &DatagramHeader {
+            peer: "peer-one".into(),
+            length: 0,
+        },
+    )
+    .await
+    .unwrap();
+    remote_exec_mux::write_frame(&mut resumed, MessageKind::RawData, b"")
+        .await
+        .unwrap();
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(5), destination.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(length, 0);
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}

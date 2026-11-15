@@ -19,7 +19,7 @@ impl<T> BoxedIoStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxedIo = Box<dyn BoxedIoStream>;
 /// A yamux stream exposed with Tokio I/O traits.
-pub type MuxStream = Compat<yamux::Stream>;
+pub type MuxStream = crate::frame::Framed<Compat<yamux::Stream>>;
 
 /// Connection lifecycle as observed by the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub struct MuxHandle {
     command_tx: mpsc::Sender<Command>,
     state: watch::Receiver<MuxState>,
     read_bytes: Arc<AtomicU64>,
+    close: tokio_util::sync::CancellationToken,
 }
 
 impl MuxHandle {
@@ -56,7 +57,12 @@ impl MuxHandle {
 
     /// Whether the connection has already closed.
     pub fn is_closed(&self) -> bool {
-        matches!(&*self.state.borrow(), MuxState::Closed(_))
+        self.close.is_cancelled() || matches!(&*self.state.borrow(), MuxState::Closed(_))
+    }
+
+    /// Close a connection whose control protocol can no longer be correlated safely.
+    pub fn close(&self) {
+        self.close.cancel();
     }
 
     /// Total bytes read from the transport socket.
@@ -108,6 +114,7 @@ fn start(
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (state_tx, state_rx) = watch::channel(MuxState::Open);
     let read_bytes = Arc::new(AtomicU64::new(0));
+    let close = tokio_util::sync::CancellationToken::new();
     tokio::spawn(run_connection(
         ActivityIo {
             inner: socket,
@@ -118,12 +125,14 @@ fn start(
         command_rx,
         inbound_tx,
         state_tx,
+        close.clone(),
     ));
     (
         MuxHandle {
             command_tx,
             state: state_rx.clone(),
             read_bytes,
+            close,
         },
         inbound_rx,
         state_rx,
@@ -179,6 +188,7 @@ async fn run_connection(
     mut command_rx: mpsc::Receiver<Command>,
     inbound_tx: mpsc::Sender<MuxStream>,
     state_tx: watch::Sender<MuxState>,
+    close: tokio_util::sync::CancellationToken,
 ) {
     let mut connection = Connection::new(socket.compat(), config, mode);
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
@@ -188,7 +198,7 @@ async fn run_connection(
                 .now_or_never()
             {
                 Some(Ok(stream)) => {
-                    let _ = reply.send(Ok(stream.compat()));
+                    let _ = reply.send(Ok(MuxStream::new(stream.compat())));
                 }
                 Some(Err(error)) => {
                     let reason = error.to_string();
@@ -200,6 +210,7 @@ async fn run_connection(
         }
 
         tokio::select! {
+            _ = close.cancelled() => break Some("mux connection closed locally".to_string()),
             command = command_rx.recv(), if pending_open.is_none() => {
                 match command {
                     Some(Command::Open { reply }) => pending_open = Some(reply),
@@ -209,7 +220,7 @@ async fn run_connection(
             inbound = futures_util::future::poll_fn(|cx| connection.poll_next_inbound(cx)) => {
                 match inbound {
                     Some(Ok(stream)) => {
-                        if inbound_tx.send(stream.compat()).await.is_err() {
+                        if inbound_tx.send(MuxStream::new(stream.compat())).await.is_err() {
                             break Some("inbound stream receiver dropped".to_string());
                         }
                     }

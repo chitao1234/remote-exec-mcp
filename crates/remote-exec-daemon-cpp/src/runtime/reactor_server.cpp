@@ -385,6 +385,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 registration.size() - registration_offset
             );
             if (result.status == IoStatus::Ok) {
+                if (result.bytes == 0U) {
+                    fail("reverse registration write made no progress", false);
+                    return;
+                }
                 registration_offset += result.bytes;
                 continue;
             }
@@ -437,6 +441,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             const std::size_t ask = std::min<std::size_t>(sizeof(buffer), wanted - ack.size());
             const ReadResult result = stream->read(buffer, ask);
             if (result.status == IoStatus::Ok) {
+                if (result.bytes == 0U) {
+                    fail("reverse acknowledgement ended during registration", false);
+                    return;
+                }
                 ack.append(buffer, result.bytes);
                 continue;
             }

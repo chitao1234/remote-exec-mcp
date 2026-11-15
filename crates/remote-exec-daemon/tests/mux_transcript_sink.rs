@@ -253,3 +253,74 @@ async fn transcript_owner_and_quota_survive_sink_disconnect() {
     let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
     assert_eq!(error.code, "transfer_limit_exceeded");
 }
+
+#[tokio::test]
+async fn transcript_payload_must_be_complete_before_acknowledgement() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let body = vec![b'x'; 130];
+    let frame = remote_exec_proto::envelope::encode_frame(MessageKind::RawData, &body).unwrap();
+    for cut in [1, 2, frame.len() / 2, frame.len() - 1] {
+        let session_id = format!("fragmented-{cut}");
+        let (mut stream, _) = open_sink(&mux, &session_id).await;
+        support::mux_client::write_fragmented_frame(
+            &mut stream,
+            MessageKind::TranscriptAppendHeader,
+            &TranscriptAppendHeader {
+                from_offset: 0,
+                length: body.len() as u64,
+            },
+        )
+        .await;
+        stream.write_all(&frame[..cut]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), read_frame(&mut stream))
+                .await
+                .is_err(),
+            "partial payload must not be acknowledged"
+        );
+        let (probe, opened) = open_sink(&mux, &session_id).await;
+        assert_eq!(opened.received_offset, 0);
+        drop(probe);
+        support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::TranscriptAck);
+        let ack: TranscriptAck = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ack.through_offset, 130);
+    }
+}
+
+#[tokio::test]
+async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let session_id = "truncated-append";
+    let (mut stream, _) = open_sink(&mux, session_id).await;
+    assert_eq!(append(&mut stream, 0, b"first").await, 5);
+    write_json(
+        &mut stream,
+        MessageKind::TranscriptAppendHeader,
+        &TranscriptAppendHeader {
+            from_offset: 5,
+            length: 6,
+        },
+    )
+    .await
+    .unwrap();
+    let payload =
+        remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"second").unwrap();
+    stream
+        .write_all(&payload[..payload.len() - 1])
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(read_frame(&mut stream).await.is_err());
+    let (mut resumed, opened) = open_sink(&mux, session_id).await;
+    assert_eq!(opened.received_offset, 5);
+    assert_eq!(append(&mut resumed, 5, b"second").await, 11);
+    assert_eq!(std::fs::read(opened.path).unwrap(), b"firstsecond");
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}

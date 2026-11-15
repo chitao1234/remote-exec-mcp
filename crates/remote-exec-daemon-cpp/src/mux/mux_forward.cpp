@@ -281,7 +281,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     struct UdpRelay {
         UdpRelay()
             : stream_id(0U), listen(false), destination_ready(false), closed(false),
-              pending_bytes(0U) {}
+              pending_length(0U), pending_bytes(0U) {}
 
         std::shared_ptr<ForwardEntry> entry;
         std::uint32_t stream_id;
@@ -291,6 +291,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         bool closed;
         std::vector<std::uint8_t> input;
         std::string pending_peer;
+        std::uint32_t pending_length;
         std::deque<std::pair<std::string, std::vector<std::uint8_t>>> pending_datagrams;
         std::size_t pending_bytes;
         std::map<std::string, std::shared_ptr<UdpPeer>> peers;
@@ -1713,20 +1714,27 @@ void MuxForwardManager::Impl::udp_stream_data(
             Json parsed = Json::parse(bytes_string(body), nullptr, false);
             remote_exec::wire::DatagramHeader header;
             std::string error;
-            if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &header, &error)) {
-                relay->pending_peer.clear();
-                continue;
+            if (!relay->pending_peer.empty() || parsed.is_discarded()
+                || !remote_exec::wire::decode(parsed, &header, &error) || header.peer.empty()
+                || header.length > FORWARD_UDP_BUFFER) {
+                reset_stream(relay->stream_id);
+                close_udp_relay(relay, false);
+                return;
             }
             relay->pending_peer = header.peer;
+            relay->pending_length = header.length;
         } else if (kind == MessageKind::RawData) {
-            if (relay->pending_peer.empty()) {
-                continue;
+            if (relay->pending_peer.empty() || body.size() != relay->pending_length) {
+                reset_stream(relay->stream_id);
+                close_udp_relay(relay, false);
+                return;
             }
             const std::string peer = relay->pending_peer;
             relay->pending_peer.clear();
             udp_handle_datagram(relay, peer, body);
         } else if (kind == MessageKind::Error) {
-            relay->pending_peer.clear();
+            close_udp_relay(relay, false);
+            return;
         } else {
             reset_stream(relay->stream_id);
             close_udp_relay(relay, false);

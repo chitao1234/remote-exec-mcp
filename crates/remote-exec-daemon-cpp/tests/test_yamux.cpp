@@ -583,6 +583,61 @@ void test_envelope_rejects() {
     TEST_ASSERT(encode_envelope(MessageKind::RawData, too_large_body).empty());
 }
 
+void test_envelope_every_byte_boundary() {
+    for (unsigned int id = 0U; id < 256U; ++id) {
+        remote_exec::contract::MessageKind expected;
+        if (!remote_exec::contract::message_kind_from_id(
+                static_cast<std::uint8_t>(id),
+                &expected
+            )) {
+            continue;
+        }
+        for (const std::size_t length : {0U, 1U, 200U}) {
+            const std::vector<std::uint8_t> payload(length, 0x5aU);
+            const auto encoded = encode_envelope(expected, payload);
+            for (std::size_t cut = 0U; cut < encoded.size(); ++cut) {
+                auto kind = remote_exec::contract::MessageKind::Error;
+                std::vector<std::uint8_t> body(1U, 0xccU);
+                std::size_t consumed = 12345U;
+                std::vector<std::uint8_t> input(encoded.begin(), encoded.begin() + cut);
+                TEST_ASSERT(
+                    decode_envelope_status(input, &kind, &body, &consumed)
+                    == EnvelopeStatus::Truncated
+                );
+                TEST_ASSERT(body == std::vector<std::uint8_t>(1U, 0xccU));
+                TEST_ASSERT(consumed == 12345U);
+                input.insert(input.end(), encoded.begin() + cut, encoded.end());
+                input.insert(input.end(), encoded.begin(), encoded.end());
+                TEST_ASSERT(
+                    decode_envelope_status(input, &kind, &body, &consumed) == EnvelopeStatus::Ok
+                );
+                TEST_ASSERT(kind == expected && body == payload && consumed == encoded.size());
+                input.erase(input.begin(), input.begin() + consumed);
+                TEST_ASSERT(
+                    decode_envelope_status(input, &kind, &body, &consumed) == EnvelopeStatus::Ok
+                );
+                TEST_ASSERT(kind == expected && body == payload && consumed == encoded.size());
+            }
+        }
+    }
+}
+
+void test_noncanonical_and_overflowed_lengths() {
+    for (const auto& bytes : std::vector<std::vector<std::uint8_t>>{
+             {0x81U, 0x00U, 0x01U},
+             {0x83U, 0x00U, 0x01U, '{', '}'},
+             {0x81U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x02U},
+             std::vector<std::uint8_t>(10U, 0x80U)
+         }) {
+        auto kind = remote_exec::contract::MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed = 0U;
+        TEST_ASSERT(
+            decode_envelope_status(bytes, &kind, &body, &consumed) == EnvelopeStatus::Invalid
+        );
+    }
+}
+
 } // namespace
 
 int main() {
@@ -598,5 +653,7 @@ int main() {
     test_go_away();
     test_envelope_round_trip();
     test_envelope_rejects();
+    test_envelope_every_byte_boundary();
+    test_noncanonical_and_overflowed_lengths();
     return 0;
 }

@@ -448,3 +448,143 @@ async fn connect_tls(
 ) -> anyhow::Result<(BoxIo, Option<String>)> {
     anyhow::bail!("TLS reverse transport requires the remote-exec-daemon `tls` feature")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures_util::task::noop_waker_ref;
+
+    use super::*;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        // Manual polls must observe transport readiness rather than Tokio's
+        // cooperative scheduling budget, whose wakeups this helper does not run.
+        let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref()))
+    }
+
+    fn configuration() -> (DaemonConfig, ReverseConnectionConfig) {
+        let daemon =
+            toml::from_str("target = \"reverse-target\"\ndefault_workdir = \".\"").unwrap();
+        let reverse =
+            toml::from_str("broker_addr = \"unused\"\nregistration_timeout_ms = 60000").unwrap();
+        (daemon, reverse)
+    }
+
+    fn registration_wire() -> Vec<u8> {
+        let payload = serde_json::to_vec(&ReverseRegistration::new(
+            "reverse-target".into(),
+            "daemon-instance".into(),
+        ))
+        .unwrap();
+        [
+            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            &(payload.len() as u32).to_be_bytes(),
+            &payload,
+        ]
+        .concat()
+    }
+
+    fn ack_wire() -> Vec<u8> {
+        let payload = serde_json::to_vec(&ReverseRegistrationAck {
+            accepted: true,
+            message: "accepted".into(),
+        })
+        .unwrap();
+        [
+            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            &(payload.len() as u32).to_be_bytes(),
+            &payload,
+        ]
+        .concat()
+    }
+
+    #[tokio::test]
+    async fn reverse_registration_short_writes_and_fragmented_ack_preserve_wire_boundaries() {
+        let (daemon, reverse) = configuration();
+        let expected = registration_wire();
+        let ack = ack_wire();
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let mut io: BoxIo = Box::new(stream);
+        let mut registering =
+            Box::pin(register_lane(&mut io, &daemon, "daemon-instance", &reverse));
+        let mut request = Vec::new();
+        for _ in 0..expected.len() {
+            assert!(poll_once(registering.as_mut()).is_pending());
+            request.push(peer.read_u8().await.unwrap());
+        }
+        assert_eq!(request, expected);
+        assert!(poll_once(registering.as_mut()).is_pending());
+        for (index, byte) in ack.iter().enumerate() {
+            peer.write_all(&[*byte]).await.unwrap();
+            let result = poll_once(registering.as_mut());
+            if index + 1 == ack.len() {
+                assert!(matches!(result, Poll::Ready(Ok(()))));
+            } else {
+                assert!(
+                    result.is_pending(),
+                    "accepted ACK truncated at byte {}",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_truncated_at_any_byte_never_accepts_a_reverse_lane() {
+        let (daemon, reverse) = configuration();
+        let ack = ack_wire();
+        for cut in 0..ack.len() {
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            let mut io: BoxIo = Box::new(stream);
+            let mut registering =
+                Box::pin(register_lane(&mut io, &daemon, "daemon-instance", &reverse));
+            assert!(poll_once(registering.as_mut()).is_pending());
+            let mut sent = vec![0; registration_wire().len()];
+            peer.read_exact(&mut sent).await.unwrap();
+            assert_eq!(sent, registration_wire());
+            peer.write_all(&ack[..cut]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            match registering.await {
+                Err(error) => {
+                    assert!(
+                        !is_peer_rejection(&error),
+                        "EOF is a transport failure, not a permanent registration rejection"
+                    );
+                    assert!(error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+                    }));
+                }
+                Ok(()) => panic!("ACK truncated at {cut} was accepted"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_ack_does_not_consume_following_yamux_bytes() {
+        let (daemon, reverse) = configuration();
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut io: BoxIo = Box::new(stream);
+        let mut registering =
+            Box::pin(register_lane(&mut io, &daemon, "daemon-instance", &reverse));
+        assert!(poll_once(registering.as_mut()).is_pending());
+        let mut ack = ack_wire();
+        ack.extend_from_slice(b"next-yamux-bytes");
+        peer.write_all(&ack).await.unwrap();
+        assert!(matches!(
+            poll_once(registering.as_mut()),
+            Poll::Ready(Ok(()))
+        ));
+        drop(registering);
+        let mut next = [0; 16];
+        io.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"next-yamux-bytes");
+    }
+}

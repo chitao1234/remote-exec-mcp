@@ -41,17 +41,26 @@ pub(crate) async fn handle_frame(
             return;
         }
     };
-    let _ = cancel;
     let timeout = request_timeout;
     let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id);
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
     let outcome = tokio::time::timeout(timeout, async {
-        tokio::select! {
-            result = &mut dispatch => Some(result),
-            read = stream.read(&mut probe) => {
-                let _ = read;
-                None
+        let mut request_finished = false;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return None,
+                result = &mut dispatch => return Some(result),
+                read = stream.read(&mut probe), if !request_finished => {
+                    match read {
+                        // A complete request followed by FIN only closes its
+                        // input half; the peer still receives the RPC response.
+                        Ok(0) => request_finished = true,
+                        // Extra input is not another request on this stream.
+                        // A reset/read failure abandons the bounded handler.
+                        Ok(_) | Err(_) => return None,
+                    }
+                }
             }
         }
     })

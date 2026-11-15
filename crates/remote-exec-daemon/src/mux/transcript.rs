@@ -88,7 +88,11 @@ pub(crate) async fn serve(
                         break;
                     }
                 };
-                let payload = match read_frame(&mut stream).await {
+                let payload_frame = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    frame = read_frame(&mut stream) => frame,
+                };
+                let payload = match payload_frame {
                     Ok((MessageKind::RawData, payload)) => payload,
                     Ok((other, _)) => {
                         reject_invalid(

@@ -243,3 +243,90 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
     };
     assert_eq!(error.code.as_str(), "unknown_session");
 }
+
+#[tokio::test]
+async fn control_frame_survives_other_stream_events_at_every_split() {
+    use remote_exec_proto::wire_contract::ControlPing;
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let frame = support::mux_client::frame_bytes(MessageKind::Ping, &ControlPing { sequence: 123 });
+    for cut in 1..frame.len() {
+        mux.control.write_all(&frame[..cut]).await.unwrap();
+        // The daemon's unified select loop services another stream while the
+        // control frame is incomplete, then resumes the same framing state.
+        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+        support::mux_client::write_fragmented_bytes(&mut mux.control, &frame[cut..]).await;
+        let pong: ControlPing = mux.read_control(MessageKind::Pong).await;
+        assert_eq!(pong.sequence, 123);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_rpc_request_cannot_execute_its_mutation() {
+    use remote_exec_proto::rpc::{FileWriteRequest, FileWriteResponse};
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    for complete in [false, true] {
+        let path = fixture.workdir.join(if complete {
+            "completed.txt"
+        } else {
+            "truncated.txt"
+        });
+        let request = FileWriteRequest {
+            path: path.display().to_string(),
+            content: "complete request only".into(),
+            max_bytes: 100,
+        };
+        let bytes = support::mux_client::frame_bytes(MessageKind::FileWriteRequest, &request);
+        let mut stream = mux.client.open_stream().await.unwrap();
+        stream.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
+        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+        assert!(!path.exists(), "an incomplete request must not execute");
+        if complete {
+            stream.write_all(&bytes[bytes.len() - 1..]).await.unwrap();
+            let response: FileWriteResponse =
+                read_response_json(&mut stream, RpcOperation::FileWrite)
+                    .await
+                    .unwrap();
+            assert!(response.created);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), request.content);
+        } else {
+            stream.shutdown().await.unwrap();
+            assert!(
+                read_response_json::<FileWriteResponse>(&mut stream, RpcOperation::FileWrite)
+                    .await
+                    .is_err()
+            );
+            assert!(!path.exists());
+        }
+    }
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}
+
+#[tokio::test]
+async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response() {
+    use remote_exec_proto::rpc::{FileWriteRequest, FileWriteResponse};
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-half-close").await;
+    let path = fixture.workdir.join("half-closed-write.txt");
+    let request = FileWriteRequest {
+        path: path.display().to_string(),
+        content: "a complete request survives request-side FIN".into(),
+        max_bytes: 100,
+    };
+    let mut stream = mux.write_request(RpcOperation::FileWrite, &request).await;
+    stream.shutdown().await.unwrap();
+    let response: FileWriteResponse = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_response_json(&mut stream, RpcOperation::FileWrite),
+    )
+    .await
+    .expect("half-closing the request must not prevent a response")
+    .unwrap();
+    assert!(response.created);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), request.content);
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}

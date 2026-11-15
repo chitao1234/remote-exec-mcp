@@ -328,3 +328,168 @@ async fn write_ack(io: &mut BoxIo, ack: &ReverseRegistrationAck) -> anyhow::Resu
     io.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures_util::task::noop_waker_ref;
+
+    use super::*;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        // Manual polls must observe transport readiness rather than Tokio's
+        // cooperative scheduling budget, whose wakeups this helper does not run.
+        let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref()))
+    }
+
+    fn registration_wire() -> (ReverseRegistration, Vec<u8>) {
+        let registration =
+            ReverseRegistration::new("reverse-target".into(), "daemon-instance".into());
+        let payload = serde_json::to_vec(&registration).unwrap();
+        let mut bytes = REVERSE_PROTOCOL_MAGIC.to_vec();
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        (registration, bytes)
+    }
+
+    #[tokio::test]
+    async fn reverse_registration_waits_through_every_byte_fragment_and_preserves_mux_bytes() {
+        let (registration, wire) = registration_wire();
+        let (stream, mut peer) = tokio::io::duplex(wire.len() + 16);
+        let mut io: BoxIo = Box::new(stream);
+        let mut receiving = Box::pin(read_registration(&mut io));
+        assert!(poll_once(receiving.as_mut()).is_pending());
+        for (index, byte) in wire.iter().enumerate() {
+            peer.write_all(&[*byte]).await.unwrap();
+            if index + 1 == wire.len() {
+                peer.write_all(b"next-yamux-bytes").await.unwrap();
+                match poll_once(receiving.as_mut()) {
+                    Poll::Ready(Ok(value)) => assert_eq!(value, registration),
+                    other => panic!("complete registration did not finish: {other:?}"),
+                }
+            } else {
+                assert!(
+                    poll_once(receiving.as_mut()).is_pending(),
+                    "accepted prefix ending at byte {}",
+                    index + 1
+                );
+            }
+        }
+        drop(receiving);
+        let mut next = [0; 16];
+        io.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"next-yamux-bytes");
+    }
+
+    #[tokio::test]
+    async fn truncated_reverse_registration_never_acknowledges_or_installs_a_link() {
+        let (_, wire) = registration_wire();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slot = crate::daemon_client::DaemonLinkSlot::default();
+        let config = toml::from_str("base_url = \"reverse://reverse-target\"").unwrap();
+        let inner = Arc::new(ReverseTransportInner {
+            targets: BTreeMap::from([(
+                "reverse-target".into(),
+                ReverseTarget {
+                    mux_link: slot.clone(),
+                    config,
+                },
+            )]),
+            broker_id: "broker-test".into(),
+            cancel: CancellationToken::new(),
+        });
+        for cut in 0..wire.len() {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            peer.write_all(&wire[..cut]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let result = accept_reverse_connection(
+                inner.clone(),
+                ReverseAcceptor::Plain,
+                stream,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "accepted registration truncated at byte {cut}"
+            );
+            assert!(slot.snapshot().link.is_none());
+            let mut reply = Vec::new();
+            peer.read_to_end(&mut reply).await.unwrap();
+            assert!(
+                reply.is_empty(),
+                "sent an ACK before complete registration at byte {cut}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_timeout_drops_partial_connection_without_ack_or_install() {
+        let (_, wire) = registration_wire();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        peer.write_all(&wire[..wire.len() - 1]).await.unwrap();
+        let slot = crate::daemon_client::DaemonLinkSlot::default();
+        let inner = Arc::new(ReverseTransportInner {
+            targets: BTreeMap::from([(
+                "reverse-target".into(),
+                ReverseTarget {
+                    mux_link: slot.clone(),
+                    config: toml::from_str("base_url = \"reverse://reverse-target\"").unwrap(),
+                },
+            )]),
+            broker_id: "broker-test".into(),
+            cancel: CancellationToken::new(),
+        });
+        assert!(
+            accept_reverse_connection(inner, ReverseAcceptor::Plain, stream, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert!(slot.snapshot().link.is_none());
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reverse_ack_short_writes_keep_magic_length_and_json_in_order() {
+        let ack = ReverseRegistrationAck {
+            accepted: true,
+            message: "accepted".into(),
+        };
+        let payload = serde_json::to_vec(&ack).unwrap();
+        let expected = [
+            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            &(payload.len() as u32).to_be_bytes(),
+            &payload,
+        ]
+        .concat();
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let mut io: BoxIo = Box::new(stream);
+        let mut sending = Box::pin(write_ack(&mut io, &ack));
+        let mut received = Vec::new();
+        for index in 0..expected.len() {
+            let result = poll_once(sending.as_mut());
+            if index + 1 == expected.len() {
+                assert!(matches!(result, Poll::Ready(Ok(()))));
+            } else {
+                assert!(result.is_pending());
+            }
+            received.push(peer.read_u8().await.unwrap());
+        }
+        assert_eq!(received, expected);
+    }
+}

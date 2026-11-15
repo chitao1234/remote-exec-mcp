@@ -79,6 +79,11 @@ async fn run_transfer(
                 write_json(&mut import, MessageKind::TransferComplete, &marker)
                     .await
                     .unwrap();
+                // FIN ends input after the complete marker; the destination
+                // must still finish its work and return the summary.
+                tokio::io::AsyncWriteExt::shutdown(&mut import)
+                    .await
+                    .unwrap();
                 break;
             }
             MessageKind::Error => panic!("source reported transfer error"),
@@ -196,4 +201,99 @@ async fn mux_transfer_into_directory_places_each_source_root() {
         "second\n"
     );
     assert_eq!(complete.files, 2);
+}
+
+#[tokio::test]
+async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
+    use remote_exec_proto::wire_contract::{EntryKind, EntryStart, Root, RootKind, RootStart};
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let destination = fixture.workdir.join("truncated-import");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join("stale.txt"), b"keep until complete").unwrap();
+    let mut import = mux.client.open_stream().await.unwrap();
+    support::mux_client::write_fragmented_frame(
+        &mut import,
+        MessageKind::ImportOpen,
+        &ImportOpen {
+            transfer_id: "truncated-transfer".into(),
+            destination: destination.display().to_string(),
+            mode: TransferMode::Exact,
+            overwrite: TransferOverwrite::Replace,
+            create_parent: false,
+            roots: vec![Root {
+                name: "root".into(),
+                kind: RootKind::Directory,
+            }],
+            source_endpoint_id: "other-source".into(),
+            compression: TransferCompression::None,
+        },
+    )
+    .await;
+    let (kind, body) = read_frame(&mut import).await.unwrap();
+    assert_eq!(kind, MessageKind::TransferAccept);
+    let accept: TransferAccept = serde_json::from_slice(&body).unwrap();
+    support::mux_client::write_fragmented_frame(
+        &mut import,
+        MessageKind::RootStart,
+        &RootStart {
+            root_index: 0,
+            name: accept.root_plan[0].clone(),
+        },
+    )
+    .await;
+    for entry in [
+        EntryStart {
+            root_index: 0,
+            rel_path: "".into(),
+            kind: EntryKind::Directory,
+            size: 0,
+            mode: None,
+            symlink_target: None,
+        },
+        EntryStart {
+            root_index: 0,
+            rel_path: "incoming.txt".into(),
+            kind: EntryKind::File,
+            size: 130,
+            mode: None,
+            symlink_target: None,
+        },
+    ] {
+        support::mux_client::write_fragmented_frame(&mut import, MessageKind::EntryStart, &entry)
+            .await;
+        if entry.kind == EntryKind::Directory {
+            write_json(
+                &mut import,
+                MessageKind::EntryEnd,
+                &remote_exec_proto::wire_contract::EntryEnd {},
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let payload =
+        remote_exec_proto::envelope::encode_frame(MessageKind::RawData, &[b'x'; 130]).unwrap();
+    import
+        .write_all(&payload[..payload.len() - 1])
+        .await
+        .unwrap();
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    import.shutdown().await.unwrap();
+    assert!(
+        read_frame(&mut import).await.is_err(),
+        "an incomplete payload must not produce TransferComplete"
+    );
+    assert_eq!(
+        std::fs::read(destination.join("stale.txt")).unwrap(),
+        b"keep until complete"
+    );
+    if let Ok(bytes) = std::fs::read(destination.join("incoming.txt")) {
+        assert!(
+            bytes.is_empty(),
+            "a partial frame is not a complete write operation"
+        );
+    }
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
 }

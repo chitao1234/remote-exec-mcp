@@ -223,3 +223,61 @@ async fn terminate_owned_exec_waits_for_output_capture_to_finish() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn incomplete_terminal_ack_keeps_output_replayable() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let session_id = start_detached(&mux, "printf complete-output").await;
+    let mut stream = attach(&mux, &session_id, 0).await;
+    read_replay_info(&mut stream).await;
+    let (text, exit) = pump_to_exit(&mut stream).await;
+    assert_eq!(text, "complete-output");
+    assert_eq!(exit.code, 0);
+    let ack = support::mux_client::frame_bytes(
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: false,
+        },
+    );
+    stream.write_all(&ack[..ack.len() - 1]).await.unwrap();
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    let mut replay = attach(&mux, &session_id, 0).await;
+    read_replay_info(&mut replay).await;
+    let (replayed, _) = pump_to_exit(&mut replay).await;
+    assert_eq!(
+        replayed, text,
+        "incomplete ACK cannot trim replay or retire the process handle"
+    );
+    drop(replay);
+    stream.write_all(&ack[ack.len() - 1..]).await.unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecAck);
+    let confirmed: ExecAck = serde_json::from_slice(&body).unwrap();
+    assert!(confirmed.terminal);
+    let mut gone = attach(&mux, &session_id, 0).await;
+    assert_eq!(read_frame(&mut gone).await.unwrap().0, MessageKind::Error);
+}
+
+#[tokio::test]
+async fn output_remains_readable_after_the_attach_input_is_half_closed() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-half-close").await;
+    let session_id = start_detached(&mux, "printf half-close-output").await;
+    let mut stream = attach(&mux, &session_id, 0).await;
+    stream.shutdown().await.unwrap();
+    read_replay_info(&mut stream).await;
+    let (text, exit) = pump_to_exit(&mut stream).await;
+    assert_eq!(text, "half-close-output");
+    assert_eq!(exit.code, 0);
+    // No terminal ACK was sent on the half-closed input. The process output
+    // remains available to acknowledge through a new attach stream.
+    let mut resumed = attach(&mux, &session_id, 0).await;
+    read_replay_info(&mut resumed).await;
+    assert_eq!(pump_to_exit(&mut resumed).await.0, text);
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}

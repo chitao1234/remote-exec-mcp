@@ -93,7 +93,7 @@ ExecPumpResult compute_exec_pump(const std::shared_ptr<ExecAttachState>& state) 
 struct TranscriptSinkState {
     TranscriptSinkState()
         : stream_id(0U), session_id(), earliest_offset(0U), total_bytes(0U), pending_append(false),
-          pending_from(0U), pending_length(0U), busy(false), input() {}
+          pending_from(0U), pending_length(0U), busy(false), peer_fin_received(false), input() {}
 
     std::uint32_t stream_id;
     std::string session_id;
@@ -103,13 +103,14 @@ struct TranscriptSinkState {
     std::uint64_t pending_from;
     std::uint64_t pending_length;
     bool busy;
+    bool peer_fin_received;
     std::vector<std::uint8_t> input;
 };
 
 struct TransferExportState {
     TransferExportState()
         : stream_id(0U), prepared(), root_plan(), stream(), input(), timer(0U), timer_armed(false),
-          awaiting_accept(true), busy(false) {}
+          awaiting_accept(true), busy(false), peer_fin_received(false) {}
 
     std::uint32_t stream_id;
     transfer_stream::PreparedExport prepared;
@@ -120,15 +121,18 @@ struct TransferExportState {
     bool timer_armed;
     bool awaiting_accept;
     bool busy;
+    bool peer_fin_received;
 };
 
 struct TransferImportState {
-    TransferImportState() : stream_id(0U), writer(), input(), busy(false) {}
+    TransferImportState()
+        : stream_id(0U), writer(), input(), busy(false), peer_fin_received(false) {}
 
     std::uint32_t stream_id;
     std::shared_ptr<transfer_stream::ImportWriter> writer;
     std::vector<std::uint8_t> input;
     bool busy;
+    bool peer_fin_received;
 };
 
 namespace {
@@ -298,24 +302,72 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         }
         return;
     }
-    if (transfer_exports_.find(stream_id) != transfer_exports_.end()
-        || transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+    const auto exporting = transfer_exports_.find(stream_id);
+    if (exporting != transfer_exports_.end()) {
+        const auto state = exporting->second;
+        state->peer_fin_received = true;
+        if (state->busy) {
+            return;
+        }
+        if (state->awaiting_accept || !state->input.empty()) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::InvalidInput,
+                "bad_request",
+                "transfer export stream closed during a frame",
+                false
+            );
+            drop_transfer(stream_id);
+        }
+        // A complete TransferAccept may be followed by FIN: export remains writable.
+        return;
+    }
+    const auto importing = transfer_imports_.find(stream_id);
+    if (importing != transfer_imports_.end()) {
+        const auto state = importing->second;
+        state->peer_fin_received = true;
+        if (state->busy) {
+            return;
+        }
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            "transfer import stream closed before completion",
+            false
+        );
         drop_transfer(stream_id);
         return;
     }
     if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
-        const std::shared_ptr<ExecAttachState> state = exec_attaches_[stream_id];
-        if (state->terminal_sent) {
-            state->peer_fin_received = true;
-            if (!state->input_busy && state->input.empty()) {
-                drop_exec_attach(stream_id);
+        const auto state = exec_attaches_[stream_id];
+        state->peer_fin_received = true;
+        if (!state->input_busy) {
+            if (!state->input.empty() && options_.reset) {
+                options_.reset(stream_id);
             }
-        } else {
             drop_exec_attach(stream_id);
         }
         return;
     }
-    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+    const auto sink = transcript_sinks_.find(stream_id);
+    if (sink != transcript_sinks_.end()) {
+        const auto state = sink->second;
+        state->peer_fin_received = true;
+        if (state->busy) {
+            return;
+        }
+        if (state->pending_append || !state->input.empty()) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::InvalidInput,
+                "bad_request",
+                "transcript stream closed during an append or frame",
+                false
+            );
+        } else if (options_.send) {
+            options_.send(stream_id, std::vector<std::uint8_t>(), true);
+        }
         drop_transcript_sink(stream_id);
         return;
     }
@@ -376,6 +428,17 @@ void MuxSession::on_connection_closed() {
         }
     }
     rpc_timers_.clear();
+    while (!exec_attaches_.empty()) {
+        drop_exec_attach(exec_attaches_.begin()->first);
+    }
+    while (!transfer_exports_.empty()) {
+        drop_transfer(transfer_exports_.begin()->first);
+    }
+    transfer_imports_.clear();
+    transcript_sinks_.clear();
+    streams_.clear();
+    raw_streams_.clear();
+    control_input_.clear();
     if (forward_) {
         forward_->close();
     }
@@ -416,6 +479,10 @@ void MuxSession::process_control_stream() {
         );
 
         if (!hello_complete_) {
+            if (kind != remote_exec::contract::MessageKind::Hello) {
+                request_close();
+                return;
+            }
             if (!handle_hello(body)) {
                 return;
             }
@@ -690,8 +757,19 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     }
 
     stream.handled = true;
+    std::vector<std::uint8_t> leftover(
+        stream.input.begin() + static_cast<std::ptrdiff_t>(consumed),
+        stream.input.end()
+    );
     stream.input.clear();
     dispatch_request(stream_id, kind, body);
+    // A preface and the next envelope may share a yamux DATA frame. Transfer
+    // the suffix to the installed stream handler rather than discarding it.
+    if (!leftover.empty()
+        && (transfer_exports_.count(stream_id) != 0U || transfer_imports_.count(stream_id) != 0U
+            || transcript_sinks_.count(stream_id) != 0U || exec_attaches_.count(stream_id) != 0U)) {
+        on_stream_data(stream_id, leftover);
+    }
 }
 
 bool MuxSession::is_raw_stream(std::uint32_t stream_id) const {
@@ -976,6 +1054,13 @@ void MuxSession::dispatch_transcript_open(
         }
     }
 
+    std::shared_ptr<TranscriptSinkState> pending(new TranscriptSinkState());
+    pending->stream_id = stream_id;
+    pending->session_id = session_id;
+    pending->busy = true;
+    transcript_sinks_[stream_id] = pending;
+    streams_.erase(stream_id);
+
     if (options_.pool == nullptr || options_.loop == nullptr) {
         TranscriptOpenResult opened;
         std::string error;
@@ -987,13 +1072,11 @@ void MuxSession::dispatch_transcript_open(
                 error.empty() ? "failed to open transcript" : error,
                 false
             );
-            streams_.erase(stream_id);
+            drop_transcript_sink(stream_id);
             return;
         }
-        streams_.erase(stream_id);
-        std::shared_ptr<TranscriptSinkState> state(new TranscriptSinkState());
-        state->stream_id = stream_id;
-        state->session_id = session_id;
+        std::shared_ptr<TranscriptSinkState> state = pending;
+        state->busy = false;
         state->earliest_offset = opened.earliest_offset;
         state->total_bytes = opened.total_bytes;
         transcript_sinks_[stream_id] = state;
@@ -1038,7 +1121,8 @@ void MuxSession::dispatch_transcript_open(
                 if (!owner) {
                     return;
                 }
-                if (owner->streams_.find(captured_stream) == owner->streams_.end()) {
+                const auto waiting = owner->transcript_sinks_.find(captured_stream);
+                if (waiting == owner->transcript_sinks_.end()) {
                     return;
                 }
                 if (!result->ok) {
@@ -1049,13 +1133,11 @@ void MuxSession::dispatch_transcript_open(
                         result->error.empty() ? "failed to open transcript" : result->error,
                         false
                     );
-                    owner->streams_.erase(captured_stream);
+                    owner->drop_transcript_sink(captured_stream);
                     return;
                 }
-                owner->streams_.erase(captured_stream);
-                std::shared_ptr<TranscriptSinkState> state(new TranscriptSinkState());
-                state->stream_id = captured_stream;
-                state->session_id = session_id;
+                std::shared_ptr<TranscriptSinkState> state = waiting->second;
+                state->busy = false;
                 state->earliest_offset = result->opened.earliest_offset;
                 state->total_bytes = result->opened.total_bytes;
                 owner->transcript_sinks_[captured_stream] = state;
@@ -1071,6 +1153,11 @@ void MuxSession::dispatch_transcript_open(
                     string_to_bytes(remote_exec::wire::encode(wire_result).dump()),
                     false
                 );
+                if (!state->input.empty()) {
+                    owner->process_transcript_sink(captured_stream);
+                } else if (state->peer_fin_received) {
+                    owner->on_stream_closed(captured_stream);
+                }
             });
         });
     if (!posted) {
@@ -1081,7 +1168,7 @@ void MuxSession::dispatch_transcript_open(
             "transcript worker queue is full",
             true
         );
-        streams_.erase(stream_id);
+        drop_transcript_sink(stream_id);
     }
 }
 
@@ -1300,6 +1387,14 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                     result->message = "invalid transcript append header";
                     break;
                 }
+                if (header.length > remote_exec::contract::limits::kMaxEnvelopeBytes - 1U
+                    || header.from_offset > UINT64_MAX - header.length) {
+                    result->has_error = true;
+                    result->error_kind = remote_exec::contract::ErrorKind::InvalidInput;
+                    result->code = "bad_request";
+                    result->message = "transcript append range is out of bounds";
+                    break;
+                }
                 state->pending_append = true;
                 state->pending_from = header.from_offset;
                 state->pending_length = header.length;
@@ -1354,8 +1449,15 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
             if (kind == remote_exec::contract::MessageKind::TranscriptClose) {
                 remote_exec::wire::TranscriptClose close;
                 std::string status = "exited";
-                if (!parsed.is_discarded()
-                    && remote_exec::wire::decode(parsed, &close, &decode_error)) {
+                if (parsed.is_discarded()
+                    || !remote_exec::wire::decode(parsed, &close, &decode_error)) {
+                    result->has_error = true;
+                    result->error_kind = remote_exec::contract::ErrorKind::InvalidInput;
+                    result->code = "bad_request";
+                    result->message = "invalid transcript close";
+                    break;
+                }
+                {
                     if (close.terminal_reason
                         == remote_exec::wire::TerminalReason::CapacityEvicted) {
                         status = "capacity_evicted";
@@ -1367,6 +1469,11 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 result->close_stream = true;
                 break;
             }
+            result->has_error = true;
+            result->error_kind = remote_exec::contract::ErrorKind::InvalidInput;
+            result->code = "bad_request";
+            result->message = "unexpected transcript sink message";
+            break;
         }
 
         std::shared_ptr<MuxSession> self = weak.lock();
@@ -1386,6 +1493,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
             }
             std::shared_ptr<TranscriptSinkState> held = state_it->second;
             held->busy = false;
+            const bool received_more = !held->input.empty();
             if (!result->leftover.empty()) {
                 held->input
                     .insert(held->input.begin(), result->leftover.begin(), result->leftover.end());
@@ -1420,8 +1528,10 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 }
                 return;
             }
-            if (!held->input.empty()) {
+            if (received_more) {
                 owner->process_transcript_sink(captured_stream);
+            } else if (held->peer_fin_received) {
+                owner->on_stream_closed(captured_stream);
             }
         });
     });
@@ -1734,7 +1844,13 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                         if (ack.terminal) {
                             result->terminal_ack = true;
                         }
+                    } else {
+                        result->invalid = true;
+                        break;
                     }
+                } else {
+                    result->invalid = true;
+                    break;
                 }
             }
             std::shared_ptr<MuxSession> self = weak.lock();
@@ -1754,6 +1870,7 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                 }
                 std::shared_ptr<ExecAttachState> held = state_it->second;
                 held->input_busy = false;
+                const bool received_more = !held->input.empty();
                 if (result->caller_fetch && owner->options_.exec != nullptr) {
                     owner->options_.exec->touch_session(held->daemon_session_id);
                 }
@@ -1792,12 +1909,13 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     );
                     return;
                 }
-                if (held->peer_fin_received) {
-                    owner->drop_exec_attach(captured_stream);
-                    return;
-                }
-                if (!held->input.empty()) {
+                if (received_more) {
                     owner->process_exec_attach_input(captured_stream);
+                } else if (held->peer_fin_received) {
+                    if (!held->input.empty() && owner->options_.reset) {
+                        owner->options_.reset(captured_stream);
+                    }
+                    owner->drop_exec_attach(captured_stream);
                 }
             });
         });
@@ -2377,6 +2495,11 @@ void MuxSession::dispatch_transfer_export(
                     string_to_bytes(remote_exec::wire::encode(roots).dump()),
                     false
                 );
+                if (!held->input.empty()) {
+                    owner->process_transfer_export_input(captured_stream);
+                } else if (held->peer_fin_received) {
+                    owner->on_stream_closed(captured_stream);
+                }
             });
         }
     );
@@ -2544,6 +2667,11 @@ void MuxSession::dispatch_transfer_import(
                     string_to_bytes(remote_exec::wire::encode(result->plan.accept).dump()),
                     false
                 );
+                if (!held->input.empty()) {
+                    owner->process_transfer_import_input(captured_stream);
+                } else if (held->peer_fin_received) {
+                    owner->on_stream_closed(captured_stream);
+                }
             });
         }
     );
@@ -2714,6 +2842,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t stream_id) {
                 }
                 std::shared_ptr<TransferExportState> held = state_it->second;
                 held->busy = false;
+                const bool received_more = !held->input.empty();
                 if (!result->leftover.empty()) {
                     held->input.insert(
                         held->input.begin(),
@@ -2736,8 +2865,11 @@ void MuxSession::process_transfer_export_input(std::uint32_t stream_id) {
                 }
                 if (result->start_export) {
                     owner->schedule_export(captured_stream);
-                } else if (!held->input.empty()) {
+                }
+                if (received_more) {
                     owner->process_transfer_export_input(captured_stream);
+                } else if (held->peer_fin_received) {
+                    owner->on_stream_closed(captured_stream);
                 }
             });
         });
@@ -2918,6 +3050,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t stream_id) {
             }
             std::shared_ptr<TransferImportState> held = state_it->second;
             held->busy = false;
+            const bool received_more = !held->input.empty();
             if (!result->leftover.empty()) {
                 held->input
                     .insert(held->input.begin(), result->leftover.begin(), result->leftover.end());
@@ -2943,8 +3076,10 @@ void MuxSession::process_transfer_import_input(std::uint32_t stream_id) {
                 owner->drop_transfer(captured_stream);
                 return;
             }
-            if (!held->input.empty()) {
+            if (received_more) {
                 owner->process_transfer_import_input(captured_stream);
+            } else if (held->peer_fin_received) {
+                owner->on_stream_closed(captured_stream);
             }
         });
     });

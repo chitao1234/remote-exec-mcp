@@ -11,6 +11,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,9 +54,40 @@ using remote_exec::mux::EventType;
 using remote_exec::mux::Mode;
 
 thread_local std::deque<Event> pending_events;
+thread_local std::map<std::uint32_t, std::vector<std::uint8_t>> pending_frames;
+
+// Exercise the real connection's short-read/short-write offsets and repeated
+// WouldBlock transitions without relying on TCP packet boundaries or sleeps.
+class FragmentedStream : public Stream {
+public:
+    explicit FragmentedStream(const std::shared_ptr<Stream>& stream)
+        : inner_(stream), pause_write_(false) {}
+    SOCKET native_fd() const override { return inner_->native_fd(); }
+    ReadResult read(char* data, std::size_t size) override {
+        return inner_->read(data, std::min<std::size_t>(size, 3U));
+    }
+    WriteResult write(const char* data, std::size_t size) override {
+        if (pause_write_) {
+            pause_write_ = false;
+            return WriteResult(IoStatus::WouldBlock, 0U);
+        }
+        pause_write_ = true;
+        return inner_->write(data, std::min<std::size_t>(size, 2U));
+    }
+    void close() override { inner_->close(); }
+
+private:
+    std::shared_ptr<Stream> inner_;
+    bool pause_write_;
+};
+
+std::shared_ptr<Stream> fragmented_stream(int fd) {
+    return std::shared_ptr<Stream>(new FragmentedStream(make_socket_stream(UniqueSocket(fd))));
+}
 
 void reset_pending_events() {
     pending_events.clear();
+    pending_frames.clear();
 }
 
 std::vector<std::uint8_t> string_bytes(const std::string& value) {
@@ -141,6 +173,15 @@ std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& bod
     return remote_exec::mux::encode_envelope(kind, string_bytes(body));
 }
 
+bool read_buffered(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    std::vector<std::uint8_t>* pending,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+);
+
 bool read_one(
     Connection& client,
     int fd,
@@ -156,6 +197,8 @@ void send_json(
     MessageKind kind,
     const std::string& body
 );
+
+std::string read_text_file(const test_fs::path& path);
 
 void test_handshake_control_and_target_info() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-file-rpc");
@@ -199,7 +242,7 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
 
-    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
 
     std::thread loop_thread([&loop]() { loop.run(); });
@@ -354,6 +397,118 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(error.value("kind", std::string()) == "invalid_input");
     TEST_ASSERT(error.value("code", std::string()) == "bad_request");
 
+    const int udp_socket = ::socket(AF_INET, SOCK_DGRAM, 0);
+    TEST_ASSERT(udp_socket >= 0);
+    sockaddr_in udp_address;
+    std::memset(&udp_address, 0, sizeof(udp_address));
+    udp_address.sin_family = AF_INET;
+    udp_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_ASSERT(
+        ::bind(udp_socket, reinterpret_cast<const sockaddr*>(&udp_address), sizeof(udp_address))
+        == 0
+    );
+    socklen_t udp_address_len = sizeof(udp_address);
+    TEST_ASSERT(
+        ::getsockname(udp_socket, reinterpret_cast<sockaddr*>(&udp_address), &udp_address_len) == 0
+    );
+    remote_exec::wire::ForwardRegister udp_registration;
+    udp_registration.forward_id = "fragmented-udp";
+    udp_registration.role = remote_exec::wire::ForwardRole::Connect;
+    udp_registration.protocol = remote_exec::wire::ForwardProtocol::Udp;
+    udp_registration.listen_endpoint = "127.0.0.1:0";
+    udp_registration.connect_endpoint = "127.0.0.1:" + std::to_string(ntohs(udp_address.sin_port));
+    send_json(
+        client,
+        client_fd,
+        control,
+        MessageKind::ForwardRegister,
+        remote_exec::wire::encode(udp_registration).dump()
+    );
+    MessageKind udp_kind = MessageKind::Error;
+    std::vector<std::uint8_t> udp_body;
+    TEST_ASSERT(read_one(client, client_fd, control, &udp_kind, &udp_body));
+    TEST_ASSERT(udp_kind == MessageKind::ForwardRegisterAck);
+    const auto registration_result = Json::parse(bytes_string(udp_body), nullptr, false);
+    TEST_ASSERT(registration_result.find("error") == registration_result.end());
+    auto dial_udp = [&]() {
+        std::uint32_t stream_id = 0U;
+        TEST_ASSERT(client.open_stream(&stream_id));
+        remote_exec::wire::ForwardDial dial;
+        dial.forward_id = udp_registration.forward_id;
+        dial.stream_seq = stream_id;
+        dial.peer = "127.0.0.1:12345";
+        send_json(
+            client,
+            client_fd,
+            stream_id,
+            MessageKind::ForwardDial,
+            remote_exec::wire::encode(dial).dump()
+        );
+        return stream_id;
+    };
+    const std::uint32_t invalid_udp = dial_udp();
+    send_json(
+        client,
+        client_fd,
+        invalid_udp,
+        MessageKind::DatagramHeader,
+        "{\"peer\":\"127.0.0.1:12345\",\"length\":2}"
+    );
+    const auto bad_datagram = request_frame(MessageKind::RawData, "x");
+    TEST_ASSERT(client.write_stream(invalid_udp, bad_datagram.data(), bad_datagram.size()));
+    pump(client, client_fd);
+    Event reset;
+    TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, invalid_udp, 3000U, &reset));
+    TEST_ASSERT(wait_socket_readable(udp_socket, 20U) == 0);
+    const std::uint32_t valid_udp = dial_udp();
+    send_json(
+        client,
+        client_fd,
+        valid_udp,
+        MessageKind::DatagramHeader,
+        "{\"peer\":\"127.0.0.1:12345\",\"length\":0}"
+    );
+    const auto empty_datagram = request_frame(MessageKind::RawData, "");
+    TEST_ASSERT(client.write_stream(valid_udp, empty_datagram.data(), empty_datagram.size()));
+    pump(client, client_fd);
+    TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+    char datagram_byte;
+    TEST_ASSERT(::recv(udp_socket, &datagram_byte, 1U, 0) == 0);
+    TEST_ASSERT(client.reset_stream(valid_udp));
+    pump(client, client_fd);
+    ::close(udp_socket);
+
+    // Every truncated request prefix must fail without dispatching the write,
+    // while the next complete request on this same connection still succeeds.
+    const auto mutation = request_frame(
+        MessageKind::FileWriteRequest,
+        "{\"path\":\"uncommitted.txt\",\"content\":\"value\",\"max_bytes\":1024}"
+    );
+    for (std::size_t cut = 0U; cut < mutation.size(); ++cut) {
+        std::uint32_t interrupted = 0U;
+        TEST_ASSERT(client.open_stream(&interrupted));
+        if (cut != 0U) {
+            TEST_ASSERT(client.write_stream(interrupted, mutation.data(), cut));
+        }
+        TEST_ASSERT(client.finish_stream(interrupted));
+        pump(client, client_fd);
+        MessageKind error_kind = MessageKind::Hello;
+        std::vector<std::uint8_t> error_body;
+        TEST_ASSERT(read_one(client, client_fd, interrupted, &error_kind, &error_body));
+        TEST_ASSERT(error_kind == MessageKind::Error);
+        TEST_ASSERT(!test_fs::exists(root / "uncommitted.txt"));
+    }
+    std::uint32_t completed = 0U;
+    TEST_ASSERT(client.open_stream(&completed));
+    TEST_ASSERT(client.write_stream(completed, mutation.data(), mutation.size()));
+    TEST_ASSERT(client.finish_stream(completed));
+    pump(client, client_fd);
+    MessageKind completion_kind = MessageKind::Error;
+    std::vector<std::uint8_t> completion_body;
+    TEST_ASSERT(read_one(client, client_fd, completed, &completion_kind, &completion_body));
+    TEST_ASSERT(completion_kind == MessageKind::FileWriteResponse);
+    TEST_ASSERT(read_text_file(root / "uncommitted.txt") == "value");
+
     loop.post([&service, &loop]() {
         service.close_all();
         loop.stop();
@@ -369,14 +524,7 @@ bool read_one(
     MessageKind* kind,
     std::vector<std::uint8_t>* body
 ) {
-    Event event;
-    if (!wait_event(client, fd, EventType::StreamData, stream_id, 3000UL, &event)) {
-        return false;
-    }
-    TEST_ASSERT(client.consume_stream(stream_id, event.data.size()));
-    std::size_t consumed = 0U;
-    return remote_exec::mux::decode_envelope(event.data, kind, body, &consumed)
-           && consumed == event.data.size();
+    return read_buffered(client, fd, stream_id, &pending_frames[stream_id], kind, body);
 }
 
 bool read_buffered(
@@ -387,6 +535,7 @@ bool read_buffered(
     MessageKind* kind,
     std::vector<std::uint8_t>* body
 ) {
+    const auto deadline = platform::monotonic_ms() + 3000U;
     for (;;) {
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
             if (it->type == EventType::StreamData && it->stream_id == stream_id) {
@@ -409,6 +558,16 @@ bool read_buffered(
         }
         if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
             return false;
+        }
+        if (platform::monotonic_ms() >= deadline) {
+            return false;
+        }
+        for (const auto& event : pending_events) {
+            if (event.stream_id == stream_id
+                && (event.type == EventType::StreamClosed
+                    || event.type == EventType::StreamReset)) {
+                return false;
+            }
         }
         const int ready = wait_socket_readable(fd, 50);
         if (ready > 0) {
@@ -442,8 +601,10 @@ void send_json(
     const std::string& body
 ) {
     const std::vector<std::uint8_t> frame = request_frame(kind, body);
-    TEST_ASSERT(client.write_stream(stream_id, frame.data(), frame.size()));
-    pump(client, fd);
+    for (std::size_t offset = 0U; offset < frame.size(); ++offset) {
+        TEST_ASSERT(client.write_stream(stream_id, frame.data() + offset, 1U));
+        pump(client, fd);
+    }
 }
 
 std::string read_text_file(const test_fs::path& path) {
@@ -495,7 +656,7 @@ void test_transcript_sink_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
 
     std::thread loop_thread([&loop]() { loop.run(); });
@@ -591,6 +752,34 @@ void test_transcript_sink_over_mux() {
     TEST_ASSERT(kind == MessageKind::RawData);
     TEST_ASSERT(bytes_string(body) == "hello");
 
+    std::uint32_t interrupted_sink = 0U;
+    TEST_ASSERT(client.open_stream(&interrupted_sink));
+    send_json(
+        client,
+        client_fd,
+        interrupted_sink,
+        MessageKind::TranscriptOpen,
+        "{\"public_session_id\":\"sess_cpp_sink\"}"
+    );
+    TEST_ASSERT(read_one(client, client_fd, interrupted_sink, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
+    send_json(
+        client,
+        client_fd,
+        interrupted_sink,
+        MessageKind::TranscriptAppendHeader,
+        "{\"from_offset\":5,\"length\":3}"
+    );
+    const auto partial_payload = request_frame(MessageKind::RawData, "bad");
+    TEST_ASSERT(
+        client.write_stream(interrupted_sink, partial_payload.data(), partial_payload.size() - 1U)
+    );
+    TEST_ASSERT(client.finish_stream(interrupted_sink));
+    pump(client, client_fd);
+    TEST_ASSERT(read_one(client, client_fd, interrupted_sink, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello");
+
     send_json(
         client,
         client_fd,
@@ -654,7 +843,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    service.adopt(1U, 0U, fragmented_stream(fds[0]), std::string());
     std::thread loop_thread([&loop]() { loop.run(); });
     const int client_fd = fds[1];
 
@@ -818,7 +1007,7 @@ void test_transfer_roundtrip_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
 
     std::thread loop_thread([&loop]() { loop.run(); });
@@ -940,6 +1129,9 @@ void test_transfer_roundtrip_over_mux() {
         MessageKind::TransferComplete,
         remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
     );
+
+    TEST_ASSERT(client.finish_stream(import_stream));
+    pump(client, client_fd);
 
     bool import_complete = false;
     for (int frame_index = 0; frame_index < 100 && !import_complete; ++frame_index) {
@@ -1121,7 +1313,7 @@ void test_exec_rpc_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    std::shared_ptr<Stream> server_stream = make_socket_stream(UniqueSocket(fds[0]));
+    std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
 
     std::atomic<bool> ticking(true);
@@ -2165,7 +2357,7 @@ void test_forward_quota_details_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    service.adopt(1U, 0U, fragmented_stream(fds[0]), std::string());
     std::thread loop_thread([&loop]() { loop.run(); });
     const int client_fd = fds[1];
 
@@ -2261,7 +2453,7 @@ void test_transcript_quota_details_over_mux() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    service.adopt(1U, 0U, make_socket_stream(UniqueSocket(fds[0])), std::string());
+    service.adopt(1U, 0U, fragmented_stream(fds[0]), std::string());
     std::thread loop_thread([&loop]() { loop.run(); });
     const int client_fd = fds[1];
 

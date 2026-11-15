@@ -170,6 +170,35 @@ impl BrokerFixture {
         result
     }
 
+    /// Rotation can occur before a test has created its first session/forward.
+    /// Retry only the explicit no-link error, raised before dispatch. Never
+    /// replay a request that may have reached the daemon or hide a later loss.
+    pub async fn call_tool_when_connected(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult {
+        let deadline = tokio::time::Instant::now() + MULTI_TARGET_READY_TIMEOUT;
+        loop {
+            let result = self.raw_call_tool(name, arguments.clone()).await;
+            if !result.is_error {
+                return result;
+            }
+            let message = result.structured_content["error"]["message"]
+                .as_str()
+                .unwrap_or("");
+            let not_dispatched = message
+                .starts_with("daemon transport error: daemon mux connection to `")
+                && message.ends_with(" is reconnecting");
+            assert!(
+                not_dispatched && tokio::time::Instant::now() < deadline,
+                "tool did not reach its connected setup state: {}",
+                result.text_output
+            );
+            tokio::time::sleep(MULTI_TARGET_READY_POLL).await;
+        }
+    }
+
     pub async fn call_tool_error(&self, name: &str, arguments: serde_json::Value) -> String {
         let result = self.raw_call_tool(name, arguments).await;
         assert!(

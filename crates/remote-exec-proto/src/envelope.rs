@@ -17,7 +17,7 @@ pub enum EnvelopeError {
 
 /// Encode a message as `varint(kind + body len) | kind | body`.
 pub fn encode_frame(kind: MessageKind, body: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
-    let total = body.len() + 1;
+    let total = body.len().checked_add(1).ok_or(EnvelopeError::TooLarge)?;
     if total as u64 > limits::MAX_ENVELOPE_BYTES {
         return Err(EnvelopeError::TooLarge);
     }
@@ -30,11 +30,7 @@ pub fn encode_frame(kind: MessageKind, body: &[u8]) -> Result<Vec<u8>, EnvelopeE
 
 /// Decode one frame. Returns the kind, the body, and the bytes consumed.
 pub fn decode_frame(bytes: &[u8]) -> Result<(MessageKind, &[u8], usize), EnvelopeError> {
-    let (length, prefix) = read_varint(bytes)?;
-    let length = usize::try_from(length).map_err(|_| EnvelopeError::TooLarge)?;
-    if length == 0 || length as u64 > limits::MAX_ENVELOPE_BYTES {
-        return Err(EnvelopeError::TooLarge);
-    }
+    let (length, prefix) = decode_length(bytes)?;
     let end = prefix.checked_add(length).ok_or(EnvelopeError::TooLarge)?;
     if bytes.len() < end {
         return Err(EnvelopeError::Truncated);
@@ -57,18 +53,24 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-fn read_varint(bytes: &[u8]) -> Result<(u64, usize), EnvelopeError> {
+/// Decode and bound the canonical envelope length prefix shared by buffered and async readers.
+pub fn decode_length(bytes: &[u8]) -> Result<(usize, usize), EnvelopeError> {
     let mut value = 0u64;
-    let mut shift = 0u32;
-    for (index, byte) in bytes.iter().enumerate() {
-        if index >= 10 {
+    for (index, &byte) in bytes.iter().enumerate() {
+        if index >= 10 || (index == 9 && byte > 1) {
             return Err(EnvelopeError::InvalidVarint);
         }
-        value |= u64::from(byte & 0x7f) << shift;
+        value |= u64::from(byte & 0x7f) << (index * 7);
         if byte & 0x80 == 0 {
-            return Ok((value, index + 1));
+            if index > 0 && byte == 0 {
+                return Err(EnvelopeError::InvalidVarint);
+            }
+            if value == 0 || value > limits::MAX_ENVELOPE_BYTES {
+                return Err(EnvelopeError::TooLarge);
+            }
+            let length = usize::try_from(value).map_err(|_| EnvelopeError::TooLarge)?;
+            return Ok((length, index + 1));
         }
-        shift += 7;
     }
     Err(EnvelopeError::Truncated)
 }

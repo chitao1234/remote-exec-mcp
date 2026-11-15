@@ -561,46 +561,38 @@ async fn run_udp_listener(
         tracing::debug!(forward_id = %forward_id, %error, "UDP forward preface failed");
         return;
     }
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = stream.into_split();
     let read_cancel = cancel.clone();
     let read_socket = socket.clone();
-    let read_task = tokio::spawn(async move {
-        let mut pending_peer: Option<String> = None;
+    let mut read_task = tokio::spawn(async move {
+        let mut pending_header = None;
         loop {
             let frame = tokio::select! {
                 _ = read_cancel.cancelled() => break,
                 frame = read_frame(&mut reader) => frame,
             };
-            match frame {
-                Ok((MessageKind::DatagramHeader, body)) => {
-                    match serde_json::from_slice::<DatagramHeader>(&body) {
-                        Ok(header) => pending_peer = Some(header.peer),
-                        Err(_) => break,
-                    }
-                }
-                Ok((MessageKind::RawData, body)) => {
-                    if let Some(peer) = pending_peer.take() {
-                        if let Ok(peer) = peer.parse::<SocketAddr>() {
-                            if let Err(error) = read_socket.send_to(&body, peer).await {
-                                let domain = system_error::write_error(&peer.to_string(), &error);
-                                tracing::debug!(
-                                    kind = %domain.kind.as_str(),
-                                    details = ?domain.details,
-                                    message = %domain.message,
-                                    "UDP forward send failed"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(_) => break,
+            let Ok((kind, body)) = frame else {
+                break;
+            };
+            let datagram = match decode_datagram_frame(&mut pending_header, kind, body) {
+                Ok(datagram) => datagram,
                 Err(_) => break,
+            };
+            if let Some((peer, body)) = datagram {
+                let Ok(peer) = peer.parse::<SocketAddr>() else {
+                    break;
+                };
+                if let Err(error) = read_socket.send_to(&body, peer).await {
+                    let domain = system_error::write_error(&peer.to_string(), &error);
+                    tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
+                        message = %domain.message, "UDP forward send failed");
+                    break;
+                }
             }
         }
     });
     let write_cancel = cancel.clone();
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         let mut buffer = vec![0u8; 65_536];
         loop {
             let received = tokio::select! {
@@ -643,9 +635,11 @@ async fn run_udp_listener(
     });
     tokio::select! {
         _ = cancel.cancelled() => {}
-        _ = read_task => {}
-        _ = write_task => {}
+        _ = &mut read_task => {}
+        _ = &mut write_task => {}
     }
+    read_task.abort();
+    write_task.abort();
 }
 
 async fn relay_udp_connect(
@@ -655,7 +649,7 @@ async fn relay_udp_connect(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let destination = resolve_endpoint(connect_endpoint).await?;
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = stream.into_split();
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(256);
     let writer_task = tokio::spawn(async move {
         while let Some((peer, bytes)) = reply_rx.recv().await {
@@ -689,7 +683,7 @@ async fn relay_udp_connect(
             tokio::task::JoinHandle<()>,
         ),
     > = HashMap::new();
-    let mut pending_peer: Option<String> = None;
+    let mut pending_header = None;
     loop {
         let frame = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -699,85 +693,78 @@ async fn relay_udp_connect(
             Ok(frame) => frame,
             Err(_) => break,
         };
-        match kind {
-            MessageKind::DatagramHeader => match serde_json::from_slice::<DatagramHeader>(&body) {
-                Ok(header) => pending_peer = Some(header.peer),
-                Err(_) => break,
-            },
-            MessageKind::RawData => {
-                let Some(peer) = pending_peer.take() else {
-                    continue;
-                };
-                let socket = match peers.get(&peer) {
-                    Some((socket, _, _)) => socket.clone(),
-                    None => {
-                        if peers.len() >= max_udp_peers {
-                            tracing::debug!(
-                                peer = %peer,
-                                limit = max_udp_peers,
-                                "UDP forward peer rejected at the daemon peer limit"
-                            );
-                            continue;
-                        }
-                        let family = if destination.is_ipv6() {
-                            "[::]:0"
-                        } else {
-                            "0.0.0.0:0"
-                        };
-                        let socket = Arc::new(UdpSocket::bind(family).await.map_err(|error| {
-                            anyhow::Error::new(system_error::bind_error(family, &error))
-                        })?);
-                        let reply_tx = reply_tx.clone();
-                        let peer_for_reply = peer.clone();
-                        let socket_for_read = socket.clone();
-                        let read_cancel = cancel.child_token();
-                        let peer_cancel = read_cancel.clone();
-                        let task = tokio::spawn(async move {
-                            let mut buffer = vec![0u8; 65_536];
-                            loop {
-                                let received = tokio::select! {
-                                    _ = read_cancel.cancelled() => break,
-                                    received = socket_for_read.recv_from(&mut buffer) => received,
-                                };
-                                let (length, _) = match received {
-                                    Ok(received) => received,
-                                    Err(error) => {
-                                        let domain =
-                                            system_error::read_error(&peer_for_reply, &error);
-                                        tracing::debug!(
-                                            kind = %domain.kind.as_str(),
-                                            details = ?domain.details,
-                                            message = %domain.message,
-                                            "UDP forward peer read failed"
-                                        );
-                                        break;
-                                    }
-                                };
-                                if reply_tx
-                                    .send((peer_for_reply.clone(), buffer[..length].to_vec()))
-                                    .await
-                                    .is_err()
-                                {
+        let datagram = match decode_datagram_frame(&mut pending_header, kind, body) {
+            Ok(datagram) => datagram,
+            Err(_) => break,
+        };
+        if let Some((peer, body)) = datagram {
+            let socket = match peers.get(&peer) {
+                Some((socket, _, _)) => socket.clone(),
+                None => {
+                    if peers.len() >= max_udp_peers {
+                        tracing::debug!(
+                            peer = %peer,
+                            limit = max_udp_peers,
+                            "UDP forward peer rejected at the daemon peer limit"
+                        );
+                        continue;
+                    }
+                    let family = if destination.is_ipv6() {
+                        "[::]:0"
+                    } else {
+                        "0.0.0.0:0"
+                    };
+                    let socket = Arc::new(UdpSocket::bind(family).await.map_err(|error| {
+                        anyhow::Error::new(system_error::bind_error(family, &error))
+                    })?);
+                    let reply_tx = reply_tx.clone();
+                    let peer_for_reply = peer.clone();
+                    let socket_for_read = socket.clone();
+                    let read_cancel = cancel.child_token();
+                    let peer_cancel = read_cancel.clone();
+                    let task = tokio::spawn(async move {
+                        let mut buffer = vec![0u8; 65_536];
+                        loop {
+                            let received = tokio::select! {
+                                _ = read_cancel.cancelled() => break,
+                                received = socket_for_read.recv_from(&mut buffer) => received,
+                            };
+                            let (length, _) = match received {
+                                Ok(received) => received,
+                                Err(error) => {
+                                    let domain = system_error::read_error(&peer_for_reply, &error);
+                                    tracing::debug!(
+                                        kind = %domain.kind.as_str(),
+                                        details = ?domain.details,
+                                        message = %domain.message,
+                                        "UDP forward peer read failed"
+                                    );
                                     break;
                                 }
+                            };
+                            if reply_tx
+                                .send((peer_for_reply.clone(), buffer[..length].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
-                        });
-                        peers.insert(peer.clone(), (socket.clone(), peer_cancel, task));
-                        socket
-                    }
-                };
-                if let Err(error) = socket.send_to(&body, destination).await {
-                    let domain = system_error::write_error(&destination.to_string(), &error);
-                    tracing::debug!(
-                        kind = %domain.kind.as_str(),
-                        details = ?domain.details,
-                        message = %domain.message,
-                        "UDP forward send failed"
-                    );
-                    continue;
+                        }
+                    });
+                    peers.insert(peer.clone(), (socket.clone(), peer_cancel, task));
+                    socket
                 }
+            };
+            if let Err(error) = socket.send_to(&body, destination).await {
+                let domain = system_error::write_error(&destination.to_string(), &error);
+                tracing::debug!(
+                    kind = %domain.kind.as_str(),
+                    details = ?domain.details,
+                    message = %domain.message,
+                    "UDP forward send failed"
+                );
+                continue;
             }
-            _ => break,
         }
     }
     writer_task.abort();
@@ -786,6 +773,33 @@ async fn relay_udp_connect(
         task.abort();
     }
     Ok(())
+}
+
+/// Headers and payloads form one datagram; a new header cannot replace an
+/// unfinished datagram, and incomplete payloads never reach a UDP socket.
+fn decode_datagram_frame(
+    pending: &mut Option<DatagramHeader>,
+    kind: MessageKind,
+    body: Vec<u8>,
+) -> Result<Option<(String, Vec<u8>)>, ()> {
+    match kind {
+        MessageKind::DatagramHeader if pending.is_none() => {
+            let header: DatagramHeader = serde_json::from_slice(&body).map_err(|_| ())?;
+            if header.length > 65_536 {
+                return Err(());
+            }
+            *pending = Some(header);
+            Ok(None)
+        }
+        MessageKind::RawData => {
+            let header = pending.take().ok_or(())?;
+            if header.length as usize != body.len() {
+                return Err(());
+            }
+            Ok(Some((header.peer, body)))
+        }
+        _ => Err(()),
+    }
 }
 
 fn log_relay_error(forward_id: &str, protocol: &str, error: &anyhow::Error) {
