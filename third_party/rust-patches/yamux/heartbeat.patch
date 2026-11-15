@@ -1,68 +1,6 @@
---- a/src/connection/rtt.rs
-+++ b/src/connection/rtt.rs
-@@ -44,24 +44,26 @@
-     }
- 
-     pub(crate) fn next_ping(&mut self) -> Option<Frame<Ping>> {
--        let state = &mut self.inner.lock().state;
--
--        match state {
--            RttState::AwaitingPong { .. } => return None,
--            RttState::Waiting { next } => {
--                if *next > Instant::now() {
--                    return None;
--                }
-+        {
-+            let inner = self.inner.lock();
-+            match inner.state {
-+                RttState::AwaitingPong { .. } => return None,
-+                RttState::Waiting { next } if next > Instant::now() => return None,
-+                RttState::Waiting { .. } => {}
-             }
-         }
-+        Some(self.force_ping())
-+    }
- 
-+    /// Queue an explicitly scheduled probe, superseding an old RTT sample.
-+    pub(crate) fn force_ping(&mut self) -> Frame<Ping> {
-         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
--        *state = RttState::AwaitingPong {
-+        self.inner.lock().state = RttState::AwaitingPong {
-             sent_at: Instant::now(),
-             id,
-         };
-         log::debug!("sending ping {id}");
--        Some(Frame::ping(id))
-+        Frame::ping(id)
-     }
- 
-     pub(crate) fn handle_pong(&mut self, received_id: u32) -> Action {
-@@ -69,15 +71,15 @@
- 
-         let (sent_at, expected_id) = match inner.state {
-             RttState::Waiting { .. } => {
--                log::error!("received unexpected pong {received_id}");
--                return Action::Terminate(Frame::protocol_error());
-+                log::debug!("ignoring stale pong {received_id}");
-+                return Action::None;
-             }
-             RttState::AwaitingPong { sent_at, id } => (sent_at, id),
-         };
- 
-         if received_id != expected_id {
--            log::error!("received pong with {received_id} but expected {expected_id}");
--            return Action::Terminate(Frame::protocol_error());
-+            log::debug!("ignoring pong {received_id} while awaiting {expected_id}");
-+            return Action::None;
-         }
- 
-         let rtt = sent_at.elapsed();
 --- a/src/connection.rs
 +++ b/src/connection.rs
-@@ -93,6 +93,30 @@
-         }
-     }
- 
+@@ -95,0 +96,24 @@
 +    /// Schedule a native Ping. A previous explicit probe is superseded.
 +    /// Drive `poll_next_inbound` and inspect `take_ping_ack` to observe completion.
 +    pub fn request_ping(&mut self) -> Result<u32> {
@@ -87,42 +25,18 @@
 +        }
 +    }
 +
-     /// Poll for a new outbound stream.
-     ///
-     /// This function will fail if the current state does not allow opening new outbound streams.
-@@ -301,6 +325,9 @@
-     new_outbound_stream_waker: Option<Waker>,
- 
-     rtt: rtt::Rtt,
+@@ -303,0 +328,3 @@
 +    pending_probe: Option<Frame<Ping>>,
 +    probe_id: Option<u32>,
 +    probe_ack: Option<(u32, web_time::Duration)>,
- 
-     /// A stream's `max_stream_receive_window` can grow beyond [`DEFAULT_CREDIT`], see
-     /// [`Stream::next_window_update`]. This field is the sum of the bytes by which all streams'
-@@ -375,6 +402,9 @@
-             pending_write_frame: None,
-             new_outbound_stream_waker: None,
-             rtt: rtt::Rtt::new(),
+@@ -377,0 +405,3 @@
 +            pending_probe: None,
 +            probe_id: None,
 +            probe_ack: None,
-             accumulated_max_stream_windows: Default::default(),
-         }
-     }
-@@ -404,7 +434,7 @@
-                 // Note `next_ping` does not register a waker and thus if not called regularly (idle
-                 // connection) no ping is sent. This is deliberate as an idle connection does not
-                 // need RTT measurements to increase its stream receive window.
+@@ -407 +437 @@
 -                if let Some(frame) = self.rtt.next_ping() {
 +                if let Some(frame) = self.pending_probe.take().or_else(|| self.rtt.next_ping()) {
-                     self.socket.start_send_unpin(frame.into())?;
-                     continue;
-                 }
-@@ -789,7 +819,12 @@
-     fn on_ping(&mut self, frame: &Frame<Ping>) -> Action {
-         let stream_id = frame.header().stream_id();
-         if frame.header().flags().contains(header::ACK) {
+@@ -792 +822,6 @@
 -            return self.rtt.handle_pong(frame.id());
 +            let action = self.rtt.handle_pong(frame.id());
 +            if self.probe_id == Some(frame.id()) {
@@ -130,6 +44,42 @@
 +                self.probe_ack = self.rtt.get().map(|rtt| (frame.id(), rtt));
 +            }
 +            return action;
-         }
-         if stream_id == CONNECTION_ID || self.streams.contains_key(&stream_id) {
-             let mut hdr = Header::ping(frame.header().id());
+--- a/src/connection/rtt.rs
++++ b/src/connection/rtt.rs
+@@ -47,8 +47,6 @@
+-        let state = &mut self.inner.lock().state;
+-
+-        match state {
+-            RttState::AwaitingPong { .. } => return None,
+-            RttState::Waiting { next } => {
+-                if *next > Instant::now() {
+-                    return None;
+-                }
++        {
++            let inner = self.inner.lock();
++            match inner.state {
++                RttState::AwaitingPong { .. } => return None,
++                RttState::Waiting { next } if next > Instant::now() => return None,
++                RttState::Waiting { .. } => {}
+@@ -56,0 +55,2 @@
++        Some(self.force_ping())
++    }
+@@ -57,0 +58,2 @@
++    /// Queue an explicitly scheduled probe, superseding an old RTT sample.
++    pub(crate) fn force_ping(&mut self) -> Frame<Ping> {
+@@ -59 +61 @@
+-        *state = RttState::AwaitingPong {
++        self.inner.lock().state = RttState::AwaitingPong {
+@@ -64 +66 @@
+-        Some(Frame::ping(id))
++        Frame::ping(id)
+@@ -72,2 +74,2 @@
+-                log::error!("received unexpected pong {received_id}");
+-                return Action::Terminate(Frame::protocol_error());
++                log::debug!("ignoring stale pong {received_id}");
++                return Action::None;
+@@ -79,2 +81,2 @@
+-            log::error!("received pong with {received_id} but expected {expected_id}");
+-            return Action::Terminate(Frame::protocol_error());
++            log::debug!("ignoring pong {received_id} while awaiting {expected_id}");
++            return Action::None;
