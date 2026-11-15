@@ -1596,7 +1596,7 @@ async fn close_during_connect_side_outage_releases_the_listener() {
 
     let closed = cluster
         .broker
-        .call_tool(
+        .raw_call_tool(
             "forward_ports",
             serde_json::json!({
                 "action": "close",
@@ -1604,7 +1604,24 @@ async fn close_during_connect_side_outage_releases_the_listener() {
             }),
         )
         .await;
-    assert!(!closed.is_error, "close failed: {}", closed.text_output);
+    assert!(closed.is_error, "offline side cannot confirm cleanup yet");
+    assert_eq!(
+        closed.structured_content["error"]["code"],
+        "request_timeout"
+    );
+    let closing = cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({
+                "action":"list", "forward_ids":[forward_id],
+            }),
+        )
+        .await;
+    assert_eq!(
+        closing.structured_content["forwards"][0]["phase"],
+        "closing"
+    );
 
     let started = std::time::Instant::now();
     loop {
@@ -1621,6 +1638,35 @@ async fn close_during_connect_side_outage_releases_the_listener() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
+    }
+
+    // The original owner finishes the missing side once the same daemon
+    // reconnects, without another close call or broker restart.
+    cluster.daemon_b.start_proxy().await;
+    let started = std::time::Instant::now();
+    loop {
+        let listed = cluster
+            .broker
+            .call_tool(
+                "forward_ports",
+                serde_json::json!({
+                    "action":"list", "forward_ids":[forward_id],
+                }),
+            )
+            .await;
+        if listed.structured_content["forwards"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "closing forward did not finish cleanup: {}",
+            listed.text_output
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
