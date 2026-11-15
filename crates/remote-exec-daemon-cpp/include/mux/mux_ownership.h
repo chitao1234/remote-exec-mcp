@@ -22,6 +22,7 @@ public:
     void release_session(const std::string& daemon_session_id);
     bool session_registered(const std::string& daemon_session_id);
     bool check_session(const std::string& broker_id, const std::string& daemon_session_id);
+    unsigned long registered_session_count(const std::string& broker_id);
 
     bool reserve_forward(const std::string& broker_id, std::string* error);
     void release_forward(const std::string& broker_id);

@@ -19,7 +19,7 @@ use remote_exec_proto::transfer::TransferLimits;
 use crate::{
     daemon_client::DaemonClientError,
     port_forward,
-    session_store::{SessionRecord, SessionStore, TranscriptEndpoint},
+    session_store::{SessionRecord, SessionReservation, SessionStore, TranscriptEndpoint},
     target::{CachedDaemonInfo, RemoteTargetHandle, TargetHandle},
 };
 
@@ -84,6 +84,7 @@ pub struct BrokerState {
     pub(crate) host_sandbox: Option<CompiledFilesystemSandbox>,
     pub(crate) host_filesystem: BrokerHostFilesystemConfig,
     pub(crate) sessions: SessionStore,
+    exec_admission: Arc<tokio::sync::Mutex<()>>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     transfers_in_flight: Arc<AtomicUsize>,
@@ -153,6 +154,19 @@ pub(crate) struct ExecSessionWrite {
     pub(crate) public_session_id: Option<String>,
 }
 
+pub(crate) struct ExecMappingReservation {
+    slot: Option<SessionReservation>,
+    pub(crate) evicted_session_ids: Vec<String>,
+}
+
+impl ExecMappingReservation {
+    pub(crate) fn commit_slot(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.commit();
+        }
+    }
+}
+
 impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
         Self {
@@ -169,6 +183,7 @@ impl BrokerState {
             host_sandbox: init.host_sandbox,
             host_filesystem: init.host_filesystem,
             sessions: init.sessions,
+            exec_admission: Arc::new(tokio::sync::Mutex::new(())),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -179,6 +194,77 @@ impl BrokerState {
 
     pub(crate) fn configured_target_count(&self) -> usize {
         self.targets.len()
+    }
+
+    pub(crate) async fn reserve_exec_mapping(&self) -> anyhow::Result<ExecMappingReservation> {
+        let _admission = self.exec_admission.lock().await;
+        let mut evicted = Vec::new();
+        loop {
+            let used = self.sessions.len().await + self.sessions.pending_count();
+            if used < self.sessions.capacity() {
+                return Ok(ExecMappingReservation {
+                    slot: Some(self.sessions.reserve_slot()),
+                    evicted_session_ids: evicted,
+                });
+            }
+            let Some(victim) = self.sessions.eviction_candidate().await else {
+                return Err(Error::new(
+                    RpcErrorCode::ExecSessionLimitExceeded,
+                    "exec session mapping capacity is exhausted",
+                )
+                .into());
+            };
+            self.evict_exec_mapping(&victim).await?;
+            evicted.push(victim.session_id);
+        }
+    }
+
+    pub(crate) async fn evict_lru_exec_mapping_for_daemon(
+        &self,
+        daemon_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let _admission = self.exec_admission.lock().await;
+        let Some(victim) = self.sessions.eviction_candidate_for_daemon(daemon_id).await else {
+            return Ok(None);
+        };
+        self.evict_exec_mapping(&victim).await?;
+        Ok(Some(victim.session_id))
+    }
+
+    async fn evict_exec_mapping(&self, victim: &SessionRecord) -> anyhow::Result<()> {
+        if !victim.finished {
+            let view = self
+                .exec_view_inner(&victim.session_id, true)
+                .await
+                .with_context(|| {
+                    format!(
+                        "could not attach while evicting session `{}`",
+                        victim.session_id
+                    )
+                })?;
+            if view.status() == crate::exec_transcripts::ExecViewStatus::Running {
+                self.sessions.set_evicting(&victim.session_id, true).await?;
+                view.mark_capacity_evicted();
+                if let Err(error) = self.terminate_mapped_session(victim).await {
+                    view.clear_capacity_evicted();
+                    let _ = self.sessions.set_evicting(&victim.session_id, false).await;
+                    return Err(error);
+                }
+                if !view.wait_until_finished(Duration::from_secs(10)).await {
+                    anyhow::bail!(
+                        "timed out waiting for evicted session `{}` to finish",
+                        victim.session_id
+                    );
+                }
+            } else {
+                self.sessions.mark_finished(&victim.session_id).await?;
+            }
+        }
+        self.sessions.remove(&victim.session_id).await?;
+        if let Some(transcripts) = &self.exec_transcripts {
+            transcripts.remove(&victim.session_id).await;
+        }
+        Ok(())
     }
 
     pub(crate) fn begin_transfer(&self) -> TransferGuard {
@@ -637,6 +723,7 @@ impl BrokerState {
         daemon_instance_id: &str,
         session_command: &str,
         stream: crate::exec_stream::ExecStream,
+        reservation: &mut ExecMappingReservation,
     ) -> anyhow::Result<Option<StartedExecStream>> {
         let Some(transcripts) = &self.exec_transcripts else {
             return Ok(None);
@@ -650,6 +737,7 @@ impl BrokerState {
                 session_command,
             )
             .await?;
+        reservation.commit_slot();
         let transcript = match self.view_transcript_for(&record).await {
             Ok(transcript) => transcript,
             Err(error) => {
@@ -675,11 +763,13 @@ impl BrokerState {
                 return Err(error.into());
             }
         };
+        view.set_acker(stream.acker());
         crate::exec_transcripts::spawn_relay(
             backend,
             view.clone(),
             daemon_session_id.to_string(),
             stream,
+            self.sessions.clone(),
         );
         Ok(Some(StartedExecStream {
             public_session_id: record.session_id,
@@ -691,11 +781,22 @@ impl BrokerState {
         &self,
         public_session_id: &str,
     ) -> Option<std::sync::Arc<crate::exec_transcripts::ExecView>> {
+        self.exec_view_inner(public_session_id, false).await
+    }
+
+    async fn exec_view_inner(
+        &self,
+        public_session_id: &str,
+        allow_evicting: bool,
+    ) -> Option<std::sync::Arc<crate::exec_transcripts::ExecView>> {
         let transcripts = self.exec_transcripts.as_ref()?;
+        let record = self.sessions.get(public_session_id).await?;
+        if record.evicting && !allow_evicting {
+            return None;
+        }
         if let Some(view) = transcripts.view(public_session_id).await {
             return Some(view);
         }
-        let record = self.sessions.get(public_session_id).await?;
         let transcript = match self.view_transcript_for(&record).await {
             Ok(transcript) => transcript,
             Err(error) => {
@@ -775,11 +876,13 @@ impl BrokerState {
                 return None;
             }
         };
+        view.set_acker(stream.acker());
         crate::exec_transcripts::spawn_relay(
             backend,
             view.clone(),
             record.daemon_session_id.clone(),
             stream,
+            self.sessions.clone(),
         );
         Some(view)
     }
@@ -842,6 +945,14 @@ impl BrokerState {
             )
             .into());
         };
+        if record.evicting {
+            return Err(Error::new(
+                RpcErrorCode::UnknownSession,
+                format!("session `{public_session_id}` is being retired"),
+            )
+            .into());
+        }
+        self.sessions.record_use(public_session_id).await?;
         let target_name = self.resolve_session_target(&record).await?;
         record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());
@@ -928,6 +1039,35 @@ impl BrokerState {
             response,
             public_session_id,
         })
+    }
+
+    pub(crate) async fn terminate_mapped_session(
+        &self,
+        record: &SessionRecord,
+    ) -> anyhow::Result<()> {
+        let target_name = self.resolve_session_target(record).await?;
+        let target = self.verified_target(&target_name).await?;
+        let info = target
+            .cached_daemon_info_after_verification(&target_name)
+            .await?;
+        anyhow::ensure!(
+            info.capabilities.supports_exec,
+            "target `{target_name}` does not support command execution"
+        );
+        let result = target
+            .exec_terminate(&remote_exec_proto::wire_contract::ExecTerminateRequest {
+                daemon_session_id: record.daemon_session_id.clone(),
+            })
+            .await;
+        match result {
+            Ok(response) if response.terminated => {}
+            Ok(_) => anyhow::bail!("daemon did not confirm exec termination"),
+            Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {}
+            Err(error) => {
+                self.normalize_target_result(&target_name, Err(error))?;
+            }
+        }
+        Ok(())
     }
 
     async fn file_tool_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {

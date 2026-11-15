@@ -19,6 +19,8 @@ pub enum RpcOperation {
     ExecStart,
     /// Write stdin or poll an exec session.
     ExecWrite,
+    /// Terminate an owned exec session and wait for output capture to finish.
+    ExecTerminate,
     /// Apply a patch.
     PatchApply,
     /// Read an image.
@@ -38,6 +40,7 @@ impl RpcOperation {
             Self::TargetInfo => MessageKind::TargetInfoRequest,
             Self::ExecStart => MessageKind::ExecStartRequest,
             Self::ExecWrite => MessageKind::ExecWriteRequest,
+            Self::ExecTerminate => MessageKind::ExecTerminateRequest,
             Self::PatchApply => MessageKind::PatchApplyRequest,
             Self::ImageRead => MessageKind::ImageReadRequest,
             Self::FileRead => MessageKind::FileReadRequest,
@@ -52,6 +55,7 @@ impl RpcOperation {
             Self::TargetInfo => MessageKind::TargetInfoResponse,
             Self::ExecStart => MessageKind::ExecStartResponse,
             Self::ExecWrite => MessageKind::ExecWriteResponse,
+            Self::ExecTerminate => MessageKind::ExecTerminateResponse,
             Self::PatchApply => MessageKind::PatchApplyResponse,
             Self::ImageRead => MessageKind::ImageReadResponse,
             Self::FileRead => MessageKind::FileReadResponse,
@@ -66,6 +70,7 @@ impl RpcOperation {
             MessageKind::TargetInfoRequest => Some(Self::TargetInfo),
             MessageKind::ExecStartRequest => Some(Self::ExecStart),
             MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
+            MessageKind::ExecTerminateRequest => Some(Self::ExecTerminate),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
             MessageKind::ImageReadRequest => Some(Self::ImageRead),
             MessageKind::FileReadRequest => Some(Self::FileRead),

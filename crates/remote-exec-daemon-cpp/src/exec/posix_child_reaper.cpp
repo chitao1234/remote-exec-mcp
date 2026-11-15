@@ -30,6 +30,7 @@
 namespace {
 
 BasicMutex g_mutex;
+BasicCondVar g_reaped_cond;
 std::set<pid_t> g_registered;
 std::map<pid_t, int> g_reaped;
 int g_signal_pipe_read = -1;
@@ -62,6 +63,7 @@ bool take_reaped_locked(pid_t pid, int* status) {
 void record_reaped(pid_t pid, int status) {
     if (g_registered.find(pid) != g_registered.end()) {
         g_reaped[pid] = status;
+        g_reaped_cond.broadcast();
     }
 }
 
@@ -150,6 +152,7 @@ void shutdown_posix_child_reaper() {
 }
 
 void register_posix_child(pid_t pid) {
+    install_posix_child_reaper();
     BasicLockGuard lock(g_mutex);
     g_registered.insert(pid);
 }
@@ -193,13 +196,39 @@ bool wait_posix_child_exit_impl(
 }
 
 bool poll_posix_child_exit(pid_t pid, int* status) {
-    return wait_posix_child_exit_impl(
-        pid,
-        status,
-        WNOHANG,
-        "lost child status after ECHILD; assuming zero exit status",
-        true
-    );
+    BasicLockGuard lock(g_mutex);
+    std::map<pid_t, int>::const_iterator cached = g_reaped.find(pid);
+    if (cached != g_reaped.end()) {
+        *status = cached->second;
+        return true;
+    }
+    int current = 0;
+    const pid_t result = posix_process::wait_pid(pid, &current, WNOHANG);
+    if (result == pid) {
+        record_reaped(pid, current);
+        *status = current;
+        return true;
+    }
+    if (result == 0) {
+        return false;
+    }
+    if (result < 0 && errno == ECHILD) {
+        cached = g_reaped.find(pid);
+        if (cached != g_reaped.end()) {
+            *status = cached->second;
+            return true;
+        }
+        g_registered.erase(pid);
+        log_message(
+            LOG_WARN,
+            "posix_child_reaper",
+            "lost child status after ECHILD; assuming zero exit status"
+        );
+        *status = 0;
+        g_reaped_cond.broadcast();
+        return true;
+    }
+    throw std::runtime_error(errno_error::operation_failed("waitpid", errno));
 }
 
 bool wait_posix_child_exit(pid_t pid, int* status) {
@@ -210,6 +239,20 @@ bool wait_posix_child_exit(pid_t pid, int* status) {
         "lost child status during blocking wait; assuming zero exit status",
         false
     );
+}
+
+bool wait_posix_child_exit_event(pid_t pid, int* status) {
+    BasicLockGuard lock(g_mutex);
+    while (true) {
+        if (take_reaped_locked(pid, status)) {
+            return true;
+        }
+        if (g_registered.find(pid) == g_registered.end()) {
+            *status = 0;
+            return true;
+        }
+        g_reaped_cond.wait(g_mutex);
+    }
 }
 
 #ifdef REMOTE_EXEC_CPP_TESTING

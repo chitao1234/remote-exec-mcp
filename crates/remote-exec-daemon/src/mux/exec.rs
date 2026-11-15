@@ -74,6 +74,9 @@ pub(crate) async fn serve_attach(
             if kind == MessageKind::ExecAck {
                 if let Ok(ack) = serde_json::from_slice::<ExecAck>(&body) {
                     ack_output.acknowledge(ack.through_offset).await;
+                    if ack.caller_fetch {
+                        ack_state.touch_exec_session(&ack_session_id).await;
+                    }
                     let output_state = ack_output.state();
                     if ack.terminal && output_state.finished() {
                         ack_state.retire_exec_session(&ack_session_id).await;

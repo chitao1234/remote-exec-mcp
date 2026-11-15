@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,12 @@ pub struct SessionRecord {
     pub session_command: String,
     #[serde(default)]
     pub delivered_offset: u64,
+    #[serde(default)]
+    pub last_used_order: u64,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default)]
+    pub evicting: bool,
     pub transcript_endpoint: TranscriptEndpoint,
 }
 
@@ -36,12 +43,36 @@ struct StoreFile {
     broker_id: String,
     #[serde(default)]
     sessions: BTreeMap<String, SessionRecord>,
+    #[serde(default)]
+    next_use_order: u64,
 }
 
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<Mutex<StoreFile>>,
     path: Arc<PathBuf>,
+    capacity: usize,
+    pending: Arc<AtomicUsize>,
+}
+
+pub(crate) struct SessionReservation {
+    pending: Option<Arc<AtomicUsize>>,
+}
+
+impl SessionReservation {
+    pub(crate) fn commit(mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Default for SessionStore {
@@ -51,18 +82,25 @@ impl Default for SessionStore {
                 version: STORE_VERSION,
                 broker_id: "broker-test".to_string(),
                 sessions: BTreeMap::new(),
+                next_use_order: 0,
             })),
             path: Arc::new(
                 std::env::temp_dir()
                     .join(format!("remote-exec-broker-store-{}", uuid::Uuid::new_v4()))
                     .join("sessions.json"),
             ),
+            capacity: crate::config::DEFAULT_MAX_EXEC_SESSIONS,
+            pending: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
 
 impl SessionStore {
-    pub async fn load(path: PathBuf, broker_id: &str) -> anyhow::Result<Self> {
+    pub async fn load(path: PathBuf, broker_id: &str, capacity: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            capacity > 0,
+            "session mapping capacity must be greater than zero"
+        );
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -96,12 +134,88 @@ impl SessionStore {
                 version: STORE_VERSION,
                 broker_id: broker_id.to_string(),
                 sessions: BTreeMap::new(),
+                next_use_order: 0,
             },
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(store_file)),
             path: Arc::new(path),
+            capacity,
+            pending: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub async fn len(&self) -> usize {
+        self.inner.lock().await.sessions.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn reserve_slot(&self) -> SessionReservation {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        SessionReservation {
+            pending: Some(self.pending.clone()),
+        }
+    }
+
+    pub async fn eviction_candidate(&self) -> Option<SessionRecord> {
+        let guard = self.inner.lock().await;
+        guard.sessions.values().min_by_key(eviction_order).cloned()
+    }
+
+    pub async fn eviction_candidate_for_daemon(&self, daemon_id: &str) -> Option<SessionRecord> {
+        let guard = self.inner.lock().await;
+        guard
+            .sessions
+            .values()
+            .filter(|record| record.daemon_id == daemon_id)
+            .min_by_key(eviction_order)
+            .cloned()
+    }
+
+    pub async fn set_evicting(&self, session_id: &str, evicting: bool) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock().await;
+        let Some(existing) = guard.sessions.get(session_id) else {
+            return Ok(());
+        };
+        if existing.evicting == evicting {
+            return Ok(());
+        }
+        let mut candidate = guard.clone();
+        if let Some(record) = candidate.sessions.get_mut(session_id) {
+            record.evicting = evicting;
+        }
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    pub async fn mark_finished(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock().await;
+        let Some(existing) = guard.sessions.get(session_id) else {
+            return Ok(());
+        };
+        if existing.finished {
+            return Ok(());
+        }
+        let mut candidate = guard.clone();
+        if let Some(record) = candidate.sessions.get_mut(session_id) {
+            record.finished = true;
+        }
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    fn bump_use_order(store: &mut StoreFile) -> u64 {
+        store.next_use_order = store.next_use_order.saturating_add(1);
+        store.next_use_order
     }
 
     #[cfg(test)]
@@ -145,6 +259,9 @@ impl SessionStore {
             daemon_instance_id,
             session_command,
             delivered_offset: 0,
+            last_used_order: Self::bump_use_order(&mut candidate),
+            finished: false,
+            evicting: false,
             transcript_endpoint,
         };
         candidate
@@ -161,15 +278,29 @@ impl SessionStore {
 
     pub async fn set_delivered_offset(&self, session_id: &str, offset: u64) -> anyhow::Result<()> {
         let mut guard = self.inner.lock().await;
-        let Some(existing) = guard.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if existing.delivered_offset >= offset {
+        if !guard.sessions.contains_key(session_id) {
             return Ok(());
         }
         let mut candidate = guard.clone();
+        let order = Self::bump_use_order(&mut candidate);
         if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.delivered_offset = offset;
+            record.delivered_offset = record.delivered_offset.max(offset);
+            record.last_used_order = order;
+        }
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    pub async fn record_use(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock().await;
+        if !guard.sessions.contains_key(session_id) {
+            return Ok(());
+        }
+        let mut candidate = guard.clone();
+        let order = Self::bump_use_order(&mut candidate);
+        if let Some(record) = candidate.sessions.get_mut(session_id) {
+            record.last_used_order = order;
         }
         self.persist(&candidate).await?;
         *guard = candidate;
@@ -241,6 +372,17 @@ impl SessionStore {
     }
 }
 
+fn eviction_order(record: &&SessionRecord) -> (u8, u64) {
+    let priority = if record.evicting {
+        0
+    } else if record.finished {
+        1
+    } else {
+        2
+    };
+    (priority, record.last_used_order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SessionRecord, SessionStore, TranscriptEndpoint};
@@ -254,6 +396,9 @@ mod tests {
             daemon_instance_id: instance.to_string(),
             session_command: "echo hi".to_string(),
             delivered_offset: 0,
+            last_used_order: 0,
+            finished: false,
+            evicting: false,
             transcript_endpoint: TranscriptEndpoint::EmbeddedLocal,
         }
     }
@@ -262,7 +407,9 @@ mod tests {
     async fn records_and_cursors_round_trip_through_the_state_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a").await.unwrap();
+        let store = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
         let session_id = remote_exec_host::ids::new_public_session_id();
         store
             .insert(record(&session_id, "target-a", "instance-a"))
@@ -271,7 +418,7 @@ mod tests {
         store.set_delivered_offset(&session_id, 42).await.unwrap();
         drop(store);
 
-        let loaded = SessionStore::load(path, "broker-a").await.unwrap();
+        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
         let restored = loaded.get(&session_id).await.unwrap();
         assert_eq!(restored.target, "target-a");
         assert_eq!(restored.daemon_id, "daemon-target-a");
@@ -296,7 +443,9 @@ mod tests {
     async fn state_for_another_broker_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a").await.unwrap();
+        let store = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
         store
             .insert(record(
                 &remote_exec_host::ids::new_public_session_id(),
@@ -305,7 +454,11 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(SessionStore::load(path.clone(), "broker-b").await.is_err());
+        assert!(
+            SessionStore::load(path.clone(), "broker-b", 64)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -313,14 +466,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         std::fs::write(&path, b"{not json").unwrap();
-        assert!(SessionStore::load(path, "broker-a").await.is_err());
+        assert!(SessionStore::load(path, "broker-a", 64).await.is_err());
     }
 
     #[tokio::test]
     async fn concurrent_mutations_are_serialized_and_durable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a").await.unwrap();
+        let store = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
         let mut tasks = Vec::new();
         for _ in 0..32 {
             let store = store.clone();
@@ -336,7 +491,7 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
-        let loaded = SessionStore::load(path, "broker-a").await.unwrap();
+        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
         let records = loaded.inner.lock().await.clone();
         assert_eq!(records.sessions.len(), 32);
         assert!(
@@ -350,7 +505,7 @@ mod tests {
     #[tokio::test]
     async fn remove_target_instance_preserves_other_target_and_new_instance_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a")
+        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
             .await
             .unwrap();
         let old = remote_exec_host::ids::new_public_session_id();
@@ -378,5 +533,46 @@ mod tests {
         assert!(store.get(&old).await.is_none());
         assert!(store.get(&new).await.is_some());
         assert!(store.get(&other).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn finished_and_least_recent_mappings_are_selected_for_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 2)
+            .await
+            .unwrap();
+        store
+            .insert(record("sess-a", "target-a", "instance-a"))
+            .await
+            .unwrap();
+        store
+            .insert(record("sess-b", "target-a", "instance-a"))
+            .await
+            .unwrap();
+        store.record_use("sess-b").await.unwrap();
+
+        store.mark_finished("sess-b").await.unwrap();
+        assert_eq!(
+            store.eviction_candidate().await.unwrap().session_id,
+            "sess-b"
+        );
+
+        store.remove("sess-b").await.unwrap();
+        assert_eq!(
+            store.eviction_candidate().await.unwrap().session_id,
+            "sess-a"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_mapping_reservations_count_against_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 1)
+            .await
+            .unwrap();
+        let reservation = store.reserve_slot();
+        assert_eq!(store.pending_count(), 1);
+        drop(reservation);
+        assert_eq!(store.pending_count(), 0);
     }
 }

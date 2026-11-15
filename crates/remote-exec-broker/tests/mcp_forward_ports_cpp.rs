@@ -148,7 +148,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
 }
 
 #[tokio::test]
-async fn broker_rejects_cpp_exec_sessions_when_daemon_limit_is_reached() {
+async fn broker_evicts_cpp_exec_session_and_retries_at_daemon_limit() {
     let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(
         "max_open_sessions = 2\n\
 yield_time_exec_command_default_ms = 1\n\
@@ -176,6 +176,10 @@ yield_time_write_stdin_input_min_ms = 1\n",
         .unwrap();
     assert!(!first.is_error, "first exec failed: {}", first.text_output);
     let first_session_id = first.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_output_path = first.structured_content["output_path"]
         .as_str()
         .unwrap()
         .to_string();
@@ -207,14 +211,27 @@ yield_time_write_stdin_input_min_ms = 1\n",
         .await
         .unwrap();
     assert!(
-        third.is_error,
-        "third exec should be rejected at the session limit"
+        !third.is_error,
+        "third exec should evict an older mapping and retry: {} ({:?})",
+        third.text_output, third.structured_content
     );
     assert!(
-        third.text_output.contains("exec_session_limit_exceeded")
-            || third.text_output.contains("too many open exec sessions"),
-        "unexpected limit error: {}",
-        third.text_output
+        third.structured_content["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| {
+                warning["code"] == "exec_session_evicted"
+                    && warning["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(&first_session_id))
+            })
+    );
+    assert!(
+        std::fs::read_to_string(first_output_path)
+            .unwrap()
+            .contains("first"),
+        "evicting the mapping should retain its transcript"
     );
 
     let first_poll = fixture
@@ -223,11 +240,10 @@ yield_time_write_stdin_input_min_ms = 1\n",
         .await
         .unwrap();
     assert!(
-        !first_poll.is_error,
-        "first poll failed: {}",
-        first_poll.text_output
+        first_poll.is_error,
+        "evicted session should no longer be mapped"
     );
-    assert_eq!(first_poll.structured_content["target"], "builder-cpp");
+    assert!(first_poll.text_output.contains("unknown_session"));
 
     let second_poll = fixture
         .client

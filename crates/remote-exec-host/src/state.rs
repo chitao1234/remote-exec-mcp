@@ -89,6 +89,26 @@ impl HostRuntimeState {
         self.sessions.output(session_id).await
     }
 
+    pub async fn exec_session_capacity(&self) -> (usize, usize, usize) {
+        (
+            self.sessions.len().await,
+            self.sessions.pending_count(),
+            self.sessions.limit(),
+        )
+    }
+
+    pub async fn touch_exec_session(&self, session_id: &str) {
+        self.sessions.touch(session_id).await;
+    }
+
+    pub async fn exec_session_eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
+        self.sessions.eviction_candidate(owner).await
+    }
+
+    pub async fn terminate_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.sessions.terminate_session(session_id).await
+    }
+
     /// Configure the daemon-side transcript sink store.
     pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {
         *self

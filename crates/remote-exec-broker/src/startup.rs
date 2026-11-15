@@ -76,6 +76,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     let sessions = SessionStore::load(
         config.state_dir().join("sessions.json"),
         &identity.broker_id,
+        config.max_exec_sessions,
     )
     .await
     .context("failed to load broker session state")?;
@@ -467,8 +468,8 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use crate::config::{
-        BrokerConfig, BrokerHealthRefreshConfig, LocalConfig, LocalTargetConfig, TargetConfig,
-        TargetTimeoutConfig,
+        BrokerConfig, BrokerHealthRefreshConfig, DEFAULT_MAX_EXEC_SESSIONS, LocalConfig,
+        LocalTargetConfig, TargetConfig, TargetTimeoutConfig,
     };
     #[cfg(not(feature = "broker-tls"))]
     use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
@@ -505,6 +506,7 @@ mod tests {
                 prepend_tool_names: true,
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
+                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 health_refresh: Default::default(),
                 reverse: None,
                 targets: BTreeMap::new(),
@@ -614,6 +616,7 @@ mod tests {
                 prepend_tool_names: true,
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
+                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 health_refresh: Default::default(),
                 reverse: None,
                 targets: BTreeMap::new(),
@@ -669,6 +672,7 @@ mod tests {
                 prepend_tool_names: true,
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
+                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 health_refresh: BrokerHealthRefreshConfig {
                     healthy_interval_ms: 50,
                     unhealthy_interval_ms: 50,
@@ -718,6 +722,7 @@ mod tests {
                 prepend_tool_names: true,
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
+                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 health_refresh: BrokerHealthRefreshConfig {
                     healthy_interval_ms: 1,
                     unhealthy_interval_ms: 1,
@@ -791,6 +796,7 @@ mod tests {
                 prepend_tool_names: true,
                 tools: Default::default(),
                 port_forward_limits: Default::default(),
+                max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 health_refresh: Default::default(),
                 reverse: None,
                 targets,

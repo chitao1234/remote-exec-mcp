@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 
+use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinInput};
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::rpc::{
     ExecCompletedResponse, ExecOutputResponse, ExecResponse, ExecRunningResponse, ExecStartRequest,
     ExecStartResponse, ExecWarning,
@@ -46,6 +48,8 @@ pub async fn exec_command(
         "exec command requested"
     );
 
+    let mut admission = state.reserve_exec_mapping().await?;
+
     let request = ExecStartRequest {
         cmd: input.cmd.clone(),
         workdir: input.workdir.clone(),
@@ -55,7 +59,29 @@ pub async fn exec_command(
         max_output_tokens: input.max_output_tokens,
         login: input.login,
     };
-    let response = state.exec_start(&input.target, &request).await?;
+    let response = match state.exec_start(&input.target, &request).await {
+        Ok(response) => response,
+        Err(error) if daemon_reports_owned_session_capacity(&error) => {
+            let (daemon_id, _) = state.target_daemon_identity(&input.target).await?;
+            let Some(evicted_session_id) =
+                state.evict_lru_exec_mapping_for_daemon(&daemon_id).await?
+            else {
+                return Err(error);
+            };
+            admission
+                .evicted_session_ids
+                .push(evicted_session_id.clone());
+            state
+                .exec_start(&input.target, &request)
+                .await
+                .with_context(|| {
+                    format!(
+                        "evicted mapped exec session `{evicted_session_id}` while recovering from daemon session capacity; retry failed"
+                    )
+                })?
+        }
+        Err(error) => return Err(error),
+    };
     validate_exec_response(&response)?;
 
     let session_command = input.cmd.clone();
@@ -63,7 +89,13 @@ pub async fn exec_command(
     if response.running() {
         let start = exec_start_response(response.clone())?;
         let daemon_instance_id = start.response.output().daemon_instance_id.clone();
-        let warnings = start.response.output().warnings.clone();
+        let mut warnings = start.response.output().warnings.clone();
+        warnings.extend(
+            admission
+                .evicted_session_ids
+                .iter()
+                .map(|session_id| ExecWarning::session_evicted(session_id)),
+        );
         if let Some(stream) = state
             .attach_exec(&input.target, &start.daemon_session_id, 0)
             .await?
@@ -75,6 +107,7 @@ pub async fn exec_command(
                     &daemon_instance_id,
                     &session_command,
                     stream,
+                    &mut admission,
                 )
                 .await?
             {
@@ -82,9 +115,10 @@ pub async fn exec_command(
                 view.wait_until_ready(INITIAL_READY_WAIT).await;
                 view.wait_until_received(view.target_total(), INITIAL_REPLAY_WAIT)
                     .await;
-                let fetch = view.fetch(input.max_output_tokens).await;
-                state
-                    .record_exec_delivered(&started.public_session_id, fetch.to_offset)
+                let fetch = view
+                    .fetch_and_persist(input.max_output_tokens, |offset| {
+                        state.record_exec_delivered(&started.public_session_id, offset)
+                    })
                     .await?;
                 let running = fetch.running;
                 let output = push_output(
@@ -119,6 +153,7 @@ pub async fn exec_command(
                 &session_command,
             )
             .await?;
+        admission.commit_slot();
         registered_session_id = Some(record.session_id);
     }
 
@@ -135,7 +170,28 @@ pub async fn exec_command(
         "exec command completed"
     );
 
-    exec_command_output(input.target, session_command, response, session_id)
+    exec_command_output(
+        input.target,
+        session_command,
+        response,
+        session_id,
+        admission
+            .evicted_session_ids
+            .iter()
+            .map(|session_id| ExecWarning::session_evicted(session_id))
+            .collect(),
+    )
+}
+
+fn daemon_reports_owned_session_capacity(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<DomainError>().is_some_and(|error| {
+        error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value()
+            && error
+                .details
+                .get("same_owner_sessions")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|count| count > 0)
+    })
 }
 
 pub async fn write_stdin(
@@ -246,9 +302,10 @@ async fn write_stdin_streamed(
         view.wait_for_change(delivered, INPUT_RELAY_WAIT).await;
     }
 
-    let fetch = view.fetch(input.max_output_tokens).await;
-    state
-        .record_exec_delivered(&input.session_id, fetch.to_offset)
+    let fetch = view
+        .fetch_and_persist(input.max_output_tokens, |offset| {
+            state.record_exec_delivered(&input.session_id, offset)
+        })
         .await?;
     let running = fetch.running;
     let output = push_output(
@@ -273,7 +330,9 @@ fn exec_command_output(
     session_command: String,
     response: ExecResponse,
     session_id: Option<String>,
+    additional_warnings: Vec<ExecWarning>,
 ) -> anyhow::Result<ToolCallOutput> {
+    let response = with_additional_warnings(response, additional_warnings);
     let output = response.output().clone();
     let text = prepend_warning_text(
         format_exec_text(
@@ -305,6 +364,22 @@ fn exec_command_output(
             warnings: output.warnings,
         })?,
     ))
+}
+
+fn with_additional_warnings(
+    response: ExecResponse,
+    additional_warnings: Vec<ExecWarning>,
+) -> ExecResponse {
+    match response {
+        ExecResponse::Running(mut response) => {
+            response.output.warnings.extend(additional_warnings);
+            ExecResponse::Running(response)
+        }
+        ExecResponse::Completed(mut response) => {
+            response.output.warnings.extend(additional_warnings);
+            ExecResponse::Completed(response)
+        }
+    }
 }
 
 fn write_stdin_output(

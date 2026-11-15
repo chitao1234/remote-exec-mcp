@@ -18,6 +18,8 @@ use serde::Deserialize;
 use crate::local;
 use crate::port_forward::BrokerPortForwardLimits;
 
+pub(crate) const DEFAULT_MAX_EXEC_SESSIONS: usize = 1_000_000;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfig {
     /// Explicit stable broker principal. Empty means generate/persist during
@@ -54,6 +56,8 @@ pub struct BrokerConfig {
     pub tools: BrokerToolsConfig,
     #[serde(default)]
     pub port_forward_limits: BrokerPortForwardLimits,
+    #[serde(default = "default_max_exec_sessions")]
+    pub max_exec_sessions: usize,
     #[serde(default = "default_connection_rotate_after_ms")]
     pub connection_rotate_after_ms: u64,
     #[serde(default)]
@@ -107,6 +111,10 @@ pub struct BrokerToolsConfig {
 
 const fn default_prepend_tool_names() -> bool {
     true
+}
+
+fn default_max_exec_sessions() -> usize {
+    DEFAULT_MAX_EXEC_SESSIONS
 }
 
 fn default_broker_id() -> String {
@@ -726,6 +734,10 @@ impl BrokerConfig {
         self.mcp.validate()?;
         self.exec_output.validate()?;
         self.port_forward_limits.validate()?;
+        anyhow::ensure!(
+            self.max_exec_sessions > 0,
+            "max_exec_sessions must be greater than zero"
+        );
         if let Some(LocalConfig::Embedded(local)) = &self.local {
             local.transfer_limits.validate()?;
         }

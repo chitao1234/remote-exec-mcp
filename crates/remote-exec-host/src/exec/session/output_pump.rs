@@ -145,7 +145,11 @@ impl SessionOutput {
         if let Some(pid) = pid {
             spawn_exit_waiter(pid, exit.clone());
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if let Some(pid) = pid {
+            spawn_windows_exit_waiter(pid, exit.clone());
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = pid;
         Self {
             inner: Arc::new(Inner {
@@ -162,6 +166,26 @@ impl SessionOutput {
 
     pub fn state(&self) -> OutputState {
         *self.inner.state.borrow()
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.inner.attachments.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_finished(&self, timeout: Duration) -> bool {
+        let mut changes = self.inner.state.subscribe();
+        if self.state().finished() {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                if changes.changed().await.is_err() || self.state().finished() {
+                    return self.state().finished();
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<OutputState> {
@@ -448,6 +472,43 @@ fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) {
     }
 }
 
+#[cfg(windows)]
+fn spawn_windows_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+
+    let spawned = std::thread::Builder::new()
+        .name("remote-exec-exit-waiter".to_string())
+        .spawn(move || {
+            let process =
+                unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+            if process.is_null() {
+                tracing::error!(pid, "failed to open process for exit waiter");
+                return;
+            }
+            let status = unsafe { WaitForSingleObject(process, INFINITE) };
+            let mut exit_code = 0;
+            let result = if status == WAIT_OBJECT_0
+                && unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0
+            {
+                SessionExit::Exited(exit_code as i32)
+            } else {
+                tracing::error!(pid, status, "failed while waiting for exec process exit");
+                SessionExit::Unknown
+            };
+            unsafe {
+                CloseHandle(process);
+            }
+            let _ = exit.send_replace(Some(result));
+        });
+    if let Err(error) = spawned {
+        tracing::error!(%error, pid, "failed to start exec exit waiter thread");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -457,6 +518,8 @@ mod tests {
     use crate::exec::canonical::TextSanitizer;
     use crate::exec::replay_log::ReplayLog;
 
+    #[cfg(windows)]
+    use super::SessionExit;
     use super::{SessionWriter, start_output_pump};
 
     fn replay(root: &std::path::Path, window_bytes: u64) -> ReplayLog {
@@ -496,6 +559,47 @@ mod tests {
         let exit =
             std::fs::read_to_string(root.path().join("daemon/instance/session/exit.json")).unwrap();
         assert!(exit.contains("\"exit_code\":null"), "{exit}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exit_waiter_reports_process_exit_without_exec_polling() {
+        let root = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "23"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (sender, receiver) = unbounded_channel();
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            Some(TextSanitizer::new()),
+            replay(root.path(), 1024),
+            Some(pid),
+        );
+        let mut exit = output.subscribe_exit();
+
+        let status = tokio::task::spawn_blocking(move || {
+            let mut child = child;
+            child.wait().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status.code(), Some(23));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while exit.borrow().is_none() {
+                exit.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the independent exit waiter should report the process status");
+        assert_eq!(*exit.borrow(), Some(SessionExit::Exited(23)));
+
+        drop(sender);
+        assert!(output.wait_finished(Duration::from_secs(5)).await);
+        assert_eq!(output.state().exit, Some(SessionExit::Exited(23)));
     }
 
     #[tokio::test]

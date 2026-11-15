@@ -73,6 +73,8 @@ pub enum MessageKind {
     ForwardRemoveAck,
     ExecAttach,
     ExecGap,
+    ExecTerminateRequest,
+    ExecTerminateResponse,
 }
 
 impl MessageKind {
@@ -130,6 +132,8 @@ impl MessageKind {
             Self::ForwardRemoveAck => 51,
             Self::ExecAttach => 52,
             Self::ExecGap => 53,
+            Self::ExecTerminateRequest => 54,
+            Self::ExecTerminateResponse => 55,
         }
     }
 
@@ -187,6 +191,8 @@ impl MessageKind {
             Self::ForwardRemoveAck => "ForwardRemoveAck",
             Self::ExecAttach => "ExecAttach",
             Self::ExecGap => "ExecGap",
+            Self::ExecTerminateRequest => "ExecTerminateRequest",
+            Self::ExecTerminateResponse => "ExecTerminateResponse",
         }
     }
 
@@ -244,6 +250,8 @@ impl MessageKind {
             51 => Some(Self::ForwardRemoveAck),
             52 => Some(Self::ExecAttach),
             53 => Some(Self::ExecGap),
+            54 => Some(Self::ExecTerminateRequest),
+            55 => Some(Self::ExecTerminateResponse),
             _ => None,
         }
     }

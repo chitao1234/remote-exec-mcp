@@ -315,6 +315,10 @@ bool decode(const Json& value, TerminalReason* out, std::string* error) {
         *out = TerminalReason::BrokerLost;
         return true;
     }
+    if (text == "capacity_evicted") {
+        *out = TerminalReason::CapacityEvicted;
+        return true;
+    }
     if (text == "abandoned") {
         *out = TerminalReason::Abandoned;
         return true;
@@ -330,6 +334,8 @@ Json encode(TerminalReason value) {
         return "daemon_restarted";
     case TerminalReason::BrokerLost:
         return "broker_lost";
+    case TerminalReason::CapacityEvicted:
+        return "capacity_evicted";
     case TerminalReason::Abandoned:
         return "abandoned";
     }
@@ -1557,6 +1563,55 @@ Json encode(const ExecWriteRequest& value) {
     if (value.pty_size.has) {
         out["pty_size"] = encode(value.pty_size.value);
     }
+    return out;
+}
+
+bool decode(const Json& value, ExecTerminateRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecTerminateRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecTerminateRequest.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecTerminateRequest.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecTerminateRequest& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    return out;
+}
+
+bool decode(const Json& value, ExecTerminateResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecTerminateResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("terminated");
+        if (it == value.end()) {
+            return fail("ExecTerminateResponse.terminated is required", error);
+        }
+        if (!decode_bool(*it, &out->terminated, "ExecTerminateResponse.terminated", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecTerminateResponse& value) {
+    Json out = Json::object();
+    out["terminated"] = value.terminated;
     return out;
 }
 
@@ -2994,6 +3049,16 @@ bool decode(const Json& value, ExecAck* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("caller_fetch");
+        if (it != value.end()) {
+            if (!decode_bool(*it, &out->caller_fetch, "ExecAck.caller_fetch", error)) {
+                return false;
+            }
+        } else {
+            out->caller_fetch = {};
+        }
+    }
     return true;
 }
 
@@ -3001,6 +3066,7 @@ Json encode(const ExecAck& value) {
     Json out = Json::object();
     out["through_offset"] = value.through_offset;
     out["terminal"] = value.terminal;
+    out["caller_fetch"] = value.caller_fetch;
     return out;
 }
 

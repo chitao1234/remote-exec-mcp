@@ -46,6 +46,7 @@ public:
     virtual std::string read_output(bool block, bool* eof, std::string* carry) = 0;
     virtual std::string flush_carry(std::string* carry) = 0;
     virtual bool has_exited(int* exit_code, int* signal) = 0;
+    virtual void wait_for_exit(int* exit_code, int* signal) = 0;
     virtual void terminate() = 0;
     virtual bool terminate_descendants() { return false; }
     // Descriptor that becomes readable when output is available, or -1 when

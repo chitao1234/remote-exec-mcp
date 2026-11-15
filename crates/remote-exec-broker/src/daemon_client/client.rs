@@ -206,6 +206,15 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn exec_terminate(
+        &self,
+        request: &remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
+        self.rpc_link()?
+            .exec_terminate(request, self.request_timeout)
+            .await
+    }
+
     pub async fn patch_apply(
         &self,
         req: &PatchApplyRequest,

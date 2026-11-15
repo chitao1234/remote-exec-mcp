@@ -812,6 +812,10 @@ void MuxSession::dispatch_request(
         dispatch_exec(stream_id, kind, body);
         return;
     }
+    if (kind == remote_exec::contract::MessageKind::ExecTerminateRequest) {
+        dispatch_exec_terminate(stream_id, body);
+        return;
+    }
 
     send_error(
         stream_id,
@@ -1351,9 +1355,13 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 remote_exec::wire::TranscriptClose close;
                 std::string status = "exited";
                 if (!parsed.is_discarded()
-                    && remote_exec::wire::decode(parsed, &close, &decode_error)
-                    && close.terminal_reason != remote_exec::wire::TerminalReason::Exited) {
-                    status = "lost";
+                    && remote_exec::wire::decode(parsed, &close, &decode_error)) {
+                    if (close.terminal_reason
+                        == remote_exec::wire::TerminalReason::CapacityEvicted) {
+                        status = "capacity_evicted";
+                    } else if (close.terminal_reason != remote_exec::wire::TerminalReason::Exited) {
+                        status = "lost";
+                    }
                 }
                 (void)store->close(state->session_id, status, nullptr);
                 result->close_stream = true;
@@ -1680,11 +1688,12 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
     }
 
     struct BatchResult {
-        BatchResult() : leftover(), invalid(false), terminal_ack(false) {}
+        BatchResult() : leftover(), invalid(false), terminal_ack(false), caller_fetch(false) {}
 
         std::vector<std::uint8_t> leftover;
         bool invalid;
         bool terminal_ack;
+        bool caller_fetch;
     };
 
     state->input_busy = true;
@@ -1719,6 +1728,9 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     if (!parsed.is_discarded()
                         && remote_exec::wire::decode(parsed, &ack, &decode_error)) {
                         state->output->trim_to(ack.through_offset, false);
+                        if (ack.caller_fetch) {
+                            result->caller_fetch = true;
+                        }
                         if (ack.terminal) {
                             result->terminal_ack = true;
                         }
@@ -1742,6 +1754,9 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                 }
                 std::shared_ptr<ExecAttachState> held = state_it->second;
                 held->input_busy = false;
+                if (result->caller_fetch && owner->options_.exec != nullptr) {
+                    owner->options_.exec->touch_session(held->daemon_session_id);
+                }
                 if (!result->leftover.empty()) {
                     held->input.insert(
                         held->input.begin(),
@@ -1851,13 +1866,16 @@ void MuxSession::dispatch_exec(
         if (options_.ownership) {
             std::string ownership_error;
             if (!options_.ownership->reserve_session(broker_id_, &ownership_error)) {
+                Json details{{"limit", "broker"}, {"resource", "sessions"}};
+                details["same_owner_sessions"] =
+                    options_.ownership->registered_session_count(broker_id_);
                 send_error_with_details(
                     stream_id,
                     remote_exec::contract::ErrorKind::ResourceExhausted,
                     "exec_session_limit_exceeded",
                     ownership_error,
                     false,
-                    Json{{"limit", "broker"}, {"resource", "sessions"}}
+                    details
                 );
                 streams_.erase(stream_id);
                 return;
@@ -1932,6 +1950,14 @@ void MuxSession::dispatch_exec(
                 }
             }
         }
+        if (held.has_error && start_request && ownership != nullptr
+            && held.error.code == "exec_session_limit_exceeded") {
+            if (!held.error.details.is_object()) {
+                held.error.details = Json::object();
+            }
+            held.error.details["same_owner_sessions"] =
+                ownership->registered_session_count(owning_broker);
+        }
         loop->post([weak, stream_id, response_kind, held]() {
             std::shared_ptr<MuxSession> self = weak.lock();
             if (!self) {
@@ -1960,6 +1986,117 @@ void MuxSession::dispatch_exec(
     } else {
         options_.exec->write_async(write, done);
     }
+}
+
+void MuxSession::dispatch_exec_terminate(
+    std::uint32_t stream_id,
+    const std::vector<std::uint8_t>& body
+) {
+    if (options_.exec == nullptr || options_.loop == nullptr) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unavailable,
+            "unavailable",
+            "exec service unavailable",
+            true
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
+    remote_exec::wire::ExecTerminateRequest request;
+    std::string decode_error;
+    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &request, &decode_error)
+        || request.daemon_session_id.empty()) {
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::InvalidInput,
+            "bad_request",
+            decode_error.empty() ? "invalid exec terminate request" : decode_error,
+            false
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    if (options_.ownership) {
+        if (!options_.ownership->session_registered(request.daemon_session_id)) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::NotFound,
+                "unknown_session",
+                "Unknown daemon session",
+                false
+            );
+            streams_.erase(stream_id);
+            return;
+        }
+        if (!options_.ownership->check_session(broker_id_, request.daemon_session_id)) {
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::PermissionDenied,
+                "unauthorized",
+                "session belongs to another broker",
+                false
+            );
+            streams_.erase(stream_id);
+            return;
+        }
+    }
+
+    const std::uint64_t timeout_ms =
+        options_.config != nullptr ? options_.config->request_timeout_ms : 300000UL;
+    std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    rpc_timers_[stream_id] =
+        loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+            std::shared_ptr<MuxSession> self = weak.lock();
+            if (self) {
+                self->on_rpc_timeout(stream_id);
+            }
+        });
+    std::shared_ptr<MuxOwnership> ownership = options_.ownership;
+    const std::string daemon_session_id = request.daemon_session_id;
+    options_.exec->terminate_async(
+        request.daemon_session_id,
+        [weak, loop, stream_id, ownership, daemon_session_id](
+            bool terminated,
+            const std::string& error
+        ) {
+            if (terminated && ownership) {
+                ownership->release_session(daemon_session_id);
+            }
+            loop->post([weak, stream_id, terminated, error]() {
+                std::shared_ptr<MuxSession> self = weak.lock();
+                if (!self) {
+                    return;
+                }
+                self->cancel_rpc_timer(stream_id);
+                if (self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
+                    return;
+                }
+                if (!terminated) {
+                    self->send_error(
+                        stream_id,
+                        remote_exec::contract::ErrorKind::Timeout,
+                        "request_timeout",
+                        error.empty() ? "timed out waiting for terminated exec output to drain"
+                                      : error,
+                        true
+                    );
+                } else {
+                    remote_exec::wire::ExecTerminateResponse response;
+                    response.terminated = true;
+                    self->send_stream(
+                        remote_exec::contract::MessageKind::ExecTerminateResponse,
+                        stream_id,
+                        string_to_bytes(remote_exec::wire::encode(response).dump()),
+                        true
+                    );
+                }
+                self->streams_.erase(stream_id);
+            });
+        }
+    );
 }
 
 void MuxSession::send_error(

@@ -32,6 +32,13 @@ impl ExecWarning {
             format!("Target `{target}` now has {open_sessions} open exec sessions."),
         )
     }
+
+    pub fn session_evicted(session_id: &str) -> Self {
+        Self::new(
+            WarningCode::ExecSessionEvicted,
+            format!("Older exec session `{session_id}` was evicted to make room."),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

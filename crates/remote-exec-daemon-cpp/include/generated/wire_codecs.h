@@ -103,6 +103,12 @@ Json encode(const ExecStartRequest& value);
 bool decode(const Json& value, ExecWriteRequest* out, std::string* error);
 Json encode(const ExecWriteRequest& value);
 
+bool decode(const Json& value, ExecTerminateRequest* out, std::string* error);
+Json encode(const ExecTerminateRequest& value);
+
+bool decode(const Json& value, ExecTerminateResponse* out, std::string* error);
+Json encode(const ExecTerminateResponse& value);
+
 bool decode(const Json& value, ExecWarning* out, std::string* error);
 Json encode(const ExecWarning& value);
 

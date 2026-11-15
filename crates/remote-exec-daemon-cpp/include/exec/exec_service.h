@@ -32,6 +32,7 @@ struct ExecRpcOutcome {
 };
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
+using ExecTerminateCallback = std::function<void(bool, const std::string&)>;
 
 // Owns command sessions and advances them from one loop. Process spawn and
 // stdin writes run on the blocking pool; output, exit detection, and waiter
@@ -56,6 +57,8 @@ public:
     // Completion runs on the session loop.
     void start_async(const remote_exec::wire::ExecStartRequest& request, const ExecCallback& done);
     void write_async(const remote_exec::wire::ExecWriteRequest& request, const ExecCallback& done);
+    void terminate_async(const std::string& session_id, const ExecTerminateCallback& done);
+    void touch_session(const std::string& session_id);
 
     void tick();
     void cancel_all();
@@ -105,6 +108,8 @@ private:
     void complete_waiters_for_session(const std::shared_ptr<ExecSession>& session);
     void complete_waiter(const std::shared_ptr<ExecWaiter>& waiter);
     void attach_output(const std::shared_ptr<ExecSession>& session);
+    void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
+    void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void remove_session(const std::shared_ptr<ExecSession>& session);
     void retire_session(const std::shared_ptr<ExecSession>& session);

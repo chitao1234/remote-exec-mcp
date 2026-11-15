@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use remote_exec_proto::rpc::{
     ExecResponse, ExecStartRequest, ExecStartResponse, ExecWarning, ExecWriteRequest, RpcErrorCode,
 };
+use remote_exec_proto::wire_contract::ExecTerminateResponse;
 
 use crate::{
     AppState, HostRpcError, config::YieldTimeOperation, error::logged_bad_request,
@@ -26,6 +27,14 @@ pub async fn exec_start_local(
     state: Arc<AppState>,
     req: ExecStartRequest,
 ) -> Result<ExecResponse, HostRpcError> {
+    exec_start_local_for_owner(state, req, "local").await
+}
+
+pub async fn exec_start_local_for_owner(
+    state: Arc<AppState>,
+    req: ExecStartRequest,
+    owner: &str,
+) -> Result<ExecResponse, HostRpcError> {
     if !state.config.allow_exec {
         return Err(logged_bad_request(
             RpcErrorCode::ExecDisabled,
@@ -34,6 +43,13 @@ pub async fn exec_start_local(
     }
     log_exec_start_request(&state, &req);
     let prepared = prepare_exec_start(&state, &req)?;
+    let reservation = state.sessions.reserve_slot(owner).await.map_err(|_| {
+        HostRpcError::new(
+            RpcErrorCode::ExecSessionLimitExceeded,
+            "exec session limit reached",
+        )
+        .with_details(serde_json::json!({"limit": "daemon", "resource": "sessions"}))
+    })?;
     let daemon_session_id = crate::ids::new_exec_session_id();
     let mut session = session::spawn_with_windows_pty_backend_override(
         &prepared.command,
@@ -75,6 +91,7 @@ pub async fn exec_start_local(
         session,
         output,
         req.max_output_tokens,
+        reservation,
     )
     .await?;
     tracing::info!(
@@ -150,6 +167,46 @@ pub async fn exec_write_local(
         "exec_write left process running"
     );
     Ok(response)
+}
+
+pub async fn exec_terminate_local(
+    state: Arc<AppState>,
+    daemon_session_id: String,
+) -> Result<ExecTerminateResponse, HostRpcError> {
+    if !state.config.allow_exec {
+        return Err(logged_bad_request(
+            RpcErrorCode::ExecDisabled,
+            "command execution is disabled by daemon config",
+        ));
+    }
+    let mut session = match state
+        .sessions
+        .lock_with_timeout(&daemon_session_id, EXEC_WRITE_SESSION_LOCK_TIMEOUT)
+        .await
+    {
+        Ok(session) => session,
+        Err(SessionLockError::UnknownSession) => {
+            return Err(logged_bad_request(
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            ));
+        }
+        Err(SessionLockError::TimedOut) => {
+            return Err(crate::error::bad_request(
+                RpcErrorCode::ExecSessionLockTimeout,
+                format!("Timed out waiting for daemon session `{daemon_session_id}` lock"),
+            ));
+        }
+    };
+    session.terminate().await.map_err(internal_error)?;
+    let output = session.output_handle();
+    if !output.wait_finished(Duration::from_secs(5)).await {
+        return Err(crate::error::bad_request(
+            RpcErrorCode::RequestTimeout,
+            "timed out waiting for terminated exec output to drain",
+        ));
+    }
+    Ok(ExecTerminateResponse { terminated: true })
 }
 
 async fn prepare_exec_write_session(
@@ -295,10 +352,11 @@ async fn store_running_session(
     session: session::LiveSession,
     output: String,
     max_output_tokens: Option<u32>,
+    reservation: super::store::SessionReservation,
 ) -> Result<ExecStartResponse, HostRpcError> {
     let insert_outcome = state
         .sessions
-        .insert(daemon_session_id.clone(), session)
+        .insert_reserved(daemon_session_id.clone(), session, reservation)
         .await
         .map_err(|_| {
             HostRpcError::new(

@@ -89,6 +89,8 @@ pub enum TerminalReason {
     DaemonRestarted,
     /// The broker was lost.
     BrokerLost,
+    /// The broker terminated the session to enforce its mapping capacity.
+    CapacityEvicted,
     /// The session was abandoned.
     Abandoned,
 }
@@ -147,6 +149,9 @@ pub struct ExecAck {
     pub through_offset: u64,
     /// The broker received the terminal exit event after all output through this offset.
     pub terminal: bool,
+    /// The broker completed a caller fetch and advanced its durable cursor.
+    #[serde(default)]
+    pub caller_fetch: bool,
 }
 
 /// Attach to a session output stream, starting at a logical offset.

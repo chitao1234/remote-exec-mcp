@@ -126,6 +126,7 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
+    void dispatch_exec_terminate(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void dispatch_transfer_export(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void dispatch_transfer_import(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void handle_transfer_data(

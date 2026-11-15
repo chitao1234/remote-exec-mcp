@@ -1325,6 +1325,56 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(envelope.output.output.find("red") != std::string::npos);
     TEST_ASSERT(envelope.output.output.find('\x1b') == std::string::npos);
 
+    remote_exec::wire::ExecStartRequest terminate_start;
+    terminate_start.cmd = "sleep 30";
+    terminate_start.tty = false;
+    terminate_start.yield_time_ms.has = true;
+    terminate_start.yield_time_ms.value = 100UL;
+    std::uint32_t terminate_start_stream = 0U;
+    TEST_ASSERT(client.open_stream(&terminate_start_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        terminate_start_stream,
+        MessageKind::ExecStartRequest,
+        remote_exec::wire::encode(terminate_start).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, terminate_start_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &envelope,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(envelope.output.running);
+
+    remote_exec::wire::ExecTerminateRequest terminate;
+    terminate.daemon_session_id = envelope.daemon_session_id.value;
+    std::uint32_t terminate_stream = 0U;
+    TEST_ASSERT(client.open_stream(&terminate_stream));
+    pump(client, client_fd);
+    send_json(
+        client,
+        client_fd,
+        terminate_stream,
+        MessageKind::ExecTerminateRequest,
+        remote_exec::wire::encode(terminate).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, terminate_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecTerminateResponse);
+    remote_exec::wire::ExecTerminateResponse terminated;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            Json::parse(bytes_string(body), nullptr, false),
+            &terminated,
+            &decode_error
+        )
+    );
+    TEST_ASSERT(terminated.terminated);
+
     ticking.store(false);
     loop.post([&service, &loop]() {
         service.close_all();

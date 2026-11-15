@@ -14,8 +14,8 @@ mod transcript;
 mod transfer;
 
 pub use exec::{
-    ExecOutputResponse, ExecPtySize, ExecResponseEnvelope, ExecStartRequest, ExecWarning,
-    ExecWriteRequest,
+    ExecOutputResponse, ExecPtySize, ExecResponseEnvelope, ExecStartRequest, ExecTerminateRequest,
+    ExecTerminateResponse, ExecWarning, ExecWriteRequest,
 };
 pub use fetch::{FetchRequest, FetchResponse};
 pub use forward::{

@@ -289,3 +289,81 @@ async fn limit_rejection_discards_the_new_replay_capture() {
     assert!(matches!(result, Err(super::SessionLimitReached)));
     assert!(!replay_dir.exists(), "rejected session kept its replay dir");
 }
+
+#[tokio::test]
+async fn pending_reservations_prevent_concurrent_capacity_oversubscription() {
+    let store = SessionStore::new(1);
+    let reservation = store.reserve_slot("broker-a").await.unwrap();
+    assert!(store.reserve_slot("broker-b").await.is_err());
+    drop(reservation);
+    assert!(store.reserve_slot("broker-b").await.is_ok());
+}
+
+#[tokio::test]
+async fn live_capacity_candidates_are_isolated_by_owner() {
+    let store = SessionStore::new(2);
+    let first = store.reserve_slot("broker-a").await.unwrap();
+    store
+        .insert_reserved(
+            "session-a".to_string(),
+            spawn_pipe_session(&sleep_script(2)),
+            first,
+        )
+        .await
+        .unwrap();
+    let second = store.reserve_slot("broker-b").await.unwrap();
+    store
+        .insert_reserved(
+            "session-b".to_string(),
+            spawn_pipe_session(&sleep_script(2)),
+            second,
+        )
+        .await
+        .unwrap();
+
+    assert!(store.eviction_candidate("broker-c").await.is_none());
+    assert_eq!(
+        store.eviction_candidate("broker-a").await.unwrap().0,
+        "session-a"
+    );
+}
+
+#[tokio::test]
+async fn terminate_session_waits_until_output_capture_finishes() {
+    let store = SessionStore::new(1);
+    let reservation = store.reserve_slot("broker-a").await.unwrap();
+    store
+        .insert_reserved(
+            "session-a".to_string(),
+            spawn_pipe_session(&sleep_script(30)),
+            reservation,
+        )
+        .await
+        .unwrap();
+
+    assert!(store.terminate_session("session-a").await.unwrap());
+    assert!(store.output("session-a").await.unwrap().state().finished());
+    assert!(store.retire_if_finished("session-a").await.is_some());
+}
+
+#[tokio::test]
+async fn capacity_victims_never_cross_broker_ownership() {
+    let store = SessionStore::new(2);
+    for (id, owner) in [("session-a", "broker-a"), ("session-b", "broker-b")] {
+        let reservation = store.reserve_slot(owner).await.unwrap();
+        store
+            .insert_reserved(
+                id.to_string(),
+                spawn_pipe_session(&sleep_script(2)),
+                reservation,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert!(store.eviction_candidate("broker-c").await.is_none());
+    assert_eq!(
+        store.eviction_candidate("broker-a").await.unwrap().0,
+        "session-a"
+    );
+}

@@ -63,6 +63,8 @@ enum class TerminalReason {
     DaemonRestarted,
     // The broker was lost.
     BrokerLost,
+    // The broker terminated the session to enforce its mapping capacity.
+    CapacityEvicted,
     // The session was abandoned.
     Abandoned,
 };
@@ -278,6 +280,17 @@ struct ExecWriteRequest {
     Optional<std::uint32_t> max_output_tokens{};
     // Live TTY resize applied before writing or polling.
     Optional<ExecPtySize> pty_size{};
+};
+
+// Terminate a daemon-owned exec session and wait for its output stream to finish.
+struct ExecTerminateRequest {
+    // Daemon-local session identifier.
+    std::string daemon_session_id{};
+};
+
+// Acknowledgement that the process has exited and output capture has finished.
+struct ExecTerminateResponse {
+    bool terminated{};
 };
 
 struct ExecWarning {
@@ -594,6 +607,8 @@ struct ExecAck {
     std::uint64_t through_offset{};
     // The broker received the terminal exit event after all output through this offset.
     bool terminal{};
+    // The broker completed a caller fetch and advanced its durable cursor.
+    bool caller_fetch{};
 };
 
 // Attach to a session output stream, starting at a logical offset.

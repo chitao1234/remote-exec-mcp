@@ -4,7 +4,8 @@ use remote_exec_mux::{MuxStream, read_frame, read_response_json, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecResponse, ExecStartRequest, ExecWriteRequest};
 use remote_exec_proto::wire_contract::{
-    ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ReplayInfo,
+    ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExecTerminateRequest, ExecTerminateResponse,
+    ReplayInfo,
 };
 
 mod support;
@@ -120,6 +121,7 @@ async fn attach_ack_trims_the_replay_window() {
         &ExecAck {
             through_offset: info.total_bytes,
             terminal: false,
+            caller_fetch: false,
         },
     )
     .await
@@ -177,6 +179,7 @@ async fn finished_exec_write_stays_attachable_until_terminal_ack() {
         &ExecAck {
             through_offset: replay.total_bytes.max(output.len() as u64),
             terminal: true,
+            caller_fetch: false,
         },
     )
     .await
@@ -215,4 +218,41 @@ async fn attach_unknown_session_returns_structured_error() {
     assert_eq!(kind, MessageKind::Error);
     let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
     assert_eq!(error.code, "unknown_session");
+}
+
+#[tokio::test]
+async fn terminate_owned_exec_waits_for_output_capture_to_finish() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
+    let session_id = start_detached(&mux, "printf before; sleep 30").await;
+
+    let mut terminate = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecTerminate,
+            &ExecTerminateRequest {
+                daemon_session_id: session_id.clone(),
+            },
+        )
+        .await;
+    let result: ExecTerminateResponse =
+        read_response_json(&mut terminate, remote_exec_mux::RpcOperation::ExecTerminate)
+            .await
+            .unwrap();
+    assert!(result.terminated);
+
+    let mut stream = attach(&mux, &session_id, 0).await;
+    let replay = read_replay_info(&mut stream).await;
+    let (output, _) = pump_to_exit(&mut stream).await;
+    assert_eq!(output, "before");
+    write_json(
+        &mut stream,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: replay.total_bytes.max(output.len() as u64),
+            terminal: true,
+            caller_fetch: false,
+        },
+    )
+    .await
+    .unwrap();
 }

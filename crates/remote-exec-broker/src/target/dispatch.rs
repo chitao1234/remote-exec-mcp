@@ -30,6 +30,14 @@ trait TargetBackendClient: Send + Sync {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>>;
 
+    fn exec_terminate<'a>(
+        &'a self,
+        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> BoxFuture<
+        'a,
+        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
+    >;
+
     fn attach_exec<'a>(
         &'a self,
         attach: &'a remote_exec_proto::wire_contract::ExecAttach,
@@ -134,6 +142,13 @@ impl TargetBackend {
         self.client.exec_write(req).await
     }
 
+    pub(crate) async fn exec_terminate(
+        &self,
+        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
+        self.client.exec_terminate(req).await
+    }
+
     pub(crate) async fn attach_exec(
         &self,
         attach: &remote_exec_proto::wire_contract::ExecAttach,
@@ -233,6 +248,16 @@ impl TargetBackendClient for DaemonClient {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
         Box::pin(DaemonClient::exec_write(self, req))
+    }
+
+    fn exec_terminate<'a>(
+        &'a self,
+        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> BoxFuture<
+        'a,
+        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
+    > {
+        Box::pin(DaemonClient::exec_terminate(self, req))
     }
 
     fn attach_exec<'a>(
@@ -340,6 +365,16 @@ impl TargetBackendClient for LocalDaemonClient {
         req: &'a ExecWriteRequest,
     ) -> BoxFuture<'a, Result<ExecResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::exec_write(self, req))
+    }
+
+    fn exec_terminate<'a>(
+        &'a self,
+        req: &'a remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> BoxFuture<
+        'a,
+        Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError>,
+    > {
+        Box::pin(LocalDaemonClient::exec_terminate(self, req))
     }
 
     fn attach_exec<'a>(

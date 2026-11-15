@@ -4,6 +4,7 @@ use crate::wire;
 pub enum WarningCode {
     ApplyPatchViaExecCommand,
     ExecSessionLimitApproaching,
+    ExecSessionEvicted,
     TransferSkippedUnsupportedEntry,
     TransferSkippedSymlink,
 }
@@ -11,6 +12,7 @@ pub enum WarningCode {
 wire::wire_value_mappings!(WarningCode {
     ApplyPatchViaExecCommand => "apply_patch_via_exec_command",
     ExecSessionLimitApproaching => "exec_session_limit_approaching",
+    ExecSessionEvicted => "exec_session_evicted",
     TransferSkippedUnsupportedEntry => "transfer_skipped_unsupported_entry",
     TransferSkippedSymlink => "transfer_skipped_symlink",
 });

@@ -517,6 +517,21 @@ public:
         return process_has_exited(process_handle_, exit_code);
     }
 
+    void wait_for_exit(int* exit_code, int* signal) override {
+        *signal = 0;
+        if (!process_handle_.valid()
+            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
+            *exit_code = 1;
+            return;
+        }
+        DWORD raw_exit_code = 0;
+        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
+            *exit_code = 1;
+            return;
+        }
+        *exit_code = static_cast<int>(raw_exit_code);
+    }
+
     void terminate() override {
         stdin_write_.reset();
         if (!process_handle_.valid()) {
@@ -555,8 +570,6 @@ public:
                     + last_error_message("WaitForSingleObject")
             );
         }
-        process_handle_.reset();
-        process_id_ = 0U;
     }
 
     bool terminate_descendants() override {
@@ -906,6 +919,21 @@ public:
     bool has_exited(int* exit_code, int* signal) override {
         *signal = 0;
         return process_has_exited(process_handle_, exit_code);
+    }
+
+    void wait_for_exit(int* exit_code, int* signal) override {
+        *signal = 0;
+        if (!process_handle_.valid()
+            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
+            *exit_code = 1;
+            return;
+        }
+        DWORD raw_exit_code = 0;
+        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
+            *exit_code = 1;
+            return;
+        }
+        *exit_code = static_cast<int>(raw_exit_code);
     }
 
     void terminate() override {

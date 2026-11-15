@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
@@ -19,6 +20,7 @@ fn session_matches(entry: &SessionEntry, session: &SharedSession) -> bool {
 struct SessionEntry {
     session: SharedSession,
     output: SessionOutput,
+    owner: String,
     last_touched_at: Instant,
 }
 
@@ -49,6 +51,29 @@ pub enum SessionLockError {
 pub struct SessionStore {
     inner: Arc<RwLock<HashMap<String, SessionEntry>>>,
     limit: usize,
+    pending: Arc<AtomicUsize>,
+    reservation_lock: Arc<Mutex<()>>,
+}
+
+pub struct SessionReservation {
+    pending: Arc<AtomicUsize>,
+    owner: String,
+    active: bool,
+}
+
+impl SessionReservation {
+    fn release(&mut self) {
+        if self.active {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 pub struct SessionLease {
@@ -64,6 +89,8 @@ impl SessionStore {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             limit,
+            pending: Arc::new(AtomicUsize::new(0)),
+            reservation_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -72,17 +99,55 @@ impl SessionStore {
         session_id: String,
         session: LiveSession,
     ) -> Result<InsertOutcome, SessionLimitReached> {
+        let replacing = self.inner.read().await.contains_key(&session_id);
+        let reservation = if replacing {
+            SessionReservation {
+                pending: self.pending.clone(),
+                owner: "test".to_string(),
+                active: false,
+            }
+        } else {
+            match self.reserve_slot("test").await {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    let mut session = session;
+                    session.discard_capture().await;
+                    return Err(error);
+                }
+            }
+        };
+        self.insert_reserved(session_id, session, reservation).await
+    }
+
+    pub async fn reserve_slot(
+        &self,
+        owner: &str,
+    ) -> Result<SessionReservation, SessionLimitReached> {
+        let _gate = self.reservation_lock.lock().await;
+        let sessions = self.inner.read().await;
+        if sessions.len() + self.pending.load(Ordering::Acquire) >= self.limit {
+            return Err(SessionLimitReached);
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        Ok(SessionReservation {
+            pending: self.pending.clone(),
+            owner: owner.to_string(),
+            active: true,
+        })
+    }
+
+    pub async fn insert_reserved(
+        &self,
+        session_id: String,
+        session: LiveSession,
+        mut reservation: SessionReservation,
+    ) -> Result<InsertOutcome, SessionLimitReached> {
         let warning_threshold = self.warning_threshold();
         let session_id_for_log = session_id.clone();
         let output = session.output_handle();
         let shared_session = Arc::new(Mutex::new(session));
-        let mut guard = shared_session.clone().lock_owned().await;
+        let guard = shared_session.clone().lock_owned().await;
         let mut sessions = self.inner.write().await;
-        if sessions.len() >= self.limit {
-            drop(sessions);
-            guard.discard_capture().await;
-            return Err(SessionLimitReached);
-        }
         let crossed_warning_threshold =
             sessions.len() < warning_threshold && sessions.len() + 1 >= warning_threshold;
         sessions.insert(
@@ -90,9 +155,11 @@ impl SessionStore {
             SessionEntry {
                 session: shared_session.clone(),
                 output: output.clone(),
+                owner: reservation.owner.clone(),
                 last_touched_at: Instant::now(),
             },
         );
+        reservation.release();
         tracing::info!(
             session_id = %session_id_for_log,
             open_sessions = sessions.len(),
@@ -129,6 +196,59 @@ impl SessionStore {
             .await
             .get(session_id)
             .map(|entry| entry.output.clone())
+    }
+
+    pub async fn touch(&self, session_id: &str) {
+        let mut sessions = self.inner.write().await;
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.last_touched_at = Instant::now();
+        }
+    }
+
+    pub async fn len(&self) -> usize {
+        self.inner.read().await.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.is_empty()
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub async fn eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
+        let sessions = self.inner.read().await;
+        if let Some((id, _)) = sessions
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner && entry.output.state().finished())
+            .min_by_key(|(_, entry)| entry.last_touched_at)
+        {
+            return Some((id.clone(), true));
+        }
+        sessions
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .min_by_key(|(_, entry)| entry.last_touched_at)
+            .map(|(id, _)| (id.clone(), false))
+    }
+
+    pub async fn terminate_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        let mut session = self
+            .lock_with_timeout(session_id, std::time::Duration::from_secs(5))
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to lock exec session for capacity eviction: {error:?}")
+            })?;
+        session.terminate().await?;
+        Ok(session
+            .output_handle()
+            .wait_finished(std::time::Duration::from_secs(10))
+            .await)
     }
 
     pub async fn lock(&self, session_id: &str) -> Option<SessionLease> {

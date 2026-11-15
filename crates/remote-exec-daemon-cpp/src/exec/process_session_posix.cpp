@@ -492,18 +492,26 @@ public:
         return poll_exit_locked(exit_code, signal);
     }
 
-    void terminate() override {
-        BasicLockGuard lock(exit_status_mutex_);
-        if (pid_ <= 0 || reaped_) {
-            return;
-        }
-        kill_process_group(pid_);
+    void wait_for_exit(int* exit_code, int* signal) override {
         int status = 0;
-        if (wait_posix_child_exit(pid_, &status)) {
+        (void)wait_posix_child_exit_event(pid_, &status);
+        BasicLockGuard lock(exit_status_mutex_);
+        if (!reaped_) {
             record_exit_status(status, &exit_code_, &signal_);
             reaped_ = true;
         }
-        return;
+        *exit_code = exit_code_;
+        *signal = signal_;
+    }
+
+    void terminate() override {
+        {
+            BasicLockGuard lock(exit_status_mutex_);
+            if (pid_ <= 0 || reaped_) {
+                return;
+            }
+        }
+        kill_process_group(pid_);
     }
 
     bool terminate_descendants() override {

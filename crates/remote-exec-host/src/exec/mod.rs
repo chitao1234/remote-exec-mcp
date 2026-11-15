@@ -13,5 +13,7 @@ pub mod transcript_store;
 #[cfg(all(windows, feature = "winpty"))]
 mod winpty;
 
-pub use handlers::{exec_start_local, exec_write_local};
+pub use handlers::{
+    exec_start_local, exec_start_local_for_owner, exec_terminate_local, exec_write_local,
+};
 pub use policy::{ensure_resolved_sandbox_access, internal_error, resolve_workdir_for_operation};

@@ -462,6 +462,13 @@ async fn handle_stub_stream(
                 }
             }
         }
+        remote_exec_mux::RpcOperation::ExecTerminate => {
+            let error = remote_exec_proto::error::Error::new(
+                remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            );
+            remote_exec_mux::write_error(stream, &error).await?;
+        }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = serde_json::from_slice(&body)?;
             match patch_apply(State(state), Json(request)).await {

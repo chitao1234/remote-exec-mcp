@@ -353,6 +353,13 @@ impl TargetHandle {
         self.backend.exec_write(req).await
     }
 
+    pub(crate) async fn exec_terminate(
+        &self,
+        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
+        self.backend.exec_terminate(req).await
+    }
+
     pub(crate) async fn attach_exec(
         &self,
         attach: &remote_exec_proto::wire_contract::ExecAttach,

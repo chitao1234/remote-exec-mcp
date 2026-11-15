@@ -125,6 +125,14 @@ impl Ownership {
         self.lock().session_owners.get(daemon_session_id).cloned()
     }
 
+    pub(crate) fn registered_session_count(&self, broker_id: &str) -> usize {
+        self.lock()
+            .session_owners
+            .values()
+            .filter(|owner| owner.as_str() == broker_id)
+            .count()
+    }
+
     #[cfg(test)]
     pub(crate) fn check_session(&self, broker_id: &str, daemon_session_id: &str) -> bool {
         self.session_owner(daemon_session_id)

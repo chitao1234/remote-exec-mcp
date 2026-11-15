@@ -265,6 +265,7 @@ pub(crate) async fn serve(
                         TerminalReason::DaemonRestarted
                         | TerminalReason::BrokerLost
                         | TerminalReason::Abandoned => "lost",
+                        TerminalReason::CapacityEvicted => "capacity_evicted",
                     };
                     if let Err(error) = store.close(&session_id, status).await {
                         tracing::debug!(%error, "transcript close failed");

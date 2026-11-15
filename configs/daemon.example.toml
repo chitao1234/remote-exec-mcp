@@ -28,8 +28,9 @@ allow_login_shell = true
 # Live exec sessions and daemon-side forwarded sockets are in-memory only and
 # are closed during daemon shutdown or restart.
 
-# Optional. Maximum live exec sessions retained by the Rust daemon. When this
-# limit is reached, new sessions are rejected with `exec_session_limit_exceeded`.
+# Optional. Maximum live exec sessions retained by the Rust daemon. At capacity,
+# the daemon reclaims a finished session owned by the requesting broker first,
+# then terminates that broker's least recently used live session.
 #max_open_sessions = 64
 
 # Optional. Bounded daemon-side output replay window for exec sessions. The

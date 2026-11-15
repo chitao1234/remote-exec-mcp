@@ -794,13 +794,13 @@ async fn exec_stream_reattaches_after_transport_loss() {
 
 #[tokio::test]
 async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
-    let mut cluster = support::spawn_mux_cluster().await;
+    let mut cluster = support::spawn_mux_cluster_with_extra_config("local = \"builder-a\"\n").await;
     let started = cluster
         .broker
         .call_tool(
             "exec_command",
             serde_json::json!({
-                "target": DEFAULT_TEST_TARGET,
+                "target": "local",
                 "cmd": "sleep 1; printf first; sleep 1; printf second; sleep 300",
                 "yield_time_ms": 250
             }),
@@ -809,6 +809,10 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
     let session_id = started.structured_content["session_id"]
         .as_str()
         .unwrap()
+        .to_string();
+    let output_path = started.structured_content["output_path"]
+        .as_str()
+        .expect("remote transcript path")
         .to_string();
 
     let first = remote_exec_test_support::test_helpers::poll_until_ready(
@@ -820,7 +824,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
                 .call_tool(
                     "write_stdin",
                     serde_json::json!({
-                        "target": DEFAULT_TEST_TARGET,
+                        "target": "local",
                         "session_id": session_id,
                         "chars": "",
                         "yield_time_ms": 1000
@@ -839,6 +843,21 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
         remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
     );
 
+    let transcript_ready = remote_exec_test_support::test_helpers::poll_until_ready(
+        50,
+        Duration::from_millis(100),
+        || async {
+            std::fs::read_to_string(&output_path)
+                .is_ok_and(|transcript| transcript.contains("second"))
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        transcript_ready,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+
     cluster.broker.restart().await;
 
     let second = remote_exec_test_support::test_helpers::poll_until_ready(
@@ -850,7 +869,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
                 .call_tool(
                     "write_stdin",
                     serde_json::json!({
-                        "target": DEFAULT_TEST_TARGET,
+                        "target": "local",
                         "session_id": session_id,
                         "chars": "",
                         "yield_time_ms": 1000
@@ -868,6 +887,64 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
         second,
         remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
     );
+}
+
+#[tokio::test]
+async fn broker_mapping_capacity_evicts_oldest_live_session_and_keeps_transcript() {
+    let cluster = support::spawn_mux_cluster_with_extra_config("max_exec_sessions = 1\n").await;
+    let first = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "printf retained; sleep 300",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let first_id = first.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_path = first.structured_content["output_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let second = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "sleep 300",
+                "yield_time_ms": 250
+            }),
+        )
+        .await;
+    let warnings = second.structured_content["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|warning| {
+        warning["code"] == "exec_session_evicted"
+            && warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&first_id))
+    }));
+    assert_eq!(std::fs::read_to_string(first_path).unwrap(), "retained");
+
+    let unknown = cluster
+        .broker
+        .call_tool_error(
+            "write_stdin",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "session_id": first_id,
+                "chars": "",
+                "yield_time_ms": 0
+            }),
+        )
+        .await;
+    assert!(unknown.contains("unknown_session"), "{unknown}");
 }
 
 #[tokio::test]

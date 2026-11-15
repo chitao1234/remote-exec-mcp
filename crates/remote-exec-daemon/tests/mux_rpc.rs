@@ -170,69 +170,71 @@ fn remote_error(error: remote_exec_mux::RpcError) -> remote_exec_proto::error::E
 }
 
 #[tokio::test]
-async fn global_session_cap_reports_daemon_scope() {
+async fn global_session_cap_evicts_same_broker_session() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "max_open_sessions = 1\nmax_sessions_per_broker = 8\n",
     )
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-    let _first = start_sleeping_session(&mux).await;
+    let first = start_sleeping_session(&mux).await;
+    let first_session_id = first.daemon_session_id().unwrap().to_string();
+
+    let second = start_sleeping_session(&mux).await;
+    assert!(second.running());
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &ExecStartRequest {
-                cmd: "sleep 30".to_string(),
-                workdir: None,
-                shell: None,
-                tty: false,
-                yield_time_ms: Some(100),
+            RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: first_session_id,
+                chars: String::new(),
+                yield_time_ms: Some(0),
                 max_output_tokens: None,
-                login: None,
+                pty_size: None,
             },
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecStart)
+        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
             .await
-            .expect_err("global cap should reject the second session"),
+            .expect_err("the previous same-broker session should have been retired"),
     );
-    assert_eq!(error.details["limit"], "daemon");
-    assert_eq!(error.details["resource"], "sessions");
+    assert_eq!(error.code.as_str(), "unknown_session");
 }
 
 #[tokio::test]
-async fn broker_session_quota_reports_broker_scope() {
+async fn broker_session_quota_evicts_same_broker_session() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "max_open_sessions = 8\nmax_sessions_per_broker = 1\n",
     )
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-    let _first = start_sleeping_session(&mux).await;
+    let first = start_sleeping_session(&mux).await;
+    let first_session_id = first.daemon_session_id().unwrap().to_string();
+
+    let second = start_sleeping_session(&mux).await;
+    assert!(second.running());
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &ExecStartRequest {
-                cmd: "sleep 30".to_string(),
-                workdir: None,
-                shell: None,
-                tty: false,
-                yield_time_ms: Some(100),
+            RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: first_session_id,
+                chars: String::new(),
+                yield_time_ms: Some(0),
                 max_output_tokens: None,
-                login: None,
+                pty_size: None,
             },
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecStart)
+        read_response_json::<ExecResponse>(&mut stream, RpcOperation::ExecWrite)
             .await
-            .expect_err("per-broker quota should reject the second session"),
+            .expect_err("the previous same-broker session should have been retired"),
     );
-    assert_eq!(error.details["limit"], "broker");
-    assert_eq!(error.details["resource"], "sessions");
+    assert_eq!(error.code.as_str(), "unknown_session");
 }
 
 #[tokio::test]

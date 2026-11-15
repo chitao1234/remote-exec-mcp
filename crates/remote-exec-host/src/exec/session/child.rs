@@ -69,7 +69,7 @@ impl SessionChild {
         match self {
             SessionChild::Pty(pty) => pty.child.process_id(),
             #[cfg(all(windows, feature = "winpty"))]
-            SessionChild::Winpty(_) => None,
+            SessionChild::Winpty(pty) => Some(pty.process_id()),
             SessionChild::Pipe(child) => Some(child.id()),
         }
     }

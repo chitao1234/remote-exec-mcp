@@ -29,6 +29,11 @@
 # Defaults to a path derived from broker_id.
 #state_dir = "/var/lib/remote-exec/broker-state"
 
+# Maximum public exec session mappings retained by the broker. At capacity,
+# finished mappings are retired first, then the least recently used live mapping
+# is terminated and retired. This is independent of daemon max_open_sessions.
+#max_exec_sessions = 1000000
+
 # Optional. Replace an idle direct mux connection after this many milliseconds.
 # Rotation is deferred while a port forward on the target is open or a transfer
 # is running; exec sessions survive rotation and resume from the archived

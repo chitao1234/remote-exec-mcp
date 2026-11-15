@@ -159,6 +159,10 @@ pub(crate) fn spawn_winpty(
 }
 
 impl WinptySession {
+    pub(crate) fn process_id(&self) -> u32 {
+        self.pid
+    }
+
     pub(crate) fn try_wait(&self) -> anyhow::Result<Option<i32>> {
         lock_winpty(&self.child, "child")?
             .try_wait()

@@ -5,6 +5,7 @@
 //! head/tail delta so each fetch can render a compact preview.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::DaemonClientError;
 use crate::exec_stream::ExecStream;
+use crate::session_store::SessionStore;
 use crate::target::TargetBackend;
 use crate::transcript_sink::RemoteTranscriptSink;
 
@@ -34,8 +36,10 @@ struct TranscriptStart {
     received: u64,
     total: u64,
     earliest: u64,
-    backlog: Vec<u8>,
-    backlog_missing: bool,
+    delta_start: u64,
+    delta_head: Vec<u8>,
+    delta_tail: Vec<u8>,
+    gap: bool,
 }
 
 #[derive(Clone)]
@@ -113,6 +117,9 @@ pub(crate) struct ExecView {
     seen_replay: AtomicBool,
     progress: watch::Sender<Progress>,
     cancel: CancellationToken,
+    fetch_lock: Mutex<()>,
+    forced_terminal_reason: StdMutex<Option<TerminalReason>>,
+    acker: StdMutex<Option<crate::exec_stream::ExecAcker>>,
 }
 
 impl ExecView {
@@ -130,15 +137,13 @@ impl ExecView {
             ready: false,
         });
         let delivered = initial_delivered.unwrap_or(start.received);
-        let effective_delivered = if start.backlog_missing {
-            start.received
-        } else {
-            delivered
-        };
-        let mut delta = DeltaBuffer::new(effective_delivered);
-        if !start.backlog.is_empty() {
-            delta.push(&start.backlog);
-        }
+        let effective_delivered = start.delta_start.max(delivered.min(start.received));
+        let delta = DeltaBuffer::recovered(
+            effective_delivered,
+            start.received,
+            start.delta_head,
+            start.delta_tail,
+        );
         Self {
             public_session_id,
             target,
@@ -154,10 +159,13 @@ impl ExecView {
             status: StdMutex::new(ExecViewStatus::Running),
             exit_code: StdMutex::new(None),
             delta: StdMutex::new(delta),
-            gap: AtomicBool::new(start.backlog_missing),
+            gap: AtomicBool::new(start.gap),
             seen_replay: AtomicBool::new(false),
             progress,
             cancel: CancellationToken::new(),
+            fetch_lock: Mutex::new(()),
+            forced_terminal_reason: StdMutex::new(None),
+            acker: StdMutex::new(None),
         }
     }
 
@@ -177,7 +185,29 @@ impl ExecView {
         self.cancel.cancel();
     }
 
-    fn observe_replay(&self, snapshot: &ReplaySnapshot) {
+    pub(crate) fn mark_capacity_evicted(&self) {
+        *self
+            .forced_terminal_reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(TerminalReason::CapacityEvicted);
+    }
+
+    pub(crate) fn clear_capacity_evicted(&self) {
+        let mut reason = self
+            .forced_terminal_reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *reason == Some(TerminalReason::CapacityEvicted) {
+            *reason = None;
+        }
+    }
+
+    pub(crate) fn set_acker(&self, acker: crate::exec_stream::ExecAcker) {
+        *self.acker.lock().unwrap_or_else(|p| p.into_inner()) = Some(acker);
+    }
+
+    async fn observe_replay(&self, snapshot: &ReplaySnapshot) {
+        let _guard = self.fetch_lock.lock().await;
         self.earliest
             .fetch_max(snapshot.earliest_offset, Ordering::AcqRel);
         self.total.fetch_max(snapshot.total_bytes, Ordering::AcqRel);
@@ -188,6 +218,7 @@ impl ExecView {
     }
 
     pub(crate) async fn append(&self, text: &str) -> Result<(), String> {
+        let _guard = self.fetch_lock.lock().await;
         let offset = self.received();
         let bytes = text.as_bytes();
         match &self.transcript {
@@ -208,17 +239,36 @@ impl ExecView {
     pub(crate) async fn close(&self, status: &str) {
         match &self.transcript {
             ViewTranscript::Local(store) => {
-                if let Err(error) = store.close(&self.public_session_id, status).await {
+                let transcript_status = if self
+                    .forced_terminal_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+                {
+                    "capacity_evicted"
+                } else {
+                    status
+                };
+                if let Err(error) = store
+                    .close(&self.public_session_id, transcript_status)
+                    .await
+                {
                     tracing::debug!(%error, "failed to close local transcript");
                 }
             }
             ViewTranscript::Remote(sink) => {
                 let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-                let terminal_reason = if status == "lost" {
-                    TerminalReason::DaemonRestarted
-                } else {
-                    TerminalReason::Exited
-                };
+                let terminal_reason = self
+                    .forced_terminal_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(|| {
+                        if status == "lost" {
+                            TerminalReason::DaemonRestarted
+                        } else {
+                            TerminalReason::Exited
+                        }
+                    });
                 sink.close(
                     ExecExit {
                         code: exit_code.unwrap_or(0),
@@ -243,7 +293,8 @@ impl ExecView {
         self.notify();
     }
 
-    fn record_gap(&self, from_offset: u64, to_offset: u64) {
+    async fn record_gap(&self, from_offset: u64, to_offset: u64) {
+        let _guard = self.fetch_lock.lock().await;
         if from_offset < to_offset {
             self.gap.store(true, Ordering::Release);
         }
@@ -251,14 +302,16 @@ impl ExecView {
         self.notify();
     }
 
-    fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
+    async fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
+        let _guard = self.fetch_lock.lock().await;
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Exited;
         *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit.code();
         self.wall_time_ms.store(wall_time_ms, Ordering::Release);
         self.notify();
     }
 
-    fn mark_lost(&self) {
+    async fn mark_lost(&self) {
+        let _guard = self.fetch_lock.lock().await;
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
         self.notify();
     }
@@ -289,6 +342,22 @@ impl ExecView {
                 Ok(Err(_)) | Err(_) => return self.seen_replay.load(Ordering::Acquire),
             }
         }
+    }
+
+    pub(crate) async fn wait_until_finished(&self, timeout: Duration) -> bool {
+        let mut changes = self.progress.subscribe();
+        if self.status() != ExecViewStatus::Running {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                if changes.changed().await.is_err() || self.status() != ExecViewStatus::Running {
+                    return self.status() != ExecViewStatus::Running;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn wait_for_change(&self, after_received: u64, timeout: Duration) -> bool {
@@ -333,16 +402,42 @@ impl ExecView {
         self.total.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn fetch(&self, max_output_tokens: Option<u32>) -> ExecFetch {
+    #[cfg(test)]
+    async fn fetch(&self, max_output_tokens: Option<u32>) -> ExecFetch {
+        let _guard = self.fetch_lock.lock().await;
+        let fetch = self.fetch_snapshot(max_output_tokens);
+        self.commit_fetch(fetch.to_offset);
+        fetch
+    }
+
+    pub(crate) async fn fetch_and_persist<F, Fut>(
+        &self,
+        max_output_tokens: Option<u32>,
+        persist: F,
+    ) -> anyhow::Result<ExecFetch>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        let _guard = self.fetch_lock.lock().await;
+        let fetch = self.fetch_snapshot(max_output_tokens);
+        persist(fetch.to_offset).await?;
+        self.commit_fetch(fetch.to_offset);
+        let acker = self.acker.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(acker) = acker {
+            let _ = acker.acknowledge_fetch(fetch.to_offset).await;
+        }
+        Ok(fetch)
+    }
+
+    fn fetch_snapshot(&self, max_output_tokens: Option<u32>) -> ExecFetch {
         let (rendered, to_offset, delta_bytes) = {
-            let mut delta = self.delta.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = self.delta.lock().unwrap_or_else(|p| p.into_inner());
             let to_offset = delta.end_offset();
             let rendered = delta.render(&self.transcript_path, max_output_tokens);
             let delta_bytes = to_offset.saturating_sub(delta.start_offset());
-            delta.reset();
             (rendered, to_offset, delta_bytes)
         };
-        self.delivered.store(to_offset, Ordering::Release);
         let status = self.status();
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
         ExecFetch {
@@ -365,6 +460,11 @@ impl ExecView {
             running: status == ExecViewStatus::Running,
         }
     }
+
+    fn commit_fetch(&self, to_offset: u64) {
+        self.delta.lock().unwrap_or_else(|p| p.into_inner()).reset();
+        self.delivered.store(to_offset, Ordering::Release);
+    }
 }
 
 struct Rendered {
@@ -382,11 +482,21 @@ struct DeltaBuffer {
 }
 
 impl DeltaBuffer {
+    #[cfg(test)]
     fn new(offset: u64) -> Self {
         Self {
             start_offset: offset,
             end_offset: offset,
             ..Self::default()
+        }
+    }
+
+    fn recovered(start_offset: u64, end_offset: u64, head: Vec<u8>, tail: Vec<u8>) -> Self {
+        Self {
+            head,
+            tail: tail.into_iter().collect(),
+            start_offset,
+            end_offset,
         }
     }
 
@@ -474,6 +584,63 @@ impl DeltaBuffer {
     }
 }
 
+async fn recover_preview<F, Fut>(
+    earliest_offset: u64,
+    received_offset: u64,
+    initial_delivered: Option<u64>,
+    mut read: F,
+) -> std::io::Result<(u64, Vec<u8>, Vec<u8>, bool)>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(u64, Vec<u8>)>>,
+{
+    let Some(delivered) = initial_delivered else {
+        return Ok((received_offset, Vec::new(), Vec::new(), false));
+    };
+    if delivered > received_offset {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "broker delivery cursor is past the transcript end",
+        ));
+    }
+
+    let mut start = delivered.max(earliest_offset);
+    let gap = delivered < earliest_offset;
+    if start >= received_offset {
+        return Ok((start, Vec::new(), Vec::new(), gap));
+    }
+
+    let head_limit = max_head_bytes() as u64;
+    let tail_limit = max_tail_bytes() as u64;
+    let available = received_offset - start;
+    if available <= head_limit + tail_limit {
+        let (actual_start, bytes) = read(start, available).await?;
+        if actual_start > start {
+            start = actual_start;
+        }
+        return Ok((start, bytes, Vec::new(), gap || actual_start > delivered));
+    }
+
+    let (actual_start, head) = read(start, head_limit).await?;
+    if actual_start > start {
+        start = actual_start;
+    }
+    let tail_start = received_offset - tail_limit;
+    let (actual_tail_start, tail) = read(tail_start, tail_limit).await?;
+    if actual_tail_start < tail_start {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transcript read returned bytes before the requested tail",
+        ));
+    }
+    Ok((
+        start,
+        head,
+        tail,
+        gap || actual_start > delivered || actual_tail_start > tail_start,
+    ))
+}
+
 fn max_head_bytes() -> usize {
     ((limits::MAX_PREVIEW_TOKENS / 2) * BYTES_PER_TOKEN) as usize
 }
@@ -518,39 +685,52 @@ impl ExecTranscripts {
         let start = match &transcript {
             ViewTranscript::Local(store) => {
                 let opened = store.open_session(public_session_id, "running").await?;
-                let mut backlog = Vec::new();
-                let mut backlog_missing = false;
-                if let Some(delivered) = initial_delivered {
-                    if delivered < opened.earliest_offset {
-                        backlog_missing = true;
-                    } else if delivered < opened.received_offset {
-                        let wanted = max_head_bytes() + max_tail_bytes();
-                        match store.read(public_session_id, delivered, wanted).await {
-                            Ok(bytes) => backlog = bytes,
-                            Err(_) => backlog_missing = true,
-                        }
-                    }
-                }
+                let (delta_start, delta_head, delta_tail, gap) = recover_preview(
+                    opened.earliest_offset,
+                    opened.received_offset,
+                    initial_delivered,
+                    |offset, max_bytes| async move {
+                        store
+                            .read(public_session_id, offset, max_bytes as usize)
+                            .await
+                            .map(|bytes| (offset, bytes))
+                    },
+                )
+                .await?;
                 TranscriptStart {
                     path: opened.path.display().to_string(),
                     received: opened.received_offset,
                     total: opened.total_bytes,
                     earliest: opened.earliest_offset,
-                    backlog,
-                    backlog_missing,
+                    delta_start,
+                    delta_head,
+                    delta_tail,
+                    gap,
                 }
             }
             ViewTranscript::Remote(sink) => {
                 let location = sink.open().await.map_err(std::io::Error::other)?;
-                let backlog_missing =
-                    initial_delivered.is_some_and(|delivered| delivered < location.earliest_offset);
+                let (delta_start, delta_head, delta_tail, gap) = recover_preview(
+                    location.earliest_offset,
+                    location.received_offset,
+                    initial_delivered,
+                    |offset, max_bytes| async move {
+                        sink.read(offset, max_bytes)
+                            .await
+                            .map(|(actual_offset, _, bytes)| (actual_offset, bytes))
+                            .map_err(std::io::Error::other)
+                    },
+                )
+                .await?;
                 TranscriptStart {
                     path: location.path,
                     received: location.received_offset,
                     total: location.total_bytes,
                     earliest: location.earliest_offset,
-                    backlog: Vec::new(),
-                    backlog_missing,
+                    delta_start,
+                    delta_head,
+                    delta_tail,
+                    gap,
                 }
             }
         };
@@ -592,9 +772,10 @@ pub(crate) fn spawn_relay(
     view: Arc<ExecView>,
     daemon_session_id: String,
     stream: ExecStream,
+    sessions: SessionStore,
 ) {
     tokio::spawn(async move {
-        relay_loop(backend, view, daemon_session_id, stream).await;
+        relay_loop(backend, view, daemon_session_id, stream, sessions).await;
     });
 }
 
@@ -603,9 +784,10 @@ async fn relay_loop(
     view: Arc<ExecView>,
     daemon_session_id: String,
     mut stream: ExecStream,
+    sessions: SessionStore,
 ) {
     loop {
-        match relay_stream(&view, stream).await {
+        match relay_stream(&view, stream, &sessions).await {
             StreamEnd::Exit => return,
             StreamEnd::Closed => {
                 tracing::debug!(
@@ -638,7 +820,7 @@ async fn relay_loop(
                         session_id = %view.public_session_id,
                         "exec relay attach unsupported"
                     );
-                    view.mark_lost();
+                    view.mark_lost().await;
                     view.close("lost").await;
                     return;
                 }
@@ -648,7 +830,7 @@ async fn relay_loop(
                         session_id = %view.public_session_id,
                         "exec relay session is gone"
                     );
-                    view.mark_lost();
+                    view.mark_lost().await;
                     view.close("lost").await;
                     return;
                 }
@@ -679,10 +861,14 @@ enum StreamEnd {
     Closed,
 }
 
-async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> StreamEnd {
+async fn relay_stream(
+    view: &ExecView,
+    mut stream: ExecStream,
+    sessions: &SessionStore,
+) -> StreamEnd {
     loop {
         match stream.recv().await {
-            Some(SessionEvent::ReplayInfo(snapshot)) => view.observe_replay(&snapshot),
+            Some(SessionEvent::ReplayInfo(snapshot)) => view.observe_replay(&snapshot).await,
             Some(SessionEvent::Output { text, .. }) => {
                 if let Err(error) = view.append(&text).await {
                     tracing::error!(
@@ -697,9 +883,12 @@ async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> StreamEnd {
             Some(SessionEvent::Gap {
                 from_offset,
                 to_offset,
-            }) => view.record_gap(from_offset, to_offset),
+            }) => view.record_gap(from_offset, to_offset).await,
             Some(SessionEvent::Exit { exit, wall_time_ms }) => {
-                view.finish(exit, wall_time_ms);
+                view.finish(exit, wall_time_ms).await;
+                if let Err(error) = sessions.mark_finished(&view.public_session_id).await {
+                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec completion");
+                }
                 view.close("exited").await;
                 return if stream.acknowledge_terminal(view.received()).await {
                     StreamEnd::Exit
@@ -796,10 +985,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_cursor_persist_keeps_the_delta_available() {
+        let root = tempfile::tempdir().unwrap();
+        let (_transcripts, view) = view(root.path()).await;
+        view.record_output("retry me");
+
+        let failed = view
+            .fetch_and_persist(Some(100), |_| async {
+                Err(anyhow::anyhow!("store unavailable"))
+            })
+            .await;
+        assert!(failed.is_err());
+
+        let fetch = view.fetch(Some(100)).await;
+        assert_eq!(fetch.text, "retry me");
+        assert_eq!(fetch.to_offset, 8);
+    }
+
+    #[tokio::test]
+    async fn recovered_transcript_delta_uses_absolute_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let transcripts = ExecTranscripts::open(config(root.path())).await.unwrap();
+        let store = transcripts.local_store();
+        store.open_session("sess_recover", "running").await.unwrap();
+        store
+            .append("sess_recover", 0, b"first second")
+            .await
+            .unwrap();
+
+        let view = transcripts
+            .open_view(
+                "sess_recover",
+                "builder-a",
+                "echo hi",
+                ViewTranscript::Local(store),
+                Some(5),
+            )
+            .await
+            .unwrap();
+        let fetch = view.fetch(Some(100)).await;
+        assert_eq!(fetch.text, " second");
+        assert_eq!(fetch.from_offset, 5);
+        assert_eq!(fetch.to_offset, 12);
+    }
+
+    #[tokio::test]
     async fn fetch_reports_a_gap_once() {
         let root = tempfile::tempdir().unwrap();
         let (_transcripts, view) = view(root.path()).await;
-        view.record_gap(0, 4);
+        view.record_gap(0, 4).await;
         let fetch = view.fetch(Some(100)).await;
         assert!(fetch.gap);
         assert_eq!(fetch.earliest_offset, 4);
@@ -815,7 +1049,8 @@ mod tests {
             earliest_offset: 10,
             total_bytes: 10,
             gaps: Vec::new(),
-        });
+        })
+        .await;
         let fetch = view.fetch(Some(100)).await;
         assert!(fetch.gap);
         assert_eq!(fetch.earliest_offset, 10);
@@ -827,7 +1062,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (transcripts, view) = view(root.path()).await;
         view.record_output("done");
-        view.finish(SessionExit::Exited(7), 1200);
+        view.finish(SessionExit::Exited(7), 1200).await;
         let fetch = view.fetch(Some(100)).await;
         assert_eq!(fetch.status, ExecViewStatus::Exited);
         assert_eq!(fetch.exit_code, Some(7));

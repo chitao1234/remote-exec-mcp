@@ -600,8 +600,16 @@ for normal Rust targets. Plain transport requires explicit opt-in.
   warning-level while the target is healthy or `maybe_unhealthy`, but are
   debug-level once repeated probes have marked it `unhealthy`; a successful
   daemon response restores warning-level reset logging.
-- Live exec sessions are capped by `max_open_sessions`; new sessions are
-  rejected with `exec_session_limit_exceeded` when the limit is reached.
+- Broker public exec-session mappings are capped by `max_exec_sessions` (default
+  1,000,000). At capacity, the broker retires finished mappings first, then
+  terminates the least recently used live session on the affected daemon. Its transcript
+  remains available and the new command reports which public session was
+  evicted.
+- Daemon exec sessions are bounded by `max_open_sessions`. Rust daemons reclaim
+  finished sessions owned by the requesting broker first, then its least
+  recently used live session. When the C++ daemon reports same-broker sessions
+  at capacity, the broker evicts one matching mapping and retries once. Neither
+  path selects sessions belonging to other brokers.
 - `forward_ports open` is all-or-nothing for a single tool call.
 - `forward_ports close` cancels the broker relay and requests daemon removal.
   During a link loss, daemon-side grace may retain the listener or UDP socket

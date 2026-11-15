@@ -6,7 +6,27 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct ExecAckRequest {
     pub(crate) through_offset: u64,
     pub(crate) terminal: bool,
+    pub(crate) caller_fetch: bool,
     pub(crate) written: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ExecAcker {
+    acks: mpsc::Sender<ExecAckRequest>,
+}
+
+impl ExecAcker {
+    pub(crate) async fn acknowledge_fetch(&self, through_offset: u64) -> bool {
+        self.acks
+            .send(ExecAckRequest {
+                through_offset,
+                terminal: false,
+                caller_fetch: true,
+                written: None,
+            })
+            .await
+            .is_ok()
+    }
 }
 use tokio::task::JoinHandle;
 
@@ -40,6 +60,7 @@ impl ExecStream {
             .send(ExecAckRequest {
                 through_offset,
                 terminal: false,
+                caller_fetch: false,
                 written: None,
             })
             .await;
@@ -52,6 +73,7 @@ impl ExecStream {
             .send(ExecAckRequest {
                 through_offset,
                 terminal: true,
+                caller_fetch: false,
                 written: Some(written),
             })
             .await
@@ -60,6 +82,12 @@ impl ExecStream {
             return false;
         }
         confirmed.await.is_ok()
+    }
+
+    pub(crate) fn acker(&self) -> ExecAcker {
+        ExecAcker {
+            acks: self.acks.clone(),
+        }
     }
 }
 

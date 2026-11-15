@@ -79,6 +79,8 @@ enum class MessageKind {
     ForwardRemoveAck,
     ExecAttach,
     ExecGap,
+    ExecTerminateRequest,
+    ExecTerminateResponse,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -187,6 +189,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 52;
     case MessageKind::ExecGap:
         return 53;
+    case MessageKind::ExecTerminateRequest:
+        return 54;
+    case MessageKind::ExecTerminateResponse:
+        return 55;
     }
     return 0;
 }
@@ -297,6 +303,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecAttach";
     case MessageKind::ExecGap:
         return "ExecGap";
+    case MessageKind::ExecTerminateRequest:
+        return "ExecTerminateRequest";
+    case MessageKind::ExecTerminateResponse:
+        return "ExecTerminateResponse";
     }
     return "";
 }
@@ -458,6 +468,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 53:
         *out = MessageKind::ExecGap;
+        return true;
+    case 54:
+        *out = MessageKind::ExecTerminateRequest;
+        return true;
+    case 55:
+        *out = MessageKind::ExecTerminateResponse;
         return true;
     }
     return false;

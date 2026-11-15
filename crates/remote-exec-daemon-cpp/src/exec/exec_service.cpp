@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <sstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -125,7 +126,7 @@ struct ExecSession {
         : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false), output(),
           output_finished(false), poll_offset(0U), exited(false), exit_code(0), exit_signal(0),
           exited_at_ms(0U), eof(false), descendant_cleanup_requested(false), completed(false),
-          retired(false), stdin_open(false), poll_active(false) {}
+          retired(false), stdin_open(false), poll_active(false), waiter_started(false) {}
 
     std::string id;
     std::unique_ptr<ProcessSession> process;
@@ -147,6 +148,8 @@ struct ExecSession {
     std::atomic<bool> retired;
     bool stdin_open;
     std::atomic<bool> poll_active;
+    std::atomic<bool> waiter_started;
+    std::thread exit_waiter;
     BasicMutex poll_mutex;
     BasicCondVar poll_cond;
 };
@@ -254,6 +257,7 @@ void ExecService::retire_finished(const std::string& id) {
     if (session->output) {
         session->output->mark_discard();
     }
+    join_exit_waiter(session);
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
@@ -322,6 +326,59 @@ void ExecService::write_async(
     }
 }
 
+void ExecService::terminate_async(
+    const std::string& session_id,
+    const ExecTerminateCallback& done
+) {
+    if (!allow_exec_) {
+        done(false, "command execution is disabled by daemon config");
+        return;
+    }
+    if (cancelled_.load()) {
+        done(false, "exec service is shutting down");
+        return;
+    }
+    std::shared_ptr<ExecSession> session = find_session(session_id);
+    if (!session) {
+        done(false, "Unknown daemon session");
+        return;
+    }
+    if (session_loop_ == nullptr) {
+        done(false, "exec session loop is unavailable");
+        return;
+    }
+    std::weak_ptr<ExecSession> weak_session = session;
+    session_loop_->post([this, weak_session, done]() {
+        std::shared_ptr<ExecSession> session = weak_session.lock();
+        if (!session || session->retired.load()) {
+            done(false, "Unknown daemon session");
+            return;
+        }
+        try {
+            if (session->process) {
+                session->process->terminate();
+            }
+            drain_session(session);
+        } catch (const std::exception& error) {
+            done(false, error.what());
+            return;
+        } catch (...) {
+            done(false, "failed to terminate exec process");
+            return;
+        }
+        ExecCallback waited = [done](const ExecRpcOutcome& outcome) {
+            if (outcome.has_error) {
+                done(false, outcome.error.message);
+            } else if (outcome.response.output.running) {
+                done(false, "timed out waiting for terminated exec output to drain");
+            } else {
+                done(true, std::string());
+            }
+        };
+        register_start(session, 0UL, 5000UL, std::vector<ExecSessionWarning>(), waited);
+    });
+}
+
 std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
     BasicLockGuard lock(mutex_);
     std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it = sessions_.find(id);
@@ -329,6 +386,13 @@ std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) co
         return std::shared_ptr<ExecSession>();
     }
     return it->second;
+}
+
+void ExecService::touch_session(const std::string& session_id) {
+    std::shared_ptr<ExecSession> session = find_session(session_id);
+    if (session) {
+        session->last_touched.store(make_touch_order());
+    }
 }
 
 std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSpec& spec) {
@@ -379,6 +443,7 @@ void ExecService::start_prologue(const ExecStartRequestSpec& spec, const ExecCal
         reservation.release_locked();
         session->last_touched.store(make_touch_order());
         sessions_[session->id] = session;
+        start_exit_waiter(session);
         if (crosses_warning_threshold(open_before, max_open_sessions_)) {
             ExecSessionWarning warning(
                 "exec_session_limit_approaching",
@@ -543,6 +608,10 @@ void ExecService::register_start(
     attach_output(session);
     std::shared_ptr<ExecWaiter> waiter = make_waiter(session, max_output_tokens, yield_ms, done);
     waiter->warnings = warnings;
+    if (session->retired.load() || session->completed.load()) {
+        complete_waiter(waiter);
+        return;
+    }
     enqueue_waiter(waiter);
 }
 
@@ -636,7 +705,7 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
     }
 
     const std::uint64_t now = platform::monotonic_ms();
-    if (!session->exited.load()) {
+    if (!session->exited.load() && !session->waiter_started.load()) {
         int exit_code = 0;
         int exit_signal = 0;
         if (session->process->has_exited(&exit_code, &exit_signal)) {
@@ -751,6 +820,54 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
     }
 }
 
+void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (!session || !session->process || session_loop_ == nullptr) {
+        return;
+    }
+    try {
+        session->waiter_started.store(true);
+        session->exit_waiter = std::thread([this, session]() {
+            int exit_code = 1;
+            int exit_signal = 0;
+            try {
+                session->process->wait_for_exit(&exit_code, &exit_signal);
+            } catch (const std::exception& error) {
+                log_message(
+                    LOG_ERROR,
+                    "exec_service",
+                    std::string("exec exit waiter failed: ") + error.what()
+                );
+            } catch (...) {
+                log_message(LOG_ERROR, "exec_service", "exec exit waiter failed");
+            }
+            session_loop_->post([this, session, exit_code, exit_signal]() {
+                if (session->retired.load()) {
+                    return;
+                }
+                session->exit_code = exit_code;
+                session->exit_signal = exit_signal;
+                session->exited_at_ms = platform::monotonic_ms();
+                session->exited.store(true);
+                drain_session(session);
+            });
+        });
+    } catch (const std::exception& error) {
+        session->waiter_started.store(false);
+        log_message(
+            LOG_ERROR,
+            "exec_service",
+            std::string("failed to start exec exit waiter: ") + error.what()
+        );
+    }
+}
+
+void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (session && session->exit_waiter.joinable()
+        && session->exit_waiter.get_id() != std::this_thread::get_id()) {
+        session->exit_waiter.join();
+    }
+}
+
 void ExecService::detach_output(const std::shared_ptr<ExecSession>& session) {
     if (!session->output_registered || session_loop_ == nullptr) {
         return;
@@ -783,6 +900,7 @@ void ExecService::remove_session(const std::shared_ptr<ExecSession>& session) {
     if (session->output) {
         session->output->mark_discard();
     }
+    join_exit_waiter(session);
     detach_output(session);
     session->retired.store(true);
     release_poll_slot(session);
@@ -804,6 +922,7 @@ void ExecService::retire_session(const std::shared_ptr<ExecSession>& session) {
     if (session->output) {
         session->output->mark_discard();
     }
+    join_exit_waiter(session);
     release_poll_slot(session);
     if (session_loop_ != nullptr) {
         std::shared_ptr<ExecSession> captured = session;
@@ -862,6 +981,7 @@ void ExecService::cancel_all() {
         if (sessions[i]->process) {
             sessions[i]->process->terminate();
         }
+        join_exit_waiter(sessions[i]);
     }
 }
 

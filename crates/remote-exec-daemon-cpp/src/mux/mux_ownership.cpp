@@ -80,6 +80,19 @@ bool MuxOwnership::check_session(
     return owner != session_owners_.end() && owner->second == broker_id;
 }
 
+unsigned long MuxOwnership::registered_session_count(const std::string& broker_id) {
+    BasicLockGuard lock(mutex_);
+    unsigned long count = 0UL;
+    for (std::map<std::string, std::string>::const_iterator it = session_owners_.begin();
+         it != session_owners_.end();
+         ++it) {
+        if (it->second == broker_id) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 bool MuxOwnership::reserve_forward(const std::string& broker_id, std::string* error) {
     BasicLockGuard lock(mutex_);
     unsigned long& count = forward_counts_[broker_id];

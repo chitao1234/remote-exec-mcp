@@ -124,6 +124,18 @@ impl LocalDaemonClient {
             .map_err(map_host_rpc_error)
     }
 
+    pub async fn exec_terminate(
+        &self,
+        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
+    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
+        remote_exec_host::exec::exec_terminate_local(
+            self.state.clone(),
+            req.daemon_session_id.clone(),
+        )
+        .await
+        .map_err(map_host_rpc_error)
+    }
+
     pub async fn attach_exec(
         &self,
         attach: &remote_exec_proto::wire_contract::ExecAttach,

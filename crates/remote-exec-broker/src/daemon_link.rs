@@ -18,9 +18,10 @@ use remote_exec_mux::{
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExportOpen, ForwardAccept,
-    ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello,
-    ImportOpen, ReplayInfo, Roots, TranscriptOpen, TranscriptOpenResult, TransferAccept, Welcome,
+    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExecTerminateRequest,
+    ExecTerminateResponse, ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck,
+    ForwardRemove, ForwardRemoveAck, GapInfo, Hello, ImportOpen, ReplayInfo, Roots, TranscriptOpen,
+    TranscriptOpenResult, TransferAccept, Welcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -685,6 +686,7 @@ impl DaemonLink {
                 let ack = ExecAck {
                     through_offset: request.through_offset,
                     terminal: request.terminal,
+                    caller_fetch: request.caller_fetch,
                 };
                 if write_json(&mut writer, MessageKind::ExecAck, &ack)
                     .await
@@ -731,6 +733,15 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::ExecResponse, DaemonClientError> {
         self.rpc_with_timeout(RpcOperation::ExecWrite, request, timeout)
+            .await
+    }
+
+    pub(crate) async fn exec_terminate(
+        &self,
+        request: &ExecTerminateRequest,
+        timeout: Duration,
+    ) -> Result<ExecTerminateResponse, DaemonClientError> {
+        self.rpc_with_timeout(RpcOperation::ExecTerminate, request, timeout)
             .await
     }
 
