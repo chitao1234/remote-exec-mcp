@@ -167,14 +167,21 @@ fn tool_route(tool: BrokerTool, prepend_tool_names: bool) -> ToolRoute<BrokerSer
         move |context: ToolCallContext<'_, BrokerServer>| {
             let mcp_name = mcp_name.clone();
             Box::pin(async move {
+                let cancel = context.request_context.ct.clone();
                 let arguments = context.arguments.unwrap_or_default();
-                tool.call_mcp(
+                let call = tool.call_mcp(
                     &context.service.state,
                     mcp_name,
                     arguments,
                     context.service.include_structured_content(),
-                )
-                .await
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(rmcp::ErrorData::new(
+                        rmcp::model::ErrorCode(-32800), "request cancelled", None,
+                    )),
+                    result = call => result,
+                }
             })
         },
     )

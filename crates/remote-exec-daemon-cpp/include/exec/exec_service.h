@@ -57,6 +57,9 @@ public:
     void start_async(const remote_exec::wire::ExecStartRequest& request, const ExecCallback& done);
     void write_async(const remote_exec::wire::ExecWriteRequest& request, const ExecCallback& done);
     void terminate_async(const std::string& session_id, const ExecTerminateCallback& done);
+    // Stop and retire a creation that was never handed to its broker. Completion
+    // remains service-owned even when its request/connection has disappeared.
+    void abandon_async(const std::string& session_id, const std::function<void()>& done);
     void touch_session(const std::string& session_id);
 
     void tick();
@@ -77,6 +80,7 @@ private:
     void start_prologue(const ExecStartRequestSpec& spec, const ExecCallback& done);
     void write_prologue(const ExecWriteRequestSpec& spec, const ExecCallback& done);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
+    void retire_session(const std::string& id, bool abandoned);
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     bool reserve_start_slot();
     bool acquire_control_slot(const std::shared_ptr<ExecSession>& session);

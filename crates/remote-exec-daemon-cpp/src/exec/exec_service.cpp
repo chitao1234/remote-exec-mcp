@@ -130,6 +130,7 @@ struct ExecSession {
     std::atomic<bool> control_active;
     std::atomic<bool> waiter_started;
     std::thread exit_waiter;
+    std::function<void()> abandoned;
     BasicMutex control_mutex;
     BasicCondVar control_cond;
 };
@@ -205,6 +206,10 @@ std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) c
 }
 
 void ExecService::retire_finished(const std::string& id) {
+    retire_session(id, false);
+}
+
+void ExecService::retire_session(const std::string& id, bool abandoned) {
     std::shared_ptr<ExecSession> session;
     {
         BasicLockGuard lock(mutex_);
@@ -213,7 +218,7 @@ void ExecService::retire_finished(const std::string& id) {
             return;
         }
         session = it->second;
-        if (!session->output || !session->output->finished()) {
+        if (!abandoned && (!session->output || !session->output->finished())) {
             return;
         }
         sessions_.erase(it);
@@ -349,6 +354,26 @@ void ExecService::terminate_async(
             due->done(false, "timed out waiting for terminated exec output to drain");
         });
         terminations_[id] = waiter;
+    });
+}
+
+void ExecService::abandon_async(const std::string& session_id, const std::function<void()>& done) {
+    session_loop_->post([this, session_id, done]() {
+        const std::shared_ptr<ExecSession> session = find_session(session_id);
+        if (!session || session->retired.load()) {
+            done();
+            return;
+        }
+        const std::function<void()> previous = session->abandoned;
+        session->abandoned = previous ? std::function<void()>([previous, done]() {
+            previous();
+            done();
+        })
+                                      : done;
+        if (session->process) {
+            session->process->terminate();
+        }
+        drain_session(session);
     });
 }
 
@@ -631,6 +656,14 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
     if (session->completed.load() || session->retired.load()) {
         complete_terminations(session);
     }
+    if (session->completed.load() && session->abandoned) {
+        const std::function<void()> done = session->abandoned;
+        session->abandoned = std::function<void()>();
+        // Unpublished output is deliberately abandoned. A failed replay/exit
+        // file write must not leave the stopped session occupying capacity.
+        retire_session(session->id, true);
+        done();
+    }
 }
 
 void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
@@ -736,6 +769,10 @@ void ExecService::cancel_all() {
             sessions[i]->process->terminate();
         }
         join_exit_waiter(sessions[i]);
+        if (sessions[i]->abandoned) {
+            sessions[i]->abandoned();
+            sessions[i]->abandoned = std::function<void()>();
+        }
     }
 }
 

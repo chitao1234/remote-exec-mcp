@@ -60,7 +60,12 @@ impl super::fixture::DaemonFixture {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms());
         let mut offsets = self.exec_offsets.lock().await;
         let offset = offsets.entry(ack.daemon_session_id.clone()).or_default();
-        let mut stream = attach(&mux, &ack.daemon_session_id, *offset).await;
+        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecStart {
+            accept_start(&mut rpc).await;
+            rpc
+        } else {
+            attach(&mux, &ack.daemon_session_id, *offset).await
+        };
         let mut text = String::new();
         let mut exit = None;
         while let Ok(frame) = tokio::time::timeout_at(deadline, read_frame(&mut stream)).await {
@@ -69,7 +74,7 @@ impl super::fixture::DaemonFixture {
                 MessageKind::ReplayInfo => {}
                 MessageKind::ExecOutputChunk => {
                     let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
-                    *offset = chunk.seq + chunk.text.len() as u64;
+                    *offset += chunk.text.len() as u64;
                     text.push_str(&chunk.text);
                 }
                 MessageKind::ExecGap => {
@@ -97,6 +102,12 @@ impl super::fixture::DaemonFixture {
         )
         .await
         .unwrap();
+        if exit.is_some() {
+            let (kind, body) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(kind, MessageKind::ExecAck);
+            let retired: ExecAck = serde_json::from_slice(&body).unwrap();
+            assert!(retired.terminal);
+        }
         tokio::io::AsyncWriteExt::shutdown(&mut stream)
             .await
             .unwrap();
@@ -121,6 +132,24 @@ impl super::fixture::DaemonFixture {
             ExecResponse::Completed(ExecCompletedResponse { output })
         }
     }
+}
+
+/// Confirm that the caller saved the start identity, then wait for the same
+/// stream to enter the shared output protocol before detaching or reading it.
+pub async fn accept_start(stream: &mut remote_exec_mux::MuxStream) {
+    write_json(
+        stream,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: 0,
+            terminal: false,
+            caller_fetch: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, _) = read_frame(stream).await.unwrap();
+    assert_eq!(kind, MessageKind::ReplayInfo);
 }
 
 pub async fn attach(

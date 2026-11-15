@@ -106,15 +106,6 @@ impl LocalDaemonClient {
         self.loopback.link.clone()
     }
 
-    pub async fn exec_start(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        remote_exec_host::exec::exec_start_local(self.state.clone(), req.clone())
-            .await
-            .map_err(map_host_rpc_error)
-    }
-
     pub async fn exec_write(
         &self,
         req: &ExecWriteRequest,
@@ -122,6 +113,21 @@ impl LocalDaemonClient {
         remote_exec_host::exec::exec_write_local(self.state.clone(), req.clone())
             .await
             .map_err(map_host_rpc_error)
+    }
+
+    pub(crate) async fn start_exec(
+        &self,
+        req: &ExecStartRequest,
+    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
+        self.loopback
+            .link
+            .start_exec(
+                req,
+                std::time::Duration::from_millis(
+                    remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+                ),
+            )
+            .await
     }
 
     pub async fn exec_terminate(
@@ -140,54 +146,7 @@ impl LocalDaemonClient {
         &self,
         attach: &remote_exec_proto::wire_contract::ExecAttach,
     ) -> Result<ExecStream, DaemonClientError> {
-        let Some(output) = self.state.session_output(&attach.daemon_session_id).await else {
-            return Err(DaemonClientError::Rpc {
-                error: remote_exec_proto::error::Error::new(
-                    remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
-                    "Unknown daemon session",
-                ),
-            });
-        };
-        let Some(attachment) = output.attach() else {
-            return Err(DaemonClientError::Rpc {
-                error: remote_exec_proto::error::Error::new(
-                    remote_exec_proto::rpc::RpcErrorCode::UnknownSession,
-                    "Session output is no longer available",
-                ),
-            });
-        };
-        let tail = output.tail(attachment, attach.from_offset);
-        let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
-        let (ack_tx, mut ack_rx) =
-            tokio::sync::mpsc::channel::<crate::exec_stream::ExecAckRequest>(64);
-        let pump = tokio::spawn(async move {
-            let mut tail = tail;
-            while let Some(event) = tail.recv().await {
-                if event_tx.send(event).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let ack_output = output.clone();
-        let ack_state = self.state.clone();
-        let ack_session_id = attach.daemon_session_id.clone();
-        let ack = tokio::spawn(async move {
-            while let Some(request) = ack_rx.recv().await {
-                ack_output.acknowledge(request.through_offset).await;
-                let output_state = ack_output.state();
-                if request.terminal && output_state.finished() {
-                    let _ = ack_state.retire_exec_session(&ack_session_id).await;
-                    if let Some(written) = request.confirmed {
-                        let _ = written.send(());
-                    }
-                    break;
-                }
-                if let Some(written) = request.confirmed {
-                    let _ = written.send(());
-                }
-            }
-        });
-        Ok(ExecStream::new(event_rx, ack_tx, vec![pump, ack]))
+        self.loopback.link.attach_exec(attach).await
     }
 
     pub async fn patch_apply(

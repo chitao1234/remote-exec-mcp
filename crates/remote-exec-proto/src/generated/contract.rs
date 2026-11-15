@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub const TARGET_ID_BYTES: usize = 16;
 pub const INSTANCE_ID_BYTES: usize = 16;
@@ -67,8 +67,6 @@ pub enum MessageKind {
     FileWriteResponse,
     FileEditRequest,
     FileEditResponse,
-    Ping,
-    Pong,
     ForwardRegisterAck,
     ForwardRemoveAck,
     ExecAttach,
@@ -126,8 +124,6 @@ impl MessageKind {
             Self::FileWriteResponse => 45,
             Self::FileEditRequest => 46,
             Self::FileEditResponse => 47,
-            Self::Ping => 48,
-            Self::Pong => 49,
             Self::ForwardRegisterAck => 50,
             Self::ForwardRemoveAck => 51,
             Self::ExecAttach => 52,
@@ -185,8 +181,6 @@ impl MessageKind {
             Self::FileWriteResponse => "FileWriteResponse",
             Self::FileEditRequest => "FileEditRequest",
             Self::FileEditResponse => "FileEditResponse",
-            Self::Ping => "Ping",
-            Self::Pong => "Pong",
             Self::ForwardRegisterAck => "ForwardRegisterAck",
             Self::ForwardRemoveAck => "ForwardRemoveAck",
             Self::ExecAttach => "ExecAttach",
@@ -244,8 +238,6 @@ impl MessageKind {
             45 => Some(Self::FileWriteResponse),
             46 => Some(Self::FileEditRequest),
             47 => Some(Self::FileEditResponse),
-            48 => Some(Self::Ping),
-            49 => Some(Self::Pong),
             50 => Some(Self::ForwardRegisterAck),
             51 => Some(Self::ForwardRemoveAck),
             52 => Some(Self::ExecAttach),

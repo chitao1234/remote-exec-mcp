@@ -12,8 +12,9 @@
 # Optional. Milliseconds. Set to 0 to disable retry priming events.
 #sse_retry_ms = 3000
 #
-# Exec session mappings and delivery cursors are durable under state_dir and
-# survive broker restart; live processes and port-forward runtime do not.
+# Exec session mappings are durable under state_dir. Delivery cursor updates
+# are coalesced, so abrupt broker termination can replay the latest output.
+# Live processes remain daemon-owned; port-forward broker runtime is not saved.
 # Restarting the broker drops existing `forward_id` runtime state. Listed forwards
 # expose a derived `phase`; `status = "open"` can still have
 # `phase = "reconnecting"` while one side recovers. Remote daemon port-forward
@@ -41,7 +42,7 @@
 #connection_rotate_after_ms = 600000
 
 # Optional. Broker-global liveness policy for direct and reverse mux links.
-# Connection health is maintained only by ping/pong and connection events.
+# Connection health is maintained only by native yamux ping/pong and connection events.
 # A link is treated as dead after `missed_pongs` consecutive ping failures.
 # Tool errors and list_targets calls do not trigger extra health probes.
 # Defaults are shown.

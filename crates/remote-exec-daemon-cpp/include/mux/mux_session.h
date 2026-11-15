@@ -27,9 +27,10 @@ class MuxForwardRegistry;
 class MuxRpc;
 
 // One listener-side yamux session. The first inbound stream carries the
-// Hello/Welcome handshake and control ping/pong; every other inbound stream
-// carries one request envelope and one response envelope.
+// Hello/Welcome handshake; management requests have separate streams. ExecStart
+// continues as the first output stream after the broker's initial ExecAck.
 struct ExecAttachState;
+struct ExecStartup;
 struct TranscriptSinkState;
 struct TransferExportState;
 struct TransferImportState;
@@ -75,20 +76,21 @@ public:
 
 private:
     struct StreamState {
-        StreamState() : input(), handled(false) {}
+        StreamState()
+            : input(), handled(false), startup(), registering_forward(),
+              registering_role(remote_exec::wire::ForwardRole::Listen) {}
 
         std::vector<std::uint8_t> input;
         bool handled;
+        std::shared_ptr<ExecStartup> startup;
+        std::string registering_forward;
+        remote_exec::wire::ForwardRole registering_role;
     };
 
-    void process_control_stream();
+    void process_handshake_stream();
     bool handle_hello(const std::vector<std::uint8_t>& body);
-    void handle_control_message(
-        remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
-    );
-    void handle_forward_register(const std::vector<std::uint8_t>& body);
-    void handle_forward_remove(const std::vector<std::uint8_t>& body);
+    void handle_forward_register(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void handle_forward_remove(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void process_request_stream(std::uint32_t stream_id);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
@@ -97,6 +99,7 @@ private:
     );
     void on_rpc_timeout(std::uint32_t stream_id);
     void cancel_rpc_timer(std::uint32_t stream_id);
+    void cancel_forward_request(std::uint32_t stream_id);
     bool is_raw_stream(std::uint32_t stream_id) const;
     void mark_raw_stream(std::uint32_t stream_id);
     void forget_raw_stream(std::uint32_t stream_id);
@@ -116,6 +119,7 @@ private:
     void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
     void dispatch_exec_attach(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);
     void process_exec_attach_input(std::uint32_t stream_id);
     void schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state);
@@ -153,11 +157,6 @@ private:
         bool retryable,
         const Json& details
     );
-    void send_control(
-        remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body,
-        bool finish
-    );
     void send_stream(
         remote_exec::contract::MessageKind kind,
         std::uint32_t stream_id,
@@ -169,10 +168,10 @@ private:
 
     Options options_;
     bool closed_;
-    bool control_stream_seen_;
+    bool handshake_stream_seen_;
     bool hello_complete_;
-    std::uint32_t control_stream_id_;
-    std::vector<std::uint8_t> control_input_;
+    std::uint32_t handshake_stream_id_;
+    std::vector<std::uint8_t> handshake_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
     std::map<std::uint32_t, EventLoop::TimerId> rpc_timers_;

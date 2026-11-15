@@ -89,6 +89,9 @@ depending on those capabilities.
 - Expect long output to be truncated when `max_output_tokens` is set.
 - Use `remote_apply_patch` for patch text instead of sending it through a shell.
 
+Cancelling a new exec before its first result asks the service to terminate and
+reclaim it. Changes the command already made to files or services remain.
+
 Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
 `max_output_tokens`, and `login`.
 
@@ -116,6 +119,9 @@ Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
 - Omit `chars` to perform a resize-only poll.
 - Omit `target`, or supply the target that created the session.
 - Continue until the returned `session_id` is `null`.
+
+Cancelling a poll or input call keeps the existing session alive. Poll it again
+to collect output; do not resend input unless you know it was not written.
 
 ### `remote_apply_patch`
 
@@ -275,6 +281,10 @@ Close:
 - Treat the forward as usable only when `phase` is `ready`.
 - Keep each `forward_id`, inspect `last_error` when a forward is not ready, and
   close every forward when finished.
+
+An accepted close continues if its caller cancels. If close times out, list the
+forward: `phase: "closing"` means cleanup is still pending. Keep its ID until it
+disappears or a later close completes.
 
 ## Use the CLI
 

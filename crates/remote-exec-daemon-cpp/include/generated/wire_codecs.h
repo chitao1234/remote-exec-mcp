@@ -166,9 +166,6 @@ Json encode(const Hello& value);
 bool decode(const Json& value, Welcome* out, std::string* error);
 Json encode(const Welcome& value);
 
-bool decode(const Json& value, ControlPing* out, std::string* error);
-Json encode(const ControlPing& value);
-
 bool decode(const Json& value, ExecOutputChunk* out, std::string* error);
 Json encode(const ExecOutputChunk& value);
 

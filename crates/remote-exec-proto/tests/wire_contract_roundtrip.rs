@@ -1,7 +1,7 @@
 use remote_exec_proto::wire_contract::{
-    ControlPing, EntryEnd, EntryStart, Error, ExecExit, ExecOutputChunk, FetchResponse,
-    ForwardRegister, Hello, ImportOpen, InstanceId, ObjectId, ReplayInfo, TargetId,
-    TranscriptClose, TranscriptOpenResult, TransferAccept, Warning, Welcome,
+    EntryEnd, EntryStart, Error, ExecExit, ExecOutputChunk, FetchResponse, ForwardRegister, Hello,
+    ImportOpen, InstanceId, ObjectId, ReplayInfo, TargetId, TranscriptClose, TranscriptOpenResult,
+    TransferAccept, Warning, Welcome,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -18,7 +18,6 @@ fn pilot_messages_round_trip() {
     roundtrip::<Error>(include_str!("fixtures/wire/error.json"));
     roundtrip::<Hello>(include_str!("fixtures/wire/hello.json"));
     roundtrip::<Welcome>(include_str!("fixtures/wire/welcome.json"));
-    roundtrip::<ControlPing>(include_str!("fixtures/wire/control_ping.json"));
     roundtrip::<ExecOutputChunk>(include_str!("fixtures/wire/output_chunk.json"));
     roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit.json"));
     roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit_signalled.json"));

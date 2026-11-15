@@ -77,6 +77,9 @@ impl DaemonLinkSlot {
     }
 
     pub(crate) fn clear(&self, link: &Arc<DaemonLink>) {
+        // A retained forward can keep this Arc alive after the slot is empty.
+        // Closing explicitly is what makes a reverse daemon reconnect.
+        link.close();
         self.state.send_if_modified(|snapshot| {
             if !snapshot
                 .link

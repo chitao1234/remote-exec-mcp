@@ -9,7 +9,6 @@
 #include "mux/envelope.h"
 
 using remote_exec::contract::MessageKind;
-using remote_exec::wire::ControlPing;
 using remote_exec::wire::EntryEnd;
 using remote_exec::wire::EntryStart;
 using remote_exec::wire::Error;
@@ -229,7 +228,6 @@ int main(int argc, char** argv) {
     ok = check<Error>(wire + "/error.json") && ok;
     ok = check<Hello>(wire + "/hello.json") && ok;
     ok = check<Welcome>(wire + "/welcome.json") && ok;
-    ok = check<ControlPing>(wire + "/control_ping.json") && ok;
     ok = check<ExecOutputChunk>(wire + "/output_chunk.json") && ok;
     ok = check<ExecExit>(wire + "/exec_exit.json") && ok;
     ok = check<ExecExit>(wire + "/exec_exit_signalled.json") && ok;

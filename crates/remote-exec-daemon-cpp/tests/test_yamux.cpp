@@ -436,11 +436,58 @@ void test_max_streams() {
     TEST_ASSERT(events.size() == 1U);
     TEST_ASSERT(events[0].type == EventType::StreamOpened);
 
-    feed(server, make_header(0U, 0U, FLAG_SYN, 5U, 0U));
+    server.take_output();
+    auto excess = make_header(0U, 0U, FLAG_SYN, 5U, 3U);
+    const auto payload = string_bytes("new");
+    excess.insert(excess.end(), payload.begin(), payload.end());
+    const auto excess_update = make_header(0U, 1U, FLAG_SYN, 7U, 256U);
+    excess.insert(excess.end(), excess_update.begin(), excess_update.end());
+    feed(server, excess);
     events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
-    TEST_ASSERT(server.last_error() == "maximum stream count exceeded");
+    TEST_ASSERT(events.empty());
+    TEST_ASSERT(!server.failed());
+    TEST_ASSERT(!server.closed());
+    TEST_ASSERT(server.stream_count() == 2U);
+    const auto rejected = server.take_output();
+    TEST_ASSERT(rejected.size() == 2U * YAMUX_HEADER_LEN);
+    for (std::size_t index = 0U; index < 2U; ++index) {
+        FrameHeader header;
+        TEST_ASSERT(
+            decode_frame_header(
+                rejected.data() + index * YAMUX_HEADER_LEN,
+                YAMUX_HEADER_LEN,
+                &header
+            )
+            == HeaderDecodeResult::Ok
+        );
+        TEST_ASSERT(has_frame_flag(header.flags, FrameFlag::Rst));
+        TEST_ASSERT(header.stream_id == (index == 0U ? 5U : 7U));
+    }
+
+    auto established_data = make_header(0U, 0U, 0U, 1U, 3U);
+    established_data.insert(established_data.end(), payload.begin(), payload.end());
+    const auto ping = make_header(0U, 2U, FLAG_SYN, 0U, 42U);
+    established_data.insert(established_data.end(), ping.begin(), ping.end());
+    feed(server, established_data);
+    events = server.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamData, 1U) != nullptr);
+    TEST_ASSERT(find_event(events, EventType::Ping, 0U) != nullptr);
+    TEST_ASSERT(find_event(events, EventType::StreamData, 1U)->data == payload);
+    const auto pong = server.take_output();
+    FrameHeader pong_header;
+    TEST_ASSERT(
+        decode_frame_header(pong.data(), pong.size(), &pong_header) == HeaderDecodeResult::Ok
+    );
+    TEST_ASSERT(pong_header.type == FrameType::Ping);
+    TEST_ASSERT(has_frame_flag(pong_header.flags, FrameFlag::Ack));
+    TEST_ASSERT(pong_header.length == 42U);
+
+    feed(server, make_header(0U, 0U, FLAG_RST, 1U, 0U));
+    server.take_events();
+    feed(server, make_header(0U, 0U, FLAG_SYN, 9U, 0U));
+    events = server.take_events();
+    TEST_ASSERT(find_event(events, EventType::StreamOpened, 9U) != nullptr);
+    TEST_ASSERT(!server.failed());
 }
 
 void test_protocol_errors() {

@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest,
-    FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse,
-    ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetCapabilities,
+    DaemonIdentity, ExecControlResponse, ExecWriteRequest, FileEditRequest, FileEditResponse,
+    FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
+    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, TargetCapabilities,
     TargetInfoResponse,
 };
 
@@ -142,32 +142,11 @@ impl TargetHandle {
         }
     }
 
-    pub(crate) async fn exec_start(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        self.backend.exec_start(req).await
-    }
-
     pub(crate) async fn exec_write(
         &self,
         req: &ExecWriteRequest,
     ) -> Result<ExecControlResponse, DaemonClientError> {
         self.backend.exec_write(req).await
-    }
-
-    pub(crate) async fn exec_terminate(
-        &self,
-        req: &remote_exec_proto::wire_contract::ExecTerminateRequest,
-    ) -> Result<remote_exec_proto::wire_contract::ExecTerminateResponse, DaemonClientError> {
-        self.backend.exec_terminate(req).await
-    }
-
-    pub(crate) async fn attach_exec(
-        &self,
-        attach: &remote_exec_proto::wire_contract::ExecAttach,
-    ) -> Result<Option<crate::exec_stream::ExecStream>, DaemonClientError> {
-        self.backend.attach_exec(attach).await
     }
 
     pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {

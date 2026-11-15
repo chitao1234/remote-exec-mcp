@@ -24,6 +24,7 @@
 #include "port_forward/port_forward_endpoint.h"
 #include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
+#include "rpc/rpc_failures.h"
 
 namespace {
 
@@ -229,6 +230,44 @@ void MuxForwardRegistry::close_entry(Entry& entry) {
     entry.retained.broker_id.clear();
 }
 
+namespace {
+remote_exec::wire::ForwardRegisterAck registration_ack(
+    const ForwardRegister& registration,
+    bool ok,
+    const std::string& bound,
+    const std::string& error,
+    const std::string& code,
+    bool quota,
+    const Json& details
+) {
+    remote_exec::wire::ForwardRegisterAck ack;
+    ack.forward_id = registration.forward_id;
+    if (ok) {
+        if (!bound.empty()) {
+            ack.listen_endpoint.has = true;
+            ack.listen_endpoint.value = bound;
+        }
+        return ack;
+    }
+    const auto spec = rpc_error_spec(
+        quota          ? "forward_limit_exceeded"
+        : code.empty() ? "port_bind_failed"
+                       : code.c_str()
+    );
+    const auto fallback = spec ? spec : rpc_error_spec("internal_error");
+    ack.error.has = true;
+    ack.error.value.kind = remote_exec::contract::error_kind_name(fallback->kind);
+    ack.error.value.code = fallback->wire;
+    ack.error.value.message = error.empty() ? "forward registration failed" : error;
+    ack.error.value.retryable = fallback->retryable;
+    if (quota)
+        ack.error.value.details = Json{{"limit", "broker"}, {"resource", "forward_streams"}};
+    else if (!details.is_null())
+        ack.error.value.details = details;
+    return ack;
+}
+} // namespace
+
 struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardManager::Impl> {
     struct ForwardEntry {
         ForwardEntry()
@@ -297,6 +336,36 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::map<std::string, std::shared_ptr<UdpPeer>> peers;
     };
 
+    struct PendingRegistration {
+        PendingRegistration(
+            const ForwardRegister& value,
+            const std::string& principal,
+            const std::shared_ptr<MuxOwnership>& quota
+        )
+            : registration(value), broker(principal), ownership(quota), reserved(false),
+              cancelled(false), retained(), error(), error_code(), error_details(), callbacks(),
+              removed() {}
+        ~PendingRegistration() { release(); }
+        void release() {
+            retained.socket.reset();
+            retained.udp_socket.reset();
+            if (reserved && ownership)
+                ownership->release_forward(broker);
+            reserved = false;
+        }
+        ForwardRegister registration;
+        std::string broker;
+        std::shared_ptr<MuxOwnership> ownership;
+        bool reserved;
+        bool cancelled;
+        MuxForwardRegistry::Retained retained;
+        std::string error;
+        std::string error_code;
+        Json error_details;
+        std::vector<RegisterDone> callbacks;
+        std::vector<std::function<void()>> removed;
+    };
+
     explicit Impl(const Options& value);
     ~Impl();
 
@@ -306,8 +375,13 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* endpoint,
         bool* quota_exhausted,
         std::string* error_code,
-        Json* error_details
+        Json* error_details,
+        MuxForwardRegistry::Retained* prepared = nullptr
     );
+    void register_forward_async(const ForwardRegister& registration, const RegisterDone& done);
+    void finish_registration(const std::shared_ptr<PendingRegistration>& pending);
+    void cancel_registration(const std::string& forward_id, ForwardRole role);
+    void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
     void remove_entry(const std::shared_ptr<ForwardEntry>& entry);
     void on_dial(std::uint32_t stream_id, const ForwardDial& dial);
@@ -406,6 +480,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     std::string broker_id;
     std::shared_ptr<MuxOwnership> ownership;
     std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>> forwards_;
+    std::map<std::pair<std::string, bool>, std::shared_ptr<PendingRegistration>> preparing_;
     std::map<std::uint32_t, std::shared_ptr<TcpRelay>> tcp_relays_;
     std::map<std::uint32_t, std::shared_ptr<UdpRelay>> udp_relays_;
     std::shared_ptr<MuxForwardRegistry> registry;
@@ -525,7 +600,8 @@ bool MuxForwardManager::Impl::register_forward(
     std::string* endpoint,
     bool* quota_exhausted,
     std::string* error_code,
-    Json* error_details
+    Json* error_details,
+    MuxForwardRegistry::Retained* prepared
 ) {
     if (closed_) {
         if (error != nullptr) {
@@ -555,26 +631,6 @@ bool MuxForwardManager::Impl::register_forward(
         if (existing->second && existing->second->role == registration.role
             && existing->second->protocol == registration.protocol
             && existing->second->connect_endpoint == registration.connect_endpoint) {
-            if (registration.role == ForwardRole::Listen
-                && registration.protocol == ForwardProtocol::Udp && !existing->second->udp_bound) {
-                std::string bound;
-                if (!register_udp_listener(
-                        existing->second,
-                        registration.listen_endpoint,
-                        UniqueSocket(),
-                        std::string(),
-                        error,
-                        &bound,
-                        error_code,
-                        error_details
-                    )) {
-                    return false;
-                }
-                if (endpoint != nullptr) {
-                    *endpoint = bound;
-                }
-                return true;
-            }
             if (endpoint != nullptr) {
                 *endpoint = existing->second->bound_endpoint;
             }
@@ -591,15 +647,18 @@ bool MuxForwardManager::Impl::register_forward(
     MuxForwardRegistry::Retained retained;
     const bool udp = registration.protocol == ForwardProtocol::Udp;
     const std::string protocol_name = udp ? "udp" : "tcp";
-    const bool reused = options_.registry
-                        && options_.registry->take(
-                            broker_id,
-                            registration.forward_id,
-                            registration.role == ForwardRole::Connect,
-                            protocol_name,
-                            registration.connect_endpoint,
-                            &retained
-                        );
+    const bool reused = prepared != nullptr
+                        || (options_.registry
+                            && options_.registry->take(
+                                broker_id,
+                                registration.forward_id,
+                                registration.role == ForwardRole::Connect,
+                                protocol_name,
+                                registration.connect_endpoint,
+                                &retained
+                            ));
+    if (prepared)
+        retained = std::move(*prepared);
     if (!reused && ownership && !ownership->reserve_forward(broker_id, error)) {
         if (quota_exhausted != nullptr) {
             *quota_exhausted = true;
@@ -690,6 +749,183 @@ bool MuxForwardManager::Impl::register_forward(
     return true;
 }
 
+void MuxForwardManager::Impl::register_forward_async(
+    const ForwardRegister& registration,
+    const RegisterDone& done
+) {
+    const auto key =
+        std::make_pair(registration.forward_id, registration.role == ForwardRole::Connect);
+    const auto pending = preparing_.find(key);
+    if (pending != preparing_.end()) {
+        const auto held = pending->second;
+        if (!held->cancelled && held->registration.protocol == registration.protocol
+            && held->registration.connect_endpoint == registration.connect_endpoint
+            && held->registration.listen_endpoint == registration.listen_endpoint) {
+            held->callbacks.push_back(done);
+        } else {
+            done(registration_ack(
+                registration,
+                false,
+                "",
+                "forward registration is being removed",
+                "forward_already_attached",
+                false,
+                Json()
+            ));
+        }
+        return;
+    }
+    const auto existing = forwards_.find(key);
+    if (existing != forwards_.end() && registration.role == ForwardRole::Listen
+        && ((registration.protocol == ForwardProtocol::Udp && !existing->second->udp_bound)
+            || (registration.protocol == ForwardProtocol::Tcp
+                && !existing->second->listener.valid()))) {
+        remove_entry(existing->second);
+        forwards_.erase(existing);
+    }
+    if (closed_ || registration.forward_id.empty() || registration.role == ForwardRole::Connect
+        || forwards_.find(key) != forwards_.end()) {
+        std::string error, endpoint, code;
+        Json details;
+        bool quota = false;
+        const bool ok = register_forward(registration, &error, &endpoint, &quota, &code, &details);
+        done(registration_ack(registration, ok, endpoint, error, code, quota, details));
+        return;
+    }
+    const auto work = std::make_shared<PendingRegistration>(registration, broker_id, ownership);
+    work->callbacks.push_back(done);
+    const std::string protocol = registration.protocol == ForwardProtocol::Tcp ? "tcp" : "udp";
+    const bool reused = registry
+                        && registry->take(
+                            broker_id,
+                            registration.forward_id,
+                            false,
+                            protocol,
+                            registration.connect_endpoint,
+                            &work->retained
+                        );
+    if (!reused && ownership && !ownership->reserve_forward(broker_id, &work->error)) {
+        done(registration_ack(registration, false, "", work->error, "", true, Json()));
+        return;
+    }
+    work->reserved = reused || ownership != nullptr;
+    preparing_[key] = work;
+    if (reused) {
+        finish_registration(work);
+        return;
+    }
+    const std::weak_ptr<Impl> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    const bool posted =
+        options_.pool && loop && options_.pool->post([work, weak, loop, protocol]() {
+            try {
+                const std::string endpoint =
+                    normalize_port_forward_endpoint(work->registration.listen_endpoint);
+                UniqueSocket bound(bind_port_forward_socket(endpoint, protocol.c_str()));
+                set_socket_nonblocking(bound.get(), true);
+                work->retained.bound_endpoint = socket_local_endpoint(bound.get());
+                if (work->registration.protocol == ForwardProtocol::Tcp)
+                    work->retained.socket = std::move(bound);
+                else
+                    work->retained.udp_socket = std::move(bound);
+            } catch (const PortForwardError& error) {
+                work->error = error.what();
+                work->error_code = error.code();
+                work->error_details = error.details();
+            } catch (const std::exception& error) {
+                work->error = error.what();
+                work->error_code = "internal_error";
+            }
+            loop->post([work, weak]() {
+                const auto self = weak.lock();
+                if (self)
+                    self->finish_registration(work);
+            });
+        });
+    if (!posted) {
+        work->error = "forward preparation worker queue is full";
+        work->error_code = "busy";
+        finish_registration(work);
+    }
+}
+
+void MuxForwardManager::Impl::finish_registration(
+    const std::shared_ptr<PendingRegistration>& work
+) {
+    const auto key = std::make_pair(
+        work->registration.forward_id,
+        work->registration.role == ForwardRole::Connect
+    );
+    const auto current = preparing_.find(key);
+    const bool eligible =
+        !closed_ && !work->cancelled && current != preparing_.end() && current->second == work;
+    remote_exec::wire::ForwardRegisterAck ack;
+    if (eligible && work->error.empty()) {
+        std::string error, endpoint, code;
+        Json details;
+        bool quota = false;
+        work->reserved = false; // register_forward consumes the socket and its reservation.
+        const bool ok = register_forward(
+            work->registration,
+            &error,
+            &endpoint,
+            &quota,
+            &code,
+            &details,
+            &work->retained
+        );
+        ack = registration_ack(work->registration, ok, endpoint, error, code, quota, details);
+    } else {
+        ack = registration_ack(
+            work->registration,
+            false,
+            "",
+            work->error.empty() ? "forward registration was cancelled" : work->error,
+            work->error_code.empty() ? "unavailable" : work->error_code,
+            false,
+            work->error_details
+        );
+    }
+    work->release();
+    if (current != preparing_.end() && current->second == work)
+        preparing_.erase(current);
+    for (const auto& callback : work->callbacks)
+        callback(ack);
+    for (const auto& removed : work->removed)
+        removed();
+}
+
+void MuxForwardManager::Impl::cancel_registration(const std::string& id, ForwardRole role) {
+    const auto found = preparing_.find(std::make_pair(id, role == ForwardRole::Connect));
+    if (found != preparing_.end())
+        found->second->cancelled = true;
+}
+
+void MuxForwardManager::Impl::remove_forward_async(
+    const std::string& id,
+    const std::function<void()>& done
+) {
+    std::vector<std::shared_ptr<PendingRegistration>> waiting;
+    for (const auto& item : preparing_) {
+        if (item.first.first == id) {
+            item.second->cancelled = true;
+            waiting.push_back(item.second);
+        }
+    }
+    remove_forward(id);
+    if (waiting.empty()) {
+        done();
+        return;
+    }
+    const auto remaining = std::make_shared<std::size_t>(waiting.size());
+    for (const auto& work : waiting) {
+        work->removed.push_back([remaining, done]() {
+            if (--*remaining == 0U)
+                done();
+        });
+    }
+}
+
 bool MuxForwardManager::Impl::register_tcp_listener(
     const std::shared_ptr<ForwardEntry>& entry,
     const std::string& endpoint_value,
@@ -704,7 +940,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
     SOCKET raw = reused_socket.release();
     try {
         if (raw == INVALID_SOCKET) {
-            raw = bind_port_forward_socket(endpoint, "tcp");
+            throw std::runtime_error("prepared TCP listener is unavailable");
         }
         set_socket_nonblocking(raw, true);
     } catch (const PortForwardError& ex) {
@@ -803,7 +1039,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
     SOCKET raw = reused_socket.release();
     try {
         if (raw == INVALID_SOCKET) {
-            raw = bind_port_forward_socket(endpoint, "udp");
+            throw std::runtime_error("prepared UDP listener is unavailable");
         }
         set_socket_nonblocking(raw, true);
     } catch (const PortForwardError& ex) {
@@ -1524,6 +1760,8 @@ void MuxForwardManager::Impl::close() {
         return;
     }
     closed_ = true;
+    for (const auto& pending : preparing_)
+        pending.second->cancelled = true;
 
     std::vector<std::shared_ptr<ForwardEntry>> entries;
     entries.reserve(forwards_.size());
@@ -2041,22 +2279,20 @@ MuxForwardManager::~MuxForwardManager() {
     }
 }
 
-bool MuxForwardManager::register_forward(
-    const remote_exec::wire::ForwardRegister& registration,
-    std::string* error,
-    std::string* listen_endpoint,
-    bool* quota_exhausted,
-    std::string* error_code,
-    Json* error_details
+void MuxForwardManager::register_forward_async(
+    const ForwardRegister& registration,
+    const RegisterDone& done
 ) {
-    return impl_->register_forward(
-        registration,
-        error,
-        listen_endpoint,
-        quota_exhausted,
-        error_code,
-        error_details
-    );
+    impl_->register_forward_async(registration, done);
+}
+void MuxForwardManager::cancel_registration(const std::string& id, ForwardRole role) {
+    impl_->cancel_registration(id, role);
+}
+void MuxForwardManager::remove_forward_async(
+    const std::string& id,
+    const std::function<void()>& done
+) {
+    impl_->remove_forward_async(id, done);
 }
 
 void MuxForwardManager::remove_forward(const std::string& forward_id) {

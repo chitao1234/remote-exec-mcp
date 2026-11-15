@@ -40,13 +40,14 @@ pub async fn try_connect_io(
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: 3,
+            protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
             broker_id: broker_id.to_string(),
             capabilities: vec!["rpc".to_string(), "forward".to_string()],
         },
     )
     .await?;
     let welcome = read_welcome(&mut control).await?;
+    tokio::io::AsyncWriteExt::shutdown(&mut control).await?;
     Ok(TestMux {
         client,
         control,
@@ -57,6 +58,12 @@ pub async fn try_connect_io(
 
 impl TestMux {
     pub async fn send_control<T: Serialize>(&mut self, kind: MessageKind, value: &T) {
+        if matches!(
+            kind,
+            MessageKind::ForwardRegister | MessageKind::ForwardRemove
+        ) {
+            self.control = self.client.open_stream().await.unwrap();
+        }
         write_json(&mut self.control, kind, value).await.unwrap();
     }
 

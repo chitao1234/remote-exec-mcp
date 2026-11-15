@@ -2420,28 +2420,6 @@ Json encode(const Welcome& value) {
     return out;
 }
 
-bool decode(const Json& value, ControlPing* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ControlPing must be an object", error);
-    }
-    {
-        const auto it = value.find("sequence");
-        if (it == value.end()) {
-            return fail("ControlPing.sequence is required", error);
-        }
-        if (!decode_u64(*it, &out->sequence, "ControlPing.sequence", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ControlPing& value) {
-    Json out = Json::object();
-    out["sequence"] = value.sequence;
-    return out;
-}
-
 bool decode(const Json& value, ExecOutputChunk* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ExecOutputChunk must be an object", error);

@@ -14,7 +14,10 @@ async fn mux_target_info_and_exec_round_trip() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
     assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
-    assert_eq!(mux.welcome.protocol_version, 3);
+    assert_eq!(
+        mux.welcome.protocol_version,
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION
+    );
 
     let mut stream = mux.write_request(RpcOperation::TargetInfo, &()).await;
     let info: TargetInfoResponse = read_response_json(&mut stream, RpcOperation::TargetInfo)
@@ -37,7 +40,9 @@ async fn mux_target_info_and_exec_round_trip() {
     let response: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
         .await
         .unwrap();
-    let mut output = support::exec::attach(&mux, &response.daemon_session_id, 0).await;
+    assert!(!response.daemon_session_id.is_empty());
+    support::exec::accept_start(&mut stream).await;
+    let mut output = stream;
     let (text, exit) = support::exec::collect_to_exit(&mut output).await;
     assert_eq!(text, "mux-ok");
     assert_eq!(exit.code, 0);
@@ -102,6 +107,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
     let started: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
         .await
         .unwrap();
+    support::exec::accept_start(&mut stream).await;
     let daemon_session_id = started.daemon_session_id.clone();
 
     let mut stream = broker_b
@@ -147,9 +153,11 @@ async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecContr
             },
         )
         .await;
-    read_response_json(&mut stream, RpcOperation::ExecStart)
+    let response = read_response_json(&mut stream, RpcOperation::ExecStart)
         .await
-        .unwrap()
+        .unwrap();
+    support::exec::accept_start(&mut stream).await;
+    response
 }
 
 fn remote_error(error: remote_exec_mux::RpcError) -> remote_exec_proto::error::Error {
@@ -245,20 +253,30 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
 }
 
 #[tokio::test]
-async fn control_frame_survives_other_stream_events_at_every_split() {
-    use remote_exec_proto::wire_contract::ControlPing;
+async fn partial_management_frame_does_not_block_native_ping_or_other_streams() {
+    use remote_exec_proto::wire_contract::ForwardRemove;
     use tokio::io::AsyncWriteExt;
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-    let mut mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
-    let frame = support::mux_client::frame_bytes(MessageKind::Ping, &ControlPing { sequence: 123 });
+    let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
+    let frame = support::mux_client::frame_bytes(
+        MessageKind::ForwardRemove,
+        &ForwardRemove {
+            forward_id: "missing".into(),
+        },
+    );
     for cut in 1..frame.len() {
-        mux.control.write_all(&frame[..cut]).await.unwrap();
-        // The daemon's unified select loop services another stream while the
-        // control frame is incomplete, then resumes the same framing state.
+        let mut stream = mux.client.open_stream().await.unwrap();
+        stream.write_all(&frame[..cut]).await.unwrap();
+        mux.client
+            .ping(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
-        support::mux_client::write_fragmented_bytes(&mut mux.control, &frame[cut..]).await;
-        let pong: ControlPing = mux.read_control(MessageKind::Pong).await;
-        assert_eq!(pong.sequence, 123);
+        support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
+        assert_eq!(
+            remote_exec_mux::read_frame(&mut stream).await.unwrap().0,
+            MessageKind::ForwardRemoveAck
+        );
     }
 }
 

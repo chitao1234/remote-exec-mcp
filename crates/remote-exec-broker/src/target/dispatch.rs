@@ -18,10 +18,10 @@ pub(crate) struct TargetBackend {
 trait TargetBackendClient: Send + Sync {
     fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>>;
 
-    fn exec_start<'a>(
+    fn start_exec<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>>;
+    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>>;
 
     fn exec_write<'a>(
         &'a self,
@@ -96,6 +96,12 @@ trait TargetBackendClient: Send + Sync {
 }
 
 impl TargetBackend {
+    pub(crate) async fn start_exec(
+        &self,
+        req: &ExecStartRequest,
+    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
+        self.client.start_exec(req).await
+    }
     pub(crate) fn remote(client: DaemonClient) -> Self {
         Self::new(client)
     }
@@ -112,13 +118,6 @@ impl TargetBackend {
 
     pub(crate) async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
         self.client.target_info().await
-    }
-
-    pub(crate) async fn exec_start(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        self.client.exec_start(req).await
     }
 
     pub(crate) async fn exec_write(
@@ -206,15 +205,14 @@ impl TargetBackend {
 }
 
 impl TargetBackendClient for DaemonClient {
-    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::target_info(self))
-    }
-
-    fn exec_start<'a>(
+    fn start_exec<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::exec_start(self, req))
+    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>> {
+        Box::pin(DaemonClient::start_exec(self, req))
+    }
+    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
+        Box::pin(DaemonClient::target_info(self))
     }
 
     fn exec_write<'a>(
@@ -302,15 +300,14 @@ impl TargetBackendClient for DaemonClient {
 }
 
 impl TargetBackendClient for LocalDaemonClient {
-    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::target_info(self))
-    }
-
-    fn exec_start<'a>(
+    fn start_exec<'a>(
         &'a self,
         req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<ExecControlResponse, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::exec_start(self, req))
+    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>> {
+        Box::pin(LocalDaemonClient::start_exec(self, req))
+    }
+    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
+        Box::pin(LocalDaemonClient::target_info(self))
     }
 
     fn exec_write<'a>(

@@ -30,6 +30,7 @@ async fn start_detached(mux: &support::mux_client::TestMux, cmd: &str) -> String
         read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecStart)
             .await
             .unwrap();
+    support::exec::accept_start(&mut stream).await;
     response.daemon_session_id
 }
 
@@ -37,6 +38,64 @@ async fn read_replay_info(stream: &mut MuxStream) -> ReplayInfo {
     let (kind, body) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ReplayInfo);
     serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn incomplete_start_ack_is_reclaimed_at_every_byte_without_restarting() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-start-cancel").await;
+    let ack = support::mux_client::frame_bytes(
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: 0,
+            terminal: false,
+            caller_fetch: false,
+        },
+    );
+    for cut in 0..ack.len() {
+        let mut stream = mux
+            .write_request(
+                remote_exec_mux::RpcOperation::ExecStart,
+                &ExecStartRequest {
+                    cmd: "true".into(),
+                    workdir: None,
+                    shell: None,
+                    tty: false,
+                    login: None,
+                },
+            )
+            .await;
+        let response: ExecControlResponse =
+            read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecStart)
+                .await
+                .unwrap();
+        stream.write_all(&ack[..cut]).await.unwrap();
+        mux.client.ping(Duration::from_secs(1)).await.unwrap();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut probe = attach(&mux, &response.daemon_session_id, 0).await;
+                if let Ok((MessageKind::Error, body)) = read_frame(&mut probe).await {
+                    let error: remote_exec_proto::wire_contract::Error =
+                        serde_json::from_slice(&body).unwrap();
+                    assert_eq!(error.code, "unknown_session");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every incomplete takeover must retire its provisional session");
+    }
+    let id = start_detached(&mux, "printf recovered").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    assert_eq!(pump_to_exit(&mut output).await.0, "recovered");
 }
 
 #[tokio::test]

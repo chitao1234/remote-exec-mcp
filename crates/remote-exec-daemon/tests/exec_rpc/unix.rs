@@ -729,18 +729,22 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             &unix_start_request("sleep 30", true, None),
         )
         .await;
-    let slow: ExecControlResponse = read_response_json(&mut slow, RpcOperation::ExecStart)
+    let slow_response: ExecControlResponse = read_response_json(&mut slow, RpcOperation::ExecStart)
         .await
         .unwrap();
+    crate::support::exec::accept_start(&mut slow).await;
+    let slow = slow_response;
     let mut fast = mux
         .write_request(
             RpcOperation::ExecStart,
             &unix_start_request("read line; printf '%s' \"$line\"", true, None),
         )
         .await;
-    let fast: ExecControlResponse = read_response_json(&mut fast, RpcOperation::ExecStart)
+    let fast_response: ExecControlResponse = read_response_json(&mut fast, RpcOperation::ExecStart)
         .await
         .unwrap();
+    crate::support::exec::accept_start(&mut fast).await;
+    let fast = fast_response;
     for (id, chars) in [
         (&slow.daemon_session_id, ""),
         (&fast.daemon_session_id, "ping\n"),

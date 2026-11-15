@@ -4,7 +4,7 @@
 # Run `cargo run -p xtask -- gen` after editing, and `gen --check` in CI.
 
 [protocol]
-version = 3
+version = 4
 
 [ids]
 target_id_bytes = 16
@@ -524,13 +524,7 @@ id = 46
 name = "FileEditResponse"
 id = 47
 
-[[message]]
-name = "Ping"
-id = 48
-
-[[message]]
-name = "Pong"
-id = 49
+# Message ids 48 and 49 are reserved for removed application Ping/Pong.
 
 [[message]]
 name = "ForwardRegisterAck"

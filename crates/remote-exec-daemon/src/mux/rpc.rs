@@ -95,41 +95,8 @@ async fn dispatch(
     match operation {
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecStart => {
-            let request: ExecStartRequest = decode(operation, body)?;
-            let reservation = loop {
-                match ownership.reserve_session(broker_id) {
-                    Ok(reservation) => break reservation,
-                    Err(error)
-                        if error.code.as_str()
-                            == RpcErrorCode::ExecSessionLimitExceeded.wire_value() =>
-                    {
-                        ensure_session_capacity(state, ownership, broker_id, true).await?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            ensure_session_capacity(state, ownership, broker_id, false).await?;
-            match remote_exec_host::exec::exec_start_local_for_owner(
-                state.clone(),
-                request,
-                broker_id,
-            )
-            .await
-            {
-                Ok(response) => {
-                    ownership.record_session(broker_id, &response.daemon_session_id);
-                    reservation.commit();
-                    to_value(response)
-                }
-                Err(mut error) => {
-                    if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() {
-                        let same_owner_sessions = ownership.registered_session_count(broker_id);
-                        error.details["same_owner_sessions"] =
-                            serde_json::Value::from(same_owner_sessions);
-                    }
-                    Err(error)
-                }
-            }
+            let request = decode(operation, body)?;
+            to_value(start_session(state, request, ownership, broker_id).await?)
         }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
@@ -201,6 +168,42 @@ async fn dispatch(
     }
 }
 
+pub(crate) async fn start_session(
+    state: &Arc<AppState>,
+    request: ExecStartRequest,
+    ownership: &crate::ownership::Ownership,
+    broker_id: &str,
+) -> Result<remote_exec_proto::rpc::ExecControlResponse, DomainError> {
+    let reservation = loop {
+        match ownership.reserve_session(broker_id) {
+            Ok(reservation) => break reservation,
+            Err(error)
+                if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() =>
+            {
+                ensure_session_capacity(state, ownership, broker_id, true).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    ensure_session_capacity(state, ownership, broker_id, false).await?;
+    match remote_exec_host::exec::exec_start_local_for_owner(state.clone(), request, broker_id)
+        .await
+    {
+        Ok(response) => {
+            ownership.record_session(broker_id, &response.daemon_session_id);
+            reservation.commit();
+            Ok(response)
+        }
+        Err(mut error) => {
+            if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() {
+                let same_owner_sessions = ownership.registered_session_count(broker_id);
+                error.details["same_owner_sessions"] = serde_json::Value::from(same_owner_sessions);
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn ensure_session_capacity(
     state: &Arc<AppState>,
     ownership: &crate::ownership::Ownership,
@@ -239,18 +242,39 @@ async fn ensure_session_capacity(
             .as_ref()
             .is_none_or(|output| output.attachment_count() == 0)
         {
-            state.retire_exec_session(&session_id).await;
+            let retired_output = state.take_finished_exec_output(&session_id).await;
             ownership.release_session(&session_id);
+            if let Some(output) = retired_output {
+                output.cleanup().await;
+            }
             force_owner_eviction = false;
             continue;
         }
 
+        let mut attachment_changes = output.as_ref().map(|output| output.subscribe());
         let released = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if ownership.session_owner(&session_id).is_none() {
                     return true;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                if output
+                    .as_ref()
+                    .is_none_or(|output| output.attachment_count() == 0)
+                {
+                    let retired_output = state.take_finished_exec_output(&session_id).await;
+                    ownership.release_session(&session_id);
+                    if let Some(output) = retired_output {
+                        output.cleanup().await;
+                    }
+                    return true;
+                }
+                if let Some(changes) = attachment_changes.as_mut() {
+                    if changes.changed().await.is_err() {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
             }
         })
         .await

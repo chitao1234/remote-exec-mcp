@@ -468,12 +468,6 @@ struct Welcome {
     std::vector<std::string> capabilities{};
 };
 
-// Control-stream ping or pong body.
-struct ControlPing {
-    // Monotonic sequence used to match pongs.
-    std::uint64_t sequence{};
-};
-
 // One pushed output chunk.
 struct ExecOutputChunk {
     // Monotonic sequence number.

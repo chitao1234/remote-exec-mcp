@@ -17,7 +17,13 @@ impl BackgroundTasks {
     where
         F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        self.tasks.lock().await.spawn(async move {
+        let mut tasks = self.tasks.lock().await;
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(%error, "background task join failed");
+            }
+        }
+        tasks.spawn(async move {
             if let Err(err) = task.await {
                 tracing::warn!(task = name, ?err, "background task failed");
             }
@@ -144,6 +150,23 @@ impl HostRuntimeState {
     /// Release a finished session after its last consumer has detached.
     pub async fn retire_exec_session(&self, session_id: &str) {
         if let Some(output) = self.sessions.retire_if_finished(session_id).await {
+            output.cleanup().await;
+        }
+    }
+
+    /// Remove the live slot before asynchronously deleting its replay files.
+    pub async fn take_finished_exec_output(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::exec::session::SessionOutput> {
+        self.sessions.retire_if_finished(session_id).await
+    }
+
+    /// Discard an unaccepted start. No caller owns its output or process yet.
+    pub async fn abandon_exec_session(&self, session_id: &str) {
+        let output = self.sessions.output(session_id).await;
+        self.sessions.remove(session_id).await;
+        if let Some(output) = output {
             output.cleanup().await;
         }
     }

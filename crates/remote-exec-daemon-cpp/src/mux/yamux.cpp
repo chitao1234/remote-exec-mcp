@@ -351,8 +351,15 @@ bool Connection::accept_syn(const FrameHeader& header) {
         return false;
     }
     if (streams_.size() >= config_.max_streams) {
-        fail("maximum stream count exceeded");
-        return false;
+        // Capacity rejects this stream only. The caller will find no stream
+        // state and discard its payload while continuing the connection.
+        return queue_frame(
+            FrameType::Data,
+            static_cast<std::uint16_t>(FrameFlag::Rst),
+            header.stream_id,
+            0U,
+            nullptr
+        );
     }
     if (create_stream(header.stream_id) == nullptr) {
         fail("duplicate stream");

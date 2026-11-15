@@ -13,15 +13,15 @@ use remote_exec_host::exec::replay_log::{ReplayGap, ReplayGapReason};
 use remote_exec_host::exec::session::{ReplaySnapshot, SessionEvent, SessionExit};
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, FrameError, FrameRead, FrameWrite, MuxHandle, MuxStream, RpcError,
-    RpcOperation, flush_frame, read_frame, read_response_json, read_welcome, start_client,
-    write_hello, write_json, write_request,
+    RpcOperation, read_frame, read_response_json, read_welcome, start_client, write_hello,
+    write_json, write_request,
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ControlPing, ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExecTerminateRequest,
-    ExecTerminateResponse, ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck,
-    ForwardRemove, ForwardRemoveAck, GapInfo, Hello, ImportOpen, ReplayInfo, Roots, TranscriptOpen,
+    ExecAck, ExecAttach, ExecExit, ExecOutputChunk, ExecTerminateRequest, ExecTerminateResponse,
+    ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove,
+    ForwardRemoveAck, GapInfo, Hello, ImportOpen, ReplayInfo, Roots, TranscriptOpen,
     TranscriptOpenResult, TransferAccept, Welcome,
 };
 use serde::Serialize;
@@ -40,6 +40,50 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct InboundForward {
     pub(crate) stream: MuxStream,
     pub(crate) accept: ForwardAccept,
+}
+
+/// The daemon owns this process until the broker has saved its mapping and
+/// accepts the output stream. Dropping this resets the unaccepted start.
+pub(crate) struct PendingExecStart {
+    response: remote_exec_proto::rpc::ExecControlResponse,
+    stream: MuxStream,
+    deadline: tokio::time::Instant,
+    _activity: StreamActivity,
+}
+
+impl PendingExecStart {
+    pub(crate) fn response(&self) -> &remote_exec_proto::rpc::ExecControlResponse {
+        &self.response
+    }
+
+    pub(crate) async fn accept(self) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
+        let Self {
+            mut stream,
+            deadline,
+            _activity,
+            ..
+        } = self;
+        tokio::time::timeout_at(deadline, async move {
+            write_json(
+                &mut stream,
+                MessageKind::ExecAck,
+                &ExecAck {
+                    through_offset: 0,
+                    terminal: false,
+                    caller_fetch: false,
+                },
+            )
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            DaemonLink::finish_exec_stream(stream).await
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "exec start initialization timed out"
+            ))
+        })?
+    }
 }
 
 pub(crate) struct TrackedMuxStream {
@@ -90,12 +134,6 @@ impl AsyncWrite for TrackedMuxStream {
     }
 }
 
-// A cancelled forwarding request cannot leave its late ACK for the next caller.
-struct ControlStream {
-    stream: MuxStream,
-    request_active: bool,
-}
-
 impl FrameRead for TrackedMuxStream {
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -121,10 +159,8 @@ impl FrameWrite for TrackedMuxStream {
 
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
-    control: Mutex<ControlStream>,
     welcome: Welcome,
     cached_info: std::sync::RwLock<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
-    next_ping: AtomicU64,
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
     connected_at: std::time::Instant,
     in_flight: AtomicU64,
@@ -262,7 +298,7 @@ impl DaemonLink {
             run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
         });
 
-        let (control, welcome) = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        let (mut control, welcome) = tokio::time::timeout(CONTROL_TIMEOUT, async {
             let mut control = handle.open_stream().await?;
             write_hello(
                 &mut control,
@@ -298,6 +334,10 @@ impl DaemonLink {
                 welcome.protocol_version
             )));
         }
+        tokio::io::AsyncWriteExt::shutdown(&mut control)
+            .await
+            .map_err(|error| transport_error(target_name, error.into()))?;
+        drop(control);
         tracing::info!(
             target = target_name,
             daemon_id = %welcome.daemon_id,
@@ -306,13 +346,8 @@ impl DaemonLink {
         );
         Ok(Self {
             handle,
-            control: Mutex::new(ControlStream {
-                stream: control,
-                request_active: false,
-            }),
             welcome,
             cached_info: std::sync::RwLock::new(None),
-            next_ping: AtomicU64::new(1),
             forward_routes,
             connected_at: std::time::Instant::now(),
             in_flight: AtomicU64::new(0),
@@ -491,6 +526,10 @@ impl DaemonLink {
         self.handle.is_closed()
     }
 
+    pub(crate) fn close(&self) {
+        self.handle.close();
+    }
+
     pub(crate) async fn add_forward_route(
         &self,
         forward_id: String,
@@ -508,7 +547,7 @@ impl DaemonLink {
         registration: &ForwardRegister,
     ) -> Result<Option<String>, DaemonClientError> {
         let ack: ForwardRegisterAck = self
-            .control_request(
+            .forward_request(
                 MessageKind::ForwardRegister,
                 registration,
                 MessageKind::ForwardRegisterAck,
@@ -532,7 +571,7 @@ impl DaemonLink {
             forward_id: forward_id.to_string(),
         };
         let _: ForwardRemoveAck = self
-            .control_request(
+            .forward_request(
                 MessageKind::ForwardRemove,
                 &removal,
                 MessageKind::ForwardRemoveAck,
@@ -546,7 +585,7 @@ impl DaemonLink {
         Ok(())
     }
 
-    async fn control_request<Req, Ack>(
+    async fn forward_request<Req, Ack>(
         &self,
         kind: MessageKind,
         request: &Req,
@@ -558,77 +597,40 @@ impl DaemonLink {
         Ack: DeserializeOwned,
     {
         let _in_flight = RpcInFlight::new(&self.in_flight);
-        let mut control = self.control.lock().await;
-        if control.request_active {
-            self.handle.close();
-            return Err(transport_error(
-                "daemon",
-                anyhow::anyhow!("interrupted control request; reconnecting"),
-            ));
-        }
-        control.request_active = true;
-        let result = tokio::time::timeout(CONTROL_TIMEOUT, async {
-            // Only an earlier timed-out ping may leave bytes pending here.
-            flush_frame(&mut control.stream)
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            let mut stream = self.open_stream().await?;
+            write_json(&mut stream, kind, request)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            write_json(&mut control.stream, kind, request)
+            let (kind, body) = read_frame(&mut stream)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            loop {
-                let (kind, body) = read_frame(&mut control.stream)
-                    .await
-                    .map_err(|error| DaemonClientError::Transport(error.into()))?;
-                match kind {
-                    MessageKind::Ping => {
-                        let ping: ControlPing = serde_json::from_slice(&body)
-                            .map_err(|error| DaemonClientError::Decode(error.into()))?;
-                        write_json(&mut control.stream, MessageKind::Pong, &ping)
-                            .await
-                            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-                    }
-                    MessageKind::Pong => {}
-                    MessageKind::Error => return Err(remote_wire_error(&body)),
-                    kind if kind == expected => {
-                        let value: serde_json::Value = serde_json::from_slice(&body)
-                            .map_err(|error| DaemonClientError::Decode(error.into()))?;
-                        if value.get("forward_id").and_then(serde_json::Value::as_str)
-                            != Some(expected_forward_id)
-                        {
-                            return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                                "control acknowledgement belongs to another forward"
-                            )));
-                        }
-                        return serde_json::from_value(value)
-                            .map_err(|error| DaemonClientError::Decode(error.into()));
-                    }
-                    other => {
-                        return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                            "unexpected control message {}",
-                            other.name()
-                        )));
-                    }
-                }
+            if kind == MessageKind::Error {
+                return Err(remote_wire_error(&body));
             }
+            if kind != expected {
+                return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                    "unexpected forward acknowledgement {}",
+                    kind.name()
+                )));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|error| DaemonClientError::Decode(error.into()))?;
+            if value.get("forward_id").and_then(serde_json::Value::as_str)
+                != Some(expected_forward_id)
+            {
+                return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                    "forward acknowledgement belongs to another forward"
+                )));
+            }
+            serde_json::from_value(value).map_err(|error| DaemonClientError::Decode(error.into()))
         })
-        .await;
-        match result {
-            Ok(result) => {
-                control.request_active = false;
-                if matches!(&result, Err(error) if !matches!(error, DaemonClientError::Rpc { .. }))
-                {
-                    self.handle.close();
-                }
-                result
-            }
-            Err(_) => {
-                self.handle.close();
-                Err(transport_error(
-                    "daemon",
-                    anyhow::anyhow!("daemon control request timed out; reconnecting"),
-                ))
-            }
-        }
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "forward management request timed out"
+            ))
+        })?
     }
 
     pub(crate) fn cached_info(&self) -> Option<remote_exec_proto::rpc::TargetInfoResponse> {
@@ -647,69 +649,10 @@ impl DaemonLink {
         &self,
         timeout: Duration,
     ) -> Result<(), DaemonClientError> {
-        let sequence = self.next_ping.fetch_add(1, Ordering::Relaxed);
-        let result = tokio::time::timeout(timeout, async {
-            let mut control = self.control.lock().await;
-            if control.request_active {
-                self.handle.close();
-                return Err(transport_error(
-                    "daemon",
-                    anyhow::anyhow!("interrupted control request; reconnecting"),
-                ));
-            }
-            flush_frame(&mut control.stream)
-                .await
-                .map_err(|error| transport_error("daemon", error.into()))?;
-            write_json(
-                &mut control.stream,
-                MessageKind::Ping,
-                &ControlPing { sequence },
-            )
+        self.handle
+            .ping(timeout)
             .await
-            .map_err(|error| transport_error("daemon", error.into()))?;
-            loop {
-                let (kind, body) = remote_exec_mux::read_frame(&mut control.stream)
-                    .await
-                    .map_err(|error| transport_error("daemon", error.into()))?;
-                match kind {
-                    MessageKind::Pong => {
-                        let pong: ControlPing = serde_json::from_slice(&body).map_err(|error| {
-                            DaemonClientError::Decode(anyhow::Error::from(error))
-                        })?;
-                        if pong.sequence == sequence {
-                            return Ok(());
-                        }
-                    }
-                    MessageKind::Error => {
-                        let error: remote_exec_proto::wire_contract::Error =
-                            serde_json::from_slice(&body).map_err(|error| {
-                                DaemonClientError::Decode(anyhow::Error::from(error))
-                            })?;
-                        return Err(DaemonClientError::Rpc {
-                            error: remote_exec_mux::wire_to_domain(&error),
-                        });
-                    }
-                    other => {
-                        return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                            "unexpected control message {}",
-                            other.name()
-                        )));
-                    }
-                }
-            }
-        })
-        .await;
-        match result {
-            Ok(result) => {
-                if result.is_err() {
-                    self.handle.close();
-                }
-                result
-            }
-            Err(_) => Err(DaemonClientError::Transport(anyhow::anyhow!(
-                "daemon control ping timed out"
-            ))),
-        }
+            .map_err(|error| transport_error("daemon", error.into()))
     }
 
     pub(crate) async fn target_info(
@@ -739,6 +682,12 @@ impl DaemonLink {
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
 
+        Self::finish_exec_stream(stream).await
+    }
+
+    async fn finish_exec_stream(
+        mut stream: MuxStream,
+    ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
         // The daemon answers an attach with either a replay/output frame or a
         // structured error before any stream data. Surface the error instead of
         // silently ending the relay stream.
@@ -759,91 +708,79 @@ impl DaemonLink {
         let (mut reader, mut writer) = stream.into_split();
         let (event_tx, event_rx) = mpsc::channel(64);
         let (ack_tx, mut ack_rx) = mpsc::channel::<crate::exec_stream::ExecAckRequest>(64);
-        let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel::<ExecAck>();
-        let _ = event_tx.send(first_event).await;
-
-        // ExecExit completes output delivery. The stream stays readable until
-        // the daemon confirms that terminal ACK retired its ownership slot.
-        let reader_task = tokio::spawn(async move {
+        let pump = tokio::spawn(async move {
+            let mut event = Some(first_event);
+            let mut flushing = false;
+            let mut write_confirmations = Vec::new();
+            let mut terminal: Option<crate::exec_stream::ExecAckRequest> = None;
+            let mut deadline = None;
             loop {
-                let Ok((kind, body)) = read_frame(&mut reader).await else {
-                    break;
-                };
-                if kind == MessageKind::Error {
-                    break;
-                }
-                if kind == MessageKind::ExecAck {
-                    if let Ok(ack) = serde_json::from_slice::<ExecAck>(&body) {
-                        if ack.terminal {
-                            let _ = terminal_tx.send(ack);
+                tokio::select! {
+                    permit = event_tx.reserve(), if event.is_some() => {
+                        let Ok(permit) = permit else { break; };
+                        permit.send(event.take().expect("pending event"));
+                    }
+                    frame = read_frame(&mut reader), if event.is_none() && (!flushing || terminal.is_none()) => {
+                        let Ok((kind, body)) = frame else { break; };
+                        if kind == MessageKind::Error { break; }
+                        if kind == MessageKind::ExecAck {
+                            let Ok(peer) = serde_json::from_slice::<ExecAck>(&body) else { break; };
+                            let Some(request) = terminal.take() else { break; };
+                            if !peer.terminal || peer.through_offset < request.through_offset { break; }
+                            if tokio::time::timeout_at(deadline.unwrap(), tokio::io::AsyncWriteExt::shutdown(&mut writer)).await.is_ok_and(|result| result.is_ok()) {
+                                if let Some(confirmed) = request.confirmed { let _ = confirmed.send(()); }
+                            }
                             break;
                         }
+                        let Some(next) = decode_exec_event(kind, &body) else { break; };
+                        event = Some(next);
                     }
-                    continue;
-                }
-                let Some(event) = decode_exec_event(kind, &body) else {
-                    continue;
-                };
-                if event_tx.send(event).await.is_err() {
-                    break;
+                    result = remote_exec_mux::flush_frame(&mut writer), if flushing => {
+                        if result.is_err() { break; }
+                        flushing = false;
+                        for confirmation in write_confirmations.drain(..) {
+                            let _ = tokio::sync::oneshot::Sender::send(confirmation, ());
+                        }
+                    }
+                    request = ack_rx.recv(), if !flushing && terminal.is_none() => {
+                        let Some(mut request) = request else { break; };
+                        // Ordinary ACKs only publish a monotonically increasing
+                        // offset. Coalesce queued progress without delaying the
+                        // terminal acknowledgement behind per-chunk writes.
+                        while !request.terminal {
+                            let Ok(next) = ack_rx.try_recv() else { break; };
+                            if let Some(confirmed) = request.confirmed.take() { write_confirmations.push(confirmed); }
+                            request.through_offset = request.through_offset.max(next.through_offset);
+                            request.caller_fetch |= next.caller_fetch;
+                            request.terminal = next.terminal;
+                            request.confirmed = next.confirmed;
+                        }
+                        let ack = ExecAck { through_offset: request.through_offset,
+                            terminal: request.terminal, caller_fetch: request.caller_fetch };
+                        let Ok(body) = serde_json::to_vec(&ack) else { break; };
+                        if writer.enqueue_frame(MessageKind::ExecAck, &body).is_err() { break; }
+                        flushing = true;
+                        if request.terminal {
+                            deadline = Some(tokio::time::Instant::now() + CONTROL_TIMEOUT);
+                            terminal = Some(request);
+                        } else if let Some(confirmed) = request.confirmed {
+                            write_confirmations.push(confirmed);
+                        }
+                    }
+                    _ = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => break,
                 }
             }
         });
-
-        let ack_task = tokio::spawn(async move {
-            while let Some(request) = ack_rx.recv().await {
-                let ack = ExecAck {
-                    through_offset: request.through_offset,
-                    terminal: request.terminal,
-                    caller_fetch: request.caller_fetch,
-                };
-                if request.terminal {
-                    let retired = tokio::time::timeout(CONTROL_TIMEOUT, async {
-                        write_json(&mut writer, MessageKind::ExecAck, &ack)
-                            .await
-                            .ok()?;
-                        let peer = terminal_rx.await.ok()?;
-                        if !peer.terminal || peer.through_offset < request.through_offset {
-                            return None;
-                        }
-                        tokio::io::AsyncWriteExt::shutdown(&mut writer).await.ok()?;
-                        Some(())
-                    })
-                    .await;
-                    if matches!(retired, Ok(Some(()))) {
-                        if let Some(confirmed) = request.confirmed {
-                            let _ = confirmed.send(());
-                        }
-                    }
-                    return;
-                }
-                if write_json(&mut writer, MessageKind::ExecAck, &ack)
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if let Some(written) = request.confirmed {
-                    let _ = written.send(());
-                }
-            }
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
-        });
-
         Ok(crate::exec_stream::ExecStream::new(
             event_rx,
             ack_tx,
-            vec![reader_task, ack_task],
+            vec![pump],
         ))
-    }
-
-    pub(crate) async fn exec_start(
-        &self,
-        request: &remote_exec_proto::rpc::ExecStartRequest,
-        timeout: Duration,
-    ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
-        self.rpc_with_timeout(RpcOperation::ExecStart, request, timeout)
-            .await
     }
 
     pub(crate) async fn exec_write(
@@ -853,6 +790,41 @@ impl DaemonLink {
     ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
         self.rpc_with_timeout(RpcOperation::ExecWrite, request, timeout)
             .await
+    }
+
+    pub(crate) async fn start_exec(
+        &self,
+        request: &remote_exec_proto::rpc::ExecStartRequest,
+        timeout: Duration,
+    ) -> Result<PendingExecStart, DaemonClientError> {
+        let activity = StreamActivity::new(self.active_streams.clone());
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (stream, response) = tokio::time::timeout_at(deadline, async {
+            let mut stream = self
+                .handle
+                .open_stream()
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            write_request(&mut stream, RpcOperation::ExecStart, request)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let response = read_response_json(&mut stream, RpcOperation::ExecStart)
+                .await
+                .map_err(map_rpc_error)?;
+            Ok::<_, DaemonClientError>((stream, response))
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "exec start initialization timed out"
+            ))
+        })??;
+        Ok(PendingExecStart {
+            response,
+            stream,
+            deadline,
+            _activity: activity,
+        })
     }
 
     pub(crate) async fn exec_terminate(
@@ -1561,8 +1533,8 @@ mod tests {
         assert_eq!(info.target, "builder-a");
         assert!(!info.identity.daemon_version.is_empty());
 
-        let response = link
-            .exec_start(
+        let pending = link
+            .start_exec(
                 &remote_exec_proto::rpc::ExecStartRequest {
                     cmd: "printf mux-link".to_string(),
                     workdir: None,
@@ -1574,13 +1546,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut output = link
-            .attach_exec(&remote_exec_proto::wire_contract::ExecAttach {
-                daemon_session_id: response.daemon_session_id,
-                from_offset: 0,
-            })
-            .await
-            .unwrap();
+        let mut output = pending.accept().await.unwrap();
         let mut text = String::new();
         while let Some(event) = output.recv().await {
             match event {
@@ -1626,11 +1592,83 @@ pub(crate) mod health_tests {
     use super::*;
     use crate::daemon_client::DaemonLinkSlot;
     use crate::target::CachedTargetHealthStatus;
+    use futures_util::task::AtomicWaker;
+    use std::sync::atomic::AtomicBool;
 
-    pub(crate) async fn idle_link() -> (Arc<DaemonLink>, remote_exec_mux::MuxHandle, MuxStream) {
+    #[derive(Default)]
+    pub(crate) struct PauseGate {
+        paused: AtomicBool,
+        wake: AtomicWaker,
+    }
+    impl PauseGate {
+        pub(crate) fn set(&self, paused: bool) {
+            self.paused.store(paused, Ordering::Release);
+            self.wake.wake();
+        }
+        fn blocked(&self, cx: &TaskContext<'_>) -> bool {
+            self.wake.register(cx.waker());
+            self.paused.load(Ordering::Acquire)
+        }
+    }
+    struct PausableIo {
+        io: tokio::io::DuplexStream,
+        gate: Arc<PauseGate>,
+    }
+    impl AsyncRead for PausableIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.gate.blocked(cx) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for PausableIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.gate.blocked(cx) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.io).poll_write(cx, bytes)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.gate.blocked(cx) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    pub(crate) async fn peer_link() -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let (handle, mut inbound, _) =
-            remote_exec_mux::start_server(Box::new(server), mux_config());
+        let gate = Arc::new(PauseGate::default());
+        let (handle, mut inbound, _) = remote_exec_mux::start_server(
+            Box::new(PausableIo {
+                io: server,
+                gate: gate.clone(),
+            }),
+            mux_config(),
+        );
         let connecting = tokio::spawn(DaemonLink::connect_io("test", Box::new(client), "broker"));
         let mut control = inbound.recv().await.unwrap();
         remote_exec_mux::read_hello(&mut control).await.unwrap();
@@ -1638,74 +1676,31 @@ pub(crate) mod health_tests {
             &mut control,
             &Welcome {
                 protocol_version: PROTOCOL_VERSION,
-                daemon_id: "test".to_string(),
+                daemon_id: "test".into(),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
-                connection_id: "test".to_string(),
-                capabilities: vec!["rpc".to_string()],
+                connection_id: "test".into(),
+                capabilities: vec!["rpc".into()],
             },
         )
         .await
         .unwrap();
-        (
-            Arc::new(connecting.await.unwrap().unwrap()),
-            handle,
-            control,
-        )
-    }
-
-    #[tokio::test]
-    async fn late_partial_pong_survives_timeout_at_every_frame_byte() {
-        use tokio::io::AsyncWriteExt;
-        let sample =
-            remote_exec_proto::envelope::encode_frame(MessageKind::Pong, br#"{"sequence":1}"#)
-                .unwrap();
-        for cut in 1..sample.len() {
-            let (link, _handle, mut control) = idle_link().await;
-            let first_link = link.clone();
-            let first = tokio::spawn(async move {
-                first_link
-                    .ping_with_timeout(Duration::from_millis(20))
-                    .await
-            });
-            let (kind, body) = read_frame(&mut control).await.unwrap();
-            assert_eq!(kind, MessageKind::Ping);
-            let frame =
-                remote_exec_proto::envelope::encode_frame(MessageKind::Pong, &body).unwrap();
-            control.write_all(&frame[..cut]).await.unwrap();
-            assert!(first.await.unwrap().is_err());
-            assert!(
-                !link.is_closed(),
-                "a missed pong must retain reusable framing state"
-            );
-            let second_link = link.clone();
-            let second =
-                tokio::spawn(
-                    async move { second_link.ping_with_timeout(Duration::from_secs(1)).await },
-                );
-            let (kind, body) = read_frame(&mut control).await.unwrap();
-            assert_eq!(kind, MessageKind::Ping);
-            control.write_all(&frame[cut..]).await.unwrap();
-            write_json(
-                &mut control,
-                MessageKind::Pong,
-                &serde_json::from_slice::<ControlPing>(&body).unwrap(),
-            )
+        tokio::io::AsyncWriteExt::shutdown(&mut control)
             .await
             .unwrap();
-            second.await.unwrap().unwrap();
-            assert!(!link.is_closed());
-        }
+        let link = Arc::new(connecting.await.unwrap().unwrap());
+        drop(control);
+        (link, handle, inbound, gate)
     }
 
     #[tokio::test]
-    async fn cancelled_control_request_cannot_lend_its_ack_to_another_request() {
+    async fn cancelled_forward_request_does_not_poison_link_or_another_reply() {
         use tokio::io::AsyncWriteExt;
-        let (link, _handle, mut control) = idle_link().await;
-        let request_link = link.clone();
-        let request = tokio::spawn(async move {
-            request_link
+        let (link, _handle, mut inbound, _gate) = peer_link().await;
+        let requester = link.clone();
+        let pending = tokio::spawn(async move {
+            requester
                 .register_forward(&ForwardRegister {
-                    forward_id: "first-forward".into(),
+                    forward_id: "first".into(),
                     role: remote_exec_proto::wire_contract::ForwardRole::Connect,
                     protocol: remote_exec_proto::wire_contract::ForwardProtocol::Tcp,
                     listen_endpoint: "127.0.0.1:0".into(),
@@ -1713,48 +1708,64 @@ pub(crate) mod health_tests {
                 })
                 .await
         });
-        let (kind, _) = read_frame(&mut control).await.unwrap();
-        assert_eq!(kind, MessageKind::ForwardRegister);
-        let ack = remote_exec_proto::envelope::encode_frame(
-            MessageKind::ForwardRegisterAck,
-            br#"{"forward_id":"first-forward"}"#,
-        )
-        .unwrap();
-        control.write_all(&ack[..2]).await.unwrap();
-        request.abort();
-        assert!(request.await.unwrap_err().is_cancelled());
-        assert!(link.remove_forward("second-forward").await.is_err());
-        assert!(
-            link.is_closed(),
-            "abandoned side-effect acknowledgement must reconnect before reuse"
+        let mut first = inbound.recv().await.unwrap();
+        assert_eq!(
+            read_frame(&mut first).await.unwrap().0,
+            MessageKind::ForwardRegister
         );
-    }
-
-    #[tokio::test]
-    async fn control_acknowledgement_must_match_the_forward() {
-        let (link, _handle, mut control) = idle_link().await;
-        let request_link = link.clone();
-        let request =
-            tokio::spawn(async move { request_link.remove_forward("expected-forward").await });
-        let (kind, _) = read_frame(&mut control).await.unwrap();
-        assert_eq!(kind, MessageKind::ForwardRemove);
+        first.write_all(&[0x80]).await.unwrap();
+        link.ping_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let requester = link.clone();
+        let next = tokio::spawn(async move { requester.remove_forward("second").await });
+        let mut second = inbound.recv().await.unwrap();
+        assert_eq!(
+            read_frame(&mut second).await.unwrap().0,
+            MessageKind::ForwardRemove
+        );
         write_json(
-            &mut control,
+            &mut second,
             MessageKind::ForwardRemoveAck,
             &ForwardRemoveAck {
-                forward_id: "other-forward".into(),
+                forward_id: "second".into(),
             },
         )
         .await
         .unwrap();
-        assert!(request.await.unwrap().is_err());
-        assert!(link.is_closed());
+        next.await.unwrap().unwrap();
+        assert!(!link.is_closed());
+    }
+
+    #[tokio::test]
+    async fn wrong_forward_reply_fails_only_that_stream() {
+        let (link, _handle, mut inbound, _gate) = peer_link().await;
+        let requester = link.clone();
+        let pending = tokio::spawn(async move { requester.remove_forward("expected").await });
+        let mut stream = inbound.recv().await.unwrap();
+        read_frame(&mut stream).await.unwrap();
+        write_json(
+            &mut stream,
+            MessageKind::ForwardRemoveAck,
+            &ForwardRemoveAck {
+                forward_id: "other".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pending.await.unwrap().is_err());
+        link.ping_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(!link.is_closed());
     }
 
     #[tokio::test]
     async fn stale_connection_events_cannot_change_replacement_health() {
-        let (old, _old_handle, _old_control) = idle_link().await;
-        let (new, _new_handle, _new_control) = idle_link().await;
+        let (old, _old_handle, _old_inbound, _old_gate) = peer_link().await;
+        let (new, _new_handle, _new_inbound, _new_gate) = peer_link().await;
         let slot = DaemonLinkSlot::default();
         slot.install(old.clone());
         slot.install(new.clone());
@@ -1765,28 +1776,9 @@ pub(crate) mod health_tests {
             Some(CachedTargetHealthStatus::Healthy)
         );
         assert!(Arc::ptr_eq(&slot.snapshot().link.unwrap(), &new));
-        slot.update(&new, CachedTargetHealthStatus::MaybeUnhealthy);
-        assert_eq!(
-            slot.snapshot().health,
-            Some(CachedTargetHealthStatus::MaybeUnhealthy)
-        );
+        assert!(!new.is_closed());
         slot.clear(&new);
+        assert!(new.is_closed());
         assert!(slot.snapshot().link.is_none());
-    }
-
-    #[tokio::test]
-    async fn ping_timeout_includes_control_queue_wait() {
-        let (link, _handle, _control) = idle_link().await;
-        let _held = link.control.lock().await;
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            link.ping_with_timeout(Duration::from_millis(25)),
-        )
-        .await;
-        assert!(
-            result
-                .expect("ping must time out while waiting for the control lock")
-                .is_err()
-        );
     }
 }

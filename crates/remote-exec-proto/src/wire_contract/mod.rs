@@ -186,13 +186,6 @@ pub struct Welcome {
     pub capabilities: Vec<String>,
 }
 
-/// Control-stream ping or pong body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ControlPing {
-    /// Monotonic sequence used to match pongs.
-    pub sequence: u64,
-}
-
 /// Output stream of an exec session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -9,12 +9,13 @@ mod transfer;
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_json, write_welcome};
+use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
     ExecAttach, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove,
     ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use yamux::Config;
@@ -180,7 +181,10 @@ pub(crate) async fn serve_stream(
             max_udp_peers: state.config().port_forward_limits.max_udp_binds,
         },
     ));
-    let (mut control_reader, mut control_writer) = control.into_split();
+    if control.shutdown().await.is_err() {
+        return false;
+    }
+    drop(control);
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -191,6 +195,9 @@ pub(crate) async fn serve_stream(
                     break;
                 }
             }
+            completed = requests.join_next(), if !requests.is_empty() => {
+                if let Some(Err(error)) = completed { tracing::debug!(%error, "mux request task ended"); }
+            }
             stream = inbound.recv() => match stream {
                 Some(mut stream) => {
                     let state = state.clone();
@@ -199,7 +206,25 @@ pub(crate) async fn serve_stream(
                     let ownership = ownership.clone();
                     let broker_id = hello.broker_id.clone();
                     requests.spawn(async move {
-                        match read_frame(&mut stream).await {
+                        let frame = tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            result = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream)) => {
+                                match result {
+                                    Ok(frame) => frame,
+                                    Err(_) => { tracing::debug!("mux request preface timed out"); return; }
+                                }
+                            }
+                        };
+                        match frame {
+                            Ok((kind @ (MessageKind::ForwardRegister | MessageKind::ForwardRemove), body)) => {
+                                let worker_state = state.clone();
+                                state.spawn_background_task("forward-management-stream", async move {
+                                    serve_forward(&mut stream, kind, &body, &forwards, &cancel, request_timeout).await;
+                                    let _ = stream.shutdown().await;
+                                    drop(worker_state);
+                                    Ok(())
+                                }).await;
+                            }
                             Ok((MessageKind::ForwardDial, body)) => {
                                 match serde_json::from_slice::<ForwardDial>(&body) {
                                     Ok(dial) => forwards.handle_dial(stream, dial).await,
@@ -223,6 +248,14 @@ pub(crate) async fn serve_stream(
                                         tracing::debug!(%error, "invalid ExecAttach preface");
                                     }
                                 }
+                            }
+                            Ok((MessageKind::ExecStartRequest, body)) => {
+                                let worker_state = state.clone();
+                                state.spawn_background_task("exec-start-stream", async move {
+                                    exec::serve_start(stream, &body, worker_state, cancel,
+                                        ownership, broker_id, request_timeout).await;
+                                    Ok(())
+                                }).await;
                             }
                             Ok((MessageKind::ExportOpen, body)) => {
                                 match serde_json::from_slice::<ExportOpen>(&body) {
@@ -261,22 +294,7 @@ pub(crate) async fn serve_stream(
                 }
                 None => break,
             },
-            frame = read_frame(&mut control_reader) => {
-                match frame {
-                    Ok((kind, body)) => {
-                        if let Err(error) =
-                            handle_control(&mut control_writer, kind, &body, &forwards).await
-                        {
-                            tracing::debug!(%error, "mux control stream ended");
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "mux control stream read failed");
-                        break;
-                    }
-                }
-            }
+
         }
     }
 
@@ -293,20 +311,47 @@ pub(crate) async fn serve_stream(
     true
 }
 
-async fn handle_control<W: remote_exec_mux::FrameWrite + Unpin>(
-    control: &mut W,
+async fn serve_forward(
+    stream: &mut remote_exec_mux::MuxStream,
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
-    forwards: &ForwardManager,
-) -> Result<(), remote_exec_mux::MuxError> {
+    forwards: &Arc<ForwardManager>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards)) => result,
+    };
+    match result {
+        Ok(Ok((kind, body))) => {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                remote_exec_mux::write_frame(stream, kind, &body),
+            )
+            .await;
+        }
+        Ok(Err(error)) => tracing::debug!(%error, "forward management stream ended"),
+        Err(_) => {
+            let error = remote_exec_proto::error::Error::new(
+                remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
+                "forward management request timed out",
+            );
+            let _ = remote_exec_mux::write_error(stream, &error).await;
+        }
+    }
+}
+
+async fn prepare_forward(
+    kind: remote_exec_proto::generated::contract::MessageKind,
+    body: &[u8],
+    forwards: &Arc<ForwardManager>,
+) -> Result<(MessageKind, Vec<u8>), remote_exec_mux::MuxError> {
     use remote_exec_proto::generated::contract::MessageKind;
     match kind {
-        MessageKind::Ping => {
-            let ping: remote_exec_proto::wire_contract::ControlPing =
-                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
-            write_json(control, MessageKind::Pong, &ping).await?;
-        }
-        MessageKind::Pong => {}
         MessageKind::ForwardRegister => {
             let registration: ForwardRegister =
                 serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
@@ -316,41 +361,37 @@ async fn handle_control<W: remote_exec_mux::FrameWrite + Unpin>(
                 Ok(listen_endpoint) => (listen_endpoint, None),
                 Err(error) => (None, Some(error)),
             };
-            write_json(
-                control,
+            Ok((
                 MessageKind::ForwardRegisterAck,
-                &ForwardRegisterAck {
+                serde_json::to_vec(&ForwardRegisterAck {
                     forward_id,
                     listen_endpoint,
                     error: error.as_ref().map(remote_exec_mux::domain_to_wire),
-                },
-            )
-            .await?;
+                })?,
+            ))
         }
         MessageKind::ForwardRemove => {
             let removal: ForwardRemove =
                 serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
             forwards.remove(&removal.forward_id).await;
-            write_json(
-                control,
+            Ok((
                 MessageKind::ForwardRemoveAck,
-                &ForwardRemoveAck {
+                serde_json::to_vec(&ForwardRemoveAck {
                     forward_id: removal.forward_id,
-                },
-            )
-            .await?;
+                })?,
+            ))
         }
         MessageKind::Error => {
-            tracing::debug!("broker sent a control-stream error");
+            tracing::debug!("broker sent a forward-stream error");
+            Err(remote_exec_mux::MuxError::Protocol(
+                "unexpected error request".into(),
+            ))
         }
-        other => {
-            return Err(remote_exec_mux::MuxError::Protocol(format!(
-                "unexpected control message {}",
-                other.name()
-            )));
-        }
+        other => Err(remote_exec_mux::MuxError::Protocol(format!(
+            "unexpected forward management message {}",
+            other.name()
+        ))),
     }
-    Ok(())
 }
 
 fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>) -> Welcome {
@@ -433,5 +474,77 @@ mod tests {
                 0xcd, 0xef
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod management_tests {
+    use super::*;
+    use crate::ownership::{Ownership, OwnershipLimits};
+    use remote_exec_proto::wire_contract::{ForwardProtocol, ForwardRole};
+
+    #[tokio::test]
+    async fn reset_before_delayed_dispatch_cannot_recreate_a_removed_forward() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _client_inbound, _) =
+            remote_exec_mux::start_client(Box::new(client_io), mux_config());
+        let (server, mut inbound, _) = start_server(Box::new(server_io), mux_config());
+        let ownership = Ownership::new(OwnershipLimits {
+            max_forward_streams_per_broker: 1,
+            ..Default::default()
+        });
+        let forwards = Arc::new(ForwardManager::new(
+            Arc::new(server),
+            CancellationToken::new(),
+            "connection".into(),
+            "broker".into(),
+            ownership.clone(),
+            forward::ForwardRegistry::new(ownership.clone(), Duration::from_secs(10)),
+            forward::ForwardRuntimeLimits {
+                connect_timeout: Duration::from_secs(1),
+                max_active_tcp_streams: 1,
+                max_udp_peers: 1,
+            },
+        ));
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = reservation.local_addr().unwrap();
+        drop(reservation);
+        let mut request = client.open_stream().await.unwrap();
+        remote_exec_mux::write_json(
+            &mut request,
+            MessageKind::ForwardRegister,
+            &ForwardRegister {
+                forward_id: "cancelled".into(),
+                role: ForwardRole::Listen,
+                protocol: ForwardProtocol::Tcp,
+                listen_endpoint: endpoint.to_string(),
+                connect_endpoint: "127.0.0.1:9".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut delayed = inbound.recv().await.unwrap();
+        let (kind, body) = read_frame(&mut delayed).await.unwrap();
+        // Delay dispatch after parsing. Reset and cleanup can then overtake
+        // this request through a separate management stream.
+        drop(request);
+        client.ping(Duration::from_secs(1)).await.unwrap();
+        assert!(delayed.get_ref().get_ref().is_closed());
+        forwards.remove("cancelled").await;
+        serve_forward(
+            &mut delayed,
+            kind,
+            &body,
+            &forwards,
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let _listener = std::net::TcpListener::bind(endpoint)
+            .expect("late dispatch must not reopen the listener");
+        ownership
+            .reserve_forward("broker")
+            .expect("late dispatch must not consume quota");
+        ownership.release_forward("broker");
     }
 }

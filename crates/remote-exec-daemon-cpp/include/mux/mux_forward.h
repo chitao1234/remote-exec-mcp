@@ -107,16 +107,15 @@ public:
     explicit MuxForwardManager(const Options& options);
     ~MuxForwardManager();
 
-    // Binds a listen-side forward. On success, `listen_endpoint` receives the
-    // locally selected endpoint. On failure, `error` receives a message.
-    bool register_forward(
+    using RegisterDone = std::function<void(const remote_exec::wire::ForwardRegisterAck&)>;
+    // Registry ownership is installed before blocking preparation. Completion
+    // returns to the connection loop; cancellation prevents a late bind commit.
+    void register_forward_async(
         const remote_exec::wire::ForwardRegister& registration,
-        std::string* error,
-        std::string* listen_endpoint,
-        bool* quota_exhausted = nullptr,
-        std::string* error_code = nullptr,
-        Json* error_details = nullptr
+        const RegisterDone& done
     );
+    void cancel_registration(const std::string& forward_id, remote_exec::wire::ForwardRole role);
+    void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
     void set_owner(const std::string& broker_id, const std::shared_ptr<MuxOwnership>& ownership);
 

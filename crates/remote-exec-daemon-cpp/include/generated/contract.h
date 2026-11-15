@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 3;
+constexpr std::uint32_t kProtocolVersion = 4;
 constexpr std::size_t kTargetIdBytes = 16;
 constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
@@ -73,8 +73,6 @@ enum class MessageKind {
     FileWriteResponse,
     FileEditRequest,
     FileEditResponse,
-    Ping,
-    Pong,
     ForwardRegisterAck,
     ForwardRemoveAck,
     ExecAttach,
@@ -177,10 +175,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 46;
     case MessageKind::FileEditResponse:
         return 47;
-    case MessageKind::Ping:
-        return 48;
-    case MessageKind::Pong:
-        return 49;
     case MessageKind::ForwardRegisterAck:
         return 50;
     case MessageKind::ForwardRemoveAck:
@@ -291,10 +285,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "FileEditRequest";
     case MessageKind::FileEditResponse:
         return "FileEditResponse";
-    case MessageKind::Ping:
-        return "Ping";
-    case MessageKind::Pong:
-        return "Pong";
     case MessageKind::ForwardRegisterAck:
         return "ForwardRegisterAck";
     case MessageKind::ForwardRemoveAck:
@@ -450,12 +440,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 47:
         *out = MessageKind::FileEditResponse;
-        return true;
-    case 48:
-        *out = MessageKind::Ping;
-        return true;
-    case 49:
-        *out = MessageKind::Pong;
         return true;
     case 50:
         *out = MessageKind::ForwardRegisterAck;

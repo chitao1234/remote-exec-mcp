@@ -341,6 +341,11 @@ impl SessionOutput {
 impl Drop for SessionAttachment {
     fn drop(&mut self) {
         let remaining = self.inner.attachments.fetch_sub(1, Ordering::SeqCst);
+        if remaining == 1 {
+            // Capacity retirement can be waiting for the final consumer to
+            // detach after the process exited. Wake it without polling.
+            self.inner.state.send_modify(|_| {});
+        }
         if remaining == 1 && self.inner.discard_requested.load(Ordering::SeqCst) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let inner = self.inner.clone();

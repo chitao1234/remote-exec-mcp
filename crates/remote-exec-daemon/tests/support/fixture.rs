@@ -115,9 +115,13 @@ impl DaemonFixture {
         let io = connect_io(self.addr, self.tls.as_ref()).await?;
         let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
         let mut stream = mux.write_request(operation, body).await;
-        read_response_json(&mut stream, operation)
+        let response = read_response_json(&mut stream, operation)
             .await
-            .map_err(|error| anyhow::anyhow!(error))
+            .map_err(|error| anyhow::anyhow!(error))?;
+        if operation == remote_exec_mux::RpcOperation::ExecStart {
+            super::exec::accept_start(&mut stream).await;
+        }
+        Ok(response)
     }
 
     pub async fn rpc_error<Req>(&self, path: &str, body: &Req) -> RpcErrorBody

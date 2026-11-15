@@ -154,17 +154,11 @@ impl DaemonClient {
             DaemonClientError::Transport(anyhow::anyhow!("daemon metadata is not initialized"))
         })
     }
-    pub async fn exec_start(
+    pub(crate) async fn start_exec(
         &self,
         req: &ExecStartRequest,
-    ) -> Result<ExecControlResponse, DaemonClientError> {
-        let link = self.rpc_link()?;
-        if !link.supports_exec_stream() {
-            return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                "daemon does not support exec output streams"
-            )));
-        }
-        link.exec_start(req, self.request_timeout).await
+    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
+        self.rpc_link()?.start_exec(req, self.request_timeout).await
     }
 
     pub async fn exec_write(
@@ -354,11 +348,11 @@ fn jittered(backoff: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remote_exec_proto::generated::contract::MessageKind;
 
     #[tokio::test]
     async fn pongs_restore_health_and_missed_pongs_disconnect() {
-        let (link, _handle, mut control) = crate::daemon_link::health_tests::idle_link().await;
+        let (link, _handle, _inbound, gate) = crate::daemon_link::health_tests::peer_link().await;
+        gate.set(true);
         let slot = DaemonLinkSlot::default();
         slot.install(link.clone());
         let mut changes = slot.subscribe();
@@ -378,21 +372,21 @@ mod tests {
             .await;
         });
         let exercise = async {
-            let _first = remote_exec_mux::read_frame(&mut control).await.unwrap();
             while changes.borrow_and_update().health
                 != Some(CachedTargetHealthStatus::MaybeUnhealthy)
             {
                 changes.changed().await.unwrap();
             }
-            let (kind, body) = remote_exec_mux::read_frame(&mut control).await.unwrap();
-            assert_eq!(kind, MessageKind::Ping);
-            remote_exec_mux::write_frame(&mut control, MessageKind::Pong, &body)
-                .await
-                .unwrap();
+            gate.set(false);
             while changes.borrow_and_update().health != Some(CachedTargetHealthStatus::Healthy) {
                 changes.changed().await.unwrap();
             }
+            gate.set(true);
             task.await.unwrap();
+            assert!(
+                link.is_closed(),
+                "a retained old link must be closed to trigger reverse reconnect"
+            );
             assert!(slot.snapshot().link.is_none());
             assert_eq!(
                 slot.snapshot().health,
