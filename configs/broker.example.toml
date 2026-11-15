@@ -1,74 +1,58 @@
-# Optional MCP transport selection. When omitted, the broker serves MCP over stdio.
-#
+# Broker: MCP frontend and named daemon targets.
+# This example uses MCP over stdio and mTLS to the configured remote targets.
+# All root settings are above the tables below. Uncomment an entire optional
+# table together with its keys; TOML keys belong to the preceding table.
+
+# Stable broker identity. Omit to generate a UUID and save it into this file.
+# Keep the same identity and state directory when restarting this broker.
+#broker_id = "00000000-0000-4000-8000-000000000000"
+# State directory defaults to a path derived from broker_id.
+#state_dir = "/var/lib/remote-exec/broker-state"
+
+# Session mappings survive broker restart. Recent delivery cursors can replay
+# output after abrupt termination. Daemon restart ends its live sessions.
+# Broker forwarding records are runtime-only; reconnect preserves a forward
+# while the broker is running, but restarting the broker loses its forward IDs.
+#max_exec_sessions = 1000000
+
+# Direct connections rotate only when idle. Set to 0 to disable rotation.
+# Active forwards and transfers defer rotation; exec output can reconnect.
+#connection_rotate_after_ms = 600000
+
+# Transfer compression is used only when enabled at both endpoints.
+#enable_transfer_compression = true
+
+# Default false. This example enables text-only results for MCP clients that
+# do not consume structuredContent.
+disable_structured_content = true
+# Default true. False exposes legacy unprefixed MCP tool names.
+#prepend_tool_names = true
+
+# Optional relay form for the logical local endpoint. Choose this OR [local].
+# The selected target becomes "local" and is not exposed under its old name.
+# Its daemon owns local paths, sandbox checks, limits, and exec transcripts.
+#local = "builder-a"
+
+# MCP transport. Omit this table for stdio. This is the broker's HTTP frontend;
+# daemon connections below use yamux over TLS or plain TCP.
 #[mcp]
 #transport = "streamable_http"
 #listen = "127.0.0.1:8787"
-# Optional. Defaults to "/mcp".
 #path = "/mcp"
-# Optional. Defaults to true. When false, the endpoint uses stateless POST-only mode.
 #stateful = true
-# Optional. Milliseconds. Set to 0 to disable.
+# Set either interval to 0 to disable its SSE behavior. Defaults shown.
 #sse_keep_alive_ms = 15000
-# Optional. Milliseconds. Set to 0 to disable retry priming events.
 #sse_retry_ms = 3000
-#
-# Exec session mappings are durable under state_dir. Delivery cursor updates
-# are coalesced, so abrupt broker termination can replay the latest output.
-# Live processes remain daemon-owned; port-forward broker runtime is not saved.
-# Restarting the broker drops existing `forward_id` runtime state. Listed forwards
-# expose a derived `phase`; `status = "open"` can still have
-# `phase = "reconnecting"` while one side recovers. Remote daemon port-forward
-# resources are reclaimed when their yamux forward streams close or their
-# reconnect grace window expires.
 
-# Optional. Stable broker identity used by the daemon mux handshake,
-# ownership, quotas, and connection fencing. When omitted, an identity is
-# generated and written back into this config. Explicit IDs must be UUIDs.
-#broker_id = "00000000-0000-4000-8000-000000000000"
-
-# Optional. Dedicated broker state directory for durable session mappings.
-# Defaults to a path derived from broker_id.
-#state_dir = "/var/lib/remote-exec/broker-state"
-
-# Maximum public exec session mappings retained by the broker. At capacity,
-# finished mappings are retired first, then the least recently used live mapping
-# is terminated and retired. This is independent of daemon max_open_sessions.
-#max_exec_sessions = 1000000
-
-# Optional. Replace an idle direct mux connection after this many milliseconds.
-# Rotation is deferred while a port forward on the target is open or a transfer
-# is running; exec sessions survive rotation and resume from the archived
-# offset. Set to 0 to disable. Defaults to 600000 (10 minutes).
-#connection_rotate_after_ms = 600000
-
-# Optional. Broker-global liveness policy for direct and reverse mux links.
-# Connection health is maintained only by native yamux ping/pong and connection events.
-# A link is treated as dead after `missed_pongs` consecutive ping failures.
-# Tool errors and list_targets calls do not trigger extra health probes.
-# Defaults are shown.
+# Connection health for direct and reverse targets uses ping/pong. Tool errors
+# and cached list_targets reads do not add health probes. Defaults are shown.
 #[liveness]
 #interval_ms = 10000
 #timeout_ms = 10000
 #missed_pongs = 3
 
-# Optional. When false, the broker keeps all transfer payloads uncompressed.
-# When enabled, the broker negotiates Zstandard with each transfer's endpoints and
-# uses it only when both the source and destination support compression.
-#enable_transfer_compression = true
-
-# Optional. Defaults to false. This example intentionally sets it to true to
-# demonstrate text-only MCP responses for clients that do not consume
-# `structuredContent`.
-disable_structured_content = true
-
-# Optional. Defaults to true. Prefix MCP-visible tool names with `remote_`,
-# such as `remote_exec_command`. Set to false to expose the legacy unprefixed
-# MCP tool names. This does not change `remote-exec` CLI subcommands.
-#prepend_tool_names = true
-
-# Optional default-hidden text file tools. All three are disabled by default
-# and must be explicitly enabled before they are listed or callable through MCP.
-# Paths resolve relative to the target daemon/default workdir unless absolute.
+# Default-hidden text tools. Enabling them exposes the tools globally; access
+# to target "local" still requires one of the local forms above/below.
 #[tools.file]
 #read = false
 #write = false
@@ -77,70 +61,18 @@ disable_structured_content = true
 #max_read_limit_lines = 20000
 #max_read_bytes = 4194304
 
-# Optional logical `local` endpoint. Set this scalar to relay every local
-# operation through an existing remote target. The selected target is exposed
-# publicly as `local`, and its configured name is no longer a separate target.
-#local = "builder-a"
+# Broker mapping/forward limits are additional local caps. High defaults let
+# the daemon's resource limits normally take effect first.
+#[port_forward_limits]
+#max_open_forwards_total = 1000000
+#max_forwards_per_side_pair = 1000000
+#max_active_tcp_streams_per_forward = 1000000
+#max_reconnecting_forwards = 1000000
 
-[targets.builder-a]
-# Requires the broker to be built with its default `broker-tls` Cargo feature.
-base_url = "https://builder-a.example.com:9443"
-# Optional ordered failover addresses. Keep the same scheme and use endpoints
-# covered by the daemon certificate SANs. All candidates share the TLS settings
-# and optional expected_daemon_id.
-#alternative_addresses = ["https://builder-a-vpn.example.com:9443", "https://192.0.2.10:9443"]
-ca_pem = "/etc/remote-exec/ca.pem"
-client_cert_pem = "/etc/remote-exec/broker.pem"
-client_key_pem = "/etc/remote-exec/broker.key"
-# Stable daemon principal verified against the certificate URI SAN and Welcome.
-expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
-# Every target uses yamux for RPC, transfer, and forwarding streams. An
-# unavailable connection reports a reconnecting transport error while its
-# Hello/Welcome handshake is pending.
-# Optional. When true, TLS still validates the certificate chain and expiry but
-# skips matching the URL host against the daemon certificate SANs.
-# skip_server_name_verification = true
-# Optional exact leaf certificate pin. The PEM file may contain one or more
-# acceptable daemon leaf certificates to ease rotation.
-# pinned_server_cert_pem = "/etc/remote-exec/pins/builder-a.pem"
-
-# Optional remote-daemon timeout policy. Defaults are shown.
-#[targets.builder-a.timeouts]
-#connect_ms = 5000
-# Bounds the total duration of normal daemon RPCs. The long default avoids
-# aborting legitimate patch, file, and image operations on slower targets.
-# Exec output waits use a separate broker deadline and do not extend this timeout.
-#request_ms = 310000
-# Bounds metadata initialization for each connection. Failed initialization
-# leaves the target unavailable while reconnect attempts continue.
-#startup_probe_ms = 10000
-
-[targets.builder-b]
-# Requires the broker to be built with its default `broker-tls` Cargo feature.
-base_url = "https://builder-b.example.com:9443"
-ca_pem = "/etc/remote-exec/ca.pem"
-client_cert_pem = "/etc/remote-exec/broker.pem"
-client_key_pem = "/etc/remote-exec/broker.key"
-expected_daemon_id = "00000000-0000-4000-8000-0000000000b2"
-
-[targets.builder-xp]
-base_url = "http://builder-xp.example.com:8181"
-# Any Rust daemon configured with `transport = "http"` uses the same broker-side
-# `http://` + `allow_insecure_http = true` pattern. Plain transport carries
-# yamux directly and has no additional request authentication.
-allow_insecure_http = true
-# Plaintext ids are self-asserted assertions only, not authentication.
-expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
-
-# Transfer limits for the local endpoint are configured under
-# `[local.transfer_limits]`. Remote daemon limits apply in relay mode.
-
-# Optional. Agent-facing exec transcripts. Rust brokers archive pushed session
-# output here and return the file path as `output_path`. The store is a bounded
-# recent-output cache: finished entries are evicted by TTL and total size, and
-# live entries are rotated (prefix reclaimed) only under quota pressure. Rotation
-# advances `earliest_offset`; it is not a delivery gap. `ttl` accepts a number of
-# seconds or a value like `30m`, `24h`, or `7d`.
+# Exec transcript storage on the broker host, also used when [local] is absent.
+# In local relay mode the selected daemon's exec_output store is used instead.
+# Stores retain bounded recent output; ttl accepts seconds or e.g. "24h".
+# The directory default is under the platform's user state directory.
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216
@@ -148,112 +80,124 @@ expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 #total_bytes = 1073741824
 #ttl = "24h"
 
-# Optional broker-owned forwarding limits.
-# These are separate from daemon-side mux forward limits and are enforced by the
-# broker while it bridges traffic between the two forwarding sides. High defaults
-# let daemon-side resource limits take effect first. Lower these to impose an
-# additional broker-wide or per-forward cap.
-#[port_forward_limits]
-#max_open_forwards_total = 1000000
-#max_forwards_per_side_pair = 1000000
-#max_active_tcp_streams_per_forward = 1000000
-#max_reconnecting_forwards = 1000000
-
-# Optional broker-host sandbox for broker-local filesystem access.
-# This applies to `remote_transfer_files` endpoints with `target: "local"` and, when `[local]`
-# is enabled, also applies to the embedded local target. It is not used in relay mode
-# (`local = "builder-a"`), where the selected daemon's sandbox applies instead.
-# It does not restrict `remote_forward_ports` network access.
-# Missing `allow` means "allow all"; an explicit `allow = []` denies all paths.
-# `deny` refines the allowed set.
+# Broker-host filesystem sandbox. Applies to local filesystem access, including
+# transfers without [local]. In relay mode the selected daemon's sandbox applies.
+# It does not restrict forwarded network access or files accessed by a command.
+# Omitted allow permits all paths; allow = [] denies all. deny removes exceptions.
 #[host_sandbox.exec_cwd]
 #allow = ["/srv/local-work"]
 #deny = ["/srv/local-work/private"]
-#
 #[host_sandbox.read]
 #allow = ["/srv/local-work", "/srv/assets"]
 #deny = ["/srv/local-work/.git"]
-#
 #[host_sandbox.write]
 #allow = ["/srv/local-work"]
 #deny = ["/srv/local-work/.git", "/srv/local-work/readonly"]
 
-# Optional embedded broker-host local target for exec_command, write_stdin,
-# apply_patch, view_image, and enabled default-hidden read/write/edit tools.
-# This table is mutually exclusive with the scalar relay form above.
-# When neither form is configured, exec/patch/image/file operations cannot use
-# `target: "local"`, while transfer and forwarding retain their broker-host
-# compatibility behavior.
-# Enabling `[tools.file]` exposes tools globally; it does not enable local access.
+# Embedded broker-host local endpoint. Mutually exclusive with local = "...".
+# Enables exec, stdin, patch, image and enabled text tools on target "local".
+# Without either local form, transfer/forward still have broker-host local access.
 #[local]
 #default_workdir = "/srv/local-work"
-
-# Must already exist when the broker starts with `[local]` enabled.
+# The workdir must exist. Login shells default to true; PTY is auto-detected.
 #allow_login_shell = true
-# Login commands load the selected shell's profiles, including sh, Bash, and
-# zsh on macOS. Set login=false per command to skip profile initialization.
-
-# Optional. Omit to auto-detect PTY support, or set to "none" to disable TTY.
-# On Windows, "conpty" and "winpty" force a specific backend and fail startup if unavailable.
-# "winpty" also requires the broker to be built with its default `winpty` Cargo feature.
-#pty = "none"
-
-# Optional. If set, broker startup fails unless this shell is usable on the broker host.
+#pty = "auto"
 #default_shell = "/bin/sh"
-
-# Optional Windows-only synthetic POSIX root for the embedded local target.
-# Single-slash POSIX paths such as "/usr/bin/bash" or "/tmp/work" resolve under
-# this root for local exec, image, and patch requests.
+# Windows synthetic POSIX root for local paths and configured shell paths.
 #windows_posix_root = "C:\\msys64"
+#experimental_apply_patch_target_encoding_autodetect = false
 
-# Optional experimental flag for the embedded local target only. When true,
-# local `remote_apply_patch` can autodetect an existing target file's text encoding.
-#experimental_apply_patch_target_encoding_autodetect = true
-
-# Optional. Per-operation yield-time policy overrides for the embedded local target only.
-# `min_ms` silently raises smaller caller-provided values, `default_ms` applies when
-# the caller omits `yield_time_ms`, and `max_ms` caps larger values.
-
-# Optional transfer import safety limits for the embedded local target.
+# Local runtime limits are enforced on the broker host. Remote endpoints enforce
+# their own limits independently. All byte/path budgets below are host-local.
 #[local.transfer_limits]
 #max_archive_bytes = 536870912
 #max_entry_bytes = 536870912
-# Applies only to broker-host transfers; each remote endpoint enforces its own limits.
-# max_entries also bounds traversal/name metadata; paths count UTF-8 root/relative bytes.
 #max_entries = 1000000
 #max_path_bytes = 32768
+#[local.port_forward_limits]
+#max_udp_binds = 64
+#max_active_tcp_streams = 1024
+#connect_timeout_ms = 10000
+
+# Output wait policy for embedded local exec. The broker waits for pushed output;
+# these values do not extend ordinary RPC timeouts. Defaults shown, in ms.
 #[local.yield_time.exec_command]
 #default_ms = 10000
 #max_ms = 30000
 #min_ms = 250
-#
 #[local.yield_time.write_stdin_poll]
 #default_ms = 5000
 #max_ms = 300000
 #min_ms = 5000
-#
 #[local.yield_time.write_stdin_input]
 #default_ms = 250
 #max_ms = 30000
 #min_ms = 250
 
-# Optional. Bounded output replay window for embedded local exec sessions, in
-# the same shape as a Rust daemon `[exec_replay]` table. It is not durable
-# across a broker restart.
+# Embedded local replay cache, separate from the agent-facing transcript store.
+# Replay does not survive broker restart. window_bytes * 64 <= total_bytes.
 #[local.exec_replay]
 #dir = "/var/lib/remote-exec/exec-replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
 
-# Reverse connection example (use `base_url = "reverse://"` for its targets):
+# Reverse listener: daemons connect to this broker instead of accepting a direct
+# broker connection. Add a target with base_url = "reverse://" as shown below.
 #[reverse]
 #listen = "0.0.0.0:9555"
 #transport = "tls"
 #registration_timeout_ms = 5000
-#lane_wait_timeout_ms = 30000
 #max_connections = 1024
-#
+# Plain TCP alternative: transport = "http", allow_insecure_http = true.
+# The historical "http" value does not enable HTTP or authenticate the peer.
 #[reverse.tls]
 #cert_pem = "/etc/remote-exec/broker.pem"
 #key_pem = "/etc/remote-exec/broker.key"
 #ca_pem = "/etc/remote-exec/ca.pem"
+
+# Direct mTLS target. Requires the broker-tls Cargo feature (enabled by default).
+# The https URL selects TLS; it is not an HTTP RPC endpoint.
+[targets.builder-a]
+base_url = "https://builder-a.example.com:9443"
+ca_pem = "/etc/remote-exec/ca.pem"
+client_cert_pem = "/etc/remote-exec/broker.pem"
+client_key_pem = "/etc/remote-exec/broker.key"
+# Optional stable principal check, in addition to certificate validation.
+#expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
+# Optional daemon target-name assertion.
+#expected_daemon_name = "builder-a"
+# Ordered fallback addresses share the transport and TLS settings above.
+#alternative_addresses = ["https://builder-a-vpn.example.com:9443", "https://192.0.2.10:9443"]
+# Optional exact leaf pin; PEM may contain multiple accepted daemon certificates.
+#pinned_server_cert_pem = "/etc/remote-exec/pins/builder-a.pem"
+# Default false. True retains CA/expiry validation but skips URL-host matching.
+#skip_server_name_verification = true
+
+# Remote operation timeouts, in ms. startup_probe_ms bounds metadata setup when
+# connecting; list_targets uses cached metadata and does not probe at read time.
+# request_ms bounds ordinary RPCs and transcript requests. Exec output waits use
+# the daemon's yield_time policy and do not extend this deadline.
+#[targets.builder-a.timeouts]
+#connect_ms = 5000
+#request_ms = 310000
+#startup_probe_ms = 10000
+
+[targets.builder-b]
+base_url = "https://builder-b.example.com:9443"
+ca_pem = "/etc/remote-exec/ca.pem"
+client_cert_pem = "/etc/remote-exec/broker.pem"
+client_key_pem = "/etc/remote-exec/broker.key"
+#expected_daemon_id = "00000000-0000-4000-8000-0000000000b2"
+
+# Direct plain TCP target. The historical http URL name selects unencrypted
+# yamux, not HTTP. Explicit opt-in is required; identity assertions are not auth.
+[targets.builder-xp]
+base_url = "http://builder-xp.example.com:8181"
+allow_insecure_http = true
+#expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
+
+# Requires the [reverse] listener. expected_daemon_id is optional here as well.
+#[targets.reverse-builder]
+#base_url = "reverse://"
+#expected_daemon_id = "00000000-0000-4000-8000-0000000000d4"
+#expected_daemon_name = "reverse-builder"

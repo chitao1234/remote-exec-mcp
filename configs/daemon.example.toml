@@ -1,53 +1,91 @@
-target = "builder-a"
-# Stable daemon identity. When omitted, one is generated and written back into
-# this config on first start.
-#daemon_id = "00000000-0000-4000-8000-0000000000a1"
+# Rust daemon: machine-local execution, files, transfers and forwarding.
+# This example listens with mTLS. "http" is the historical name for plain TCP
+# carrying yamux, not HTTP; use transport = "http" only on a trusted network.
+# Keep root settings above tables. Uncomment an entire optional table with keys.
 
-# Dedicated daemon state directory. Defaults to a path derived from daemon_id.
+target = "builder-a"
+listen = "0.0.0.0:9443"
+# This directory must already exist.
+default_workdir = "/srv/work"
+
+# Stable identity. Omit daemon_id to generate a UUID and save it into this file.
+# The state directory default is derived from daemon_id.
+#daemon_id = "00000000-0000-4000-8000-0000000000a1"
 #state_dir = "/var/lib/remote-exec/daemon-state"
-# Authenticated broker principals allowed to connect over TLS. Broker
-# certificates carry a urn:remote-exec:broker:<broker_id> URI SAN.
+
+# Optional broker restrictions. Omitting allowed_brokers accepts any broker;
+# an empty list is invalid. TLS checks certificate principals when restricted.
+# expected_broker_id optionally checks the broker in reverse mode. Plain TCP
+# IDs are assertions only, not authentication.
 #allowed_brokers = ["00000000-0000-4000-8000-000000000001"]
-# Required only in reverse mode to verify the broker server principal.
 #expected_broker_id = "00000000-0000-4000-8000-000000000001"
-# Per-broker quotas. One broker never evicts another broker's work.
+
+# Direct transport defaults to tls and requires a build with the tls feature.
+# For a plain TCP listener, uncomment transport = "http" and remove [tls].
+#transport = "http"
+# To connect outward instead, uncomment connection_mode and [reverse] below.
+#connection_mode = "reverse"
+
+# Command policies. These defaults are true. Disabling patch does not prevent
+# commands from modifying files; the path sandbox is not a process sandbox.
+allow_login_shell = true
+#allow_exec = true
+#allow_apply_patch = true
+# Per-command login=false skips shell profile initialization.
+# Omit PTY selection for auto-detection, or use "none" to disable TTY.
+# Windows also accepts "conpty" or "winpty" and requires that backend to work.
+#pty = "auto"
+#default_shell = "/bin/sh"
+# Windows single-slash POSIX paths and shell paths resolve under this root.
+#windows_posix_root = "C:\\msys64"
+#experimental_apply_patch_target_encoding_autodetect = false
+
+# Bounds finite request handling, not command duration or long-lived data streams.
+# Exec yield_time below controls how long the broker waits for pushed output.
+#request_timeout_ms = 300000
+#enable_transfer_compression = true
+
+# Local resource caps. Each endpoint checks its own limits and returns an error
+# when it cannot admit work. Broker caps are separate and default much higher.
+# At session capacity, Rust can reclaim this broker's finished/LRU session;
+# it does not evict another broker's sessions. Restart ends live sessions/forwards.
+#max_open_sessions = 64
 #max_sessions_per_broker = 64
 #max_forward_streams_per_broker = 256
 #max_transcript_bytes_per_broker = 1073741824
-listen = "0.0.0.0:9443"
-# Must already exist when the daemon starts.
-default_workdir = "/srv/work"
-allow_login_shell = true
-# Login commands load the selected shell's profiles, including sh, Bash, and
-# zsh on macOS. Set login=false per command to skip profile initialization.
-# Optional operation policies. Both default to true for compatibility.
-# `allow_exec = false` rejects command start and stdin/write RPCs.
-# `allow_apply_patch = false` rejects patch RPCs only; commands can still modify files.
-#allow_exec = true
-#allow_apply_patch = true
-# Live exec sessions and daemon-side forwarded sockets are in-memory only and
-# are closed during daemon shutdown or restart.
 
-# Optional. Maximum live exec sessions retained by the Rust daemon. At capacity,
-# the daemon reclaims a finished session owned by the requesting broker first,
-# then terminates that broker's least recently used live session.
-#max_open_sessions = 64
+# Direct mTLS listener credentials. Remove this table for a plain TCP listener.
+[tls]
+cert_pem = "/etc/remote-exec/daemon.pem"
+key_pem = "/etc/remote-exec/daemon.key"
+ca_pem = "/etc/remote-exec/ca.pem"
+# Optional exact broker leaf pin; PEM may contain multiple accepted certificates.
+#pinned_client_cert_pem = "/etc/remote-exec/pins/broker.pem"
 
-# Optional. Bounded daemon-side output replay window for exec sessions. The
-# window covers output produced while no consumer is attached and is trimmed
-# from the oldest bytes. It is not durable across a daemon restart. The window
-# size times `max_open_sessions` must not exceed `total_bytes`.
+# Local transfer caps, applied independently on export and import. Archive bytes
+# count logical file bytes; entry count also bounds traversal/name metadata.
+# Path bytes count UTF-8 root names and relative paths.
+#[transfer_limits]
+#max_archive_bytes = 536870912
+#max_entry_bytes = 536870912
+#max_entries = 1000000
+#max_path_bytes = 32768
+
+#[port_forward_limits]
+#max_udp_binds = 64
+#max_active_tcp_streams = 1024
+#connect_timeout_ms = 10000
+
+# Output replay supports session reconnects; it is not retained across daemon
+# restart. window_bytes * max_open_sessions must not exceed total_bytes.
 #[exec_replay]
 #dir = "/var/lib/remote-exec/exec-replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
 
-# Optional. Agent-facing transcript sink used when this daemon is the broker's
-# `local` endpoint. The broker relays pushed session output here and returns
-# this host's file path as `output_path`. Appends are acknowledged only after
-# they are durable. The store rotates its oldest prefix under quota pressure;
-# rotation advances `earliest_offset` and releases quota, but is not a delivery
-# gap. `ttl` accepts seconds or a value like `24h`.
+# Agent-facing transcript store when this daemon backs the broker's local relay.
+# output_path then refers to a file on this daemon. This is separate from replay.
+# Stores retain bounded recent output; ttl accepts seconds or a value like "24h".
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216
@@ -55,115 +93,47 @@ allow_login_shell = true
 #total_bytes = 1073741824
 #ttl = "24h"
 
-# Optional. Defaults to "tls" when the daemon is built with the default `tls`
-# Cargo feature. Set to "http" to carry yamux over plain TCP without TLS or
-# client-certificate authentication.
-#transport = "http"
-
-# Optional. Omit to auto-detect PTY support, or set to "none" to disable TTY.
-# On Windows, "conpty" and "winpty" force a specific backend and fail startup if unavailable.
-# "winpty" also requires the daemon to be built with the default `winpty` Cargo feature.
-#pty = "none"
-
-# Optional. Maximum time the daemon allows a bounded RPC handler to run.
-# Long-lived streams (exec output, forwarding, transfer data) are not subject
-# to this limit. Defaults to 300000 (5 minutes).
-#request_timeout_ms = 300000
-
-# Optional. When false, the daemon rejects transfer streams that request
-# `compression = "zstd"` and only accepts uncompressed transfer data.
-#enable_transfer_compression = true
-
-# Optional host-local transfer limits, enforced independently for export/import.
-# max_archive_bytes counts logical file bytes across the complete source set.
-#[transfer_limits]
-#max_archive_bytes = 536870912
-#max_entry_bytes = 536870912
-# Local bounds across all roots; max_entries also bounds traversal/name metadata.
-# Path budget counts UTF-8 bytes in root names and relative entry paths.
-#max_entries = 1000000
-#max_path_bytes = 32768
-
-# Optional. If set, daemon startup fails unless this shell is usable.
-# On Windows, omitted default shell now prefers Git Bash when Git for Windows is installed.
-# Set this to "powershell.exe" or "cmd.exe" to keep the older behavior.
-#default_shell = "/bin/sh"
-
-# Optional Windows-only synthetic POSIX root. When set, single-slash POSIX paths
-# such as "/usr/bin/bash" or "/tmp/work" resolve under this root for `workdir`,
-# image, patch, and transfer paths, and for configured shell paths.
-#windows_posix_root = "C:\\msys64"
-
-# Optional experimental flag. When true, `apply_patch` tries to autodetect the
-# existing target file's text encoding instead of requiring UTF-8.
-#experimental_apply_patch_target_encoding_autodetect = true
-
-# Optional. Per-operation output wait policy advertised to the broker. `min_ms` silently raises
-# smaller caller-provided values, `default_ms` applies when the caller omits
-# `yield_time_ms`, and `max_ms` caps larger values.
+# Broker output-wait policy, in ms. min/default/max clamp the caller's requested
+# yield_time_ms; none of these values extends ordinary request timeouts.
 #[yield_time.exec_command]
 #default_ms = 10000
 #max_ms = 30000
 #min_ms = 250
-#
 #[yield_time.write_stdin_poll]
 #default_ms = 5000
 #max_ms = 300000
 #min_ms = 5000
-#
 #[yield_time.write_stdin_input]
 #default_ms = 250
 #max_ms = 30000
 #min_ms = 250
 
-# Optional daemon-side forwarding limits.
-# Daemons enforce the limits below when an operation would cross them. C++ builds expose equivalent flat
-# INI keys in crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini.
-#[port_forward_limits]
-#max_udp_binds = 64
-#max_active_tcp_streams = 1024
-#connect_timeout_ms = 10000
-
-# Optional static path sandbox. Missing `allow` means "allow all"; an explicit
-# `allow = []` denies all paths, then `deny` refines an allow list.
-# `exec_cwd` applies only to the resolved starting cwd for `exec_command`.
-# `view_image`, `apply_patch`, and `transfer_files` use the resolved read/write path rules.
+# Static path rules. Missing allow permits all; allow = [] denies all; deny
+# excludes paths. exec_cwd restricts only the starting cwd, not command file I/O.
 #[sandbox.exec_cwd]
 #allow = ["/srv/work"]
 #deny = ["/srv/work/private"]
-#
 #[sandbox.read]
 #allow = ["/srv/work", "/srv/assets"]
 #deny = ["/srv/work/.git", "/srv/assets/secrets"]
-#
 #[sandbox.write]
 #allow = ["/srv/work"]
 #deny = ["/srv/work/.git", "/srv/work/readonly"]
 
-# Required when `transport = "tls"` or when `transport` is omitted on builds
-# that keep the default `tls` Cargo feature enabled.
-[tls]
-cert_pem = "/etc/remote-exec/daemon.pem"
-key_pem = "/etc/remote-exec/daemon.key"
-ca_pem = "/etc/remote-exec/ca.pem"
-# Optional exact broker leaf certificate pin. The PEM file may contain one or
-# more acceptable broker leaf certificates to ease rotation.
-#pinned_client_cert_pem = "/etc/remote-exec/pins/broker.pem"
-
-# Exclusive reverse connection example:
-#connection_mode = "reverse"
+# Reverse mode replaces the listener. Set connection_mode = "reverse" above;
+# the [tls] listener table is unused in this mode. The broker needs [reverse]
+# and a target whose base_url is "reverse://".
 #[reverse]
 #broker_addr = "broker.example.com:9555"
-# Ordered alternatives use the same transport and TLS server_name.
 #alternative_addresses = ["broker-vpn.example.com:9555", "192.0.2.20:9555"]
 #transport = "tls"
 #connect_timeout_ms = 5000
 #reconnect_min_ms = 250
 #reconnect_max_ms = 10000
 #registration_timeout_ms = 5000
-#
+# Plain TCP alternative: transport = "http", allow_insecure_http = true.
 #[reverse.tls]
 #cert_pem = "/etc/remote-exec/daemons/builder-a.pem"
 #key_pem = "/etc/remote-exec/daemons/builder-a.key"
 #ca_pem = "/etc/remote-exec/ca.pem"
-#server_name = "remote-exec-broker"
+#server_name = "broker.example.com"

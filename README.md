@@ -157,7 +157,7 @@ Run a command:
 
 ```bash
 remote-exec --broker-config configs/broker.example.toml \
-  exec --target builder-a --workdir /srv/project 'cargo test'
+  exec builder-a --workdir /srv/project 'cargo test'
 ```
 
 Copy a file:

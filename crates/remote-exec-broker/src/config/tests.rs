@@ -518,6 +518,28 @@ max_read_limit_lines = 10
 }
 
 #[tokio::test]
+async fn removed_reverse_lane_timeout_follows_unknown_setting_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(
+        &dir,
+        r#"
+[reverse]
+listen = "127.0.0.1:9555"
+transport = "http"
+allow_insecure_http = true
+lane_wait_timeout_ms = 0
+[targets.reverse-builder]
+base_url = "reverse://"
+"#,
+    )
+    .await
+    .unwrap();
+    let reverse = config.reverse.as_ref().unwrap();
+    assert_eq!(reverse.registration_timeout_ms, 5_000);
+    assert_eq!(reverse.max_connections, 1_024);
+}
+
+#[tokio::test]
 async fn bundled_broker_example_preserves_intentional_structured_content_override() {
     let example_path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/broker.example.toml");

@@ -85,8 +85,6 @@ pub struct ReverseListenerConfig {
     pub tls: Option<ReverseListenerTlsConfig>,
     #[serde(default = "default_reverse_registration_timeout_ms")]
     pub registration_timeout_ms: u64,
-    #[serde(default = "default_reverse_lane_wait_timeout_ms")]
-    pub lane_wait_timeout_ms: u64,
     #[serde(default = "default_reverse_max_connections")]
     pub max_connections: usize,
 }
@@ -673,10 +671,6 @@ impl BrokerConfig {
                 "reverse.registration_timeout_ms must be greater than zero"
             );
             anyhow::ensure!(
-                reverse.lane_wait_timeout_ms > 0,
-                "reverse.lane_wait_timeout_ms must be greater than zero"
-            );
-            anyhow::ensure!(
                 reverse.max_connections > 0,
                 "reverse.max_connections must be greater than zero"
             );
@@ -812,10 +806,6 @@ fn default_enable_transfer_compression() -> bool {
 
 fn default_reverse_registration_timeout_ms() -> u64 {
     5_000
-}
-
-fn default_reverse_lane_wait_timeout_ms() -> u64 {
-    30_000
 }
 
 fn default_reverse_max_connections() -> usize {
