@@ -490,3 +490,111 @@ async fn unavailable_transcript_fails_before_spawn_and_recovers_without_restart(
     assert_eq!(next.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
 }
+
+#[tokio::test]
+async fn mcp_cancelled_start_response_wait_drops_provisional_stream_promptly() {
+    let fixture =
+        support::spawners::spawn_broker_with_stub_daemon_and_extra_config("max_exec_sessions = 1")
+            .await;
+    fixture
+        .set_exec_start_delay(std::time::Duration::from_secs(30))
+        .await;
+    let request = fixture
+        .cancellable_tool_call(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "delayed start", "yield_time_ms": 30000,
+            }),
+        )
+        .await;
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            100,
+            std::time::Duration::from_millis(10),
+            || async { fixture.exec_start_calls().await == 1 },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    request
+        .cancel(Some("cancel while Started is delayed".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            100,
+            std::time::Duration::from_millis(10),
+            || async { !fixture.exec_session_active() },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    fixture
+        .set_exec_start_delay(std::time::Duration::ZERO)
+        .await;
+    let next = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "next", "yield_time_ms": 100,
+            }),
+        )
+        .await;
+    assert_eq!(next.structured_content["output"], "ready");
+}
+
+#[tokio::test]
+async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly() {
+    let fixture =
+        support::spawners::spawn_broker_with_stub_daemon_and_extra_config("max_exec_sessions = 1")
+            .await;
+    fixture
+        .set_exec_attach_delay(std::time::Duration::from_secs(30))
+        .await;
+    let request = fixture
+        .cancellable_tool_call(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "delayed replay", "yield_time_ms": 30000,
+            }),
+        )
+        .await;
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            100,
+            std::time::Duration::from_millis(10),
+            || async { fixture.exec_initial_ack_count() == 1 },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    request
+        .cancel(Some("cancel while ReplayInfo is delayed".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            100,
+            std::time::Duration::from_millis(10),
+            || async { fixture.exec_terminate_count() > 0 || !fixture.exec_session_active() },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    fixture
+        .set_exec_attach_delay(std::time::Duration::ZERO)
+        .await;
+    let next = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "next", "yield_time_ms": 100,
+            }),
+        )
+        .await;
+    assert_eq!(next.structured_content["output"], "ready");
+}

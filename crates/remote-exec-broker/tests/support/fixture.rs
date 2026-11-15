@@ -36,6 +36,18 @@ impl BrokerFixture {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub fn exec_terminate_count(&self) -> usize {
+        self.stub_state
+            .exec_terminate_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn exec_initial_ack_count(&self) -> usize {
+        self.stub_state
+            .exec_initial_ack_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn finish_exec_session(&self) {
         self.stub_state.exec_finished.send_replace(true);
     }
@@ -59,6 +71,10 @@ impl BrokerFixture {
 
     pub async fn set_exec_attach_delay(&self, delay: std::time::Duration) {
         *self.stub_state.exec_attach_delay.lock().await = delay;
+    }
+
+    pub async fn set_exec_start_delay(&self, delay: std::time::Duration) {
+        *self.stub_state.exec_start_delay.lock().await = delay;
     }
 
     pub async fn target_info_call_count(&self) -> usize {

@@ -598,12 +598,19 @@ impl BrokerState {
                 Some(0),
             )
             .await?;
+        let unpublished_view = view.clone();
+        let result = async {
         anyhow::ensure!(
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
         );
         let backend = target.backend();
-        let pending = match backend.start_exec(&request).await {
+        let starting = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            result = backend.start_exec(&request) => result,
+        };
+        let pending = match starting {
             Ok(pending) => pending,
             Err(error) if error.is_rpc_error_code(RpcErrorCode::ExecSessionLimitExceeded) => {
                 let same_owner = match &error {
@@ -628,10 +635,11 @@ impl BrokerState {
                     !startup_cancel.is_cancelled(),
                     "exec creation was cancelled"
                 );
-                backend
-                    .start_exec(&request)
-                    .await
-                    .map_err(DaemonClientError::into_anyhow)?
+                tokio::select! {
+                    biased;
+                    _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                    result = backend.start_exec(&request) => result.map_err(DaemonClientError::into_anyhow)?,
+                }
             }
             Err(error) => return Err(error.into_anyhow()),
         };
@@ -650,7 +658,15 @@ impl BrokerState {
             self.abandon_exec_start(&record, view, backend).await;
             anyhow::bail!("exec creation was cancelled");
         }
-        let stream = match pending.accept().await {
+        let accepting = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => {
+                self.abandon_exec_start(&record, view, backend).await;
+                anyhow::bail!("exec creation was cancelled");
+            }
+            result = pending.accept() => result,
+        };
+        let stream = match accepting {
             Ok(stream) => stream,
             Err(error) => {
                 // ACK0 may have reached the daemon. Keep the known ID and the
@@ -686,6 +702,11 @@ impl BrokerState {
             acknowledged_at,
             yield_policy,
         })
+        }.await;
+        if result.is_err() {
+            unpublished_view.close("abandoned").await;
+        }
+        result
     }
 
     async fn abandon_exec_start(
