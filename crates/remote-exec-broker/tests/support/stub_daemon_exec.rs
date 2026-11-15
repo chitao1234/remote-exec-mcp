@@ -142,6 +142,14 @@ pub(super) async fn attach(
     };
     let delay = *state.exec_attach_delay.lock().await;
     tokio::time::sleep(delay).await;
+    let mut blocked = state.exec_attach_blocked.subscribe();
+    let mut byte = [0u8; 1];
+    while *blocked.borrow_and_update() {
+        tokio::select! {
+            changed = blocked.changed() => { changed?; }
+            _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => return Ok(()),
+        }
+    }
     let request: ExecAttach = serde_json::from_slice(body)?;
     if request.daemon_session_id != *state.daemon_session_id.lock().await
         || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)

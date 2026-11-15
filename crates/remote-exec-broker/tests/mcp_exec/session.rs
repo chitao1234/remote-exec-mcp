@@ -335,32 +335,57 @@ async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
 #[tokio::test]
 async fn initial_output_setup_timeout_fails_before_publication_and_next_start_recovers() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
-        "[targets.builder-a.timeouts]\nrequest_ms = 100",
-        None,
+        "[targets.builder-a.timeouts]\nrequest_ms = 2000",
+        Some("max_exec_sessions = 1"),
     )
     .await;
-    fixture
-        .set_exec_attach_delay(std::time::Duration::from_secs(1))
-        .await;
-    let began = std::time::Instant::now();
-    let failed = fixture
-        .raw_call_tool(
+    fixture.block_exec_attach(true);
+    let request = fixture
+        .cancellable_tool_call(
             "exec_command",
             serde_json::json!({
                 "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 300,
             }),
         )
         .await;
-    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    // Ensure the injected stall is after ACK0, rather than accidentally testing
+    // a slow process launch or metadata initialization on an overloaded runner.
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            500,
+            std::time::Duration::from_millis(10),
+            || async { fixture.exec_initial_ack_count() == 1 },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready,
+    );
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(10), request.await_response())
+        .await
+        .expect("initialization deadline must finish the blocked request")
+        .unwrap();
+    let rmcp::model::ServerResult::CallToolResult(failed) = failed else {
+        panic!("expected tool result");
+    };
+    let failed = support::fixture::ToolResult::from_call_tool_result(failed);
     assert!(failed.is_error, "{}", failed.text_output);
     assert_eq!(
         failed.structured_content["error"]["code"],
         "request_timeout"
     );
     assert!(failed.structured_content.get("session_id").is_none());
-    fixture
-        .set_exec_attach_delay(std::time::Duration::ZERO)
-        .await;
+
+    fixture.block_exec_attach(false);
+    assert_eq!(
+        support::test_helpers::poll_until_ready(
+            500,
+            std::time::Duration::from_millis(10),
+            || async { !fixture.exec_session_active() },
+            || false,
+        )
+        .await,
+        support::test_helpers::ReadinessWaitOutcome::Ready,
+    );
     let recovered = fixture
         .call_tool(
             "exec_command",

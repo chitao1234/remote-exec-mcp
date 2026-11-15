@@ -73,6 +73,10 @@ impl BrokerFixture {
         *self.stub_state.exec_attach_delay.lock().await = delay;
     }
 
+    pub fn block_exec_attach(&self, blocked: bool) {
+        self.stub_state.exec_attach_blocked.send_replace(blocked);
+    }
+
     pub async fn set_exec_start_delay(&self, delay: std::time::Duration) {
         *self.stub_state.exec_start_delay.lock().await = delay;
     }

@@ -41,6 +41,7 @@ pub(crate) struct StubDaemonState {
     pub(super) transcripts:
         Arc<tokio::sync::OnceCell<remote_exec_host::exec::transcript_store::TranscriptStore>>,
     pub(super) exec_attach_delay: Arc<Mutex<Duration>>,
+    pub(super) exec_attach_blocked: tokio::sync::watch::Sender<bool>,
     pub(super) exec_start_delay: Arc<Mutex<Duration>>,
     pub(super) exec_finished: tokio::sync::watch::Sender<bool>,
     pub(super) exec_active: Arc<std::sync::atomic::AtomicBool>,
@@ -101,6 +102,7 @@ pub(super) fn stub_daemon_state(
         transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
         transcripts: Arc::new(tokio::sync::OnceCell::new()),
         exec_attach_delay: Arc::new(Mutex::new(Duration::ZERO)),
+        exec_attach_blocked: tokio::sync::watch::channel(false).0,
         exec_start_delay: Arc::new(Mutex::new(Duration::ZERO)),
         exec_finished: tokio::sync::watch::channel(false).0,
         exec_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
