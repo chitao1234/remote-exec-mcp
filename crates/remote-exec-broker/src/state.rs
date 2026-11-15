@@ -1129,7 +1129,12 @@ mod recovery_tests {
             }
             store.close(&record.session_id, "exited").await.unwrap();
             drop(store);
+            let released = std::sync::Arc::downgrade(&state._state_lock);
             drop(state);
+            assert!(
+                released.upgrade().is_none(),
+                "broker state lock still has a runtime owner"
+            );
 
             let restarted = crate::build_state(config).await.unwrap();
             let view = restarted.exec_view(&record.session_id).await.unwrap();

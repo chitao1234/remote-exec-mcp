@@ -40,6 +40,15 @@ impl StateLock {
     }
 }
 
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // flock locks belong to the open-file description. A child between
+        // fork and exec can still hold a duplicate after this process closes
+        // its descriptor, so release the owner's lock explicitly first.
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 /// Replace `path` atomically without fsync. A process crash cannot expose a
 /// partially written file; a machine crash may lose the latest replacement.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -80,6 +89,20 @@ mod tests {
         assert!(StateLock::acquire(dir.path()).is_err());
         drop(first);
         StateLock::acquire(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn dropping_owner_releases_lock_even_if_a_descriptor_was_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = StateLock::acquire(dir.path()).unwrap();
+        // A forked child can temporarily share this open-file description
+        // before exec closes CLOEXEC descriptors. Duplication reproduces the
+        // same lock lifetime without scheduling a child process.
+        let inherited = owner._file.try_clone().unwrap();
+        drop(owner);
+        let replacement = StateLock::acquire(dir.path()).unwrap();
+        drop(replacement);
+        drop(inherited);
     }
 
     #[test]
