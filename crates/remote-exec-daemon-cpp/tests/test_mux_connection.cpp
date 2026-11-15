@@ -1206,10 +1206,7 @@ void test_transfer_roundtrip_over_mux() {
     import_open.create_parent = true;
     import_open.source_endpoint_id = roots.source_endpoint_id;
     import_open.compression = remote_exec::wire::TransferCompression::None;
-    remote_exec::wire::Root root_entry;
-    root_entry.name = "source";
-    root_entry.kind = remote_exec::wire::RootKind::Directory;
-    import_open.roots.push_back(root_entry);
+    import_open.roots = roots.roots;
 
     std::uint32_t import_stream = 0U;
     TEST_ASSERT(client.open_stream(&import_stream));

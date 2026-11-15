@@ -559,3 +559,212 @@ async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snap
     assert_eq!(partial["bytes"], 0);
     assert!(!destination.exists());
 }
+
+#[tokio::test]
+async fn transfer_files_rejects_equivalent_local_file_before_truncating_eight_mib_source() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let directory = local_dir(&fixture);
+    let source = directory.join("large.bin");
+    let contents: Vec<u8> = (0..8 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(&source, &contents).unwrap();
+    let alias = directory.join(".").join("large.bin");
+    let input =
+        support::transfer::exact_transfer("local", &source, "local", &alias, "merge", false);
+    let result = fixture.raw_call_tool("transfer_files", input).await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(result.structured_content["error"]["kind"], "conflict");
+    assert_eq!(
+        result.structured_content["error"]["details"]["partial"]["destination_state"],
+        "unchanged"
+    );
+    #[cfg(unix)]
+    {
+        let followed = directory.join("source-link");
+        std::os::unix::fs::symlink(&source, &followed).unwrap();
+        let mut input =
+            support::transfer::exact_transfer("local", &followed, "local", &source, "merge", false);
+        input["symlink_mode"] = "follow".into();
+        let result = fixture.raw_call_tool("transfer_files", input).await;
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(result.structured_content["error"]["kind"], "conflict");
+    }
+    assert_eq!(
+        std::fs::metadata(&source).unwrap().len(),
+        contents.len() as u64
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), contents);
+}
+
+#[tokio::test]
+async fn transfer_files_rejects_directory_overlap_before_creating_parent_or_pruning_source() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let tree = local_dir(&fixture).join("tree");
+    let nested = tree.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(tree.join("keep.txt"), "keep").unwrap();
+    std::fs::write(nested.join("child.txt"), "child").unwrap();
+    let cases = vec![
+        (tree.clone(), tree.join(".")),
+        (tree.clone(), tree.join("new-parent/destination")),
+        (nested.clone(), tree.clone()),
+    ];
+    for (source, destination) in cases {
+        let input = support::transfer::exact_transfer(
+            "local",
+            &source,
+            "local",
+            &destination,
+            "replace",
+            true,
+        );
+        let result = fixture.raw_call_tool("transfer_files", input).await;
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(result.structured_content["error"]["kind"], "conflict");
+        assert_eq!(
+            result.structured_content["error"]["details"]["partial"]["destination_state"],
+            "unchanged"
+        );
+        assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(nested.join("child.txt")).unwrap(), b"child");
+        assert!(!tree.join("new-parent").exists());
+    }
+}
+
+#[tokio::test]
+async fn transfer_files_replace_authorizes_denied_descendants_for_prune_and_type_change() {
+    let fixture =
+        support::spawners::spawn_broker_with_local_target_and_host_sandbox_for_workdir(|workdir| {
+            let denied = toml::Value::Array(vec![
+                toml::Value::String(workdir.join("pruned/protected").display().to_string()),
+                toml::Value::String(workdir.join("type-change/protected").display().to_string()),
+            ]);
+            format!("[host_sandbox.write]\ndeny = {denied}")
+        })
+        .await;
+    let root = local_dir(&fixture);
+    let source_tree = root.join("source-tree");
+    std::fs::create_dir_all(&source_tree).unwrap();
+    std::fs::write(source_tree.join("new.txt"), "new").unwrap();
+    let source_file = root.join("source-file");
+    std::fs::write(&source_file, "replacement").unwrap();
+    for (source, destination) in [
+        (source_tree, root.join("pruned")),
+        (source_file, root.join("type-change")),
+    ] {
+        std::fs::create_dir_all(destination.join("protected")).unwrap();
+        std::fs::write(destination.join("protected/secret.txt"), "secret").unwrap();
+        let input = support::transfer::exact_transfer(
+            "local",
+            &source,
+            "local",
+            &destination,
+            "replace",
+            false,
+        );
+        let result = fixture.raw_call_tool("transfer_files", input).await;
+        assert!(result.is_error, "{}", result.text_output);
+        assert_eq!(
+            result.structured_content["error"]["kind"],
+            "permission_denied"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("protected/secret.txt")).unwrap(),
+            b"secret"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_replaces_destination_symlink_without_writing_its_referent() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let root = local_dir(&fixture);
+    let source = root.join("source.txt");
+    let outside = fixture._tempdir.path().join("outside.txt");
+    std::fs::write(&source, "incoming").unwrap();
+    std::fs::write(&outside, "outside").unwrap();
+    for overwrite in ["merge", "replace"] {
+        let destination = root.join(format!("destination-{overwrite}"));
+        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+        let result = transfer(&fixture, &source, &destination, Some(overwrite), false).await;
+        assert_eq!(result.structured_content["files_copied"], 1);
+        assert!(
+            !std::fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"incoming");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_fail_treats_a_dangling_destination_symlink_as_existing() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let root = local_dir(&fixture);
+    let source = root.join("source.txt");
+    let destination = root.join("dangling");
+    let referent = root.join("missing-referent");
+    std::fs::write(&source, "incoming").unwrap();
+    std::os::unix::fs::symlink(&referent, &destination).unwrap();
+    let result = fixture
+        .raw_call_tool(
+            "transfer_files",
+            transfer_payload(&source, &destination, Some("fail"), false),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.text_output);
+    assert_eq!(result.structured_content["error"]["kind"], "conflict");
+    assert_eq!(
+        result.structured_content["error"]["details"]["partial"]["destination_state"],
+        "unchanged"
+    );
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!referent.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_replaces_a_symlink_to_source_directory_as_a_leaf() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let tree = local_dir(&fixture).join("source-tree");
+    let destination = local_dir(&fixture).join("destination-link");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("keep.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&tree, &destination).unwrap();
+    fixture
+        .call_tool(
+            "transfer_files",
+            support::transfer::exact_transfer(
+                "local",
+                &tree,
+                "local",
+                &destination,
+                "replace",
+                false,
+            ),
+        )
+        .await;
+    assert!(
+        !std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(destination.join("keep.txt")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
+    std::fs::write(destination.join("keep.txt"), "independent").unwrap();
+    assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
+}

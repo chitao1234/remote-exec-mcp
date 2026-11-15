@@ -4,6 +4,7 @@
 //! placement, collision checks, and replace cleanup.
 
 mod context;
+mod destination_path;
 mod export;
 mod import;
 

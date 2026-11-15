@@ -19,6 +19,7 @@ class Matcher;
 namespace transfer_stream {
 
 struct ExportDirectoryFrame;
+struct DestinationNames;
 
 // Shared with queued/running workers, independently of the stream's map entry.
 struct StopSignal {
@@ -139,7 +140,8 @@ PreparedImport prepare_import(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
     const remote_exec::wire::ImportOpen& open,
-    const std::shared_ptr<StopSignal>& stop = std::shared_ptr<StopSignal>()
+    const std::shared_ptr<StopSignal>& stop = std::shared_ptr<StopSignal>(),
+    const std::string& endpoint_id = std::string()
 );
 
 class ImportWriter {
@@ -164,6 +166,7 @@ private:
     void ensure_parent(const std::string& path);
     void remove_existing(const std::string& path);
     void remove_unwritten(const std::string& root, const std::set<std::string>& written);
+    std::string entry_key(std::size_t root_index, const std::string& relative);
     remote_exec::wire::TransferComplete summary(remote_exec::wire::DestinationState state) const;
 
     PreparedImport plan_;
@@ -189,6 +192,7 @@ private:
     bool modified_;
     bool finished_;
     remote_exec::wire::DestinationState terminal_state_;
+    std::unique_ptr<DestinationNames> names_;
 };
 
 } // namespace transfer_stream

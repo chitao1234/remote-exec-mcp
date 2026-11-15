@@ -366,6 +366,7 @@ async fn import_setup_timeout_leaves_connection_usable() {
         roots: vec![Root {
             name: "source".into(),
             kind: RootKind::File,
+            source_path: None,
         }],
         source_endpoint_id: "daemon/instance".into(),
         compression: TransferCompression::None,

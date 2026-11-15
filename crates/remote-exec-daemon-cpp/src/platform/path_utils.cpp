@@ -388,6 +388,45 @@ bool remove_path(const std::string& path) {
 #endif
 }
 
+bool file_identity_no_follow(const std::string& path, FileIdentity* identity) {
+    if (identity == nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+    *identity = FileIdentity();
+#ifdef _WIN32
+    (void)path;
+    return false;
+#else
+    struct stat st;
+    if (posix_eintr::retry<int>([&]() { return lstat(path.c_str(), &st); }) != 0)
+        return false;
+    identity->valid = true;
+    identity->device = static_cast<unsigned long long>(st.st_dev);
+    identity->file = static_cast<unsigned long long>(st.st_ino);
+    return true;
+#endif
+}
+
+bool native_entry_name(const std::string& path, std::string* name) {
+#ifdef _WIN32
+    const remote_exec_win32::NativeString native =
+        remote_exec_win32::native_from_utf8(path, "FindFirstFile");
+    if (has_find_wildcard(native))
+        return false;
+    remote_exec_win32::NativeFindData data;
+    ScopedFindHandle handle(remote_exec_win32::find_first_file_native(native.c_str(), &data));
+    if (!handle.valid())
+        return false;
+    *name = remote_exec_win32::utf8_from_native(data.cFileName, "FindFirstFile");
+    return true;
+#else
+    (void)path;
+    (void)name;
+    return false;
+#endif
+}
+
 bool remove_directory(const std::string& path) {
 #ifdef _WIN32
     const remote_exec_win32::NativeString native =

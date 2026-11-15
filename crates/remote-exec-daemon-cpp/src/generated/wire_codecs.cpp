@@ -3111,6 +3111,15 @@ bool decode(const Json& value, Root* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("source_path");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->source_path.value, "Root.source_path", error)) {
+                return false;
+            }
+            out->source_path.has = true;
+        }
+    }
     return true;
 }
 
@@ -3118,6 +3127,9 @@ Json encode(const Root& value) {
     Json out = Json::object();
     out["name"] = value.name;
     out["kind"] = encode(value.kind);
+    if (value.source_path.has) {
+        out["source_path"] = value.source_path.value;
+    }
     return out;
 }
 

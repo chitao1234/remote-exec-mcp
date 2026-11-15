@@ -155,6 +155,40 @@ impl<'a> PathAuthority<'a> {
         Ok(resolved)
     }
 
+    /// Authorize replacing/unlinking an entry without following its leaf link.
+    /// Parent resolution is cached; a file-specific allow does not need to
+    /// authorize the parent directory itself.
+    pub fn authorize_entry_cached(
+        &self,
+        cache: &mut PathAuthorizationCache,
+        path: &Path,
+        access: SandboxAccess,
+    ) -> Result<(), SandboxError> {
+        let Some(sandbox) = self.sandbox else {
+            return Ok(());
+        };
+        if !crate::sandbox::is_absolute_path(path) {
+            return Err(SandboxError::NotAbsolute {
+                path: path.to_path_buf(),
+            });
+        }
+        if sandbox.is_unrestricted(access) {
+            return Ok(());
+        }
+        let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+            return authorize_path(Some(sandbox), access, path);
+        };
+        let parent = match cache.dirs.get(parent) {
+            Some(parent) => parent.clone(),
+            None => {
+                let canonical = canonicalize_for_sandbox(parent)?;
+                cache.dirs.insert(parent.to_path_buf(), canonical.clone());
+                canonical
+            }
+        };
+        authorize_canonical_path(Some(sandbox), access, &parent.join(leaf))
+    }
+
     /// Resolve an exec/patch working directory.
     ///
     /// The `exec_cwd` sandbox applies to the exec starting cwd and is checked by

@@ -13,6 +13,7 @@ pub mod reverse_peer;
 pub mod spawners;
 pub mod streamable_http_child;
 pub mod stub_daemon;
+pub mod transfer;
 pub mod tunnel_drop_proxy;
 
 #[allow(

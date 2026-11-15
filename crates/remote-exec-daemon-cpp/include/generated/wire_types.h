@@ -624,6 +624,8 @@ struct Root {
     std::string name{};
     // Root kind.
     RootKind kind{};
+    // Source-owned root location, used only by the same daemon instance.
+    Optional<std::string> source_path{};
 };
 
 // Roots returned by an export.

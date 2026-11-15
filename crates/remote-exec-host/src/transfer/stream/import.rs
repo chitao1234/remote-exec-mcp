@@ -17,12 +17,10 @@ use remote_exec_proto::wire_contract::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    error::TransferError,
-    sandbox::{SandboxAccess, authorize_path},
-};
+use crate::{error::TransferError, sandbox::SandboxAccess};
 
 use super::TransferContext;
+use super::destination_path::{DestinationPaths, overlap, root_location};
 
 use crate::path_authority::{PathAuthority, PathAuthorizationCache};
 use crate::transfer::path::host_path;
@@ -242,14 +240,19 @@ fn prepare_plan(
     }
     let resolved = host_path(&request.destination, context.windows_posix_root.as_deref())
         .map_err(|err| TransferError::internal(err.to_string()))?;
-    authorize_path(
-        context.sandbox.as_ref(),
-        SandboxAccess::Write,
-        resolved.path(),
-    )
-    .map_err(|err| {
-        transfer_error_from_sandbox_error("transfer destination path", &request.destination, err)
-    })?;
+    PathAuthority::for_sandbox(context.sandbox.as_ref())
+        .authorize_entry_cached(
+            &mut PathAuthorizationCache::default(),
+            resolved.path(),
+            SandboxAccess::Write,
+        )
+        .map_err(|error| {
+            transfer_error_from_sandbox_error(
+                "transfer destination path",
+                &request.destination,
+                error,
+            )
+        })?;
     let destination = resolved.into_path_buf();
     let destination_metadata = fs::symlink_metadata(&destination).ok();
     let destination_is_dir = destination_metadata
@@ -264,6 +267,42 @@ fn prepare_plan(
         request.mode,
         &request.roots,
     )?;
+    let locations = root_paths
+        .iter()
+        .map(|path| root_location(path, false))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(destination_path_error)?;
+    for (index, path) in locations.iter().enumerate() {
+        if locations[..index].iter().any(|other| overlap(path, other)) {
+            return Err(TransferError::destination_exists(
+                "transfer destination roots overlap",
+            ));
+        }
+    }
+    if request.source_endpoint_id == format!("{}/{}", context.daemon_id, context.daemon_instance_id)
+    {
+        for root in &request.roots {
+            let source = root.source_path.as_ref().ok_or_else(|| {
+                TransferError::invalid_sequence(
+                    "same-instance transfer requires a source root location",
+                )
+            })?;
+            let source = Path::new(source);
+            if !source.is_absolute() {
+                return Err(TransferError::invalid_sequence(
+                    "source root location must be absolute",
+                ));
+            }
+            if locations
+                .iter()
+                .any(|destination| overlap(source, destination))
+            {
+                return Err(TransferError::destination_exists(
+                    "transfer source and destination roots overlap",
+                ));
+            }
+        }
+    }
     prepare_destination(
         &destination,
         destination_mode,
@@ -272,6 +311,7 @@ fn prepare_plan(
         stop,
     )?;
 
+    let root_paths = locations;
     let root_plan = root_plan(&root_paths);
     let resolved_destination = if root_paths.len() == 1 {
         root_paths[0].to_string_lossy().into_owned()
@@ -401,7 +441,7 @@ fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBu
                 root.name
             )));
         }
-        if !seen.insert(destination_name_key(name)) {
+        if !seen.insert(name.to_string()) {
             return Err(TransferError::destination_exists(format!(
                 "duplicate transfer source root `{name}`"
             )));
@@ -409,16 +449,6 @@ fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBu
         paths.push(destination.join(name));
     }
     Ok(paths)
-}
-
-#[cfg(windows)]
-fn destination_name_key(value: &str) -> String {
-    value.to_lowercase()
-}
-
-#[cfg(not(windows))]
-fn destination_name_key(value: &str) -> String {
-    value.to_string()
 }
 
 struct Writer {
@@ -435,6 +465,7 @@ struct Writer {
     auth_cache: PathAuthorizationCache,
     stop: CancellationToken,
     entry_kind: Option<EntryKind>,
+    destination_paths: DestinationPaths,
 }
 
 struct CurrentEntry {
@@ -463,6 +494,7 @@ impl Writer {
             auth_cache: PathAuthorizationCache::default(),
             stop,
             entry_kind: None,
+            destination_paths: DestinationPaths::default(),
         }
     }
 
@@ -534,6 +566,21 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
+        let location =
+            root_location(&self.plan.root_paths[index], false).map_err(destination_path_error)?;
+        for (other, started) in self.roots_started.iter().enumerate() {
+            if *started
+                && overlap(
+                    &location,
+                    &root_location(&self.plan.root_paths[other], false)
+                        .map_err(destination_path_error)?,
+                )
+            {
+                return Err(TransferError::destination_exists(
+                    "transfer destination roots alias an earlier root",
+                ));
+            }
+        }
         if self.plan.overwrite != TransferOverwrite::Replace {
             self.commit_current_root();
         }
@@ -561,14 +608,16 @@ impl Writer {
             ));
         }
         let rel = safe_relative_path(&entry.rel_path)?;
-        let root = &self.plan.root_paths[index];
-        let path = if rel.as_os_str().is_empty() {
-            root.clone()
-        } else {
-            root.join(&rel)
-        };
+        let root = self.plan.root_paths[index].clone();
+        let path = self
+            .destination_paths
+            .entry(&root, &rel)
+            .map_err(destination_path_error)?;
+        let actual_rel = path
+            .strip_prefix(&root)
+            .map_err(|_| TransferError::internal("destination escaped its root"))?;
         self.authorize_destination_path(&path)?;
-        if !self.written[index].insert(path_key(&rel)) {
+        if !self.written[index].insert(path_key(actual_rel)) {
             return Err(TransferError::destination_exists(format!(
                 "duplicate transfer entry `{}`",
                 entry.rel_path
@@ -577,54 +626,52 @@ impl Writer {
         self.ensure_parent(&path)?;
         self.entry_kind = Some(entry.kind);
 
+        let existing = match fs::symlink_metadata(&path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(destination_path_error(error)),
+        };
+        if let Some(metadata) = &existing {
+            if self.plan.overwrite == TransferOverwrite::Fail {
+                return self.collision(&path);
+            }
+            let link = metadata.file_type().is_symlink();
+            let type_conflict = metadata.is_dir() != (entry.kind == EntryKind::Directory);
+            if link || entry.kind == EntryKind::Symlink || type_conflict {
+                if metadata.is_dir() && self.plan.overwrite != TransferOverwrite::Replace {
+                    return self.collision(&path);
+                }
+                if type_conflict
+                    && !link
+                    && entry.kind != EntryKind::Symlink
+                    && self.plan.overwrite != TransferOverwrite::Replace
+                {
+                    return self.collision(&path);
+                }
+                remove_existing(
+                    &path,
+                    self.plan.sandbox.as_ref(),
+                    &mut self.auth_cache,
+                    &self.stop,
+                    &mut self.plan.changed,
+                )?;
+            }
+        }
         match entry.kind {
             EntryKind::Directory => {
-                if path.exists() && !path.is_dir() {
-                    if self.plan.overwrite != TransferOverwrite::Replace {
-                        return self.collision(&path);
-                    }
-                    check_cancel(&self.stop)?;
-                    self.plan.changed = true;
-                    remove_existing(&path)?;
-                }
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
-                fs::create_dir_all(&path).map_err(|err| {
-                    TransferError::internal(format!(
-                        "unable to create destination directory `{}`: {err}",
-                        path.display()
-                    ))
-                })?;
+                fs::create_dir_all(&path).map_err(destination_path_error)?;
                 check_cancel(&self.stop)?;
                 set_path_mode(&path, entry.mode)?;
             }
             EntryKind::File => {
-                if path.exists() {
-                    if path.is_dir() {
-                        if self.plan.overwrite != TransferOverwrite::Replace {
-                            return self.collision(&path);
-                        }
-                        check_cancel(&self.stop)?;
-                        self.plan.changed = true;
-                        remove_existing(&path)?;
-                    } else if self.plan.overwrite == TransferOverwrite::Fail {
-                        return Err(TransferError::destination_exists(format!(
-                            "destination entry `{}` already exists",
-                            path.display()
-                        )));
-                    }
-                }
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
-                let file = fs::File::create(&path).map_err(|err| {
-                    TransferError::internal(format!(
-                        "unable to create destination file `{}`: {err}",
-                        path.display()
-                    ))
-                })?;
+                let file = fs::File::create(&path).map_err(destination_path_error)?;
                 self.current = Some(CurrentEntry {
                     rel_path: entry.rel_path,
-                    path,
+                    path: path.clone(),
                     size: entry.size,
                     written: 0,
                     file,
@@ -635,22 +682,14 @@ impl Writer {
                 let target = entry.symlink_target.ok_or_else(|| {
                     TransferError::invalid_sequence("symlink entry is missing a target")
                 })?;
-                if path.exists() {
-                    if self.plan.overwrite == TransferOverwrite::Fail {
-                        return Err(TransferError::destination_exists(format!(
-                            "destination entry `{}` already exists",
-                            path.display()
-                        )));
-                    }
-                    check_cancel(&self.stop)?;
-                    self.plan.changed = true;
-                    remove_existing(&path)?;
-                }
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 create_symlink(&target, &path)?;
             }
         }
+        self.destination_paths
+            .remember(&path)
+            .map_err(destination_path_error)?;
         Ok(())
     }
 
@@ -658,18 +697,14 @@ impl Writer {
         let Some(sandbox) = self.plan.sandbox.as_ref() else {
             return Ok(());
         };
-        let authority = PathAuthority::for_sandbox(Some(sandbox));
-        let raw = path.to_string_lossy();
-        authority
-            .resolve_cached_from(
-                &mut self.auth_cache,
-                Path::new(""),
-                &raw,
-                SandboxAccess::Write,
-            )
-            .map(|_| ())
-            .map_err(|err| {
-                transfer_error_from_sandbox_error("transfer destination path", &raw, err)
+        PathAuthority::for_sandbox(Some(sandbox))
+            .authorize_entry_cached(&mut self.auth_cache, path, SandboxAccess::Write)
+            .map_err(|error| {
+                transfer_error_from_sandbox_error(
+                    "transfer destination path",
+                    &path.to_string_lossy(),
+                    error,
+                )
             })
     }
 
@@ -775,6 +810,8 @@ impl Writer {
                     &self.written[index],
                     &self.stop,
                     &mut self.plan.changed,
+                    self.plan.sandbox.as_ref(),
+                    &mut self.auth_cache,
                 )?;
                 self.committed_roots
                     .push(self.plan.root_paths[index].to_string_lossy().into_owned());
@@ -887,22 +924,52 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
     Ok(safe)
 }
 
-fn remove_existing(path: &Path) -> Result<(), TransferError> {
-    if path.is_dir() {
-        fs::remove_dir_all(path).map_err(|err| {
-            TransferError::internal(format!(
-                "unable to remove destination directory `{}`: {err}",
-                path.display()
-            ))
-        })
-    } else {
-        fs::remove_file(path).map_err(|err| {
-            TransferError::internal(format!(
-                "unable to remove destination entry `{}`: {err}",
-                path.display()
-            ))
-        })
+fn destination_path_error(error: std::io::Error) -> TransferError {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(error.to_string()),
+        std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(error.to_string()),
+        _ => TransferError::internal(error.to_string()),
     }
+}
+
+fn remove_existing(
+    path: &Path,
+    sandbox: Option<&crate::sandbox::CompiledFilesystemSandbox>,
+    cache: &mut PathAuthorizationCache,
+    stop: &CancellationToken,
+    changed: &mut bool,
+) -> Result<(), TransferError> {
+    check_cancel(stop)?;
+    let metadata = fs::symlink_metadata(path).map_err(destination_path_error)?;
+    if let Some(sandbox) = sandbox.filter(|sandbox| !sandbox.is_unrestricted(SandboxAccess::Write))
+    {
+        PathAuthority::for_sandbox(Some(sandbox))
+            .authorize_entry_cached(cache, path, SandboxAccess::Write)
+            .map_err(|error| {
+                transfer_error_from_sandbox_error(
+                    "transfer deletion",
+                    &path.to_string_lossy(),
+                    error,
+                )
+            })?;
+        if metadata.is_dir() {
+            for child in fs::read_dir(path).map_err(destination_path_error)? {
+                let child = child.map_err(destination_path_error)?;
+                remove_existing(&child.path(), Some(sandbox), cache, stop, changed)?;
+            }
+            check_cancel(stop)?;
+            *changed = true;
+            return fs::remove_dir(path).map_err(destination_path_error);
+        }
+    }
+    check_cancel(stop)?;
+    *changed = true;
+    if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+    .map_err(destination_path_error)
 }
 
 fn remove_unwritten(
@@ -910,6 +977,8 @@ fn remove_unwritten(
     written: &BTreeSet<String>,
     stop: &CancellationToken,
     changed: &mut bool,
+    sandbox: Option<&crate::sandbox::CompiledFilesystemSandbox>,
+    cache: &mut PathAuthorizationCache,
 ) -> Result<(), TransferError> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
@@ -919,7 +988,7 @@ fn remove_unwritten(
     if !metadata.is_dir() {
         return Ok(());
     }
-    remove_unwritten_children(root, root, written, stop, changed)
+    remove_unwritten_children(root, root, written, stop, changed, sandbox, cache)
 }
 
 fn remove_unwritten_children(
@@ -928,6 +997,8 @@ fn remove_unwritten_children(
     written: &BTreeSet<String>,
     stop: &CancellationToken,
     changed: &mut bool,
+    sandbox: Option<&crate::sandbox::CompiledFilesystemSandbox>,
+    cache: &mut PathAuthorizationCache,
 ) -> Result<(), TransferError> {
     let entries = fs::read_dir(directory).map_err(|err| {
         TransferError::internal(format!(
@@ -943,14 +1014,13 @@ fn remove_unwritten_children(
             .strip_prefix(root)
             .map_err(|_| TransferError::internal("destination entry escaped its root"))?;
         if !written.contains(&path_key(rel)) {
-            *changed = true;
-            remove_existing(&path)?;
+            remove_existing(&path, sandbox, cache, stop, changed)?;
             continue;
         }
         let metadata =
             fs::symlink_metadata(&path).map_err(|err| TransferError::internal(err.to_string()))?;
         if metadata.is_dir() {
-            remove_unwritten_children(root, &path, written, stop, changed)?;
+            remove_unwritten_children(root, &path, written, stop, changed, sandbox, cache)?;
         }
     }
     Ok(())

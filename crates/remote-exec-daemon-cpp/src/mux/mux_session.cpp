@@ -2763,6 +2763,12 @@ void MuxSession::dispatch_transfer_import(
         return;
     }
 
+    const std::string endpoint =
+        options_.metadata == nullptr
+            ? std::string()
+            : (options_.config->daemon_id.empty() ? options_.config->target
+                                                  : options_.config->daemon_id)
+                  + "/" + options_.metadata->daemon_instance_id;
     std::shared_ptr<TransferImportState> state(new TransferImportState());
     state->stream_id = stream_id;
     state->busy = true;
@@ -2775,7 +2781,8 @@ void MuxSession::dispatch_transfer_import(
                 *options_.config,
                 options_.mux_rpc->paths(),
                 open,
-                state->stop
+                state->stop,
+                endpoint
             );
             state->writer.reset(new transfer_stream::ImportWriter(plan));
             state->busy = false;
@@ -2842,77 +2849,77 @@ void MuxSession::dispatch_transfer_import(
     std::weak_ptr<MuxSession> weak = shared_from_this();
     std::shared_ptr<MuxSession> keep_alive = shared_from_this();
     const std::uint32_t captured_stream = stream_id;
-    const bool posted = options_.pool->post([config_ptr,
-                                             mux_rpc,
-                                             open,
-                                             result,
-                                             weak,
-                                             captured_stream,
-                                             keep_alive,
-                                             state]() {
-        try {
-            result->plan =
-                transfer_stream::prepare_import(*config_ptr, mux_rpc->paths(), open, state->stop);
-            result->writer.reset(new transfer_stream::ImportWriter(result->plan));
-        } catch (const TransferFailure& failure) {
-            result->has_error = true;
-            result->error_kind = transfer_error_kind(failure.code);
-            result->code = transfer_error_code_name(failure.code);
-            result->message = failure.what();
-        } catch (const SandboxError& failure) {
-            result->has_error = true;
-            result->error_kind = remote_exec::contract::ErrorKind::PermissionDenied;
-            result->code = "sandbox_denied";
-            result->message = failure.what();
-        } catch (const std::exception& failure) {
-            result->has_error = true;
-            result->error_kind = remote_exec::contract::ErrorKind::Internal;
-            result->code = "internal_error";
-            result->message = failure.what();
-        }
-        std::shared_ptr<MuxSession> self = weak.lock();
-        if (!self) {
-            return;
-        }
-        EventLoop* loop = self->options_.loop;
-        loop->post([weak, captured_stream, result]() {
-            std::shared_ptr<MuxSession> owner = weak.lock();
-            if (!owner) {
-                return;
-            }
-            const std::map<std::uint32_t, std::shared_ptr<TransferImportState>>::iterator state_it =
-                owner->transfer_imports_.find(captured_stream);
-            if (state_it == owner->transfer_imports_.end()) {
-                return;
-            }
-            std::shared_ptr<TransferImportState> held = state_it->second;
-            held->busy = false;
-            if (result->has_error) {
-                owner->send_error_with_details(
-                    captured_stream,
-                    result->error_kind,
-                    result->code,
-                    result->message,
-                    result->retryable,
-                    unchanged_partial_details()
+    const bool posted = options_.pool->post(
+        [config_ptr, mux_rpc, open, result, weak, captured_stream, keep_alive, state, endpoint]() {
+            try {
+                result->plan = transfer_stream::prepare_import(
+                    *config_ptr,
+                    mux_rpc->paths(),
+                    open,
+                    state->stop,
+                    endpoint
                 );
-                owner->drop_transfer(captured_stream);
+                result->writer.reset(new transfer_stream::ImportWriter(result->plan));
+            } catch (const TransferFailure& failure) {
+                result->has_error = true;
+                result->error_kind = transfer_error_kind(failure.code);
+                result->code = transfer_error_code_name(failure.code);
+                result->message = failure.what();
+            } catch (const SandboxError& failure) {
+                result->has_error = true;
+                result->error_kind = remote_exec::contract::ErrorKind::PermissionDenied;
+                result->code = "sandbox_denied";
+                result->message = failure.what();
+            } catch (const std::exception& failure) {
+                result->has_error = true;
+                result->error_kind = remote_exec::contract::ErrorKind::Internal;
+                result->code = "internal_error";
+                result->message = failure.what();
+            }
+            std::shared_ptr<MuxSession> self = weak.lock();
+            if (!self) {
                 return;
             }
-            held->writer = result->writer;
-            owner->send_stream(
-                remote_exec::contract::MessageKind::TransferAccept,
-                captured_stream,
-                string_to_bytes(remote_exec::wire::encode(result->plan.accept).dump()),
-                false
-            );
-            if (!held->input.empty()) {
-                owner->process_transfer_import_input(captured_stream);
-            } else if (held->peer_fin_received) {
-                owner->on_stream_closed(captured_stream);
-            }
-        });
-    });
+            EventLoop* loop = self->options_.loop;
+            loop->post([weak, captured_stream, result]() {
+                std::shared_ptr<MuxSession> owner = weak.lock();
+                if (!owner) {
+                    return;
+                }
+                const std::map<std::uint32_t, std::shared_ptr<TransferImportState>>::iterator
+                    state_it = owner->transfer_imports_.find(captured_stream);
+                if (state_it == owner->transfer_imports_.end()) {
+                    return;
+                }
+                std::shared_ptr<TransferImportState> held = state_it->second;
+                held->busy = false;
+                if (result->has_error) {
+                    owner->send_error_with_details(
+                        captured_stream,
+                        result->error_kind,
+                        result->code,
+                        result->message,
+                        result->retryable,
+                        unchanged_partial_details()
+                    );
+                    owner->drop_transfer(captured_stream);
+                    return;
+                }
+                held->writer = result->writer;
+                owner->send_stream(
+                    remote_exec::contract::MessageKind::TransferAccept,
+                    captured_stream,
+                    string_to_bytes(remote_exec::wire::encode(result->plan.accept).dump()),
+                    false
+                );
+                if (!held->input.empty()) {
+                    owner->process_transfer_import_input(captured_stream);
+                } else if (held->peer_fin_received) {
+                    owner->on_stream_closed(captured_stream);
+                }
+            });
+        }
+    );
     if (!posted) {
         state->busy = false;
         drop_transfer(stream_id);

@@ -31,6 +31,7 @@ fn request(destination: &std::path::Path, roots: usize) -> ImportOpen {
             .map(|index| Root {
                 name: format!("root-{index}"),
                 kind: RootKind::File,
+                source_path: None,
             })
             .collect(),
         source_endpoint_id: "another-host/instance".into(),
@@ -135,6 +136,45 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
     let error = writer.completed().await.unwrap_err();
     assert_eq!(error.details["partial"]["destination_state"], "unchanged");
     assert!(!destination.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn foreign_endpoint_root_locations_are_not_interpreted_on_the_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let mut open = request(&destination, 1);
+    // On the foreign machine the source happens to have exactly this spelling.
+    open.roots[0].source_path = Some(destination.display().to_string());
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    assert_eq!(writer.finish().await.unwrap().bytes, 4);
+    assert_eq!(std::fs::read(destination).unwrap(), b"done");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_instance_root_hardlink_is_rejected_before_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("alias");
+    std::fs::write(&source, b"original").unwrap();
+    std::fs::hard_link(&source, &destination).unwrap();
+    let mut open = request(&destination, 1);
+    open.source_endpoint_id = "host-tests/instance".into();
+    open.roots[0].source_path = Some(source.display().to_string());
+    let error = match prepare_import(&context(), open).await {
+        Err(error) => error,
+        Ok(_) => panic!("a same-instance root hardlink must not be accepted"),
+    };
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert_eq!(std::fs::read(source).unwrap(), b"original");
 }
 
 #[tokio::test]

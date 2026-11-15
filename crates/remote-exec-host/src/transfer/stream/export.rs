@@ -114,6 +114,12 @@ fn prepare_export_sync(
         roots.push(Root {
             name: name.clone(),
             kind,
+            source_path: Some(
+                super::destination_path::root_location(&path, kind != RootKind::Symlink)
+                    .map_err(|error| map_source_error(&path, error))?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         });
         prepared.push(PreparedExportRoot { path, name, kind });
     }

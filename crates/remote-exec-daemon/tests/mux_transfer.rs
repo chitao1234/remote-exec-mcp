@@ -225,6 +225,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
             roots: vec![Root {
                 name: "root".into(),
                 kind: RootKind::Directory,
+                source_path: None,
             }],
             source_endpoint_id: "other-source".into(),
             compression: TransferCompression::None,
@@ -321,6 +322,7 @@ async fn open_single_root_import(
             roots: vec![Root {
                 name: "root".into(),
                 kind: RootKind::File,
+                source_path: None,
             }],
             source_endpoint_id: "another-endpoint".into(),
             compression: TransferCompression::None,

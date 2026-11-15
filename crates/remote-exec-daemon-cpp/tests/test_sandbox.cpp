@@ -3,12 +3,18 @@
 #include <string>
 #include <thread>
 
+#include "platform/path_utils.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_compare.h"
 #include "policy/path_policy.h"
+#include "rpc/rpc_failures.h"
 #include "runtime/start_gate.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
+#include "transfer/transfer_stream.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -496,6 +502,264 @@ void run_windows_short_alias_sandbox_cases() {
 }
 #endif
 
+remote_exec::wire::ImportOpen transfer_destination(
+    const fs::path& destination,
+    remote_exec::wire::RootKind kind = remote_exec::wire::RootKind::Directory
+) {
+    remote_exec::wire::ImportOpen request;
+    request.destination = destination.string();
+    request.mode = remote_exec::wire::TransferMode::Exact;
+    request.overwrite = remote_exec::wire::TransferOverwrite::Replace;
+    request.create_parent = true;
+    request.source_endpoint_id = "another-instance";
+    remote_exec::wire::Root source;
+    source.name = "source";
+    source.kind = kind;
+    request.roots.push_back(source);
+    return request;
+}
+
+void transfer_entry(
+    transfer_stream::ImportWriter& writer,
+    remote_exec::wire::EntryKind kind,
+    const std::string& relative,
+    const std::string& data = std::string()
+) {
+    remote_exec::wire::EntryStart entry;
+    entry.kind = kind;
+    entry.rel_path = relative;
+    entry.size = data.size();
+    writer.begin_entry(entry);
+    if (!data.empty())
+        writer.data(std::vector<std::uint8_t>(data.begin(), data.end()));
+    writer.end_entry();
+}
+
+void run_transfer_destination_boundary_cases() {
+    const fs::path root = fs::unique_test_root("cpp-transfer-destination-boundaries");
+    fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    const std::string endpoint = "daemon/instance";
+    const fs::path source = root / "source.txt";
+    fs::write_file_bytes(source, "source must survive");
+    remote_exec::wire::ExportOpen export_open;
+    export_open.sources.push_back(source.string());
+    const auto exported = transfer_stream::prepare_export(config, paths, endpoint, export_open);
+    TEST_ASSERT(exported.roots.size() == 1U && exported.roots[0].source_path.has);
+    auto request =
+        transfer_destination(root / "." / "source.txt", remote_exec::wire::RootKind::File);
+    request.roots = exported.roots;
+    request.source_endpoint_id = endpoint;
+    bool overlap = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+    } catch (const TransferFailure& error) {
+        overlap = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(overlap);
+    TEST_ASSERT(fs::read_file_bytes(source) == "source must survive");
+    request.roots[0].source_path.has = false;
+    bool missing_path = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+    } catch (const TransferFailure& error) {
+        missing_path = error.code == TransferRpcCode::BadRequest;
+    }
+    TEST_ASSERT(missing_path);
+    // A foreign endpoint's spelling is opaque; it may even name a path which
+    // does not exist here. Shared storage across instances is outside this guard.
+    request.source_endpoint_id = "foreign-instance";
+    (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+
+    const fs::path tree = root / "tree";
+    fs::create_directories(tree);
+    export_open.sources[0] = tree.string();
+    const auto exported_tree =
+        transfer_stream::prepare_export(config, paths, endpoint, export_open);
+    request = transfer_destination(tree / "new-parent" / "copy");
+    request.roots = exported_tree.roots;
+    request.source_endpoint_id = endpoint;
+    overlap = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+    } catch (const TransferFailure& error) {
+        overlap = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(overlap && !fs::exists(tree / "new-parent"));
+
+#ifndef _WIN32
+    fs::create_symlink(tree.string(), root / "tree-alias");
+    request.destination = (root / "tree-alias" / "copy").string();
+    overlap = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+    } catch (const TransferFailure& error) {
+        overlap = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(overlap && !fs::exists(tree / "copy"));
+    TEST_ASSERT(::link(source.c_str(), (root / "source-hardlink").c_str()) == 0);
+    request = transfer_destination(root / "source-hardlink", remote_exec::wire::RootKind::File);
+    request.roots = exported.roots;
+    request.source_endpoint_id = endpoint;
+    overlap = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
+    } catch (const TransferFailure& error) {
+        overlap = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(overlap && fs::read_file_bytes(source) == "source must survive");
+#endif
+
+    // Existing destination spelling, duplicate detection and stale pruning use
+    // the same native entry names. This runs under both POSIX and XP/Wine.
+    const fs::path destination = root / "case-destination";
+    fs::create_directories(destination);
+    fs::write_file_bytes(destination / "FILE.txt", "old");
+    const bool insensitive = fs::exists(destination / "file.txt");
+    request = transfer_destination(destination);
+    const auto plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    transfer_entry(writer, remote_exec::wire::EntryKind::Directory, "");
+    transfer_entry(writer, remote_exec::wire::EntryKind::File, "file.txt", "new");
+    const auto complete = writer.finish();
+    TEST_ASSERT(complete.files == 1U);
+    TEST_ASSERT(fs::read_file_bytes(destination / "file.txt") == "new");
+    if (!insensitive)
+        TEST_ASSERT(!fs::exists(destination / "FILE.txt"));
+
+    const auto duplicate_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter duplicate(duplicate_plan);
+    duplicate.begin_root(0U, duplicate_plan.accept.root_plan[0]);
+    transfer_entry(duplicate, remote_exec::wire::EntryKind::Directory, "");
+    transfer_entry(duplicate, remote_exec::wire::EntryKind::File, "file.txt", "first");
+    bool duplicate_rejected = false;
+    try {
+        transfer_entry(duplicate, remote_exec::wire::EntryKind::File, "FILE.txt", "second");
+    } catch (const TransferFailure& error) {
+        duplicate_rejected = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(duplicate_rejected == insensitive);
+    if (insensitive) {
+        TEST_ASSERT(
+            duplicate.abort().destination_state == remote_exec::wire::DestinationState::Partial
+        );
+        TEST_ASSERT(fs::read_file_bytes(destination / "file.txt") == "first");
+    } else {
+        (void)duplicate.finish();
+        TEST_ASSERT(fs::read_file_bytes(destination / "FILE.txt") == "second");
+    }
+
+    request = transfer_destination(root / "case-roots");
+    request.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    request.roots[0].name = "ROOT";
+    remote_exec::wire::Root second = request.roots[0];
+    second.name = "root";
+    request.roots.push_back(second);
+    const auto root_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter roots(root_plan);
+    roots.begin_root(0U, root_plan.accept.root_plan[0]);
+    transfer_entry(roots, remote_exec::wire::EntryKind::Directory, "");
+    bool root_alias = false;
+    try {
+        roots.begin_root(1U, root_plan.accept.root_plan[1]);
+    } catch (const TransferFailure& error) {
+        root_alias = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(root_alias == insensitive);
+    (void)roots.abort();
+
+#ifndef _WIN32
+    // Replacing a symlink modifies the link's location, never its referent.
+    const fs::path outside = root / "outside.txt";
+    fs::write_file_bytes(outside, "outside");
+    const fs::path allowed = root / "allowed";
+    fs::create_directories(allowed);
+    fs::create_symlink(outside.string(), allowed / "link");
+    FilesystemSandbox sandbox;
+    sandbox.write.allow.push_back(allowed.string());
+    const auto compiled = compile_filesystem_sandbox(sandbox);
+    const PathResolutionContext restricted(root.string(), "", &compiled);
+    request = transfer_destination(allowed / "link", remote_exec::wire::RootKind::File);
+    request.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    const auto link_plan = transfer_stream::prepare_import(config, restricted, request);
+    transfer_stream::ImportWriter link(link_plan);
+    link.begin_root(0U, link_plan.accept.root_plan[0]);
+    transfer_entry(link, remote_exec::wire::EntryKind::File, "", "replacement");
+    (void)link.finish();
+    path_utils::PathMetadata metadata;
+    TEST_ASSERT(path_utils::path_metadata_no_follow((allowed / "link").string(), &metadata));
+    TEST_ASSERT(!metadata.is_symlink);
+    TEST_ASSERT(fs::read_file_bytes(outside) == "outside");
+    TEST_ASSERT(fs::read_file_bytes(allowed / "link") == "replacement");
+
+    fs::create_symlink("missing-referent", allowed / "dangling");
+    request = transfer_destination(allowed / "dangling", remote_exec::wire::RootKind::File);
+    request.overwrite = remote_exec::wire::TransferOverwrite::Fail;
+    const auto dangling_plan = transfer_stream::prepare_import(config, restricted, request);
+    transfer_stream::ImportWriter dangling(dangling_plan);
+    dangling.begin_root(0U, dangling_plan.accept.root_plan[0]);
+    bool collided = false;
+    try {
+        transfer_entry(dangling, remote_exec::wire::EntryKind::File, "", "data");
+    } catch (const TransferFailure& error) {
+        collided = error.code == TransferRpcCode::DestinationExists;
+    }
+    TEST_ASSERT(collided);
+    TEST_ASSERT(
+        dangling.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    );
+    TEST_ASSERT(!fs::exists(allowed / "missing-referent"));
+    export_open.sources[0] = (allowed / "dangling").string();
+    const auto dangling_export =
+        transfer_stream::prepare_export(config, paths, endpoint, export_open);
+    TEST_ASSERT(dangling_export.roots[0].source_path.has);
+    TEST_ASSERT(dangling_export.roots[0].kind == remote_exec::wire::RootKind::Symlink);
+
+    const fs::path outside_directory = root / "outside-directory";
+    fs::create_directories(outside_directory);
+    fs::create_symlink(outside_directory.string(), allowed / "parent-link");
+    request = transfer_destination(allowed);
+    const auto traversal_plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter traversal(traversal_plan);
+    traversal.begin_root(0U, traversal_plan.accept.root_plan[0]);
+    bool traversal_rejected = false;
+    try {
+        transfer_entry(traversal, remote_exec::wire::EntryKind::File, "parent-link/escape", "data");
+    } catch (const TransferFailure& error) {
+        traversal_rejected = error.code == TransferRpcCode::BadRequest;
+    }
+    TEST_ASSERT(traversal_rejected);
+    TEST_ASSERT(
+        traversal.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    );
+    TEST_ASSERT(!fs::exists(outside_directory / "escape"));
+
+    const fs::path replaced = allowed / "replace-directory";
+    fs::create_directories(replaced / "protected");
+    fs::write_file_bytes(replaced / "protected" / "secret", "keep");
+    sandbox.write.deny.push_back((replaced / "protected").string());
+    const auto denied_rules = compile_filesystem_sandbox(sandbox);
+    const PathResolutionContext denied_paths(root.string(), "", &denied_rules);
+    request = transfer_destination(replaced, remote_exec::wire::RootKind::File);
+    const auto denied_plan = transfer_stream::prepare_import(config, denied_paths, request);
+    transfer_stream::ImportWriter denied_writer(denied_plan);
+    denied_writer.begin_root(0U, denied_plan.accept.root_plan[0]);
+    bool denied_child = false;
+    try {
+        transfer_entry(denied_writer, remote_exec::wire::EntryKind::File, "", "new");
+    } catch (const SandboxError&) {
+        denied_child = true;
+    }
+    TEST_ASSERT(denied_child);
+    (void)denied_writer.abort();
+    TEST_ASSERT(fs::read_file_bytes(replaced / "protected" / "secret") == "keep");
+#endif
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -633,6 +897,7 @@ int main() {
     run_windows_short_alias_sandbox_cases();
 #endif
 
+    run_transfer_destination_boundary_cases();
     run_shared_path_policy_cases();
     run_shared_path_compare_cases();
     run_shared_sandbox_cases();

@@ -40,6 +40,9 @@ pub struct Root {
     pub name: String,
     /// Root kind.
     pub kind: RootKind,
+    /// Source-owned root location, used only by the same daemon instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 /// Roots returned by an export.

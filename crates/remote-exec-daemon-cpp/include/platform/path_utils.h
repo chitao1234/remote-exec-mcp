@@ -63,6 +63,10 @@ FILE* open_file(const std::string& path, const char* mode);
 bool path_metadata(const std::string& path, PathMetadata* metadata);
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
 bool file_identity(const std::string& path, FileIdentity* identity);
+bool file_identity_no_follow(const std::string& path, FileIdentity* identity);
+// Native lookup spelling for one existing leaf, without enumerating its parent.
+// POSIX callers use their directory/identity cache when this is unavailable.
+bool native_entry_name(const std::string& path, std::string* name);
 bool remove_path(const std::string& path);
 bool remove_directory(const std::string& path);
 bool remove_tree(const std::string& path);
