@@ -47,6 +47,31 @@ pub struct SessionRecord {
     pub last_used_order: u64,
     pub transcript_endpoint: TranscriptEndpoint,
 }
+
+impl SessionRecord {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.delivery.through_offset() <= self.captured_through,
+            "session delivery exceeds captured output"
+        );
+        anyhow::ensure!(
+            !self.delivery.terminal_delivered() || self.completion.is_some(),
+            "terminal delivery has no captured result"
+        );
+        if let Some(BrokerCompletion::Captured(terminal)) = &self.completion {
+            use remote_exec_proto::wire_contract::SourceOutcome;
+            let valid = match terminal.outcome {
+                SourceOutcome::Exited(_) => self.captured_through == terminal.final_offset,
+                SourceOutcome::CaptureFailed(_) => self.captured_through <= terminal.final_offset,
+            };
+            anyhow::ensure!(
+                valid,
+                "session captured cursor conflicts with source terminal"
+            );
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
@@ -159,6 +184,15 @@ impl SessionStore {
                     file.broker_id == broker_id,
                     "broker session state belongs to another broker"
                 );
+                for (id, record) in &file.sessions {
+                    anyhow::ensure!(
+                        *id == record.session_id,
+                        "session map key differs from record identity"
+                    );
+                    record.validate().with_context(|| {
+                        format!("invalid session `{id}` in `{}`", path.display())
+                    })?;
+                }
                 file
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreFile {
@@ -512,6 +546,34 @@ mod tests {
         let snapshot = store.inner.lock().unwrap().clone();
         persist_file(&store.path, &snapshot).unwrap();
     }
+    #[tokio::test]
+    async fn load_rejects_semantically_invalid_records_without_rewriting_the_file() {
+        for invalid in [
+            "terminal_without_result",
+            "delivery_ahead_of_capture",
+            "map_key_mismatch",
+        ] {
+            let (dir, store, record) = store().await;
+            let path = dir.path().join("sessions.json");
+            let mut file = store.inner.lock().unwrap().clone();
+            let entry = file.sessions.get_mut(&record.session_id).unwrap();
+            match invalid {
+                "terminal_without_result" => entry.delivery = SessionDelivery::TerminalDelivered(0),
+                "delivery_ahead_of_capture" => entry.delivery = SessionDelivery::Pending(1),
+                _ => entry.session_id = "another-session".into(),
+            }
+            persist_file(&path, &file).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                SessionStore::load(path.clone(), "broker-a", 64)
+                    .await
+                    .is_err(),
+                "{invalid}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
     #[tokio::test]
     async fn records_and_zero_byte_terminal_delivery_round_trip() {
         let (dir, store, record) = store().await;

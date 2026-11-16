@@ -41,6 +41,7 @@ pub(crate) struct CachedTargetStatus {
 pub struct TargetHandle {
     pub(super) backend: TargetBackend,
     local_info: Option<CachedDaemonInfo>,
+    expected_daemon_id: Option<String>,
 }
 impl TargetHandle {
     pub(crate) fn backend(&self) -> TargetBackend {
@@ -49,23 +50,32 @@ impl TargetHandle {
     pub(crate) fn verified(
         backend: TargetBackend,
         _expected_name: Option<String>,
-        _expected_id: Option<String>,
+        expected_daemon_id: Option<String>,
         info: &TargetInfoResponse,
     ) -> Self {
         Self {
             backend,
             local_info: Some(Self::cache_from_target_info(info)),
+            expected_daemon_id,
         }
     }
     pub(crate) fn unavailable(
         backend: TargetBackend,
         _expected_name: Option<String>,
-        _expected_id: Option<String>,
+        expected_daemon_id: Option<String>,
     ) -> Self {
         Self {
             backend,
             local_info: None,
+            expected_daemon_id,
         }
+    }
+    /// An unverified endpoint can still resolve this principal. A missing cache
+    /// alone cannot establish that a persisted source was removed.
+    pub(crate) fn could_resolve_daemon(&self, daemon_id: &str) -> bool {
+        self.expected_daemon_id
+            .as_deref()
+            .is_none_or(|expected| expected == daemon_id)
     }
     pub(crate) async fn cached_daemon_info(&self) -> Option<CachedDaemonInfo> {
         if let Some(client) = self.backend.remote_client() {

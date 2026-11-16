@@ -93,6 +93,12 @@ pub(crate) struct ExecSessionWrite {
     pub(crate) response: ExecControlResponse,
 }
 
+enum ExecEndpoint {
+    Configured(String),
+    AwaitingIdentity,
+    Removed,
+}
+
 pub(crate) struct ExecMappingReservation {
     slot: Option<SessionReservation>,
     pub(crate) evicted_session_ids: Vec<String>,
@@ -141,27 +147,15 @@ impl BrokerState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .spawn(async move {
-                let mut pending = state.sessions.evicting_records().await;
-                while !pending.is_empty() {
-                    let mut retry = Vec::new();
-                    for record in pending {
-                        if state
-                            .exec_view_inner(&record.session_id, true)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_none()
-                            && state.sessions.get(&record.session_id).await.is_some()
-                        {
-                            retry.push(record);
-                        }
-                    }
-                    if retry.is_empty() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    pending = retry;
-                }
+                futures_util::future::join_all(
+                    state
+                        .sessions
+                        .evicting_records()
+                        .await
+                        .into_iter()
+                        .map(|record| state.retire_exec_mapping(record)),
+                )
+                .await;
             });
     }
 
@@ -248,22 +242,56 @@ impl BrokerState {
     }
 
     async fn retire_exec_mapping(&self, victim: SessionRecord) {
+        let mut backoff = Duration::from_millis(100);
         loop {
+            let mut session_changes = self.sessions.subscribe();
+            let mut connections = self
+                .targets
+                .values()
+                .filter_map(|target| {
+                    target
+                        .backend()
+                        .remote_client()
+                        .map(|client| client.subscribe_connection())
+                })
+                .collect::<Vec<_>>();
             if self.sessions.get(&victim.session_id).await.is_none() {
                 return;
             }
-            if let Ok(Some(view)) = self.exec_view_inner(&victim.session_id, true).await {
-                let _ = view.mark_capacity_evicted().await;
-                if let Some(transcripts) = &self.exec_transcripts {
-                    if transcripts
-                        .wait_closed(&victim.session_id, Duration::from_secs(10))
-                        .await
-                    {
-                        return;
+            match self.exec_view_inner(&victim.session_id, true).await {
+                Ok(Some(_view)) => {
+                    if let Some(transcripts) = &self.exec_transcripts {
+                        transcripts
+                            .wait_closed(&victim.session_id, Duration::from_secs(10))
+                            .await;
                     }
                 }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(session_id=%victim.session_id, %error, "exec retirement initialization will retry")
+                }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.sessions.get(&victim.session_id).await.is_none() {
+                return;
+            }
+            let connection_changed = async {
+                if connections.is_empty() {
+                    std::future::pending::<()>().await;
+                } else {
+                    let _ = futures_util::future::select_all(
+                        connections
+                            .iter_mut()
+                            .map(|connection| Box::pin(connection.changed())),
+                    )
+                    .await;
+                }
+            };
+            tokio::select! {
+                _ = session_changes.changed() => {},
+                _ = connection_changed => {},
+                _ = tokio::time::sleep(backoff) => {},
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
 
@@ -386,10 +414,13 @@ impl BrokerState {
                 "session does not belong to target `{target}`"
             );
         }
-        anyhow::ensure!(
-            record.intent.is_none(),
-            "session `{session_id}` is being retired"
-        );
+        if record.intent.is_some() {
+            return Err(Error::new(
+                RpcErrorCode::UnknownSession,
+                format!("session `{session_id}` is being retired"),
+            )
+            .into());
+        }
         self.sessions.record_use(session_id).await?;
         if let Ok(Some(name)) = self.resolve_session_target(&record).await {
             if let Ok(target) = self.configured_target(&name) {
@@ -490,6 +521,24 @@ impl BrokerState {
             }
         }
         None
+    }
+
+    async fn exec_endpoint(&self, daemon_id: &str) -> ExecEndpoint {
+        let mut awaiting_identity = false;
+        for (name, target) in &self.targets {
+            match target.cached_daemon_info().await {
+                Some(info) if info.daemon_id == daemon_id => {
+                    return ExecEndpoint::Configured(name.clone());
+                }
+                None if target.could_resolve_daemon(daemon_id) => awaiting_identity = true,
+                _ => {}
+            }
+        }
+        if awaiting_identity {
+            ExecEndpoint::AwaitingIdentity
+        } else {
+            ExecEndpoint::Removed
+        }
     }
 
     pub(crate) async fn target_daemon_identity(
@@ -695,9 +744,8 @@ impl BrokerState {
             sessions: self.sessions.clone(),
         };
         let view = transcripts
-            .get_or_start(&record.session_id, async move { Ok(Some(runtime)) })
-            .await?
-            .context("exec runtime stopped during creation")?;
+            .get_or_start(&record.session_id, async move { Ok(runtime) })
+            .await?;
         Ok(StartedExecStream {
             public_session_id: record.session_id,
             view,
@@ -740,7 +788,7 @@ impl BrokerState {
             sessions: self.sessions.clone(),
         };
         let _ = transcripts
-            .get_or_start(&record.session_id, async move { Ok(Some(runtime)) })
+            .get_or_start(&record.session_id, async move { Ok(runtime) })
             .await;
     }
 
@@ -771,60 +819,60 @@ impl BrokerState {
                 state.prepare_exec_resume(record).await
             })
             .await
+            .map(Some)
     }
 
     async fn prepare_exec_resume(
         &self,
         mut record: SessionRecord,
     ) -> Result<
-        Option<crate::exec_transcripts::ExecRuntimeStart>,
+        crate::exec_transcripts::ExecRuntimeStart,
         crate::exec_transcripts::ExecInitializationFailure,
     > {
-        let Some(transcripts) = self.exec_transcripts.as_ref() else {
-            return Ok(None);
+        use crate::exec_transcripts::ExecInitializationFailure;
+        let unavailable = |message: &str| {
+            ExecInitializationFailure::retry(Error::new(RpcErrorCode::DaemonUnavailable, message))
         };
-        let resolved = if record.completion.is_some() {
-            self.resolve_session_target(&record).await.ok().flatten()
-        } else {
-            let Ok(resolved) = self.resolve_session_target(&record).await else {
-                return Ok(None);
-            };
-            resolved
-        };
-        if let Some(name) = &resolved {
-            if record.target != *name {
-                if self
-                    .sessions
-                    .rebind_target(&record.session_id, name)
-                    .await
-                    .is_err()
-                {
-                    return Ok(None);
+        let transcripts = self
+            .exec_transcripts
+            .as_ref()
+            .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
+        let endpoint = self.exec_endpoint(&record.daemon_id).await;
+        let backend = match endpoint {
+            ExecEndpoint::Configured(name) => {
+                if record.target != name {
+                    self.sessions
+                        .rebind_target(&record.session_id, &name)
+                        .await
+                        .map_err(|error| {
+                            unavailable(&format!("cannot update recovered exec target: {error:#}"))
+                        })?;
+                    record.target = name.clone();
                 }
-                record.target = name.clone();
+                Some(self.targets[&name].backend())
             }
-        }
-        let Ok(transcript) = self.view_transcript_for(&record).await else {
-            return Ok(None);
+            ExecEndpoint::AwaitingIdentity if record.completion.is_none() => {
+                return Err(unavailable(
+                    "execution endpoint identity is not verified yet; recovery remains pending",
+                ));
+            }
+            ExecEndpoint::AwaitingIdentity | ExecEndpoint::Removed => None,
         };
-        let resolved = resolved.or(self.target_for_daemon_id(&record.daemon_id).await);
-        let backend = resolved.and_then(|name| {
-            self.configured_target(&name)
-                .ok()
-                .map(|target| target.backend())
-        });
+        let transcript = self.view_transcript_for(&record).await.map_err(|error| {
+            unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
+        })?;
         let view = transcripts
             .open_view(&record, self.sessions.clone(), transcript)
             .await
             .map_err(|error| {
-                crate::exec_transcripts::ExecInitializationFailure::archive(
+                ExecInitializationFailure::archive(
                     error,
                     record.clone(),
                     self.sessions.clone(),
                     backend.clone(),
                 )
             })?;
-        Ok(Some(crate::exec_transcripts::ExecRuntimeStart {
+        Ok(crate::exec_transcripts::ExecRuntimeStart {
             view,
             backend,
             daemon_identity: (record.daemon_id, record.daemon_instance_id),
@@ -832,7 +880,7 @@ impl BrokerState {
             stream: None,
             startup_cancel: None,
             sessions: self.sessions.clone(),
-        }))
+        })
     }
 
     pub(crate) async fn write_exec_session(
@@ -1128,6 +1176,47 @@ mod recovery_tests {
             tokio::task::yield_now().await;
         }
         panic!("retirement recovery retained the broker state after its owner was dropped");
+    }
+
+    #[tokio::test]
+    async fn removed_source_retirement_reclaims_its_mapping_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")}, "max_exec_sessions":1,
+        })).unwrap();
+        let config = config.into_validated().unwrap();
+        let state = crate::build_state(config.clone()).await.unwrap();
+        let record = state
+            .sessions
+            .insert_new(
+                "removed".into(),
+                "removed-daemon".into(),
+                "private".into(),
+                "old-instance".into(),
+                "sleep 30".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        state
+            .sessions
+            .set_intent(&record.session_id, ExecCloseCause::CapacityEvicted)
+            .await
+            .unwrap();
+        drop(state);
+        let state = crate::build_state(config).await.unwrap();
+        let mut changes = state.sessions.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.sessions.snapshot(&record.session_id).is_some() {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("a removed endpoint cannot leave a retirement permanently occupying capacity");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let reservation = state.reserve_exec_mapping(&cancel).await.unwrap();
+        assert!(reservation.evicted_session_ids.is_empty());
     }
 
     #[tokio::test]

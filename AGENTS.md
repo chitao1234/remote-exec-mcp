@@ -251,6 +251,9 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   views and archives consume that typed result instead of maintaining parallel
   finished/status/exit/error fields. Replay read failures do not overwrite an
   already committed process result.
+- Reconcile a restored exec archive with its broker record before publishing a
+  view. Distinguish removed endpoints from endpoints whose identities are still
+  unverified; an empty identity cache does not prove that a source disappeared.
 - Keep exec output completion separate from source release. Output streams end
   after their terminal event; an accepted release remains owned until actual
   resource cleanup and source registry removal. Transport FIN, caller fetch,

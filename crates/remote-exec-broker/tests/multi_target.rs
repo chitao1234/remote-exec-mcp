@@ -2197,3 +2197,50 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
         .unwrap();
     cluster.daemon_a.start_proxy().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output() {
+    let mut cluster = support::spawn_mux_cluster().await;
+    let started = cluster
+        .broker
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd":"printf saved; sleep 30", "yield_time_ms":250,
+            }),
+        )
+        .await;
+    let session_id = started.structured_content["session_id"].as_str().unwrap();
+    let output_path = started.structured_content["output_path"].as_str().unwrap();
+    let config_path = cluster.broker._tempdir.path().join("broker.toml");
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["targets"]
+        .as_table_mut()
+        .unwrap()
+        .remove(DEFAULT_TEST_TARGET);
+    std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    cluster.broker.restart().await;
+    let lost = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id":session_id,"chars":"","yield_time_ms":250,
+            }),
+        )
+        .await;
+    assert_eq!(lost.structured_content["status"], "lost");
+    assert_eq!(lost.structured_content["error"]["code"], "unavailable");
+    assert_eq!(lost.structured_content["next_offset"], 5);
+    assert_eq!(std::fs::read_to_string(output_path).unwrap(), "saved");
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(output_path).with_extension("json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        metadata["seal"]["completion"]["value"]["reason"],
+        "endpoint_removed"
+    );
+}

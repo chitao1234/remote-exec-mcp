@@ -157,9 +157,6 @@ pub(crate) struct ExecView {
     capture_lock: Mutex<()>,
     fetch_gate: Arc<Mutex<()>>,
     cancel: CancellationToken,
-    // Immutable result returned by archive open, only used to recover a commit
-    // interrupted between seal and the broker record persistence.
-    archive_seal: Option<TranscriptSeal>,
 }
 impl ExecView {
     pub(crate) fn received(&self) -> u64 {
@@ -195,11 +192,6 @@ impl ExecView {
         self.sessions
             .snapshot(&self.public_session_id)
             .is_some_and(|record| record.intent.is_some())
-    }
-    pub(crate) async fn mark_capacity_evicted(&self) -> anyhow::Result<()> {
-        self.sessions
-            .set_intent(&self.public_session_id, ExecCloseCause::CapacityEvicted)
-            .await
     }
     async fn observe_replay(&self, replay: &ReplayInfo) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -742,6 +734,13 @@ struct FailedArchiveRecovery {
 }
 
 impl ExecInitializationFailure {
+    pub(crate) fn retry(error: DomainError) -> Self {
+        Self {
+            error,
+            cleanup: None,
+        }
+    }
+
     pub(crate) fn archive(
         error: anyhow::Error,
         record: SessionRecord,
@@ -859,6 +858,20 @@ impl ExecTranscripts {
                 });
             archive_operation_error(&transcript, error, terminal, RpcErrorCode::FileReadFailed)
         })?;
+        // The archive can be ahead of the asynchronously persisted broker record.
+        // Align the memory authority before publishing a cache containing those bytes.
+        sessions.capture(&record.session_id, opened.received);
+        if let Some(seal) = &opened.seal {
+            // A durable archive seal can precede the broker metadata commit.
+            // Finish that commit before callers can observe the restored view.
+            sessions
+                .complete(
+                    &record.session_id,
+                    seal.captured_through,
+                    seal.completion.clone(),
+                )
+                .await?;
+        }
         let view = Arc::new(ExecView {
             public_session_id: record.session_id.clone(),
             target: record.target.clone(),
@@ -877,7 +890,6 @@ impl ExecTranscripts {
             capture_lock: Mutex::new(()),
             fetch_gate: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
-            archive_seal: opened.seal,
         });
         Ok(view)
     }
@@ -904,11 +916,10 @@ impl ExecTranscripts {
         &self,
         public_session_id: &str,
         initialize: F,
-    ) -> Result<Option<Arc<ExecView>>, DomainError>
+    ) -> Result<Arc<ExecView>, DomainError>
     where
-        F: std::future::Future<
-                Output = Result<Option<ExecRuntimeStart>, ExecInitializationFailure>,
-            > + Send
+        F: std::future::Future<Output = Result<ExecRuntimeStart, ExecInitializationFailure>>
+            + Send
             + 'static,
     {
         let mut entries = self.inner.views.lock().await;
@@ -923,7 +934,15 @@ impl ExecTranscripts {
                 let initialized = std::panic::AssertUnwindSafe(initialize)
                     .catch_unwind()
                     .await;
-                if let Ok(Ok(Some(mut runtime))) = initialized {
+                if let Ok(Ok(mut runtime)) = initialized {
+                    if runtime.backend.is_none() {
+                        finish_removed_endpoint(
+                            &runtime.view,
+                            &runtime.daemon_identity.0,
+                            &runtime.sessions,
+                        )
+                        .await;
+                    }
                     publish.send_replace(Some(Ok(runtime.view.clone())));
                     loop {
                         let recovery = ExecRuntimeStart {
@@ -986,13 +1005,16 @@ impl ExecTranscripts {
 
 async fn wait_for_runtime(
     mut ready: watch::Receiver<Option<Result<Arc<ExecView>, DomainError>>>,
-) -> Result<Option<Arc<ExecView>>, DomainError> {
+) -> Result<Arc<ExecView>, DomainError> {
     loop {
         if let Some(view) = ready.borrow().clone() {
-            return view.map(Some);
+            return view;
         }
         if ready.changed().await.is_err() {
-            return Ok(None);
+            return Err(DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "exec runtime initialization ended before publication",
+            ));
         }
     }
 }
@@ -1094,6 +1116,31 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
     }
 }
 
+async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &SessionStore) {
+    tracing::warn!(
+        session_id = %view.public_session_id,
+        daemon_id = %daemon_id,
+        "exec endpoint removed; abandoning broker recovery without a source release receipt; daemon owner TTL remains responsible for source cleanup"
+    );
+    if sessions
+        .snapshot(&view.public_session_id)
+        .is_some_and(|record| record.completion.is_none())
+    {
+        let completion = BrokerCompletion::SourceLost(ExecSourceLost {
+            reason: ExecLossReason::EndpointRemoved,
+            error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "exec endpoint was removed from broker configuration; broker recovery was abandoned without confirming source release; daemon owner TTL remains responsible for source cleanup",
+            ))),
+            known_terminal: None,
+        });
+        while let Err(error) = commit_owned_completion(view, completion.clone()).await {
+            tracing::warn!(%error,"preserving abandoned endpoint result");
+            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+        }
+    }
+}
+
 async fn run_runtime(runtime: ExecRuntimeStart) {
     let ExecRuntimeStart {
         view,
@@ -1104,61 +1151,8 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         startup_cancel,
         sessions,
     } = runtime;
-    if let Some(seal) = &view.archive_seal {
-        sessions.capture(&view.public_session_id, seal.captured_through);
-        if sessions
-            .snapshot(&view.public_session_id)
-            .is_some_and(|record| record.completion.is_none())
-        {
-            loop {
-                match sessions
-                    .complete(
-                        &view.public_session_id,
-                        seal.captured_through,
-                        seal.completion.clone(),
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        tracing::warn!(%error,"resuming sealed exec record commit");
-                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                    }
-                }
-            }
-        }
-    } else {
-        let through = view
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .delta
-            .end_offset();
-        sessions.capture(&view.public_session_id, through);
-    }
     if backend.is_none() {
-        tracing::warn!(
-            session_id = %view.public_session_id,
-            daemon_id = %daemon_identity.0,
-            "exec endpoint removed; abandoning broker recovery without a source release receipt; daemon owner TTL remains responsible for source cleanup"
-        );
-        if sessions
-            .snapshot(&view.public_session_id)
-            .is_some_and(|record| record.completion.is_none())
-        {
-            let completion = BrokerCompletion::SourceLost(ExecSourceLost {
-                reason: ExecLossReason::EndpointRemoved,
-                error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
-                    RpcErrorCode::DaemonUnavailable,
-                    "exec endpoint was removed from broker configuration; broker recovery was abandoned without confirming source release; daemon owner TTL remains responsible for source cleanup",
-                ))),
-                known_terminal: None,
-            });
-            while let Err(error) = commit_owned_completion(&view, completion.clone()).await {
-                tracing::warn!(%error,"preserving abandoned endpoint result");
-                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-            }
-        }
+        finish_removed_endpoint(&view, &daemon_identity.0, &sessions).await;
     }
     if let Some(backend) = &backend {
         let capture = relay_loop(
@@ -1863,7 +1857,10 @@ mod tests {
                     first_attempts.fetch_add(1, Ordering::SeqCst);
                     first_start.cancel();
                     first_release.cancelled().await;
-                    Ok(None)
+                    Err(ExecInitializationFailure::retry(DomainError::new(
+                        RpcErrorCode::DaemonUnavailable,
+                        "test endpoint is reconnecting",
+                    )))
                 })
                 .await
         });
@@ -1876,7 +1873,7 @@ mod tests {
         tokio::pin!(second);
         assert!(second.as_mut().now_or_never().is_none());
         release.cancel();
-        assert!(second.await.unwrap().is_none());
+        assert_eq!(second.await.err().unwrap().wire_code(), "unavailable");
         view.commit_completion(BrokerCompletion::Captured(terminal(0)))
             .await
             .unwrap();
@@ -1890,13 +1887,63 @@ mod tests {
             sessions: sessions.clone(),
         };
         let recovered = transcripts
-            .get_or_start(&view.public_session_id, async move { Ok(Some(runtime)) })
+            .get_or_start(&view.public_session_id, async move { Ok(runtime) })
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(recovered.status(), ExecViewStatus::Exited);
         offer(&recovered, &sessions).await.accept();
+    }
+    #[tokio::test]
+    async fn restored_view_is_consistent_before_a_runtime_or_fetch_can_observe_it() {
+        for sealed in [false, true] {
+            let (_root, transcripts, view, sessions) = context().await;
+            let record = sessions.snapshot(&view.public_session_id).unwrap();
+            transcripts
+                .local_store()
+                .append(&record.session_id, 0, b"restored")
+                .await
+                .unwrap();
+            if sealed {
+                transcripts
+                    .local_store()
+                    .seal(
+                        &record.session_id,
+                        &TranscriptSeal {
+                            completion: BrokerCompletion::Captured(terminal(8)),
+                            captured_through: 8,
+                            close_cause: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                sessions
+                    .snapshot(&record.session_id)
+                    .unwrap()
+                    .captured_through,
+                0
+            );
+            let restored = transcripts
+                .open_view(
+                    &record,
+                    sessions.clone(),
+                    ViewTranscript::Local(transcripts.local_store()),
+                )
+                .await
+                .unwrap();
+            // No output runtime has run. Opening alone must reconcile before
+            // any consumer can render the restored bytes with an older cursor.
+            let offered = offer(&restored, &sessions).await;
+            assert_eq!(offered.fetch().text, "restored");
+            assert_eq!(offered.fetch().to_offset, 8);
+            assert_eq!(offered.fetch().running, !sealed);
+            offered.accept();
+            let next = offer(&restored, &sessions).await;
+            assert!(next.fetch().text.is_empty());
+            assert_eq!(next.fetch().from_offset, 8);
+        }
     }
     #[test]
     fn bounded_preview_preserves_head_tail_and_absolute_offsets() {
