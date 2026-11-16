@@ -14,10 +14,17 @@ use crate::config::{LivenessConfig, TargetConfig};
 use crate::reverse_transport::ReverseTargetConnection;
 use crate::target::CachedTargetHealthStatus;
 
-struct ConnectionLifetime(CancellationToken);
+struct ConnectionLifetime {
+    cancel: CancellationToken,
+    slot: DaemonLinkSlot,
+    _identity: super::TargetIdentityBinding,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
 impl Drop for ConnectionLifetime {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.cancel.cancel();
+        self._identity.cancel_candidate();
+        self.slot.unavailable();
     }
 }
 
@@ -31,12 +38,13 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    pub async fn new(
+    pub(crate) async fn new(
         target_name: impl Into<String>,
         config: &TargetConfig,
         reverse_connection: Option<ReverseTargetConnection>,
         broker_id: &str,
         liveness: LivenessConfig,
+        identity: super::TargetIdentityBinding,
     ) -> anyhow::Result<Self> {
         let target_name = target_name.into();
         #[cfg(not(feature = "broker-tls"))]
@@ -51,15 +59,22 @@ impl DaemonClient {
             .map(|connection| connection.mux_link())
             .unwrap_or_default();
         let cancel = CancellationToken::new();
-        if reverse {
+        let task = if reverse {
             spawn_reverse_link_supervisor(
                 slot.clone(),
                 target_name.clone(),
                 liveness,
                 cancel.clone(),
-            );
+            )
         } else {
-            match crate::daemon_link::DaemonLink::connect(&target_name, config, broker_id).await {
+            match crate::daemon_link::DaemonLink::connect_bound(
+                &target_name,
+                config,
+                broker_id,
+                &identity,
+            )
+            .await
+            {
                 Ok(link) => slot.install(Arc::new(link)),
                 Err(error) => {
                     log_connect_error(&target_name, &error, true);
@@ -73,15 +88,39 @@ impl DaemonClient {
                 broker_id.to_string(),
                 liveness,
                 cancel.clone(),
-            );
-        }
+                identity.clone(),
+            )
+        };
         Ok(Self {
-            link: slot,
+            link: slot.clone(),
             reverse,
             target_name,
             request_timeout: config.timeouts.request_timeout(),
-            _lifetime: Arc::new(ConnectionLifetime(cancel)),
+            _lifetime: Arc::new(ConnectionLifetime {
+                cancel,
+                slot: slot.clone(),
+                _identity: identity,
+                task: std::sync::Mutex::new(Some(task)),
+            }),
         })
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self._lifetime.cancel.cancel();
+        let link = self.link.close_current();
+        let task = self
+            ._lifetime
+            .task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        self._lifetime._identity.join_candidate().await;
+        if let Some(link) = link {
+            link.wait_closed().await;
+        }
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {
@@ -210,7 +249,8 @@ fn spawn_forward_reconnect(
     broker_id: String,
     liveness: LivenessConfig,
     cancel: CancellationToken,
-) {
+    identity: super::TargetIdentityBinding,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(200);
         loop {
@@ -219,8 +259,13 @@ fn spawn_forward_reconnect(
                     supervise_link(&slot, &link, &target_name, liveness).await;
                 }
                 tokio::time::sleep(jittered(backoff)).await;
-                match crate::daemon_link::DaemonLink::connect(&target_name, &config, &broker_id)
-                    .await
+                match crate::daemon_link::DaemonLink::connect_bound(
+                    &target_name,
+                    &config,
+                    &broker_id,
+                    &identity,
+                )
+                .await
                 {
                     Ok(link) => {
                         slot.install(Arc::new(link));
@@ -236,7 +281,12 @@ fn spawn_forward_reconnect(
             };
             tokio::select! { _ = cancel.cancelled() => break, _ = work => {} }
         }
-    });
+        let link = slot.close_current();
+        if let Some(link) = link {
+            link.wait_closed().await;
+        }
+        identity.join_candidate().await;
+    })
 }
 
 async fn supervise_link(
@@ -245,13 +295,25 @@ async fn supervise_link(
     target: &str,
     liveness: LivenessConfig,
 ) {
-    let mut state = link.state();
     let mut installed = slot.subscribe();
+    let mut state = link.state();
     let mut interval = tokio::time::interval(liveness.interval());
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     let mut missed = 0;
+    let mut probe = None;
     loop {
+        // Subscribe before checking identity. A replacement between an outer
+        // snapshot and this subscription must not leave us supervising the old
+        // connection until another unrelated slot change arrives.
+        if !installed
+            .borrow_and_update()
+            .link
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, link))
+        {
+            return;
+        }
         if link.is_closed() {
             slot.clear(link);
             return;
@@ -268,8 +330,12 @@ async fn supervise_link(
             changed = state.changed() => {
                 if changed.is_err() || link.is_closed() { slot.clear(link); return; }
             }
-            _ = interval.tick() => {
-                match link.ping_with_timeout(liveness.timeout()).await {
+            _ = interval.tick(), if probe.is_none() => {
+                probe = Some(Box::pin(link.ping_with_timeout(liveness.timeout())));
+            }
+            result = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
+                probe = None;
+                match result {
                     Ok(()) => { missed = 0; slot.update(link, CachedTargetHealthStatus::Healthy); }
                     Err(error) => {
                         missed += 1;
@@ -290,7 +356,7 @@ fn spawn_reverse_link_supervisor(
     target_name: String,
     liveness: LivenessConfig,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut changes = slot.subscribe();
         loop {
@@ -303,7 +369,11 @@ fn spawn_reverse_link_supervisor(
             };
             tokio::select! { _ = cancel.cancelled() => break, _ = work => {} }
         }
-    });
+        let link = slot.close_current();
+        if let Some(link) = link {
+            link.wait_closed().await;
+        }
+    })
 }
 
 fn jittered(backoff: Duration) -> Duration {
@@ -318,6 +388,61 @@ fn jittered(backoff: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supervision_of_an_already_replaced_snapshot_returns_without_another_notification() {
+        let (old, _old_handle, _old_inbound, _old_gate) =
+            crate::daemon_link::health_tests::peer_link().await;
+        let (new, _new_handle, _new_inbound, _new_gate) =
+            crate::daemon_link::health_tests::peer_link().await;
+        let slot = DaemonLinkSlot::default();
+        slot.install(old.clone());
+        slot.install(new.clone());
+        assert!(old.is_closed(), "replacement must close a retained old Arc");
+        slot.install(new.clone());
+        assert!(
+            !new.is_closed(),
+            "reinstalling the same Arc must not close it"
+        );
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            supervise_link(&slot, &old, "test", LivenessConfig::default()),
+        )
+        .await
+        .expect("a stale snapshot cannot wait for a future slot change");
+        assert!(Arc::ptr_eq(&slot.snapshot().link.unwrap(), &new));
+    }
+
+    #[tokio::test]
+    async fn rotation_does_not_wait_for_a_pending_ping_timeout() {
+        let (link, _handle, _inbound, gate) = crate::daemon_link::health_tests::peer_link().await;
+        gate.set(true);
+        let slot = DaemonLinkSlot::default();
+        slot.install(link.clone());
+        let owned_slot = slot.clone();
+        let owned_link = link.clone();
+        let task = tokio::spawn(async move {
+            supervise_link(
+                &owned_slot,
+                &owned_link,
+                "test",
+                LivenessConfig {
+                    interval_ms: 1,
+                    timeout_ms: 60_000,
+                    missed_pongs: 2,
+                },
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        link.request_rotation();
+        tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("rotation must be observed while a probe is pending")
+            .unwrap();
+        assert!(link.is_closed());
+        assert!(slot.snapshot().link.is_none());
+    }
 
     #[tokio::test]
     async fn pongs_restore_health_and_missed_pongs_disconnect() {

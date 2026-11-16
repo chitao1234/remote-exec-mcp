@@ -52,7 +52,12 @@ public:
     void close_all();
 
     // Connection callbacks.
-    std::shared_ptr<MuxBrokerOwner> on_hello(std::uint64_t id, const std::string& broker_id);
+    std::shared_ptr<MuxConnectionLease> observe(const std::string& principal);
+    std::shared_ptr<MuxConnectionLease> activate(
+        std::uint64_t id,
+        const std::string& principal,
+        const std::shared_ptr<MuxConnectionLease>& observed
+    );
     void on_closed(std::uint64_t id);
 #ifdef REMOTE_EXEC_CPP_TESTING
     void expire_owners_for_testing(std::uint64_t now_ms);
@@ -85,6 +90,7 @@ private:
     struct OwnerConnection {
         OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U), timer(0U) {}
         std::shared_ptr<MuxBrokerOwner> owner;
+        std::shared_ptr<MuxConnectionLease> lease;
         std::uint64_t connection_id;
         std::uint64_t deadline_ms;
         std::uint64_t timer;

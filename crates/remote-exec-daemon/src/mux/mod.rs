@@ -12,8 +12,8 @@ use std::time::Duration;
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck,
-    ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
+    Activate, Activated, ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister,
+    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
@@ -61,18 +61,31 @@ async fn serve_connection(
     daemon_id: Option<String>,
     request_timeout: Duration,
 ) {
-    serve_stream(
-        Box::new(connection.stream),
-        state,
-        registry,
-        shutdown,
-        daemon_id,
-        request_timeout,
-        connection.authenticated_broker_id,
-    )
-    .await;
+    let cancel = connection.shutdown.clone();
+    let serving = async {
+        serve_stream(
+            Box::new(connection.stream),
+            state,
+            registry,
+            connection.shutdown.clone(),
+            daemon_id,
+            request_timeout,
+            connection.authenticated_broker_id,
+            Some(connection.handshake_deadline),
+        )
+        .await;
+    };
+    tokio::pin!(serving);
+    tokio::select! {
+        _ = shutdown.cancelled() => { cancel.cancel(); serving.await; },
+        _ = &mut serving => {},
+    }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Transport admission carries identity, cancellation and its absolute handshake deadline"
+)]
 pub(crate) async fn serve_stream(
     io: remote_exec_mux::BoxedIo,
     state: Arc<AppState>,
@@ -81,273 +94,307 @@ pub(crate) async fn serve_stream(
     daemon_id: Option<String>,
     request_timeout: Duration,
     authenticated_broker_id: Option<String>,
+    handshake_deadline: Option<tokio::time::Instant>,
 ) -> bool {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
-    let handshake = async {
-        let mut control = inbound
-            .recv()
+    struct TransportOwner(remote_exec_mux::MuxHandle);
+    impl Drop for TransportOwner {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let transport = TransportOwner(handle.clone());
+    let result = async {
+        let deadline =
+            handshake_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10));
+        let handshake = async {
+            let mut control = inbound
+                .recv()
+                .await
+                .ok_or(remote_exec_mux::MuxError::Closed)?;
+            let guard = control.abort_guard();
+            let hello = read_hello(&mut control).await?;
+            if hello.protocol_version != PROTOCOL_VERSION
+                || hello.broker_id.is_empty()
+                || !registry.broker_expected(&hello.broker_id)
+                || !registry.broker_allowed(&hello.broker_id)
+                || authenticated_broker_id
+                    .as_ref()
+                    .is_some_and(|id| id != &hello.broker_id)
+            {
+                return Err(remote_exec_mux::MuxError::Protocol(
+                    "invalid protocol or broker identity".into(),
+                ));
+            }
+            // A candidate neither fences an incumbent nor renews its retained owner.
+            let observed = registry.current_connection(&hello.broker_id);
+            let connection_id = uuid::Uuid::new_v4().to_string();
+            let welcome = build_welcome(&state, &connection_id, daemon_id.as_deref());
+            write_welcome(&mut control, &welcome).await?;
+            let (kind, body) = read_frame(&mut control).await?;
+            if kind != MessageKind::Activate {
+                return Err(remote_exec_mux::MuxError::Protocol(
+                    "candidate requires Activate before business access".into(),
+                ));
+            }
+            let activate: Activate = serde_json::from_slice(&body)?;
+            if activate.connection_id != connection_id {
+                return Err(remote_exec_mux::MuxError::Protocol(
+                    "activation belongs to another candidate".into(),
+                ));
+            }
+            Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed))
+        };
+        let result = tokio::select! {
+            _ = shutdown.cancelled() => return false,
+            result = tokio::time::timeout_at(deadline, handshake) => result,
+        };
+        let (mut control, mut control_guard, hello, connection_id, observed) = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "mux candidate rejected");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "mux candidate timed out");
+                return false;
+            }
+        };
+        if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        let connection_cancel = CancellationToken::new();
+        let ownership = match registry
+            .install(
+                &hello.broker_id,
+                &connection_id,
+                observed.as_deref(),
+                connection_cancel.clone(),
+                &state,
+            )
             .await
-            .ok_or(remote_exec_mux::MuxError::Closed)?;
-        let hello = read_hello(&mut control).await?;
-        Ok::<_, remote_exec_mux::MuxError>((control, hello))
-    };
-    let result = tokio::select! {
-        _ = shutdown.cancelled() => return false,
-        result = tokio::time::timeout(Duration::from_secs(10), handshake) => result,
-    };
-    let (mut control, hello) = match result {
-        Ok(Ok(handshake)) => handshake,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "mux handshake failed");
+        {
+            Ok(installed) => installed,
+            Err(error) => {
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    control_guard.reject_ref(&mut control, &error),
+                )
+                .await;
+                return false;
+            }
+        };
+        // Commit is irreversible. A missing Activated response closes this new
+        // transport; it does not resurrect the already fenced incumbent.
+        let acknowledge = async {
+            remote_exec_mux::write_json(
+                &mut control,
+                MessageKind::Activated,
+                &Activated {
+                    connection_id: connection_id.clone(),
+                },
+            )
+            .await?;
+            control.shutdown().await?;
+            Ok::<_, remote_exec_mux::MuxError>(())
+        };
+        let acknowledged = tokio::select! {
+            _ = shutdown.cancelled() => false,
+            _ = connection_cancel.cancelled() => false,
+            result = tokio::time::timeout_at(deadline, acknowledge) => matches!(result, Ok(Ok(()))),
+        };
+        if !acknowledged {
+            connection_cancel.cancel();
+            handle.close();
+            registry
+                .remove(&hello.broker_id, &connection_id, &state)
+                .await;
             return false;
         }
-        Err(error) => {
-            tracing::warn!(%error, "mux handshake timed out");
-            return false;
-        }
-    };
-    if hello.protocol_version != PROTOCOL_VERSION {
-        tracing::warn!(
-            received = hello.protocol_version,
-            expected = PROTOCOL_VERSION,
-            "mux protocol version mismatch"
-        );
-        return false;
-    }
-    if hello.broker_id.is_empty() {
-        tracing::warn!("mux handshake used an empty broker id");
-        return false;
-    }
-    if !registry.broker_expected(&hello.broker_id) {
-        tracing::error!(
-            broker_id = %hello.broker_id,
-            "mux broker id does not match the configured expected broker"
-        );
-        return false;
-    }
-    if !registry.broker_allowed(&hello.broker_id) {
-        tracing::warn!(broker_id = %hello.broker_id, "mux handshake broker is not allowlisted");
-        return false;
-    }
-    if let Some(authenticated) = &authenticated_broker_id {
-        if hello.broker_id != *authenticated {
-            tracing::warn!(
-                broker_id = %hello.broker_id,
-                authenticated_broker_id = %authenticated,
-                "mux handshake broker id does not match the TLS principal"
-            );
-            return false;
-        }
-    }
+        control_guard.disarm();
+        drop(control);
+        tracing::info!(broker_id = %hello.broker_id, connection_id = %connection_id, "mux connection activated");
 
-    let connection_id = uuid::Uuid::new_v4().to_string();
-    let connection_cancel = CancellationToken::new();
-    let (previous, ownership) = registry
-        .install(
-            &hello.broker_id,
-            &connection_id,
+        let handle = Arc::new(handle);
+        let forwards = Arc::new(ForwardManager::new(
+            handle.clone(),
             connection_cancel.clone(),
-            &state,
-        )
-        .await;
-    if let Some(previous) = previous {
-        tracing::error!(
-            broker_id = %hello.broker_id,
-            "broker opened a new connection while its previous connection was active; fencing the previous connection (same-broker-id contention)"
-        );
-        previous.cancel();
-    }
-
-    let welcome = build_welcome(&state, &connection_id, daemon_id.as_deref());
-    if let Err(error) = write_welcome(&mut control, &welcome).await {
-        tracing::warn!(%error, "failed to write mux welcome");
-        registry
-            .remove(&hello.broker_id, &connection_id, &state)
-            .await;
-        return false;
-    }
-    tracing::info!(
-        broker_id = %hello.broker_id,
-        connection_id = %connection_id,
-        "mux connection established"
-    );
-
-    let handle = Arc::new(handle);
-    let forwards = Arc::new(ForwardManager::new(
-        handle.clone(),
-        connection_cancel.clone(),
-        connection_id.clone(),
-        ownership
-            .owner_token(&hello.broker_id)
-            .expect("installed broker owner"),
-        ownership.clone(),
-        registry.forwards(),
-        forward::ForwardRuntimeLimits {
-            connect_timeout: Duration::from_millis(
-                state.config().port_forward_limits.connect_timeout_ms,
-            ),
-            max_active_tcp_streams: state.config().port_forward_limits.max_active_tcp_streams,
-            max_udp_peers: state.config().port_forward_limits.max_udp_binds,
-        },
-    ));
-    if control.shutdown().await.is_err() {
-        registry
-            .remove(&hello.broker_id, &connection_id, &state)
-            .await;
-        return false;
-    }
-    drop(control);
-    let mut requests = JoinSet::new();
-    let probe_handle = handle.clone();
-    let probe_cancel = connection_cancel.clone();
-    let config = registry.liveness;
-    let liveness = async move {
-        remote_exec_mux::supervise_liveness(&probe_handle, config, &probe_cancel).await;
-    };
-    tokio::pin!(liveness);
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = &mut liveness => break,
-            _ = connection_cancel.cancelled() => break,
-            changed = connection_state.changed() => {
-                if changed.is_err() || matches!(&*connection_state.borrow(), MuxState::Closed(_)) {
-                    break;
-                }
-            }
-            completed = requests.join_next(), if !requests.is_empty() => {
-                if let Some(Err(error)) = completed { tracing::debug!(%error, "mux request task ended"); }
-            }
-            stream = inbound.recv() => match stream {
-                Some(mut stream) => {
-                    let state = state.clone();
-                    let cancel = connection_cancel.clone();
-                    let forwards = forwards.clone();
-                    let ownership = ownership.clone();
-                    let broker_id = hello.broker_id.clone();
-                    requests.spawn(async move {
-                        let frame = tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            result = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream)) => {
-                                match result {
-                                    Ok(frame) => frame,
-                                    Err(_) => { tracing::debug!("mux request preface timed out"); return; }
-                                }
-                            }
-                        };
-                        match frame {
-                            Ok((kind @ (MessageKind::ForwardRegister | MessageKind::ForwardRemove), body)) => {
-                                let worker_state = state.clone();
-                                state.spawn_background_task("forward-management-stream", async move {
-                                    serve_forward(&mut stream, kind, &body, &forwards, &cancel, request_timeout).await;
-                                    let _ = stream.shutdown().await;
-                                    drop(worker_state);
-                                    Ok(())
-                                }).await;
-                            }
-                            Ok((MessageKind::ForwardDial, body)) => {
-                                match serde_json::from_slice::<ForwardDial>(&body) {
-                                    Ok(dial) => forwards.handle_dial(stream, dial).await,
-                                    Err(error) => {
-                                        tracing::debug!(%error, "invalid ForwardDial preface");
-                                    }
-                                }
-                            }
-                            Ok((MessageKind::TranscriptOpen, body)) => {
-                                match serde_json::from_slice::<TranscriptOpen>(&body) {
-                                    Ok(open) => transcript::serve(stream, open, state, cancel, ownership, broker_id).await,
-                                    Err(error) => {
-                                        tracing::debug!(%error, "invalid TranscriptOpen preface");
-                                    }
-                                }
-                            }
-                            Ok((MessageKind::ExecOpen, body)) => {
-                                match serde_json::from_slice::<ExecOpen>(&body) {
-                                    Ok(open) => {
-                                        let worker_state = state.clone();
-                                        state.spawn_background_task("exec-output-stream", async move {
-                                            exec::serve_open(stream, open, worker_state, cancel, ownership, broker_id, request_timeout).await;
-                                            Ok(())
-                                        }).await;
-                                    }
-                                    Err(error) => { let _ = remote_exec_mux::write_error(&mut stream,
-                                        &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
-                                            format!("invalid exec open: {error}"))).await; }
-                                }
-                            }
-                            Ok((MessageKind::ExecRelease, body)) => {
-                                match serde_json::from_slice::<ExecRelease>(&body) {
-                                    Ok(release) => {
-                                        let worker_state = state.clone();
-                                        state.spawn_background_task("exec-release-stream", async move {
-                                            exec::serve_release(stream, release, worker_state, cancel, ownership, broker_id).await;
-                                            Ok(())
-                                        }).await;
-                                    }
-                                    Err(error) => { let _ = remote_exec_mux::write_error(&mut stream,
-                                        &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
-                                            format!("invalid exec release: {error}"))).await; }
-                                }
-                            }
-                            Ok((MessageKind::ExportOpen, body)) => {
-                                match serde_json::from_slice::<ExportOpen>(&body) {
-                                    Ok(open) => transfer::serve_export(stream, open, state, cancel).await,
-                                    Err(error) => {
-                                        tracing::debug!(%error, "invalid ExportOpen preface");
-                                    }
-                                }
-                            }
-                            Ok((MessageKind::ImportOpen, body)) => {
-                                match serde_json::from_slice::<ImportOpen>(&body) {
-                                    Ok(open) => transfer::serve_import(stream, open, state, cancel).await,
-                                    Err(error) => {
-                                        tracing::debug!(%error, "invalid ImportOpen preface");
-                                    }
-                                }
-                            }
-                            Ok((kind, body)) => {
-                                rpc::handle_frame(
-                                    stream,
-                                    kind,
-                                    body,
-                                    state,
-                                    cancel,
-                                    request_timeout,
-                                    ownership,
-                                    broker_id,
-                                )
-                                .await;
-                            }
-                            Err(error) => {
-                                tracing::debug!(%error, "mux request stream read failed");
-                            }
-                        }
-                    });
-                }
-                None => break,
+            connection_id.clone(),
+            ownership
+                .owner_token(&hello.broker_id)
+                .expect("installed broker owner"),
+            ownership.clone(),
+            registry.forwards(),
+            forward::ForwardRuntimeLimits {
+                connect_timeout: Duration::from_millis(
+                    state.config().port_forward_limits.connect_timeout_ms,
+                ),
+                max_active_tcp_streams: state.config().port_forward_limits.max_active_tcp_streams,
+                max_udp_peers: state.config().port_forward_limits.max_udp_binds,
             },
+        ));
+        let mut requests = JoinSet::new();
+        let probe_handle = handle.clone();
+        let probe_cancel = connection_cancel.clone();
+        let config = registry.liveness;
+        let liveness = async move {
+            remote_exec_mux::supervise_liveness(&probe_handle, config, &probe_cancel).await;
+        };
+        tokio::pin!(liveness);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = &mut liveness => break,
+                _ = connection_cancel.cancelled() => break,
+                changed = connection_state.changed() => {
+                    if changed.is_err() || matches!(&*connection_state.borrow(), MuxState::Closed(_)) {
+                        break;
+                    }
+                }
+                completed = requests.join_next(), if !requests.is_empty() => {
+                    if let Some(Err(error)) = completed { tracing::debug!(%error, "mux request task ended"); }
+                }
+                stream = inbound.recv() => match stream {
+                    Some(mut stream) => {
+                        let state = state.clone();
+                        let cancel = connection_cancel.clone();
+                        let forwards = forwards.clone();
+                        let ownership = ownership.clone();
+                        let broker_id = hello.broker_id.clone();
+                        requests.spawn(async move {
+                            let mut guard = stream.abort_guard();
+                            let frame = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return,
+                                result = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream)) => {
+                                    match result {
+                                        Ok(frame) => frame,
+                                        Err(_) => { tracing::debug!("mux request preface timed out"); return; }
+                                    }
+                                }
+                            };
+                            if cancel.is_cancelled() { return; }
+                            match frame {
+                                Ok((kind @ (MessageKind::ForwardRegister | MessageKind::ForwardRemove), body)) => {
+                                    let worker_state = state.clone();
+                                    state.spawn_background_task("forward-management-stream", async move {
+                                        serve_forward(&mut stream, guard, kind, &body, &forwards, &cancel, request_timeout).await;
+                                        drop(worker_state);
+                                        Ok(())
+                                    }).await;
+                                }
+                                Ok((MessageKind::ForwardDial, body)) => {
+                                    match serde_json::from_slice::<ForwardDial>(&body) {
+                                        Ok(dial) => { guard.disarm(); forwards.handle_dial(stream, dial).await; },
+                                        Err(error) => {
+                                            tracing::debug!(%error, "invalid ForwardDial preface");
+                                        }
+                                    }
+                                }
+                                Ok((MessageKind::TranscriptOpen, body)) => {
+                                    match serde_json::from_slice::<TranscriptOpen>(&body) {
+                                        Ok(open) => { guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
+                                        Err(error) => {
+                                            tracing::debug!(%error, "invalid TranscriptOpen preface");
+                                        }
+                                    }
+                                }
+                                Ok((MessageKind::ExecOpen, body)) => {
+                                    match serde_json::from_slice::<ExecOpen>(&body) {
+                                        Ok(open) => {
+                                            let worker_state = state.clone();
+                                            state.spawn_background_task("exec-output-stream", async move {
+                                                guard.disarm();
+                                                exec::serve_open(stream, open, worker_state, cancel, ownership, broker_id, request_timeout).await;
+                                                Ok(())
+                                            }).await;
+                                        }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                            &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                format!("invalid exec open: {error}"))).await; }
+                                    }
+                                }
+                                Ok((MessageKind::ExecRelease, body)) => {
+                                    match serde_json::from_slice::<ExecRelease>(&body) {
+                                        Ok(release) => {
+                                            let worker_state = state.clone();
+                                            state.spawn_background_task("exec-release-stream", async move {
+                                                guard.disarm();
+                                                exec::serve_release(stream, release, worker_state, cancel, ownership, broker_id).await;
+                                                Ok(())
+                                            }).await;
+                                        }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                            &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                format!("invalid exec release: {error}"))).await; }
+                                    }
+                                }
+                                Ok((MessageKind::ExportOpen, body)) => {
+                                    match serde_json::from_slice::<ExportOpen>(&body) {
+                                        Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },
+                                        Err(error) => {
+                                            tracing::debug!(%error, "invalid ExportOpen preface");
+                                        }
+                                    }
+                                }
+                                Ok((MessageKind::ImportOpen, body)) => {
+                                    match serde_json::from_slice::<ImportOpen>(&body) {
+                                        Ok(open) => { guard.disarm(); transfer::serve_import(stream, open, state, cancel).await; },
+                                        Err(error) => {
+                                            tracing::debug!(%error, "invalid ImportOpen preface");
+                                        }
+                                    }
+                                }
+                                Ok((kind, body)) => {
+                                    guard.disarm();
+                                    rpc::handle_frame(
+                                        stream,
+                                        kind,
+                                        body,
+                                        state,
+                                        cancel,
+                                        request_timeout,
+                                        ownership,
+                                        broker_id,
+                                    )
+                                    .await;
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "mux request stream read failed");
+                                }
+                            }
+                        });
+                    }
+                    None => break,
+                },
 
+            }
         }
-    }
 
-    requests.abort_all();
-    connection_cancel.cancel();
-    handle.close();
-    registry
-        .remove(&hello.broker_id, &connection_id, &state)
-        .await;
-    forwards.release_all().await;
-    drop(handle);
-    tracing::info!(
-        broker_id = %hello.broker_id,
-        connection_id = %connection_id,
-        "mux connection closed"
-    );
-    true
+        connection_cancel.cancel();
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
+        handle.close();
+        registry
+            .remove(&hello.broker_id, &connection_id, &state)
+            .await;
+        forwards.release_all().await;
+        drop(handle);
+        tracing::info!(
+            broker_id = %hello.broker_id,
+            connection_id = %connection_id,
+            "mux connection closed"
+        );
+        true
+    }.await;
+    transport.0.close();
+    transport.0.wait_closed().await;
+    result
 }
 
 async fn serve_forward(
     stream: &mut remote_exec_mux::MuxStream,
+    mut guard: remote_exec_mux::StreamAbortGuard,
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
     forwards: &Arc<ForwardManager>,
@@ -363,19 +410,16 @@ async fn serve_forward(
     };
     match result {
         Ok(Ok((kind, body))) => {
-            let _ = tokio::time::timeout_at(
-                deadline,
-                remote_exec_mux::write_frame(stream, kind, &body),
-            )
+            let _ = tokio::time::timeout_at(deadline, async {
+                remote_exec_mux::write_frame(stream, kind, &body).await?;
+                guard.finish_ref(stream).await?;
+                Ok::<_, remote_exec_mux::MuxError>(())
+            })
             .await;
         }
         Ok(Err(error)) => tracing::debug!(%error, "forward management stream ended"),
         Err(_) => {
-            let error = remote_exec_proto::error::Error::new(
-                remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
-                "forward management request timed out",
-            );
-            let _ = remote_exec_mux::write_error(stream, &error).await;
+            tracing::debug!("forward management request timed out");
         }
     }
 }
@@ -433,6 +477,8 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
     let daemon_id = daemon_id
         .map(str::to_string)
         .unwrap_or_else(|| state.config().target.clone());
+    let mut metadata = crate::target_info_response(state);
+    metadata.daemon_id = daemon_id.clone();
     Welcome {
         protocol_version: PROTOCOL_VERSION,
         daemon_id,
@@ -441,6 +487,7 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
         )),
         connection_id: connection_id.to_string(),
         capabilities: capabilities(state),
+        metadata,
     }
 }
 
@@ -566,8 +613,10 @@ mod management_tests {
         client.ping(Duration::from_secs(1)).await.unwrap();
         assert!(delayed.get_ref().get_ref().is_closed());
         forwards.remove("cancelled").await;
+        let guard = delayed.abort_guard();
         serve_forward(
             &mut delayed,
+            guard,
             kind,
             &body,
             &forwards,

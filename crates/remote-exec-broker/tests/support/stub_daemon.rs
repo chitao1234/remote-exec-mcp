@@ -108,7 +108,7 @@ pub(super) fn stub_daemon_state(
         exec_initial_ack_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         exec_terminate_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         target: target.to_string(),
-        welcome_daemon_id: Arc::new(Mutex::new("stub-daemon".to_string())),
+        welcome_daemon_id: Arc::new(Mutex::new(stub_daemon_id(target))),
         daemon_instance_id: Arc::new(Mutex::new(remote_exec_host::ids::new_instance_id())),
         daemon_session_id: Arc::new(Mutex::new(remote_exec_host::ids::new_exec_session_id())),
         target_hostname: format!("{target}-host"),
@@ -274,7 +274,7 @@ async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
 
     TargetInfoResponse {
         exec_yield_policy: remote_exec_host::config::YieldTimeConfig::default().into(),
-        daemon_id: "stub-daemon".to_string(),
+        daemon_id: stub_daemon_id(&state.target),
         target: state.target,
         daemon_instance_id,
         identity: DaemonIdentity {
@@ -292,6 +292,14 @@ async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
         },
         supports_image_read: true,
         supports_transfer_compression: state.target_supports_transfer_compression,
+    }
+}
+
+fn stub_daemon_id(target: &str) -> String {
+    if target == "builder-a" {
+        "stub-daemon".to_string()
+    } else {
+        format!("stub-daemon-{target}")
     }
 }
 
@@ -337,7 +345,26 @@ async fn serve_mux_connection(
         return Ok(());
     };
     let _hello = remote_exec_mux::read_hello(&mut control).await?;
-    remote_exec_mux::write_welcome(&mut control, &stub_welcome(&state).await).await?;
+    let welcome = stub_welcome(&state).await;
+    remote_exec_mux::write_welcome(&mut control, &welcome).await?;
+    let (kind, body) = remote_exec_mux::read_frame(&mut control).await?;
+    anyhow::ensure!(
+        kind == MessageKind::Activate,
+        "expected activation after Welcome"
+    );
+    let activate: remote_exec_proto::wire_contract::Activate = serde_json::from_slice(&body)?;
+    anyhow::ensure!(
+        activate.connection_id == welcome.connection_id,
+        "wrong candidate activation"
+    );
+    remote_exec_mux::write_json(
+        &mut control,
+        MessageKind::Activated,
+        &remote_exec_proto::wire_contract::Activated {
+            connection_id: activate.connection_id,
+        },
+    )
+    .await?;
     tokio::io::AsyncWriteExt::shutdown(&mut control).await?;
 
     loop {
@@ -389,6 +416,7 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
         )),
         connection_id: format!("stub-{}", daemon_instance_id),
         capabilities,
+        metadata: target_info(state.clone()).await,
     }
 }
 

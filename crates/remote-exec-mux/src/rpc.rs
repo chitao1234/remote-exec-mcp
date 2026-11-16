@@ -5,6 +5,7 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::Error as WireError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncWriteExt;
 
 use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
 use crate::frame::{read_frame, write_json};
@@ -98,18 +99,24 @@ pub async fn write_request<T>(
 where
     T: Serialize,
 {
+    let guard = stream.abort_guard();
     write_json(stream, operation.request_kind(), request).await?;
+    guard.disarm();
     Ok(())
 }
 
 /// Read a request and its operation.
 pub async fn read_request(stream: &mut MuxStream) -> Result<(RpcOperation, Vec<u8>), RpcError> {
+    let guard = stream.abort_guard();
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
-        return Err(RpcError::Remote(decode_wire_error(&body)?));
+        let error = decode_wire_error(&body)?;
+        guard.disarm();
+        return Err(RpcError::Remote(error));
     }
     let operation = RpcOperation::from_request_kind(kind)
         .ok_or_else(|| RpcError::Protocol(format!("unexpected request kind {}", kind.name())))?;
+    guard.disarm();
     Ok((operation, body))
 }
 
@@ -122,7 +129,10 @@ pub async fn write_response<T>(
 where
     T: Serialize,
 {
+    let guard = stream.abort_guard();
     write_json(stream, operation.response_kind(), response).await?;
+    stream.shutdown().await?;
+    guard.disarm();
     Ok(())
 }
 
@@ -131,9 +141,12 @@ pub async fn read_response(
     stream: &mut MuxStream,
     operation: RpcOperation,
 ) -> Result<Vec<u8>, RpcError> {
+    let guard = stream.abort_guard();
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
-        return Err(RpcError::Remote(decode_wire_error(&body)?));
+        let error = decode_wire_error(&body)?;
+        guard.disarm();
+        return Err(RpcError::Remote(error));
     }
     if kind != operation.response_kind() {
         return Err(RpcError::Protocol(format!(
@@ -142,6 +155,7 @@ pub async fn read_response(
             kind.name()
         )));
     }
+    guard.disarm();
     Ok(body)
 }
 
@@ -153,9 +167,16 @@ pub async fn read_response_json<T>(
 where
     T: DeserializeOwned,
 {
-    let body = read_response(stream, operation).await?;
-    serde_json::from_slice(&body)
-        .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}")))
+    let guard = stream.abort_guard();
+    let result = match read_response(stream, operation).await {
+        Ok(body) => serde_json::from_slice(&body)
+            .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
+        Err(error) => Err(error),
+    };
+    if matches!(&result, Ok(_) | Err(RpcError::Remote(_))) {
+        guard.disarm();
+    }
+    result
 }
 
 /// Write a structured error frame.

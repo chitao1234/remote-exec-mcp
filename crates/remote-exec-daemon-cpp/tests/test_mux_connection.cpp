@@ -32,6 +32,7 @@
 #include "exec/transcript_store.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/mux_connection.h"
 #include "mux/mux_forward.h"
 #include "mux/mux_service.h"
 #include "mux/yamux.h"
@@ -45,6 +46,7 @@
 #include "test_commands.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
+#include "tls/tls_connection_transport.h"
 #include "transfer/transfer_stream.h"
 
 #ifndef _WIN32
@@ -261,7 +263,565 @@ void send_json(
     const std::string& body
 );
 
+void activate_candidate(
+    Connection& client,
+    int fd,
+    std::uint32_t control,
+    const std::vector<std::uint8_t>& welcome_body
+) {
+    const auto welcome = Json::parse(bytes_string(welcome_body));
+    remote_exec::wire::Activate activate;
+    activate.connection_id = welcome.at("connection_id").get<std::string>();
+    send_json(
+        client,
+        fd,
+        control,
+        MessageKind::Activate,
+        remote_exec::wire::encode(activate).dump()
+    );
+    MessageKind kind;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Activated);
+    TEST_ASSERT(Json::parse(bytes_string(body)).at("connection_id") == welcome.at("connection_id"));
+    TEST_ASSERT(client.finish_stream(control));
+    pump(client, fd);
+}
+
 std::string read_text_file(const test_fs::path& path);
+
+class RetryDirectionStream : public Stream {
+public:
+    RetryDirectionStream(const std::shared_ptr<Stream>& inner)
+        : inner_(inner), waiting(false), read_cross(false), write_cross(false), writes(0U),
+          retries(0U) {}
+    SOCKET native_fd() const override { return inner_->native_fd(); }
+    ReadResult read(char* data, std::size_t size) override {
+        if (!read_cross) {
+            read_cross = true;
+            return ReadResult(IoStatus::WouldBlock, 0U);
+        }
+        return inner_->read(data, size);
+    }
+    WriteResult write(const char* data, std::size_t size) override {
+        ++writes;
+        if (!write_cross) {
+            write_cross = true;
+            waiting = true;
+            original.assign(data, size);
+            return WriteResult(IoStatus::WouldBlock, 0U);
+        }
+        if (waiting) {
+            TEST_ASSERT(original == std::string(data, size));
+            waiting = false;
+            ++retries;
+        }
+        return inner_->write(data, size);
+    }
+    int read_events() const override { return waiting ? 0 : read_cross ? IO_READ : IO_WRITE; }
+    int write_events() const override { return waiting ? IO_READ : IO_WRITE; }
+    void close() override { inner_->close(); }
+    std::shared_ptr<Stream> inner_;
+    bool waiting;
+    bool read_cross;
+    bool write_cross;
+    unsigned writes;
+    unsigned retries;
+    std::string original;
+};
+
+#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+void test_tls_bidirectional_backpressure() {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    int small = 4096;
+    for (const auto socket : sockets) {
+        TEST_ASSERT(socket_set_nonblocking(socket, true));
+        TEST_ASSERT(setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    }
+    DaemonConfig config;
+    config.tls_cert_pem = "tests/fixtures/tls/server.pem";
+    config.tls_key_pem = "tests/fixtures/tls/server.key";
+    config.tls_ca_pem = "tests/fixtures/tls/ca.pem";
+    config.reverse_tls_cert_pem = "tests/fixtures/tls/client.pem";
+    config.reverse_tls_key_pem = "tests/fixtures/tls/client.key";
+    config.reverse_tls_ca_pem = "tests/fixtures/tls/ca.pem";
+    const auto server =
+        make_tls_server_stream(UniqueSocket(sockets[0]), make_tls_server_context(config));
+    const auto client = make_tls_client_stream(
+        UniqueSocket(sockets[1]),
+        make_tls_client_context(config),
+        "localhost"
+    );
+    const std::string data(256U * 1024U, 't');
+    std::size_t sent[2] = {0U, 0U}, received[2] = {0U, 0U};
+    std::size_t attempt[2] = {16U * 1024U, 16U * 1024U};
+    const std::shared_ptr<Stream> sides[] = {client, server};
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    char buffer[16384];
+    while ((received[0] < data.size() || received[1] < data.size())
+           && platform::monotonic_ms() < deadline) {
+        for (unsigned side = 0U; side < 2U; ++side) {
+            const auto stream = sides[side];
+            if (sent[side] < data.size() && stream->write_events()) {
+                const auto write = stream->write(data.data() + sent[side], attempt[side]);
+                TEST_ASSERT(write.status == IoStatus::Ok || write.status == IoStatus::WouldBlock);
+                if (write.status == IoStatus::Ok) {
+                    sent[side] += write.bytes;
+                    attempt[side] = std::min<std::size_t>(16384U, data.size() - sent[side]);
+                }
+            }
+            if (stream->read_events() || stream->buffered_read()) {
+                const auto read = stream->read(buffer, sizeof(buffer));
+                TEST_ASSERT(read.status == IoStatus::Ok || read.status == IoStatus::WouldBlock);
+                received[side] += read.bytes;
+            }
+        }
+    }
+    TEST_ASSERT(received[0] == data.size() && received[1] == data.size());
+    const std::string suffix = "registration-tail";
+    std::size_t emitted = 0U;
+    std::string prefix;
+    const auto tail_deadline = platform::monotonic_ms() + 3000U;
+    while ((emitted < suffix.size() || prefix.empty())
+           && platform::monotonic_ms() < tail_deadline) {
+        if (emitted < suffix.size()) {
+            const auto written = server->write(suffix.data() + emitted, suffix.size() - emitted);
+            TEST_ASSERT(written.status == IoStatus::Ok || written.status == IoStatus::WouldBlock);
+            emitted += written.bytes;
+        }
+        server->progress_transport(IO_READ | IO_WRITE);
+        const auto read = client->read(buffer, 3U);
+        TEST_ASSERT(read.status == IoStatus::Ok || read.status == IoStatus::WouldBlock);
+        prefix.append(buffer, read.bytes);
+    }
+    TEST_ASSERT(prefix == suffix.substr(0U, 3U));
+    TEST_ASSERT(client->buffered_read());
+    const auto rest = client->read(buffer, sizeof(buffer));
+    TEST_ASSERT(rest.status == IoStatus::Ok);
+    TEST_ASSERT(prefix + std::string(buffer, rest.bytes) == suffix);
+}
+#endif
+
+class EagerWriteStream : public Stream {
+public:
+    explicit EagerWriteStream(const std::shared_ptr<Stream>& inner) : inner_(inner), calls(0U) {}
+    SOCKET native_fd() const override { return inner_->native_fd(); }
+    ReadResult read(char* data, std::size_t size) override { return inner_->read(data, size); }
+    WriteResult write(const char*, std::size_t size) override {
+        ++calls;
+        return WriteResult(IoStatus::Ok, size);
+    }
+    void close() override { inner_->close(); }
+    std::shared_ptr<Stream> inner_;
+    unsigned calls;
+};
+
+void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    EventLoop loop;
+    BlockingPool pool(1U, 16U);
+    DaemonConfig config;
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "fatal-instance";
+    metadata.capabilities = DaemonCapabilities();
+    AppSandboxState sandbox;
+    MuxRpc rpc(config, metadata, sandbox);
+    MuxSession::Options options;
+    options.config = &config;
+    options.metadata = &metadata;
+    options.mux_rpc = &rpc;
+    options.pool = &pool;
+    std::atomic<unsigned> dispatched(0U);
+    options.dispatched_for_testing = [&]() { ++dispatched; };
+    const auto connection = std::make_shared<MuxConnection>(
+        9U,
+        0U,
+        make_socket_stream(UniqueSocket(sockets[0])),
+        &loop,
+        nullptr,
+        options
+    );
+    connection->start("");
+    std::thread worker([&]() { loop.run(); });
+    Connection client(Mode::Client);
+    reset_pending_events();
+    std::uint32_t control;
+    TEST_ASSERT(client.open_stream(&control));
+    send_json(client, sockets[1], control, MessageKind::Hello, hello_body("fatal-test"));
+    MessageKind kind;
+    std::vector<std::uint8_t> welcome;
+    TEST_ASSERT(read_one(client, sockets[1], control, &kind, &welcome));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, sockets[1], control, welcome);
+    std::uint32_t request;
+    TEST_ASSERT(client.open_stream(&request));
+    const auto frame = request_frame(MessageKind::TargetInfoRequest, "null");
+    TEST_ASSERT(client.write_stream(request, frame.data(), frame.size()));
+    auto batch = client.take_output();
+    remote_exec::mux::FrameHeader fatal;
+    fatal.version = 99U;
+    const auto invalid = remote_exec::mux::encode_frame_header(fatal);
+    batch.insert(batch.end(), invalid.begin(), invalid.end());
+    // Write the request and the invalid header atomically to this socketpair;
+    // the driver parses both before considering any accumulated stream event.
+    TEST_ASSERT(
+        ::write(sockets[1], batch.data(), batch.size()) == static_cast<ssize_t>(batch.size())
+    );
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    bool closed = false;
+    while (!closed && platform::monotonic_ms() < deadline) {
+        TEST_ASSERT(wait_socket_readable(sockets[1], 3000U) > 0);
+        char ignored[4096];
+        closed = ::read(sockets[1], ignored, sizeof(ignored)) == 0;
+    }
+    TEST_ASSERT(closed);
+    TEST_ASSERT(dispatched.load() == 0U);
+    loop.stop();
+    worker.join();
+    ::close(sockets[1]);
+}
+
+void test_consumed_source_chunks_release_real_storage() {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    EventLoop loop;
+    DaemonConfig config;
+    AppMetadata metadata;
+    MuxSession::Options options;
+    options.config = &config;
+    options.metadata = &metadata;
+    const auto connection = std::make_shared<MuxConnection>(
+        3U,
+        0U,
+        make_socket_stream(UniqueSocket(sockets[0])),
+        &loop,
+        nullptr,
+        options
+    );
+    connection->start("");
+    const std::size_t length = 1024U * 1024U;
+    const std::vector<std::uint8_t> payload(length, 'r');
+    std::vector<std::uint32_t> ids;
+    std::vector<std::uint8_t> credit;
+    for (unsigned i = 0U; i < 16U; ++i) {
+        std::uint32_t id;
+        TEST_ASSERT(connection->open_stream(&id));
+        ids.push_back(id);
+        TEST_ASSERT(connection->send_stream(id, payload, false) == MuxSendResult::Accepted);
+        remote_exec::mux::FrameHeader update;
+        update.type = remote_exec::mux::FrameType::WindowUpdate;
+        update.stream_id = id;
+        update.length =
+            static_cast<std::uint32_t>(length - remote_exec::mux::YAMUX_INITIAL_WINDOW - 1U);
+        const auto frame = remote_exec::mux::encode_frame_header(update);
+        credit.insert(credit.end(), frame.begin(), frame.end());
+    }
+    remote_exec::mux::Config peer_config;
+    peer_config.initial_window = static_cast<std::uint32_t>(length);
+    Connection peer(Mode::Client, peer_config);
+    std::thread worker([&loop]() { loop.run(); });
+    write_all(sockets[1], credit);
+    auto receive = [&](std::size_t target) {
+        std::size_t bytes = 0U;
+        const auto deadline = platform::monotonic_ms() + 10000U;
+        while (bytes < target && platform::monotonic_ms() < deadline) {
+            TEST_ASSERT(wait_socket_readable(sockets[1], 3000U) > 0);
+            std::uint8_t buffer[65536];
+            const auto read = ::read(sockets[1], buffer, sizeof(buffer));
+            TEST_ASSERT(read > 0);
+            peer.on_input(buffer, static_cast<std::size_t>(read));
+            TEST_ASSERT(!peer.failed());
+            for (const auto& event : peer.take_events())
+                if (event.type == EventType::StreamData)
+                    bytes += event.data.size();
+            pump(peer, sockets[1]);
+        }
+        TEST_ASSERT(bytes == target);
+    };
+    receive(16U * (length - 1U));
+    on_loop(loop, [&]() {
+        for (const auto id : ids) {
+            // Each stream is stopped one byte before its large batch ends.
+            // Storage is one actual chunk, not a megabyte vector prefix.
+            TEST_ASSERT(connection->retained_for_testing(id) == 16384U);
+            TEST_ASSERT(connection->queued_stream_bytes(id) == 16384U);
+        }
+        TEST_ASSERT(connection->buffered_for_testing() >= 16U * 16384U);
+    });
+    credit.clear();
+    for (const auto id : ids) {
+        remote_exec::mux::FrameHeader update;
+        update.type = remote_exec::mux::FrameType::WindowUpdate;
+        update.stream_id = id;
+        update.length = 1U;
+        const auto frame = remote_exec::mux::encode_frame_header(update);
+        credit.insert(credit.end(), frame.begin(), frame.end());
+    }
+    write_all(sockets[1], credit);
+    receive(16U);
+    on_loop(loop, [&]() {
+        for (const auto id : ids)
+            TEST_ASSERT(connection->retained_for_testing(id) == 0U);
+        connection->close();
+        loop.stop();
+    });
+    worker.join();
+    ::close(sockets[1]);
+}
+
+void test_driver_retry_budget_and_fair_pump() {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    EventLoop loop;
+    DaemonConfig config;
+    AppMetadata metadata;
+    MuxSession::Options options;
+    options.config = &config;
+    options.metadata = &metadata;
+    const auto transport =
+        std::make_shared<RetryDirectionStream>(make_socket_stream(UniqueSocket(sockets[0])));
+    const auto connection =
+        std::make_shared<MuxConnection>(1U, 0U, transport, &loop, nullptr, options);
+    connection->start("");
+    std::uint32_t first, second;
+    TEST_ASSERT(connection->open_stream(&first));
+    TEST_ASSERT(connection->open_stream(&second));
+    const std::vector<std::uint8_t> payload(1024U * 1024U, 'x');
+    TEST_ASSERT(connection->send_stream(first, payload, false) == MuxSendResult::Accepted);
+    TEST_ASSERT(connection->send_stream(second, payload, false) == MuxSendResult::Accepted);
+    std::thread worker([&loop]() { loop.run(); });
+    on_loop(loop, [&]() {
+        TEST_ASSERT(transport->waiting);
+        TEST_ASSERT(
+            connection->send_stream(second, string_bytes("late"), false) == MuxSendResult::Accepted
+        );
+        TEST_ASSERT(connection->buffered_for_testing() < 32U * 1024U * 1024U);
+    });
+    Connection peer(Mode::Client);
+    TEST_ASSERT(peer.ping(909U));
+    pump(peer, sockets[1]); // READ now resumes the original WRITE, never SSL_read first.
+    Event pong;
+    TEST_ASSERT(wait_event(peer, sockets[1], EventType::PingAck, 0U, 3000U, &pong));
+    std::vector<std::uint32_t> data_order;
+    for (const auto& event : pending_events)
+        if (event.type == EventType::StreamData) {
+            data_order.push_back(event.stream_id);
+            TEST_ASSERT(event.data.size() <= 16U * 1024U);
+        }
+    TEST_ASSERT(data_order.size() >= 2U && data_order[0] == first && data_order[1] == second);
+    on_loop(loop, [&]() {
+        TEST_ASSERT(transport->retries == 1U);
+        TEST_ASSERT(transport->read_cross);
+        TEST_ASSERT(!connection->closed());
+        connection->close();
+        loop.stop();
+    });
+    worker.join();
+    ::close(sockets[1]);
+
+    // Admission reserves the whole connection pipeline, not just core output.
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    EventLoop budget_loop;
+    const auto eager =
+        std::make_shared<EagerWriteStream>(make_socket_stream(UniqueSocket(sockets[0])));
+    const auto budget_connection =
+        std::make_shared<MuxConnection>(2U, 0U, eager, &budget_loop, nullptr, options);
+    budget_connection->start("");
+    unsigned accepted = 0U;
+    bool backpressured = false;
+    for (unsigned i = 0U; i < 40U; ++i) {
+        std::uint32_t id;
+        TEST_ASSERT(budget_connection->open_stream(&id));
+        const auto result = budget_connection->send_stream(id, payload, false);
+        if (result == MuxSendResult::Accepted)
+            ++accepted;
+        else {
+            TEST_ASSERT(result == MuxSendResult::Backpressured);
+            backpressured = true;
+        }
+        TEST_ASSERT(budget_connection->buffered_for_testing() <= 32U * 1024U * 1024U);
+    }
+    TEST_ASSERT(accepted > 1U && accepted < 40U && backpressured);
+    TEST_ASSERT(!budget_connection->closed());
+    std::uint32_t ending;
+    TEST_ASSERT(budget_connection->open_stream(&ending));
+    TEST_ASSERT(budget_connection->send_stream(ending, {}, true) == MuxSendResult::Accepted);
+    TEST_ASSERT(
+        budget_connection->send_stream(ending, string_bytes("after FIN"), false)
+        == MuxSendResult::Closed
+    );
+    const auto marker = std::make_shared<std::promise<void>>();
+    auto marker_ready = marker->get_future();
+    budget_loop.post([&]() {
+        // An always-writable socket cannot consume every stream before the
+        // already-posted marker/timer gets a turn.
+        TEST_ASSERT(budget_connection->buffered_for_testing() > 30U * 1024U * 1024U);
+        TEST_ASSERT(eager->calls < 100U);
+        budget_connection->close();
+        budget_loop.stop();
+        marker->set_value();
+    });
+    std::thread budget_worker([&]() { budget_loop.run(); });
+    TEST_ASSERT(marker_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    budget_worker.join();
+    ::close(sockets[1]);
+}
+
+void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
+    const auto root = test_fs::unique_test_root("cpp-candidate-commit");
+    test_fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    config.target = "candidate-test";
+    config.daemon_id = "candidate-daemon";
+    config.max_connections = 5U;
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "candidate-instance";
+    metadata.capabilities = DaemonCapabilities();
+    AppSandboxState sandbox;
+    MuxRpc rpc(config, metadata, sandbox);
+    EventLoop loop;
+    BlockingPool pool(1U, 32U);
+    MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {}, {}, &rpc);
+    std::thread worker([&loop]() { loop.run(); });
+    auto candidate = [&](std::uint64_t id, Connection& client, std::vector<std::uint8_t>* welcome) {
+        int sockets[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+        on_loop(loop, [&]() {
+            TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(sockets[0])), ""));
+        });
+        reset_pending_events();
+        std::uint32_t control;
+        TEST_ASSERT(client.open_stream(&control));
+        send_json(client, sockets[1], control, MessageKind::Hello, hello_body("same-owner"));
+        MessageKind kind;
+        TEST_ASSERT(read_one(client, sockets[1], control, &kind, welcome));
+        TEST_ASSERT(kind == MessageKind::Welcome && control == 1U);
+        const auto value = Json::parse(bytes_string(*welcome));
+        TEST_ASSERT(value["metadata"]["daemon_id"] == "candidate-daemon");
+        TEST_ASSERT(value["metadata"]["daemon_instance_id"] == "candidate-instance");
+        return sockets[1];
+    };
+    Connection old(Mode::Client);
+    std::vector<std::uint8_t> welcome_old;
+    const auto old_fd = candidate(1U, old, &welcome_old);
+    TEST_ASSERT(!service.observe("same-owner")); // Hello installed no owner.
+    activate_candidate(old, old_fd, 1U, welcome_old);
+    const auto incumbent = service.observe("same-owner");
+    TEST_ASSERT(incumbent && incumbent->valid.load());
+    auto queue_write = [&](Connection& client, int fd, const std::string& path) {
+        std::uint32_t stream;
+        TEST_ASSERT(client.open_stream(&stream));
+        send_json(
+            client,
+            fd,
+            stream,
+            MessageKind::FileWriteRequest,
+            Json{{"path", path}, {"content", "obsolete"}, {"create_parents", false}}.dump()
+        );
+        native_ping(client, fd, 881U); // Request was admitted while its worker is held.
+        return stream;
+    };
+    {
+        PoolGate gate(pool, 1U);
+        const auto cancelled = queue_write(old, old_fd, "cancelled.txt");
+        TEST_ASSERT(old.reset_stream(cancelled));
+        pump(old, old_fd);
+        native_ping(old, old_fd, 882U);
+        gate.release();
+        const auto drained = std::make_shared<std::promise<void>>();
+        auto ready = drained->get_future();
+        TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
+        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(!test_fs::exists(root / "cancelled.txt"));
+    }
+    on_loop(loop, [&]() { config.request_timeout_ms = 50U; });
+    {
+        PoolGate gate(pool, 1U);
+        const auto timed_out = queue_write(old, old_fd, "timeout.txt");
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(old, old_fd, timed_out, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::Error);
+        TEST_ASSERT(Json::parse(bytes_string(body))["code"] == "request_timeout");
+        gate.release();
+        const auto drained = std::make_shared<std::promise<void>>();
+        auto ready = drained->get_future();
+        TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
+        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(!test_fs::exists(root / "timeout.txt"));
+    }
+    on_loop(loop, [&]() { config.request_timeout_ms = 300000U; });
+    Connection first(Mode::Client), stale(Mode::Client);
+    std::vector<std::uint8_t> first_welcome, stale_welcome;
+    const auto first_fd = candidate(2U, first, &first_welcome);
+    const auto stale_fd = candidate(3U, stale, &stale_welcome);
+    TEST_ASSERT(service.observe("same-owner") == incumbent && incumbent->valid.load());
+    native_ping(old, old_fd, 883U); // Mere candidates did not fence the valid link.
+    {
+        PoolGate gate(pool, 1U);
+        queue_write(old, old_fd, "fenced.txt");
+        reset_pending_events();
+        activate_candidate(first, first_fd, 1U, first_welcome);
+        const auto replacement = service.observe("same-owner");
+        TEST_ASSERT(replacement && replacement != incumbent && !incumbent->valid.load());
+        TEST_ASSERT(replacement->owner == incumbent->owner && !incumbent->owner->expired.load());
+        gate.release();
+        const auto drained = std::make_shared<std::promise<void>>();
+        auto ready = drained->get_future();
+        TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
+        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(!test_fs::exists(root / "fenced.txt"));
+    }
+    remote_exec::wire::Activate stale_activation;
+    stale_activation.connection_id =
+        Json::parse(bytes_string(stale_welcome))["connection_id"].get<std::string>();
+    send_json(
+        stale,
+        stale_fd,
+        1U,
+        MessageKind::Activate,
+        remote_exec::wire::encode(stale_activation).dump()
+    );
+    TEST_ASSERT(wait_socket_readable(stale_fd, 3000U) > 0);
+    char discard[4096];
+    bool closed = false;
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    while (!closed && platform::monotonic_ms() < deadline) {
+        const auto count = ::recv(stale_fd, discard, sizeof(discard), MSG_DONTWAIT);
+        if (count == 0)
+            closed = true;
+        else if (count < 0)
+            platform::sleep_ms(1U);
+    }
+    TEST_ASSERT(closed);
+    TEST_ASSERT(service.observe("same-owner")->id == 2U);
+    reset_pending_events();
+    native_ping(first, first_fd, 884U);
+    Connection rejected(Mode::Client);
+    std::vector<std::uint8_t> rejected_welcome;
+    const auto rejected_fd = candidate(4U, rejected, &rejected_welcome);
+    TEST_ASSERT(rejected.reset_stream(1U));
+    pump(rejected, rejected_fd);
+    reset_pending_events();
+    native_ping(first, first_fd, 885U);
+    TEST_ASSERT(service.observe("same-owner")->id == 2U);
+    on_loop(loop, [&]() {
+        service.close_all();
+        loop.stop();
+    });
+    worker.join();
+    for (const auto fd : {old_fd, first_fd, stale_fd, rejected_fd})
+        ::close(fd);
+    test_fs::remove_all(root);
+}
 
 void test_handshake_control_and_target_info() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-file-rpc");
@@ -356,13 +916,9 @@ void test_handshake_control_and_target_info() {
     std::uint32_t rejected = 0U;
     TEST_ASSERT(client.open_stream(&rejected));
     TEST_ASSERT(client.write_stream(control, hello.data() + 1U, hello.size() - 1U));
-    TEST_ASSERT(client.finish_stream(control));
     TEST_ASSERT(client.write_stream(rejected, target_request.data(), target_request.size()));
     TEST_ASSERT(client.finish_stream(rejected));
     std::uint32_t target_stream = 0U;
-    TEST_ASSERT(client.open_stream(&target_stream));
-    TEST_ASSERT(client.write_stream(target_stream, target_request.data(), target_request.size()));
-    TEST_ASSERT(client.finish_stream(target_stream));
     pump(client, client_fd);
 
     MessageKind welcome_kind = MessageKind::Error;
@@ -370,6 +926,7 @@ void test_handshake_control_and_target_info() {
     std::size_t consumed = 0U;
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, welcome_body);
 
     Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
     TEST_ASSERT(!welcome.is_discarded());
@@ -384,6 +941,10 @@ void test_handshake_control_and_target_info() {
     for (const auto& event : pending_events) {
         TEST_ASSERT(event.stream_id != rejected || event.type != EventType::StreamData);
     }
+    TEST_ASSERT(client.open_stream(&target_stream));
+    TEST_ASSERT(client.write_stream(target_stream, target_request.data(), target_request.size()));
+    TEST_ASSERT(client.finish_stream(target_stream));
+    pump(client, client_fd);
     native_ping(client, client_fd, 7U);
 
     MessageKind target_kind = MessageKind::Error;
@@ -915,6 +1476,7 @@ void test_transcript_sink_over_mux() {
     std::vector<std::uint8_t> welcome_body;
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, welcome_body);
     const Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
     TEST_ASSERT(!welcome.is_discarded());
     bool has_sink = false;
@@ -1093,6 +1655,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, body);
 
     std::uint32_t sink = 0U;
     TEST_ASSERT(client.open_stream(&sink));
@@ -1331,6 +1894,7 @@ void test_transfer_roundtrip_over_mux() {
     std::vector<std::uint8_t> welcome_body;
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, welcome_body);
 
     remote_exec::wire::ExportOpen export_open;
     export_open.transfer_id = "transfer-1";
@@ -1942,6 +2506,7 @@ void test_exec_rpc_over_mux() {
         )
     );
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, welcome_body);
 
     remote_exec::wire::ExecStartRequest unpublished;
     unpublished.cmd = "sleep 30";
@@ -2944,6 +3509,7 @@ int run_mux_client(
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, fd, control, body);
     remote_exec::wire::Welcome welcome;
     std::string decode_error;
     TEST_ASSERT(
@@ -2956,8 +3522,6 @@ int run_mux_client(
     TEST_ASSERT(welcome.protocol_version == remote_exec::contract::kProtocolVersion);
     TEST_ASSERT(welcome.daemon_id == expected_target);
 
-    TEST_ASSERT(client.finish_stream(control));
-    pump(client, fd);
     native_ping(client, fd, 7U);
 
     std::uint32_t target_stream = 0U;
@@ -3271,12 +3835,13 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, pair[1], control, &kind, &body));
         TEST_ASSERT(kind == MessageKind::Welcome);
+        activate_candidate(client, pair[1], control, body);
         return pair[1];
     };
     Connection blackhole(Mode::Client);
     const auto silent_fd = connect(1U, "blackhole", blackhole);
     std::shared_ptr<MuxBrokerOwner> silent_owner;
-    on_loop(loop, [&]() { silent_owner = service.on_hello(1U, "blackhole"); });
+    on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
     const auto deadline = platform::monotonic_ms() + 3000U;
@@ -3287,7 +3852,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     Connection responsive(Mode::Client);
     const auto responsive_fd = connect(2U, "responsive", responsive);
     std::shared_ptr<MuxBrokerOwner> responsive_owner;
-    on_loop(loop, [&]() { responsive_owner = service.on_hello(2U, "responsive"); });
+    on_loop(loop, [&]() { responsive_owner = service.observe("responsive")->owner; });
     // Client processing answers native Ping even with no business output.
     const auto pong_until = platform::monotonic_ms() + 1100U;
     while (platform::monotonic_ms() < pong_until) {
@@ -3308,19 +3873,29 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     config.broker_disconnect_ttl_seconds = 3600UL;
     std::vector<EventLoop*> clock_loops{&clock_loop};
     MuxService clock(config, metadata, nullptr, &pool, clock_loops, [](std::size_t) {});
-    const auto old = clock.on_hello(10U, "owner");
+    auto install = [&](std::uint64_t id) {
+        int pair[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        TEST_ASSERT(socket_set_nonblocking(pair[0], true));
+        TEST_ASSERT(clock.adopt(id, 0U, make_socket_stream(UniqueSocket(pair[0])), ""));
+        const auto committed = clock.activate(id, "owner", clock.observe("owner"));
+        TEST_ASSERT(committed);
+        ::close(pair[1]);
+        return committed->owner;
+    };
+    const auto old = install(10U);
     clock.on_closed(10U);
     const auto after = platform::monotonic_ms();
     clock.expire_owners_for_testing(after + 3599000U);
     TEST_ASSERT(!old->expired.load());
-    TEST_ASSERT(clock.on_hello(11U, "owner") == old);
+    TEST_ASSERT(install(11U) == old);
     clock.on_closed(10U); // Late closure of replaced connection has no authority.
     clock.expire_owners_for_testing(after + 3600001U);
     TEST_ASSERT(!old->expired.load());
     clock.on_closed(11U);
     clock.expire_owners_for_testing(platform::monotonic_ms() + 3600001U);
     TEST_ASSERT(old->expired.load());
-    const auto replacement = clock.on_hello(12U, "owner");
+    const auto replacement = install(12U);
     TEST_ASSERT(replacement != old && !replacement->expired.load());
     clock.on_closed(11U);
     TEST_ASSERT(!replacement->expired.load());
@@ -3545,6 +4120,7 @@ void test_forward_quota_details_over_mux() {
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, body);
 
     {
         PoolGate blocked(pool, 2U);
@@ -3673,6 +4249,7 @@ void test_transcript_quota_details_over_mux() {
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, client_fd, control, body);
 
     std::uint32_t sink = 0U;
     TEST_ASSERT(client.open_stream(&sink));
@@ -3734,6 +4311,13 @@ int main(int argc, char** argv) {
     test_forward_registry_sweep_expiry();
     test_forward_role_retirement_across_loops();
 #ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+    test_tls_bidirectional_backpressure();
+#endif
+    test_known_fatal_stops_business_dispatch_in_the_same_batch();
+    test_consumed_source_chunks_release_real_storage();
+    test_driver_retry_budget_and_fair_pump();
+    test_candidate_commit_fences_queued_rpc_without_renewing_owner();
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
     test_transcript_rotation_releases_quota_over_mux();

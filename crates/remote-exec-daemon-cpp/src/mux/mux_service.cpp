@@ -146,6 +146,8 @@ void MuxService::close_all() {
         reverse_closed_.clear();
         for (const auto& entry : current_) {
             ownership_->expire_owner(entry.second.owner);
+            if (entry.second.lease)
+                entry.second.lease->valid.store(false);
             if (entry.second.timer && !loops_.empty()) {
                 loops_[0]->cancel_timer(entry.second.timer);
             }
@@ -160,56 +162,63 @@ void MuxService::close_all() {
     }
 }
 
-std::shared_ptr<MuxBrokerOwner> MuxService::on_hello(
+std::shared_ptr<MuxConnectionLease> MuxService::observe(const std::string& principal) {
+    BasicLockGuard lock(mutex_);
+    const auto found = current_.find(principal);
+    return found == current_.end() ? std::shared_ptr<MuxConnectionLease>() : found->second.lease;
+}
+std::shared_ptr<MuxConnectionLease> MuxService::activate(
     std::uint64_t id,
-    const std::string& broker_id
+    const std::string& principal,
+    const std::shared_ptr<MuxConnectionLease>& observed
 ) {
     std::shared_ptr<MuxConnection> previous;
     std::shared_ptr<MuxBrokerOwner> expired;
-    std::shared_ptr<MuxBrokerOwner> owner;
+    std::shared_ptr<MuxConnectionLease> installed;
     {
         BasicLockGuard lock(mutex_);
-        auto found = current_.find(broker_id);
+        const auto admitted = active_.find(id);
+        if (admitted == active_.end())
+            return {};
+        auto found = current_.find(principal);
+        const auto current_lease =
+            found == current_.end() ? std::shared_ptr<MuxConnectionLease>() : found->second.lease;
+        // Hello only observed identity. A candidate never renews retention and
+        // cannot overwrite a different candidate which committed since then.
+        if (current_lease != observed)
+            return {};
         const auto now = platform::monotonic_ms();
-        if (found != current_.end() && found->second.deadline_ms != 0U
+        if (found != current_.end() && found->second.deadline_ms
             && found->second.deadline_ms <= now) {
             expired = found->second.owner;
             ownership_->expire_owner(expired);
-            if (found->second.timer && !loops_.empty()) {
+            if (found->second.timer && !loops_.empty())
                 loops_[0]->cancel_timer(found->second.timer);
-            }
             current_.erase(found);
         }
-        auto& current = current_[broker_id];
-        if (!current.owner) {
-            current.owner.reset(new MuxBrokerOwner(broker_id));
-        }
-        if (current.timer && !loops_.empty()) {
+        auto& current = current_[principal];
+        if (!current.owner)
+            current.owner = std::make_shared<MuxBrokerOwner>(principal);
+        if (current.timer && !loops_.empty())
             loops_[0]->cancel_timer(current.timer);
-        }
-        if (current.connection_id != 0U && current.connection_id != id) {
+        if (current.lease)
+            current.lease->valid.store(false);
+        if (current.connection_id && current.connection_id != id) {
             const auto old = active_.find(current.connection_id);
-            if (old != active_.end()) {
+            if (old != active_.end())
                 previous = old->second;
-            }
         }
-        owner = current.owner;
+        installed = std::make_shared<MuxConnectionLease>(id, current.owner);
+        current.lease = installed;
         current.connection_id = id;
         current.deadline_ms = 0U;
         current.timer = 0U;
     }
-    if (expired) {
+    if (expired)
         evict_owner(expired);
-    }
-    if (previous) {
-        log_message(
-            LOG_ERROR,
-            "mux",
-            "same broker opened a replacement connection; fencing the old connection"
-        );
+    if (previous)
         previous->request_close();
-    }
-    return owner;
+    return installed;
 }
 
 void MuxService::expire_owner(
@@ -296,6 +305,8 @@ void MuxService::on_closed(std::uint64_t id) {
             if (current.connection_id != id) {
                 continue;
             }
+            if (current.lease)
+                current.lease->valid.store(false);
             current.connection_id = 0U;
             current.deadline_ms = platform::monotonic_ms() + broker_disconnect_ttl_ms_;
             if (!loops_.empty()) {

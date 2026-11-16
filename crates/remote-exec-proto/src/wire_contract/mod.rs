@@ -183,6 +183,20 @@ pub struct Welcome {
     pub connection_id: String,
     /// Capability names the daemon supports.
     pub capabilities: Vec<String>,
+    /// Candidate metadata, validated before Activate grants business access.
+    pub metadata: crate::rpc::TargetInfoResponse,
+}
+
+/// Commit this candidate as the broker's active connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Activate {
+    pub connection_id: String,
+}
+
+/// The candidate has atomically replaced the previous active connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Activated {
+    pub connection_id: String,
 }
 
 /// One pushed canonical output range in source logical coordinates.

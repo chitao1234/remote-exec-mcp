@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use remote_exec_mux::{MuxStream, read_frame, write_error, write_json};
+use remote_exec_mux::{MuxStream, StreamAbortGuard, read_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -27,11 +27,19 @@ pub(crate) async fn serve(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
+    let mut guard = stream.abort_guard();
     let session_id = open.public_session_id;
-    let store = match state.transcript_store().await {
+    let initialized = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = state.transcript_store() => result,
+    };
+    let store = match initialized {
         Ok(store) => store,
         Err(error) => {
             reject(
+                &mut guard,
                 &mut stream,
                 RpcErrorCode::Internal,
                 &format!("exec transcript store is unavailable: {error}"),
@@ -40,14 +48,29 @@ pub(crate) async fn serve(
             return;
         }
     };
-    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
-        reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
+    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
         return;
     }
-    let opened = match store.open_session(&session_id).await {
+    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
+        reject(
+            &mut guard,
+            &mut stream,
+            RpcErrorCode::Unauthorized,
+            &error.message,
+        )
+        .await;
+        return;
+    }
+    let opened = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = store.open_session(&session_id) => result,
+    } {
         Ok(opened) => opened,
         Err(error) => {
             reject(
+                &mut guard,
                 &mut stream,
                 RpcErrorCode::Internal,
                 &format!("failed to open transcript: {error}"),
@@ -72,6 +95,7 @@ pub(crate) async fn serve(
 
     loop {
         let frame = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             frame = read_frame(&mut stream) => frame,
         };
@@ -83,12 +107,17 @@ pub(crate) async fn serve(
                 let header: TranscriptAppendHeader = match serde_json::from_slice(&body) {
                     Ok(header) => header,
                     Err(error) => {
-                        reject_invalid(&mut stream, &format!("invalid append header: {error}"))
-                            .await;
+                        reject_invalid(
+                            &mut guard,
+                            &mut stream,
+                            &format!("invalid append header: {error}"),
+                        )
+                        .await;
                         break;
                     }
                 };
                 let payload_frame = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     frame = read_frame(&mut stream) => frame,
                 };
@@ -96,6 +125,7 @@ pub(crate) async fn serve(
                     Ok((MessageKind::RawData, payload)) => payload,
                     Ok((other, _)) => {
                         reject_invalid(
+                            &mut guard,
                             &mut stream,
                             &format!("expected append payload, received {}", other.name()),
                         )
@@ -109,6 +139,7 @@ pub(crate) async fn serve(
                 };
                 if payload.len() as u64 != header.length {
                     reject_invalid(
+                        &mut guard,
                         &mut stream,
                         &format!(
                             "append payload length {} does not match declared {}",
@@ -123,6 +154,7 @@ pub(crate) async fn serve(
                     Ok((_, total)) => total,
                     Err(error) => {
                         reject(
+                            &mut guard,
                             &mut stream,
                             RpcErrorCode::Internal,
                             &format!("failed to read transcript offsets: {error}"),
@@ -137,6 +169,9 @@ pub(crate) async fn serve(
                     .saturating_sub(existing_total);
                 let current = ownership.transcript_bytes_for_session(&session_id);
                 let max = ownership.max_transcript_bytes_per_broker();
+                if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+                    break;
+                }
                 if current.saturating_add(delta) > max {
                     let needed = current.saturating_add(delta) - max;
                     match store.rotate_for_quota(&session_id, needed).await {
@@ -145,6 +180,7 @@ pub(crate) async fn serve(
                         }
                         Err(error) => {
                             reject(
+                                &mut guard,
                                 &mut stream,
                                 RpcErrorCode::Internal,
                                 &format!("failed to rotate transcript output: {error}"),
@@ -155,7 +191,7 @@ pub(crate) async fn serve(
                     }
                 }
                 if let Err(error) = ownership.add_transcript_bytes(&broker_id, &session_id, delta) {
-                    let _ = write_error(&mut stream, &error).await;
+                    let _ = guard.reject_ref(&mut stream, &error).await;
                     break;
                 }
                 let rotations = match store
@@ -166,6 +202,7 @@ pub(crate) async fn serve(
                     Err(error) => {
                         ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
                         reject(
+                            &mut guard,
                             &mut stream,
                             RpcErrorCode::Internal,
                             &format!("failed to append transcript output: {error}"),
@@ -188,6 +225,7 @@ pub(crate) async fn serve(
                     Ok((_, total)) => total,
                     Err(error) => {
                         reject(
+                            &mut guard,
                             &mut stream,
                             RpcErrorCode::Internal,
                             &format!("failed to read transcript offsets: {error}"),
@@ -213,7 +251,7 @@ pub(crate) async fn serve(
                 let Ok(gap) =
                     serde_json::from_slice::<remote_exec_proto::wire_contract::GapInfo>(&body)
                 else {
-                    reject_invalid(&mut stream, "invalid transcript gap").await;
+                    reject_invalid(&mut guard, &mut stream, "invalid transcript gap").await;
                     break;
                 };
                 use remote_exec_host::exec::transcript_store::TranscriptGapReason;
@@ -233,6 +271,7 @@ pub(crate) async fn serve(
                     .await
                 {
                     reject_invalid(
+                        &mut guard,
                         &mut stream,
                         &format!("failed to save transcript gap: {error}"),
                     )
@@ -257,7 +296,7 @@ pub(crate) async fn serve(
             }
             MessageKind::TranscriptRead => {
                 let Ok(read) = serde_json::from_slice::<TranscriptRead>(&body) else {
-                    reject_invalid(&mut stream, "invalid transcript read").await;
+                    reject_invalid(&mut guard, &mut stream, "invalid transcript read").await;
                     break;
                 };
                 let chunk = match store
@@ -267,6 +306,7 @@ pub(crate) async fn serve(
                     Ok(chunk) => chunk,
                     Err(error) => {
                         reject(
+                            &mut guard,
                             &mut stream,
                             RpcErrorCode::Internal,
                             &format!("failed to read transcript: {error}"),
@@ -306,42 +346,58 @@ pub(crate) async fn serve(
                 let seal: TranscriptSeal = match serde_json::from_slice(&body) {
                     Ok(seal) => seal,
                     Err(error) => {
-                        reject_invalid(&mut stream, &format!("invalid transcript seal: {error}"))
-                            .await;
+                        reject_invalid(
+                            &mut guard,
+                            &mut stream,
+                            &format!("invalid transcript seal: {error}"),
+                        )
+                        .await;
                         break;
                     }
                 };
                 match store.seal(&session_id, &seal).await {
                     Ok(()) => {
-                        let _ = write_json(
+                        if write_json(
                             &mut stream,
                             MessageKind::TranscriptSealed,
                             &TranscriptSealed {},
                         )
-                        .await;
+                        .await
+                        .is_ok()
+                        {
+                            let _ = guard.finish_ref(&mut stream).await;
+                        }
                     }
                     Err(error) => {
-                        reject_invalid(&mut stream, &format!("failed to seal transcript: {error}"))
-                            .await;
+                        reject_invalid(
+                            &mut guard,
+                            &mut stream,
+                            &format!("failed to seal transcript: {error}"),
+                        )
+                        .await;
                     }
                 }
                 break;
             }
             _ => {
-                reject_invalid(&mut stream, "unexpected transcript message").await;
+                reject_invalid(&mut guard, &mut stream, "unexpected transcript message").await;
                 break;
             }
         }
     }
-    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
 }
 
-async fn reject(stream: &mut MuxStream, code: RpcErrorCode, message: &str) {
-    let error = DomainError::new(code, message);
-    let _ = write_error(stream, &error).await;
-    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+async fn reject(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    code: RpcErrorCode,
+    message: &str,
+) {
+    let _ = guard
+        .reject_ref(stream, &DomainError::new(code, message))
+        .await;
 }
 
-async fn reject_invalid(stream: &mut MuxStream, message: &str) {
-    reject(stream, RpcErrorCode::BadRequest, message).await;
+async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {
+    reject(guard, stream, RpcErrorCode::BadRequest, message).await;
 }

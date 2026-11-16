@@ -49,7 +49,7 @@ where
 }
 
 pub(crate) async fn serve_plain_with_shutdown_on_listener<F>(
-    _daemon_config: Arc<DaemonConfig>,
+    daemon_config: Arc<DaemonConfig>,
     listener: TcpListener,
     shutdown: F,
     mux_handler: MuxAcceptHandler,
@@ -64,8 +64,18 @@ where
             Ok(Some(AcceptedConnection {
                 stream: Box::new(stream) as AcceptedStream,
                 authenticated_broker_id: None,
+                shutdown: tokio_util::sync::CancellationToken::new(),
+                handshake_deadline: tokio::time::Instant::now(),
             }))
         })
     });
-    serve_mux_connections(listener, shutdown, accept_stream, "plain", mux_handler).await
+    serve_mux_connections(
+        listener,
+        shutdown,
+        accept_stream,
+        "plain",
+        mux_handler,
+        daemon_config.max_connections,
+    )
+    .await
 }

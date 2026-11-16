@@ -54,6 +54,7 @@ pub async fn serve_mux_connection(
         daemon_id,
         request_timeout,
         None,
+        None,
     )
     .await;
 }

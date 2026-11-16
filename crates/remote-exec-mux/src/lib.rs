@@ -12,9 +12,12 @@ pub use frame::{
     FrameError, FrameRead, FrameWrite, Framed, FramedRead, FramedWrite, flush_frame, read_frame,
     read_json, write_frame, write_json,
 };
-pub use handshake::{read_hello, read_welcome, write_hello, write_welcome};
+pub use handshake::{activate, read_hello, read_welcome, write_hello, write_welcome};
 pub use liveness::{LivenessConfig, supervise_liveness};
-pub use mux::{BoxedIo, BoxedIoStream, MuxHandle, MuxState, MuxStream, start_client, start_server};
+pub use mux::{
+    BoxedIo, BoxedIoStream, MuxHandle, MuxState, MuxStream, StreamAbortGuard, StreamAbortHandle,
+    start_client, start_server,
+};
 pub use rpc::{
     RpcOperation, read_request, read_response, read_response_json, write_error, write_request,
     write_response,

@@ -10,6 +10,12 @@
 namespace remote_exec {
 namespace wire {
 
+bool decode(const Json& value, Activate* out, std::string* error);
+Json encode(const Activate& value);
+
+bool decode(const Json& value, Activated* out, std::string* error);
+Json encode(const Activated& value);
+
 bool decode(const Json& value, ProcessExit* out, std::string* error);
 Json encode(const ProcessExit& value);
 

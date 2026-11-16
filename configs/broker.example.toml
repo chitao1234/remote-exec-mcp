@@ -1,4 +1,6 @@
 # Broker: MCP frontend and named daemon targets.
+# Each target must refer to a different daemon. Two targets for one daemon are
+# unsupported, including when optional expected_daemon_id is omitted.
 # This example uses MCP over stdio and mTLS to the configured remote targets.
 # All root settings are above the tables below. Uncomment an entire optional
 # table together with its keys; TOML keys belong to the preceding table.
@@ -145,7 +147,9 @@ disable_structured_content = true
 #[reverse]
 #listen = "0.0.0.0:9555"
 #transport = "tls"
+# One admission deadline covers TLS, registration, identity and activation.
 #registration_timeout_ms = 5000
+# Counts pending admissions and live transports until their actual closure.
 #max_connections = 1024
 # Plain TCP alternative: transport = "http", allow_insecure_http = true.
 # The historical "http" value does not enable HTTP or authenticate the peer.

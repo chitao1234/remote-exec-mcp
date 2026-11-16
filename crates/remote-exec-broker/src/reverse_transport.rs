@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -7,8 +9,10 @@ use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, REVERSE_PROTOCOL_VERSION,
     ReverseConnectionProtocol, ReverseRegistration, ReverseRegistrationAck,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -21,17 +25,58 @@ type BoxIo = Box<dyn ReverseIo>;
 struct ReverseTarget {
     mux_link: crate::daemon_client::DaemonLinkSlot,
     config: crate::config::TargetConfig,
+    identity: crate::daemon_client::TargetIdentityBinding,
 }
 
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
     broker_id: String,
     cancel: CancellationToken,
+    accept_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    admission: Arc<Semaphore>,
+    max_connections: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct ReverseTransportManager {
     inner: Arc<ReverseTransportInner>,
+    _lifetime: Arc<ReverseLifetime>,
+}
+
+struct ReverseLifetime(CancellationToken);
+impl Drop for ReverseLifetime {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct AdmittedIo {
+    inner: BoxIo,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl AsyncRead for AdmittedIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for AdmittedIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 #[derive(Clone)]
@@ -55,6 +100,7 @@ impl ReverseTransportManager {
     pub(crate) async fn start(
         config: &BrokerConfig,
         broker_id: &str,
+        bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
     ) -> anyhow::Result<Option<Self>> {
         let reverse_targets = config
             .targets
@@ -77,6 +123,7 @@ impl ReverseTransportManager {
                 ReverseTarget {
                     mux_link: crate::daemon_client::DaemonLinkSlot::default(),
                     config: target.clone(),
+                    identity: bindings[name].clone(),
                 },
             );
         }
@@ -85,10 +132,59 @@ impl ReverseTransportManager {
             targets,
             broker_id: broker_id.to_string(),
             cancel,
+            accept_task: std::sync::Mutex::new(None),
+            admission: Arc::new(Semaphore::new(listener_config.max_connections)),
+            max_connections: listener_config.max_connections,
         });
-        let manager = Self { inner };
+        let manager = Self {
+            _lifetime: Arc::new(ReverseLifetime(inner.cancel.clone())),
+            inner,
+        };
         manager.spawn_acceptor(listener_config).await?;
         Ok(Some(manager))
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.inner.cancel.cancel();
+        let links: Vec<_> = self
+            .inner
+            .targets
+            .values()
+            .filter_map(|target| target.mux_link.snapshot().link)
+            .collect();
+        for target in self.inner.targets.values() {
+            target.mux_link.unavailable();
+        }
+        let task = self
+            .inner
+            .accept_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        for link in links {
+            link.wait_closed().await;
+        }
+        // Cancelled candidate futures may have requested driver shutdown while
+        // their AdmittedIo is still owned by that driver. The same admission
+        // permits are the actual transport-lifetime completion barrier.
+        let mut remaining = self.inner.max_connections;
+        let mut returned = Vec::new();
+        while remaining != 0 {
+            let batch = remaining.min(u32::MAX as usize);
+            if let Ok(permit) = self
+                .inner
+                .admission
+                .clone()
+                .acquire_many_owned(batch as u32)
+                .await
+            {
+                returned.push(permit);
+            }
+            remaining -= batch;
+        }
     }
 
     pub(crate) fn target_connection(&self, target: &str) -> Option<ReverseTargetConnection> {
@@ -111,11 +207,13 @@ impl ReverseTransportManager {
         let acceptor = build_acceptor(&config).await?;
         let inner = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
-        let limit = Arc::new(Semaphore::new(config.max_connections));
-        tokio::spawn(async move {
+        let limit = self.inner.admission.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let accepted = tokio::select! {
                     _ = cancel.cancelled() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => continue,
                     accepted = listener.accept() => accepted,
                 };
                 let (stream, peer) = match accepted {
@@ -137,16 +235,55 @@ impl ReverseTransportManager {
                 };
                 let acceptor = acceptor.clone();
                 let timeout = Duration::from_millis(config.registration_timeout_ms);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) =
-                        accept_reverse_connection(inner, acceptor, stream, timeout).await
+                let cancel = cancel.clone();
+                connections.spawn(async move {
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    let accepted = async {
+                        let stream = AdmittedIo {
+                            inner: Box::new(stream),
+                            _permit: permit,
+                        };
+                        let (io, principal) = match acceptor {
+                            ReverseAcceptor::Plain => (Box::new(stream) as BoxIo, None),
+                            #[cfg(feature = "broker-tls")]
+                            ReverseAcceptor::Tls(acceptor) => {
+                                let stream = acceptor.accept(stream).await?;
+                                let principal = reverse_tls_client_identity(&stream)?;
+                                (Box::new(stream) as BoxIo, Some(principal))
+                            }
+                        };
+                        accept_reverse_io(inner, io, principal, deadline).await
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        result = tokio::time::timeout_at(deadline, accepted) => result,
+                    };
+                    if let Err(err) = result
+                        .context("reverse connection admission timed out")
+                        .and_then(|value| value)
                     {
                         tracing::warn!(peer = %peer, error = %err, "reverse registration failed");
                     }
                 });
             }
+            if let Some(inner) = inner.upgrade() {
+                for target in inner.targets.values() {
+                    target.mux_link.unavailable();
+                }
+            }
+            while connections.join_next().await.is_some() {}
+            if let Some(inner) = inner.upgrade() {
+                for target in inner.targets.values() {
+                    target.mux_link.unavailable();
+                }
+            }
         });
+        *self
+            .inner
+            .accept_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(task);
         Ok(())
     }
 }
@@ -202,13 +339,15 @@ async fn build_tls_acceptor(_: &ReverseListenerConfig) -> anyhow::Result<Reverse
     anyhow::bail!("TLS reverse listener requires the remote-exec-broker `broker-tls` feature")
 }
 
+#[cfg(test)]
 async fn accept_reverse_connection(
     inner: Arc<ReverseTransportInner>,
     acceptor: ReverseAcceptor,
     stream: TcpStream,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    let (mut io, authenticated_principal): (BoxIo, Option<(String, String)>) = match acceptor {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (io, authenticated_principal): (BoxIo, Option<(String, String)>) = match acceptor {
         ReverseAcceptor::Plain => (Box::new(stream), None),
         #[cfg(feature = "broker-tls")]
         ReverseAcceptor::Tls(acceptor) => {
@@ -219,7 +358,20 @@ async fn accept_reverse_connection(
             (Box::new(tls), Some((target, principal)))
         }
     };
-    let registration = tokio::time::timeout(timeout, read_registration(&mut io)).await??;
+    tokio::time::timeout_at(
+        deadline,
+        accept_reverse_io(inner, io, authenticated_principal, deadline),
+    )
+    .await?
+}
+
+async fn accept_reverse_io(
+    inner: Arc<ReverseTransportInner>,
+    mut io: BoxIo,
+    authenticated_principal: Option<(String, String)>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let registration = read_registration(&mut io).await?;
     anyhow::ensure!(
         registration.protocol_version == REVERSE_PROTOCOL_VERSION,
         "unsupported reverse protocol version {}",
@@ -255,9 +407,13 @@ async fn accept_reverse_connection(
     )
     .await?;
     let io: remote_exec_mux::BoxedIo = Box::new(io);
-    let link =
-        crate::daemon_link::DaemonLink::connect_io(&registration.target, io, &inner.broker_id)
-            .await?;
+    let mut link = crate::daemon_link::DaemonLink::connect_io_until(
+        &registration.target,
+        io,
+        &inner.broker_id,
+        deadline,
+    )
+    .await?;
     if let Some(expected) = &target.config.expected_daemon_id {
         anyhow::ensure!(
             &link.welcome().daemon_id == expected,
@@ -268,14 +424,17 @@ async fn accept_reverse_connection(
     }
     link.initialize(&registration.target, &target.config)
         .await?;
+    let claim = target.identity.claim(&link.welcome().daemon_id)?;
+    link.activate().await?;
+    claim.commit();
     target.mux_link.install(Arc::new(link));
     tracing::info!(target = %registration.target, "reverse mux connection established");
     Ok(())
 }
 
 #[cfg(feature = "broker-tls")]
-fn reverse_tls_client_identity(
-    stream: &tokio_rustls::server::TlsStream<TcpStream>,
+fn reverse_tls_client_identity<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
 ) -> anyhow::Result<(String, String)> {
     use x509_parser::prelude::FromDer;
 
@@ -339,6 +498,117 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn admitted_transport_keeps_its_permit_until_the_actual_driver_exits() {
+        let limit = Arc::new(Semaphore::new(1));
+        let permit = limit.clone().try_acquire_owned().unwrap();
+        let (io, _peer) = tokio::io::duplex(1024);
+        let (handle, _inbound, _state) = remote_exec_mux::start_client(
+            Box::new(AdmittedIo {
+                inner: Box::new(io),
+                _permit: permit,
+            }),
+            yamux::Config::default(),
+        );
+        let retained = handle.clone();
+        assert!(limit.clone().try_acquire_owned().is_err());
+        handle.close();
+        handle.wait_closed().await;
+        assert_eq!(limit.available_permits(), 1);
+        assert!(
+            retained.is_closed(),
+            "retained handles do not retain a released transport permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_live_reverse_transport_exhausts_admission_and_shutdown_joins_it() {
+        use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+        use remote_exec_proto::wire_contract::{Activate, Activated, InstanceId, Welcome};
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        let config: BrokerConfig = toml::from_str(&format!(
+            "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nregistration_timeout_ms = 1000\nmax_connections = 1\n[targets.reverse-target]\nbase_url = \"reverse://\"\n"
+        )).unwrap();
+        let bindings = BTreeMap::from([(
+            "reverse-target".into(),
+            crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target"),
+        )]);
+        let manager = ReverseTransportManager::start(&config, "broker", &bindings)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let (_, registration) = registration_wire();
+        peer.write_all(&registration).await.unwrap();
+        let mut magic = [0u8; 8];
+        peer.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, REVERSE_PROTOCOL_MAGIC);
+        let size = peer.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0; size];
+        peer.read_exact(&mut payload).await.unwrap();
+        let ack: ReverseRegistrationAck = serde_json::from_slice(&payload).unwrap();
+        assert!(ack.accepted);
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(peer), yamux::Config::default());
+        let mut control = inbound.recv().await.unwrap();
+        remote_exec_mux::read_hello(&mut control).await.unwrap();
+        remote_exec_mux::write_welcome(
+            &mut control,
+            &Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_id: "daemon".into(),
+                instance_id: InstanceId([1; 16]),
+                connection_id: "permit-test".into(),
+                capabilities: Vec::new(),
+                metadata: crate::daemon_link::test_metadata(
+                    "daemon",
+                    "inst_01010101010101010101010101010101",
+                ),
+            },
+        )
+        .await
+        .unwrap();
+        let (kind, body) = remote_exec_mux::read_frame(&mut control).await.unwrap();
+        assert_eq!(kind, MessageKind::Activate);
+        let activate: Activate = serde_json::from_slice(&body).unwrap();
+        remote_exec_mux::write_json(
+            &mut control,
+            MessageKind::Activated,
+            &Activated {
+                connection_id: activate.connection_id,
+            },
+        )
+        .await
+        .unwrap();
+        control.shutdown().await.unwrap();
+        let slot = &manager.inner.targets["reverse-target"].mux_link;
+        let mut installed = slot.subscribe();
+        while installed.borrow_and_update().link.is_none() {
+            installed.changed().await.unwrap();
+        }
+        assert_eq!(manager.inner.admission.available_permits(), 0);
+        let mut rejected = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            !server.is_closed(),
+            "rejecting a second candidate must preserve the live transport"
+        );
+        tokio::time::timeout(Duration::from_secs(1), manager.shutdown())
+            .await
+            .expect("reverse shutdown must join actual transports");
+        assert_eq!(manager.inner.admission.available_permits(), 1);
+        server.wait_closed().await;
+    }
+
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         // Manual polls must observe transport readiness rather than Tokio's
         // cooperative scheduling budget, whose wakeups this helper does not run.
@@ -399,10 +669,15 @@ mod tests {
                 ReverseTarget {
                     mux_link: slot.clone(),
                     config,
+                    identity: crate::daemon_client::DaemonIdentityDirectory::default()
+                        .target("reverse-target"),
                 },
             )]),
             broker_id: "broker-test".into(),
             cancel: CancellationToken::new(),
+            accept_task: std::sync::Mutex::new(None),
+            admission: Arc::new(Semaphore::new(1)),
+            max_connections: 1,
         });
         for cut in 0..wire.len() {
             let mut peer = TcpStream::connect(listener.local_addr().unwrap())
@@ -448,10 +723,15 @@ mod tests {
                 ReverseTarget {
                     mux_link: slot.clone(),
                     config: toml::from_str("base_url = \"reverse://reverse-target\"").unwrap(),
+                    identity: crate::daemon_client::DaemonIdentityDirectory::default()
+                        .target("reverse-target"),
                 },
             )]),
             broker_id: "broker-test".into(),
             cancel: CancellationToken::new(),
+            accept_task: std::sync::Mutex::new(None),
+            admission: Arc::new(Semaphore::new(1)),
+            max_connections: 1,
         });
         assert!(
             accept_reverse_connection(inner, ReverseAcceptor::Plain, stream, Duration::ZERO)

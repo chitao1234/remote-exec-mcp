@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
-use remote_exec_mux::{MuxHandle, MuxStream, read_frame, write_frame, write_json};
+use remote_exec_mux::{FrameWrite, MuxHandle, MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -584,6 +584,9 @@ impl ForwardManager {
     pub(crate) async fn remove(self: &Arc<Self>, forward_id: &str) {
         let closing = {
             let entries = self.registry.entries.lock().await;
+            if self.shutdown.is_cancelled() {
+                return;
+            }
             let mut closing = Vec::new();
             for ((broker, id, _), entry) in entries.iter() {
                 if broker != &self.broker_id || id != forward_id {
@@ -661,6 +664,10 @@ impl ForwardManager {
     }
 
     pub(crate) async fn handle_dial(&self, stream: MuxStream, dial: ForwardDial) {
+        let guard = stream.abort_guard();
+        if self.shutdown.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+            return;
+        }
         let entry = {
             let entries = self.registry.entries.lock().await;
             entries
@@ -676,6 +683,7 @@ impl ForwardManager {
             _ => return,
         };
         let mut workers = tokio::select! {
+            biased;
             _ = self.shutdown.cancelled() => return,
             workers = resources.workers.lock() => workers,
         };
@@ -710,6 +718,7 @@ impl ForwardManager {
         let connect_timeout = self.connect_timeout;
         let max_udp_peers = self.max_udp_peers;
         workers.children.spawn(async move {
+            guard.disarm();
             let _active = active;
             let result = match protocol {
                 ForwardProtocol::Tcp => {
@@ -866,6 +875,7 @@ async fn run_tcp_listener(
                 continue;
             }
         };
+        let guard = stream.abort_guard();
         let sequence = stream_sequence.fetch_add(1, Ordering::Relaxed);
         let accept = ForwardAccept {
             forward_id: forward_id.clone(),
@@ -888,6 +898,9 @@ async fn run_tcp_listener(
                 _ = relay_cancel.cancelled() => return,
                 result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => result,
             };
+            if result.is_ok() {
+                guard.disarm();
+            }
             if let Err(error) = result {
                 let domain = system_error::read_error(&peer.to_string(), &error);
                 tracing::debug!(
@@ -909,8 +922,11 @@ async fn relay_tcp_connect(
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
+    let guard = stream.abort_guard();
     let mut socket = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Ok(()),
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return Ok(()),
         socket = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_endpoint)) => {
             match socket {
                 Ok(socket) => socket.map_err(|error| {
@@ -934,6 +950,7 @@ async fn relay_tcp_connect(
             result.map_err(|error| {
                 anyhow::Error::new(system_error::read_error(connect_endpoint, &error))
             })?;
+            guard.disarm();
             Ok(())
         }
     }
@@ -956,6 +973,7 @@ async fn run_udp_listener(
             return;
         }
     };
+    let mut guard = stream.abort_guard();
     let accept = ForwardAccept {
         forward_id: forward_id.clone(),
         stream_seq: 0,
@@ -979,6 +997,14 @@ async fn run_udp_listener(
         };
         match event {
             UdpListenEvent::Frame(frame) => {
+                if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
+                    && pending_header.is_none()
+                    && !stream.frame_pending()
+                    && !stream.get_ref().get_ref().is_closed()
+                {
+                    let _ = guard.finish_ref(&mut stream).await;
+                    return;
+                }
                 let Ok((kind, body)) = frame else {
                     break;
                 };
@@ -1102,8 +1128,11 @@ async fn relay_udp_connect(
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
+    let mut guard = stream.abort_guard();
     let destination = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Ok(()),
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return Ok(()),
         destination = tokio::time::timeout(connect_timeout, resolve_endpoint(connect_endpoint)) => {
             destination.map_err(|_| anyhow::Error::new(system_error::connect_error(
                 connect_endpoint, &std::io::Error::new(std::io::ErrorKind::TimedOut, "resolve timed out"),
@@ -1125,6 +1154,14 @@ async fn relay_udp_connect(
         sequence = sequence.saturating_add(1);
         match event {
             UdpConnectEvent::Frame(frame) => {
+                if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
+                    && pending_header.is_none()
+                    && !stream.frame_pending()
+                    && !stream.get_ref().get_ref().is_closed()
+                {
+                    guard.finish_ref(&mut stream).await?;
+                    return Ok(());
+                }
                 let Ok((kind, body)) = frame else {
                     break;
                 };
@@ -1150,6 +1187,7 @@ async fn relay_udp_connect(
                         "0.0.0.0:0"
                     };
                     let socket = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         socket = bind_udp_peer(family) => socket.map_err(|error| {
                             anyhow::Error::new(system_error::bind_error(family, &error))

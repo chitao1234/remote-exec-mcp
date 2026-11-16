@@ -50,6 +50,9 @@ allow_login_shell = true
 # daemon evicts remaining sessions/resources, including unacknowledged replay.
 #broker_disconnect_ttl_seconds = 3600
 
+# Total accepted connections, including TLS/candidate handshakes and active mux.
+#max_connections = 256
+
 # Local resource caps. Each endpoint checks its own limits and returns an error
 # when it cannot admit work. Broker caps are separate and default much higher.
 # At session capacity, the daemon can reclaim this broker's finished/LRU session;

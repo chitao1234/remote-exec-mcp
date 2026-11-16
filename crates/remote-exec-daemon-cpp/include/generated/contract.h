@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 5;
+constexpr std::uint32_t kProtocolVersion = 6;
 constexpr std::size_t kTargetIdBytes = 16;
 constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
@@ -83,6 +83,8 @@ enum class MessageKind {
     ExecReleased,
     TranscriptSealed,
     ExecActivityAck,
+    Activate,
+    Activated,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -199,6 +201,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 60;
     case MessageKind::ExecActivityAck:
         return 61;
+    case MessageKind::Activate:
+        return 62;
+    case MessageKind::Activated:
+        return 63;
     }
     return 0;
 }
@@ -317,6 +323,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TranscriptSealed";
     case MessageKind::ExecActivityAck:
         return "ExecActivityAck";
+    case MessageKind::Activate:
+        return "Activate";
+    case MessageKind::Activated:
+        return "Activated";
     }
     return "";
 }
@@ -490,6 +500,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 61:
         *out = MessageKind::ExecActivityAck;
+        return true;
+    case 62:
+        *out = MessageKind::Activate;
+        return true;
+    case 63:
+        *out = MessageKind::Activated;
         return true;
     }
     return false;

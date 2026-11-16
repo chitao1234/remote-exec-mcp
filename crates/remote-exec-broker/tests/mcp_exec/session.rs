@@ -478,7 +478,11 @@ async fn mcp_cancelled_poll_keeps_existing_session_and_its_output() {
             }),
         )
         .await;
-    assert_eq!(finished.structured_content["output"], "poll output");
+    assert_eq!(
+        finished.structured_content["output"], "poll output",
+        "{}",
+        finished.structured_content
+    );
     assert_eq!(fixture.exec_start_calls().await, 1);
 }
 

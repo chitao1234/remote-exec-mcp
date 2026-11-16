@@ -88,6 +88,8 @@ where
                     Ok(Some(AcceptedConnection {
                         stream: Box::new(stream) as AcceptedStream,
                         authenticated_broker_id,
+                        shutdown: tokio_util::sync::CancellationToken::new(),
+                        handshake_deadline: tokio::time::Instant::now(),
                     }))
                 }
                 Err(err) => {
@@ -97,7 +99,15 @@ where
             }
         })
     });
-    serve_mux_connections(listener, shutdown, accept_stream, "tls", mux_handler).await
+    serve_mux_connections(
+        listener,
+        shutdown,
+        accept_stream,
+        "tls",
+        mux_handler,
+        daemon_config.max_connections,
+    )
+    .await
 }
 
 async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerConfig> {

@@ -9,8 +9,8 @@
 // at https://opensource.org/licenses/MIT.
 
 use super::{
-    header::{self, HeaderDecodeError},
     Frame,
+    header::{self, HeaderDecodeError},
 };
 use crate::connection::Id;
 use futures::{prelude::*, ready};
@@ -87,7 +87,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = Pin::into_inner(self);
+        let mut budget = 64;
         loop {
+            if budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            budget -= 1;
             log::trace!("{}: write: {:?}", this.id, this.write_state);
             match &mut this.write_state {
                 WriteState::Init => return Poll::Ready(Ok(())),
@@ -156,7 +162,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
                 WriteState::Poisoned => {
                     return Poll::Ready(Err(io::Error::other(
                         "Sink is in poisoned state due to previous write error",
-                    )))
+                    )));
                 }
             }
         }
@@ -208,7 +214,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        let mut budget = 64;
         loop {
+            if budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            budget -= 1;
             log::trace!("{}: read: {:?}", this.id, this.read_state);
             match this.read_state {
                 ReadState::Init => {

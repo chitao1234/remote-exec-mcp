@@ -35,6 +35,15 @@ pub async fn try_connect_io(
     io: BoxedIo,
     broker_id: &str,
 ) -> Result<TestMux, remote_exec_mux::MuxError> {
+    let mut mux = try_candidate_io(io, broker_id).await?;
+    mux.activate().await?;
+    Ok(mux)
+}
+
+pub async fn try_candidate_io(
+    io: BoxedIo,
+    broker_id: &str,
+) -> Result<TestMux, remote_exec_mux::MuxError> {
     let (client, inbound, _) = start_client(io, Config::default());
     let mut control = client.open_stream().await?;
     write_hello(
@@ -47,7 +56,6 @@ pub async fn try_connect_io(
     )
     .await?;
     let welcome = read_welcome(&mut control).await?;
-    tokio::io::AsyncWriteExt::shutdown(&mut control).await?;
     Ok(TestMux {
         client,
         control,
@@ -57,6 +65,12 @@ pub async fn try_connect_io(
 }
 
 impl TestMux {
+    pub async fn activate(&mut self) -> Result<(), remote_exec_mux::MuxError> {
+        remote_exec_mux::activate(&mut self.control, &self.welcome.connection_id).await?;
+        tokio::io::AsyncWriteExt::shutdown(&mut self.control).await?;
+        Ok(())
+    }
+
     pub async fn send_control<T: Serialize>(&mut self, kind: MessageKind, value: &T) {
         if matches!(
             kind,

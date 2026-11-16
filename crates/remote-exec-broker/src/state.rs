@@ -177,6 +177,18 @@ impl BrokerState {
         self.targets.len()
     }
 
+    pub(crate) async fn shutdown_connections(&self) {
+        let clients: Vec<_> = self
+            .targets
+            .values()
+            .filter_map(|target| target.backend().remote_client().cloned())
+            .collect();
+        futures_util::future::join_all(clients.iter().map(|client| client.shutdown())).await;
+        if let Some(reverse) = &self._reverse_transport {
+            reverse.shutdown().await;
+        }
+    }
+
     pub(crate) async fn reserve_exec_mapping(
         &self,
         cancel: &tokio_util::sync::CancellationToken,

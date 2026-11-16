@@ -1,9 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -50,24 +53,56 @@ public:
     bool open_stream(std::uint32_t* stream_id);
     // Bytes queued for the stream that have not reached the peer window yet.
     std::size_t queued_stream_bytes(std::uint32_t stream_id) const;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    std::size_t buffered_for_testing() const { return buffered_bytes(); }
+    std::size_t retained_for_testing(std::uint32_t id) const {
+        const auto found = pending_.find(id);
+        std::size_t bytes = 0U;
+        if (found != pending_.end())
+            for (const auto& chunk : found->second.chunks)
+                bytes += chunk.size;
+        return bytes;
+    }
+#endif
 
     MuxConnection(const MuxConnection&) = delete;
     MuxConnection& operator=(const MuxConnection&) = delete;
 
 private:
-    struct Outbound {
-        Outbound() : data(), offset(0U), finish(false), fin_sent(false) {}
-
-        std::vector<std::uint8_t> data;
+    struct PendingChunk {
+        PendingChunk(const std::uint8_t* source, std::size_t length)
+            : data(new std::uint8_t[length]), size(length), offset(0U) {
+            std::copy(source, source + length, data.get());
+        }
+        std::unique_ptr<std::uint8_t[]> data;
+        std::size_t size;
         std::size_t offset;
+    };
+    struct Outbound {
+        Outbound() : chunks(), retained(0U), headers(0U), finish(false) {}
+        std::deque<PendingChunk> chunks;
+        std::size_t retained;
+        std::size_t headers;
         bool finish;
-        bool fin_sent;
     };
 
+    struct NetworkChunk {
+        explicit NetworkChunk(std::vector<std::uint8_t> value)
+            : data(std::move(value)), offset(0U), attempt(0U), wait(0) {}
+        std::vector<std::uint8_t> data;
+        std::size_t offset;
+        std::size_t attempt;
+        int wait;
+    };
     void on_events(int bits);
-    void on_readable();
-    void flush();
-    bool drain_network();
+    void request_pump(bool rescan = true);
+    void wake_senders();
+    void pump();
+    bool read_once();
+    bool write_once();
+    bool encode_round();
+    std::size_t buffered_bytes() const;
+    void discard_pending(std::uint32_t stream_id);
     void append_core_output();
     void dispatch_events();
     void update_interest();
@@ -84,8 +119,20 @@ private:
     remote_exec::mux::Connection core_;
     MuxSession::Options session_options_;
     std::shared_ptr<MuxSession> session_;
-    std::vector<std::uint8_t> output_;
-    std::size_t output_offset_;
+    std::shared_ptr<MuxConnectionLease> observed_;
+    std::shared_ptr<MuxConnectionLease> lease_;
+    std::deque<NetworkChunk> output_;
+    std::size_t network_bytes_;
+    std::size_t application_bytes_;
+    std::uint32_t next_outbound_;
+    std::set<std::uint32_t> blocked_senders_;
+    std::set<std::uint32_t> writable_notifications_;
+    std::size_t scans_left_ = 0U;
+    std::size_t sender_scans_left_ = 0U;
+    std::uint32_t next_sender_ = 0U;
+    bool pump_posted_;
+    int ready_events_;
+    char read_buffer_[16U * 1024U];
     std::map<std::uint32_t, Outbound> pending_;
     bool started_;
     bool closed_;

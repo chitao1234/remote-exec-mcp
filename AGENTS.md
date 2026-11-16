@@ -187,6 +187,10 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   validation and routing are part of the MCP interface contract.
 - Maintain per-target isolation. A session, file operation, or forward created
   for one target must not be usable as another target.
+- A broker's targets must refer to distinct daemon identities. Aliases pointing
+  two targets at the same daemon are unsupported. Check verified identity before
+  activating a candidate; ordinary reconnects retain the target's identity
+  binding, and identity conflicts remain recoverable through normal retry.
 - Keep `remote_list_targets` broker-local and cache-based. It must not probe daemons at
   read time. It should report current cached daemon metadata truthfully,
   including exec, patch, PTY, file-tool, image, and port-forward capability

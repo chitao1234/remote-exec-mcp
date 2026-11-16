@@ -21,12 +21,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::tagged_stream::TaggedStream;
 use crate::{
-    error::ConnectionError,
-    frame::header::{self, Data, GoAway, Header, Ping, StreamId, Tag, WindowUpdate, CONNECTION_ID},
-    frame::{self, Frame},
     Config, DEFAULT_CREDIT,
+    error::ConnectionError,
+    frame::header::{self, CONNECTION_ID, Data, GoAway, Header, Ping, StreamId, Tag, WindowUpdate},
+    frame::{self, Frame},
 };
-use crate::{Result, MAX_ACK_BACKLOG};
+use crate::{MAX_ACK_BACKLOG, Result};
 use cleanup::Cleanup;
 use closing::Closing;
 use futures::stream::SelectAll;
@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use std::task::{Context, Waker};
 use std::{fmt, sync::Arc, task::Poll};
 
-pub use stream::{Packet, State, Stream};
+pub use stream::{AbortHandle, Packet, State, Stream};
 
 /// Next connection identifier, used for debug logging.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -324,7 +324,7 @@ struct Active<T> {
     stream_receivers: SelectAll<TaggedStream<StreamId, mpsc::Receiver<StreamCommand>>>,
     no_streams_waker: Option<Waker>,
 
-    pending_read_frame: Option<Frame<()>>,
+    pending_control_frames: VecDeque<Frame<()>>,
     pending_write_frame: Option<Frame<()>>,
     new_outbound_stream_waker: Option<Waker>,
 
@@ -404,7 +404,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 Mode::Client => 1,
                 Mode::Server => 2,
             },
-            pending_read_frame: None,
+            pending_control_frames: VecDeque::new(),
             pending_write_frame: None,
             new_outbound_stream_waker: None,
             rtt: rtt::Rtt::new(),
@@ -418,7 +418,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
     /// Gracefully close the connection to the remote.
     fn close(self) -> Closing<T> {
         let pending_frames = self
-            .pending_read_frame
+            .pending_control_frames
             .into_iter()
             .chain(self.pending_write_frame)
             .collect::<VecDeque<Frame<()>>>();
@@ -435,98 +435,95 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Stream>> {
-        loop {
-            if self.socket.poll_ready_unpin(cx).is_ready() {
-                // Note `next_ping` does not register a waker and thus if not called regularly (idle
-                // connection) no ping is sent. This is deliberate as an idle connection does not
-                // need RTT measurements to increase its stream receive window.
-                if let Some(frame) = self.pending_probe.take().or_else(|| self.rtt.next_ping()) {
-                    self.socket.start_send_unpin(frame.into())?;
-                    continue;
-                }
-
-                // Privilege pending `Pong` and `GoAway` `Frame`s
-                // over `Frame`s from the receivers.
-                if let Some(frame) = self
-                    .pending_read_frame
+        const POLL_BUDGET: usize = 64;
+        const CONTROL_CAPACITY: usize = 32;
+        let mut byte_budget = crate::MIB;
+        for _ in 0..POLL_BUDGET {
+            if byte_budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let mut progressed = false;
+            if let Poll::Ready(ready) = self.socket.poll_ready_unpin(cx) {
+                ready?;
+                let frame = self
+                    .pending_probe
                     .take()
+                    .map(Into::into)
+                    .or_else(|| self.pending_control_frames.pop_front())
                     .or_else(|| self.pending_write_frame.take())
-                {
+                    .or_else(|| self.rtt.next_ping().map(Into::into));
+                if let Some(frame) = frame {
+                    byte_budget = byte_budget.saturating_sub(frame.wire_len());
                     self.socket.start_send_unpin(frame)?;
-                    continue;
+                    progressed = true;
                 }
             }
-
-            match self.socket.poll_flush_unpin(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => {}
-            }
+            let _ = self.socket.poll_flush_unpin(cx)?;
 
             if self.pending_write_frame.is_none() {
                 match self.stream_receivers.poll_next_unpin(cx) {
                     Poll::Ready(Some((_, Some(StreamCommand::SendFrame(frame))))) => {
-                        log::trace!(
-                            "{}/{}: sending: {}",
-                            self.id,
-                            frame.header().stream_id(),
-                            frame.header()
-                        );
-                        self.pending_write_frame.replace(frame.into());
-                        continue;
+                        self.pending_write_frame = Some(frame.into());
+                        progressed = true;
                     }
                     Poll::Ready(Some((id, Some(StreamCommand::CloseStream { ack })))) => {
-                        log::trace!("{}/{}: sending close", self.id, id);
-                        self.pending_write_frame
-                            .replace(Frame::close_stream(id, ack).into());
-                        continue;
+                        self.pending_write_frame = Some(Frame::close_stream(id, ack).into());
+                        progressed = true;
                     }
                     Poll::Ready(Some((id, None))) => {
-                        if let Some(frame) = self.on_drop_stream(id) {
-                            log::trace!("{}/{}: sending: {}", self.id, id, frame.header());
-                            self.pending_write_frame.replace(frame);
-                        };
-                        continue;
+                        self.pending_write_frame = self.on_drop_stream(id);
+                        progressed = true;
                     }
-                    Poll::Ready(None) => {
-                        self.no_streams_waker = Some(cx.waker().clone());
-                    }
+                    Poll::Ready(None) => self.no_streams_waker = Some(cx.waker().clone()),
                     Poll::Pending => {}
                 }
             }
 
-            if self.pending_read_frame.is_none() {
-                match self.socket.poll_next_unpin(cx) {
-                    Poll::Ready(Some(frame)) => {
-                        match self.on_frame(frame?)? {
-                            Action::None => {}
-                            Action::New(stream) => {
-                                log::trace!("{}: new inbound {} of {}", self.id, stream, self);
-                                return Poll::Ready(Ok(stream));
+            // A pending Pong/RST must not stop receiving data/window credit
+            // while the socket write side is backpressured. Control memory is
+            // bounded; a peer exhausting it is explicitly disconnected.
+            match self.socket.poll_next_unpin(cx) {
+                Poll::Ready(Some(frame)) => {
+                    let frame = frame?;
+                    byte_budget = byte_budget.saturating_sub(frame.wire_len());
+                    let action = self.on_frame(frame)?;
+                    match action {
+                        Action::None => {}
+                        Action::New(stream) => return Poll::Ready(Ok(stream)),
+                        Action::Ping(frame) => {
+                            if self.pending_control_frames.len() == CONTROL_CAPACITY {
+                                return Poll::Ready(Err(ConnectionError::Protocol));
                             }
-                            Action::Ping(f) => {
-                                log::trace!("{}/{}: pong", self.id, f.header().stream_id());
-                                self.pending_read_frame.replace(f.into());
-                            }
-                            Action::Reject(f) => {
-                                self.pending_read_frame.replace(f);
-                            }
-                            Action::Terminate(f) => {
-                                log::trace!("{}: sending term", self.id);
-                                self.pending_read_frame.replace(f.into());
-                            }
+                            self.pending_control_frames.push_back(frame.into());
                         }
-                        continue;
+                        Action::Reject(frame) => {
+                            if self.pending_control_frames.len() == CONTROL_CAPACITY {
+                                return Poll::Ready(Err(ConnectionError::Protocol));
+                            }
+                            self.pending_control_frames.push_back(frame);
+                        }
+                        Action::Terminate(frame) => {
+                            // Best effort only: never replace a partly written
+                            // frame or wait indefinitely for an unread GOAWAY.
+                            if let Poll::Ready(Ok(())) = self.socket.poll_ready_unpin(cx) {
+                                self.socket.start_send_unpin(frame.into())?;
+                                let _ = self.socket.poll_flush_unpin(cx);
+                            }
+                            return Poll::Ready(Err(ConnectionError::Protocol));
+                        }
                     }
-                    Poll::Ready(None) => {
-                        return Poll::Ready(Err(ConnectionError::Closed));
-                    }
-                    Poll::Pending => {}
+                    progressed = true;
                 }
+                Poll::Ready(None) => return Poll::Ready(Err(ConnectionError::Closed)),
+                Poll::Pending => {}
             }
-
-            // If we make it this far, at least one of the above must have registered a waker.
-            return Poll::Pending;
+            if !progressed {
+                return Poll::Pending;
+            }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn poll_new_outbound(&mut self, cx: &mut Context<'_>) -> Poll<Result<Stream>> {
@@ -536,7 +533,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         }
 
         if self.ack_backlog() >= MAX_ACK_BACKLOG {
-            log::debug!("{MAX_ACK_BACKLOG} streams waiting for ACK, registering task for wake-up until remote acknowledges at least one stream");
+            log::debug!(
+                "{MAX_ACK_BACKLOG} streams waiting for ACK, registering task for wake-up until remote acknowledges at least one stream"
+            );
             self.new_outbound_stream_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
@@ -558,37 +557,35 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         log::trace!("{}: removing dropped stream {}", self.id, stream_id);
         let frame = {
             let mut shared = s.lock();
-            let frame = match shared.update_state(self.id, stream_id, State::Closed) {
-                // The stream was dropped without calling `poll_close`.
-                // We reset the stream to inform the remote of the closure.
-                State::Open { .. } => {
-                    let mut header = Header::data(stream_id, 0);
-                    header.rst();
-                    Some(Frame::new(header))
+            let previous = shared.update_state(self.id, stream_id, State::Closed);
+            let frame = if shared.reset_requested {
+                let mut header = Header::data(stream_id, 0);
+                header.rst();
+                Some(Frame::new(header))
+            } else {
+                match previous {
+                    // The stream was dropped without calling `poll_close`.
+                    // We reset the stream to inform the remote of the closure.
+                    State::Open { .. } => {
+                        let mut header = Header::data(stream_id, 0);
+                        header.rst();
+                        Some(Frame::new(header))
+                    }
+                    // The stream was dropped without calling `poll_close`.
+                    // We have already received a FIN from remote and send one
+                    // back which closes the stream for good.
+                    State::RecvClosed => {
+                        let mut header = Header::data(stream_id, 0);
+                        header.fin();
+                        Some(Frame::new(header))
+                    }
+                    // A normal FIN stays graceful. Complete abandonment must
+                    // use the explicit abort intent handled above.
+                    State::SendClosed => None,
+                    // The stream was properly closed. We already have sent our FIN frame. The
+                    // remote end has already done so in the past.
+                    State::Closed => None,
                 }
-                // The stream was dropped without calling `poll_close`.
-                // We have already received a FIN from remote and send one
-                // back which closes the stream for good.
-                State::RecvClosed => {
-                    let mut header = Header::data(stream_id, 0);
-                    header.fin();
-                    Some(Frame::new(header))
-                }
-                // The stream was properly closed. We already sent our FIN frame.
-                // The remote may be out of credit though and blocked on
-                // writing more data. We may need to reset the stream.
-                State::SendClosed => {
-                    // The remote has either still credit or will be given more
-                    // due to an enqueued window update or we already have
-                    // inbound frames in the socket buffer which will be
-                    // processed later. In any case we will reply with an RST in
-                    // `Connection::on_data` because the stream will no longer
-                    // be known.
-                    None
-                }
-                // The stream was properly closed. We already have sent our FIN frame. The
-                // remote end has already done so in the past.
-                State::Closed => None,
             };
             if let Some(w) = shared.reader.take() {
                 w.wake()

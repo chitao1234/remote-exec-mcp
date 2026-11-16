@@ -29,6 +29,7 @@ const RECONNECT_RETRY: Duration = Duration::from_millis(500);
 /// A UDP pair is usable only once both actual data streams exist. It is moved
 /// directly from preparation into the relay, never recreated after Ready.
 struct PreparedUdp {
+    accepted_abort: remote_exec_mux::StreamAbortGuard,
     accepted: remote_exec_mux::MuxStream,
     dialed: crate::daemon_link::TrackedMuxStream,
 }
@@ -335,6 +336,7 @@ async fn prepare_pair(
         Ok(Some(PreparedUdp {
             accepted: accepted.stream,
             dialed,
+            accepted_abort: accepted.abort,
         }))
     };
     tokio::select! {
@@ -551,6 +553,7 @@ async fn run_relay(
                     forward_id: forward_id.clone(),
                 };
                 bridges.spawn(async move {
+                    let accepted_abort = inbound.abort;
                     // Constructed before spawn so cancelling an unpolled task
                     // also returns the stream reservation.
                     let _active = active;
@@ -583,8 +586,9 @@ async fn run_relay(
                     tokio::select! {
                         _ = relay_cancel.cancelled() => {}
                         result = tokio::io::copy_bidirectional(&mut stream, &mut dialed) => {
-                            if let Err(error) = result {
-                                tracing::debug!(%error, "mux TCP forward ended");
+                            match result {
+                                Ok(_) => { accepted_abort.disarm(); dialed.complete(); }
+                                Err(error) => tracing::debug!(%error, "mux TCP forward ended"),
                             }
                         }
                     }
@@ -604,10 +608,12 @@ async fn run_relay(
             let Some(PreparedUdp {
                 mut accepted,
                 mut dialed,
+                accepted_abort,
             }) = udp
             else {
                 return RelayEnd::LinkLost;
             };
+            let dial_abort = dialed.take_abort_guard();
             let copying = tokio::io::copy_bidirectional(&mut accepted, &mut dialed);
             tokio::pin!(copying);
             loop {
@@ -620,7 +626,10 @@ async fn run_relay(
                         if changed.is_err() || connect_link.is_closed() { return RelayEnd::LinkLost; }
                     }
                     result = &mut copying => {
-                        if let Err(error) = result { tracing::debug!(%error, "mux UDP forward ended"); }
+                        match result {
+                            Ok(_) => { accepted_abort.disarm(); dial_abort.disarm(); }
+                            Err(error) => tracing::debug!(%error, "mux UDP forward ended"),
+                        }
                         return RelayEnd::LinkLost;
                     }
                 }

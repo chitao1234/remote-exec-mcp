@@ -551,6 +551,23 @@ void test_protocol_errors() {
     TEST_ASSERT(duplicate.last_error() == "duplicate stream");
 }
 
+void test_data_after_fin_is_rejected_and_other_half_remains_writable() {
+    Connection client(Mode::Client);
+    Connection server(Mode::Server);
+    std::uint32_t id;
+    establish_stream(client, server, &id);
+    TEST_ASSERT(client.finish_stream(id));
+    pump(client, server);
+    server.take_events();
+    TEST_ASSERT(!client.write_open(id));
+    TEST_ASSERT(server.write_open(id));
+    auto illegal = make_header(0U, 0U, 0U, id, 1U);
+    illegal.push_back('x');
+    feed(server, illegal);
+    TEST_ASSERT(server.failed());
+    TEST_ASSERT(server.last_error() == "data received after stream FIN");
+}
+
 void test_go_away() {
     Connection server(Mode::Server);
     feed(server, make_header(0U, 3U, 0U, 0U, 0U));
@@ -698,6 +715,7 @@ int main() {
     test_max_streams();
     test_protocol_errors();
     test_go_away();
+    test_data_after_fin_is_rejected_and_other_half_remains_writable();
     test_envelope_round_trip();
     test_envelope_rejects();
     test_envelope_every_byte_boundary();

@@ -49,6 +49,7 @@ where
         mux_handler,
     )
     .await;
+    state.cancel_shutdown();
     state.join_background_tasks().await;
     result
 }

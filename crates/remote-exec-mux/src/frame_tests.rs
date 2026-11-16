@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use futures_util::task::noop_waker_ref;
 use remote_exec_proto::envelope::{EnvelopeError, decode_frame, encode_frame};
 use remote_exec_proto::generated::contract::{MessageKind, limits};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -109,14 +108,9 @@ impl AsyncWrite for ControlledIo {
     }
 }
 
-fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let mut cx = Context::from_waker(noop_waker_ref());
-    future.poll(&mut cx)
-}
-
 fn ready<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
-    match poll_once(future.as_mut()) {
+    match poll_until_stalled(future.as_mut()) {
         Poll::Ready(result) => result,
         Poll::Pending => panic!("controlled operation unexpectedly blocked"),
     }
@@ -124,7 +118,30 @@ fn ready<F: Future>(future: F) -> F::Output {
 
 fn cancel_pending<F: Future>(future: F) {
     let mut future = std::pin::pin!(future);
-    assert!(poll_once(future.as_mut()).is_pending());
+    assert!(poll_until_stalled(future.as_mut()).is_pending());
+}
+
+fn poll_until_stalled<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Flag(AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(flag.clone());
+    let mut context = Context::from_waker(&waker);
+    loop {
+        flag.0.store(false, Ordering::SeqCst);
+        let result = future.as_mut().poll(&mut context);
+        if result.is_ready() || !flag.0.load(Ordering::SeqCst) {
+            return result;
+        }
+    }
 }
 
 fn frames() -> Vec<(MessageKind, Vec<u8>)> {

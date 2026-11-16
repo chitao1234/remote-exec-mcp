@@ -1,7 +1,43 @@
 {
-  "protocol_version": 5,
+  "protocol_version": 6,
   "daemon_id": "daemon-a",
   "instance_id": "00112233445566778899aabbccddeeff",
   "connection_id": "conn-a",
-  "capabilities": ["exec", "pty"]
+  "capabilities": [
+    "exec",
+    "pty"
+  ],
+  "metadata": {
+    "exec_yield_policy": {
+      "exec_command": {
+        "default_ms": 10,
+        "min_ms": 1,
+        "max_ms": 1000
+      },
+      "write_stdin_poll": {
+        "default_ms": 10,
+        "min_ms": 1,
+        "max_ms": 1000
+      },
+      "write_stdin_input": {
+        "default_ms": 10,
+        "min_ms": 1,
+        "max_ms": 1000
+      }
+    },
+    "target": "daemon-a",
+    "daemon_id": "daemon-a",
+    "daemon_instance_id": "00112233445566778899aabbccddeeff",
+    "daemon_version": "test",
+    "hostname": "test",
+    "platform": "linux",
+    "arch": "x86_64",
+    "supports_exec": true,
+    "supports_apply_patch": true,
+    "supports_pty": true,
+    "supports_port_forward": true,
+    "supports_file_tools": false,
+    "supports_image_read": true,
+    "supports_transfer_compression": false
+  }
 }

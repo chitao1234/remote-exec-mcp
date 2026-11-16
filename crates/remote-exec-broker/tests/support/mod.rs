@@ -187,10 +187,12 @@ pub async fn wait_until_ready_mux(
                     .await?;
                     remote_exec_mux::read_welcome(&mut control).await
                 };
-                if tokio::time::timeout(Duration::from_millis(500), hello)
+                let accepted = tokio::time::timeout(Duration::from_millis(500), hello)
                     .await
-                    .is_ok_and(|result| result.is_ok())
-                {
+                    .is_ok_and(|result| result.is_ok());
+                handle.close();
+                handle.wait_closed().await;
+                if accepted {
                     return;
                 }
             }

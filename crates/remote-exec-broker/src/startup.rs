@@ -34,8 +34,9 @@ pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
         configured_targets = state.configured_target_count(),
         "broker ready"
     );
-    let serve_result = crate::mcp_server::serve(state, &mcp).await;
+    let serve_result = crate::mcp_server::serve(state.clone(), &mcp).await;
     let maintenance_result = maintenance.shutdown().await;
+    state.shutdown_connections().await;
 
     if let Err(err) = &maintenance_result {
         if serve_result.is_err() {
@@ -56,7 +57,14 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     let state_lock = std::sync::Arc::new(remote_exec_host::state_lock::StateLock::acquire(
         &config.state_dir(),
     )?);
-    let reverse_transport = ReverseTransportManager::start(&config, &identity.broker_id).await?;
+    let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+    let bindings: BTreeMap<_, _> = config
+        .targets
+        .keys()
+        .map(|name| (name.clone(), directory.target(name)))
+        .collect();
+    let reverse_transport =
+        ReverseTransportManager::start(&config, &identity.broker_id, &bindings).await?;
     let mut targets = BTreeMap::new();
 
     insert_remote_targets(
@@ -64,6 +72,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         reverse_transport.as_ref(),
         &identity.broker_id,
         config.liveness,
+        &bindings,
         &mut targets,
     )
     .await?;
@@ -190,6 +199,7 @@ async fn insert_remote_targets(
     reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
     liveness: config::LivenessConfig,
+    bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
     let probes = target_configs
@@ -203,6 +213,7 @@ async fn insert_remote_targets(
                     reverse_transport,
                     broker_id,
                     liveness,
+                    bindings[name].clone(),
                 )
                 .await,
             )
@@ -221,6 +232,7 @@ async fn build_remote_target_handle(
     reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
     liveness: config::LivenessConfig,
+    identity: crate::daemon_client::TargetIdentityBinding,
 ) -> anyhow::Result<TargetHandle> {
     let client = DaemonClient::new(
         name.to_string(),
@@ -228,6 +240,7 @@ async fn build_remote_target_handle(
         reverse_transport.and_then(|transport| transport.target_connection(name)),
         broker_id,
         liveness,
+        identity,
     )
     .await?;
     Ok(TargetHandle::unavailable(

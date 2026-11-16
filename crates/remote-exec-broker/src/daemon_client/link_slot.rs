@@ -43,20 +43,32 @@ impl DaemonLinkSlot {
     }
 
     pub(crate) fn install(&self, link: Arc<DaemonLink>) {
-        self.state.send_replace(ConnectionSnapshot {
+        let previous = self.state.send_replace(ConnectionSnapshot {
             last_info: link.cached_info(),
-            link: Some(link),
+            link: Some(link.clone()),
             health: Some(CachedTargetHealthStatus::Healthy),
         });
+        if let Some(previous) = previous.link {
+            if !Arc::ptr_eq(&previous, &link) {
+                previous.close();
+            }
+        }
     }
 
     pub(crate) fn unavailable(&self) {
-        let last_info = self.state.borrow().last_info.clone();
-        self.state.send_replace(ConnectionSnapshot {
-            last_info,
-            link: None,
-            health: Some(CachedTargetHealthStatus::Unhealthy),
+        self.close_current();
+    }
+
+    pub(crate) fn close_current(&self) -> Option<Arc<DaemonLink>> {
+        let mut previous = None;
+        self.state.send_modify(|snapshot| {
+            previous = snapshot.link.take();
+            snapshot.health = Some(CachedTargetHealthStatus::Unhealthy);
         });
+        if let Some(previous) = &previous {
+            previous.close();
+        }
+        previous
     }
 
     pub(crate) fn update(&self, link: &Arc<DaemonLink>, health: CachedTargetHealthStatus) {

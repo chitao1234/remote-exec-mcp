@@ -87,12 +87,13 @@ pub(super) async fn execute_stream_transfer(
         exclude: request.exclude.clone(),
         compression,
     };
-    let (source, roots) = tokio::select! {
+    let (mut source, roots) = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled().into()),
         result = source_endpoint.link.open_transfer_export(&export_open, Instant::now() + source_endpoint.timeout) => {
             result.map_err(client_error)?
         }
     };
+    let source_abort = source.take_abort_guard();
     let source_type = source_type(&request.sources, &roots.roots);
     let import_open = ImportOpen {
         transfer_id: export_open.transfer_id,
@@ -104,7 +105,7 @@ pub(super) async fn execute_stream_transfer(
         source_endpoint_id: roots.source_endpoint_id,
         compression: roots.compression,
     };
-    let (destination, accept) = tokio::select! {
+    let (mut destination, accept) = tokio::select! {
         _ = cancel.cancelled() => return Err(unconfirmed(cancelled(), None).into()),
         result = destination_endpoint.link.open_transfer_import(&import_open, Instant::now() + destination_endpoint.timeout) => {
             result.map_err(|error| {
@@ -114,6 +115,7 @@ pub(super) async fn execute_stream_transfer(
             })?
         }
     };
+    let destination_abort = destination.take_abort_guard();
     let complete = relay(
         source,
         destination,
@@ -122,6 +124,8 @@ pub(super) async fn execute_stream_transfer(
         destination_endpoint.timeout,
     )
     .await?;
+    source_abort.disarm();
+    destination_abort.disarm();
     Ok(StreamTransferOutcome {
         source_type,
         complete,
@@ -167,7 +171,10 @@ async fn next_event<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
     .await
 }
 
-async fn relay<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
+async fn relay<
+    S: FrameRead + FrameWrite + tokio::io::AsyncWrite,
+    D: FrameRead + FrameWrite + tokio::io::AsyncWrite,
+>(
     mut source: S,
     mut destination: D,
     accept: &TransferAccept,
@@ -246,6 +253,9 @@ async fn relay<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
                 // A terminal result fixes the filesystem outcome even if the
                 // caller cancelled while the result was travelling back.
                 complete.warnings.extend(warnings);
+                if let Err(error) = tokio::io::AsyncWriteExt::shutdown(&mut destination).await {
+                    tracing::debug!(%error, "transfer destination FIN failed after its authoritative completion");
+                }
                 return Ok(complete);
             }
             Event::Destination(Ok((kind, _))) => {
@@ -278,6 +288,13 @@ async fn relay<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
                             Ok(complete) => {
                                 source_complete = true;
                                 warnings = complete.warnings;
+                                if let Some(source) = source.as_mut() {
+                                    if let Err(error) =
+                                        tokio::io::AsyncWriteExt::shutdown(source).await
+                                    {
+                                        tracing::debug!(%error, "transfer source FIN failed after its terminal output; awaiting destination outcome");
+                                    }
+                                }
                                 source.take();
                                 Ok(())
                             }

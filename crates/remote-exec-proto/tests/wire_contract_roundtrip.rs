@@ -19,6 +19,12 @@ fn pilot_messages_round_trip() {
     roundtrip::<Error>(include_str!("fixtures/wire/error.json"));
     roundtrip::<Hello>(include_str!("fixtures/wire/hello.json"));
     roundtrip::<Welcome>(include_str!("fixtures/wire/welcome.json"));
+    roundtrip::<remote_exec_proto::wire_contract::Activate>(include_str!(
+        "fixtures/wire/activate.json"
+    ));
+    roundtrip::<remote_exec_proto::wire_contract::Activated>(include_str!(
+        "fixtures/wire/activated.json"
+    ));
     roundtrip::<ExecOutputChunk>(include_str!("fixtures/wire/output_chunk.json"));
     roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal.json"));
     roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal_signalled.json"));

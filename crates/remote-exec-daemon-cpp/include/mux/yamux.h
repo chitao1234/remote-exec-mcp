@@ -99,6 +99,10 @@ public:
 
     std::vector<Event> take_events();
     std::vector<std::uint8_t> take_output();
+    std::size_t output_bytes() const {
+        return output_.size() + pending_updates_.size() * YAMUX_HEADER_LEN;
+    }
+    bool write_open(std::uint32_t stream_id) const;
 
     // Allocates a locally initiated stream. The stream is usable immediately;
     // the peer acknowledges it with an ACK frame.
@@ -180,6 +184,7 @@ private:
     std::vector<std::uint8_t> input_;
     std::vector<Event> events_;
     std::vector<std::uint8_t> output_;
+    std::map<std::uint32_t, std::uint32_t> pending_updates_;
 };
 
 } // namespace mux

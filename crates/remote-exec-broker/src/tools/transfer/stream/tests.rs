@@ -11,6 +11,67 @@ fn pair(capacity: usize) -> (TestStream, TestStream) {
     (Framed::new(left), Framed::new(right))
 }
 
+struct ShutdownErrorIo {
+    io: DuplexStream,
+    shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for ShutdownErrorIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ShutdownErrorIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.shutdowns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "injected FIN failure",
+        )))
+    }
+}
+
+fn pair_with_shutdown_failure() -> (
+    Framed<ShutdownErrorIo>,
+    TestStream,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (left, right) = tokio::io::duplex(64);
+    let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    (
+        Framed::new(ShutdownErrorIo {
+            io: left,
+            shutdowns: shutdowns.clone(),
+        }),
+        Framed::new(right),
+        shutdowns,
+    )
+}
+
 fn accept() -> TransferAccept {
     TransferAccept {
         destination_mode: TransferMode::Exact,
@@ -276,6 +337,95 @@ async fn normal_finish_is_not_limited_by_abort_timeout_and_preserves_both_warnin
     let complete = result(task).await.unwrap();
     assert_eq!(complete.warnings.len(), 2);
     assert_eq!(complete.committed_roots, ["/destination"]);
+}
+
+#[tokio::test]
+async fn destination_fin_failure_preserves_its_authoritative_completion() {
+    let (source, mut source_peer) = pair(64);
+    let (destination, mut destination_peer, shutdowns) = pair_with_shutdown_failure();
+    let task = tokio::spawn(async move {
+        relay(
+            source,
+            destination,
+            &accept(),
+            CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await
+    });
+    read_frame(&mut source_peer).await.unwrap();
+    write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut destination_peer).await.unwrap().0,
+        MessageKind::TransferComplete
+    );
+    let expected = complete();
+    write_json(
+        &mut destination_peer,
+        MessageKind::TransferComplete,
+        &expected,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result(task).await.unwrap(), expected);
+    assert_eq!(shutdowns.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn source_fin_failure_still_waits_for_authoritative_destination_success_or_partial() {
+    for partial in [false, true] {
+        let (source, mut source_peer, shutdowns) = pair_with_shutdown_failure();
+        let (destination, mut destination_peer) = pair(64);
+        let task = tokio::spawn(async move {
+            relay(
+                source,
+                destination,
+                &accept(),
+                CancellationToken::new(),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        read_frame(&mut source_peer).await.unwrap();
+        write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame(&mut destination_peer).await.unwrap().0,
+            MessageKind::TransferComplete
+        );
+        assert_eq!(shutdowns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !task.is_finished(),
+            "source FIN failure must not decide the destination outcome"
+        );
+        if partial {
+            let expected = remote_exec_proto::transfer::with_partial(
+                DomainError::new(
+                    RpcErrorCode::FileWriteFailed,
+                    "destination failed after one file",
+                ),
+                &TransferComplete {
+                    destination_state: DestinationState::Partial,
+                    ..complete()
+                },
+            );
+            write_error(&mut destination_peer, &expected).await.unwrap();
+            assert_eq!(result(task).await.unwrap_err(), expected);
+        } else {
+            let expected = complete();
+            write_json(
+                &mut destination_peer,
+                MessageKind::TransferComplete,
+                &expected,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result(task).await.unwrap(), expected);
+        }
+    }
 }
 
 #[tokio::test]

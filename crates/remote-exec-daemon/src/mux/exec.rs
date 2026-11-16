@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use remote_exec_host::exec::session::SessionEvent;
-use remote_exec_mux::{MuxError, MuxStream, flush_frame, read_frame, write_error, write_json};
+use remote_exec_mux::{MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -11,7 +11,6 @@ use remote_exec_proto::wire_contract::{
     ExecControlResponse, ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode,
     ExecReleased, ExecResume, ExecTakeover, GapInfo, GapReason, ReplayInfo,
 };
-use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
@@ -72,9 +71,16 @@ pub(crate) async fn serve_release(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
-    match authorize_source(&state, &ownership, &broker_id, &release.daemon_session_id).await {
+    let mut guard = stream.abort_guard();
+    let authorized = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = authorize_source(&state, &ownership, &broker_id, &release.daemon_session_id) => result,
+    };
+    match authorized {
         Err(error) => {
-            let _ = write_error(&mut stream, &error).await;
+            let _ = guard.reject_ref(&mut stream, &error).await;
             return;
         }
         Ok(None) => {}
@@ -85,27 +91,42 @@ pub(crate) async fn serve_release(
         ExecReleaseMode::Abandon(_) => None,
     };
     let retired_ownership = ownership.clone();
-    let receipt = match state
-        .begin_exec_release(&release.daemon_session_id, offset, move |id| {
-            retired_ownership.release_session(id)
-        })
-        .await
-    {
+    let retirement = state.begin_exec_release(&release.daemon_session_id, offset, move |id| {
+        retired_ownership.release_session(id)
+    });
+    let receipt = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = retirement => result,
+    } {
         Ok(receipt) => receipt,
         Err(error) => {
-            reject(&mut stream, RpcErrorCode::BadRequest, &error.to_string()).await;
+            reject(
+                &mut guard,
+                &mut stream,
+                RpcErrorCode::BadRequest,
+                &error.to_string(),
+            )
+            .await;
             return;
         }
     };
     if let Some(receipt) = receipt {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return,
             _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
             _ = receipt.wait() => {},
         }
     }
-    let _ = write_json(&mut stream, MessageKind::ExecReleased, &ExecReleased {}).await;
-    let _ = stream.shutdown().await;
+    if write_json(&mut stream, MessageKind::ExecReleased, &ExecReleased {})
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = guard.finish_ref(&mut stream).await;
 }
 
 /// This task is registered with the host runtime before creating a process, so
@@ -119,6 +140,7 @@ async fn serve_start(
     broker_id: String,
     request_timeout: std::time::Duration,
 ) {
+    let mut guard = stream.abort_guard();
     let deadline = tokio::time::Instant::now() + request_timeout;
     let creation = super::rpc::start_session(&state, request, &ownership, &broker_id);
     let (response, creation_interest) = tokio::select! {
@@ -127,8 +149,8 @@ async fn serve_start(
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
         result = tokio::time::timeout_at(deadline, creation) => match result {
             Ok(Ok(response)) => response,
-            Ok(Err(error)) => { let _ = write_error(&mut stream, &error).await; return; }
-            Err(_) => { reject(&mut stream, RpcErrorCode::RequestTimeout, "exec start timed out").await; return; }
+            Ok(Err(error)) => { let _ = guard.reject_ref(&mut stream, &error).await; return; }
+            Err(_) => { reject(&mut guard, &mut stream, RpcErrorCode::RequestTimeout, "exec start timed out").await; return; }
         }
     };
     let session_id = response.daemon_session_id.clone();
@@ -153,6 +175,7 @@ async fn serve_start(
         Ok::<_, MuxError>(())
     };
     let accepted = tokio::select! {
+        biased;
         _ = cancel.cancelled() => false,
         result = tokio::time::timeout_at(deadline, handoff) => matches!(result, Ok(Ok(()))),
     };
@@ -172,6 +195,7 @@ async fn serve_start(
         output,
         attachment,
         cancel,
+        guard,
     )
     .await;
 }
@@ -185,25 +209,36 @@ async fn serve_resume(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
-    let output =
-        match authorize_source(&state, &ownership, &broker_id, &attach.daemon_session_id).await {
-            Ok(Some(output)) => output,
-            Ok(None) => {
-                reject(
-                    &mut stream,
-                    RpcErrorCode::UnknownSession,
-                    "Unknown daemon session",
-                )
-                .await;
-                return;
-            }
-            Err(error) => {
-                let _ = write_error(&mut stream, &error).await;
-                return;
-            }
-        };
+    let mut guard = stream.abort_guard();
+    let authorized = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = authorize_source(&state, &ownership, &broker_id, &attach.daemon_session_id) => result,
+    };
+    let output = match authorized {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            reject(
+                &mut guard,
+                &mut stream,
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            )
+            .await;
+            return;
+        }
+        Err(error) => {
+            let _ = guard.reject_ref(&mut stream, &error).await;
+            return;
+        }
+    };
+    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+        return;
+    }
     let Some(attachment) = output.attach() else {
         reject(
+            &mut guard,
             &mut stream,
             RpcErrorCode::DaemonBusy,
             "session source cleanup is still in progress",
@@ -223,7 +258,7 @@ async fn serve_resume(
     {
         return;
     }
-    serve_output(stream, attach, output, attachment, cancel).await;
+    serve_output(stream, attach, output, attachment, cancel, guard).await;
 }
 
 async fn serve_output(
@@ -232,6 +267,7 @@ async fn serve_output(
     output: remote_exec_host::exec::session::SessionOutput,
     attachment: remote_exec_host::exec::session::SessionAttachment,
     cancel: CancellationToken,
+    mut guard: StreamAbortGuard,
 ) {
     use remote_exec_mux::FrameWrite;
     let (mut reader, mut writer) = stream.into_split();
@@ -256,7 +292,7 @@ async fn serve_output(
             result = flush_frame(&mut writer), if pending.is_some() => {
                 if result.is_err() { break; }
                 if matches!(pending.take(), Some(MessageKind::ExecTerminal | MessageKind::ExecReadFailure)) {
-                    let _ = writer.shutdown().await;
+                    let _ = guard.finish_ref(&mut writer).await;
                     return;
                 }
             }
@@ -274,10 +310,14 @@ async fn serve_output(
     drop(tail);
 }
 
-async fn reject(stream: &mut MuxStream, code: RpcErrorCode, message: &str) {
+async fn reject(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    code: RpcErrorCode,
+    message: &str,
+) {
     let error = DomainError::new(code, message);
-    let _ = write_error(stream, &error).await;
-    let _ = stream.shutdown().await;
+    let _ = guard.reject_ref(stream, &error).await;
 }
 
 fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_json::Error> {

@@ -133,6 +133,15 @@ std::vector<Event> Connection::take_events() {
 }
 
 std::vector<std::uint8_t> Connection::take_output() {
+    for (const auto& pending : pending_updates_) {
+        FrameHeader header;
+        header.type = FrameType::WindowUpdate;
+        header.stream_id = pending.first;
+        header.length = pending.second;
+        const auto encoded = encode_frame_header(header);
+        output_.insert(output_.end(), encoded.begin(), encoded.end());
+    }
+    pending_updates_.clear();
     std::vector<std::uint8_t> output;
     output.swap(output_);
     return output;
@@ -317,6 +326,11 @@ Mode Connection::mode() const {
     return mode_;
 }
 
+bool Connection::write_open(std::uint32_t id) const {
+    const auto stream = find_stream(id);
+    return stream && !stream->fin_sent && !closed_ && !failed_;
+}
+
 bool Connection::has_stream(std::uint32_t id) const {
     return find_stream(id) != nullptr;
 }
@@ -474,6 +488,10 @@ bool Connection::handle_data(const FrameHeader& header, const std::uint8_t* payl
     }
 
     if (header.length > 0U) {
+        if (stream->fin_received) {
+            fail("data received after stream FIN");
+            return false;
+        }
         if (header.length > stream->recv_window) {
             fail("receive window exceeded");
             return false;
@@ -570,8 +588,8 @@ bool Connection::can_queue_frame(std::size_t payload_len) const {
 }
 
 bool Connection::can_queue_bytes(std::size_t frame_bytes) const {
-    return output_.size() <= config_.max_output_bytes
-           && frame_bytes <= config_.max_output_bytes - output_.size();
+    return output_bytes() <= config_.max_output_bytes
+           && frame_bytes <= config_.max_output_bytes - output_bytes();
 }
 
 bool Connection::queue_frame(
@@ -583,6 +601,23 @@ bool Connection::queue_frame(
 ) {
     if (failed_) {
         return false;
+    }
+    if (type == FrameType::WindowUpdate && flags == 0U) {
+        const auto found = pending_updates_.find(stream_id);
+        if (found != pending_updates_.end()) {
+            if (found->second > std::numeric_limits<std::uint32_t>::max() - length) {
+                fail("pending window update overflow");
+                return false;
+            }
+            found->second += length;
+            return true;
+        }
+        if (!can_queue_frame(0U)) {
+            fail("output buffer limit exceeded");
+            return false;
+        }
+        pending_updates_[stream_id] = length;
+        return true;
     }
     const std::size_t payload_len = type == FrameType::Data ? static_cast<std::size_t>(length) : 0U;
     if (!can_queue_frame(payload_len)) {
@@ -645,6 +680,7 @@ void Connection::fail(const std::string& message) {
     last_error_ = message;
     input_.clear();
     output_.clear();
+    pending_updates_.clear();
 
     Event event;
     event.type = EventType::Error;

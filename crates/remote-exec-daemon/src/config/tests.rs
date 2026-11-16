@@ -70,6 +70,30 @@ async fn daemon_id_is_optional_and_must_not_be_empty() {
 }
 
 #[tokio::test]
+async fn connection_admission_has_a_positive_local_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        load_http_config_with_extra(&dir, "")
+            .await
+            .unwrap()
+            .max_connections,
+        256
+    );
+    assert_eq!(
+        load_http_config_with_extra(&dir, "max_connections = 1\n")
+            .await
+            .unwrap()
+            .max_connections,
+        1
+    );
+    assert!(
+        load_http_config_error(&dir, "max_connections = 0\n")
+            .await
+            .contains("max_connections must be greater than zero")
+    );
+}
+
+#[tokio::test]
 async fn disconnected_retention_is_independent_of_native_liveness() {
     let dir = tempfile::tempdir().unwrap();
     let defaults = load_http_config_with_extra(&dir, "").await.unwrap();

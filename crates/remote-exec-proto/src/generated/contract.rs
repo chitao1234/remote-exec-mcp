@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub const TARGET_ID_BYTES: usize = 16;
 pub const INSTANCE_ID_BYTES: usize = 16;
@@ -77,6 +77,8 @@ pub enum MessageKind {
     ExecReleased,
     TranscriptSealed,
     ExecActivityAck,
+    Activate,
+    Activated,
 }
 
 impl MessageKind {
@@ -138,6 +140,8 @@ impl MessageKind {
             Self::ExecReleased => 59,
             Self::TranscriptSealed => 60,
             Self::ExecActivityAck => 61,
+            Self::Activate => 62,
+            Self::Activated => 63,
         }
     }
 
@@ -199,6 +203,8 @@ impl MessageKind {
             Self::ExecReleased => "ExecReleased",
             Self::TranscriptSealed => "TranscriptSealed",
             Self::ExecActivityAck => "ExecActivityAck",
+            Self::Activate => "Activate",
+            Self::Activated => "Activated",
         }
     }
 
@@ -260,6 +266,8 @@ impl MessageKind {
             59 => Some(Self::ExecReleased),
             60 => Some(Self::TranscriptSealed),
             61 => Some(Self::ExecActivityAck),
+            62 => Some(Self::Activate),
+            63 => Some(Self::Activated),
             _ => None,
         }
     }

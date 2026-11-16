@@ -79,7 +79,7 @@ impl LocalDaemonClient {
             )
             .await;
         });
-        let link = crate::daemon_link::DaemonLink::connect_io(
+        let mut link = crate::daemon_link::DaemonLink::connect_io(
             crate::local::TARGET_NAME,
             Box::new(client_io) as BoxedIo,
             broker_id,
@@ -87,10 +87,8 @@ impl LocalDaemonClient {
         .await?;
         // Session operations pin the identity on the exact mux connection.
         // The embedded endpoint has no remote supervisor to fill this cache.
-        link.target_info(std::time::Duration::from_millis(
-            remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
-        ))
-        .await?;
+        link.initialize_metadata(crate::local::TARGET_NAME, None, None)?;
+        link.activate().await?;
         Ok(Self {
             state,
             loopback: Arc::new(LocalLoopback {

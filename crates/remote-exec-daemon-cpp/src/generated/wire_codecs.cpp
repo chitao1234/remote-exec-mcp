@@ -160,6 +160,50 @@ template <std::size_t N> std::string encode_hex(const std::array<std::uint8_t, N
 
 } // namespace
 
+bool decode(const Json& value, Activate* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Activate must be an object", error);
+    }
+    {
+        const auto it = value.find("connection_id");
+        if (it == value.end()) {
+            return fail("Activate.connection_id is required", error);
+        }
+        if (!decode_string(*it, &out->connection_id, "Activate.connection_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const Activate& value) {
+    Json out = Json::object();
+    out["connection_id"] = value.connection_id;
+    return out;
+}
+
+bool decode(const Json& value, Activated* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Activated must be an object", error);
+    }
+    {
+        const auto it = value.find("connection_id");
+        if (it == value.end()) {
+            return fail("Activated.connection_id is required", error);
+        }
+        if (!decode_string(*it, &out->connection_id, "Activated.connection_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const Activated& value) {
+    Json out = Json::object();
+    out["connection_id"] = value.connection_id;
+    return out;
+}
+
 bool decode(const Json& value, ProcessExit* out, std::string* error) {
     if (!value.is_object())
         return fail("ProcessExit must be an object", error);
@@ -3798,6 +3842,15 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
             out->capabilities.push_back(std::move(element));
         }
     }
+    {
+        const auto it = value.find("metadata");
+        if (it == value.end()) {
+            return fail("Welcome.metadata is required", error);
+        }
+        if (!decode(*it, &out->metadata, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3811,6 +3864,7 @@ Json encode(const Welcome& value) {
     for (const auto& item : value.capabilities) {
         out["capabilities"].push_back(item);
     }
+    out["metadata"] = encode(value.metadata);
     return out;
 }
 

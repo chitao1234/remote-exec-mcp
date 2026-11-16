@@ -26,6 +26,9 @@ pub struct Frame<T> {
 }
 
 impl<T> Frame<T> {
+    pub(crate) fn wire_len(&self) -> usize {
+        header::HEADER_SIZE + self.body.len()
+    }
     pub fn new(header: Header<T>) -> Self {
         Frame {
             header,
@@ -159,13 +162,6 @@ impl Frame<GoAway> {
     pub fn protocol_error() -> Self {
         Frame {
             header: Header::protocol_error(),
-            body: Vec::new(),
-        }
-    }
-
-    pub fn internal_error() -> Self {
-        Frame {
-            header: Header::internal_error(),
             body: Vec::new(),
         }
     }

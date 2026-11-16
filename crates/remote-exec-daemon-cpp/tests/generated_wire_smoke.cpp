@@ -227,6 +227,8 @@ int main(int argc, char** argv) {
     ok = check<Error>(wire + "/error.json") && ok;
     ok = check<Hello>(wire + "/hello.json") && ok;
     ok = check<Welcome>(wire + "/welcome.json") && ok;
+    ok = check<remote_exec::wire::Activate>(wire + "/activate.json") && ok;
+    ok = check<remote_exec::wire::Activated>(wire + "/activated.json") && ok;
     ok = check<ExecOutputChunk>(wire + "/output_chunk.json") && ok;
     ok = check<SourceTerminal>(wire + "/exec_terminal.json") && ok;
     ok = check<SourceTerminal>(wire + "/exec_terminal_signalled.json") && ok;

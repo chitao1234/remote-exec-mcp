@@ -18,6 +18,16 @@ template <typename T> struct Optional {
     T value{};
 };
 
+// Commit this candidate as the broker's active connection.
+struct Activate {
+    std::string connection_id{};
+};
+
+// The candidate has atomically replaced the previous active connection.
+struct Activated {
+    std::string connection_id{};
+};
+
 class ProcessExit {
 public:
     enum class Kind {
@@ -828,6 +838,8 @@ struct Welcome {
     std::string connection_id{};
     // Capability names the daemon supports.
     std::vector<std::string> capabilities{};
+    // Candidate metadata, validated before Activate grants business access.
+    TargetInfoResponse metadata{};
 };
 
 } // namespace wire

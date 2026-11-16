@@ -604,7 +604,7 @@ impl BrokerConfig {
             if let Some(daemon_id) = &target.expected_daemon_id {
                 if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
                     anyhow::bail!(
-                        "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; they would share one daemon link"
+                        "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; two targets for the same daemon are not supported"
                     );
                 }
             }

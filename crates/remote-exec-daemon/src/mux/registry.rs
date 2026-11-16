@@ -28,6 +28,7 @@ enum ConnectionEntry {
         owner: Arc<BrokerOwner>,
     },
     Disconnected {
+        connection_id: String,
         deadline: tokio::time::Instant,
         timer_cancel: CancellationToken,
         owner: Arc<BrokerOwner>,
@@ -87,33 +88,58 @@ impl MuxRegistry {
         self
     }
 
+    pub(crate) fn current_connection(&self, broker_id: &str) -> Option<String> {
+        self.connections
+            .lock()
+            .expect("mux registry poisoned")
+            .get(broker_id)
+            .map(|entry| match entry {
+                ConnectionEntry::Connected { connection_id, .. }
+                | ConnectionEntry::Disconnected { connection_id, .. } => connection_id.clone(),
+            })
+    }
+
     pub(crate) async fn install(
         self: &Arc<Self>,
         broker_id: &str,
         connection_id: &str,
+        observed: Option<&str>,
         cancel: CancellationToken,
         state: &Arc<crate::AppState>,
-    ) -> (Option<CancellationToken>, Ownership) {
-        let (previous, owner, expired) = {
+    ) -> Result<Ownership, remote_exec_proto::error::Error> {
+        let (owner, expired) = {
             let mut connections = self.connections.lock().expect("mux registry poisoned");
-            let (previous, owner, expired) = match connections.remove(broker_id) {
+            let current = connections.get(broker_id).map(|entry| match entry {
+                ConnectionEntry::Connected { connection_id, .. }
+                | ConnectionEntry::Disconnected { connection_id, .. } => connection_id.as_str(),
+            });
+            if current != observed {
+                return Err(remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::DaemonBusy,
+                    "connection changed while candidate was being validated; reconnect to retry",
+                ));
+            }
+            let (owner, expired) = match connections.remove(broker_id) {
                 Some(ConnectionEntry::Connected { cancel, owner, .. }) => {
-                    (Some(cancel), owner, None)
+                    // Invalidate queued work before publishing the replacement.
+                    cancel.cancel();
+                    (owner, None)
                 }
                 Some(ConnectionEntry::Disconnected {
                     deadline,
                     timer_cancel,
                     owner,
+                    ..
                 }) => {
                     timer_cancel.cancel();
                     if tokio::time::Instant::now() < deadline {
-                        (None, owner, None)
+                        (owner, None)
                     } else {
                         self.ownership.expire(&owner);
-                        (None, BrokerOwner::new(broker_id), Some(owner))
+                        (BrokerOwner::new(broker_id), Some(owner))
                     }
                 }
-                None => (None, BrokerOwner::new(broker_id), None),
+                None => (BrokerOwner::new(broker_id), None),
             };
             connections.insert(
                 broker_id.to_string(),
@@ -123,12 +149,12 @@ impl MuxRegistry {
                     owner: owner.clone(),
                 },
             );
-            (previous, owner, expired)
+            (owner, expired)
         };
         if let Some(expired) = expired {
             self.spawn_eviction(state, expired).await;
         }
-        (previous, self.ownership.bind(owner))
+        Ok(self.ownership.bind(owner))
     }
 
     pub(crate) async fn remove(
@@ -152,6 +178,7 @@ impl MuxRegistry {
             connections.insert(
                 broker_id.to_string(),
                 ConnectionEntry::Disconnected {
+                    connection_id: connection_id.to_string(),
                     deadline,
                     timer_cancel: timer_cancel.clone(),
                     owner: owner.clone(),
@@ -255,6 +282,7 @@ mod tests {
         registry.connections.lock().unwrap().insert(
             "broker".into(),
             ConnectionEntry::Disconnected {
+                connection_id: "old".into(),
                 deadline: start + registry.disconnect_ttl,
                 timer_cancel: CancellationToken::new(),
                 owner: owner.clone(),

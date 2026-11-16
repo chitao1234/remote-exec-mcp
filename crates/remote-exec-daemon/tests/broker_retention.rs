@@ -69,6 +69,54 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
 }
 
 #[tokio::test]
+async fn an_unactivated_candidate_does_not_renew_disconnected_resource_retention() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        support::test_helpers::DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nbroker_disconnect_ttl_seconds = 1\n",
+    )
+    .await;
+    let old = support::mux_client::connect(fixture.addr, "retained-owner").await;
+    let mut output = create(&old, "printf retained").await;
+    let _: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+        .await
+        .unwrap();
+    support::exec::accept_start(&mut output).await;
+    support::exec::collect_to_exit(&mut output).await;
+    old.client.close();
+    old.client.wait_closed().await;
+    let mut candidate = fixture
+        .connect_candidate_as("retained-owner")
+        .await
+        .unwrap();
+    let other = fixture.connect_mux_as("other-owner").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let mut attempt = create(&other, "printf reclaimed").await;
+            let (kind, body) = read_frame(&mut attempt).await.unwrap();
+            if kind == MessageKind::ExecOpened {
+                support::exec::accept_start(&mut attempt).await;
+                assert_eq!(
+                    support::exec::collect_to_exit(&mut attempt).await.0,
+                    "reclaimed"
+                );
+                break;
+            }
+            assert_eq!(kind, MessageKind::Error);
+            let error: remote_exec_proto::wire_contract::Error =
+                serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.code, "exec_session_limit_exceeded");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("candidate kept an expired broker's source capacity occupied");
+    // The candidate observed the expired owner and cannot commit that stale
+    // observation. Closing a rejected transport may precede its best-effort
+    // error reply; rejection itself is the contract.
+    candidate.activate().await.unwrap_err();
+}
+
+#[tokio::test]
 async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadline() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         support::test_helpers::DEFAULT_TEST_TARGET,

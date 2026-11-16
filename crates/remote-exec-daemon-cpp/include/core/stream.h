@@ -45,6 +45,16 @@ public:
     // progress. Plain sockets return 0; TLS can need the opposite direction
     // from the operation that blocked.
     virtual int wanted_events() const { return 0; }
+    // Retry the original operation on this readiness. An idle read waiting for
+    // input does not own the write direction. TLS may temporarily suppress a
+    // different operation until its required continuation has completed.
+    virtual int read_events() const { return IO_READ; }
+    virtual int write_events() const { return IO_WRITE; }
+    virtual bool buffered_read() const { return false; }
+    // Bounded encrypted transport buffering can advance independently of an
+    // outstanding SSL operation. Plain streams have no extra transport work.
+    virtual int transport_events() const { return 0; }
+    virtual WriteResult progress_transport(int) { return WriteResult(IoStatus::Ok, 0U); }
     // Broker id authenticated by TLS, or empty when the peer is self-asserted.
     virtual const std::string& authenticated_broker_id() const {
         static const std::string empty;

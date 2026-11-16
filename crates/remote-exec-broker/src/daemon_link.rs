@@ -16,11 +16,11 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ExecActivity, ExecActivityAck, ExecOpen, ExecOutputChunk, ExecProgress, ExecReadFailure,
-    ExecRelease, ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen,
-    ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo,
-    Hello, ImportOpen, ReplayInfo, Roots, SourceTerminal, TranscriptOpen, TranscriptOpenResult,
-    TransferAccept, Welcome,
+    Activate, Activated, ExecActivity, ExecActivityAck, ExecOpen, ExecOutputChunk, ExecProgress,
+    ExecReadFailure, ExecRelease, ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover,
+    ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove,
+    ForwardRemoveAck, GapInfo, Hello, ImportOpen, ReplayInfo, Roots, SourceTerminal,
+    TranscriptOpen, TranscriptOpenResult, TransferAccept, Welcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +36,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An inbound forwarded stream accepted by a listen-side daemon.
 pub(crate) struct InboundForward {
+    pub(crate) abort: remote_exec_mux::StreamAbortGuard,
     pub(crate) stream: MuxStream,
     pub(crate) accept: ForwardAccept,
 }
@@ -43,6 +44,7 @@ pub(crate) struct InboundForward {
 /// The daemon owns this process until the broker has saved its mapping and
 /// accepts the output stream. Dropping this resets the unaccepted start.
 pub(crate) struct PendingExecStart {
+    abort: remote_exec_mux::StreamAbortGuard,
     response: remote_exec_proto::rpc::ExecControlResponse,
     stream: MuxStream,
     deadline: tokio::time::Instant,
@@ -59,13 +61,14 @@ impl PendingExecStart {
             mut stream,
             deadline,
             _activity,
+            abort,
             ..
         } = self;
         tokio::time::timeout_at(deadline, async move {
             write_json(&mut stream, MessageKind::ExecTakeover, &ExecTakeover {})
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            DaemonLink::finish_exec_stream(stream).await
+            DaemonLink::finish_exec_stream(stream, abort).await
         })
         .await
         .map_err(|_| {
@@ -77,8 +80,29 @@ impl PendingExecStart {
 }
 
 pub(crate) struct TrackedMuxStream {
+    abort: Option<remote_exec_mux::StreamAbortGuard>,
     inner: MuxStream,
     _activity: StreamActivity,
+}
+
+impl TrackedMuxStream {
+    pub(crate) fn take_abort_guard(&mut self) -> remote_exec_mux::StreamAbortGuard {
+        self.abort
+            .take()
+            .expect("stream cancellation owner transferred once")
+    }
+    pub(crate) fn complete(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.disarm();
+        }
+    }
+    async fn finish(&mut self) -> Result<(), DaemonClientError> {
+        tokio::io::AsyncWriteExt::shutdown(self)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        self.complete();
+        Ok(())
+    }
 }
 
 struct StreamActivity(Arc<AtomicU64>);
@@ -149,6 +173,7 @@ impl FrameWrite for TrackedMuxStream {
 
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
+    activation: Option<(MuxStream, tokio::time::Instant)>,
     welcome: Welcome,
     cached_info: std::sync::RwLock<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
@@ -160,17 +185,39 @@ pub(crate) struct DaemonLink {
 }
 
 impl DaemonLink {
+    #[cfg(test)]
     pub(crate) async fn connect(
         target_name: &str,
         config: &TargetConfig,
         broker_id: &str,
+    ) -> Result<Self, DaemonClientError> {
+        let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+        Self::connect_bound(
+            target_name,
+            config,
+            broker_id,
+            &directory.target(target_name),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_bound(
+        target_name: &str,
+        config: &TargetConfig,
+        broker_id: &str,
+        identity: &crate::daemon_client::TargetIdentityBinding,
     ) -> Result<Self, DaemonClientError> {
         let mut last_error = None;
         for (index, address) in std::iter::once(config.base_url.as_str())
             .chain(config.alternative_addresses.iter().map(String::as_str))
             .enumerate()
         {
-            match Self::connect_candidate(target_name, config, broker_id, address).await {
+            let candidate =
+                Self::connect_candidate(target_name, config, broker_id, address, identity).await;
+            if candidate.is_err() {
+                identity.join_candidate().await;
+            }
+            match candidate {
                 Ok(link) => {
                     if index > 0 {
                         tracing::info!(
@@ -217,9 +264,14 @@ impl DaemonLink {
         config: &TargetConfig,
         broker_id: &str,
         address: &str,
+        identity: &crate::daemon_client::TargetIdentityBinding,
     ) -> Result<Self, DaemonClientError> {
+        let deadline = tokio::time::Instant::now()
+            + config.timeouts.connect_timeout()
+            + config.timeouts.startup_probe_timeout();
+        tokio::time::timeout_at(deadline, async {
         let io = connect_transport(config, address).await?;
-        let link = Self::connect_io(target_name, io, broker_id).await?;
+        let mut link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity)).await?;
         if let Some(expected_daemon_id) = &config.expected_daemon_id {
             if &link.welcome.daemon_id != expected_daemon_id {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
@@ -229,8 +281,14 @@ impl DaemonLink {
             }
         }
         link.initialize(target_name, config).await?;
-
+        let claim = identity.claim(&link.welcome.daemon_id)?;
+        link.activate().await?;
+        claim.commit();
+        identity.activate_candidate();
         Ok(link)
+        }).await.map_err(|_| DaemonClientError::RequestTimeout(anyhow::anyhow!(
+            "daemon `{target_name}` connection admission timed out"
+        )))?
     }
 
     pub(crate) async fn initialize(
@@ -238,9 +296,25 @@ impl DaemonLink {
         target_name: &str,
         config: &TargetConfig,
     ) -> Result<(), DaemonClientError> {
-        let info = self
-            .target_info(config.timeouts.startup_probe_timeout())
-            .await?;
+        self.initialize_metadata(
+            target_name,
+            config.expected_daemon_name.as_deref(),
+            config.expected_daemon_id.as_deref(),
+        )
+    }
+
+    pub(crate) fn initialize_metadata(
+        &self,
+        target_name: &str,
+        expected_name: Option<&str>,
+        expected_id: Option<&str>,
+    ) -> Result<(), DaemonClientError> {
+        let info = self.welcome.metadata.clone();
+        if info.daemon_id.is_empty() || info.daemon_instance_id.is_empty() {
+            return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                "daemon advertised an empty identity"
+            )));
+        }
         for bucket in [
             info.exec_yield_policy.exec_command,
             info.exec_yield_policy.write_stdin_poll,
@@ -254,26 +328,33 @@ impl DaemonLink {
                 )));
             }
         }
-        let checked = crate::target::ensure_expected_daemon_name(
-            target_name,
-            config.expected_daemon_name.as_deref(),
-            &info.target,
-        )
-        .and_then(|()| {
-            crate::target::ensure_expected_daemon_id(
-                target_name,
-                config.expected_daemon_id.as_deref(),
-                &info.daemon_id,
-            )
-        })
-        .and_then(|()| {
-            anyhow::ensure!(
-                info.daemon_id == self.welcome.daemon_id,
-                "daemon metadata identity differs from Welcome"
-            );
-            Ok(())
-        });
-        checked.map_err(DaemonClientError::ConnectionRejected)
+        let checked =
+            crate::target::ensure_expected_daemon_name(target_name, expected_name, &info.target)
+                .and_then(|()| {
+                    crate::target::ensure_expected_daemon_id(
+                        target_name,
+                        expected_id,
+                        &info.daemon_id,
+                    )
+                })
+                .and_then(|()| {
+                    anyhow::ensure!(
+                        info.daemon_id == self.welcome.daemon_id,
+                        "daemon metadata identity differs from Welcome"
+                    );
+                    anyhow::ensure!(
+                        metadata_instance_id(&info.daemon_instance_id)
+                            == self.welcome.instance_id.0,
+                        "daemon metadata instance differs from Welcome"
+                    );
+                    Ok(())
+                });
+        checked.map_err(DaemonClientError::ConnectionRejected)?;
+        *self
+            .cached_info
+            .write()
+            .expect("daemon metadata lock poisoned") = Some(info);
+        Ok(())
     }
 
     pub(crate) async fn connect_io(
@@ -281,14 +362,43 @@ impl DaemonLink {
         io: BoxedIo,
         broker_id: &str,
     ) -> Result<Self, DaemonClientError> {
+        Self::connect_io_until(
+            target_name,
+            io,
+            broker_id,
+            tokio::time::Instant::now() + CONTROL_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_io_until(
+        target_name: &str,
+        io: BoxedIo,
+        broker_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, DaemonClientError> {
+        Self::connect_io_owned(target_name, io, broker_id, deadline, None).await
+    }
+
+    async fn connect_io_owned(
+        target_name: &str,
+        io: BoxedIo,
+        broker_id: &str,
+        deadline: tokio::time::Instant,
+        owner: Option<&crate::daemon_client::TargetIdentityBinding>,
+    ) -> Result<Self, DaemonClientError> {
         let (handle, mut inbound, _state) = start_client(io, mux_config());
+        if let Some(owner) = owner {
+            owner.track_candidate(handle.clone());
+        }
+        let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
         let dispatcher_routes = forward_routes.clone();
         tokio::spawn(async move {
             run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
         });
 
-        let (mut control, welcome) = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        let (control, welcome) = tokio::time::timeout_at(deadline, async {
             let mut control = handle.open_stream().await?;
             write_hello(
                 &mut control,
@@ -324,18 +434,10 @@ impl DaemonLink {
                 welcome.protocol_version
             )));
         }
-        tokio::io::AsyncWriteExt::shutdown(&mut control)
-            .await
-            .map_err(|error| transport_error(target_name, error.into()))?;
-        drop(control);
-        tracing::info!(
-            target = target_name,
-            daemon_id = %welcome.daemon_id,
-            connection_id = %welcome.connection_id,
-            "daemon mux connection established"
-        );
+        close_on_cancel.0 = None;
         Ok(Self {
             handle,
+            activation: Some((control, deadline)),
             welcome,
             cached_info: std::sync::RwLock::new(None),
             forward_routes,
@@ -345,6 +447,55 @@ impl DaemonLink {
             active_forwards: Arc::new(StdMutex::new(HashSet::new())),
             rotate: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) async fn activate(&mut self) -> Result<(), DaemonClientError> {
+        let Some((mut control, deadline)) = self.activation.take() else {
+            return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "daemon connection was already activated"
+            )));
+        };
+        let mut close_on_cancel = CandidateClose(Some(self.handle.clone()));
+        tokio::time::timeout_at(deadline, async {
+            write_json(
+                &mut control,
+                MessageKind::Activate,
+                &Activate {
+                    connection_id: self.welcome.connection_id.clone(),
+                },
+            )
+            .await
+            .map_err(|error| transport_error("daemon", error.into()))?;
+            let (kind, body) = read_frame(&mut control)
+                .await
+                .map_err(|error| transport_error("daemon", error.into()))?;
+            if kind == MessageKind::Error {
+                return Err(remote_wire_error(&body));
+            }
+            if kind != MessageKind::Activated {
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "unexpected daemon activation response {}",
+                    kind.name()
+                )));
+            }
+            let accepted: Activated = serde_json::from_slice(&body)
+                .map_err(|error| DaemonClientError::ConnectionRejected(error.into()))?;
+            if accepted.connection_id != self.welcome.connection_id {
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "daemon activated another candidate connection"
+                )));
+            }
+            tokio::io::AsyncWriteExt::shutdown(&mut control)
+                .await
+                .map_err(|error| transport_error("daemon", error.into()))?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("daemon activation timed out"))
+        })??;
+        close_on_cancel.0 = None;
+        Ok(())
     }
 
     pub(crate) fn welcome(&self) -> &Welcome {
@@ -470,6 +621,7 @@ impl DaemonLink {
             .open_stream()
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let abort = stream.abort_guard();
         write_json(
             &mut stream,
             MessageKind::TranscriptOpen,
@@ -486,6 +638,7 @@ impl DaemonLink {
             MessageKind::TranscriptOpenResult => {
                 let result = serde_json::from_slice(&body)
                     .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                abort.disarm();
                 Ok(Some((stream, result)))
             }
             MessageKind::Error => {
@@ -510,6 +663,7 @@ impl DaemonLink {
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
         Ok(TrackedMuxStream {
+            abort: Some(inner.abort_guard()),
             inner,
             _activity: activity,
         })
@@ -525,6 +679,10 @@ impl DaemonLink {
 
     pub(crate) fn close(&self) {
         self.handle.close();
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        self.handle.wait_closed().await;
     }
 
     pub(crate) async fn add_forward_route(
@@ -620,7 +778,10 @@ impl DaemonLink {
                     "forward acknowledgement belongs to another forward"
                 )));
             }
-            serde_json::from_value(value).map_err(|error| DaemonClientError::Decode(error.into()))
+            let value = serde_json::from_value(value)
+                .map_err(|error| DaemonClientError::Decode(error.into()))?;
+            stream.finish().await?;
+            Ok(value)
         })
         .await
         .map_err(|_| {
@@ -652,6 +813,7 @@ impl DaemonLink {
             .map_err(|error| transport_error("daemon", error.into()))
     }
 
+    #[cfg(test)]
     pub(crate) async fn target_info(
         &self,
         timeout: Duration,
@@ -675,6 +837,7 @@ impl DaemonLink {
             .open_stream()
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let abort = stream.abort_guard();
         write_json(
             &mut stream,
             MessageKind::ExecOpen,
@@ -683,10 +846,11 @@ impl DaemonLink {
         .await
         .map_err(|error| DaemonClientError::Transport(error.into()))?;
         let _: remote_exec_proto::rpc::ExecControlResponse = read_exec_opened(&mut stream).await?;
-        Self::finish_exec_stream(stream).await
+        Self::finish_exec_stream(stream, abort).await
     }
     async fn finish_exec_stream(
         mut stream: MuxStream,
+        mut abort: remote_exec_mux::StreamAbortGuard,
     ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
         let (kind, body) = read_frame(&mut stream)
             .await
@@ -699,16 +863,16 @@ impl DaemonLink {
         })?;
         let (mut reader, mut writer) = stream.into_split();
         let (events, event_rx) = mpsc::channel(64);
-        let (progress, mut updates) = mpsc::channel::<u64>(1);
+        let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
             let mut event = Some(first);
             let mut flushing = false;
             loop {
                 tokio::select! {
-                    permit=events.reserve(),if event.is_some()=>{let Ok(permit)=permit else{break;};permit.send(event.take().unwrap());}
+                    permit=events.reserve(),if event.is_some()=>{let Ok(permit)=permit else{break;};let next=event.take().unwrap();let terminal=matches!(next,crate::exec_stream::ExecEvent::Terminal(_)|crate::exec_stream::ExecEvent::ReadFailure(_));permit.send(next);if terminal { let _=abort.finish_ref(&mut writer).await;break;}}
                     frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,&body)else{break;};event=Some(next);}
                     result=remote_exec_mux::flush_frame(&mut writer),if flushing=>{if result.is_err(){break;}flushing=false;}
-                    through=updates.recv(),if !flushing=>{let Some(mut through)=through else{break;};while let Ok(next)=updates.try_recv(){through=through.max(next);}let Ok(body)=serde_json::to_vec(&ExecProgress{through_offset:through})else{break;};if writer.enqueue_frame(MessageKind::ExecProgress,&body).is_err(){break;}flushing=true;}
+                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(body)=serde_json::to_vec(&ExecProgress{through_offset:through})else{break;};if writer.enqueue_frame(MessageKind::ExecProgress,&body).is_err(){break;}flushing=true;}
                 }
             }
         });
@@ -732,12 +896,13 @@ impl DaemonLink {
     ) -> Result<PendingExecStart, DaemonClientError> {
         let activity = StreamActivity::new(self.active_streams.clone());
         let deadline = tokio::time::Instant::now() + timeout;
-        let (stream, response) = tokio::time::timeout_at(deadline, async {
+        let (stream, response, abort) = tokio::time::timeout_at(deadline, async {
             let mut stream = self
                 .handle
                 .open_stream()
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let abort = stream.abort_guard();
             write_json(
                 &mut stream,
                 MessageKind::ExecOpen,
@@ -746,7 +911,7 @@ impl DaemonLink {
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let response = read_exec_opened(&mut stream).await?;
-            Ok::<_, DaemonClientError>((stream, response))
+            Ok::<_, DaemonClientError>((stream, response, abort))
         })
         .await
         .map_err(|_| {
@@ -759,6 +924,7 @@ impl DaemonLink {
             stream,
             deadline,
             _activity: activity,
+            abort,
         })
     }
 
@@ -827,7 +993,10 @@ impl DaemonLink {
                     "unexpected exec control response"
                 )));
             }
-            serde_json::from_slice(&body).map_err(|error| DaemonClientError::Decode(error.into()))
+            let value = serde_json::from_slice(&body)
+                .map_err(|error| DaemonClientError::Decode(error.into()))?;
+            stream.finish().await?;
+            Ok(value)
         })
         .await
         .map_err(|_| {
@@ -867,12 +1036,33 @@ impl DaemonLink {
             .open_stream()
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let abort = stream.abort_guard();
         write_request(&mut stream, operation, request)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        read_response_json(&mut stream, operation)
-            .await
-            .map_err(map_rpc_error)
+        let result = read_response_json(&mut stream, operation).await;
+        if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
+            abort
+                .finish(&mut stream)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        }
+        result.map_err(map_rpc_error)
+    }
+}
+
+struct CandidateClose(Option<MuxHandle>);
+impl Drop for CandidateClose {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.close();
+        }
+    }
+}
+
+impl Drop for DaemonLink {
+    fn drop(&mut self) {
+        self.handle.close();
     }
 }
 
@@ -956,10 +1146,12 @@ async fn run_inbound_dispatcher(
             }
         };
         if pending.len() >= MAX_PENDING_PREFACES {
+            stream.abort_handle().abort();
             tracing::debug!("rejecting inbound mux stream: too many pending prefaces");
             continue;
         }
         let routes = routes.clone();
+        let abort = stream.abort_guard();
         pending.spawn(async move {
         match tokio::time::timeout(CONTROL_TIMEOUT, read_frame(&mut stream)).await {
             Err(_) => tracing::debug!("inbound mux stream preface timed out"),
@@ -969,7 +1161,7 @@ async fn run_inbound_dispatcher(
                     Ok(accept) => {
                         let sender = routes.lock().await.get(&accept.forward_id).cloned();
                         if let Some(sender) = sender {
-                            if let Err(error) = sender.try_send(InboundForward { stream, accept }) {
+                            if let Err(error) = sender.try_send(InboundForward { stream, accept, abort }) {
                                 tracing::debug!(%error, "forward route unavailable; rejecting stream");
                             }
                         } else {
@@ -1101,6 +1293,56 @@ fn capabilities() -> Vec<String> {
     vec!["mux".to_string(), "rpc".to_string(), "forward".to_string()]
 }
 
+fn metadata_instance_id(value: &str) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    if let Some(raw) = value.strip_prefix("inst_") {
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            let digit = |offset| {
+                raw.as_bytes()
+                    .get(offset)
+                    .copied()
+                    .and_then(|value| (value as char).to_digit(16))
+                    .unwrap_or(0) as u8
+            };
+            *byte = (digit(index * 2) << 4) | digit(index * 2 + 1);
+        }
+    } else {
+        // The C++ daemon's runtime instance string is copied into the fixed
+        // wire id as bytes. Preserve its source identity string unchanged.
+        let length = value.len().min(bytes.len());
+        bytes[..length].copy_from_slice(&value.as_bytes()[..length]);
+    }
+    bytes
+}
+
+#[cfg(test)]
+pub(crate) fn test_metadata(
+    daemon_id: &str,
+    instance_id: &str,
+) -> remote_exec_proto::rpc::TargetInfoResponse {
+    remote_exec_proto::rpc::TargetInfoResponse {
+        exec_yield_policy: remote_exec_host::config::YieldTimeConfig::default().into(),
+        target: daemon_id.into(),
+        daemon_id: daemon_id.into(),
+        daemon_instance_id: instance_id.into(),
+        identity: remote_exec_proto::rpc::DaemonIdentity {
+            daemon_version: "test".into(),
+            hostname: "test".into(),
+            platform: "test".into(),
+            arch: "test".into(),
+        },
+        capabilities: remote_exec_proto::rpc::TargetCapabilities {
+            supports_exec: true,
+            supports_apply_patch: true,
+            supports_pty: false,
+            supports_port_forward: true,
+            supports_file_tools: true,
+        },
+        supports_image_read: true,
+        supports_transfer_compression: false,
+    }
+}
+
 #[cfg(test)]
 fn hex_id(bytes: &[u8; 16]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -1210,7 +1452,7 @@ mod inbound_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::DaemonLink;
+    use super::*;
     use crate::config::{TargetConfig, TargetTimeoutConfig};
     use remote_exec_mux::RpcOperation;
     use remote_exec_proto::wire_contract::{ForwardProtocol, ForwardRegister, ForwardRole};
@@ -1260,17 +1502,31 @@ mod tests {
                 instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
                 connection_id: "slow-connection".to_string(),
                 capabilities: vec!["rpc".to_string()],
+                metadata: test_metadata("slow-daemon", &format!("inst_{}", hex_id(&[7; 16]))),
             };
             let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
+            let (kind, body) = read_frame(&mut control).await.unwrap();
+            assert_eq!(kind, MessageKind::Activate);
+            let activate: Activate = serde_json::from_slice(&body).unwrap();
+            write_json(
+                &mut control,
+                MessageKind::Activated,
+                &Activated {
+                    connection_id: activate.connection_id,
+                },
+            )
+            .await
+            .unwrap();
             while let Some(mut stream) = inbound.recv().await {
                 let _ = remote_exec_mux::read_frame(&mut stream).await;
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });
 
-        let link = DaemonLink::connect_io("slow-daemon", Box::new(client_io), "broker")
+        let mut link = DaemonLink::connect_io("slow-daemon", Box::new(client_io), "broker")
             .await
             .unwrap();
+        link.activate().await.unwrap();
         let result = link
             .rpc_with_timeout::<_, remote_exec_proto::rpc::FileReadResponse>(
                 RpcOperation::FileRead,
@@ -1337,6 +1593,7 @@ mod tests {
             allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: 64,
+            max_connections: 256,
             max_forward_streams_per_broker: 256,
             max_transcript_bytes_per_broker: 1024 * 1024 * 1024,
             listen: addr,
@@ -1401,6 +1658,106 @@ mod tests {
         let _ = right_handle.await;
     }
 
+    #[tokio::test]
+    async fn duplicate_runtime_daemon_is_rejected_before_activation_and_target_recovers_after_rebind()
+     {
+        let (addr, _first_dir, first_shutdown, first_server) = spawn_daemon().await;
+        let (other, _second_dir, second_shutdown, second_server) =
+            spawn_daemon_with_id("daemon-b").await;
+        let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+        let first_binding = directory.target("first");
+        let second_binding = directory.target("second");
+        let config = target_config(addr);
+        let first = DaemonLink::connect_bound("first", &config, "broker", &first_binding)
+            .await
+            .unwrap();
+        let rejected =
+            DaemonLink::connect_bound("second", &config, "broker", &second_binding).await;
+        match rejected {
+            Err(error) => {
+                assert!(error.is_connection_rejected());
+                assert!(
+                    error
+                        .to_string()
+                        .contains("already bound to target `first`")
+                );
+            }
+            Ok(_) => panic!("two targets cannot activate the same daemon"),
+        }
+        first.ping().await.unwrap();
+        drop(first);
+        assert!(
+            DaemonLink::connect_bound("second", &config, "broker", &second_binding)
+                .await
+                .is_err(),
+            "a transport disconnect must retain its target identity claim"
+        );
+        let rebound =
+            DaemonLink::connect_bound("second", &target_config(other), "broker", &second_binding)
+                .await
+                .unwrap();
+        rebound.ping().await.unwrap();
+        assert_eq!(rebound.welcome.daemon_id, "daemon-b");
+        drop(rebound);
+        let _ = first_shutdown.send(());
+        let _ = second_shutdown.send(());
+        first_server.await.unwrap().unwrap();
+        second_server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_validation_and_abandoned_candidate_preserve_the_current_connection() {
+        let (addr, _dir, shutdown, server) = spawn_daemon().await;
+        let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+        let binding = directory.target("builder-a");
+        let config = target_config(addr);
+        let first = DaemonLink::connect_bound("builder-a", &config, "broker", &binding)
+            .await
+            .unwrap();
+        let mut invalid = config.clone();
+        invalid.expected_daemon_name = Some("wrong-name".into());
+        assert!(
+            DaemonLink::connect_bound("builder-a", &invalid, "broker", &binding)
+                .await
+                .is_err()
+        );
+        first.ping().await.unwrap();
+        let io = connect_transport(&config, &config.base_url).await.unwrap();
+        let candidate = DaemonLink::connect_io("builder-a", io, "broker")
+            .await
+            .unwrap();
+        drop(candidate);
+        first.ping().await.unwrap();
+        drop(first);
+        let _ = shutdown.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_direct_candidate_remains_joinable_by_its_target_owner() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = target_config(listener.local_addr().unwrap());
+        let binding = crate::daemon_client::DaemonIdentityDirectory::default().target("builder-a");
+        let candidate_owner = binding.clone();
+        let task = tokio::spawn(async move {
+            DaemonLink::connect_bound("builder-a", &config, "broker", &candidate_owner).await
+        });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut first = [0; 1];
+        peer.read_exact(&mut first).await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(1), binding.join_candidate())
+            .await
+            .expect("target owner must join its cancelled handshake driver");
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut remaining))
+            .await
+            .expect("joined candidate must have dropped its actual transport")
+            .unwrap();
+    }
+
     #[cfg(feature = "broker-tls")]
     #[tokio::test]
     async fn tls_alternative_uses_its_own_server_name() {
@@ -1453,9 +1810,14 @@ mod tests {
             expected_daemon_name: Some("builder-a".to_string()),
             expected_daemon_id: Some("daemon-a".to_string()),
         };
-        let rejected =
-            DaemonLink::connect_candidate("builder-a", &config, "broker-test", &config.base_url)
-                .await;
+        let rejected = DaemonLink::connect_candidate(
+            "builder-a",
+            &config,
+            "broker-test",
+            &config.base_url,
+            &crate::daemon_client::DaemonIdentityDirectory::default().target("builder-a"),
+        )
+        .await;
         match rejected {
             Err(error) => assert!(error.is_connection_rejected(), "{error}"),
             Ok(_) => panic!("IP candidate without a matching IP SAN must be rejected"),
@@ -1675,6 +2037,24 @@ pub(crate) mod health_tests {
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
                 connection_id: "test".into(),
                 capabilities: vec!["rpc".into()],
+                metadata: test_metadata("test", &format!("inst_{}", hex_id(&[1; 16]))),
+            },
+        )
+        .await
+        .unwrap();
+        let mut link = connecting.await.unwrap().unwrap();
+        let activation = tokio::spawn(async move {
+            link.activate().await.unwrap();
+            link
+        });
+        let (kind, body) = read_frame(&mut control).await.unwrap();
+        assert_eq!(kind, MessageKind::Activate);
+        let activate: Activate = serde_json::from_slice(&body).unwrap();
+        write_json(
+            &mut control,
+            MessageKind::Activated,
+            &Activated {
+                connection_id: activate.connection_id,
             },
         )
         .await
@@ -1682,7 +2062,7 @@ pub(crate) mod health_tests {
         tokio::io::AsyncWriteExt::shutdown(&mut control)
             .await
             .unwrap();
-        let link = Arc::new(connecting.await.unwrap().unwrap());
+        let link = Arc::new(activation.await.unwrap());
         drop(control);
         (link, handle, inbound, gate)
     }

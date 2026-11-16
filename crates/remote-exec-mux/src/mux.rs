@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::FutureExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -21,6 +20,81 @@ impl<T> BoxedIoStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 pub type BoxedIo = Box<dyn BoxedIoStream>;
 /// A yamux stream exposed with Tokio I/O traits.
 pub type MuxStream = crate::frame::Framed<Compat<yamux::Stream>>;
+
+/// An explicit whole-stream cancellation, independent of its write-side FIN.
+#[derive(Clone)]
+pub struct StreamAbortHandle(yamux::AbortHandle);
+
+impl StreamAbortHandle {
+    pub fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+/// Aborts on cancellation/error; successful business completion consumes it.
+pub struct StreamAbortGuard(Option<StreamAbortHandle>);
+
+impl StreamAbortGuard {
+    pub fn disarm(mut self) {
+        self.0.take();
+    }
+
+    /// Complete the normal write direction before relinquishing cancellation.
+    pub async fn finish<W: tokio::io::AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        let mut guard = self;
+        guard.finish_ref(writer).await
+    }
+
+    pub async fn finish_ref<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        tokio::io::AsyncWriteExt::shutdown(writer).await?;
+        self.0.take();
+        Ok(())
+    }
+
+    /// A typed error is a normal terminal reply when its frame and FIN complete.
+    pub async fn reject<W: crate::FrameWrite + tokio::io::AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        error: &remote_exec_proto::error::Error,
+    ) -> Result<(), MuxError> {
+        let mut guard = self;
+        guard.reject_ref(writer, error).await
+    }
+
+    pub async fn reject_ref<W: crate::FrameWrite + tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        error: &remote_exec_proto::error::Error,
+    ) -> Result<(), MuxError> {
+        crate::write_error(writer, error).await?;
+        self.finish_ref(writer).await?;
+        Ok(())
+    }
+}
+
+impl Drop for StreamAbortGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl MuxStream {
+    pub fn abort_handle(&self) -> StreamAbortHandle {
+        StreamAbortHandle(self.get_ref().get_ref().abort_handle())
+    }
+
+    pub fn abort_guard(&self) -> StreamAbortGuard {
+        StreamAbortGuard(Some(self.abort_handle()))
+    }
+}
 
 /// Connection lifecycle as observed by the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +113,7 @@ pub struct MuxHandle {
     state: watch::Receiver<MuxState>,
     read_bytes: Arc<AtomicU64>,
     close: tokio_util::sync::CancellationToken,
+    stopped: tokio_util::sync::CancellationToken,
 }
 
 impl MuxHandle {
@@ -87,6 +162,11 @@ impl MuxHandle {
     /// Request local transport shutdown; observe `state` for completed closure.
     pub fn close(&self) {
         self.close.cancel();
+    }
+
+    /// Wait until the driver has dropped its actual transport and stream resources.
+    pub async fn wait_closed(&self) {
+        self.stopped.cancelled().await;
     }
 
     /// Total bytes read from the transport socket.
@@ -154,7 +234,9 @@ fn start(
     let (state_tx, state_rx) = watch::channel(MuxState::Open);
     let read_bytes = Arc::new(AtomicU64::new(0));
     let close = tokio_util::sync::CancellationToken::new();
-    tokio::spawn(run_connection(
+    let stopped = tokio_util::sync::CancellationToken::new();
+    let finished = stopped.clone().drop_guard();
+    let driver = run_connection(
         ActivityIo {
             inner: socket,
             read_bytes: read_bytes.clone(),
@@ -166,7 +248,11 @@ fn start(
         inbound_tx,
         state_tx,
         close.clone(),
-    ));
+    );
+    tokio::spawn(async move {
+        driver.await;
+        drop(finished);
+    });
     (
         MuxHandle {
             command_tx,
@@ -174,6 +260,7 @@ fn start(
             state: state_rx.clone(),
             read_bytes,
             close,
+            stopped,
         },
         inbound_rx,
         state_rx,
@@ -240,32 +327,17 @@ async fn run_connection(
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
     let mut pending_probe: Option<PendingProbe> = None;
     let reason = loop {
-        if let Some(reply) = pending_open.take() {
-            if reply.is_closed() {
-                continue;
-            }
-            match futures_util::future::poll_fn(|cx| connection.poll_new_outbound(cx))
-                .now_or_never()
-            {
-                Some(Ok(stream)) => {
-                    let _ = reply.send(Ok(MuxStream::new(stream.compat())));
-                }
-                Some(Err(error @ yamux::ConnectionError::TooManyStreams)) => {
-                    let _ = reply.send(Err(error.into()));
-                }
-                Some(Err(error)) => {
-                    let reason = error.to_string();
-                    let _ = reply.send(Err(error.into()));
-                    break Some(reason);
-                }
-                None => pending_open = Some(reply),
-            }
-        }
-
         let probe_deadline = pending_probe.as_ref().map(|pending| pending.probe.deadline);
         let can_accept_probe = pending_probe.is_none();
+        let has_pending_open = pending_open.is_some();
         tokio::select! {
             _ = close.cancelled() => break Some("mux connection closed locally".to_string()),
+            _ = async {
+                match pending_open.as_mut() {
+                    Some(reply) => reply.closed().await,
+                    None => std::future::pending().await,
+                }
+            } => { pending_open = None; }
             _ = async {
                 match pending_probe.as_mut() {
                     Some(pending) => pending.probe.reply.closed().await,
@@ -312,15 +384,33 @@ async fn run_connection(
             }
             event = futures_util::future::poll_fn(|cx| {
                 let inbound = connection.poll_next_inbound(cx);
+                let opened = if has_pending_open {
+                    connection.poll_new_outbound(cx)
+                } else { Poll::Pending };
                 // A Pong can be processed without producing a new stream.
                 let pong = connection.take_ping_ack();
-                if inbound.is_ready() || pong.is_some() {
-                    Poll::Ready((inbound, pong))
+                if inbound.is_ready() || opened.is_ready() || pong.is_some() {
+                    Poll::Ready((inbound, opened, pong))
                 } else {
                     Poll::Pending
                 }
             }) => {
-                let (inbound, pong) = event;
+                let (inbound, opened, pong) = event;
+                if let Poll::Ready(result) = opened {
+                    let reply = pending_open.take().expect("polled an open interest");
+                    match result {
+                        Ok(stream) => {
+                            let stream = MuxStream::new(stream.compat());
+                            if let Err(Ok(stream)) = reply.send(Ok(stream)) { stream.abort_handle().abort(); }
+                        }
+                        Err(error @ yamux::ConnectionError::TooManyStreams) => { let _ = reply.send(Err(error.into())); }
+                        Err(error) => {
+                            let reason = error.to_string();
+                            let _ = reply.send(Err(error.into()));
+                            break Some(reason);
+                        }
+                    }
+                }
                 if let Some((id, _)) = pong {
                     if pending_probe.as_ref().is_some_and(|pending| pending.id == id) {
                         let pending = pending_probe.take().expect("matching probe exists");

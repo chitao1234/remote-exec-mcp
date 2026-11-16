@@ -125,7 +125,14 @@ impl ReceiveState {
         io: &mut R,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
+        let mut budget = 64;
+        let mut bytes_budget = 256 * 1024;
         while self.body.is_empty() {
+            if budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            budget -= 1;
             let mut byte = [0u8; 1];
             let mut buffer = ReadBuf::new(&mut byte);
             ready!(Pin::new(&mut *io).poll_read(cx, &mut buffer))?;
@@ -152,12 +159,19 @@ impl ReceiveState {
             }
         }
         while self.received < self.body.len() {
-            let mut buffer = ReadBuf::new(&mut self.body[self.received..]);
+            if budget == 0 || bytes_budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            budget -= 1;
+            let end = self.body.len().min(self.received + bytes_budget);
+            let mut buffer = ReadBuf::new(&mut self.body[self.received..end]);
             ready!(Pin::new(&mut *io).poll_read(cx, &mut buffer))?;
             if buffer.filled().is_empty() {
                 return Poll::Ready(Err(FrameError::Truncated));
             }
             self.received += buffer.filled().len();
+            bytes_budget -= buffer.filled().len();
         }
         let Some(kind) = MessageKind::from_id(self.body[0]) else {
             return Poll::Ready(Err(FrameError::InvalidKind));
@@ -212,8 +226,16 @@ impl SendState {
         let Some(frame) = &self.frame else {
             return Poll::Ready(Ok(()));
         };
+        let mut budget = 64;
+        let mut bytes_budget = 256 * 1024;
         while self.sent < frame.len() {
-            let written = ready!(Pin::new(&mut *io).poll_write(cx, &frame[self.sent..]))?;
+            if budget == 0 || bytes_budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            budget -= 1;
+            let end = frame.len().min(self.sent + bytes_budget);
+            let written = ready!(Pin::new(&mut *io).poll_write(cx, &frame[self.sent..end]))?;
             if written == 0 {
                 return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
@@ -222,6 +244,7 @@ impl SendState {
                 .into()));
             }
             self.sent += written;
+            bytes_budget -= written;
         }
         ready!(Pin::new(io).poll_flush(cx))?;
         self.frame = None;

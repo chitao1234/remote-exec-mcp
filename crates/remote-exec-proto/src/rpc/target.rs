@@ -25,7 +25,7 @@ impl TargetCapabilities {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TargetInfoResponse {
     pub exec_yield_policy: crate::wire_contract::ExecYieldPolicy,
     pub target: String,

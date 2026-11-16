@@ -8,24 +8,25 @@
 // at https://www.apache.org/licenses/LICENSE-2.0 and a copy of the MIT license
 // at https://opensource.org/licenses/MIT.
 
+use crate::ConnectionError;
 use crate::connection::rtt::Rtt;
 use crate::frame::header::ACK;
-use crate::ConnectionError;
 use crate::{
-    chunks::Chunks,
-    connection::{self, rtt, StreamCommand},
-    frame::{
-        header::{Data, Header, StreamId, WindowUpdate},
-        Frame,
-    },
     Config, DEFAULT_CREDIT,
+    chunks::Chunks,
+    connection::{self, StreamCommand, rtt},
+    frame::{
+        Frame,
+        header::{Data, Header, StreamId, WindowUpdate},
+    },
 };
 use flow_control::FlowController;
 use futures::{
+    SinkExt,
     channel::mpsc,
     future::Either,
     io::{AsyncRead, AsyncWrite},
-    ready, SinkExt,
+    ready,
 };
 use parking_lot::{Mutex, MutexGuard};
 use std::{
@@ -107,6 +108,41 @@ pub struct Stream {
     window_update_sender: mpsc::Sender<StreamCommand>,
     flag: Flag,
     shared: Arc<Mutex<Shared>>,
+    abort: AbortHandle,
+}
+
+/// A cancellation interest in one stream, including after write-side FIN.
+#[derive(Clone)]
+pub struct AbortHandle(Arc<AbortControl>);
+
+struct AbortControl {
+    sender: Mutex<mpsc::Sender<StreamCommand>>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl AbortHandle {
+    pub fn abort(&self) {
+        let mut shared = self.0.shared.lock();
+        if !matches!(shared.state(), State::Closed) {
+            shared.reset_requested = true;
+            shared.state = State::Closed;
+        }
+        if let Some(waker) = shared.reader.take() {
+            waker.wake();
+        }
+        if let Some(waker) = shared.writer.take() {
+            waker.wake();
+        }
+        drop(shared);
+        // Existing commands drain in FIFO order before the driver's Drop event.
+        self.0.sender.lock().close_channel();
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.sender.close_channel();
+    }
 }
 
 impl fmt::Debug for Stream {
@@ -134,6 +170,17 @@ impl Stream {
         rtt: rtt::Rtt,
         accumulated_max_stream_windows: Arc<Mutex<usize>>,
     ) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::new(
+            DEFAULT_CREDIT,
+            send_window,
+            accumulated_max_stream_windows,
+            rtt,
+            config.clone(),
+        )));
+        let abort = AbortHandle(Arc::new(AbortControl {
+            sender: Mutex::new(sender.clone()),
+            shared: shared.clone(),
+        }));
         Self {
             id,
             conn,
@@ -141,13 +188,8 @@ impl Stream {
             window_update_sender: sender.clone(),
             sender,
             flag: Flag::Ack,
-            shared: Arc::new(Mutex::new(Shared::new(
-                DEFAULT_CREDIT,
-                send_window,
-                accumulated_max_stream_windows,
-                rtt,
-                config,
-            ))),
+            shared,
+            abort,
         }
     }
 
@@ -159,6 +201,17 @@ impl Stream {
         rtt: rtt::Rtt,
         accumulated_max_stream_windows: Arc<Mutex<usize>>,
     ) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::new(
+            DEFAULT_CREDIT,
+            DEFAULT_CREDIT,
+            accumulated_max_stream_windows,
+            rtt,
+            config.clone(),
+        )));
+        let abort = AbortHandle(Arc::new(AbortControl {
+            sender: Mutex::new(sender.clone()),
+            shared: shared.clone(),
+        }));
         Self {
             id,
             conn,
@@ -166,19 +219,18 @@ impl Stream {
             window_update_sender: sender.clone(),
             sender,
             flag: Flag::Syn,
-            shared: Arc::new(Mutex::new(Shared::new(
-                DEFAULT_CREDIT,
-                DEFAULT_CREDIT,
-                accumulated_max_stream_windows,
-                rtt,
-                config,
-            ))),
+            shared,
+            abort,
         }
     }
 
     /// Get this stream's identifier.
     pub fn id(&self) -> StreamId {
         self.id
+    }
+
+    pub fn abort_handle(&self) -> AbortHandle {
+        self.abort.clone()
     }
 
     pub fn is_write_closed(&self) -> bool {
@@ -240,10 +292,11 @@ impl Stream {
             return Poll::Ready(Ok(()));
         }
 
-        ready!(self
-            .window_update_sender
-            .poll_ready(cx)
-            .map_err(|_| self.write_zero_err())?);
+        ready!(
+            self.window_update_sender
+                .poll_ready(cx)
+                .map_err(|_| self.write_zero_err())?
+        );
 
         let Some(credit) = self.shared.lock().next_window_update() else {
             return Poll::Ready(Ok(()));
@@ -380,10 +433,11 @@ impl AsyncWrite for Stream {
         cx: &mut Context,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self
-            .sender
-            .poll_ready(cx)
-            .map_err(|_| self.write_zero_err())?);
+        ready!(
+            self.sender
+                .poll_ready(cx)
+                .map_err(|_| self.write_zero_err())?
+        );
         let body = {
             let mut shared = self.shared();
             if !shared.state().can_write() {
@@ -430,13 +484,14 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        if self.is_closed() {
+        if !self.shared().state().can_write() {
             return Poll::Ready(Ok(()));
         }
-        ready!(self
-            .sender
-            .poll_ready(cx)
-            .map_err(|_| self.write_zero_err())?);
+        ready!(
+            self.sender
+                .poll_ready(cx)
+                .map_err(|_| self.write_zero_err())?
+        );
         let ack = if self.flag == Flag::Ack {
             self.flag = Flag::None;
             true
@@ -461,6 +516,7 @@ pub(crate) struct Shared {
     pub(crate) buffer: Chunks,
     pub(crate) reader: Option<Waker>,
     pub(crate) writer: Option<Waker>,
+    pub(crate) reset_requested: bool,
 }
 
 impl Shared {
@@ -485,6 +541,7 @@ impl Shared {
             buffer: Chunks::new(),
             reader: None,
             writer: None,
+            reset_requested: false,
         }
     }
 
@@ -562,7 +619,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::task::{waker, ArcWake};
+    use futures::task::{ArcWake, waker};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A [`Waker`] that only records whether it has been woken.
@@ -609,20 +666,26 @@ mod tests {
         let mut read_cx = Context::from_waker(&read_waker_ref);
 
         // The write half queues a frame, filling up the channel.
-        assert!(Pin::new(&mut stream)
-            .poll_write(&mut write_cx, b"hello")
-            .is_ready());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut write_cx, b"hello")
+                .is_ready()
+        );
 
         // It wants to send more, hence it waits for capacity and registers `write_waker`.
-        assert!(Pin::new(&mut stream)
-            .poll_write(&mut write_cx, b"world")
-            .is_pending());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut write_cx, b"world")
+                .is_pending()
+        );
 
         // In the meantime the read half is polled from another task. It sends window updates
         // over the very same channel and thus must not clobber `write_waker`.
-        assert!(Pin::new(&mut stream)
-            .poll_read(&mut read_cx, &mut [0u8; 16])
-            .is_pending());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut read_cx, &mut [0u8; 16])
+                .is_pending()
+        );
 
         // The connection consumes one command, making room for the write half again.
         receiver.try_recv().unwrap();

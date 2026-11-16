@@ -12,7 +12,7 @@ use remote_exec_host::TransferError;
 use remote_exec_host::transfer::stream::{
     ExportEvent, TransferContext, prepare_export, prepare_import, stream_export,
 };
-use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, read_frame, write_error, write_json};
+use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, StreamAbortGuard, read_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -30,6 +30,7 @@ pub(crate) async fn serve_export(
     state: Arc<AppState>,
     cancel: CancellationToken,
 ) {
+    let mut guard = stream.abort_guard();
     let context = TransferContext::from_state(&state);
     let preparation = tokio::select! {
         biased;
@@ -40,7 +41,7 @@ pub(crate) async fn serve_export(
     let prepared = match preparation {
         Ok(prepared) => prepared,
         Err(error) => {
-            reject_transfer(&mut stream, error).await;
+            reject_transfer(&mut guard, &mut stream, error).await;
             return;
         }
     };
@@ -56,22 +57,40 @@ pub(crate) async fn serve_export(
         return;
     }
 
-    let accept: TransferAccept = match read_frame(&mut stream).await {
+    let received = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        frame = read_frame(&mut stream) => frame,
+    };
+    let accept: TransferAccept = match received {
         Ok((MessageKind::TransferAccept, body)) => match serde_json::from_slice(&body) {
             Ok(accept) => accept,
             Err(error) => {
-                reject_invalid(&mut stream, &format!("invalid transfer accept: {error}")).await;
+                reject_invalid(
+                    &mut guard,
+                    &mut stream,
+                    &format!("invalid transfer accept: {error}"),
+                )
+                .await;
                 return;
             }
         },
         Ok((MessageKind::Error, body)) => {
             if let Err(error) = log_remote_error(&body) {
-                reject_invalid(&mut stream, &format!("invalid transfer error: {error}")).await;
+                reject_invalid(
+                    &mut guard,
+                    &mut stream,
+                    &format!("invalid transfer error: {error}"),
+                )
+                .await;
+            } else {
+                let _ = guard.finish_ref(&mut stream).await;
             }
             return;
         }
         Ok((kind, _)) => {
             reject_invalid(
+                &mut guard,
                 &mut stream,
                 &format!("expected transfer accept, received {}", kind.name()),
             )
@@ -84,6 +103,9 @@ pub(crate) async fn serve_export(
         }
     };
 
+    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+        return;
+    }
     let mut events = stream_export(prepared, accept.root_plan.clone(), accept.compression);
     enum Sending {
         Idle,
@@ -121,7 +143,7 @@ pub(crate) async fn serve_export(
             Step::Reset | Step::Flushed(Err(_)) => break,
             Step::Flushed(Ok(())) => {
                 if matches!(sending, Sending::Complete) {
-                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                    let _ = guard.finish_ref(&mut stream).await;
                     return;
                 }
                 sending = Sending::Idle;
@@ -134,7 +156,11 @@ pub(crate) async fn serve_export(
                 continue;
             }
             Step::Input(Err(remote_exec_mux::FrameError::Io(_))) => break,
-            Step::Input(Ok((MessageKind::Error, body))) if log_remote_error(&body).is_ok() => break,
+            Step::Input(Ok((MessageKind::Error, body))) if log_remote_error(&body).is_ok() => {
+                events.stop().await;
+                let _ = guard.finish_ref(&mut stream).await;
+                return;
+            }
             Step::Input(frame) => {
                 events.stop().await;
                 if !matches!(sending, Sending::Idle)
@@ -146,12 +172,13 @@ pub(crate) async fn serve_export(
                     Ok((kind, _)) => format!("unexpected transfer export frame {}", kind.name()),
                     Err(error) => format!("invalid transfer export input: {error}"),
                 };
-                reject_invalid(&mut stream, &reason).await;
+                reject_invalid(&mut guard, &mut stream, &reason).await;
                 return;
             }
             Step::Event(Some(event)) => event,
             Step::Event(None) => {
                 reject_transfer(
+                    &mut guard,
                     &mut stream,
                     TransferError::internal("transfer export stream ended unexpectedly"),
                 )
@@ -190,12 +217,13 @@ pub(crate) async fn serve_export(
                 )
             }
             Err(error) => {
-                reject_transfer(&mut stream, error).await;
+                reject_transfer(&mut guard, &mut stream, error).await;
                 return;
             }
         };
         let Ok(body) = body else {
             reject_transfer(
+                &mut guard,
                 &mut stream,
                 TransferError::internal("unable to encode transfer event"),
             )
@@ -218,6 +246,7 @@ pub(crate) async fn serve_import(
     state: Arc<AppState>,
     cancel: CancellationToken,
 ) {
+    let mut guard = stream.abort_guard();
     let context = TransferContext::from_state(&state);
     let prepared = tokio::select! {
         biased;
@@ -228,11 +257,12 @@ pub(crate) async fn serve_import(
     let (accept, writer) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            reject_transfer(&mut stream, error).await;
+            reject_transfer(&mut guard, &mut stream, error).await;
             return;
         }
     };
     let accepted = tokio::select! {
+        biased;
         _ = cancel.cancelled() => false,
         result = write_json(&mut stream, MessageKind::TransferAccept, &accept) => result.is_ok(),
     };
@@ -241,6 +271,7 @@ pub(crate) async fn serve_import(
     }
     loop {
         let frame = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             frame = read_frame(&mut stream) => frame,
         };
@@ -254,7 +285,7 @@ pub(crate) async fn serve_import(
                         format!("transfer input ended before completion: {error}"),
                     ))
                     .await;
-                reject_transfer(&mut stream, error).await;
+                reject_transfer(&mut guard, &mut stream, error).await;
                 return;
             }
         };
@@ -266,14 +297,19 @@ pub(crate) async fn serve_import(
         };
         match result {
             Ok(Some(summary)) => {
-                let _ = write_json(&mut stream, MessageKind::TransferComplete, &summary).await;
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                if write_json(&mut stream, MessageKind::TransferComplete, &summary)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = guard.finish_ref(&mut stream).await;
                 return;
             }
             Ok(None) => {}
             Err(error) => {
                 let error = writer.fail(error).await;
-                reject_transfer(&mut stream, error).await;
+                reject_transfer(&mut guard, &mut stream, error).await;
                 return;
             }
         }
@@ -324,16 +360,21 @@ async fn apply_import_frame(
     Ok(None)
 }
 
-async fn reject_transfer(stream: &mut MuxStream, error: impl Into<DomainError>) {
-    let error = error.into();
-    let _ = write_error(stream, &error).await;
-    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+async fn reject_transfer(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    error: impl Into<DomainError>,
+) {
+    let _ = guard.reject_ref(stream, &error.into()).await;
 }
 
-async fn reject_invalid(stream: &mut MuxStream, message: &str) {
-    let error = DomainError::new(RpcErrorCode::BadRequest, message);
-    let _ = write_error(stream, &error).await;
-    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {
+    reject_transfer(
+        guard,
+        stream,
+        DomainError::new(RpcErrorCode::BadRequest, message),
+    )
+    .await;
 }
 
 fn log_remote_error(body: &[u8]) -> Result<(), serde_json::Error> {

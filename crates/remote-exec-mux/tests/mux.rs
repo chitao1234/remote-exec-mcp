@@ -89,6 +89,11 @@ async fn handshake_and_rpc_round_trip() {
             daemon_id: "daemon-a".to_string(),
             instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
             connection_id: "conn-a".to_string(),
+            metadata: serde_json::from_str::<Welcome>(include_str!(
+                "../../remote-exec-proto/tests/fixtures/wire/welcome.json"
+            ))
+            .unwrap()
+            .metadata,
             capabilities: vec!["rpc".to_string()],
         },
     )

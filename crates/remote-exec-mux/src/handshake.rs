@@ -54,3 +54,31 @@ pub(crate) fn remote_error(body: &[u8], operation: &str) -> MuxError {
         Err(error) => MuxError::Json(error),
     }
 }
+
+/// Commit a validated candidate on its original handshake stream.
+pub async fn activate(stream: &mut MuxStream, connection_id: &str) -> Result<(), MuxError> {
+    let guard = stream.abort_guard();
+    write_json(
+        stream,
+        MessageKind::Activate,
+        &remote_exec_proto::wire_contract::Activate {
+            connection_id: connection_id.to_string(),
+        },
+    )
+    .await?;
+    let (kind, body) = read_frame(stream).await?;
+    if kind == MessageKind::Error {
+        return Err(remote_error(&body, "activate"));
+    }
+    if kind != MessageKind::Activated {
+        return Err(MuxError::Protocol("expected Activated".into()));
+    }
+    let reply: remote_exec_proto::wire_contract::Activated = serde_json::from_slice(&body)?;
+    if reply.connection_id != connection_id {
+        return Err(MuxError::Protocol(
+            "activation acknowledgement belongs to another connection".into(),
+        ));
+    }
+    guard.disarm();
+    Ok(())
+}

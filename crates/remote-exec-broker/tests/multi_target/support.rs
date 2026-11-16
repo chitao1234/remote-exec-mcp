@@ -427,10 +427,7 @@ impl DaemonFixture {
     }
 
     pub async fn target_info(&self) -> remote_exec_proto::rpc::TargetInfoResponse {
-        use remote_exec_mux::{
-            RpcOperation, read_response_json, read_welcome, start_client, write_hello,
-            write_request,
-        };
+        use remote_exec_mux::{read_welcome, start_client, write_hello};
         let stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
         let (client, _inbound, _state) = start_client(Box::new(stream), yamux::Config::default());
         let mut control = client.open_stream().await.unwrap();
@@ -444,14 +441,10 @@ impl DaemonFixture {
         )
         .await
         .unwrap();
-        let _welcome = read_welcome(&mut control).await.unwrap();
-        let mut rpc = client.open_stream().await.unwrap();
-        write_request(&mut rpc, RpcOperation::TargetInfo, &())
-            .await
-            .unwrap();
-        read_response_json(&mut rpc, RpcOperation::TargetInfo)
-            .await
-            .unwrap()
+        let welcome = read_welcome(&mut control).await.unwrap();
+        client.close();
+        client.wait_closed().await;
+        welcome.metadata
     }
 
     pub fn transcript_dir(&self) -> PathBuf {
@@ -520,6 +513,7 @@ expected_daemon_name = {expected_daemon_name}
             allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: 64,
+            max_connections: 256,
             max_forward_streams_per_broker: 256,
             max_transcript_bytes_per_broker: 1024 * 1024 * 1024,
             listen: self.backend_addr,

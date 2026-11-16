@@ -14,8 +14,20 @@
 namespace {
 
 const std::size_t READ_CHUNK_SIZE = 16U * 1024U;
-const int READ_CALLS_PER_EVENT = 8;
-const std::size_t FLUSH_WRITE_CHUNK = 64U * 1024U;
+const std::size_t DATA_CHUNK = 16U * 1024U;
+const std::size_t PUMP_TURNS = 16U;
+const std::size_t NETWORK_QUEUE_TARGET = 128U * 1024U;
+const std::size_t CONTROL_RESERVE = 64U * 1024U;
+const std::size_t CONNECTION_BUDGET = 32U * 1024U * 1024U;
+// Encoding temporarily owns both a source chunk and its encoded copy.
+const std::size_t ENCODING_RESERVE = DATA_CHUNK + remote_exec::mux::YAMUX_HEADER_LEN;
+const std::size_t DATA_BUDGET = CONNECTION_BUDGET - CONTROL_RESERVE - ENCODING_RESERVE;
+
+remote_exec::mux::Config connection_config() {
+    remote_exec::mux::Config config;
+    config.max_output_bytes = CONTROL_RESERVE;
+    return config;
+}
 // Responses are bounded by the envelope limit, so a larger per-stream queue
 // means the peer is not reading and the stream should be reset.
 const std::size_t MAX_STREAM_QUEUED_BYTES =
@@ -33,10 +45,11 @@ MuxConnection::MuxConnection(
 )
     : id_(id), shard_index_(shard_index), fd_(stream ? stream->native_fd() : INVALID_SOCKET),
       stream_(stream), loop_(loop), service_(service),
-      core_(remote_exec::mux::Mode::Server, remote_exec::mux::Config()),
-      session_options_(session_options), session_(), output_(), output_offset_(0U), pending_(),
-      started_(false), closed_(false), hello_timer_(0U), liveness_timer_(0U), ping_sequence_(0U),
-      pending_ping_(0U), missed_pongs_(0UL) {
+      core_(remote_exec::mux::Mode::Server, connection_config()), session_options_(session_options),
+      session_(), output_(), network_bytes_(0U), application_bytes_(0U), next_outbound_(0U),
+      blocked_senders_(), pump_posted_(false), ready_events_(0), pending_(), started_(false),
+      closed_(false), hello_timer_(0U), liveness_timer_(0U), ping_sequence_(0U), pending_ping_(0U),
+      missed_pongs_(0UL) {
 }
 
 MuxConnection::~MuxConnection() {
@@ -86,18 +99,29 @@ void MuxConnection::start(const std::string& initial_input) {
         std::shared_ptr<MuxConnection> self = weak.lock();
         return self ? self->queued_stream_bytes(stream_id) : static_cast<std::size_t>(0U);
     };
-    options.hello = [weak](const std::string& broker_id) -> std::shared_ptr<MuxBrokerOwner> {
+    options.hello = [weak](const std::string& principal) {
+        if (const auto self = weak.lock())
+            if (self->service_)
+                self->observed_ = self->service_->observe(principal);
+    };
+    options.activate = [weak](const std::string& principal) -> std::shared_ptr<MuxConnectionLease> {
         const auto self = weak.lock();
-        if (!self || self->service_ == nullptr) {
+        if (!self)
             return {};
-        }
-        if (self->hello_timer_ != 0U) {
+        self->lease_ = self->service_
+                           ? self->service_->activate(self->id_, principal, self->observed_)
+                           : std::make_shared<MuxConnectionLease>(
+                                 self->id_,
+                                 std::make_shared<MuxBrokerOwner>(principal)
+                             );
+        if (!self->lease_)
+            return {};
+        if (self->hello_timer_) {
             self->loop_->cancel_timer(self->hello_timer_);
             self->hello_timer_ = 0U;
         }
-        const auto owner = self->service_->on_hello(self->id_, broker_id);
         self->schedule_liveness(false);
-        return owner;
+        return self->lease_;
     };
     options.close = [weak]() {
         std::shared_ptr<MuxConnection> self = weak.lock();
@@ -127,13 +151,18 @@ void MuxConnection::start(const std::string& initial_input) {
             reinterpret_cast<const std::uint8_t*>(initial_input.data()),
             initial_input.size()
         );
+        if (core_.failed() || core_.closed()) {
+            close();
+            return;
+        }
         dispatch_events();
         if (closed_) {
             return;
         }
-        flush();
+        request_pump();
     } else {
         update_interest();
+        request_pump(); // A reverse registration can leave plaintext inside TLS.
     }
 }
 
@@ -143,6 +172,8 @@ void MuxConnection::close() {
     }
     std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
+    if (lease_)
+        lease_->valid.store(false);
     if (liveness_timer_ != 0U && loop_ != nullptr) {
         loop_->cancel_timer(liveness_timer_);
         liveness_timer_ = 0U;
@@ -156,7 +187,8 @@ void MuxConnection::close() {
     }
     pending_.clear();
     output_.clear();
-    output_offset_ = 0U;
+    network_bytes_ = 0U;
+    application_bytes_ = 0U;
     if (loop_ != nullptr && fd_ != INVALID_SOCKET) {
         loop_->remove(fd_);
     }
@@ -201,163 +233,224 @@ std::size_t MuxConnection::shard_index() const {
 }
 
 void MuxConnection::on_events(int bits) {
-    if (closed_) {
+    if (closed_)
         return;
-    }
-    if ((bits & IO_READ) != 0) {
-        on_readable();
-    }
-    if (!closed_ && (bits & IO_WRITE) != 0) {
-        flush();
-    }
+    ready_events_ |= bits;
+    request_pump();
 }
-
-void MuxConnection::on_readable() {
-    if (closed_ || !stream_) {
+void MuxConnection::request_pump(bool rescan) {
+    if (rescan)
+        scans_left_ = pending_.size();
+    if (closed_ || pump_posted_)
         return;
-    }
-
-    char buffer[READ_CHUNK_SIZE];
-    for (int call = 0; call < READ_CALLS_PER_EVENT; ++call) {
-        const ReadResult result = stream_->read(buffer, sizeof(buffer));
-        if (result.status == IoStatus::Ok) {
-            if (result.bytes == 0U) {
-                close();
-                return;
-            }
-            core_.on_input(reinterpret_cast<const std::uint8_t*>(buffer), result.bytes);
-            dispatch_events();
-            if (closed_) {
-                return;
-            }
-            flush();
-            if (closed_) {
-                return;
-            }
-            continue;
+    pump_posted_ = true;
+    const std::weak_ptr<MuxConnection> weak = shared_from_this();
+    loop_->post([weak]() {
+        if (const auto self = weak.lock()) {
+            self->pump_posted_ = false;
+            self->pump();
         }
-        if (result.status == IoStatus::WouldBlock) {
-            update_interest();
+    });
+}
+std::size_t MuxConnection::buffered_bytes() const {
+    return application_bytes_ + network_bytes_ + core_.output_bytes();
+}
+void MuxConnection::pump() {
+    if (closed_)
+        return;
+    wake_senders();
+    for (unsigned sent = 0U; sent < 16U && !writable_notifications_.empty() && !closed_; ++sent) {
+        const auto id = *writable_notifications_.begin();
+        writable_notifications_.erase(writable_notifications_.begin());
+        if (session_)
+            session_->on_stream_writable(id);
+    }
+    for (std::size_t turn = 0U; turn < PUMP_TURNS && !closed_; ++turn) {
+        const auto transport = stream_->progress_transport(ready_events_);
+        if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof) {
+            close();
             return;
         }
-        close();
-        return;
-    }
-    update_interest();
-}
-
-void MuxConnection::flush() {
-    if (closed_) {
-        return;
-    }
-    append_core_output();
-    if (!drain_network()) {
-        update_interest();
-        return;
-    }
-
-    bool progress = true;
-    while (progress && !closed_) {
-        progress = false;
-        std::map<std::uint32_t, Outbound>::iterator it = pending_.begin();
-        while (it != pending_.end()) {
-            const std::uint32_t stream_id = it->first;
-            Outbound& outbound = it->second;
-
-            if (outbound.offset < outbound.data.size()) {
-                const std::uint32_t window = core_.send_window(stream_id);
-                const std::size_t remaining = outbound.data.size() - outbound.offset;
-                std::size_t take = std::min<std::size_t>(remaining, window);
-                take = std::min<std::size_t>(take, FLUSH_WRITE_CHUNK);
-                if (take > 0U
-                    && !core_.write_stream(
-                        stream_id,
-                        outbound.data.data() + outbound.offset,
-                        take
-                    )) {
-                    break;
-                }
-                if (take > 0U) {
-                    outbound.offset += take;
-                    notify_writable(stream_id);
-                    progress = true;
-                }
-            }
-
-            if (outbound.offset >= outbound.data.size() && outbound.finish && !outbound.fin_sent) {
-                if (!core_.finish_stream(stream_id)) {
-                    break;
-                }
-                outbound.fin_sent = true;
-                progress = true;
-            }
-
-            if (outbound.fin_sent) {
-                it = pending_.erase(it);
-            } else {
-                ++it;
-            }
+        bool progress = transport.bytes != 0U;
+        // A write continuation can require READ; restore that write before
+        // asking TLS to begin a different operation on the same readiness.
+        if (!output_.empty())
+            progress = write_once() || progress;
+        if (closed_)
+            return;
+        if (stream_->buffered_read() || (ready_events_ & stream_->read_events()))
+            progress = read_once() || progress;
+        if (closed_)
+            return;
+        if (core_.failed() || core_.closed()) {
+            close();
+            return;
         }
-
         append_core_output();
-        if (!drain_network()) {
+        if (closed_)
+            return;
+        if (network_bytes_ < NETWORK_QUEUE_TARGET)
+            progress = encode_round() || progress;
+        append_core_output();
+        if (closed_)
+            return;
+        if (!output_.empty())
+            progress = write_once() || progress;
+        if (closed_)
+            return;
+        if (!progress) {
             update_interest();
+            if (sender_scans_left_ || !writable_notifications_.empty())
+                request_pump(false);
             return;
         }
     }
-
-    if (core_.failed() || core_.closed()) {
-        close();
-        return;
-    }
     update_interest();
+    // Exactly one deferred continuation gives other sockets/timers a turn.
+    request_pump(false);
 }
-
-bool MuxConnection::drain_network() {
-    if (closed_ || !stream_) {
-        return false;
-    }
-    while (output_offset_ < output_.size()) {
-        const WriteResult result = stream_->write(
-            reinterpret_cast<const char*>(output_.data() + output_offset_),
-            output_.size() - output_offset_
-        );
-        if (result.status == IoStatus::Ok) {
-            if (result.bytes == 0U) {
-                close();
-                return false;
-            }
-            output_offset_ += result.bytes;
-            continue;
-        }
-        if (result.status == IoStatus::WouldBlock) {
+bool MuxConnection::read_once() {
+    const auto result = stream_->read(read_buffer_, sizeof(read_buffer_));
+    if (result.status == IoStatus::Ok && result.bytes) {
+        core_.on_input(reinterpret_cast<const std::uint8_t*>(read_buffer_), result.bytes);
+        if (core_.failed() || core_.closed()) {
+            close(); // A parsed fatal terminates the entire batch before dispatch.
             return false;
         }
-        close();
+        dispatch_events();
+        return true;
+    }
+    if (result.status == IoStatus::WouldBlock) {
+        ready_events_ &= ~stream_->read_events();
         return false;
     }
-    output_.clear();
-    output_offset_ = 0U;
-    return true;
+    close();
+    return false;
 }
-
-void MuxConnection::append_core_output() {
-    if (output_offset_ > 0U) {
-        if (output_offset_ >= output_.size()) {
-            output_.clear();
-            output_offset_ = 0U;
-        } else {
-            output_.erase(
-                output_.begin(),
-                output_.begin() + static_cast<std::ptrdiff_t>(output_offset_)
-            );
-            output_offset_ = 0U;
+bool MuxConnection::write_once() {
+    auto& chunk = output_.front();
+    const int needs = stream_->write_events();
+    if (!needs || (chunk.wait && !(ready_events_ & needs)))
+        return false;
+    if (!chunk.attempt)
+        chunk.attempt = std::min<std::size_t>(chunk.data.size() - chunk.offset, 64U * 1024U);
+    const auto result = stream_->write(
+        reinterpret_cast<const char*>(chunk.data.data() + chunk.offset),
+        chunk.attempt
+    );
+    if (result.status == IoStatus::Ok && result.bytes) {
+        chunk.offset += result.bytes;
+        chunk.attempt = 0U;
+        chunk.wait = 0;
+        if (chunk.offset == chunk.data.size()) {
+            network_bytes_ -= chunk.data.size();
+            output_.pop_front();
+        }
+        sender_scans_left_ = blocked_senders_.size();
+        return true;
+    }
+    if (result.status == IoStatus::WouldBlock) {
+        chunk.wait = stream_->write_events();
+        ready_events_ &= ~chunk.wait;
+        return false;
+    }
+    close();
+    return false;
+}
+bool MuxConnection::encode_round() {
+    if (pending_.empty() || !scans_left_)
+        return false;
+    for (unsigned scanned = 0U; scanned < 16U && scans_left_ && !pending_.empty(); ++scanned) {
+        auto it = pending_.lower_bound(next_outbound_);
+        if (it == pending_.end())
+            it = pending_.begin();
+        const auto id = it->first;
+        auto& pending = it->second;
+        next_outbound_ = id + 1U;
+        --scans_left_;
+        const auto remaining = pending.chunks.empty()
+                                   ? 0U
+                                   : pending.chunks.front().size - pending.chunks.front().offset;
+        const auto take = std::min<std::size_t>(remaining, core_.send_window(id));
+        if (!take && (remaining || !pending.finish))
+            continue;
+        const auto header = remote_exec::mux::YAMUX_HEADER_LEN;
+        const auto reserved_header = std::min(pending.headers, header);
+        // Charge the encoded copy while its source allocation is still alive.
+        // One reserved chunk guarantees progress without releasing a prefix
+        // charge whose physical allocation has not actually been freed.
+        if (buffered_bytes() + take + header - reserved_header
+            > CONNECTION_BUDGET - CONTROL_RESERVE)
+            continue;
+        const bool accepted =
+            take ? core_.write_stream(
+                       id,
+                       pending.chunks.front().data.get() + pending.chunks.front().offset,
+                       take
+                   )
+                 : core_.finish_stream(id);
+        if (!accepted)
+            continue;
+        pending.headers -= reserved_header;
+        application_bytes_ -= reserved_header;
+        if (take) {
+            auto& chunk = pending.chunks.front();
+            chunk.offset += take;
+            if (chunk.offset == chunk.size) {
+                application_bytes_ -= chunk.size;
+                pending.retained -= chunk.size;
+                pending.chunks.pop_front();
+            }
+        }
+        if (!take || (pending.chunks.empty() && !pending.finish)) {
+            application_bytes_ -= pending.headers;
+            pending_.erase(it);
+        }
+        scans_left_ = pending_.size();
+        return true;
+    }
+    return scans_left_ != 0U; // Bounded search continues on another pump turn.
+}
+void MuxConnection::wake_senders() {
+    for (unsigned scanned = 0U; scanned < 16U && sender_scans_left_ && !blocked_senders_.empty();
+         ++scanned) {
+        auto it = blocked_senders_.lower_bound(next_sender_);
+        if (it == blocked_senders_.end())
+            it = blocked_senders_.begin();
+        const auto id = *it;
+        next_sender_ = id + 1U;
+        --sender_scans_left_;
+        if (buffered_bytes() < DATA_BUDGET && queued_stream_bytes(id) < MAX_STREAM_QUEUED_BYTES) {
+            blocked_senders_.erase(it);
+            writable_notifications_.insert(id);
         }
     }
-    std::vector<std::uint8_t> more = core_.take_output();
-    if (!more.empty()) {
-        output_.insert(output_.end(), more.begin(), more.end());
+    if (blocked_senders_.empty())
+        sender_scans_left_ = 0U;
+}
+void MuxConnection::append_core_output() {
+    if (network_bytes_ >= NETWORK_QUEUE_TARGET)
+        return; // Retain/coalesce finite control work in core while socket is blocked.
+    auto bytes = core_.take_output();
+    if (bytes.empty())
+        return;
+    network_bytes_ += bytes.size();
+    if (buffered_bytes() > CONNECTION_BUDGET) {
+        close(); // Required control traffic exhausted its finite reserved space.
+        return;
     }
+    output_.emplace_back(std::move(bytes));
+}
+void MuxConnection::discard_pending(std::uint32_t id) {
+    const auto found = pending_.find(id);
+    if (found != pending_.end()) {
+        application_bytes_ -= found->second.retained + found->second.headers;
+        pending_.erase(found);
+    }
+    blocked_senders_.erase(id);
+    writable_notifications_.erase(id);
+    sender_scans_left_ = blocked_senders_.size();
+    request_pump();
 }
 
 void MuxConnection::dispatch_events() {
@@ -382,7 +475,7 @@ void MuxConnection::dispatch_events() {
             }
             break;
         case remote_exec::mux::EventType::StreamReset:
-            pending_.erase(event.stream_id);
+            discard_pending(event.stream_id);
             if (session_) {
                 session_->on_stream_reset(event.stream_id);
             }
@@ -455,29 +548,16 @@ void MuxConnection::probe_liveness() {
         return;
     }
     schedule_liveness(true);
-    flush();
+    request_pump();
 }
 
 void MuxConnection::update_interest() {
-    if (closed_ || loop_ == nullptr || fd_ == INVALID_SOCKET) {
+    if (closed_ || !stream_)
         return;
-    }
-
-    int fallback = IO_READ;
-    if (!output_.empty()) {
-        fallback |= IO_WRITE;
-    }
-    for (std::map<std::uint32_t, Outbound>::const_iterator it = pending_.begin();
-         it != pending_.end();
-         ++it) {
-        if (it->second.offset < it->second.data.size() && core_.send_window(it->first) > 0U) {
-            fallback |= IO_WRITE;
-            break;
-        }
-    }
-
-    const int wanted = stream_ ? stream_->wanted_events() : 0;
-    loop_->set_interest(fd_, wanted != 0 ? wanted : fallback);
+    int wanted = stream_->read_events() | stream_->transport_events();
+    if (!output_.empty())
+        wanted |= stream_->write_events();
+    loop_->set_interest(fd_, wanted);
 }
 
 MuxSendResult MuxConnection::send_stream(
@@ -485,7 +565,9 @@ MuxSendResult MuxConnection::send_stream(
     const std::vector<std::uint8_t>& bytes,
     bool finish
 ) {
-    if (closed_ || !core_.has_stream(stream_id)) {
+    const auto existing = pending_.find(stream_id);
+    if (closed_ || !core_.write_open(stream_id)
+        || (existing != pending_.end() && existing->second.finish)) {
         return MuxSendResult::Closed;
     }
     if (bytes.empty() && !finish) {
@@ -493,44 +575,43 @@ MuxSendResult MuxConnection::send_stream(
     }
 
     Outbound& outbound = pending_[stream_id];
-    if (outbound.offset > 0U) {
-        outbound.data.erase(
-            outbound.data.begin(),
-            outbound.data.begin() + static_cast<std::ptrdiff_t>(outbound.offset)
-        );
-        outbound.offset = 0U;
-    }
-
-    const std::size_t queued = outbound.data.size();
-    if (queued > MAX_STREAM_QUEUED_BYTES || bytes.size() > MAX_STREAM_QUEUED_BYTES - queued) {
+    const auto queued = outbound.retained;
+    const auto headers = ((bytes.size() + DATA_CHUNK - 1U) / DATA_CHUNK + (finish ? 1U : 0U))
+                         * remote_exec::mux::YAMUX_HEADER_LEN;
+    if (queued > MAX_STREAM_QUEUED_BYTES || bytes.size() > MAX_STREAM_QUEUED_BYTES - queued
+        || bytes.size() + headers > DATA_BUDGET - std::min(DATA_BUDGET, buffered_bytes())) {
+        blocked_senders_.insert(stream_id);
         return MuxSendResult::Backpressured;
     }
-    outbound.data.insert(outbound.data.end(), bytes.begin(), bytes.end());
+    application_bytes_ += bytes.size() + headers;
+    outbound.headers += headers;
+    for (std::size_t offset = 0U; offset < bytes.size();) {
+        const auto take = std::min<std::size_t>(DATA_CHUNK, bytes.size() - offset);
+        outbound.chunks.emplace_back(bytes.data() + offset, take);
+        outbound.retained += take;
+        offset += take;
+    }
     if (finish) {
         outbound.finish = true;
     }
-    flush();
+    request_pump();
     return closed_ ? MuxSendResult::Closed : MuxSendResult::Accepted;
 }
 
 void MuxConnection::notify_writable(std::uint32_t stream_id) {
-    const std::weak_ptr<MuxConnection> weak = shared_from_this();
-    loop_->post([weak, stream_id]() {
-        if (const auto self = weak.lock())
-            if (!self->closed_ && self->session_)
-                self->session_->on_stream_writable(stream_id);
-    });
+    writable_notifications_.insert(stream_id);
+    request_pump(false);
 }
 
 void MuxConnection::reset_stream(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
-    pending_.erase(stream_id);
+    discard_pending(stream_id);
     core_.reset_stream(stream_id);
     if (session_)
         session_->on_stream_reset(stream_id);
-    flush();
+    request_pump();
 }
 
 bool MuxConnection::open_stream(std::uint32_t* stream_id) {
@@ -540,7 +621,7 @@ bool MuxConnection::open_stream(std::uint32_t* stream_id) {
     if (!core_.open_stream(stream_id)) {
         return false;
     }
-    flush();
+    request_pump();
     return !closed_;
 }
 
@@ -549,5 +630,5 @@ std::size_t MuxConnection::queued_stream_bytes(std::uint32_t stream_id) const {
     if (it == pending_.end()) {
         return 0U;
     }
-    return it->second.data.size() - it->second.offset;
+    return it->second.retained;
 }

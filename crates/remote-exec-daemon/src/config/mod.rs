@@ -89,6 +89,9 @@ pub struct DaemonConfig {
     pub liveness: remote_exec_mux::LivenessConfig,
     #[serde(default = "default_broker_disconnect_ttl_seconds")]
     pub broker_disconnect_ttl_seconds: u64,
+    /// Total accepted transports, including TLS and candidate handshakes.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     #[serde(default)]
     pub port_forward_limits: HostPortForwardLimits,
     #[serde(default)]
@@ -207,6 +210,7 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             liveness: Default::default(),
             broker_disconnect_ttl_seconds: default_broker_disconnect_ttl_seconds(),
+            max_connections: default_max_connections(),
             port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
@@ -288,6 +292,10 @@ impl DaemonConfig {
         anyhow::ensure!(
             self.request_timeout_ms > 0,
             "request_timeout_ms must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_connections > 0,
+            "max_connections must be greater than zero"
         );
         if let Some(daemon_id) = &self.daemon_id {
             anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
@@ -461,6 +469,10 @@ fn default_allow_apply_patch() -> bool {
 
 fn default_daemon_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+fn default_max_connections() -> usize {
+    256
 }
 
 fn default_reverse_reconnect_min_ms() -> u64 {

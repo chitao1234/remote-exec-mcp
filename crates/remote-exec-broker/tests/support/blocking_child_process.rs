@@ -9,6 +9,7 @@ use rmcp::{
     transport::Transport,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::oneshot;
 
 const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CHILD_EXIT_POLL: Duration = Duration::from_millis(10);
@@ -17,6 +18,12 @@ pub struct BlockingChildProcess {
     child: Arc<Mutex<Option<std::process::Child>>>,
     stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     receiver: Arc<tokio::sync::Mutex<UnboundedReceiver<RxJsonRpcMessage<RoleClient>>>>,
+    writer: std::sync::mpsc::Sender<WriteRequest>,
+}
+
+struct WriteRequest {
+    item: TxJsonRpcMessage<RoleClient>,
+    reply: oneshot::Sender<io::Result<()>>,
 }
 
 impl BlockingChildProcess {
@@ -31,6 +38,8 @@ impl BlockingChildProcess {
         let stdin = child.stdin.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "child stdin was not piped")
         })?;
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let writer = spawn_writer(stdin.clone())?;
         let (sender, receiver) = unbounded_channel();
 
         std::thread::Builder::new()
@@ -40,8 +49,9 @@ impl BlockingChildProcess {
 
         Ok(Self {
             child: Arc::new(Mutex::new(Some(child))),
-            stdin: Arc::new(Mutex::new(Some(stdin))),
+            stdin,
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            writer,
         })
     }
 }
@@ -66,12 +76,7 @@ impl Transport<RoleClient> for BlockingChildProcess {
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let stdin = Arc::clone(&self.stdin);
-        async move {
-            tokio::task::spawn_blocking(move || write_message(&stdin, item))
-                .await
-                .map_err(join_error_to_io)?
-        }
+        ordered_send(&self.writer, item)
     }
 
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
@@ -98,6 +103,37 @@ impl Transport<RoleClient> for BlockingChildProcess {
             .await
             .map_err(join_error_to_io)?
         }
+    }
+}
+
+fn spawn_writer<W: Write + Send + 'static>(
+    stdin: Arc<Mutex<Option<W>>>,
+) -> io::Result<std::sync::mpsc::Sender<WriteRequest>> {
+    let (sender, receiver) = std::sync::mpsc::channel::<WriteRequest>();
+    std::thread::Builder::new()
+        .name("mcp-child-stdin".to_string())
+        .spawn(move || {
+            for request in receiver {
+                let _ = request.reply.send(write_message(&stdin, request.item));
+            }
+        })?;
+    Ok(sender)
+}
+
+fn ordered_send(
+    writer: &std::sync::mpsc::Sender<WriteRequest>,
+    item: TxJsonRpcMessage<RoleClient>,
+) -> impl Future<Output = io::Result<()>> + Send + 'static {
+    let (reply, receiver) = oneshot::channel();
+    // rmcp calls Transport::send in request/notification order, then polls the
+    // returned futures in separate tasks. Queue before returning the future:
+    // spawn_blocking per send allowed a later cancellation to reach stdin first.
+    let queued = writer.send(WriteRequest { item, reply });
+    async move {
+        queued.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "child writer stopped"))?;
+        receiver
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "child writer stopped"))?
     }
 }
 
@@ -133,8 +169,8 @@ fn read_child_stdout(
     }
 }
 
-fn write_message(
-    stdin: &Arc<Mutex<Option<std::process::ChildStdin>>>,
+fn write_message<W: Write>(
+    stdin: &Arc<Mutex<Option<W>>>,
     item: TxJsonRpcMessage<RoleClient>,
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
@@ -182,4 +218,44 @@ fn terminate_child(child: &mut std::process::Child) {
 
 fn join_error_to_io(err: tokio::task::JoinError) -> io::Error {
     io::Error::other(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unpolled_request_is_written_before_a_later_cancellation() {
+        let bytes = Arc::new(Mutex::new(Some(Vec::new())));
+        let writer = spawn_writer(bytes.clone()).unwrap();
+        let request = ordered_send(
+            &writer,
+            serde_json::from_value(serde_json::json!({
+                "jsonrpc":"2.0", "id":1, "method":"ping",
+            }))
+            .unwrap(),
+        );
+        let cancellation = ordered_send(
+            &writer,
+            serde_json::from_value(serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1},
+            }))
+            .unwrap(),
+        );
+        // Reproduce the service's independently scheduled send tasks by polling
+        // the later notification before polling the original request at all.
+        cancellation.await.unwrap();
+        request.await.unwrap();
+        let bytes = bytes.lock().unwrap();
+        let messages: Vec<serde_json::Value> = bytes
+            .as_ref()
+            .unwrap()
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["method"], "ping");
+        assert_eq!(messages[1]["method"], "notifications/cancelled");
+    }
 }

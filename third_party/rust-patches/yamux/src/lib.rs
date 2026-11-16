@@ -31,11 +31,11 @@ mod frame;
 pub(crate) mod connection;
 mod tagged_stream;
 
-pub use crate::connection::{Connection, Mode, Packet, Stream};
+pub use crate::connection::{AbortHandle, Connection, Mode, Packet, Stream};
 pub use crate::error::ConnectionError;
 pub use crate::frame::{
-    header::{HeaderDecodeError, StreamId},
     FrameDecodeError,
+    header::{HeaderDecodeError, StreamId},
 };
 
 const KIB: usize = 1024;

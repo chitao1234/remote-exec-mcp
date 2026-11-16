@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_mux::{RpcOperation, write_error, write_response};
+use remote_exec_mux::{RpcOperation, write_response};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::{
     ExecStartRequest, ExecWriteRequest, FileEditRequest, FileReadRequest, FileWriteRequest,
@@ -11,7 +11,7 @@ use remote_exec_proto::rpc::{
 };
 use remote_exec_proto::wire_contract::ExecStop;
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
@@ -30,6 +30,10 @@ pub(crate) async fn handle_frame(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
+    let mut guard = stream.abort_guard();
+    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+        return;
+    }
     let operation = match RpcOperation::from_request_kind(kind) {
         Some(operation) => operation,
         None => {
@@ -37,12 +41,12 @@ pub(crate) async fn handle_frame(
                 RpcErrorCode::BadRequest,
                 format!("unexpected request kind {}", kind.name()),
             );
-            let _ = write_error(&mut stream, &error).await;
+            let _ = guard.reject_ref(&mut stream, &error).await;
             return;
         }
     };
     let timeout = request_timeout;
-    let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id);
+    let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id, &cancel);
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
     let outcome = tokio::time::timeout(timeout, async {
@@ -50,14 +54,15 @@ pub(crate) async fn handle_frame(
         loop {
             if request_finished {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => return None,
                     _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return None,
                     result = &mut dispatch => return Some(result),
                 }
             }
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return None,
-                result = &mut dispatch => return Some(result),
                 read = stream.read(&mut probe) => {
                     match read {
                         // A complete request followed by FIN only closes its
@@ -70,7 +75,8 @@ pub(crate) async fn handle_frame(
                         // A reset/read failure abandons the bounded handler.
                         Ok(_) | Err(_) => return None,
                     }
-                }
+                },
+                result = &mut dispatch => return Some(result),
             }
         }
     })
@@ -78,21 +84,22 @@ pub(crate) async fn handle_frame(
 
     match outcome {
         Ok(Some(Ok(value))) => {
-            let _ = write_response(&mut stream, operation, &value).await;
+            if write_response(&mut stream, operation, &value).await.is_ok() {
+                guard.disarm();
+            }
         }
         Ok(Some(Err(error))) => {
-            let _ = write_error(&mut stream, &error).await;
+            let _ = guard.reject_ref(&mut stream, &error).await;
         }
-        Ok(None) => return,
+        Ok(None) => {}
         Err(_) => {
             let error = DomainError::new(
                 RpcErrorCode::RequestTimeout,
                 format!("{operation:?} request exceeded {timeout:?}"),
             );
-            let _ = write_error(&mut stream, &error).await;
+            let _ = guard.reject_ref(&mut stream, &error).await;
         }
     }
-    let _ = stream.shutdown().await;
 }
 
 async fn dispatch(
@@ -101,7 +108,14 @@ async fn dispatch(
     body: &[u8],
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
+    cancel: &CancellationToken,
 ) -> Result<serde_json::Value, DomainError> {
+    if cancel.is_cancelled() {
+        return Err(DomainError::new(
+            RpcErrorCode::DaemonUnavailable,
+            "connection lease has ended",
+        ));
+    }
     match operation {
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecOpen | RpcOperation::ExecRelease => Err(DomainError::new(
@@ -303,4 +317,93 @@ fn to_value<T: Serialize>(value: T) -> Result<serde_json::Value, DomainError> {
             format!("failed to encode RPC response: {error}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::wire_contract::TranscriptOpen;
+
+    #[tokio::test]
+    async fn ended_connection_lease_cannot_start_file_or_transcript_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("transcripts");
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "target": "lease-test",
+            "daemon_id": "lease-test",
+            "default_workdir": dir.path(),
+            "exec_replay": { "dir": dir.path().join("replay") },
+            "exec_output": { "dir": output_dir },
+        }))
+        .unwrap();
+        let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
+        state.set_transcript_config(config.exec_output);
+        let path = dir.path().join("replacement-data.txt");
+        std::fs::write(&path, "current connection data").unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _client_inbound, _) =
+            remote_exec_mux::start_client(Box::new(client_io), yamux::Config::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ownership = crate::ownership::Ownership::new(Default::default());
+        for kind in [MessageKind::FileWriteRequest, MessageKind::TranscriptOpen] {
+            let mut request = client.open_stream().await.unwrap();
+            let body = if kind == MessageKind::FileWriteRequest {
+                serde_json::to_vec(&FileWriteRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    content: "stale connection overwrite".into(),
+                    max_bytes: 1024,
+                })
+                .unwrap()
+            } else {
+                serde_json::to_vec(&TranscriptOpen {
+                    public_session_id: "stale-transcript".into(),
+                })
+                .unwrap()
+            };
+            remote_exec_mux::write_frame(&mut request, kind, &body)
+                .await
+                .unwrap();
+            let mut delayed = inbound.recv().await.unwrap();
+            let (kind, body) = remote_exec_mux::read_frame(&mut delayed).await.unwrap();
+            if kind == MessageKind::FileWriteRequest {
+                handle_frame(
+                    delayed,
+                    kind,
+                    body,
+                    state.clone(),
+                    cancel.clone(),
+                    Duration::from_secs(1),
+                    ownership.clone(),
+                    "broker".into(),
+                )
+                .await;
+            } else {
+                super::super::transcript::serve(
+                    delayed,
+                    serde_json::from_slice(&body).unwrap(),
+                    state.clone(),
+                    cancel.clone(),
+                    ownership.clone(),
+                    "broker".into(),
+                )
+                .await;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "current connection data"
+        );
+        assert!(
+            !output_dir.exists(),
+            "an expired connection must not initialize the transcript store"
+        );
+        client.close();
+        server.close();
+        client.wait_closed().await;
+        server.wait_closed().await;
+    }
 }

@@ -136,6 +136,7 @@ impl RemoteTranscriptSink {
 struct Manager {
     backend: TargetBackend,
     public_session_id: String,
+    abort: Option<remote_exec_mux::StreamAbortGuard>,
     stream: Option<MuxStream>,
     location: Option<TranscriptLocation>,
 }
@@ -149,6 +150,7 @@ async fn run(
         backend,
         public_session_id,
         stream: None,
+        abort: None,
         location: None,
     };
     while let Some(request) = requests.recv().await {
@@ -196,6 +198,7 @@ impl Manager {
         if !matches!(result, Some(Ok(_))) {
             // A timed-out or cancelled request can leave a partial response.
             // Drop resets this business stream; the next request opens a new one.
+            self.abort = None;
             self.stream = None;
             self.location = None;
         }
@@ -270,6 +273,7 @@ async fn read(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkRe
             Ok(result) => return Ok(result),
             Err(error) => {
                 last_error = error;
+                manager.abort = None;
                 manager.stream = None;
                 manager.location = None;
                 if attempt == 1 {
@@ -325,6 +329,7 @@ async fn ensure_open(manager: &mut Manager) -> anyhow::Result<TranscriptLocation
         .ok_or_else(|| anyhow::anyhow!("local endpoint does not support transcript sinks"))?;
     let (stream, result) = opened;
     let location = location_from(&result);
+    manager.abort = Some(stream.abort_guard());
     manager.stream = Some(stream);
     manager.location = Some(location.clone());
     Ok(location)
@@ -354,6 +359,7 @@ async fn append(
             }
             Err(error) => {
                 last_error = error;
+                manager.abort = None;
                 manager.stream = None;
                 manager.location = None;
                 if attempt == 1 {

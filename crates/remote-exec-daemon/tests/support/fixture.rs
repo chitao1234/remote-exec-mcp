@@ -88,6 +88,28 @@ impl DaemonFixture {
         super::mux_client::connect_io(io, &self.broker_id).await
     }
 
+    pub async fn connect_candidate_as(
+        &self,
+        broker_id: &str,
+    ) -> Result<super::mux_client::TestMux, remote_exec_mux::MuxError> {
+        let io = connect_io(self.addr, self.tls.as_ref())
+            .await
+            .expect("fixture TLS connect");
+        super::mux_client::try_candidate_io(io, broker_id).await
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.server_thread.take() {
+            tokio::task::spawn_blocking(move || super::spawn::join_server_thread(thread))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     pub async fn connect_mux_as(
         &self,
         broker_id: &str,

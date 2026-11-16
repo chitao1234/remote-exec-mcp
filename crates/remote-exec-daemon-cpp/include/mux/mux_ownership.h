@@ -20,6 +20,16 @@ struct MuxBrokerOwner {
     std::atomic<bool> expired;
 };
 
+// The lifetime of one installed transport. Queued work must hold this lease,
+// not merely the principal's longer retained-resource owner.
+struct MuxConnectionLease {
+    MuxConnectionLease(std::uint64_t value, const std::shared_ptr<MuxBrokerOwner>& broker)
+        : id(value), owner(broker), valid(true) {}
+    const std::uint64_t id;
+    const std::shared_ptr<MuxBrokerOwner> owner;
+    std::atomic<bool> valid;
+};
+
 // Daemon-owned object ownership and per-broker quota accounting. The Rust and
 // C++ daemons must enforce the same isolation rules.
 class MuxOwnership {

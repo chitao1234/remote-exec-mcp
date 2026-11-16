@@ -27,6 +27,8 @@ pub enum ConnectionError {
     /// A window update operation was rejected because the supplied credit
     /// is invalid for the current flow-control window (e.g. overflow).
     InvalidWindowUpdate,
+    /// The peer violated the multiplexing protocol; no more streams are dispatched.
+    Protocol,
 }
 
 impl std::fmt::Display for ConnectionError {
@@ -42,6 +44,7 @@ impl std::fmt::Display for ConnectionError {
             ConnectionError::InvalidWindowUpdate => {
                 f.write_str("invalid window update for the current flow control window")
             }
+            ConnectionError::Protocol => f.write_str("yamux protocol violation"),
         }
     }
 }
@@ -54,7 +57,7 @@ impl std::error::Error for ConnectionError {
             ConnectionError::NoMoreStreamIds
             | ConnectionError::Closed
             | ConnectionError::TooManyStreams => None,
-            ConnectionError::InvalidWindowUpdate => None,
+            ConnectionError::InvalidWindowUpdate | ConnectionError::Protocol => None,
         }
     }
 }

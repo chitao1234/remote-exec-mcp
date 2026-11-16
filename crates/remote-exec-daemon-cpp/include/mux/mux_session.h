@@ -59,8 +59,13 @@ public:
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::shared_ptr<MuxBrokerOwner> broker_owner;
-        std::function<std::shared_ptr<MuxBrokerOwner>(const std::string&)> hello;
+        std::function<void(const std::string&)> hello;
+        std::function<std::shared_ptr<MuxConnectionLease>(const std::string&)> activate;
+        std::shared_ptr<MuxConnectionLease> connection_lease;
         std::function<void()> close;
+#ifdef REMOTE_EXEC_CPP_TESTING
+        std::function<void()> dispatched_for_testing;
+#endif
     };
 
     explicit MuxSession(const Options& options);
@@ -94,6 +99,7 @@ private:
 
     void process_handshake_stream();
     bool handle_hello(const std::vector<std::uint8_t>& body);
+    bool handle_activate(const std::vector<std::uint8_t>& body);
     void handle_forward_register(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void handle_forward_remove(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void process_request_stream(std::uint32_t stream_id);
@@ -178,7 +184,9 @@ private:
     Options options_;
     bool closed_;
     bool handshake_stream_seen_;
-    bool hello_complete_;
+    enum class Handshake { Hello, Activate, Active };
+    Handshake handshake_;
+    std::string candidate_id_;
     std::uint32_t handshake_stream_id_;
     std::vector<std::uint8_t> handshake_input_;
     std::string broker_id_;

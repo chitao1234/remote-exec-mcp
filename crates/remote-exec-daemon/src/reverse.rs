@@ -44,7 +44,7 @@ where
             std::time::Duration::from_secs(daemon_config.broker_disconnect_ttl_seconds),
         ),
     );
-    spawn_mux_worker(
+    let worker = spawn_mux_worker(
         state.clone(),
         daemon_config.clone(),
         reverse,
@@ -54,8 +54,9 @@ where
 
     shutdown.await;
     cancel.cancel();
+    let result = worker.await.context("joining reverse connection owner");
     state.join_background_tasks().await;
-    Ok(())
+    result
 }
 
 fn spawn_mux_worker(
@@ -64,7 +65,7 @@ fn spawn_mux_worker(
     reverse: ReverseConnectionConfig,
     registry: Arc<crate::mux::MuxRegistry>,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(reverse.reconnect_min_ms);
         loop {
@@ -95,7 +96,7 @@ fn spawn_mux_worker(
                 backoff = Duration::from_millis(reverse.reconnect_min_ms);
             }
         }
-    });
+    })
 }
 
 async fn run_mux_lane(
@@ -110,6 +111,12 @@ async fn run_mux_lane(
         .chain(reverse.alternative_addresses.iter().map(String::as_str))
         .enumerate()
     {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(
+                reverse
+                    .connect_timeout_ms
+                    .saturating_add(reverse.registration_timeout_ms),
+            );
         let candidate = async {
             let (mut io, authenticated_broker_id) = connect_reverse_candidate(
                 address,
@@ -123,7 +130,10 @@ async fn run_mux_lane(
         };
         let result = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            result = candidate => result,
+            result = tokio::time::timeout_at(deadline, candidate) => match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::Error::new(error).context("reverse candidate admission timed out")),
+            },
         };
         match result {
             Ok((io, authenticated_broker_id)) => {
@@ -144,6 +154,7 @@ async fn run_mux_lane(
                     daemon_config.daemon_id.clone(),
                     daemon_config.request_timeout(),
                     authenticated_broker_id,
+                    Some(deadline),
                 )
                 .await;
                 if accepted {
