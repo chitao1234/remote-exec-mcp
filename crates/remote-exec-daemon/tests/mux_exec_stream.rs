@@ -76,6 +76,55 @@ async fn gone(mux: &support::mux_client::TestMux, id: &str) {
     .expect("actual source registry must release");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn abandon_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
+    let fixture =
+        spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
+    let mux = fixture.connect_mux().await;
+    let daemon_id = mux.target_info().await.daemon_id;
+    let (mut stream, response) = provisional(&mux, support::exec::ESCAPED_PIPE_WRITER, false).await;
+    accept_start(&mut stream).await;
+    let escaped = support::exec::EscapedPipeWriter::observe(&mut stream).await;
+    // A leader exit cannot turn the still-open pipe into successful output EOF.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), read_frame(&mut stream))
+            .await
+            .is_err()
+    );
+    drop(stream);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        release(
+            &mux,
+            &response.daemon_session_id,
+            ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+        ),
+    )
+    .await
+    .expect("Abandon must wake and join the actual output reader");
+    escaped.assert_alive();
+    assert!(!source_dir(&fixture, &daemon_id, &response).exists());
+    gone(&mux, &response.daemon_session_id).await;
+    let (mut next, _) = provisional(&mux, "printf reclaimed", false).await;
+    accept_start(&mut next).await;
+    assert_eq!(collect_to_exit(&mut next).await.0, "reclaimed");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
+    let mut fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let (mut stream, _) = provisional(&mux, support::exec::ESCAPED_PIPE_WRITER, false).await;
+    accept_start(&mut stream).await;
+    let escaped = support::exec::EscapedPipeWriter::observe(&mut stream).await;
+    tokio::time::timeout(Duration::from_secs(3), fixture.shutdown())
+        .await
+        .expect("daemon shutdown must wake and join actual readers");
+    escaped.assert_alive();
+}
+
 #[cfg(unix)]
 fn source_dir(
     fixture: &support::fixture::DaemonFixture,

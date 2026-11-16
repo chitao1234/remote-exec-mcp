@@ -234,6 +234,7 @@ struct Inner {
     discard_requested: AtomicBool,
     cancel: CancellationToken,
     control_cancel: CancellationToken,
+    reader_cancel: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
     stopper: StdMutex<Option<super::child::SessionStopper>>,
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -330,6 +331,7 @@ impl SessionOutput {
                 discard_requested: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 control_cancel: CancellationToken::new(),
+                reader_cancel: StdMutex::new(None),
                 stopper: std::sync::Mutex::new(None),
                 stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
@@ -417,10 +419,35 @@ impl SessionOutput {
             .push(worker);
     }
 
+    pub(crate) fn set_reader_cancel(&self, cancel: impl Fn() + Send + Sync + 'static) {
+        let mut wake = self
+            .inner
+            .reader_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            wake.is_none(),
+            "one physical output reader per source session"
+        );
+        if self.inner.cancel.is_cancelled() {
+            cancel();
+        }
+        *wake = Some(Box::new(cancel));
+    }
+
     pub fn cancel_capture(&self) {
         self.request_stop();
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
+        if let Some(wake) = self
+            .inner
+            .reader_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            wake();
+        }
         self.inner.state.send_modify(|_| {});
     }
 

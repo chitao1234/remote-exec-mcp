@@ -20,6 +20,51 @@ async fn create(mux: &support::mux_client::TestMux, command: &str) -> remote_exe
     .await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owner_expiry_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        support::test_helpers::DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nbroker_disconnect_ttl_seconds = 1\n",
+    )
+    .await;
+    let first = fixture
+        .connect_mux_as("expired-reader-owner")
+        .await
+        .unwrap();
+    let mut output = create(&first, support::exec::ESCAPED_PIPE_WRITER).await;
+    let _: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+        .await
+        .unwrap();
+    support::exec::accept_start(&mut output).await;
+    let escaped = support::exec::EscapedPipeWriter::observe(&mut output).await;
+    first.client.close();
+    drop(output);
+    let other = fixture.connect_mux_as("next-reader-owner").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let mut attempt = create(&other, "printf reclaimed").await;
+            let (kind, body) = read_frame(&mut attempt).await.unwrap();
+            if kind == MessageKind::ExecOpened {
+                support::exec::accept_start(&mut attempt).await;
+                assert_eq!(
+                    support::exec::collect_to_exit(&mut attempt).await.0,
+                    "reclaimed"
+                );
+                break;
+            }
+            assert_eq!(kind, MessageKind::Error);
+            let error: remote_exec_proto::wire_contract::Error =
+                serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.code, "exec_session_limit_exceeded");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("owner expiry must join the reader and return actual source capacity");
+    escaped.assert_alive();
+}
+
 #[tokio::test]
 async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_sources() {
     for command in ["sleep 30", "printf retained"] {

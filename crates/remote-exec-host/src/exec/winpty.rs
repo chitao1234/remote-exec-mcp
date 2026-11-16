@@ -2,17 +2,14 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command as ProcessCommand;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
-use super::session::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker, spawn_capture_worker};
+use super::session::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker};
 use anyhow::Context;
 use tokio::sync::mpsc::{Receiver, channel};
 use winptyrs::{AgentBuilder, AgentFlags, Child, EnvBlock, MouseMode, Pty, PtySize, SpawnConfig};
 
 use crate::exec::session::SpawnCommand;
 
-const WINPTY_LIVE_OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const WINPTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WINPTY_DEFAULT_COLS: u16 = 120;
 const WINPTY_DEFAULT_ROWS: u16 = 24;
 const WINPTY_OPEN_TIMEOUT_MS: u32 = 10_000;
@@ -97,8 +94,16 @@ pub(crate) fn spawn_winpty(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: EnvBlock,
-) -> anyhow::Result<(Arc<WinptySession>, Receiver<String>, CaptureWorker)> {
-    let mut pty = winpty_builder().open().map_err(anyhow::Error::new)?;
+) -> anyhow::Result<(
+    Arc<WinptySession>,
+    Receiver<String>,
+    CaptureWorker,
+    super::session::reader::ReaderWake,
+)> {
+    let (mut pty, reader) = winpty_builder()
+        .open_with_output_reader()
+        .map_err(anyhow::Error::new)?;
+    let (reader, wake) = super::session::reader::OutputReader::from_pipe(reader)?;
     let spawn = SpawnConfig::new(resolve_executable_for_winpty(&cmd.program))
         .cwd(cwd.as_os_str().to_os_string());
     // Winpty forwards this string to CreateProcessW as lpCommandLine. Include argv[0]
@@ -111,54 +116,17 @@ pub(crate) fn spawn_winpty(
 
     let pid = child.id();
     let pty: Arc<Mutex<Pty>> = Arc::new(Mutex::new(pty));
-    let reader: Arc<Mutex<Pty>> = Arc::clone(&pty);
     let child: Arc<Mutex<Child>> = Arc::new(Mutex::new(child));
-    let reader_child = Arc::clone(&child);
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-
-    let worker = spawn_capture_worker("remote-exec-winpty-reader", move || {
-        let mut exit_deadline = None;
-
-        loop {
-            let read_result = match lock_winpty(&reader, "pty reader") {
-                Ok(pty) => pty.read_nonblocking(),
-                Err(_) => break,
-            };
-            match read_result {
-                Ok(chunk) if !chunk.is_empty() => {
-                    exit_deadline = None;
-                    if sender.blocking_send(chunk).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    let child_alive = match lock_winpty(&reader_child, "child reader") {
-                        Ok(child) => child.is_alive().unwrap_or(false),
-                        Err(_) => break,
-                    };
-                    if child_alive {
-                        exit_deadline = None;
-                        std::thread::sleep(WINPTY_LIVE_OUTPUT_POLL_INTERVAL);
-                        continue;
-                    }
-
-                    let deadline = exit_deadline
-                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
-                    if Instant::now() >= *deadline {
-                        break;
-                    }
-                    std::thread::sleep(WINPTY_EXIT_DRAIN_POLL_INTERVAL);
-                }
-                Err(winptyrs::Error::Eof) => break,
-                Err(_) => break,
-            }
-        }
-    })?;
+    // AUTO_SHUTDOWN in winptyrs makes the agent scrape the final console state
+    // and drain CONOUT before closing it. Only that real EOF ends normal capture.
+    let worker = super::session::spawn_utf8_output_reader(reader, sender)?;
 
     Ok((
         Arc::new(WinptySession { child, pid, pty }),
         receiver,
         worker,
+        wake,
     ))
 }
 

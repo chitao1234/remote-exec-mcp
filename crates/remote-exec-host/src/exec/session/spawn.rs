@@ -10,7 +10,9 @@ use std::sync::Mutex as StdMutex;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
+#[cfg(not(windows))]
+use portable_pty::PtySystem;
+use portable_pty::{CommandBuilder, NativePtySystem};
 use tokio::sync::mpsc::{Sender, channel};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::ERROR_INVALID_FLAGS;
@@ -227,7 +229,16 @@ pub(super) fn spawn_pty(
     session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     let replay = open_replay(replay_root, session_id)?;
+    #[cfg(not(windows))]
     let pty = NativePtySystem::default().openpty(default_pty_size())?;
+    #[cfg(windows)]
+    let (reader, writer, reader_wake) = super::reader::output_pipe()?;
+    #[cfg(windows)]
+    let pty = NativePtySystem::default().openpty_with_output(
+        default_pty_size(),
+        reader.clone_pipe()?,
+        writer,
+    )?;
     let mut builder = CommandBuilder::new(&cmd.program);
     if let Some(argv0) = &cmd.argv0 {
         builder.arg0(argv0);
@@ -274,18 +285,23 @@ pub(super) fn spawn_pty(
                 Arc::new(tokio::io::unix::AsyncFd::new(owned)?),
                 Arc::new(tokio::sync::Mutex::new(())),
             ),
-            Some(fd),
+            fd,
         )
     };
     #[cfg(not(unix))]
     let writer = SessionWriter::Pty(Arc::new(StdMutex::new(pty.master.take_writer()?)));
+    #[cfg(not(windows))]
     let reader = pty.master.try_clone_reader()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
+    #[cfg(unix)]
+    let (reader_wake, reader_wait) = super::reader::cancellation()?;
     let reader = spawn_output_reader(
         reader,
         sender,
         #[cfg(unix)]
         poll_fd,
+        #[cfg(unix)]
+        reader_wait,
     )?;
 
     let session = new_live_session(
@@ -299,6 +315,10 @@ pub(super) fn spawn_pty(
         replay,
     );
     session.output_handle().add_worker(reader);
+    #[cfg(any(unix, windows))]
+    session
+        .output_handle()
+        .set_reader_cancel(move || reader_wake.cancel());
     Ok(session)
 }
 
@@ -310,7 +330,23 @@ fn spawn_pipe(
     session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     let replay = open_replay(replay_root, session_id)?;
+    #[cfg(not(windows))]
     let (reader, writer) = os_pipe::pipe()?;
+    #[cfg(windows)]
+    let (reader, writer, reader_wake) = super::reader::output_pipe()?;
+    #[cfg(unix)]
+    let poll_fd = {
+        use std::os::fd::AsRawFd;
+        let fd = reader.as_raw_fd();
+        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+        if flags < 0
+            || unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        fd
+    };
     let stderr = writer.try_clone()?;
     let mut command = Command::new(&cmd.program);
     command
@@ -352,27 +388,70 @@ fn spawn_pipe(
         replay,
     );
 
+    #[cfg(unix)]
+    let (reader_wake, reader_wait) = super::reader::cancellation()?;
     session.output_handle().add_worker(spawn_output_reader(
         reader,
         sender,
         #[cfg(unix)]
-        None,
+        poll_fd,
+        #[cfg(unix)]
+        reader_wait,
     )?);
+    #[cfg(any(unix, windows))]
+    session
+        .output_handle()
+        .set_reader_cancel(move || reader_wake.cancel());
 
     Ok(session)
 }
 
 fn spawn_output_reader<R>(
-    mut reader: R,
+    reader: R,
     sender: Sender<String>,
-    #[cfg(unix)] poll_fd: Option<std::os::fd::RawFd>,
+    #[cfg(unix)] poll_fd: std::os::fd::RawFd,
+    #[cfg(unix)] reader_wait: super::reader::ReadWait,
 ) -> std::io::Result<CaptureWorker>
 where
     R: Read + Send + 'static,
 {
+    spawn_decoded_reader(
+        reader,
+        sender,
+        PipeDecoder::new(),
+        #[cfg(unix)]
+        poll_fd,
+        #[cfg(unix)]
+        reader_wait,
+    )
+}
+
+#[cfg(all(windows, feature = "winpty"))]
+pub(crate) fn spawn_utf8_output_reader(
+    reader: impl Read + Send + 'static,
+    sender: Sender<String>,
+) -> std::io::Result<CaptureWorker> {
+    spawn_decoded_reader(reader, sender, Utf8PipeDecoder::new())
+}
+
+trait CaptureDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Option<String>;
+    fn finish(&mut self) -> Option<String>;
+}
+
+fn spawn_decoded_reader<R, D>(
+    mut reader: R,
+    sender: Sender<String>,
+    mut decoder: D,
+    #[cfg(unix)] poll_fd: std::os::fd::RawFd,
+    #[cfg(unix)] reader_wait: super::reader::ReadWait,
+) -> std::io::Result<CaptureWorker>
+where
+    R: Read + Send + 'static,
+    D: CaptureDecoder + Send + 'static,
+{
     spawn_capture_worker("remote-exec-output-reader", move || {
         let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
-        let mut decoder = PipeDecoder::new();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => {
@@ -391,23 +470,8 @@ where
                 }
                 #[cfg(unix)]
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    let Some(fd) = poll_fd else {
+                    if !reader_wait.ready(poll_fd).unwrap_or(false) {
                         break;
-                    };
-                    let mut descriptor = nix::libc::pollfd {
-                        fd,
-                        events: nix::libc::POLLIN,
-                        revents: 0,
-                    };
-                    loop {
-                        let result = unsafe { nix::libc::poll(&mut descriptor, 1, -1) };
-                        if result >= 0 {
-                            break;
-                        }
-                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                        {
-                            return;
-                        }
                     }
                 }
                 Err(_) => {
@@ -427,12 +491,12 @@ type PipeDecoder = Utf8PipeDecoder;
 #[cfg(windows)]
 type PipeDecoder = WindowsPipeDecoder;
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(windows), feature = "winpty", test))]
 struct Utf8PipeDecoder {
     pending: Vec<u8>,
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(windows), feature = "winpty", test))]
 impl Utf8PipeDecoder {
     fn new() -> Self {
         Self {
@@ -449,11 +513,31 @@ impl Utf8PipeDecoder {
     }
 }
 
+#[cfg(any(not(windows), feature = "winpty", test))]
+impl CaptureDecoder for Utf8PipeDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Option<String> {
+        Utf8PipeDecoder::push(self, bytes)
+    }
+    fn finish(&mut self) -> Option<String> {
+        Utf8PipeDecoder::finish(self)
+    }
+}
+
 #[cfg(windows)]
 struct WindowsPipeDecoder {
     primary_code_page: u32,
     fallback_code_page: u32,
     pending: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl CaptureDecoder for WindowsPipeDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Option<String> {
+        WindowsPipeDecoder::push(self, bytes)
+    }
+    fn finish(&mut self) -> Option<String> {
+        WindowsPipeDecoder::finish(self)
+    }
 }
 
 #[cfg(windows)]

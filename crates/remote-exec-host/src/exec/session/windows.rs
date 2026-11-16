@@ -12,6 +12,7 @@ use winptyrs::EnvBlock;
 use crate::config::{ProcessEnvironment, WindowsPtyBackendOverride};
 use crate::exec::replay_root::ReplayRoot;
 
+#[cfg(feature = "winpty")]
 use super::output_pump::SessionWriter;
 use super::{LiveSession, SpawnCommand, portable_pty_probe, spawn_pty};
 #[cfg(feature = "winpty")]
@@ -92,7 +93,7 @@ fn spawn_compiled_winpty_session(
     let replay = replay_root
         .open(session_id)
         .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
-    let (session, receiver, reader) =
+    let (session, receiver, reader, reader_wake) =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
     let session = new_winpty_live_session(
         true,
@@ -102,6 +103,9 @@ fn spawn_compiled_winpty_session(
         replay,
     );
     session.output_handle().add_worker(reader);
+    session
+        .output_handle()
+        .set_reader_cancel(move || reader_wake.cancel());
     Ok(session)
 }
 
@@ -387,6 +391,42 @@ pub(super) async fn debug_report(cmd: &SpawnCommand, cwd: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "winpty")]
+    #[tokio::test]
+    async fn winpty_output_reaches_real_agent_eof_after_final_console_drain() {
+        use super::*;
+        let command = SpawnCommand::from_argv(&[
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            "echo winpty-final-output".into(),
+        ])
+        .unwrap();
+        let mut session = spawn_compiled_winpty_session(
+            &command,
+            &std::env::current_dir().unwrap(),
+            &ProcessEnvironment::capture_current(),
+            &super::super::spawn::test_replay_root(),
+            &crate::ids::new_exec_session_id(),
+        )
+        .unwrap();
+        let output = session.output_handle();
+        assert!(
+            output
+                .wait_finished(std::time::Duration::from_secs(10))
+                .await,
+            "winpty must drain its final output and close CONOUT without a capture deadline"
+        );
+        assert!(
+            session
+                .read_available()
+                .await
+                .unwrap()
+                .contains("winpty-final-output")
+        );
+        output.join_capture().await;
+    }
+
     #[cfg(windows)]
     use crate::config::WindowsPtyBackendOverride;
 

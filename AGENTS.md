@@ -258,6 +258,9 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   after their terminal event; an accepted release remains owned until actual
   resource cleanup and source registry removal. Transport FIN, caller fetch,
   and a missing authorization entry do not prove resources were released.
+- Explicit exec abandonment and owner expiry must cancel physical output reads
+  and join their workers without requiring EOF or a successful terminal. Normal
+  capture still waits for the source's real output completion.
 - Do not churn the broker-daemon protocol casually. It is internal to this
   workspace and may be changed when the old protocol is badly designed,
   insufficient for a new requirement, or clearly increasing maintenance risk,

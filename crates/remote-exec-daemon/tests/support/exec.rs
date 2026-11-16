@@ -232,3 +232,63 @@ pub async fn release(mux: &super::mux_client::TestMux, id: &str, mode: ExecRelea
             .await
             .unwrap();
 }
+
+/// The escaped session keeps the output pipe open after its leader exits and
+/// survives normal process-group cleanup. Its bounded lifetime also protects a
+/// failed test before the readiness message can be collected.
+#[cfg(target_os = "linux")]
+pub const ESCAPED_PIPE_WRITER: &str =
+    "setsid sh -c 'trap \"\" HUP TERM; printf \"escaped:%s\\n\" \"$$\"; exec sleep 30' &";
+
+#[cfg(target_os = "linux")]
+pub struct EscapedPipeWriter(u32);
+
+#[cfg(target_os = "linux")]
+impl EscapedPipeWriter {
+    pub async fn observe(stream: &mut remote_exec_mux::MuxStream) -> Self {
+        let mut text = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (kind, body) = read_frame(stream).await.unwrap();
+                match kind {
+                    MessageKind::ExecOutputChunk => text.push_str(
+                        &serde_json::from_slice::<ExecOutputChunk>(&body)
+                            .unwrap()
+                            .text,
+                    ),
+                    MessageKind::ExecOpened | MessageKind::ReplayInfo => {}
+                    other => panic!("escaped writer did not become ready: {other:?}"),
+                }
+                if let Some(pid) = text
+                    .split_inclusive('\n')
+                    .filter_map(|line| line.strip_suffix('\n'))
+                    .find_map(|line| line.strip_prefix("escaped:"))
+                {
+                    return Self(pid.parse().unwrap());
+                }
+            }
+        })
+        .await
+        .expect("escaped writer must report its own PID")
+    }
+
+    pub fn assert_alive(&self) {
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-0", &self.0.to_string()])
+                .status()
+                .unwrap()
+                .success(),
+            "escaped writer must still own the pipe"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EscapedPipeWriter {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &self.0.to_string()])
+            .status();
+    }
+}

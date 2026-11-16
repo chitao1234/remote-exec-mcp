@@ -4,8 +4,11 @@ mod environment;
 mod live;
 pub(crate) mod output_pump;
 mod pty_filter;
+pub(crate) mod reader;
 mod session_tail;
 mod spawn;
+#[cfg(all(windows, feature = "winpty"))]
+pub(crate) use spawn::spawn_utf8_output_reader;
 #[cfg(windows)]
 mod windows;
 
