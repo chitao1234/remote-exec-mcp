@@ -160,382 +160,507 @@ template <std::size_t N> std::string encode_hex(const std::array<std::uint8_t, N
 
 } // namespace
 
-bool decode(const Json& value, ForwardProtocol* out, std::string* error) {
+bool decode(const Json& value, ProcessExit* out, std::string* error) {
+    if (!value.is_object())
+        return fail("ProcessExit must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("ProcessExit requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "code") {
+        std::int32_t decoded{};
+        if (!decode_i32(*payload, &decoded, "ProcessExit", error)) {
+            return false;
+        }
+        *out = ProcessExit::code(decoded);
+        return true;
+    }
+    if (kind == "signal") {
+        std::int32_t decoded{};
+        if (!decode_i32(*payload, &decoded, "ProcessExit", error)) {
+            return false;
+        }
+        *out = ProcessExit::signal(decoded);
+        return true;
+    }
+    return fail("unknown ProcessExit kind", error);
+}
+
+Json encode(const ProcessExit& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case ProcessExit::Kind::Code: {
+        out["kind"] = "code";
+        out["value"] = *value.as_code();
+        return out;
+    }
+    case ProcessExit::Kind::Signal: {
+        out["kind"] = "signal";
+        out["value"] = *value.as_signal();
+        return out;
+    }
+    }
+    return out;
+}
+
+bool decode(const Json& value, Error* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Error must be an object", error);
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("Error.kind is required", error);
+        }
+        if (!decode_string(*it, &out->kind, "Error.kind", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("Error.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "Error.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("Error.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "Error.message", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("details");
+        if (it != value.end()) {
+            out->details = *it;
+        } else {
+            out->details = {};
+        }
+    }
+    {
+        const auto it = value.find("retryable");
+        if (it == value.end()) {
+            return fail("Error.retryable is required", error);
+        }
+        if (!decode_bool(*it, &out->retryable, "Error.retryable", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("retry_after_ms");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(*it, &out->retry_after_ms.value, "Error.retry_after_ms", error)) {
+                return false;
+            }
+            out->retry_after_ms.has = true;
+        }
+    }
+    {
+        const auto it = value.find("target");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->target.value, "Error.target", error)) {
+                return false;
+            }
+            out->target.has = true;
+        }
+    }
+    {
+        const auto it = value.find("instance_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->instance_id.value, "Error.instance_id", error)) {
+                return false;
+            }
+            out->instance_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("operation");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->operation.value, "Error.operation", error)) {
+                return false;
+            }
+            out->operation.has = true;
+        }
+    }
+    {
+        const auto it = value.find("request_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->request_id.value, "Error.request_id", error)) {
+                return false;
+            }
+            out->request_id.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const Error& value) {
+    Json out = Json::object();
+    out["kind"] = value.kind;
+    out["code"] = value.code;
+    out["message"] = value.message;
+    out["details"] = value.details;
+    out["retryable"] = value.retryable;
+    if (value.retry_after_ms.has) {
+        out["retry_after_ms"] = value.retry_after_ms.value;
+    }
+    if (value.target.has) {
+        out["target"] = value.target.value;
+    }
+    if (value.instance_id.has) {
+        out["instance_id"] = value.instance_id.value;
+    }
+    if (value.operation.has) {
+        out["operation"] = value.operation.value;
+    }
+    if (value.request_id.has) {
+        out["request_id"] = value.request_id.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, CaptureFailure* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("CaptureFailure must be an object", error);
+    }
+    {
+        const auto it = value.find("error");
+        if (it == value.end()) {
+            return fail("CaptureFailure.error is required", error);
+        }
+        if (!decode(*it, &out->error, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("process_exit");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->process_exit.value, error)) {
+                return false;
+            }
+            out->process_exit.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const CaptureFailure& value) {
+    Json out = Json::object();
+    out["error"] = encode(value.error);
+    if (value.process_exit.has) {
+        out["process_exit"] = encode(value.process_exit.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, SourceOutcome* out, std::string* error) {
+    if (!value.is_object())
+        return fail("SourceOutcome must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("SourceOutcome requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "exited") {
+        ProcessExit decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = SourceOutcome::exited(decoded);
+        return true;
+    }
+    if (kind == "capture_failed") {
+        CaptureFailure decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = SourceOutcome::capture_failed(decoded);
+        return true;
+    }
+    return fail("unknown SourceOutcome kind", error);
+}
+
+Json encode(const SourceOutcome& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case SourceOutcome::Kind::Exited: {
+        out["kind"] = "exited";
+        out["value"] = encode(*value.as_exited());
+        return out;
+    }
+    case SourceOutcome::Kind::CaptureFailed: {
+        out["kind"] = "capture_failed";
+        out["value"] = encode(*value.as_capture_failed());
+        return out;
+    }
+    }
+    return out;
+}
+
+bool decode(const Json& value, SourceTerminal* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("SourceTerminal must be an object", error);
+    }
+    {
+        const auto it = value.find("final_offset");
+        if (it == value.end()) {
+            return fail("SourceTerminal.final_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->final_offset, "SourceTerminal.final_offset", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("outcome");
+        if (it == value.end()) {
+            return fail("SourceTerminal.outcome is required", error);
+        }
+        if (!decode(*it, &out->outcome, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("wall_time_ms");
+        if (it == value.end()) {
+            return fail("SourceTerminal.wall_time_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->wall_time_ms, "SourceTerminal.wall_time_ms", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const SourceTerminal& value) {
+    Json out = Json::object();
+    out["final_offset"] = value.final_offset;
+    out["outcome"] = encode(value.outcome);
+    out["wall_time_ms"] = value.wall_time_ms;
+    return out;
+}
+
+bool decode(const Json& value, ExecLossReason* out, std::string* error) {
     if (!value.is_string()) {
-        return fail("ForwardProtocol must be a string", error);
+        return fail("ExecLossReason must be a string", error);
     }
     const std::string text = value.get<std::string>();
-    if (text == "tcp") {
-        *out = ForwardProtocol::Tcp;
-        return true;
-    }
-    if (text == "udp") {
-        *out = ForwardProtocol::Udp;
-        return true;
-    }
-    return fail("unknown ForwardProtocol value", error);
-}
-
-Json encode(ForwardProtocol value) {
-    switch (value) {
-    case ForwardProtocol::Tcp:
-        return "tcp";
-    case ForwardProtocol::Udp:
-        return "udp";
-    }
-    return "";
-}
-
-bool decode(const Json& value, ForwardRole* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("ForwardRole must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "listen") {
-        *out = ForwardRole::Listen;
-        return true;
-    }
-    if (text == "connect") {
-        *out = ForwardRole::Connect;
-        return true;
-    }
-    return fail("unknown ForwardRole value", error);
-}
-
-Json encode(ForwardRole value) {
-    switch (value) {
-    case ForwardRole::Listen:
-        return "listen";
-    case ForwardRole::Connect:
-        return "connect";
-    }
-    return "";
-}
-
-bool decode(const Json& value, OutputStream* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("OutputStream must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "stdout") {
-        *out = OutputStream::Stdout;
-        return true;
-    }
-    if (text == "stderr") {
-        *out = OutputStream::Stderr;
-        return true;
-    }
-    return fail("unknown OutputStream value", error);
-}
-
-Json encode(OutputStream value) {
-    switch (value) {
-    case OutputStream::Stdout:
-        return "stdout";
-    case OutputStream::Stderr:
-        return "stderr";
-    }
-    return "";
-}
-
-bool decode(const Json& value, TranscriptStatus* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TranscriptStatus must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "running") {
-        *out = TranscriptStatus::Running;
-        return true;
-    }
-    if (text == "exited") {
-        *out = TranscriptStatus::Exited;
-        return true;
-    }
-    if (text == "lost") {
-        *out = TranscriptStatus::Lost;
-        return true;
-    }
-    return fail("unknown TranscriptStatus value", error);
-}
-
-Json encode(TranscriptStatus value) {
-    switch (value) {
-    case TranscriptStatus::Running:
-        return "running";
-    case TranscriptStatus::Exited:
-        return "exited";
-    case TranscriptStatus::Lost:
-        return "lost";
-    }
-    return "";
-}
-
-bool decode(const Json& value, TerminalReason* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TerminalReason must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "exited") {
-        *out = TerminalReason::Exited;
+    if (text == "source_gone") {
+        *out = ExecLossReason::SourceGone;
         return true;
     }
     if (text == "daemon_restarted") {
-        *out = TerminalReason::DaemonRestarted;
+        *out = ExecLossReason::DaemonRestarted;
         return true;
     }
-    if (text == "broker_lost") {
-        *out = TerminalReason::BrokerLost;
+    if (text == "replay_unavailable") {
+        *out = ExecLossReason::ReplayUnavailable;
         return true;
     }
-    if (text == "capacity_evicted") {
-        *out = TerminalReason::CapacityEvicted;
+    if (text == "endpoint_removed") {
+        *out = ExecLossReason::EndpointRemoved;
         return true;
     }
-    if (text == "abandoned") {
-        *out = TerminalReason::Abandoned;
+    if (text == "archive_unavailable") {
+        *out = ExecLossReason::ArchiveUnavailable;
         return true;
     }
-    return fail("unknown TerminalReason value", error);
+    return fail("unknown ExecLossReason value", error);
 }
 
-Json encode(TerminalReason value) {
+Json encode(ExecLossReason value) {
     switch (value) {
-    case TerminalReason::Exited:
-        return "exited";
-    case TerminalReason::DaemonRestarted:
+    case ExecLossReason::SourceGone:
+        return "source_gone";
+    case ExecLossReason::DaemonRestarted:
         return "daemon_restarted";
-    case TerminalReason::BrokerLost:
-        return "broker_lost";
-    case TerminalReason::CapacityEvicted:
-        return "capacity_evicted";
-    case TerminalReason::Abandoned:
-        return "abandoned";
+    case ExecLossReason::ReplayUnavailable:
+        return "replay_unavailable";
+    case ExecLossReason::EndpointRemoved:
+        return "endpoint_removed";
+    case ExecLossReason::ArchiveUnavailable:
+        return "archive_unavailable";
     }
     return "";
 }
 
-bool decode(const Json& value, GapReason* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("GapReason must be a string", error);
+bool decode(const Json& value, ExecSourceLost* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecSourceLost must be an object", error);
     }
-    const std::string text = value.get<std::string>();
-    if (text == "replay_overflow") {
-        *out = GapReason::ReplayOverflow;
-        return true;
+    {
+        const auto it = value.find("reason");
+        if (it == value.end()) {
+            return fail("ExecSourceLost.reason is required", error);
+        }
+        if (!decode(*it, &out->reason, error)) {
+            return false;
+        }
     }
-    if (text == "sink_outage") {
-        *out = GapReason::SinkOutage;
-        return true;
+    {
+        const auto it = value.find("error");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->error.value, error)) {
+                return false;
+            }
+            out->error.has = true;
+        }
     }
-    if (text == "transcript_trim") {
-        *out = GapReason::TranscriptTrim;
-        return true;
+    {
+        const auto it = value.find("known_terminal");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->known_terminal.value, error)) {
+                return false;
+            }
+            out->known_terminal.has = true;
+        }
     }
-    return fail("unknown GapReason value", error);
+    return true;
 }
 
-Json encode(GapReason value) {
-    switch (value) {
-    case GapReason::ReplayOverflow:
-        return "replay_overflow";
-    case GapReason::SinkOutage:
-        return "sink_outage";
-    case GapReason::TranscriptTrim:
-        return "transcript_trim";
+Json encode(const ExecSourceLost& value) {
+    Json out = Json::object();
+    out["reason"] = encode(value.reason);
+    if (value.error.has) {
+        out["error"] = encode(value.error.value);
     }
-    return "";
+    if (value.known_terminal.has) {
+        out["known_terminal"] = encode(value.known_terminal.value);
+    }
+    return out;
 }
 
-bool decode(const Json& value, RootKind* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("RootKind must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "file") {
-        *out = RootKind::File;
+bool decode(const Json& value, BrokerCompletion* out, std::string* error) {
+    if (!value.is_object())
+        return fail("BrokerCompletion must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("BrokerCompletion requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "captured") {
+        SourceTerminal decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = BrokerCompletion::captured(decoded);
         return true;
     }
-    if (text == "directory") {
-        *out = RootKind::Directory;
+    if (kind == "source_lost") {
+        ExecSourceLost decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = BrokerCompletion::source_lost(decoded);
         return true;
     }
-    if (text == "symlink") {
-        *out = RootKind::Symlink;
-        return true;
-    }
-    if (text == "multiple") {
-        *out = RootKind::Multiple;
-        return true;
-    }
-    return fail("unknown RootKind value", error);
+    return fail("unknown BrokerCompletion kind", error);
 }
 
-Json encode(RootKind value) {
-    switch (value) {
-    case RootKind::File:
-        return "file";
-    case RootKind::Directory:
-        return "directory";
-    case RootKind::Symlink:
-        return "symlink";
-    case RootKind::Multiple:
-        return "multiple";
+Json encode(const BrokerCompletion& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case BrokerCompletion::Kind::Captured: {
+        out["kind"] = "captured";
+        out["value"] = encode(*value.as_captured());
+        return out;
     }
-    return "";
+    case BrokerCompletion::Kind::SourceLost: {
+        out["kind"] = "source_lost";
+        out["value"] = encode(*value.as_source_lost());
+        return out;
+    }
+    }
+    return out;
 }
 
-bool decode(const Json& value, TransferMode* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TransferMode must be a string", error);
+bool decode(const Json& value, DaemonIdentity* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("DaemonIdentity must be an object", error);
     }
-    const std::string text = value.get<std::string>();
-    if (text == "exact") {
-        *out = TransferMode::Exact;
-        return true;
+    {
+        const auto it = value.find("daemon_version");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.daemon_version is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_version, "DaemonIdentity.daemon_version", error)) {
+            return false;
+        }
     }
-    if (text == "into_directory") {
-        *out = TransferMode::IntoDirectory;
-        return true;
+    {
+        const auto it = value.find("hostname");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.hostname is required", error);
+        }
+        if (!decode_string(*it, &out->hostname, "DaemonIdentity.hostname", error)) {
+            return false;
+        }
     }
-    if (text == "auto") {
-        *out = TransferMode::Auto;
-        return true;
+    {
+        const auto it = value.find("platform");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.platform is required", error);
+        }
+        if (!decode_string(*it, &out->platform, "DaemonIdentity.platform", error)) {
+            return false;
+        }
     }
-    return fail("unknown TransferMode value", error);
+    {
+        const auto it = value.find("arch");
+        if (it == value.end()) {
+            return fail("DaemonIdentity.arch is required", error);
+        }
+        if (!decode_string(*it, &out->arch, "DaemonIdentity.arch", error)) {
+            return false;
+        }
+    }
+    return true;
 }
 
-Json encode(TransferMode value) {
-    switch (value) {
-    case TransferMode::Exact:
-        return "exact";
-    case TransferMode::IntoDirectory:
-        return "into_directory";
-    case TransferMode::Auto:
-        return "auto";
-    }
-    return "";
+Json encode(const DaemonIdentity& value) {
+    Json out = Json::object();
+    out["daemon_version"] = value.daemon_version;
+    out["hostname"] = value.hostname;
+    out["platform"] = value.platform;
+    out["arch"] = value.arch;
+    return out;
 }
 
-bool decode(const Json& value, TransferCompression* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TransferCompression must be a string", error);
+bool decode(const Json& value, DatagramHeader* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("DatagramHeader must be an object", error);
     }
-    const std::string text = value.get<std::string>();
-    if (text == "none") {
-        *out = TransferCompression::None;
-        return true;
+    {
+        const auto it = value.find("peer");
+        if (it == value.end()) {
+            return fail("DatagramHeader.peer is required", error);
+        }
+        if (!decode_string(*it, &out->peer, "DatagramHeader.peer", error)) {
+            return false;
+        }
     }
-    if (text == "zstd") {
-        *out = TransferCompression::Zstd;
-        return true;
+    {
+        const auto it = value.find("length");
+        if (it == value.end()) {
+            return fail("DatagramHeader.length is required", error);
+        }
+        if (!decode_u32(*it, &out->length, "DatagramHeader.length", error)) {
+            return false;
+        }
     }
-    return fail("unknown TransferCompression value", error);
+    return true;
 }
 
-Json encode(TransferCompression value) {
-    switch (value) {
-    case TransferCompression::None:
-        return "none";
-    case TransferCompression::Zstd:
-        return "zstd";
-    }
-    return "";
-}
-
-bool decode(const Json& value, TransferOverwrite* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TransferOverwrite must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "fail") {
-        *out = TransferOverwrite::Fail;
-        return true;
-    }
-    if (text == "merge") {
-        *out = TransferOverwrite::Merge;
-        return true;
-    }
-    if (text == "replace") {
-        *out = TransferOverwrite::Replace;
-        return true;
-    }
-    return fail("unknown TransferOverwrite value", error);
-}
-
-Json encode(TransferOverwrite value) {
-    switch (value) {
-    case TransferOverwrite::Fail:
-        return "fail";
-    case TransferOverwrite::Merge:
-        return "merge";
-    case TransferOverwrite::Replace:
-        return "replace";
-    }
-    return "";
-}
-
-bool decode(const Json& value, TransferSymlinkMode* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("TransferSymlinkMode must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "preserve") {
-        *out = TransferSymlinkMode::Preserve;
-        return true;
-    }
-    if (text == "follow") {
-        *out = TransferSymlinkMode::Follow;
-        return true;
-    }
-    if (text == "skip") {
-        *out = TransferSymlinkMode::Skip;
-        return true;
-    }
-    return fail("unknown TransferSymlinkMode value", error);
-}
-
-Json encode(TransferSymlinkMode value) {
-    switch (value) {
-    case TransferSymlinkMode::Preserve:
-        return "preserve";
-    case TransferSymlinkMode::Follow:
-        return "follow";
-    case TransferSymlinkMode::Skip:
-        return "skip";
-    }
-    return "";
-}
-
-bool decode(const Json& value, EntryKind* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("EntryKind must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "file") {
-        *out = EntryKind::File;
-        return true;
-    }
-    if (text == "directory") {
-        *out = EntryKind::Directory;
-        return true;
-    }
-    if (text == "symlink") {
-        *out = EntryKind::Symlink;
-        return true;
-    }
-    return fail("unknown EntryKind value", error);
-}
-
-Json encode(EntryKind value) {
-    switch (value) {
-    case EntryKind::File:
-        return "file";
-    case EntryKind::Directory:
-        return "directory";
-    case EntryKind::Symlink:
-        return "symlink";
-    }
-    return "";
+Json encode(const DatagramHeader& value) {
+    Json out = Json::object();
+    out["peer"] = value.peer;
+    out["length"] = value.length;
+    return out;
 }
 
 bool decode(const Json& value, DestinationState* out, std::string* error) {
@@ -580,6 +705,1092 @@ Json encode(DestinationState value) {
         return "partial";
     }
     return "";
+}
+
+bool decode(const Json& value, EntryEnd* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("EntryEnd must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const EntryEnd& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, EntryKind* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("EntryKind must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "file") {
+        *out = EntryKind::File;
+        return true;
+    }
+    if (text == "directory") {
+        *out = EntryKind::Directory;
+        return true;
+    }
+    if (text == "symlink") {
+        *out = EntryKind::Symlink;
+        return true;
+    }
+    return fail("unknown EntryKind value", error);
+}
+
+Json encode(EntryKind value) {
+    switch (value) {
+    case EntryKind::File:
+        return "file";
+    case EntryKind::Directory:
+        return "directory";
+    case EntryKind::Symlink:
+        return "symlink";
+    }
+    return "";
+}
+
+bool decode(const Json& value, EntryStart* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("EntryStart must be an object", error);
+    }
+    {
+        const auto it = value.find("root_index");
+        if (it == value.end()) {
+            return fail("EntryStart.root_index is required", error);
+        }
+        if (!decode_u32(*it, &out->root_index, "EntryStart.root_index", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("rel_path");
+        if (it == value.end()) {
+            return fail("EntryStart.rel_path is required", error);
+        }
+        if (!decode_string(*it, &out->rel_path, "EntryStart.rel_path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("EntryStart.kind is required", error);
+        }
+        if (!decode(*it, &out->kind, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("size");
+        if (it == value.end()) {
+            return fail("EntryStart.size is required", error);
+        }
+        if (!decode_u64(*it, &out->size, "EntryStart.size", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("mode");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(*it, &out->mode.value, "EntryStart.mode", error)) {
+                return false;
+            }
+            out->mode.has = true;
+        }
+    }
+    {
+        const auto it = value.find("symlink_target");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->symlink_target.value,
+                    "EntryStart.symlink_target",
+                    error
+                )) {
+                return false;
+            }
+            out->symlink_target.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const EntryStart& value) {
+    Json out = Json::object();
+    out["root_index"] = value.root_index;
+    out["rel_path"] = value.rel_path;
+    out["kind"] = encode(value.kind);
+    out["size"] = value.size;
+    if (value.mode.has) {
+        out["mode"] = value.mode.value;
+    }
+    if (value.symlink_target.has) {
+        out["symlink_target"] = value.symlink_target.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecActivity* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecActivity must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecActivity.daemon_session_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_session_id, "ExecActivity.daemon_session_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecActivity& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    return out;
+}
+
+bool decode(const Json& value, ExecActivityAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecActivityAck must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const ExecActivityAck& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, ExecCloseCause* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("ExecCloseCause must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "cancelled") {
+        *out = ExecCloseCause::Cancelled;
+        return true;
+    }
+    if (text == "capacity_evicted") {
+        *out = ExecCloseCause::CapacityEvicted;
+        return true;
+    }
+    if (text == "owner_expired") {
+        *out = ExecCloseCause::OwnerExpired;
+        return true;
+    }
+    if (text == "abandoned") {
+        *out = ExecCloseCause::Abandoned;
+        return true;
+    }
+    if (text == "stopped") {
+        *out = ExecCloseCause::Stopped;
+        return true;
+    }
+    return fail("unknown ExecCloseCause value", error);
+}
+
+Json encode(ExecCloseCause value) {
+    switch (value) {
+    case ExecCloseCause::Cancelled:
+        return "cancelled";
+    case ExecCloseCause::CapacityEvicted:
+        return "capacity_evicted";
+    case ExecCloseCause::OwnerExpired:
+        return "owner_expired";
+    case ExecCloseCause::Abandoned:
+        return "abandoned";
+    case ExecCloseCause::Stopped:
+        return "stopped";
+    }
+    return "";
+}
+
+bool decode(const Json& value, ExecWarning* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecWarning must be an object", error);
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("ExecWarning.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "ExecWarning.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("ExecWarning.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "ExecWarning.message", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecWarning& value) {
+    Json out = Json::object();
+    out["code"] = value.code;
+    out["message"] = value.message;
+    return out;
+}
+
+bool decode(const Json& value, ExecControlResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecControlResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecControlResponse.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecControlResponse.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it == value.end()) {
+            return fail("ExecControlResponse.daemon_instance_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_instance_id,
+                "ExecControlResponse.daemon_instance_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("warnings");
+        if (it != value.end()) {
+            if (!(*it).is_array()) {
+                return fail("ExecControlResponse.warnings must be an array", error);
+            }
+            out->warnings.clear();
+            for (const auto& item : (*it)) {
+                ExecWarning element{};
+                if (!decode(item, &element, error)) {
+                    return false;
+                }
+                out->warnings.push_back(std::move(element));
+            }
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecControlResponse& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["daemon_instance_id"] = value.daemon_instance_id;
+    if (!value.warnings.empty()) {
+        out["warnings"] = Json::array();
+        for (const auto& item : value.warnings) {
+            out["warnings"].push_back(encode(item));
+        }
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecStartRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("cmd");
+        if (it == value.end()) {
+            return fail("ExecStartRequest.cmd is required", error);
+        }
+        if (!decode_string(*it, &out->cmd, "ExecStartRequest.cmd", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("workdir");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->workdir.value, "ExecStartRequest.workdir", error)) {
+                return false;
+            }
+            out->workdir.has = true;
+        }
+    }
+    {
+        const auto it = value.find("shell");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->shell.value, "ExecStartRequest.shell", error)) {
+                return false;
+            }
+            out->shell.has = true;
+        }
+    }
+    {
+        const auto it = value.find("tty");
+        if (it == value.end()) {
+            return fail("ExecStartRequest.tty is required", error);
+        }
+        if (!decode_bool(*it, &out->tty, "ExecStartRequest.tty", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("login");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_bool(*it, &out->login.value, "ExecStartRequest.login", error)) {
+                return false;
+            }
+            out->login.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecStartRequest& value) {
+    Json out = Json::object();
+    out["cmd"] = value.cmd;
+    if (value.workdir.has) {
+        out["workdir"] = value.workdir.value;
+    }
+    if (value.shell.has) {
+        out["shell"] = value.shell.value;
+    }
+    out["tty"] = value.tty;
+    if (value.login.has) {
+        out["login"] = value.login.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecResume* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecResume must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecResume.daemon_session_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_session_id, "ExecResume.daemon_session_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("from_offset");
+        if (it == value.end()) {
+            return fail("ExecResume.from_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->from_offset, "ExecResume.from_offset", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecResume& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["from_offset"] = value.from_offset;
+    return out;
+}
+
+bool decode(const Json& value, ExecOpen* out, std::string* error) {
+    if (!value.is_object())
+        return fail("ExecOpen must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("ExecOpen requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "start") {
+        ExecStartRequest decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = ExecOpen::start(decoded);
+        return true;
+    }
+    if (kind == "resume") {
+        ExecResume decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = ExecOpen::resume(decoded);
+        return true;
+    }
+    return fail("unknown ExecOpen kind", error);
+}
+
+Json encode(const ExecOpen& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case ExecOpen::Kind::Start: {
+        out["kind"] = "start";
+        out["value"] = encode(*value.as_start());
+        return out;
+    }
+    case ExecOpen::Kind::Resume: {
+        out["kind"] = "resume";
+        out["value"] = encode(*value.as_resume());
+        return out;
+    }
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecOutputChunk* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecOutputChunk must be an object", error);
+    }
+    {
+        const auto it = value.find("from_offset");
+        if (it == value.end()) {
+            return fail("ExecOutputChunk.from_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->from_offset, "ExecOutputChunk.from_offset", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("text");
+        if (it == value.end()) {
+            return fail("ExecOutputChunk.text is required", error);
+        }
+        if (!decode_string(*it, &out->text, "ExecOutputChunk.text", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecOutputChunk& value) {
+    Json out = Json::object();
+    out["from_offset"] = value.from_offset;
+    out["text"] = value.text;
+    return out;
+}
+
+bool decode(const Json& value, ExecProgress* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecProgress must be an object", error);
+    }
+    {
+        const auto it = value.find("through_offset");
+        if (it == value.end()) {
+            return fail("ExecProgress.through_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->through_offset, "ExecProgress.through_offset", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecProgress& value) {
+    Json out = Json::object();
+    out["through_offset"] = value.through_offset;
+    return out;
+}
+
+bool decode(const Json& value, ExecPtySize* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecPtySize must be an object", error);
+    }
+    {
+        const auto it = value.find("rows");
+        if (it == value.end()) {
+            return fail("ExecPtySize.rows is required", error);
+        }
+        if (!decode_u16(*it, &out->rows, "ExecPtySize.rows", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("cols");
+        if (it == value.end()) {
+            return fail("ExecPtySize.cols is required", error);
+        }
+        if (!decode_u16(*it, &out->cols, "ExecPtySize.cols", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecPtySize& value) {
+    Json out = Json::object();
+    out["rows"] = value.rows;
+    out["cols"] = value.cols;
+    return out;
+}
+
+bool decode(const Json& value, ExecReadFailure* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecReadFailure must be an object", error);
+    }
+    {
+        const auto it = value.find("error");
+        if (it == value.end()) {
+            return fail("ExecReadFailure.error is required", error);
+        }
+        if (!decode(*it, &out->error, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("known_terminal");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->known_terminal.value, error)) {
+                return false;
+            }
+            out->known_terminal.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecReadFailure& value) {
+    Json out = Json::object();
+    out["error"] = encode(value.error);
+    if (value.known_terminal.has) {
+        out["known_terminal"] = encode(value.known_terminal.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecReleaseMode* out, std::string* error) {
+    if (!value.is_object())
+        return fail("ExecReleaseMode must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("ExecReleaseMode requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "committed") {
+        std::uint64_t decoded{};
+        if (!decode_u64(*payload, &decoded, "ExecReleaseMode", error)) {
+            return false;
+        }
+        *out = ExecReleaseMode::committed(decoded);
+        return true;
+    }
+    if (kind == "abandon") {
+        ExecCloseCause decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = ExecReleaseMode::abandon(decoded);
+        return true;
+    }
+    return fail("unknown ExecReleaseMode kind", error);
+}
+
+Json encode(const ExecReleaseMode& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case ExecReleaseMode::Kind::Committed: {
+        out["kind"] = "committed";
+        out["value"] = *value.as_committed();
+        return out;
+    }
+    case ExecReleaseMode::Kind::Abandon: {
+        out["kind"] = "abandon";
+        out["value"] = encode(*value.as_abandon());
+        return out;
+    }
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecRelease* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecRelease must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecRelease.daemon_session_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_session_id, "ExecRelease.daemon_session_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("mode");
+        if (it == value.end()) {
+            return fail("ExecRelease.mode is required", error);
+        }
+        if (!decode(*it, &out->mode, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecRelease& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["mode"] = encode(value.mode);
+    return out;
+}
+
+bool decode(const Json& value, ExecReleased* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecReleased must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const ExecReleased& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, ExecStop* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecStop must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecStop.daemon_session_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_session_id, "ExecStop.daemon_session_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("cause");
+        if (it == value.end()) {
+            return fail("ExecStop.cause is required", error);
+        }
+        if (!decode(*it, &out->cause, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecStop& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["cause"] = encode(value.cause);
+    return out;
+}
+
+bool decode(const Json& value, ExecStopped* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecStopped must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const ExecStopped& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, ExecTakeover* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecTakeover must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const ExecTakeover& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecWriteRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecWriteRequest.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecWriteRequest.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("chars");
+        if (it == value.end()) {
+            return fail("ExecWriteRequest.chars is required", error);
+        }
+        if (!decode_string(*it, &out->chars, "ExecWriteRequest.chars", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("pty_size");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->pty_size.value, error)) {
+                return false;
+            }
+            out->pty_size.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecWriteRequest& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    out["chars"] = value.chars;
+    if (value.pty_size.has) {
+        out["pty_size"] = encode(value.pty_size.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ExecYieldTime* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecYieldTime must be an object", error);
+    }
+    {
+        const auto it = value.find("default_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.default_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->default_ms, "ExecYieldTime.default_ms", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("min_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.min_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->min_ms, "ExecYieldTime.min_ms", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_ms");
+        if (it == value.end()) {
+            return fail("ExecYieldTime.max_ms is required", error);
+        }
+        if (!decode_u64(*it, &out->max_ms, "ExecYieldTime.max_ms", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecYieldTime& value) {
+    Json out = Json::object();
+    out["default_ms"] = value.default_ms;
+    out["min_ms"] = value.min_ms;
+    out["max_ms"] = value.max_ms;
+    return out;
+}
+
+bool decode(const Json& value, ExecYieldPolicy* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecYieldPolicy must be an object", error);
+    }
+    {
+        const auto it = value.find("exec_command");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.exec_command is required", error);
+        }
+        if (!decode(*it, &out->exec_command, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("write_stdin_poll");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.write_stdin_poll is required", error);
+        }
+        if (!decode(*it, &out->write_stdin_poll, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("write_stdin_input");
+        if (it == value.end()) {
+            return fail("ExecYieldPolicy.write_stdin_input is required", error);
+        }
+        if (!decode(*it, &out->write_stdin_input, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecYieldPolicy& value) {
+    Json out = Json::object();
+    out["exec_command"] = encode(value.exec_command);
+    out["write_stdin_poll"] = encode(value.write_stdin_poll);
+    out["write_stdin_input"] = encode(value.write_stdin_input);
+    return out;
+}
+
+bool decode(const Json& value, TransferSymlinkMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferSymlinkMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "preserve") {
+        *out = TransferSymlinkMode::Preserve;
+        return true;
+    }
+    if (text == "follow") {
+        *out = TransferSymlinkMode::Follow;
+        return true;
+    }
+    if (text == "skip") {
+        *out = TransferSymlinkMode::Skip;
+        return true;
+    }
+    return fail("unknown TransferSymlinkMode value", error);
+}
+
+Json encode(TransferSymlinkMode value) {
+    switch (value) {
+    case TransferSymlinkMode::Preserve:
+        return "preserve";
+    case TransferSymlinkMode::Follow:
+        return "follow";
+    case TransferSymlinkMode::Skip:
+        return "skip";
+    }
+    return "";
+}
+
+bool decode(const Json& value, TransferCompression* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferCompression must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "none") {
+        *out = TransferCompression::None;
+        return true;
+    }
+    if (text == "zstd") {
+        *out = TransferCompression::Zstd;
+        return true;
+    }
+    return fail("unknown TransferCompression value", error);
+}
+
+Json encode(TransferCompression value) {
+    switch (value) {
+    case TransferCompression::None:
+        return "none";
+    case TransferCompression::Zstd:
+        return "zstd";
+    }
+    return "";
+}
+
+bool decode(const Json& value, ExportOpen* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExportOpen must be an object", error);
+    }
+    {
+        const auto it = value.find("transfer_id");
+        if (it == value.end()) {
+            return fail("ExportOpen.transfer_id is required", error);
+        }
+        if (!decode_string(*it, &out->transfer_id, "ExportOpen.transfer_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("sources");
+        if (it == value.end()) {
+            return fail("ExportOpen.sources is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ExportOpen.sources must be an array", error);
+        }
+        out->sources.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "ExportOpen.sources", error)) {
+                return false;
+            }
+            out->sources.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("symlink_mode");
+        if (it == value.end()) {
+            return fail("ExportOpen.symlink_mode is required", error);
+        }
+        if (!decode(*it, &out->symlink_mode, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("exclude");
+        if (it == value.end()) {
+            return fail("ExportOpen.exclude is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ExportOpen.exclude must be an array", error);
+        }
+        out->exclude.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "ExportOpen.exclude", error)) {
+                return false;
+            }
+            out->exclude.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("ExportOpen.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExportOpen& value) {
+    Json out = Json::object();
+    out["transfer_id"] = value.transfer_id;
+    out["sources"] = Json::array();
+    for (const auto& item : value.sources) {
+        out["sources"].push_back(item);
+    }
+    out["symlink_mode"] = encode(value.symlink_mode);
+    out["exclude"] = Json::array();
+    for (const auto& item : value.exclude) {
+        out["exclude"].push_back(item);
+    }
+    out["compression"] = encode(value.compression);
+    return out;
+}
+
+bool decode(const Json& value, FileEditRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileEditRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("FileEditRequest.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "FileEditRequest.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("old_string");
+        if (it == value.end()) {
+            return fail("FileEditRequest.old_string is required", error);
+        }
+        if (!decode_string(*it, &out->old_string, "FileEditRequest.old_string", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("new_string");
+        if (it == value.end()) {
+            return fail("FileEditRequest.new_string is required", error);
+        }
+        if (!decode_string(*it, &out->new_string, "FileEditRequest.new_string", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("replace_all");
+        if (it == value.end()) {
+            return fail("FileEditRequest.replace_all is required", error);
+        }
+        if (!decode_bool(*it, &out->replace_all, "FileEditRequest.replace_all", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_bytes");
+        if (it == value.end()) {
+            return fail("FileEditRequest.max_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->max_bytes, "FileEditRequest.max_bytes", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileEditRequest& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    out["old_string"] = value.old_string;
+    out["new_string"] = value.new_string;
+    out["replace_all"] = value.replace_all;
+    out["max_bytes"] = value.max_bytes;
+    return out;
+}
+
+bool decode(const Json& value, FileEditResponse* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileEditResponse must be an object", error);
+    }
+    {
+        const auto it = value.find("replacements");
+        if (it == value.end()) {
+            return fail("FileEditResponse.replacements is required", error);
+        }
+        if (!decode_u64(*it, &out->replacements, "FileEditResponse.replacements", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("line_count");
+        if (it == value.end()) {
+            return fail("FileEditResponse.line_count is required", error);
+        }
+        if (!decode_u64(*it, &out->line_count, "FileEditResponse.line_count", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileEditResponse& value) {
+    Json out = Json::object();
+    out["replacements"] = value.replacements;
+    out["line_count"] = value.line_count;
+    return out;
 }
 
 bool decode(const Json& value, FileReadRequest* out, std::string* error) {
@@ -762,97 +1973,428 @@ Json encode(const FileWriteResponse& value) {
     return out;
 }
 
-bool decode(const Json& value, FileEditRequest* out, std::string* error) {
+bool decode(const Json& value, ForwardAccept* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("FileEditRequest must be an object", error);
+        return fail("ForwardAccept must be an object", error);
     }
     {
-        const auto it = value.find("path");
+        const auto it = value.find("forward_id");
         if (it == value.end()) {
-            return fail("FileEditRequest.path is required", error);
+            return fail("ForwardAccept.forward_id is required", error);
         }
-        if (!decode_string(*it, &out->path, "FileEditRequest.path", error)) {
+        if (!decode_string(*it, &out->forward_id, "ForwardAccept.forward_id", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("old_string");
+        const auto it = value.find("stream_seq");
         if (it == value.end()) {
-            return fail("FileEditRequest.old_string is required", error);
+            return fail("ForwardAccept.stream_seq is required", error);
         }
-        if (!decode_string(*it, &out->old_string, "FileEditRequest.old_string", error)) {
+        if (!decode_u64(*it, &out->stream_seq, "ForwardAccept.stream_seq", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("new_string");
+        const auto it = value.find("peer");
         if (it == value.end()) {
-            return fail("FileEditRequest.new_string is required", error);
+            return fail("ForwardAccept.peer is required", error);
         }
-        if (!decode_string(*it, &out->new_string, "FileEditRequest.new_string", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("replace_all");
-        if (it == value.end()) {
-            return fail("FileEditRequest.replace_all is required", error);
-        }
-        if (!decode_bool(*it, &out->replace_all, "FileEditRequest.replace_all", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_bytes");
-        if (it == value.end()) {
-            return fail("FileEditRequest.max_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->max_bytes, "FileEditRequest.max_bytes", error)) {
+        if (!decode_string(*it, &out->peer, "ForwardAccept.peer", error)) {
             return false;
         }
     }
     return true;
 }
 
-Json encode(const FileEditRequest& value) {
+Json encode(const ForwardAccept& value) {
     Json out = Json::object();
-    out["path"] = value.path;
-    out["old_string"] = value.old_string;
-    out["new_string"] = value.new_string;
-    out["replace_all"] = value.replace_all;
-    out["max_bytes"] = value.max_bytes;
+    out["forward_id"] = value.forward_id;
+    out["stream_seq"] = value.stream_seq;
+    out["peer"] = value.peer;
     return out;
 }
 
-bool decode(const Json& value, FileEditResponse* out, std::string* error) {
+bool decode(const Json& value, ForwardDial* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("FileEditResponse must be an object", error);
+        return fail("ForwardDial must be an object", error);
     }
     {
-        const auto it = value.find("replacements");
+        const auto it = value.find("forward_id");
         if (it == value.end()) {
-            return fail("FileEditResponse.replacements is required", error);
+            return fail("ForwardDial.forward_id is required", error);
         }
-        if (!decode_u64(*it, &out->replacements, "FileEditResponse.replacements", error)) {
+        if (!decode_string(*it, &out->forward_id, "ForwardDial.forward_id", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("line_count");
+        const auto it = value.find("stream_seq");
         if (it == value.end()) {
-            return fail("FileEditResponse.line_count is required", error);
+            return fail("ForwardDial.stream_seq is required", error);
         }
-        if (!decode_u64(*it, &out->line_count, "FileEditResponse.line_count", error)) {
+        if (!decode_u64(*it, &out->stream_seq, "ForwardDial.stream_seq", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("peer");
+        if (it == value.end()) {
+            return fail("ForwardDial.peer is required", error);
+        }
+        if (!decode_string(*it, &out->peer, "ForwardDial.peer", error)) {
             return false;
         }
     }
     return true;
 }
 
-Json encode(const FileEditResponse& value) {
+Json encode(const ForwardDial& value) {
     Json out = Json::object();
-    out["replacements"] = value.replacements;
-    out["line_count"] = value.line_count;
+    out["forward_id"] = value.forward_id;
+    out["stream_seq"] = value.stream_seq;
+    out["peer"] = value.peer;
+    return out;
+}
+
+bool decode(const Json& value, ForwardProtocol* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("ForwardProtocol must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "tcp") {
+        *out = ForwardProtocol::Tcp;
+        return true;
+    }
+    if (text == "udp") {
+        *out = ForwardProtocol::Udp;
+        return true;
+    }
+    return fail("unknown ForwardProtocol value", error);
+}
+
+Json encode(ForwardProtocol value) {
+    switch (value) {
+    case ForwardProtocol::Tcp:
+        return "tcp";
+    case ForwardProtocol::Udp:
+        return "udp";
+    }
+    return "";
+}
+
+bool decode(const Json& value, ForwardRole* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("ForwardRole must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "listen") {
+        *out = ForwardRole::Listen;
+        return true;
+    }
+    if (text == "connect") {
+        *out = ForwardRole::Connect;
+        return true;
+    }
+    return fail("unknown ForwardRole value", error);
+}
+
+Json encode(ForwardRole value) {
+    switch (value) {
+    case ForwardRole::Listen:
+        return "listen";
+    case ForwardRole::Connect:
+        return "connect";
+    }
+    return "";
+}
+
+bool decode(const Json& value, ForwardRegister* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRegister must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRegister.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRegister.forward_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("role");
+        if (it == value.end()) {
+            return fail("ForwardRegister.role is required", error);
+        }
+        if (!decode(*it, &out->role, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("protocol");
+        if (it == value.end()) {
+            return fail("ForwardRegister.protocol is required", error);
+        }
+        if (!decode(*it, &out->protocol, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("listen_endpoint");
+        if (it == value.end()) {
+            return fail("ForwardRegister.listen_endpoint is required", error);
+        }
+        if (!decode_string(*it, &out->listen_endpoint, "ForwardRegister.listen_endpoint", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("connect_endpoint");
+        if (it == value.end()) {
+            return fail("ForwardRegister.connect_endpoint is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->connect_endpoint,
+                "ForwardRegister.connect_endpoint",
+                error
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRegister& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    out["role"] = encode(value.role);
+    out["protocol"] = encode(value.protocol);
+    out["listen_endpoint"] = value.listen_endpoint;
+    out["connect_endpoint"] = value.connect_endpoint;
+    return out;
+}
+
+bool decode(const Json& value, ForwardRegisterAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRegisterAck must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRegisterAck.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRegisterAck.forward_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("listen_endpoint");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(
+                    *it,
+                    &out->listen_endpoint.value,
+                    "ForwardRegisterAck.listen_endpoint",
+                    error
+                )) {
+                return false;
+            }
+            out->listen_endpoint.has = true;
+        }
+    }
+    {
+        const auto it = value.find("error");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->error.value, error)) {
+                return false;
+            }
+            out->error.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRegisterAck& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    if (value.listen_endpoint.has) {
+        out["listen_endpoint"] = value.listen_endpoint.value;
+    }
+    if (value.error.has) {
+        out["error"] = encode(value.error.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ForwardRemove* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRemove must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRemove.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRemove.forward_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRemove& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    return out;
+}
+
+bool decode(const Json& value, ForwardRemoveAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardRemoveAck must be an object", error);
+    }
+    {
+        const auto it = value.find("forward_id");
+        if (it == value.end()) {
+            return fail("ForwardRemoveAck.forward_id is required", error);
+        }
+        if (!decode_string(*it, &out->forward_id, "ForwardRemoveAck.forward_id", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardRemoveAck& value) {
+    Json out = Json::object();
+    out["forward_id"] = value.forward_id;
+    return out;
+}
+
+bool decode(const Json& value, GapReason* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("GapReason must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "replay_overflow") {
+        *out = GapReason::ReplayOverflow;
+        return true;
+    }
+    if (text == "sink_outage") {
+        *out = GapReason::SinkOutage;
+        return true;
+    }
+    if (text == "transcript_trim") {
+        *out = GapReason::TranscriptTrim;
+        return true;
+    }
+    return fail("unknown GapReason value", error);
+}
+
+Json encode(GapReason value) {
+    switch (value) {
+    case GapReason::ReplayOverflow:
+        return "replay_overflow";
+    case GapReason::SinkOutage:
+        return "sink_outage";
+    case GapReason::TranscriptTrim:
+        return "transcript_trim";
+    }
+    return "";
+}
+
+bool decode(const Json& value, GapInfo* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("GapInfo must be an object", error);
+    }
+    {
+        const auto it = value.find("from_offset");
+        if (it == value.end()) {
+            return fail("GapInfo.from_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->from_offset, "GapInfo.from_offset", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("to_offset");
+        if (it == value.end()) {
+            return fail("GapInfo.to_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->to_offset, "GapInfo.to_offset", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("reason");
+        if (it == value.end()) {
+            return fail("GapInfo.reason is required", error);
+        }
+        if (!decode(*it, &out->reason, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const GapInfo& value) {
+    Json out = Json::object();
+    out["from_offset"] = value.from_offset;
+    out["to_offset"] = value.to_offset;
+    out["reason"] = encode(value.reason);
+    return out;
+}
+
+bool decode(const Json& value, Hello* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Hello must be an object", error);
+    }
+    {
+        const auto it = value.find("protocol_version");
+        if (it == value.end()) {
+            return fail("Hello.protocol_version is required", error);
+        }
+        if (!decode_u32(*it, &out->protocol_version, "Hello.protocol_version", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("broker_id");
+        if (it == value.end()) {
+            return fail("Hello.broker_id is required", error);
+        }
+        if (!decode_string(*it, &out->broker_id, "Hello.broker_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("capabilities");
+        if (it == value.end()) {
+            return fail("Hello.capabilities is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("Hello.capabilities must be an array", error);
+        }
+        out->capabilities.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "Hello.capabilities", error)) {
+                return false;
+            }
+            out->capabilities.push_back(std::move(element));
+        }
+    }
+    return true;
+}
+
+Json encode(const Hello& value) {
+    Json out = Json::object();
+    out["protocol_version"] = value.protocol_version;
+    out["broker_id"] = value.broker_id;
+    out["capabilities"] = Json::array();
+    for (const auto& item : value.capabilities) {
+        out["capabilities"].push_back(item);
+    }
     return out;
 }
 
@@ -934,6 +2476,277 @@ Json encode(const ImageReadResponse& value) {
         out["detail"] = value.detail.value;
     }
     return out;
+}
+
+bool decode(const Json& value, TransferMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "exact") {
+        *out = TransferMode::Exact;
+        return true;
+    }
+    if (text == "into_directory") {
+        *out = TransferMode::IntoDirectory;
+        return true;
+    }
+    if (text == "auto") {
+        *out = TransferMode::Auto;
+        return true;
+    }
+    return fail("unknown TransferMode value", error);
+}
+
+Json encode(TransferMode value) {
+    switch (value) {
+    case TransferMode::Exact:
+        return "exact";
+    case TransferMode::IntoDirectory:
+        return "into_directory";
+    case TransferMode::Auto:
+        return "auto";
+    }
+    return "";
+}
+
+bool decode(const Json& value, TransferOverwrite* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferOverwrite must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "fail") {
+        *out = TransferOverwrite::Fail;
+        return true;
+    }
+    if (text == "merge") {
+        *out = TransferOverwrite::Merge;
+        return true;
+    }
+    if (text == "replace") {
+        *out = TransferOverwrite::Replace;
+        return true;
+    }
+    return fail("unknown TransferOverwrite value", error);
+}
+
+Json encode(TransferOverwrite value) {
+    switch (value) {
+    case TransferOverwrite::Fail:
+        return "fail";
+    case TransferOverwrite::Merge:
+        return "merge";
+    case TransferOverwrite::Replace:
+        return "replace";
+    }
+    return "";
+}
+
+bool decode(const Json& value, RootKind* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("RootKind must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "file") {
+        *out = RootKind::File;
+        return true;
+    }
+    if (text == "directory") {
+        *out = RootKind::Directory;
+        return true;
+    }
+    if (text == "symlink") {
+        *out = RootKind::Symlink;
+        return true;
+    }
+    if (text == "multiple") {
+        *out = RootKind::Multiple;
+        return true;
+    }
+    return fail("unknown RootKind value", error);
+}
+
+Json encode(RootKind value) {
+    switch (value) {
+    case RootKind::File:
+        return "file";
+    case RootKind::Directory:
+        return "directory";
+    case RootKind::Symlink:
+        return "symlink";
+    case RootKind::Multiple:
+        return "multiple";
+    }
+    return "";
+}
+
+bool decode(const Json& value, Root* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Root must be an object", error);
+    }
+    {
+        const auto it = value.find("name");
+        if (it == value.end()) {
+            return fail("Root.name is required", error);
+        }
+        if (!decode_string(*it, &out->name, "Root.name", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("Root.kind is required", error);
+        }
+        if (!decode(*it, &out->kind, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("source_path");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->source_path.value, "Root.source_path", error)) {
+                return false;
+            }
+            out->source_path.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const Root& value) {
+    Json out = Json::object();
+    out["name"] = value.name;
+    out["kind"] = encode(value.kind);
+    if (value.source_path.has) {
+        out["source_path"] = value.source_path.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, ImportOpen* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ImportOpen must be an object", error);
+    }
+    {
+        const auto it = value.find("transfer_id");
+        if (it == value.end()) {
+            return fail("ImportOpen.transfer_id is required", error);
+        }
+        if (!decode_string(*it, &out->transfer_id, "ImportOpen.transfer_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("destination");
+        if (it == value.end()) {
+            return fail("ImportOpen.destination is required", error);
+        }
+        if (!decode_string(*it, &out->destination, "ImportOpen.destination", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("mode");
+        if (it == value.end()) {
+            return fail("ImportOpen.mode is required", error);
+        }
+        if (!decode(*it, &out->mode, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("overwrite");
+        if (it == value.end()) {
+            return fail("ImportOpen.overwrite is required", error);
+        }
+        if (!decode(*it, &out->overwrite, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("create_parent");
+        if (it == value.end()) {
+            return fail("ImportOpen.create_parent is required", error);
+        }
+        if (!decode_bool(*it, &out->create_parent, "ImportOpen.create_parent", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("roots");
+        if (it == value.end()) {
+            return fail("ImportOpen.roots is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ImportOpen.roots must be an array", error);
+        }
+        out->roots.clear();
+        for (const auto& item : (*it)) {
+            Root element{};
+            if (!decode(item, &element, error)) {
+                return false;
+            }
+            out->roots.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("source_endpoint_id");
+        if (it == value.end()) {
+            return fail("ImportOpen.source_endpoint_id is required", error);
+        }
+        if (!decode_string(*it, &out->source_endpoint_id, "ImportOpen.source_endpoint_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("ImportOpen.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ImportOpen& value) {
+    Json out = Json::object();
+    out["transfer_id"] = value.transfer_id;
+    out["destination"] = value.destination;
+    out["mode"] = encode(value.mode);
+    out["overwrite"] = encode(value.overwrite);
+    out["create_parent"] = value.create_parent;
+    out["roots"] = Json::array();
+    for (const auto& item : value.roots) {
+        out["roots"].push_back(encode(item));
+    }
+    out["source_endpoint_id"] = value.source_endpoint_id;
+    out["compression"] = encode(value.compression);
+    return out;
+}
+
+bool decode(const Json& value, InstanceId* out, std::string* error) {
+    if (!decode_hex<16>(value, &out->value, "InstanceId", error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const InstanceId& value) {
+    return encode_hex(value.value);
+}
+
+bool decode(const Json& value, ObjectId* out, std::string* error) {
+    if (!decode_hex<16>(value, &out->value, "ObjectId", error)) {
+        return false;
+    }
+    return true;
+}
+
+Json encode(const ObjectId& value) {
+    return encode_hex(value.value);
 }
 
 bool decode(const Json& value, PatchApplyRequest* out, std::string* error) {
@@ -1048,55 +2861,141 @@ Json encode(const PatchApplyResponse& value) {
     return out;
 }
 
-bool decode(const Json& value, DaemonIdentity* out, std::string* error) {
+bool decode(const Json& value, ReplayInfo* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("DaemonIdentity must be an object", error);
+        return fail("ReplayInfo must be an object", error);
     }
     {
-        const auto it = value.find("daemon_version");
+        const auto it = value.find("earliest_offset");
         if (it == value.end()) {
-            return fail("DaemonIdentity.daemon_version is required", error);
+            return fail("ReplayInfo.earliest_offset is required", error);
         }
-        if (!decode_string(*it, &out->daemon_version, "DaemonIdentity.daemon_version", error)) {
+        if (!decode_u64(*it, &out->earliest_offset, "ReplayInfo.earliest_offset", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("hostname");
+        const auto it = value.find("total_bytes");
         if (it == value.end()) {
-            return fail("DaemonIdentity.hostname is required", error);
+            return fail("ReplayInfo.total_bytes is required", error);
         }
-        if (!decode_string(*it, &out->hostname, "DaemonIdentity.hostname", error)) {
+        if (!decode_u64(*it, &out->total_bytes, "ReplayInfo.total_bytes", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("platform");
+        const auto it = value.find("gaps");
         if (it == value.end()) {
-            return fail("DaemonIdentity.platform is required", error);
+            return fail("ReplayInfo.gaps is required", error);
         }
-        if (!decode_string(*it, &out->platform, "DaemonIdentity.platform", error)) {
+        if (!(*it).is_array()) {
+            return fail("ReplayInfo.gaps must be an array", error);
+        }
+        out->gaps.clear();
+        for (const auto& item : (*it)) {
+            GapInfo element{};
+            if (!decode(item, &element, error)) {
+                return false;
+            }
+            out->gaps.push_back(std::move(element));
+        }
+    }
+    return true;
+}
+
+Json encode(const ReplayInfo& value) {
+    Json out = Json::object();
+    out["earliest_offset"] = value.earliest_offset;
+    out["total_bytes"] = value.total_bytes;
+    out["gaps"] = Json::array();
+    for (const auto& item : value.gaps) {
+        out["gaps"].push_back(encode(item));
+    }
+    return out;
+}
+
+bool decode(const Json& value, RootStart* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("RootStart must be an object", error);
+    }
+    {
+        const auto it = value.find("root_index");
+        if (it == value.end()) {
+            return fail("RootStart.root_index is required", error);
+        }
+        if (!decode_u32(*it, &out->root_index, "RootStart.root_index", error)) {
             return false;
         }
     }
     {
-        const auto it = value.find("arch");
+        const auto it = value.find("name");
         if (it == value.end()) {
-            return fail("DaemonIdentity.arch is required", error);
+            return fail("RootStart.name is required", error);
         }
-        if (!decode_string(*it, &out->arch, "DaemonIdentity.arch", error)) {
+        if (!decode_string(*it, &out->name, "RootStart.name", error)) {
             return false;
         }
     }
     return true;
 }
 
-Json encode(const DaemonIdentity& value) {
+Json encode(const RootStart& value) {
     Json out = Json::object();
-    out["daemon_version"] = value.daemon_version;
-    out["hostname"] = value.hostname;
-    out["platform"] = value.platform;
-    out["arch"] = value.arch;
+    out["root_index"] = value.root_index;
+    out["name"] = value.name;
+    return out;
+}
+
+bool decode(const Json& value, Roots* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Roots must be an object", error);
+    }
+    {
+        const auto it = value.find("source_endpoint_id");
+        if (it == value.end()) {
+            return fail("Roots.source_endpoint_id is required", error);
+        }
+        if (!decode_string(*it, &out->source_endpoint_id, "Roots.source_endpoint_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("roots");
+        if (it == value.end()) {
+            return fail("Roots.roots is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("Roots.roots must be an array", error);
+        }
+        out->roots.clear();
+        for (const auto& item : (*it)) {
+            Root element{};
+            if (!decode(item, &element, error)) {
+                return false;
+            }
+            out->roots.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("compression");
+        if (it == value.end()) {
+            return fail("Roots.compression is required", error);
+        }
+        if (!decode(*it, &out->compression, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const Roots& value) {
+    Json out = Json::object();
+    out["source_endpoint_id"] = value.source_endpoint_id;
+    out["roots"] = Json::array();
+    for (const auto& item : value.roots) {
+        out["roots"].push_back(encode(item));
+    }
+    out["compression"] = encode(value.compression);
     return out;
 }
 
@@ -1178,88 +3077,15 @@ Json encode(const TargetCapabilities& value) {
     return out;
 }
 
-bool decode(const Json& value, ExecYieldTime* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecYieldTime must be an object", error);
-    }
-    {
-        const auto it = value.find("default_ms");
-        if (it == value.end()) {
-            return fail("ExecYieldTime.default_ms is required", error);
-        }
-        if (!decode_u64(*it, &out->default_ms, "ExecYieldTime.default_ms", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("min_ms");
-        if (it == value.end()) {
-            return fail("ExecYieldTime.min_ms is required", error);
-        }
-        if (!decode_u64(*it, &out->min_ms, "ExecYieldTime.min_ms", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_ms");
-        if (it == value.end()) {
-            return fail("ExecYieldTime.max_ms is required", error);
-        }
-        if (!decode_u64(*it, &out->max_ms, "ExecYieldTime.max_ms", error)) {
-            return false;
-        }
+bool decode(const Json& value, TargetId* out, std::string* error) {
+    if (!decode_hex<16>(value, &out->value, "TargetId", error)) {
+        return false;
     }
     return true;
 }
 
-Json encode(const ExecYieldTime& value) {
-    Json out = Json::object();
-    out["default_ms"] = value.default_ms;
-    out["min_ms"] = value.min_ms;
-    out["max_ms"] = value.max_ms;
-    return out;
-}
-
-bool decode(const Json& value, ExecYieldPolicy* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecYieldPolicy must be an object", error);
-    }
-    {
-        const auto it = value.find("exec_command");
-        if (it == value.end()) {
-            return fail("ExecYieldPolicy.exec_command is required", error);
-        }
-        if (!decode(*it, &out->exec_command, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("write_stdin_poll");
-        if (it == value.end()) {
-            return fail("ExecYieldPolicy.write_stdin_poll is required", error);
-        }
-        if (!decode(*it, &out->write_stdin_poll, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("write_stdin_input");
-        if (it == value.end()) {
-            return fail("ExecYieldPolicy.write_stdin_input is required", error);
-        }
-        if (!decode(*it, &out->write_stdin_input, error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecYieldPolicy& value) {
-    Json out = Json::object();
-    out["exec_command"] = encode(value.exec_command);
-    out["write_stdin_poll"] = encode(value.write_stdin_poll);
-    out["write_stdin_input"] = encode(value.write_stdin_input);
-    return out;
+Json encode(const TargetId& value) {
+    return encode_hex(value.value);
 }
 
 bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
@@ -1369,1118 +3195,57 @@ Json encode(const TargetInfoResponse& value) {
     return out;
 }
 
-bool decode(const Json& value, ExecPtySize* out, std::string* error) {
+bool decode(const Json& value, TranscriptAck* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("ExecPtySize must be an object", error);
+        return fail("TranscriptAck must be an object", error);
     }
     {
-        const auto it = value.find("rows");
+        const auto it = value.find("through_offset");
         if (it == value.end()) {
-            return fail("ExecPtySize.rows is required", error);
+            return fail("TranscriptAck.through_offset is required", error);
         }
-        if (!decode_u16(*it, &out->rows, "ExecPtySize.rows", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("cols");
-        if (it == value.end()) {
-            return fail("ExecPtySize.cols is required", error);
-        }
-        if (!decode_u16(*it, &out->cols, "ExecPtySize.cols", error)) {
+        if (!decode_u64(*it, &out->through_offset, "TranscriptAck.through_offset", error)) {
             return false;
         }
     }
     return true;
 }
 
-Json encode(const ExecPtySize& value) {
+Json encode(const TranscriptAck& value) {
     Json out = Json::object();
-    out["rows"] = value.rows;
-    out["cols"] = value.cols;
+    out["through_offset"] = value.through_offset;
     return out;
 }
 
-bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
+bool decode(const Json& value, TranscriptAppendHeader* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("ExecStartRequest must be an object", error);
-    }
-    {
-        const auto it = value.find("cmd");
-        if (it == value.end()) {
-            return fail("ExecStartRequest.cmd is required", error);
-        }
-        if (!decode_string(*it, &out->cmd, "ExecStartRequest.cmd", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("workdir");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->workdir.value, "ExecStartRequest.workdir", error)) {
-                return false;
-            }
-            out->workdir.has = true;
-        }
-    }
-    {
-        const auto it = value.find("shell");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->shell.value, "ExecStartRequest.shell", error)) {
-                return false;
-            }
-            out->shell.has = true;
-        }
-    }
-    {
-        const auto it = value.find("tty");
-        if (it == value.end()) {
-            return fail("ExecStartRequest.tty is required", error);
-        }
-        if (!decode_bool(*it, &out->tty, "ExecStartRequest.tty", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("login");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_bool(*it, &out->login.value, "ExecStartRequest.login", error)) {
-                return false;
-            }
-            out->login.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecStartRequest& value) {
-    Json out = Json::object();
-    out["cmd"] = value.cmd;
-    if (value.workdir.has) {
-        out["workdir"] = value.workdir.value;
-    }
-    if (value.shell.has) {
-        out["shell"] = value.shell.value;
-    }
-    out["tty"] = value.tty;
-    if (value.login.has) {
-        out["login"] = value.login.value;
-    }
-    return out;
-}
-
-bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecWriteRequest must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it == value.end()) {
-            return fail("ExecWriteRequest.daemon_session_id is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_session_id,
-                "ExecWriteRequest.daemon_session_id",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("chars");
-        if (it == value.end()) {
-            return fail("ExecWriteRequest.chars is required", error);
-        }
-        if (!decode_string(*it, &out->chars, "ExecWriteRequest.chars", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("pty_size");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->pty_size.value, error)) {
-                return false;
-            }
-            out->pty_size.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecWriteRequest& value) {
-    Json out = Json::object();
-    out["daemon_session_id"] = value.daemon_session_id;
-    out["chars"] = value.chars;
-    if (value.pty_size.has) {
-        out["pty_size"] = encode(value.pty_size.value);
-    }
-    return out;
-}
-
-bool decode(const Json& value, ExecTerminateRequest* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecTerminateRequest must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it == value.end()) {
-            return fail("ExecTerminateRequest.daemon_session_id is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_session_id,
-                "ExecTerminateRequest.daemon_session_id",
-                error
-            )) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecTerminateRequest& value) {
-    Json out = Json::object();
-    out["daemon_session_id"] = value.daemon_session_id;
-    return out;
-}
-
-bool decode(const Json& value, ExecTerminateResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecTerminateResponse must be an object", error);
-    }
-    {
-        const auto it = value.find("terminated");
-        if (it == value.end()) {
-            return fail("ExecTerminateResponse.terminated is required", error);
-        }
-        if (!decode_bool(*it, &out->terminated, "ExecTerminateResponse.terminated", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecTerminateResponse& value) {
-    Json out = Json::object();
-    out["terminated"] = value.terminated;
-    return out;
-}
-
-bool decode(const Json& value, ExecWarning* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecWarning must be an object", error);
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("ExecWarning.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "ExecWarning.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("ExecWarning.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "ExecWarning.message", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecWarning& value) {
-    Json out = Json::object();
-    out["code"] = value.code;
-    out["message"] = value.message;
-    return out;
-}
-
-bool decode(const Json& value, ExecControlResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecControlResponse must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it == value.end()) {
-            return fail("ExecControlResponse.daemon_session_id is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_session_id,
-                "ExecControlResponse.daemon_session_id",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("daemon_instance_id");
-        if (it == value.end()) {
-            return fail("ExecControlResponse.daemon_instance_id is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->daemon_instance_id,
-                "ExecControlResponse.daemon_instance_id",
-                error
-            )) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("warnings");
-        if (it != value.end()) {
-            if (!(*it).is_array()) {
-                return fail("ExecControlResponse.warnings must be an array", error);
-            }
-            out->warnings.clear();
-            for (const auto& item : (*it)) {
-                ExecWarning element{};
-                if (!decode(item, &element, error)) {
-                    return false;
-                }
-                out->warnings.push_back(std::move(element));
-            }
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecControlResponse& value) {
-    Json out = Json::object();
-    out["daemon_session_id"] = value.daemon_session_id;
-    out["daemon_instance_id"] = value.daemon_instance_id;
-    if (!value.warnings.empty()) {
-        out["warnings"] = Json::array();
-        for (const auto& item : value.warnings) {
-            out["warnings"].push_back(encode(item));
-        }
-    }
-    return out;
-}
-
-bool decode(const Json& value, FetchRequest* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("FetchRequest must be an object", error);
-    }
-    {
-        const auto it = value.find("delivered_offset");
-        if (it == value.end()) {
-            return fail("FetchRequest.delivered_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->delivered_offset, "FetchRequest.delivered_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_output_tokens");
-        if (it == value.end()) {
-            return fail("FetchRequest.max_output_tokens is required", error);
-        }
-        if (!decode_u32(*it, &out->max_output_tokens, "FetchRequest.max_output_tokens", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const FetchRequest& value) {
-    Json out = Json::object();
-    out["delivered_offset"] = value.delivered_offset;
-    out["max_output_tokens"] = value.max_output_tokens;
-    return out;
-}
-
-bool decode(const Json& value, FetchResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("FetchResponse must be an object", error);
+        return fail("TranscriptAppendHeader must be an object", error);
     }
     {
         const auto it = value.find("from_offset");
         if (it == value.end()) {
-            return fail("FetchResponse.from_offset is required", error);
+            return fail("TranscriptAppendHeader.from_offset is required", error);
         }
-        if (!decode_u64(*it, &out->from_offset, "FetchResponse.from_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("to_offset");
-        if (it == value.end()) {
-            return fail("FetchResponse.to_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->to_offset, "FetchResponse.to_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("total_bytes");
-        if (it == value.end()) {
-            return fail("FetchResponse.total_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->total_bytes, "FetchResponse.total_bytes", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("text");
-        if (it == value.end()) {
-            return fail("FetchResponse.text is required", error);
-        }
-        if (!decode_string(*it, &out->text, "FetchResponse.text", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("truncated");
-        if (it == value.end()) {
-            return fail("FetchResponse.truncated is required", error);
-        }
-        if (!decode_bool(*it, &out->truncated, "FetchResponse.truncated", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("gap");
-        if (it == value.end()) {
-            return fail("FetchResponse.gap is required", error);
-        }
-        if (!decode_bool(*it, &out->gap, "FetchResponse.gap", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("output_path");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->output_path.value, "FetchResponse.output_path", error)) {
-                return false;
-            }
-            out->output_path.has = true;
-        }
-    }
-    {
-        const auto it = value.find("earliest_offset");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(
-                    *it,
-                    &out->earliest_offset.value,
-                    "FetchResponse.earliest_offset",
-                    error
-                )) {
-                return false;
-            }
-            out->earliest_offset.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const FetchResponse& value) {
-    Json out = Json::object();
-    out["from_offset"] = value.from_offset;
-    out["to_offset"] = value.to_offset;
-    out["total_bytes"] = value.total_bytes;
-    out["text"] = value.text;
-    out["truncated"] = value.truncated;
-    out["gap"] = value.gap;
-    if (value.output_path.has) {
-        out["output_path"] = value.output_path.value;
-    }
-    if (value.earliest_offset.has) {
-        out["earliest_offset"] = value.earliest_offset.value;
-    }
-    return out;
-}
-
-bool decode(const Json& value, ForwardRegister* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardRegister must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardRegister.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardRegister.forward_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("role");
-        if (it == value.end()) {
-            return fail("ForwardRegister.role is required", error);
-        }
-        if (!decode(*it, &out->role, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("protocol");
-        if (it == value.end()) {
-            return fail("ForwardRegister.protocol is required", error);
-        }
-        if (!decode(*it, &out->protocol, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("listen_endpoint");
-        if (it == value.end()) {
-            return fail("ForwardRegister.listen_endpoint is required", error);
-        }
-        if (!decode_string(*it, &out->listen_endpoint, "ForwardRegister.listen_endpoint", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("connect_endpoint");
-        if (it == value.end()) {
-            return fail("ForwardRegister.connect_endpoint is required", error);
-        }
-        if (!decode_string(
-                *it,
-                &out->connect_endpoint,
-                "ForwardRegister.connect_endpoint",
-                error
-            )) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardRegister& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    out["role"] = encode(value.role);
-    out["protocol"] = encode(value.protocol);
-    out["listen_endpoint"] = value.listen_endpoint;
-    out["connect_endpoint"] = value.connect_endpoint;
-    return out;
-}
-
-bool decode(const Json& value, ForwardRemove* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardRemove must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardRemove.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardRemove.forward_id", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardRemove& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    return out;
-}
-
-bool decode(const Json& value, Error* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Error must be an object", error);
-    }
-    {
-        const auto it = value.find("kind");
-        if (it == value.end()) {
-            return fail("Error.kind is required", error);
-        }
-        if (!decode_string(*it, &out->kind, "Error.kind", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("Error.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "Error.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("Error.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "Error.message", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("details");
-        if (it != value.end()) {
-            out->details = *it;
-        } else {
-            out->details = {};
-        }
-    }
-    {
-        const auto it = value.find("retryable");
-        if (it == value.end()) {
-            return fail("Error.retryable is required", error);
-        }
-        if (!decode_bool(*it, &out->retryable, "Error.retryable", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("retry_after_ms");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(*it, &out->retry_after_ms.value, "Error.retry_after_ms", error)) {
-                return false;
-            }
-            out->retry_after_ms.has = true;
-        }
-    }
-    {
-        const auto it = value.find("target");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->target.value, "Error.target", error)) {
-                return false;
-            }
-            out->target.has = true;
-        }
-    }
-    {
-        const auto it = value.find("instance_id");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->instance_id.value, "Error.instance_id", error)) {
-                return false;
-            }
-            out->instance_id.has = true;
-        }
-    }
-    {
-        const auto it = value.find("operation");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->operation.value, "Error.operation", error)) {
-                return false;
-            }
-            out->operation.has = true;
-        }
-    }
-    {
-        const auto it = value.find("request_id");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->request_id.value, "Error.request_id", error)) {
-                return false;
-            }
-            out->request_id.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const Error& value) {
-    Json out = Json::object();
-    out["kind"] = value.kind;
-    out["code"] = value.code;
-    out["message"] = value.message;
-    out["details"] = value.details;
-    out["retryable"] = value.retryable;
-    if (value.retry_after_ms.has) {
-        out["retry_after_ms"] = value.retry_after_ms.value;
-    }
-    if (value.target.has) {
-        out["target"] = value.target.value;
-    }
-    if (value.instance_id.has) {
-        out["instance_id"] = value.instance_id.value;
-    }
-    if (value.operation.has) {
-        out["operation"] = value.operation.value;
-    }
-    if (value.request_id.has) {
-        out["request_id"] = value.request_id.value;
-    }
-    return out;
-}
-
-bool decode(const Json& value, ForwardRegisterAck* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardRegisterAck must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardRegisterAck.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardRegisterAck.forward_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("listen_endpoint");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(
-                    *it,
-                    &out->listen_endpoint.value,
-                    "ForwardRegisterAck.listen_endpoint",
-                    error
-                )) {
-                return false;
-            }
-            out->listen_endpoint.has = true;
-        }
-    }
-    {
-        const auto it = value.find("error");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->error.value, error)) {
-                return false;
-            }
-            out->error.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardRegisterAck& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    if (value.listen_endpoint.has) {
-        out["listen_endpoint"] = value.listen_endpoint.value;
-    }
-    if (value.error.has) {
-        out["error"] = encode(value.error.value);
-    }
-    return out;
-}
-
-bool decode(const Json& value, ForwardRemoveAck* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardRemoveAck must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardRemoveAck.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardRemoveAck.forward_id", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardRemoveAck& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    return out;
-}
-
-bool decode(const Json& value, ForwardAccept* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardAccept must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardAccept.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardAccept.forward_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("stream_seq");
-        if (it == value.end()) {
-            return fail("ForwardAccept.stream_seq is required", error);
-        }
-        if (!decode_u64(*it, &out->stream_seq, "ForwardAccept.stream_seq", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("peer");
-        if (it == value.end()) {
-            return fail("ForwardAccept.peer is required", error);
-        }
-        if (!decode_string(*it, &out->peer, "ForwardAccept.peer", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardAccept& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    out["stream_seq"] = value.stream_seq;
-    out["peer"] = value.peer;
-    return out;
-}
-
-bool decode(const Json& value, ForwardDial* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ForwardDial must be an object", error);
-    }
-    {
-        const auto it = value.find("forward_id");
-        if (it == value.end()) {
-            return fail("ForwardDial.forward_id is required", error);
-        }
-        if (!decode_string(*it, &out->forward_id, "ForwardDial.forward_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("stream_seq");
-        if (it == value.end()) {
-            return fail("ForwardDial.stream_seq is required", error);
-        }
-        if (!decode_u64(*it, &out->stream_seq, "ForwardDial.stream_seq", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("peer");
-        if (it == value.end()) {
-            return fail("ForwardDial.peer is required", error);
-        }
-        if (!decode_string(*it, &out->peer, "ForwardDial.peer", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ForwardDial& value) {
-    Json out = Json::object();
-    out["forward_id"] = value.forward_id;
-    out["stream_seq"] = value.stream_seq;
-    out["peer"] = value.peer;
-    return out;
-}
-
-bool decode(const Json& value, DatagramHeader* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("DatagramHeader must be an object", error);
-    }
-    {
-        const auto it = value.find("peer");
-        if (it == value.end()) {
-            return fail("DatagramHeader.peer is required", error);
-        }
-        if (!decode_string(*it, &out->peer, "DatagramHeader.peer", error)) {
+        if (!decode_u64(*it, &out->from_offset, "TranscriptAppendHeader.from_offset", error)) {
             return false;
         }
     }
     {
         const auto it = value.find("length");
         if (it == value.end()) {
-            return fail("DatagramHeader.length is required", error);
+            return fail("TranscriptAppendHeader.length is required", error);
         }
-        if (!decode_u32(*it, &out->length, "DatagramHeader.length", error)) {
+        if (!decode_u64(*it, &out->length, "TranscriptAppendHeader.length", error)) {
             return false;
         }
     }
     return true;
 }
 
-Json encode(const DatagramHeader& value) {
+Json encode(const TranscriptAppendHeader& value) {
     Json out = Json::object();
-    out["peer"] = value.peer;
+    out["from_offset"] = value.from_offset;
     out["length"] = value.length;
-    return out;
-}
-
-bool decode(const Json& value, TargetId* out, std::string* error) {
-    if (!decode_hex<16>(value, &out->value, "TargetId", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const TargetId& value) {
-    return encode_hex(value.value);
-}
-
-bool decode(const Json& value, InstanceId* out, std::string* error) {
-    if (!decode_hex<16>(value, &out->value, "InstanceId", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const InstanceId& value) {
-    return encode_hex(value.value);
-}
-
-bool decode(const Json& value, ObjectId* out, std::string* error) {
-    if (!decode_hex<16>(value, &out->value, "ObjectId", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const ObjectId& value) {
-    return encode_hex(value.value);
-}
-
-bool decode(const Json& value, Hello* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Hello must be an object", error);
-    }
-    {
-        const auto it = value.find("protocol_version");
-        if (it == value.end()) {
-            return fail("Hello.protocol_version is required", error);
-        }
-        if (!decode_u32(*it, &out->protocol_version, "Hello.protocol_version", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("broker_id");
-        if (it == value.end()) {
-            return fail("Hello.broker_id is required", error);
-        }
-        if (!decode_string(*it, &out->broker_id, "Hello.broker_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("capabilities");
-        if (it == value.end()) {
-            return fail("Hello.capabilities is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("Hello.capabilities must be an array", error);
-        }
-        out->capabilities.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "Hello.capabilities", error)) {
-                return false;
-            }
-            out->capabilities.push_back(std::move(element));
-        }
-    }
-    return true;
-}
-
-Json encode(const Hello& value) {
-    Json out = Json::object();
-    out["protocol_version"] = value.protocol_version;
-    out["broker_id"] = value.broker_id;
-    out["capabilities"] = Json::array();
-    for (const auto& item : value.capabilities) {
-        out["capabilities"].push_back(item);
-    }
-    return out;
-}
-
-bool decode(const Json& value, Welcome* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Welcome must be an object", error);
-    }
-    {
-        const auto it = value.find("protocol_version");
-        if (it == value.end()) {
-            return fail("Welcome.protocol_version is required", error);
-        }
-        if (!decode_u32(*it, &out->protocol_version, "Welcome.protocol_version", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("daemon_id");
-        if (it == value.end()) {
-            return fail("Welcome.daemon_id is required", error);
-        }
-        if (!decode_string(*it, &out->daemon_id, "Welcome.daemon_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("instance_id");
-        if (it == value.end()) {
-            return fail("Welcome.instance_id is required", error);
-        }
-        if (!decode(*it, &out->instance_id, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("connection_id");
-        if (it == value.end()) {
-            return fail("Welcome.connection_id is required", error);
-        }
-        if (!decode_string(*it, &out->connection_id, "Welcome.connection_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("capabilities");
-        if (it == value.end()) {
-            return fail("Welcome.capabilities is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("Welcome.capabilities must be an array", error);
-        }
-        out->capabilities.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "Welcome.capabilities", error)) {
-                return false;
-            }
-            out->capabilities.push_back(std::move(element));
-        }
-    }
-    return true;
-}
-
-Json encode(const Welcome& value) {
-    Json out = Json::object();
-    out["protocol_version"] = value.protocol_version;
-    out["daemon_id"] = value.daemon_id;
-    out["instance_id"] = encode(value.instance_id);
-    out["connection_id"] = value.connection_id;
-    out["capabilities"] = Json::array();
-    for (const auto& item : value.capabilities) {
-        out["capabilities"].push_back(item);
-    }
-    return out;
-}
-
-bool decode(const Json& value, ExecOutputChunk* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecOutputChunk must be an object", error);
-    }
-    {
-        const auto it = value.find("seq");
-        if (it == value.end()) {
-            return fail("ExecOutputChunk.seq is required", error);
-        }
-        if (!decode_u64(*it, &out->seq, "ExecOutputChunk.seq", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("stream");
-        if (it == value.end()) {
-            return fail("ExecOutputChunk.stream is required", error);
-        }
-        if (!decode(*it, &out->stream, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("text");
-        if (it == value.end()) {
-            return fail("ExecOutputChunk.text is required", error);
-        }
-        if (!decode_string(*it, &out->text, "ExecOutputChunk.text", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecOutputChunk& value) {
-    Json out = Json::object();
-    out["seq"] = value.seq;
-    out["stream"] = encode(value.stream);
-    out["text"] = value.text;
-    return out;
-}
-
-bool decode(const Json& value, ExecExit* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecExit must be an object", error);
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("ExecExit.code is required", error);
-        }
-        if (!decode_i32(*it, &out->code, "ExecExit.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("signal");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_i32(*it, &out->signal.value, "ExecExit.signal", error)) {
-                return false;
-            }
-            out->signal.has = true;
-        }
-    }
-    {
-        const auto it = value.find("wall_time_ms");
-        if (it == value.end()) {
-            return fail("ExecExit.wall_time_ms is required", error);
-        }
-        if (!decode_u64(*it, &out->wall_time_ms, "ExecExit.wall_time_ms", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecExit& value) {
-    Json out = Json::object();
-    out["code"] = value.code;
-    if (value.signal.has) {
-        out["signal"] = value.signal.value;
-    }
-    out["wall_time_ms"] = value.wall_time_ms;
-    return out;
-}
-
-bool decode(const Json& value, Warning* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Warning must be an object", error);
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("Warning.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "Warning.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("Warning.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "Warning.message", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("detail");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->detail.value, "Warning.detail", error)) {
-                return false;
-            }
-            out->detail.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const Warning& value) {
-    Json out = Json::object();
-    out["code"] = value.code;
-    out["message"] = value.message;
-    if (value.detail.has) {
-        out["detail"] = value.detail.value;
-    }
     return out;
 }
 
@@ -2508,6 +3273,50 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
 Json encode(const TranscriptOpen& value) {
     Json out = Json::object();
     out["public_session_id"] = value.public_session_id;
+    return out;
+}
+
+bool decode(const Json& value, TranscriptSeal* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TranscriptSeal must be an object", error);
+    }
+    {
+        const auto it = value.find("completion");
+        if (it == value.end()) {
+            return fail("TranscriptSeal.completion is required", error);
+        }
+        if (!decode(*it, &out->completion, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("captured_through");
+        if (it == value.end()) {
+            return fail("TranscriptSeal.captured_through is required", error);
+        }
+        if (!decode_u64(*it, &out->captured_through, "TranscriptSeal.captured_through", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("close_cause");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->close_cause.value, error)) {
+                return false;
+            }
+            out->close_cause.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const TranscriptSeal& value) {
+    Json out = Json::object();
+    out["completion"] = encode(value.completion);
+    out["captured_through"] = value.captured_through;
+    if (value.close_cause.has) {
+        out["close_cause"] = encode(value.close_cause.value);
+    }
     return out;
 }
 
@@ -2562,12 +3371,12 @@ bool decode(const Json& value, TranscriptOpenResult* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("status");
-        if (it == value.end()) {
-            return fail("TranscriptOpenResult.status is required", error);
-        }
-        if (!decode(*it, &out->status, error)) {
-            return false;
+        const auto it = value.find("seal");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->seal.value, error)) {
+                return false;
+            }
+            out->seal.has = true;
         }
     }
     return true;
@@ -2579,61 +3388,9 @@ Json encode(const TranscriptOpenResult& value) {
     out["received_offset"] = value.received_offset;
     out["total_bytes"] = value.total_bytes;
     out["earliest_offset"] = value.earliest_offset;
-    out["status"] = encode(value.status);
-    return out;
-}
-
-bool decode(const Json& value, TranscriptAppendHeader* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("TranscriptAppendHeader must be an object", error);
+    if (value.seal.has) {
+        out["seal"] = encode(value.seal.value);
     }
-    {
-        const auto it = value.find("from_offset");
-        if (it == value.end()) {
-            return fail("TranscriptAppendHeader.from_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->from_offset, "TranscriptAppendHeader.from_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("length");
-        if (it == value.end()) {
-            return fail("TranscriptAppendHeader.length is required", error);
-        }
-        if (!decode_u64(*it, &out->length, "TranscriptAppendHeader.length", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const TranscriptAppendHeader& value) {
-    Json out = Json::object();
-    out["from_offset"] = value.from_offset;
-    out["length"] = value.length;
-    return out;
-}
-
-bool decode(const Json& value, TranscriptAck* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("TranscriptAck must be an object", error);
-    }
-    {
-        const auto it = value.find("through_offset");
-        if (it == value.end()) {
-            return fail("TranscriptAck.through_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->through_offset, "TranscriptAck.through_offset", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const TranscriptAck& value) {
-    Json out = Json::object();
-    out["through_offset"] = value.through_offset;
     return out;
 }
 
@@ -2721,499 +3478,17 @@ Json encode(const TranscriptReadResult& value) {
     return out;
 }
 
-bool decode(const Json& value, TranscriptClose* out, std::string* error) {
+bool decode(const Json& value, TranscriptSealed* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("TranscriptClose must be an object", error);
+        return fail("TranscriptSealed must be an object", error);
     }
-    {
-        const auto it = value.find("total_bytes");
-        if (it == value.end()) {
-            return fail("TranscriptClose.total_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->total_bytes, "TranscriptClose.total_bytes", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("exit");
-        if (it == value.end()) {
-            return fail("TranscriptClose.exit is required", error);
-        }
-        if (!decode(*it, &out->exit, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("terminal_reason");
-        if (it == value.end()) {
-            return fail("TranscriptClose.terminal_reason is required", error);
-        }
-        if (!decode(*it, &out->terminal_reason, error)) {
-            return false;
-        }
-    }
+    (void)out;
     return true;
 }
 
-Json encode(const TranscriptClose& value) {
+Json encode(const TranscriptSealed& value) {
     Json out = Json::object();
-    out["total_bytes"] = value.total_bytes;
-    out["exit"] = encode(value.exit);
-    out["terminal_reason"] = encode(value.terminal_reason);
-    return out;
-}
-
-bool decode(const Json& value, GapInfo* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("GapInfo must be an object", error);
-    }
-    {
-        const auto it = value.find("from_offset");
-        if (it == value.end()) {
-            return fail("GapInfo.from_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->from_offset, "GapInfo.from_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("to_offset");
-        if (it == value.end()) {
-            return fail("GapInfo.to_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->to_offset, "GapInfo.to_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("reason");
-        if (it == value.end()) {
-            return fail("GapInfo.reason is required", error);
-        }
-        if (!decode(*it, &out->reason, error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const GapInfo& value) {
-    Json out = Json::object();
-    out["from_offset"] = value.from_offset;
-    out["to_offset"] = value.to_offset;
-    out["reason"] = encode(value.reason);
-    return out;
-}
-
-bool decode(const Json& value, ReplayInfo* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ReplayInfo must be an object", error);
-    }
-    {
-        const auto it = value.find("earliest_offset");
-        if (it == value.end()) {
-            return fail("ReplayInfo.earliest_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->earliest_offset, "ReplayInfo.earliest_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("total_bytes");
-        if (it == value.end()) {
-            return fail("ReplayInfo.total_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->total_bytes, "ReplayInfo.total_bytes", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("gaps");
-        if (it == value.end()) {
-            return fail("ReplayInfo.gaps is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("ReplayInfo.gaps must be an array", error);
-        }
-        out->gaps.clear();
-        for (const auto& item : (*it)) {
-            GapInfo element{};
-            if (!decode(item, &element, error)) {
-                return false;
-            }
-            out->gaps.push_back(std::move(element));
-        }
-    }
-    return true;
-}
-
-Json encode(const ReplayInfo& value) {
-    Json out = Json::object();
-    out["earliest_offset"] = value.earliest_offset;
-    out["total_bytes"] = value.total_bytes;
-    out["gaps"] = Json::array();
-    for (const auto& item : value.gaps) {
-        out["gaps"].push_back(encode(item));
-    }
-    return out;
-}
-
-bool decode(const Json& value, ExecAck* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecAck must be an object", error);
-    }
-    {
-        const auto it = value.find("through_offset");
-        if (it == value.end()) {
-            return fail("ExecAck.through_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->through_offset, "ExecAck.through_offset", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("terminal");
-        if (it == value.end()) {
-            return fail("ExecAck.terminal is required", error);
-        }
-        if (!decode_bool(*it, &out->terminal, "ExecAck.terminal", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("caller_fetch");
-        if (it != value.end()) {
-            if (!decode_bool(*it, &out->caller_fetch, "ExecAck.caller_fetch", error)) {
-                return false;
-            }
-        } else {
-            out->caller_fetch = {};
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecAck& value) {
-    Json out = Json::object();
-    out["through_offset"] = value.through_offset;
-    out["terminal"] = value.terminal;
-    out["caller_fetch"] = value.caller_fetch;
-    return out;
-}
-
-bool decode(const Json& value, ExecAttach* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecAttach must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it == value.end()) {
-            return fail("ExecAttach.daemon_session_id is required", error);
-        }
-        if (!decode_string(*it, &out->daemon_session_id, "ExecAttach.daemon_session_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("from_offset");
-        if (it == value.end()) {
-            return fail("ExecAttach.from_offset is required", error);
-        }
-        if (!decode_u64(*it, &out->from_offset, "ExecAttach.from_offset", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecAttach& value) {
-    Json out = Json::object();
-    out["daemon_session_id"] = value.daemon_session_id;
-    out["from_offset"] = value.from_offset;
-    return out;
-}
-
-bool decode(const Json& value, ExportOpen* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExportOpen must be an object", error);
-    }
-    {
-        const auto it = value.find("transfer_id");
-        if (it == value.end()) {
-            return fail("ExportOpen.transfer_id is required", error);
-        }
-        if (!decode_string(*it, &out->transfer_id, "ExportOpen.transfer_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("sources");
-        if (it == value.end()) {
-            return fail("ExportOpen.sources is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("ExportOpen.sources must be an array", error);
-        }
-        out->sources.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "ExportOpen.sources", error)) {
-                return false;
-            }
-            out->sources.push_back(std::move(element));
-        }
-    }
-    {
-        const auto it = value.find("symlink_mode");
-        if (it == value.end()) {
-            return fail("ExportOpen.symlink_mode is required", error);
-        }
-        if (!decode(*it, &out->symlink_mode, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("exclude");
-        if (it == value.end()) {
-            return fail("ExportOpen.exclude is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("ExportOpen.exclude must be an array", error);
-        }
-        out->exclude.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "ExportOpen.exclude", error)) {
-                return false;
-            }
-            out->exclude.push_back(std::move(element));
-        }
-    }
-    {
-        const auto it = value.find("compression");
-        if (it == value.end()) {
-            return fail("ExportOpen.compression is required", error);
-        }
-        if (!decode(*it, &out->compression, error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExportOpen& value) {
-    Json out = Json::object();
-    out["transfer_id"] = value.transfer_id;
-    out["sources"] = Json::array();
-    for (const auto& item : value.sources) {
-        out["sources"].push_back(item);
-    }
-    out["symlink_mode"] = encode(value.symlink_mode);
-    out["exclude"] = Json::array();
-    for (const auto& item : value.exclude) {
-        out["exclude"].push_back(item);
-    }
-    out["compression"] = encode(value.compression);
-    return out;
-}
-
-bool decode(const Json& value, Root* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Root must be an object", error);
-    }
-    {
-        const auto it = value.find("name");
-        if (it == value.end()) {
-            return fail("Root.name is required", error);
-        }
-        if (!decode_string(*it, &out->name, "Root.name", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("kind");
-        if (it == value.end()) {
-            return fail("Root.kind is required", error);
-        }
-        if (!decode(*it, &out->kind, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("source_path");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->source_path.value, "Root.source_path", error)) {
-                return false;
-            }
-            out->source_path.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const Root& value) {
-    Json out = Json::object();
-    out["name"] = value.name;
-    out["kind"] = encode(value.kind);
-    if (value.source_path.has) {
-        out["source_path"] = value.source_path.value;
-    }
-    return out;
-}
-
-bool decode(const Json& value, Roots* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Roots must be an object", error);
-    }
-    {
-        const auto it = value.find("source_endpoint_id");
-        if (it == value.end()) {
-            return fail("Roots.source_endpoint_id is required", error);
-        }
-        if (!decode_string(*it, &out->source_endpoint_id, "Roots.source_endpoint_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("roots");
-        if (it == value.end()) {
-            return fail("Roots.roots is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("Roots.roots must be an array", error);
-        }
-        out->roots.clear();
-        for (const auto& item : (*it)) {
-            Root element{};
-            if (!decode(item, &element, error)) {
-                return false;
-            }
-            out->roots.push_back(std::move(element));
-        }
-    }
-    {
-        const auto it = value.find("compression");
-        if (it == value.end()) {
-            return fail("Roots.compression is required", error);
-        }
-        if (!decode(*it, &out->compression, error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const Roots& value) {
-    Json out = Json::object();
-    out["source_endpoint_id"] = value.source_endpoint_id;
-    out["roots"] = Json::array();
-    for (const auto& item : value.roots) {
-        out["roots"].push_back(encode(item));
-    }
-    out["compression"] = encode(value.compression);
-    return out;
-}
-
-bool decode(const Json& value, ImportOpen* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ImportOpen must be an object", error);
-    }
-    {
-        const auto it = value.find("transfer_id");
-        if (it == value.end()) {
-            return fail("ImportOpen.transfer_id is required", error);
-        }
-        if (!decode_string(*it, &out->transfer_id, "ImportOpen.transfer_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("destination");
-        if (it == value.end()) {
-            return fail("ImportOpen.destination is required", error);
-        }
-        if (!decode_string(*it, &out->destination, "ImportOpen.destination", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("mode");
-        if (it == value.end()) {
-            return fail("ImportOpen.mode is required", error);
-        }
-        if (!decode(*it, &out->mode, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("overwrite");
-        if (it == value.end()) {
-            return fail("ImportOpen.overwrite is required", error);
-        }
-        if (!decode(*it, &out->overwrite, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("create_parent");
-        if (it == value.end()) {
-            return fail("ImportOpen.create_parent is required", error);
-        }
-        if (!decode_bool(*it, &out->create_parent, "ImportOpen.create_parent", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("roots");
-        if (it == value.end()) {
-            return fail("ImportOpen.roots is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("ImportOpen.roots must be an array", error);
-        }
-        out->roots.clear();
-        for (const auto& item : (*it)) {
-            Root element{};
-            if (!decode(item, &element, error)) {
-                return false;
-            }
-            out->roots.push_back(std::move(element));
-        }
-    }
-    {
-        const auto it = value.find("source_endpoint_id");
-        if (it == value.end()) {
-            return fail("ImportOpen.source_endpoint_id is required", error);
-        }
-        if (!decode_string(*it, &out->source_endpoint_id, "ImportOpen.source_endpoint_id", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("compression");
-        if (it == value.end()) {
-            return fail("ImportOpen.compression is required", error);
-        }
-        if (!decode(*it, &out->compression, error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ImportOpen& value) {
-    Json out = Json::object();
-    out["transfer_id"] = value.transfer_id;
-    out["destination"] = value.destination;
-    out["mode"] = encode(value.mode);
-    out["overwrite"] = encode(value.overwrite);
-    out["create_parent"] = value.create_parent;
-    out["roots"] = Json::array();
-    for (const auto& item : value.roots) {
-        out["roots"].push_back(encode(item));
-    }
-    out["source_endpoint_id"] = value.source_endpoint_id;
-    out["compression"] = encode(value.compression);
+    (void)value;
     return out;
 }
 
@@ -3282,133 +3557,6 @@ Json encode(const TransferAccept& value) {
         out["root_plan"].push_back(item);
     }
     out["compression"] = encode(value.compression);
-    return out;
-}
-
-bool decode(const Json& value, RootStart* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("RootStart must be an object", error);
-    }
-    {
-        const auto it = value.find("root_index");
-        if (it == value.end()) {
-            return fail("RootStart.root_index is required", error);
-        }
-        if (!decode_u32(*it, &out->root_index, "RootStart.root_index", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("name");
-        if (it == value.end()) {
-            return fail("RootStart.name is required", error);
-        }
-        if (!decode_string(*it, &out->name, "RootStart.name", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const RootStart& value) {
-    Json out = Json::object();
-    out["root_index"] = value.root_index;
-    out["name"] = value.name;
-    return out;
-}
-
-bool decode(const Json& value, EntryStart* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("EntryStart must be an object", error);
-    }
-    {
-        const auto it = value.find("root_index");
-        if (it == value.end()) {
-            return fail("EntryStart.root_index is required", error);
-        }
-        if (!decode_u32(*it, &out->root_index, "EntryStart.root_index", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("rel_path");
-        if (it == value.end()) {
-            return fail("EntryStart.rel_path is required", error);
-        }
-        if (!decode_string(*it, &out->rel_path, "EntryStart.rel_path", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("kind");
-        if (it == value.end()) {
-            return fail("EntryStart.kind is required", error);
-        }
-        if (!decode(*it, &out->kind, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("size");
-        if (it == value.end()) {
-            return fail("EntryStart.size is required", error);
-        }
-        if (!decode_u64(*it, &out->size, "EntryStart.size", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("mode");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u32(*it, &out->mode.value, "EntryStart.mode", error)) {
-                return false;
-            }
-            out->mode.has = true;
-        }
-    }
-    {
-        const auto it = value.find("symlink_target");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(
-                    *it,
-                    &out->symlink_target.value,
-                    "EntryStart.symlink_target",
-                    error
-                )) {
-                return false;
-            }
-            out->symlink_target.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const EntryStart& value) {
-    Json out = Json::object();
-    out["root_index"] = value.root_index;
-    out["rel_path"] = value.rel_path;
-    out["kind"] = encode(value.kind);
-    out["size"] = value.size;
-    if (value.mode.has) {
-        out["mode"] = value.mode.value;
-    }
-    if (value.symlink_target.has) {
-        out["symlink_target"] = value.symlink_target.value;
-    }
-    return out;
-}
-
-bool decode(const Json& value, EntryEnd* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("EntryEnd must be an object", error);
-    }
-    (void)out;
-    return true;
-}
-
-Json encode(const EntryEnd& value) {
-    Json out = Json::object();
-    (void)value;
     return out;
 }
 
@@ -3545,6 +3693,123 @@ Json encode(const TransferComplete& value) {
         for (const auto& item : value.warnings) {
             out["warnings"].push_back(encode(item));
         }
+    }
+    return out;
+}
+
+bool decode(const Json& value, Warning* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Warning must be an object", error);
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("Warning.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "Warning.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("Warning.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "Warning.message", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("detail");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->detail.value, "Warning.detail", error)) {
+                return false;
+            }
+            out->detail.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const Warning& value) {
+    Json out = Json::object();
+    out["code"] = value.code;
+    out["message"] = value.message;
+    if (value.detail.has) {
+        out["detail"] = value.detail.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, Welcome* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("Welcome must be an object", error);
+    }
+    {
+        const auto it = value.find("protocol_version");
+        if (it == value.end()) {
+            return fail("Welcome.protocol_version is required", error);
+        }
+        if (!decode_u32(*it, &out->protocol_version, "Welcome.protocol_version", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_id");
+        if (it == value.end()) {
+            return fail("Welcome.daemon_id is required", error);
+        }
+        if (!decode_string(*it, &out->daemon_id, "Welcome.daemon_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("instance_id");
+        if (it == value.end()) {
+            return fail("Welcome.instance_id is required", error);
+        }
+        if (!decode(*it, &out->instance_id, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("connection_id");
+        if (it == value.end()) {
+            return fail("Welcome.connection_id is required", error);
+        }
+        if (!decode_string(*it, &out->connection_id, "Welcome.connection_id", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("capabilities");
+        if (it == value.end()) {
+            return fail("Welcome.capabilities is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("Welcome.capabilities must be an array", error);
+        }
+        out->capabilities.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "Welcome.capabilities", error)) {
+                return false;
+            }
+            out->capabilities.push_back(std::move(element));
+        }
+    }
+    return true;
+}
+
+Json encode(const Welcome& value) {
+    Json out = Json::object();
+    out["protocol_version"] = value.protocol_version;
+    out["daemon_id"] = value.daemon_id;
+    out["instance_id"] = encode(value.instance_id);
+    out["connection_id"] = value.connection_id;
+    out["capabilities"] = Json::array();
+    for (const auto& item : value.capabilities) {
+        out["capabilities"].push_back(item);
     }
     return out;
 }

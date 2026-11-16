@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,123 +18,158 @@ template <typename T> struct Optional {
     T value{};
 };
 
-// Transport protocol of a forward.
-enum class ForwardProtocol {
-    // Stream-oriented TCP.
-    Tcp,
-    // Datagram-oriented UDP.
-    Udp,
+class ProcessExit {
+public:
+    enum class Kind {
+        Code,
+        Signal,
+    };
+    ProcessExit() : kind_(Kind::Code), payload_(std::make_shared<const std::int32_t>()) {}
+    Kind kind() const { return kind_; }
+    static ProcessExit code(const std::int32_t& value) {
+        return ProcessExit(Kind::Code, std::make_shared<const std::int32_t>(value));
+    }
+    const std::int32_t* as_code() const {
+        return kind_ == Kind::Code ? static_cast<const std::int32_t*>(payload_.get()) : nullptr;
+    }
+    static ProcessExit signal(const std::int32_t& value) {
+        return ProcessExit(Kind::Signal, std::make_shared<const std::int32_t>(value));
+    }
+    const std::int32_t* as_signal() const {
+        return kind_ == Kind::Signal ? static_cast<const std::int32_t*>(payload_.get()) : nullptr;
+    }
+
+private:
+    ProcessExit(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
 };
 
-// Role of this daemon for a forward.
-enum class ForwardRole {
-    // Bind the listen endpoint and open streams on accept.
-    Listen,
-    // Dial the destination when the broker opens a stream.
-    Connect,
+// A protocol error.
+struct Error {
+    // Error kind, for example `invalid_input`.
+    std::string kind{};
+    // Stable wire code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+    // Structured detail for callers and logs.
+    Json details{};
+    // Whether a retry may succeed.
+    bool retryable{};
+    // Optional retry delay hint.
+    Optional<std::uint32_t> retry_after_ms{};
+    // Target selected by the caller.
+    Optional<std::string> target{};
+    // Daemon instance that produced the error, when known.
+    Optional<std::string> instance_id{};
+    // Operation name.
+    Optional<std::string> operation{};
+    // Request correlation id.
+    Optional<std::string> request_id{};
 };
 
-// Output stream of an exec session.
-enum class OutputStream {
-    // Standard output.
-    Stdout,
-    // Standard error.
-    Stderr,
+struct CaptureFailure {
+    Error error{};
+    Optional<ProcessExit> process_exit{};
 };
 
-// Current state of a transcript.
-enum class TranscriptStatus {
-    // The session is still running.
-    Running,
-    // The session exited normally or was signalled.
-    Exited,
-    // The session was lost because the daemon restarted.
-    Lost,
+class SourceOutcome {
+public:
+    enum class Kind {
+        Exited,
+        CaptureFailed,
+    };
+    SourceOutcome() : kind_(Kind::Exited), payload_(std::make_shared<const ProcessExit>()) {}
+    Kind kind() const { return kind_; }
+    static SourceOutcome exited(const ProcessExit& value) {
+        return SourceOutcome(Kind::Exited, std::make_shared<const ProcessExit>(value));
+    }
+    const ProcessExit* as_exited() const {
+        return kind_ == Kind::Exited ? static_cast<const ProcessExit*>(payload_.get()) : nullptr;
+    }
+    static SourceOutcome capture_failed(const CaptureFailure& value) {
+        return SourceOutcome(Kind::CaptureFailed, std::make_shared<const CaptureFailure>(value));
+    }
+    const CaptureFailure* as_capture_failed() const {
+        return kind_ == Kind::CaptureFailed ? static_cast<const CaptureFailure*>(payload_.get())
+                                            : nullptr;
+    }
+
+private:
+    SourceOutcome(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
 };
 
-// Why a session ended.
-enum class TerminalReason {
-    // The process exited.
-    Exited,
-    // The daemon restarted.
+// The one immutable result published by a source after capture finalization.
+struct SourceTerminal {
+    // Logical end of output accepted by the source. CaptureFailed can leave
+    // part of this range unavailable; it never claims those bytes were saved.
+    std::uint64_t final_offset{};
+    SourceOutcome outcome{};
+    std::uint64_t wall_time_ms{};
+};
+
+enum class ExecLossReason {
+    SourceGone,
     DaemonRestarted,
-    // The broker was lost.
-    BrokerLost,
-    // The broker terminated the session to enforce its mapping capacity.
-    CapacityEvicted,
-    // The session was abandoned.
-    Abandoned,
+    ReplayUnavailable,
+    EndpointRemoved,
+    ArchiveUnavailable,
 };
 
-// Why a gap exists.
-enum class GapReason {
-    // The replay window dropped the oldest bytes.
-    ReplayOverflow,
-    // The transcript sink was unreachable.
-    SinkOutage,
-    // Recovery found the local transcript no longer had bytes the agent had
-    // not received.
-    TranscriptTrim,
+struct ExecSourceLost {
+    ExecLossReason reason{};
+    Optional<Error> error{};
+    Optional<SourceTerminal> known_terminal{};
 };
 
-// Kind of a source or entry root.
-enum class RootKind {
-    // A regular file.
-    File,
-    // A directory.
-    Directory,
-    // A symbolic link.
-    Symlink,
-    // Multiple sources sharing a destination root.
-    Multiple,
+class BrokerCompletion {
+public:
+    enum class Kind {
+        Captured,
+        SourceLost,
+    };
+    BrokerCompletion()
+        : kind_(Kind::Captured), payload_(std::make_shared<const SourceTerminal>()) {}
+    Kind kind() const { return kind_; }
+    static BrokerCompletion captured(const SourceTerminal& value) {
+        return BrokerCompletion(Kind::Captured, std::make_shared<const SourceTerminal>(value));
+    }
+    const SourceTerminal* as_captured() const {
+        return kind_ == Kind::Captured ? static_cast<const SourceTerminal*>(payload_.get())
+                                       : nullptr;
+    }
+    static BrokerCompletion source_lost(const ExecSourceLost& value) {
+        return BrokerCompletion(Kind::SourceLost, std::make_shared<const ExecSourceLost>(value));
+    }
+    const ExecSourceLost* as_source_lost() const {
+        return kind_ == Kind::SourceLost ? static_cast<const ExecSourceLost*>(payload_.get())
+                                         : nullptr;
+    }
+
+private:
+    BrokerCompletion(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
 };
 
-// How the destination interprets its path.
-enum class TransferMode {
-    // Destination is the target path.
-    Exact,
-    // Destination is a directory that receives one child per root.
-    IntoDirectory,
-    // Choose based on the destination.
-    Auto,
+struct DaemonIdentity {
+    std::string daemon_version{};
+    std::string hostname{};
+    std::string platform{};
+    std::string arch{};
 };
 
-// Compression chosen for a transfer.
-enum class TransferCompression {
-    // No compression.
-    None,
-    // Zstandard.
-    Zstd,
-};
-
-// Existing-entry behavior for a transfer.
-enum class TransferOverwrite {
-    // Stop at the first collision.
-    Fail,
-    // Keep destination-only entries and overwrite matching ones.
-    Merge,
-    // Merge, then remove destination entries absent from the source.
-    Replace,
-};
-
-// How source symlinks are handled.
-enum class TransferSymlinkMode {
-    // Preserve symlinks as symlinks.
-    Preserve,
-    // Follow symlinks.
-    Follow,
-    // Skip symlinks.
-    Skip,
-};
-
-// Kind of a transferred entry.
-enum class EntryKind {
-    // A regular file.
-    File,
-    // A directory.
-    Directory,
-    // A symbolic link.
-    Symlink,
+// Header for a UDP datagram frame. The payload follows the header.
+struct DatagramHeader {
+    // Peer address.
+    std::string peer{};
+    // Payload length in bytes.
+    std::uint32_t length{};
 };
 
 // Final destination state.
@@ -148,6 +184,246 @@ enum class DestinationState {
     Replaced,
     // The transfer failed after writing something.
     Partial,
+};
+
+// End one entry.
+struct EntryEnd {};
+
+// Kind of a transferred entry.
+enum class EntryKind {
+    // A regular file.
+    File,
+    // A directory.
+    Directory,
+    // A symbolic link.
+    Symlink,
+};
+
+// Start one entry.
+struct EntryStart {
+    // Index into `root_plan`.
+    std::uint32_t root_index{};
+    // Path relative to the root.
+    std::string rel_path{};
+    // Entry kind.
+    EntryKind kind{};
+    // Size in bytes.
+    std::uint64_t size{};
+    // Unix mode, when known.
+    Optional<std::uint32_t> mode{};
+    // Symlink target, when the entry is a symlink.
+    Optional<std::string> symlink_target{};
+};
+
+struct ExecActivity {
+    std::string daemon_session_id{};
+};
+
+struct ExecActivityAck {};
+
+enum class ExecCloseCause {
+    Cancelled,
+    CapacityEvicted,
+    OwnerExpired,
+    Abandoned,
+    Stopped,
+};
+
+struct ExecWarning {
+    // Stable warning code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+};
+
+// Control acknowledgement. Output and completion are delivered by exec attach.
+struct ExecControlResponse {
+    std::string daemon_session_id{};
+    std::string daemon_instance_id{};
+    std::vector<ExecWarning> warnings{};
+};
+
+struct ExecStartRequest {
+    // Shell command line.
+    std::string cmd{};
+    // Working directory override.
+    Optional<std::string> workdir{};
+    // Shell override.
+    Optional<std::string> shell{};
+    // Whether to allocate a PTY.
+    bool tty{};
+    // Whether to load login profiles.
+    Optional<bool> login{};
+};
+
+struct ExecResume {
+    std::string daemon_session_id{};
+    std::uint64_t from_offset{};
+};
+
+class ExecOpen {
+public:
+    enum class Kind {
+        Start,
+        Resume,
+    };
+    ExecOpen() : kind_(Kind::Start), payload_(std::make_shared<const ExecStartRequest>()) {}
+    Kind kind() const { return kind_; }
+    static ExecOpen start(const ExecStartRequest& value) {
+        return ExecOpen(Kind::Start, std::make_shared<const ExecStartRequest>(value));
+    }
+    const ExecStartRequest* as_start() const {
+        return kind_ == Kind::Start ? static_cast<const ExecStartRequest*>(payload_.get())
+                                    : nullptr;
+    }
+    static ExecOpen resume(const ExecResume& value) {
+        return ExecOpen(Kind::Resume, std::make_shared<const ExecResume>(value));
+    }
+    const ExecResume* as_resume() const {
+        return kind_ == Kind::Resume ? static_cast<const ExecResume*>(payload_.get()) : nullptr;
+    }
+
+private:
+    ExecOpen(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
+};
+
+// One pushed canonical output range in source logical coordinates.
+struct ExecOutputChunk {
+    std::uint64_t from_offset{};
+    std::string text{};
+};
+
+struct ExecProgress {
+    std::uint64_t through_offset{};
+};
+
+struct ExecPtySize {
+    // Terminal rows.
+    std::uint16_t rows{};
+    // Terminal columns.
+    std::uint16_t cols{};
+};
+
+// A replay read failure does not rewrite an already committed source result.
+struct ExecReadFailure {
+    Error error{};
+    Optional<SourceTerminal> known_terminal{};
+};
+
+class ExecReleaseMode {
+public:
+    enum class Kind {
+        Committed,
+        Abandon,
+    };
+    ExecReleaseMode() : kind_(Kind::Committed), payload_(std::make_shared<const std::uint64_t>()) {}
+    Kind kind() const { return kind_; }
+    static ExecReleaseMode committed(const std::uint64_t& value) {
+        return ExecReleaseMode(Kind::Committed, std::make_shared<const std::uint64_t>(value));
+    }
+    const std::uint64_t* as_committed() const {
+        return kind_ == Kind::Committed ? static_cast<const std::uint64_t*>(payload_.get())
+                                        : nullptr;
+    }
+    static ExecReleaseMode abandon(const ExecCloseCause& value) {
+        return ExecReleaseMode(Kind::Abandon, std::make_shared<const ExecCloseCause>(value));
+    }
+    const ExecCloseCause* as_abandon() const {
+        return kind_ == Kind::Abandon ? static_cast<const ExecCloseCause*>(payload_.get())
+                                      : nullptr;
+    }
+
+private:
+    ExecReleaseMode(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
+};
+
+struct ExecRelease {
+    std::string daemon_session_id{};
+    ExecReleaseMode mode{};
+};
+
+// Returned only after the actual source registry and resource guards release.
+struct ExecReleased {};
+
+struct ExecStop {
+    std::string daemon_session_id{};
+    ExecCloseCause cause{};
+};
+
+struct ExecStopped {};
+
+struct ExecTakeover {};
+
+struct ExecWriteRequest {
+    // Daemon-local session identifier.
+    std::string daemon_session_id{};
+    // Bytes to write to stdin.
+    std::string chars{};
+    // Live TTY resize applied before writing, including resize-only controls.
+    Optional<ExecPtySize> pty_size{};
+};
+
+// Broker wait policy advertised by the target.
+struct ExecYieldTime {
+    std::uint64_t default_ms{};
+    std::uint64_t min_ms{};
+    std::uint64_t max_ms{};
+};
+
+struct ExecYieldPolicy {
+    ExecYieldTime exec_command{};
+    ExecYieldTime write_stdin_poll{};
+    ExecYieldTime write_stdin_input{};
+};
+
+// How source symlinks are handled.
+enum class TransferSymlinkMode {
+    // Preserve symlinks as symlinks.
+    Preserve,
+    // Follow symlinks.
+    Follow,
+    // Skip symlinks.
+    Skip,
+};
+
+// Compression chosen for a transfer.
+enum class TransferCompression {
+    // No compression.
+    None,
+    // Zstandard.
+    Zstd,
+};
+
+// Open an export on the source daemon.
+struct ExportOpen {
+    // Opaque transfer identifier.
+    std::string transfer_id{};
+    // Source paths.
+    std::vector<std::string> sources{};
+    // Whether the source follows, preserves, or skips symlinks.
+    TransferSymlinkMode symlink_mode{};
+    // Source-relative paths to exclude.
+    std::vector<std::string> exclude{};
+    // Compression requested by the broker.
+    TransferCompression compression{};
+};
+
+struct FileEditRequest {
+    std::string path{};
+    std::string old_string{};
+    std::string new_string{};
+    bool replace_all{};
+    std::uint64_t max_bytes{};
+};
+
+struct FileEditResponse {
+    std::uint64_t replacements{};
+    std::uint64_t line_count{};
 };
 
 struct FileReadRequest {
@@ -175,224 +451,6 @@ struct FileWriteResponse {
     std::uint64_t line_count{};
 };
 
-struct FileEditRequest {
-    std::string path{};
-    std::string old_string{};
-    std::string new_string{};
-    bool replace_all{};
-    std::uint64_t max_bytes{};
-};
-
-struct FileEditResponse {
-    std::uint64_t replacements{};
-    std::uint64_t line_count{};
-};
-
-struct ImageReadRequest {
-    std::string path{};
-    Optional<std::string> workdir{};
-    Optional<std::string> detail{};
-};
-
-struct ImageReadResponse {
-    std::string image_url{};
-    Optional<std::string> detail{};
-};
-
-struct PatchApplyRequest {
-    std::string patch{};
-    Optional<std::string> workdir{};
-};
-
-struct PatchApplyResponse {
-    std::string output{};
-    Optional<std::string> daemon_instance_id{};
-    std::vector<std::string> updated_paths{};
-    Optional<std::string> environment_id{};
-};
-
-struct DaemonIdentity {
-    std::string daemon_version{};
-    std::string hostname{};
-    std::string platform{};
-    std::string arch{};
-};
-
-struct TargetCapabilities {
-    bool supports_exec{};
-    bool supports_apply_patch{};
-    bool supports_pty{};
-    bool supports_port_forward{};
-    bool supports_file_tools{};
-};
-
-// Broker wait policy advertised by the target.
-struct ExecYieldTime {
-    std::uint64_t default_ms{};
-    std::uint64_t min_ms{};
-    std::uint64_t max_ms{};
-};
-
-struct ExecYieldPolicy {
-    ExecYieldTime exec_command{};
-    ExecYieldTime write_stdin_poll{};
-    ExecYieldTime write_stdin_input{};
-};
-
-struct TargetInfoResponse {
-    ExecYieldPolicy exec_yield_policy{};
-    std::string target{};
-    // Stable daemon principal.
-    std::string daemon_id{};
-    std::string daemon_instance_id{};
-    DaemonIdentity identity{};
-    TargetCapabilities capabilities{};
-    bool supports_image_read{};
-    bool supports_transfer_compression{};
-};
-
-struct ExecPtySize {
-    // Terminal rows.
-    std::uint16_t rows{};
-    // Terminal columns.
-    std::uint16_t cols{};
-};
-
-struct ExecStartRequest {
-    // Shell command line.
-    std::string cmd{};
-    // Working directory override.
-    Optional<std::string> workdir{};
-    // Shell override.
-    Optional<std::string> shell{};
-    // Whether to allocate a PTY.
-    bool tty{};
-    // Whether to load login profiles.
-    Optional<bool> login{};
-};
-
-struct ExecWriteRequest {
-    // Daemon-local session identifier.
-    std::string daemon_session_id{};
-    // Bytes to write to stdin.
-    std::string chars{};
-    // Live TTY resize applied before writing, including resize-only controls.
-    Optional<ExecPtySize> pty_size{};
-};
-
-// Terminate a daemon-owned exec session and wait for its output stream to finish.
-struct ExecTerminateRequest {
-    // Daemon-local session identifier.
-    std::string daemon_session_id{};
-};
-
-// Acknowledgement that the process has exited and output capture has finished.
-struct ExecTerminateResponse {
-    bool terminated{};
-};
-
-struct ExecWarning {
-    // Stable warning code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-};
-
-// Control acknowledgement. Output and completion are delivered by exec attach.
-struct ExecControlResponse {
-    std::string daemon_session_id{};
-    std::string daemon_instance_id{};
-    std::vector<ExecWarning> warnings{};
-};
-
-// Request for the output delta since `delivered_offset`.
-struct FetchRequest {
-    // First logical offset the caller has not seen.
-    std::uint64_t delivered_offset{};
-    // Maximum preview size in tokens.
-    std::uint32_t max_output_tokens{};
-};
-
-// Compacted preview of an output delta.
-struct FetchResponse {
-    // First logical offset in the served window.
-    std::uint64_t from_offset{};
-    // Logical offset just past the served window.
-    std::uint64_t to_offset{};
-    // Total bytes produced by the session.
-    std::uint64_t total_bytes{};
-    // Compacted text.
-    std::string text{};
-    // Whether the middle of the window was omitted.
-    bool truncated{};
-    // Whether the served window intersects a gap.
-    bool gap{};
-    // Full-output path, when the transcript exists.
-    Optional<std::string> output_path{};
-    // Oldest retained logical offset, when `gap` is true.
-    Optional<std::uint64_t> earliest_offset{};
-};
-
-// Register a forward.
-struct ForwardRegister {
-    // Opaque forward identifier.
-    std::string forward_id{};
-    // Role of the receiving daemon.
-    ForwardRole role{};
-    // Transport protocol.
-    ForwardProtocol protocol{};
-    // Listen endpoint on the listen side.
-    std::string listen_endpoint{};
-    // Destination endpoint on the connect side.
-    std::string connect_endpoint{};
-};
-
-// Remove a forward.
-struct ForwardRemove {
-    // Opaque forward identifier.
-    std::string forward_id{};
-};
-
-// A protocol error.
-struct Error {
-    // Error kind, for example `invalid_input`.
-    std::string kind{};
-    // Stable wire code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-    // Structured detail for callers and logs.
-    Json details{};
-    // Whether a retry may succeed.
-    bool retryable{};
-    // Optional retry delay hint.
-    Optional<std::uint32_t> retry_after_ms{};
-    // Target selected by the caller.
-    Optional<std::string> target{};
-    // Daemon instance that produced the error, when known.
-    Optional<std::string> instance_id{};
-    // Operation name.
-    Optional<std::string> operation{};
-    // Request correlation id.
-    Optional<std::string> request_id{};
-};
-
-// Result of registering a forward.
-struct ForwardRegisterAck {
-    // Opaque forward identifier.
-    std::string forward_id{};
-    // Bound listen endpoint selected by the daemon, when this was the listen side.
-    Optional<std::string> listen_endpoint{};
-    // Failure, or `None` when registration succeeded.
-    Optional<Error> error{};
-};
-
-// Result of removing a forward.
-struct ForwardRemoveAck {
-    // Opaque forward identifier.
-    std::string forward_id{};
-};
-
 // Open a forwarded TCP stream on the listen side.
 struct ForwardAccept {
     // Opaque forward identifier.
@@ -413,148 +471,67 @@ struct ForwardDial {
     std::string peer{};
 };
 
-// Header for a UDP datagram frame. The payload follows the header.
-struct DatagramHeader {
-    // Peer address.
-    std::string peer{};
-    // Payload length in bytes.
-    std::uint32_t length{};
+// Transport protocol of a forward.
+enum class ForwardProtocol {
+    // Stream-oriented TCP.
+    Tcp,
+    // Datagram-oriented UDP.
+    Udp,
 };
 
-// A target identifier.
-struct TargetId {
-    std::array<std::uint8_t, 16> value{};
+// Role of this daemon for a forward.
+enum class ForwardRole {
+    // Bind the listen endpoint and open streams on accept.
+    Listen,
+    // Dial the destination when the broker opens a stream.
+    Connect,
 };
 
-// A per-process daemon instance identifier.
-struct InstanceId {
-    std::array<std::uint8_t, 16> value{};
+// Register a forward.
+struct ForwardRegister {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Role of the receiving daemon.
+    ForwardRole role{};
+    // Transport protocol.
+    ForwardProtocol protocol{};
+    // Listen endpoint on the listen side.
+    std::string listen_endpoint{};
+    // Destination endpoint on the connect side.
+    std::string connect_endpoint{};
 };
 
-// An opaque session or forward identifier.
-struct ObjectId {
-    std::array<std::uint8_t, 16> value{};
+// Result of registering a forward.
+struct ForwardRegisterAck {
+    // Opaque forward identifier.
+    std::string forward_id{};
+    // Bound listen endpoint selected by the daemon, when this was the listen side.
+    Optional<std::string> listen_endpoint{};
+    // Failure, or `None` when registration succeeded.
+    Optional<Error> error{};
 };
 
-// First message on a broker-daemon connection.
-struct Hello {
-    // Negotiated protocol version.
-    std::uint32_t protocol_version{};
-    // Stable broker identifier.
-    std::string broker_id{};
-    // Capability names the broker supports.
-    std::vector<std::string> capabilities{};
+// Remove a forward.
+struct ForwardRemove {
+    // Opaque forward identifier.
+    std::string forward_id{};
 };
 
-// Daemon response to `Hello`.
-struct Welcome {
-    // Negotiated protocol version.
-    std::uint32_t protocol_version{};
-    // Stable daemon identifier.
-    std::string daemon_id{};
-    // Per-process instance identifier.
-    InstanceId instance_id{};
-    // Opaque identifier for this broker-daemon connection.
-    std::string connection_id{};
-    // Capability names the daemon supports.
-    std::vector<std::string> capabilities{};
+// Result of removing a forward.
+struct ForwardRemoveAck {
+    // Opaque forward identifier.
+    std::string forward_id{};
 };
 
-// One pushed output chunk.
-struct ExecOutputChunk {
-    // Monotonic sequence number.
-    std::uint64_t seq{};
-    // Which stream produced the bytes.
-    OutputStream stream{};
-    // Canonical text.
-    std::string text{};
-};
-
-// Terminal event for an exec session.
-struct ExecExit {
-    // Exit code, or 0 when the process was signalled.
-    std::int32_t code{};
-    // Signal number when the process was signalled.
-    Optional<std::int32_t> signal{};
-    // Wall-clock duration in milliseconds.
-    std::uint64_t wall_time_ms{};
-};
-
-// Non-fatal warning attached to a response.
-struct Warning {
-    // Stable warning code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-    // Optional detail.
-    Optional<std::string> detail{};
-};
-
-// Open or resume a transcript.
-struct TranscriptOpen {
-    // Public session identifier.
-    std::string public_session_id{};
-};
-
-// Result of opening a transcript.
-struct TranscriptOpenResult {
-    // Agent-visible transcript path.
-    std::string path{};
-    // Bytes durably appended.
-    std::uint64_t received_offset{};
-    // Total bytes produced.
-    std::uint64_t total_bytes{};
-    // Oldest retained logical offset.
-    std::uint64_t earliest_offset{};
-    // Current session state.
-    TranscriptStatus status{};
-};
-
-// Header for an append frame. The payload follows the header.
-struct TranscriptAppendHeader {
-    // Logical source offset of the first payload byte; preceding ExecGap ranges
-    // remain holes in that coordinate and occupy no file bytes.
-    std::uint64_t from_offset{};
-    // Payload length in bytes.
-    std::uint64_t length{};
-};
-
-// Acknowledge the durable logical cursor after an append or ExecGap.
-// Transcript streams accept ExecGap/GapInfo without a payload; the gap
-// advances this source coordinate and consumes no physical transcript bytes.
-struct TranscriptAck {
-    // Durable logical offset.
-    std::uint64_t through_offset{};
-};
-
-// Read a logical byte range from the transcript.
-struct TranscriptRead {
-    // First logical offset.
-    std::uint64_t from_offset{};
-    // Maximum bytes to return.
-    std::uint64_t max_bytes{};
-};
-
-// Header for a read response. The payload follows the header.
-struct TranscriptReadResult {
-    // First logical offset in the payload.
-    std::uint64_t from_offset{};
-    // Physical file offset of the payload, excluding retained logical gaps.
-    std::uint64_t file_offset{};
-    // Payload length in bytes.
-    std::uint64_t length{};
-    // Total bytes produced.
-    std::uint64_t total_bytes{};
-};
-
-// Close a transcript.
-struct TranscriptClose {
-    // Total bytes produced.
-    std::uint64_t total_bytes{};
-    // Terminal event.
-    ExecExit exit{};
-    // Why the session ended.
-    TerminalReason terminal_reason{};
+// Why a gap exists.
+enum class GapReason {
+    // The replay window dropped the oldest bytes.
+    ReplayOverflow,
+    // The transcript sink was unreachable.
+    SinkOutage,
+    // Recovery found the local transcript no longer had bytes the agent had
+    // not received.
+    TranscriptTrim,
 };
 
 // One missing logical range.
@@ -567,48 +544,57 @@ struct GapInfo {
     GapReason reason{};
 };
 
-// Replay state on reattach.
-struct ReplayInfo {
-    // Oldest retained logical offset.
-    std::uint64_t earliest_offset{};
-    // Total bytes produced.
-    std::uint64_t total_bytes{};
-    // Known gaps.
-    std::vector<GapInfo> gaps{};
+// First message on a broker-daemon connection.
+struct Hello {
+    // Negotiated protocol version.
+    std::uint32_t protocol_version{};
+    // Stable broker identifier.
+    std::string broker_id{};
+    // Capability names the broker supports.
+    std::vector<std::string> capabilities{};
 };
 
-// Acknowledge output the broker has durably forwarded.
-// The daemon echoes a terminal acknowledgement after retiring the session.
-struct ExecAck {
-    // Durable logical offset.
-    std::uint64_t through_offset{};
-    // Broker: all output and the exit event were received. Daemon reply: the
-    // session and its ownership slot have been retired.
-    bool terminal{};
-    // The broker completed a caller fetch and advanced its durable cursor.
-    bool caller_fetch{};
+struct ImageReadRequest {
+    std::string path{};
+    Optional<std::string> workdir{};
+    Optional<std::string> detail{};
 };
 
-// Attach to a session output stream, starting at a logical offset.
-struct ExecAttach {
-    // Daemon-local session identifier.
-    std::string daemon_session_id{};
-    // First logical offset the broker has not received.
-    std::uint64_t from_offset{};
+struct ImageReadResponse {
+    std::string image_url{};
+    Optional<std::string> detail{};
 };
 
-// Open an export on the source daemon.
-struct ExportOpen {
-    // Opaque transfer identifier.
-    std::string transfer_id{};
-    // Source paths.
-    std::vector<std::string> sources{};
-    // Whether the source follows, preserves, or skips symlinks.
-    TransferSymlinkMode symlink_mode{};
-    // Source-relative paths to exclude.
-    std::vector<std::string> exclude{};
-    // Compression requested by the broker.
-    TransferCompression compression{};
+// How the destination interprets its path.
+enum class TransferMode {
+    // Destination is the target path.
+    Exact,
+    // Destination is a directory that receives one child per root.
+    IntoDirectory,
+    // Choose based on the destination.
+    Auto,
+};
+
+// Existing-entry behavior for a transfer.
+enum class TransferOverwrite {
+    // Stop at the first collision.
+    Fail,
+    // Keep destination-only entries and overwrite matching ones.
+    Merge,
+    // Merge, then remove destination entries absent from the source.
+    Replace,
+};
+
+// Kind of a source or entry root.
+enum class RootKind {
+    // A regular file.
+    File,
+    // A directory.
+    Directory,
+    // A symbolic link.
+    Symlink,
+    // Multiple sources sharing a destination root.
+    Multiple,
 };
 
 // One source root.
@@ -619,16 +605,6 @@ struct Root {
     RootKind kind{};
     // Source-owned root location, used only by the same daemon instance.
     Optional<std::string> source_path{};
-};
-
-// Roots returned by an export.
-struct Roots {
-    // Source endpoint identity.
-    std::string source_endpoint_id{};
-    // Source roots.
-    std::vector<Root> roots{};
-    // Compression the source will apply.
-    TransferCompression compression{};
 };
 
 // Open an import on the destination daemon.
@@ -651,6 +627,147 @@ struct ImportOpen {
     TransferCompression compression{};
 };
 
+// A per-process daemon instance identifier.
+struct InstanceId {
+    std::array<std::uint8_t, 16> value{};
+};
+
+// An opaque session or forward identifier.
+struct ObjectId {
+    std::array<std::uint8_t, 16> value{};
+};
+
+struct PatchApplyRequest {
+    std::string patch{};
+    Optional<std::string> workdir{};
+};
+
+struct PatchApplyResponse {
+    std::string output{};
+    Optional<std::string> daemon_instance_id{};
+    std::vector<std::string> updated_paths{};
+    Optional<std::string> environment_id{};
+};
+
+// Replay state on reattach.
+struct ReplayInfo {
+    // Oldest retained logical offset.
+    std::uint64_t earliest_offset{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+    // Known gaps.
+    std::vector<GapInfo> gaps{};
+};
+
+// Start a source root.
+struct RootStart {
+    // Index into `root_plan`.
+    std::uint32_t root_index{};
+    // Destination name.
+    std::string name{};
+};
+
+// Roots returned by an export.
+struct Roots {
+    // Source endpoint identity.
+    std::string source_endpoint_id{};
+    // Source roots.
+    std::vector<Root> roots{};
+    // Compression the source will apply.
+    TransferCompression compression{};
+};
+
+struct TargetCapabilities {
+    bool supports_exec{};
+    bool supports_apply_patch{};
+    bool supports_pty{};
+    bool supports_port_forward{};
+    bool supports_file_tools{};
+};
+
+// A target identifier.
+struct TargetId {
+    std::array<std::uint8_t, 16> value{};
+};
+
+struct TargetInfoResponse {
+    ExecYieldPolicy exec_yield_policy{};
+    std::string target{};
+    // Stable daemon principal.
+    std::string daemon_id{};
+    std::string daemon_instance_id{};
+    DaemonIdentity identity{};
+    TargetCapabilities capabilities{};
+    bool supports_image_read{};
+    bool supports_transfer_compression{};
+};
+
+// Acknowledge the durable logical cursor after an append or ExecGap.
+// Transcript streams accept ExecGap/GapInfo without a payload; the gap
+// advances this source coordinate and consumes no physical transcript bytes.
+struct TranscriptAck {
+    // Durable logical offset.
+    std::uint64_t through_offset{};
+};
+
+// Header for an append frame. The payload follows the header.
+struct TranscriptAppendHeader {
+    // Logical source offset of the first payload byte; preceding ExecGap ranges
+    // remain holes in that coordinate and occupy no file bytes.
+    std::uint64_t from_offset{};
+    // Payload length in bytes.
+    std::uint64_t length{};
+};
+
+// Open or resume a transcript.
+struct TranscriptOpen {
+    // Public session identifier.
+    std::string public_session_id{};
+};
+
+// Seal archive data and the exact captured result without inventing an exit.
+struct TranscriptSeal {
+    BrokerCompletion completion{};
+    std::uint64_t captured_through{};
+    Optional<ExecCloseCause> close_cause{};
+};
+
+// Result of opening a transcript.
+struct TranscriptOpenResult {
+    // Agent-visible transcript path.
+    std::string path{};
+    // Bytes durably appended.
+    std::uint64_t received_offset{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+    // Oldest retained logical offset.
+    std::uint64_t earliest_offset{};
+    // Immutable sealed result, if finalization has been saved.
+    Optional<TranscriptSeal> seal{};
+};
+
+// Read a logical byte range from the transcript.
+struct TranscriptRead {
+    // First logical offset.
+    std::uint64_t from_offset{};
+    // Maximum bytes to return.
+    std::uint64_t max_bytes{};
+};
+
+// Header for a read response. The payload follows the header.
+struct TranscriptReadResult {
+    // First logical offset in the payload.
+    std::uint64_t from_offset{};
+    // Physical file offset of the payload, excluding retained logical gaps.
+    std::uint64_t file_offset{};
+    // Payload length in bytes.
+    std::uint64_t length{};
+    // Total bytes produced.
+    std::uint64_t total_bytes{};
+};
+
+struct TranscriptSealed {};
+
 // Destination acceptance.
 struct TransferAccept {
     // Resolved destination interpretation.
@@ -662,33 +779,6 @@ struct TransferAccept {
     // Negotiated compression.
     TransferCompression compression{};
 };
-
-// Start a source root.
-struct RootStart {
-    // Index into `root_plan`.
-    std::uint32_t root_index{};
-    // Destination name.
-    std::string name{};
-};
-
-// Start one entry.
-struct EntryStart {
-    // Index into `root_plan`.
-    std::uint32_t root_index{};
-    // Path relative to the root.
-    std::string rel_path{};
-    // Entry kind.
-    EntryKind kind{};
-    // Size in bytes.
-    std::uint64_t size{};
-    // Unix mode, when known.
-    Optional<std::uint32_t> mode{};
-    // Symlink target, when the entry is a symlink.
-    Optional<std::string> symlink_target{};
-};
-
-// End one entry.
-struct EntryEnd {};
 
 // One non-fatal transfer warning.
 struct TransferWarning {
@@ -714,6 +804,30 @@ struct TransferComplete {
     std::vector<std::string> committed_roots{};
     // Non-fatal warnings raised while streaming.
     std::vector<TransferWarning> warnings{};
+};
+
+// Non-fatal warning attached to a response.
+struct Warning {
+    // Stable warning code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+    // Optional detail.
+    Optional<std::string> detail{};
+};
+
+// Daemon response to `Hello`.
+struct Welcome {
+    // Negotiated protocol version.
+    std::uint32_t protocol_version{};
+    // Stable daemon identifier.
+    std::string daemon_id{};
+    // Per-process instance identifier.
+    InstanceId instance_id{};
+    // Opaque identifier for this broker-daemon connection.
+    std::string connection_id{};
+    // Capability names the daemon supports.
+    std::vector<std::string> capabilities{};
 };
 
 } // namespace wire

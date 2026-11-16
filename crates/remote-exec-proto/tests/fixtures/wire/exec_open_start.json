@@ -1,0 +1,7 @@
+{
+  "kind": "start",
+  "value": {
+    "cmd": "printf END",
+    "tty": false
+  }
+}

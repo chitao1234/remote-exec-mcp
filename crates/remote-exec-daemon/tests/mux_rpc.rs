@@ -27,17 +27,17 @@ async fn mux_target_info_and_exec_round_trip() {
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &ExecStartRequest {
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "printf mux-ok".to_string(),
                 workdir: None,
                 shell: None,
                 tty: false,
                 login: None,
-            },
+            }),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
+    let response: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecOpen)
         .await
         .unwrap();
     assert!(!response.daemon_session_id.is_empty());
@@ -53,10 +53,8 @@ async fn mux_invalid_request_returns_structured_error() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
 
-    let mut stream = mux
-        .write_raw(MessageKind::ExecStartRequest, b"not-json")
-        .await;
-    let error = read_response_json::<serde_json::Value>(&mut stream, RpcOperation::ExecStart)
+    let mut stream = mux.write_raw(MessageKind::ExecOpen, b"not-json").await;
+    let error = read_response_json::<serde_json::Value>(&mut stream, RpcOperation::ExecOpen)
         .await
         .expect_err("invalid request must fail");
     let message = error.to_string();
@@ -94,17 +92,17 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 
     let mut stream = broker_a
         .write_request(
-            RpcOperation::ExecStart,
-            &ExecStartRequest {
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
                 shell: None,
                 tty: false,
                 login: None,
-            },
+            }),
         )
         .await;
-    let started: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecStart)
+    let started: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut stream).await;
@@ -143,17 +141,17 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecControlResponse {
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &ExecStartRequest {
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
                 shell: None,
                 tty: false,
                 login: None,
-            },
+            }),
         )
         .await;
-    let response = read_response_json(&mut stream, RpcOperation::ExecStart)
+    let response = read_response_json(&mut stream, RpcOperation::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut stream).await;
@@ -237,8 +235,8 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
     let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
     let mut stream = mux
         .write_raw(
-            MessageKind::ExecAttach,
-            br#"{"daemon_session_id":"daemon-session-missing","from_offset":0}"#,
+            MessageKind::ExecOpen,
+            br#"{"kind":"resume","value":{"daemon_session_id":"daemon-session-missing","from_offset":0}}"#,
         )
         .await;
     let error = match remote_exec_mux::read_frame(&mut stream).await {

@@ -129,7 +129,7 @@ fn cancel_pending<F: Future>(future: F) {
 
 fn frames() -> Vec<(MessageKind, Vec<u8>)> {
     vec![
-        (MessageKind::ExecAck, br#"{"sequence":7}"#.to_vec()),
+        (MessageKind::ExecProgress, br#"{"sequence":7}"#.to_vec()),
         (MessageKind::RawData, Vec::new()),
         (
             MessageKind::RawData,
@@ -272,7 +272,7 @@ fn buffered_and_async_decoders_reject_the_same_invalid_frames() {
                 | (EnvelopeError::InvalidKind, FrameError::InvalidKind)
         ));
         // A framing error is final even if a valid frame is already buffered.
-        io.feed(&encode_frame(MessageKind::ExecAck, b"{}").unwrap());
+        io.feed(&encode_frame(MessageKind::ExecProgress, b"{}").unwrap());
         assert!(matches!(
             ready(read_frame(&mut reader)),
             Err(FrameError::Unusable)
@@ -339,7 +339,7 @@ fn write_zero_and_reset_poison_the_frame_without_claiming_success() {
         let io = ControlledIo::default();
         let mut writer = FramedWrite::new(io.clone());
         io.permit_write(2, false);
-        cancel_pending(write_frame(&mut writer, MessageKind::ExecAck, b"{}"));
+        cancel_pending(write_frame(&mut writer, MessageKind::ExecProgress, b"{}"));
         if kind == io::ErrorKind::WriteZero {
             io.0.lock().unwrap().write_zero = true;
         } else {
@@ -355,7 +355,7 @@ fn write_zero_and_reset_poison_the_frame_without_claiming_success() {
             Err(FrameError::Unusable)
         ));
         assert!(matches!(
-            ready(write_frame(&mut writer, MessageKind::ExecAck, b"{}")),
+            ready(write_frame(&mut writer, MessageKind::ExecProgress, b"{}")),
             Err(FrameError::Unusable)
         ));
         assert_eq!(io.output().len(), 2);
@@ -364,7 +364,7 @@ fn write_zero_and_reset_poison_the_frame_without_claiming_success() {
 
 #[test]
 fn splitting_a_stream_preserves_both_partial_frame_states() {
-    let inbound = encode_frame(MessageKind::ExecAck, b"{}").unwrap();
+    let inbound = encode_frame(MessageKind::ExecProgress, b"{}").unwrap();
     let outbound = encode_frame(MessageKind::ReplayInfo, b"{\"sequence\":1}").unwrap();
     for cut in 1..inbound.len() {
         let io = ControlledIo::default();
@@ -382,7 +382,7 @@ fn splitting_a_stream_preserves_both_partial_frame_states() {
         io.permit_write(usize::MAX, true);
         assert_eq!(
             ready(read_frame(&mut reader)).unwrap(),
-            (MessageKind::ExecAck, b"{}".to_vec())
+            (MessageKind::ExecProgress, b"{}".to_vec())
         );
         ready(flush_frame(&mut writer)).unwrap();
         assert_eq!(io.output(), outbound);
@@ -443,10 +443,10 @@ fn invalid_outbound_length_never_enters_the_send_queue() {
     assert!(!writer.frame_pending());
     assert!(io.output().is_empty());
     io.permit_write(usize::MAX, true);
-    ready(write_frame(&mut writer, MessageKind::ExecAck, b"{}")).unwrap();
+    ready(write_frame(&mut writer, MessageKind::ExecProgress, b"{}")).unwrap();
     assert_eq!(
         io.output(),
-        encode_frame(MessageKind::ExecAck, b"{}").unwrap()
+        encode_frame(MessageKind::ExecProgress, b"{}").unwrap()
     );
 }
 

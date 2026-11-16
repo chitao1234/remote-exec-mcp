@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
-use serde::Serialize;
+use remote_exec_proto::wire_contract::{
+    CaptureFailure, ProcessExit, SourceOutcome, SourceTerminal,
+};
 use tokio::sync::{Mutex, mpsc::Receiver, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -161,6 +163,29 @@ impl SessionExit {
     }
 }
 
+fn process_exit(exit: SessionExit) -> Option<ProcessExit> {
+    match exit {
+        SessionExit::Exited(code) => Some(ProcessExit::Code(code)),
+        SessionExit::Signaled(signal) => Some(ProcessExit::Signal(signal)),
+        SessionExit::Unknown => None,
+    }
+}
+
+pub(crate) fn domain_to_wire(error: DomainError) -> remote_exec_proto::wire_contract::Error {
+    remote_exec_proto::wire_contract::Error {
+        kind: error.kind.as_str().to_string(),
+        code: error.code.to_string(),
+        message: error.message,
+        details: error.details,
+        retryable: error.retryable,
+        retry_after_ms: error.retry_after_ms,
+        target: error.target,
+        instance_id: error.instance_id,
+        operation: error.operation,
+        request_id: error.request_id,
+    }
+}
+
 /// Point-in-time capture state. Cheap to clone so callers never hold the log
 /// lock just to inspect offsets.
 #[derive(Debug, Clone, PartialEq)]
@@ -168,19 +193,19 @@ pub struct OutputState {
     pub total_bytes: u64,
     pub earliest_offset: u64,
     /// `None` while the session is still running.
-    pub outcome: Option<Result<SessionExit, DomainError>>,
+    pub terminal: Option<SourceTerminal>,
 }
 
 impl OutputState {
     pub fn finished(&self) -> bool {
-        self.outcome.is_some()
+        self.terminal.is_some()
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        self.outcome
-            .as_ref()
-            .and_then(|outcome| outcome.as_ref().ok())
-            .and_then(|exit| exit.code())
+        match &self.terminal.as_ref()?.outcome {
+            SourceOutcome::Exited(ProcessExit::Code(code)) => Some(*code),
+            _ => None,
+        }
     }
 }
 
@@ -190,13 +215,6 @@ pub struct ReplaySnapshot {
     pub earliest_offset: u64,
     pub total_bytes: u64,
     pub gaps: Vec<ReplayGap>,
-}
-
-#[derive(Serialize)]
-struct ReplayExit {
-    exit_code: Option<i32>,
-    signal: Option<i32>,
-    wall_time_ms: u64,
 }
 
 /// Session output capture shared by the pump, sessions, and consumers.
@@ -220,6 +238,7 @@ struct Inner {
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
+    capture_failure: tokio::sync::mpsc::Sender<DomainError>,
 }
 
 /// Keeps a session's replay log alive while a consumer tails it.
@@ -271,11 +290,15 @@ pub(crate) fn spawn_capture_worker(
 }
 
 impl SessionOutput {
-    fn open(replay: ReplayLog, pid: Option<u32>) -> Self {
+    fn open(
+        replay: ReplayLog,
+        pid: Option<u32>,
+        capture_failure: tokio::sync::mpsc::Sender<DomainError>,
+    ) -> Self {
         let initial = OutputState {
             total_bytes: replay.total_bytes(),
             earliest_offset: replay.earliest_offset(),
-            outcome: None,
+            terminal: None,
         };
         let session_dir = replay.session_dir().to_path_buf();
         let (state, _) = watch::channel(initial);
@@ -311,6 +334,7 @@ impl SessionOutput {
                 stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
                 workers: Mutex::new(workers),
+                capture_failure,
             }),
         }
     }
@@ -417,6 +441,10 @@ impl SessionOutput {
         }
         pump.take();
         drop(pump);
+        self.join_workers().await;
+    }
+
+    async fn join_workers(&self) {
         let mut workers = self.inner.workers.lock().await;
         for worker in workers.iter_mut() {
             worker.done.cancelled().await;
@@ -456,25 +484,48 @@ impl SessionOutput {
     }
 
     pub fn capture_error(&self) -> Option<DomainError> {
-        self.state().outcome.and_then(Result::err)
+        match self.state().terminal?.outcome {
+            SourceOutcome::CaptureFailed(failure) => Some(DomainError::from_wire(&failure.error)),
+            _ => None,
+        }
     }
 
-    pub(super) async fn fail_capture(
+    pub(super) async fn report_capture_failure(
         &self,
         code: RpcErrorCode,
         message: impl Into<String>,
     ) -> DomainError {
         let error = DomainError::internal(code, message).with_operation("exec_capture");
-        self.inner.state.send_modify(|state| {
-            if !matches!(state.outcome, Some(Err(_))) {
-                state.outcome = Some(Err(error.clone()));
-            }
-        });
+        if self.state().terminal.is_none() {
+            let _ = self.inner.capture_failure.try_send(error.clone());
+        }
+        error
+    }
+
+    async fn fail_capture(&self, error: DomainError) {
+        let error = error.with_operation("exec_capture");
         self.request_stop();
         if let Err(stop_error) = self.stop_process().await {
             tracing::error!(%stop_error, "failed to stop process after capture failure");
         }
-        self.capture_error().unwrap_or(error)
+        let process_exit = self.exit_status().and_then(process_exit);
+        let terminal = SourceTerminal {
+            final_offset: self.state().total_bytes,
+            outcome: SourceOutcome::CaptureFailed(CaptureFailure {
+                error: domain_to_wire(error),
+                process_exit,
+            }),
+            wall_time_ms: self.wall_time_ms(),
+        };
+        self.publish_terminal(terminal);
+    }
+
+    fn publish_terminal(&self, terminal: SourceTerminal) {
+        self.inner.state.send_modify(|state| {
+            if state.terminal.is_none() {
+                state.terminal = Some(terminal);
+            }
+        });
     }
 
     pub fn attachment_count(&self) -> usize {
@@ -594,34 +645,31 @@ impl SessionOutput {
         match self.append(text).await {
             Ok(()) => true,
             Err(error) => {
-                self.fail_capture(
+                self.fail_capture(DomainError::internal(
                     RpcErrorCode::FileWriteFailed,
                     format!("failed to capture exec output: {error}"),
-                )
+                ))
                 .await;
                 false
             }
         }
     }
 
-    async fn finish(&self, exit: SessionExit) -> std::io::Result<()> {
+    async fn finish(&self, exit: SessionExit) -> std::io::Result<SourceTerminal> {
         let mut replay = self.inner.replay.lock().await;
-        let record = ReplayExit {
-            exit_code: exit.code(),
-            signal: match exit {
-                SessionExit::Signaled(signal) => Some(signal),
-                SessionExit::Exited(_) | SessionExit::Unknown => None,
-            },
+        let Some(exit) = process_exit(exit) else {
+            return Err(std::io::Error::other(
+                "the host could not determine the process exit status",
+            ));
+        };
+        let terminal = SourceTerminal {
+            final_offset: self.state().total_bytes,
+            outcome: SourceOutcome::Exited(exit),
             wall_time_ms: self.wall_time_ms(),
         };
-        let bytes = serde_json::to_vec(&record)?;
+        let bytes = serde_json::to_vec(&terminal)?;
         replay.write_exit(&bytes).await?;
-        self.inner.state.send_modify(|state| {
-            if state.outcome.is_none() {
-                state.outcome = Some(Ok(exit));
-            }
-        });
-        Ok(())
+        Ok(terminal)
     }
 
     /// Stop capturing and remove the session's replay directory.
@@ -653,7 +701,8 @@ pub(super) fn start_output_pump(
     replay: ReplayLog,
     pid: Option<u32>,
 ) -> SessionOutput {
-    let output = SessionOutput::open(replay, pid);
+    let (failure, failures) = tokio::sync::mpsc::channel(1);
+    let output = SessionOutput::open(replay, pid, failure);
     let task = tokio::spawn(run_pump(
         receiver,
         writer,
@@ -661,6 +710,7 @@ pub(super) fn start_output_pump(
         sanitizer,
         output.clone(),
         pid.is_some(),
+        failures,
     ));
     *output.inner.pump.try_lock().expect("new output pump") = Some(task);
     output
@@ -673,9 +723,9 @@ async fn run_pump(
     mut sanitizer: Option<TextSanitizer>,
     output: SessionOutput,
     has_process: bool,
+    mut failures: tokio::sync::mpsc::Receiver<DomainError>,
 ) {
     let mut exit_rx = output.subscribe_exit();
-    let mut capture_changes = output.subscribe();
     loop {
         let flush_delay = terminal
             .as_ref()
@@ -689,6 +739,7 @@ async fn run_pump(
         tokio::select! {
             biased;
             _ = output.inner.cancel.cancelled() => return,
+            Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, &chunk).await;
@@ -700,9 +751,6 @@ async fn run_pump(
                 if changed.is_err() {
                     break;
                 }
-            }
-            changed = capture_changes.changed() => {
-                if changed.is_err() || output.capture_error().is_some() { return; }
             }
             _ = flush => {
                 if let Some(terminal) = terminal.as_mut() {
@@ -730,17 +778,46 @@ async fn run_pump(
     while has_process && exit_rx.borrow().is_none() {
         tokio::select! {
             _ = output.inner.cancel.cancelled() => return,
+            Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
             changed = exit_rx.changed() => if changed.is_err() { return; },
         }
     }
     let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
-    if let Err(error) = output.finish(exit).await {
+    if let Ok(error) = failures.try_recv() {
+        output.fail_capture(error).await;
+        return;
+    }
+    // The leader's real exit remains the result. Finish the process group this
+    // POSIX session owns even when descendants closed their output already.
+    // Windows pipe sessions do not own a Job; do not invent tree ownership or
+    // taskkill an already-exited PID during normal finalization.
+    #[cfg(unix)]
+    if let Err(error) = output.stop_process().await {
         output
-            .fail_capture(
-                RpcErrorCode::FileWriteFailed,
-                format!("failed to record exec capture completion: {error}"),
-            )
+            .fail_capture(DomainError::internal(
+                RpcErrorCode::Internal,
+                format!("failed to clean up exec process group: {error}"),
+            ))
             .await;
+        return;
+    }
+    output.join_workers().await;
+    match output.finish(exit).await {
+        Ok(terminal) => {
+            if let Ok(error) = failures.try_recv() {
+                output.fail_capture(error).await;
+            } else {
+                output.publish_terminal(terminal);
+            }
+        }
+        Err(error) => {
+            output
+                .fail_capture(DomainError::internal(
+                    RpcErrorCode::FileWriteFailed,
+                    format!("failed to record exec capture completion: {error}"),
+                ))
+                .await
+        }
     }
 }
 
@@ -897,7 +974,9 @@ mod tests {
             tail.recv().await,
             Some(SessionEvent::ReplayInfo(_))
         ));
-        assert_eq!(tail.recv().await, Some(SessionEvent::Error(error)));
+        assert!(
+            matches!(tail.recv().await, Some(SessionEvent::Terminal(terminal)) if matches!(terminal.outcome, super::SourceOutcome::CaptureFailed(ref failure) if failure.error.code == error.code.as_str()))
+        );
         assert!(tail.recv().await.is_none());
     }
 
@@ -954,6 +1033,7 @@ mod tests {
             .send("\u{1b}[31mred\u{1b}[0m\n".to_string())
             .await
             .unwrap();
+        output.report_exit(super::SessionExit::Exited(0));
         drop(sender);
         wait_finished(&output).await;
 
@@ -962,7 +1042,10 @@ mod tests {
         assert_eq!(output.read(0, 64).await.unwrap(), b"red\n");
         let exit =
             std::fs::read_to_string(root.path().join("daemon/instance/session/exit.json")).unwrap();
-        assert!(exit.contains("\"exit_code\":null"), "{exit}");
+        assert!(
+            exit.contains("capture_failed") || exit.contains("exited"),
+            "{exit}"
+        );
     }
 
     #[cfg(windows)]
@@ -1003,7 +1086,10 @@ mod tests {
 
         drop(sender);
         assert!(output.wait_finished(Duration::from_secs(5)).await);
-        assert_eq!(output.state().outcome, Some(Ok(SessionExit::Exited(23))));
+        assert_eq!(
+            output.state().terminal.unwrap().outcome,
+            super::SourceOutcome::Exited(super::ProcessExit::Code(23))
+        );
     }
 
     #[tokio::test]

@@ -16,11 +16,13 @@ pub enum RpcOperation {
     /// Fetch daemon identity and capabilities.
     TargetInfo,
     /// Start or poll an exec session.
-    ExecStart,
+    ExecOpen,
     /// Write stdin or poll an exec session.
     ExecWrite,
     /// Terminate an owned exec session and wait for output capture to finish.
-    ExecTerminate,
+    ExecStop,
+    ExecRelease,
+    ExecActivity,
     /// Apply a patch.
     PatchApply,
     /// Read an image.
@@ -38,9 +40,11 @@ impl RpcOperation {
     pub fn request_kind(self) -> MessageKind {
         match self {
             Self::TargetInfo => MessageKind::TargetInfoRequest,
-            Self::ExecStart => MessageKind::ExecStartRequest,
+            Self::ExecOpen => MessageKind::ExecOpen,
             Self::ExecWrite => MessageKind::ExecWriteRequest,
-            Self::ExecTerminate => MessageKind::ExecTerminateRequest,
+            Self::ExecStop => MessageKind::ExecStop,
+            Self::ExecRelease => MessageKind::ExecRelease,
+            Self::ExecActivity => MessageKind::ExecActivity,
             Self::PatchApply => MessageKind::PatchApplyRequest,
             Self::ImageRead => MessageKind::ImageReadRequest,
             Self::FileRead => MessageKind::FileReadRequest,
@@ -53,9 +57,11 @@ impl RpcOperation {
     pub fn response_kind(self) -> MessageKind {
         match self {
             Self::TargetInfo => MessageKind::TargetInfoResponse,
-            Self::ExecStart => MessageKind::ExecStartResponse,
+            Self::ExecOpen => MessageKind::ExecOpened,
             Self::ExecWrite => MessageKind::ExecWriteResponse,
-            Self::ExecTerminate => MessageKind::ExecTerminateResponse,
+            Self::ExecStop => MessageKind::ExecStopped,
+            Self::ExecRelease => MessageKind::ExecReleased,
+            Self::ExecActivity => MessageKind::ExecActivityAck,
             Self::PatchApply => MessageKind::PatchApplyResponse,
             Self::ImageRead => MessageKind::ImageReadResponse,
             Self::FileRead => MessageKind::FileReadResponse,
@@ -68,9 +74,11 @@ impl RpcOperation {
     pub fn from_request_kind(kind: MessageKind) -> Option<Self> {
         match kind {
             MessageKind::TargetInfoRequest => Some(Self::TargetInfo),
-            MessageKind::ExecStartRequest => Some(Self::ExecStart),
+            MessageKind::ExecOpen => Some(Self::ExecOpen),
             MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
-            MessageKind::ExecTerminateRequest => Some(Self::ExecTerminate),
+            MessageKind::ExecStop => Some(Self::ExecStop),
+            MessageKind::ExecRelease => Some(Self::ExecRelease),
+            MessageKind::ExecActivity => Some(Self::ExecActivity),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
             MessageKind::ImageReadRequest => Some(Self::ImageRead),
             MessageKind::FileReadRequest => Some(Self::FileRead),

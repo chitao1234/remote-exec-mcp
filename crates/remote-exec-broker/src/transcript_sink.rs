@@ -6,8 +6,8 @@ use std::time::Duration;
 use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
-    ExecExit, GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptClose,
-    TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
+    GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead,
+    TranscriptReadResult, TranscriptSeal,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,6 +24,7 @@ pub(crate) struct TranscriptLocation {
     pub received_offset: u64,
     pub total_bytes: u64,
     pub earliest_offset: u64,
+    pub seal: Option<TranscriptSeal>,
 }
 
 #[derive(Clone)]
@@ -50,9 +51,8 @@ enum SinkRequest {
         max_bytes: u64,
         reply: SinkReadReply,
     },
-    Close {
-        exit: ExecExit,
-        terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
+    Seal {
+        seal: TranscriptSeal,
         reply: oneshot::Sender<anyhow::Result<()>>,
     },
 }
@@ -127,21 +127,9 @@ impl RemoteTranscriptSink {
         .await
     }
 
-    pub(crate) async fn close(
-        &self,
-        exit: ExecExit,
-        terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
-    ) {
-        if let Err(error) = self
-            .request(|reply| SinkRequest::Close {
-                exit,
-                terminal_reason,
-                reply,
-            })
+    pub(crate) async fn seal(&self, seal: TranscriptSeal) -> anyhow::Result<()> {
+        self.request(|reply| SinkRequest::Seal { seal, reply })
             .await
-        {
-            tracing::debug!(%error, "failed to close remote transcript");
-        }
     }
 }
 
@@ -191,13 +179,8 @@ async fn run(
                     serve_request(&mut reply, read(&mut manager, from_offset, max_bytes)).await;
                 manager.complete(reply, result);
             }
-            SinkRequest::Close {
-                exit,
-                terminal_reason,
-                mut reply,
-            } => {
-                let result =
-                    serve_request(&mut reply, close(&mut manager, exit, terminal_reason)).await;
+            SinkRequest::Seal { seal, mut reply } => {
+                let result = serve_request(&mut reply, seal_archive(&mut manager, seal)).await;
                 manager.complete(reply, result);
             }
         }
@@ -233,30 +216,20 @@ async fn serve_request<T>(
     }
 }
 
-async fn close(
-    manager: &mut Manager,
-    exit: ExecExit,
-    terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
-) -> anyhow::Result<()> {
+async fn seal_archive(manager: &mut Manager, seal: TranscriptSeal) -> anyhow::Result<()> {
     ensure_open(manager).await?;
-    if let Some(mut stream) = manager.stream.take() {
-        let total_bytes = manager
-            .location
-            .as_ref()
-            .map_or(0, |location| location.received_offset);
-        write_json(
-            &mut stream,
-            MessageKind::TranscriptClose,
-            &TranscriptClose {
-                total_bytes,
-                exit,
-                terminal_reason,
-            },
-        )
-        .await?;
-        tokio::io::AsyncWriteExt::shutdown(&mut stream).await?;
+    let stream = manager.stream.as_mut().unwrap();
+    write_json(stream, MessageKind::TranscriptSeal, &seal).await?;
+    let (kind, body) = read_frame(stream).await?;
+    if kind == MessageKind::Error {
+        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)?;
+        return Err(remote_exec_mux::wire_to_domain(&error).into());
     }
-    manager.location = None;
+    anyhow::ensure!(
+        kind == MessageKind::TranscriptSealed,
+        "unexpected transcript seal response"
+    );
+    manager.location.as_mut().unwrap().seal = Some(seal);
     Ok(())
 }
 
@@ -427,5 +400,6 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
         received_offset: result.received_offset,
         total_bytes: result.total_bytes,
         earliest_offset: result.earliest_offset,
+        seal: result.seal.clone(),
     }
 }

@@ -27,6 +27,13 @@ impl BrokerFixture {
         self.stub_state.transcript_blocked.send_replace(kind);
     }
 
+    pub fn reject_transcript(
+        &self,
+        kind: Option<remote_exec_proto::generated::contract::MessageKind>,
+    ) {
+        self.stub_state.transcript_rejected.send_replace(kind);
+    }
+
     pub fn transcript_open_count(&self) -> usize {
         self.stub_state
             .transcript_open_calls
@@ -47,6 +54,24 @@ impl BrokerFixture {
 
     pub fn forward_stub(&self) -> std::sync::Arc<super::forward_stub::ForwardStub> {
         self.stub_state.forward.clone()
+    }
+
+    pub fn block_exec_release_after_unknown(&self) {
+        self.stub_state
+            .exec_release_unknown
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stub_state.exec_release_blocked.send_replace(true);
+    }
+    pub fn unblock_exec_release(&self) {
+        self.stub_state.exec_release_blocked.send_replace(false);
+    }
+    pub fn exec_release_calls(&self) -> usize {
+        self.stub_state
+            .exec_release_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub async fn set_exec_zero_output(&self) {
+        set_exec_start_behavior(&self.stub_state, ExecStartBehavior::ZeroOutput).await;
     }
 
     pub fn exec_session_active(&self) -> bool {

@@ -174,7 +174,12 @@ yield_time_write_stdin_input_min_ms = 1\n",
         Duration::from_millis(10),
         || async {
             std::fs::read_to_string(std::path::Path::new(history_path).with_extension("json"))
-                .is_ok_and(|text| text.contains("\"status\":\"exited\""))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|metadata| {
+                    metadata["seal"]["completion"]["kind"] == "captured"
+                        && metadata["seal"]["completion"]["value"]["outcome"]["kind"] == "exited"
+                })
         },
         || false,
     )

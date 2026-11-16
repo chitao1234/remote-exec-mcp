@@ -1,8 +1,10 @@
 #pragma once
 
+#include "generated/wire_types.h"
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,13 +22,13 @@ struct TranscriptGap {
 
 struct TranscriptOpenResult {
     TranscriptOpenResult()
-        : path(), received_offset(0U), total_bytes(0U), earliest_offset(0U), status() {}
+        : path(), received_offset(0U), total_bytes(0U), earliest_offset(0U), seal() {}
 
     std::string path;
     std::uint64_t received_offset;
     std::uint64_t total_bytes;
     std::uint64_t earliest_offset;
-    std::string status;
+    std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
 };
 
 struct TranscriptRotation {
@@ -59,12 +61,7 @@ public:
     TranscriptStore(const TranscriptStore&) = delete;
     TranscriptStore& operator=(const TranscriptStore&) = delete;
 
-    bool open_session(
-        const std::string& id,
-        const std::string& status,
-        TranscriptOpenResult* result,
-        std::string* error
-    );
+    bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
     bool append(
         const std::string& id,
         std::uint64_t from_offset,
@@ -96,7 +93,11 @@ public:
         std::uint64_t* freed_bytes,
         std::string* error
     );
-    bool close(const std::string& id, const std::string& status, std::string* error);
+    bool seal(
+        const std::string& id,
+        const remote_exec::wire::TranscriptSeal& value,
+        std::string* error
+    );
     bool offsets(
         const std::string& id,
         std::uint64_t* earliest_offset,
@@ -107,14 +108,14 @@ public:
 private:
     struct Entry {
         Entry()
-            : id(), path(), total_bytes(0U), earliest_offset(0U), status(), created_at_ms(0U),
+            : id(), path(), total_bytes(0U), earliest_offset(0U), seal(), created_at_ms(0U),
               last_touched_ms(0U), gaps() {}
 
         std::string id;
         std::string path;
         std::uint64_t total_bytes;
         std::uint64_t earliest_offset;
-        std::string status;
+        std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
         std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
@@ -135,7 +136,7 @@ private:
         std::uint64_t* freed_bytes,
         std::string* error
     );
-    void persist(const Entry& entry) const;
+    bool persist(const Entry& entry) const;
 
     mutable BasicMutex mutex_;
     Config config_;

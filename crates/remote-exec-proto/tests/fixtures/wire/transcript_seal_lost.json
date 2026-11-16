@@ -1,0 +1,29 @@
+{
+  "completion": {
+    "kind": "source_lost",
+    "value": {
+      "reason": "replay_unavailable",
+      "error": {
+        "kind": "internal",
+        "code": "file_read_failed",
+        "message": "replay is unavailable",
+        "details": {},
+        "retryable": false,
+        "operation": "exec_replay_read"
+      },
+      "known_terminal": {
+        "final_offset": 10,
+        "outcome": {
+          "kind": "exited",
+          "value": {
+            "kind": "code",
+            "value": 0
+          }
+        },
+        "wall_time_ms": 120
+      }
+    }
+  },
+  "captured_through": 3,
+  "close_cause": "abandoned"
+}

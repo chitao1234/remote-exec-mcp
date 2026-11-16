@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/json_value.h"
+#include "generated/wire_codecs.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 
@@ -159,7 +160,6 @@ TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(confi
 
 bool TranscriptStore::open_session(
     const std::string& id,
-    const std::string& status,
     TranscriptOpenResult* result,
     std::string* error
 ) {
@@ -176,7 +176,6 @@ bool TranscriptStore::open_session(
         Entry entry;
         entry.id = id;
         entry.path = session_path(config_, id);
-        entry.status = status;
         entry.created_at_ms = platform::monotonic_ms();
         entry.last_touched_ms = entry.created_at_ms;
         std::uint64_t size = 0U;
@@ -200,9 +199,6 @@ bool TranscriptStore::open_session(
         persist(it->second);
     } else {
         it->second.last_touched_ms = platform::monotonic_ms();
-        if (it->second.status == "running" || status != "running") {
-            it->second.status = status;
-        }
         persist(it->second);
     }
     if (result != nullptr) {
@@ -210,7 +206,7 @@ bool TranscriptStore::open_session(
         result->received_offset = it->second.total_bytes;
         result->total_bytes = it->second.total_bytes;
         result->earliest_offset = it->second.earliest_offset;
-        result->status = it->second.status;
+        result->seal = it->second.seal;
     }
     return true;
 }
@@ -241,6 +237,11 @@ bool TranscriptStore::append(
         entry.total_bytes - from_offset,
         static_cast<std::uint64_t>(bytes.size())
     );
+    if (entry.seal && skip < static_cast<std::uint64_t>(bytes.size())) {
+        if (error)
+            *error = "transcript is sealed";
+        return false;
+    }
     if (skip < static_cast<std::uint64_t>(bytes.size())) {
         std::ofstream output(entry.path.c_str(), std::ios::binary | std::ios::app);
         if (!output) {
@@ -293,6 +294,11 @@ bool TranscriptStore::record_gap(
     Entry& entry = found->second;
     if (to_offset <= entry.total_bytes) {
         return true;
+    }
+    if (entry.seal) {
+        if (error)
+            *error = "transcript is sealed";
+        return false;
     }
     const auto start = entry.total_bytes;
     if (!entry.gaps.empty() && entry.gaps.back().to_offset == start
@@ -389,18 +395,50 @@ bool TranscriptStore::read(
     return true;
 }
 
-bool TranscriptStore::close(const std::string& id, const std::string& status, std::string* error) {
+bool TranscriptStore::seal(
+    const std::string& id,
+    const remote_exec::wire::TranscriptSeal& value,
+    std::string* error
+) {
     BasicLockGuard lock(mutex_);
-    std::map<std::string, Entry>::iterator it = entries_.find(id);
+    const auto it = entries_.find(id);
     if (it == entries_.end()) {
-        if (error != nullptr) {
+        if (error)
             *error = "unknown transcript";
-        }
         return false;
     }
-    it->second.status = status;
-    it->second.last_touched_ms = platform::monotonic_ms();
-    persist(it->second);
+    if (value.captured_through != it->second.total_bytes) {
+        if (error)
+            *error = "transcript seal does not match capture cursor";
+        return false;
+    }
+    if (const auto captured = value.completion.as_captured()) {
+        if (captured->final_offset < value.captured_through
+            || (captured->outcome.as_exited()
+                && captured->final_offset != value.captured_through)) {
+            if (error)
+                *error = "captured terminal does not match source final offset";
+            return false;
+        }
+    }
+    if (it->second.seal) {
+        if (remote_exec::wire::encode(*it->second.seal).dump()
+            != remote_exec::wire::encode(value).dump()) {
+            if (error)
+                *error = "conflicting transcript seal";
+            return false;
+        }
+        return true;
+    }
+    Entry sealed = it->second;
+    sealed.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(value);
+    sealed.last_touched_ms = platform::monotonic_ms();
+    if (!persist(sealed)) {
+        if (error)
+            *error = "failed to persist transcript seal";
+        return false;
+    }
+    it->second = sealed;
     enforce_total_cap(nullptr);
     return true;
 }
@@ -461,7 +499,13 @@ void TranscriptStore::load_existing() {
         entry.path = session_path(config_, entry.id);
         entry.total_bytes = parsed.value("total_bytes", 0ULL);
         entry.earliest_offset = parsed.value("earliest_offset", 0ULL);
-        entry.status = parsed.value("status", std::string("running"));
+        if (parsed.contains("seal")) {
+            remote_exec::wire::TranscriptSeal seal;
+            std::string error;
+            if (!remote_exec::wire::decode(parsed["seal"], &seal, &error))
+                continue;
+            entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(seal);
+        }
         entry.created_at_ms = parsed.value("created_at_ms", 0ULL);
         entry.last_touched_ms = parsed.value("last_touched_ms", entry.created_at_ms);
         const Json gaps = parsed.value("gaps", Json::array());
@@ -502,7 +546,7 @@ void TranscriptStore::cleanup_expired() {
     std::vector<std::string> expired;
     for (std::map<std::string, Entry>::const_iterator it = entries_.begin(); it != entries_.end();
          ++it) {
-        if (it->second.status == "running") {
+        if (!it->second.seal) {
             continue;
         }
         if (now > it->second.last_touched_ms && now - it->second.last_touched_ms > ttl_ms) {
@@ -530,7 +574,7 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
         std::map<std::string, Entry>::iterator victim = entries_.end();
         for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
              ++it) {
-            if (it->second.status == "running") {
+            if (!it->second.seal) {
                 continue;
             }
             if (victim == entries_.end()
@@ -582,7 +626,7 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
         std::map<std::string, Entry>::iterator victim = entries_.end();
         for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
              ++it) {
-            if (it->second.status == "running") {
+            if (!it->second.seal) {
                 continue;
             }
             if (victim == entries_.end()
@@ -760,13 +804,14 @@ std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t 
     );
 }
 
-void TranscriptStore::persist(const Entry& entry) const {
+bool TranscriptStore::persist(const Entry& entry) const {
     std::ostringstream out;
     out << "{\"id\":\"" << json_escape(entry.id) << "\""
         << ",\"path\":\"" << json_escape(entry.path) << "\""
         << ",\"total_bytes\":" << entry.total_bytes
-        << ",\"earliest_offset\":" << entry.earliest_offset << ",\"status\":\""
-        << json_escape(entry.status) << "\""
+        << ",\"earliest_offset\":" << entry.earliest_offset
+        << (entry.seal ? ",\"seal\":" + remote_exec::wire::encode(*entry.seal).dump()
+                       : std::string())
         << ",\"created_at_ms\":" << entry.created_at_ms
         << ",\"last_touched_ms\":" << entry.last_touched_ms << ",\"gaps\":[";
     for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
@@ -783,16 +828,22 @@ void TranscriptStore::persist(const Entry& entry) const {
     const std::string temp = path + ".tmp";
     std::ofstream metadata(temp.c_str(), std::ios::binary | std::ios::trunc);
     if (!metadata) {
-        return;
+        return false;
     }
     metadata.write(text.data(), static_cast<std::streamsize>(text.size()));
     if (!metadata) {
         metadata.close();
         path_utils::remove_path(temp);
-        return;
+        return false;
     }
     metadata.close();
+    if (!metadata) {
+        path_utils::remove_path(temp);
+        return false;
+    }
     if (!path_utils::rename_path(temp, path)) {
         path_utils::remove_path(temp);
+        return false;
     }
+    return true;
 }

@@ -2,42 +2,123 @@
 
 use std::sync::Arc;
 
-use remote_exec_host::exec::session::{SessionEvent, SessionExit};
+use remote_exec_host::exec::session::SessionEvent;
 use remote_exec_mux::{MuxError, MuxStream, flush_frame, read_frame, write_error, write_json};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    ExecAck, ExecAttach, ExecExit, ExecOutputChunk, GapInfo, GapReason, OutputStream, ReplayInfo,
+    ExecControlResponse, ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode,
+    ExecReleased, ExecResume, ExecTakeover, GapInfo, GapReason, ReplayInfo,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
-/// This task is registered with the host runtime before creating a process, so
-/// dropping the connection dispatcher cannot interrupt provisional cleanup.
-pub(crate) async fn serve_start(
-    mut stream: MuxStream,
-    body: &[u8],
+pub(crate) async fn serve_open(
+    stream: MuxStream,
+    open: ExecOpen,
     state: Arc<AppState>,
     cancel: CancellationToken,
     ownership: crate::ownership::Ownership,
     broker_id: String,
     request_timeout: std::time::Duration,
 ) {
-    let request = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(error) => {
-            reject(
-                &mut stream,
-                RpcErrorCode::BadRequest,
-                &format!("invalid exec start: {error}"),
+    match open {
+        ExecOpen::Start(request) => {
+            serve_start(
+                stream,
+                request,
+                state,
+                cancel,
+                ownership,
+                broker_id,
+                request_timeout,
             )
-            .await;
+            .await
+        }
+        ExecOpen::Resume(resume) => {
+            serve_resume(stream, resume, state, cancel, ownership, broker_id).await
+        }
+    }
+}
+
+pub(crate) async fn authorize_source(
+    state: &Arc<AppState>,
+    ownership: &crate::ownership::Ownership,
+    broker_id: &str,
+    id: &str,
+) -> Result<Option<remote_exec_host::exec::session::SessionOutput>, DomainError> {
+    let Some(actual_owner) = state.exec_source_owner(id).await else {
+        return Ok(None);
+    };
+    let owner = ownership.owner_token(broker_id)?;
+    if owner != actual_owner {
+        return Err(DomainError::new(
+            RpcErrorCode::Unauthorized,
+            "source belongs to another broker resource owner",
+        ));
+    }
+    Ok(state.session_output(id).await)
+}
+
+/// Accepted release work is held by the source; cancellation only ends this wait.
+pub(crate) async fn serve_release(
+    mut stream: MuxStream,
+    release: ExecRelease,
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
+) {
+    match authorize_source(&state, &ownership, &broker_id, &release.daemon_session_id).await {
+        Err(error) => {
+            let _ = write_error(&mut stream, &error).await;
+            return;
+        }
+        Ok(None) => {}
+        Ok(Some(_)) => {}
+    }
+    let offset = match release.mode {
+        ExecReleaseMode::Committed(offset) => Some(offset),
+        ExecReleaseMode::Abandon(_) => None,
+    };
+    let retired_ownership = ownership.clone();
+    let receipt = match state
+        .begin_exec_release(&release.daemon_session_id, offset, move |id| {
+            retired_ownership.release_session(id)
+        })
+        .await
+    {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            reject(&mut stream, RpcErrorCode::BadRequest, &error.to_string()).await;
             return;
         }
     };
+    if let Some(receipt) = receipt {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+            _ = receipt.wait() => {},
+        }
+    }
+    let _ = write_json(&mut stream, MessageKind::ExecReleased, &ExecReleased {}).await;
+    let _ = stream.shutdown().await;
+}
+
+/// This task is registered with the host runtime before creating a process, so
+/// dropping the connection dispatcher cannot interrupt provisional cleanup.
+async fn serve_start(
+    mut stream: MuxStream,
+    request: remote_exec_proto::rpc::ExecStartRequest,
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
+    request_timeout: std::time::Duration,
+) {
     let deadline = tokio::time::Instant::now() + request_timeout;
     let creation = super::rpc::start_session(&state, request, &ownership, &broker_id);
     let (response, creation_interest) = tokio::select! {
@@ -61,19 +142,14 @@ pub(crate) async fn serve_start(
         return;
     };
     let handoff = async {
-        write_json(&mut stream, MessageKind::ExecStartResponse, &response).await?;
+        write_json(&mut stream, MessageKind::ExecOpened, &response).await?;
         let (kind, body) = read_frame(&mut stream).await?;
-        if kind != MessageKind::ExecAck {
+        if kind != MessageKind::ExecTakeover {
             return Err(MuxError::Protocol(
                 "exec start requires a takeover acknowledgement".into(),
             ));
         }
-        let ack: ExecAck = serde_json::from_slice(&body)?;
-        if ack.terminal || ack.caller_fetch || ack.through_offset != 0 {
-            return Err(MuxError::Protocol(
-                "invalid exec start acknowledgement".into(),
-            ));
-        }
+        let _: ExecTakeover = serde_json::from_slice(&body)?;
         Ok::<_, MuxError>(())
     };
     let accepted = tokio::select! {
@@ -89,58 +165,43 @@ pub(crate) async fn serve_start(
     drop(creation_interest);
     serve_output(
         stream,
-        ExecAttach {
+        ExecResume {
             daemon_session_id: session_id,
             from_offset: 0,
         },
         output,
         attachment,
-        state,
         cancel,
-        ownership,
     )
     .await;
 }
 
-/// Serve one `ExecAttach` stream: replay window state, then live output.
-pub(crate) async fn serve_attach(
+/// Resume an output stream: replay window state, then live output.
+async fn serve_resume(
     mut stream: MuxStream,
-    attach: ExecAttach,
+    attach: ExecResume,
     state: Arc<AppState>,
     cancel: CancellationToken,
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
-    match ownership.session_owner(&attach.daemon_session_id) {
-        None => {
-            reject(
-                &mut stream,
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            )
-            .await;
-            return;
-        }
-        Some(owner) if owner != broker_id => {
-            reject(
-                &mut stream,
-                RpcErrorCode::Unauthorized,
-                "session belongs to another broker",
-            )
-            .await;
-            return;
-        }
-        Some(_) => {}
-    }
-    let Some(output) = state.session_output(&attach.daemon_session_id).await else {
-        reject(
-            &mut stream,
-            RpcErrorCode::UnknownSession,
-            "Unknown daemon session",
-        )
-        .await;
-        return;
-    };
+    let output =
+        match authorize_source(&state, &ownership, &broker_id, &attach.daemon_session_id).await {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                reject(
+                    &mut stream,
+                    RpcErrorCode::UnknownSession,
+                    "Unknown daemon session",
+                )
+                .await;
+                return;
+            }
+            Err(error) => {
+                let _ = write_error(&mut stream, &error).await;
+                return;
+            }
+        };
     let Some(attachment) = output.attach() else {
         reject(
             &mut stream,
@@ -151,83 +212,55 @@ pub(crate) async fn serve_attach(
         return;
     };
 
-    serve_output(stream, attach, output, attachment, state, cancel, ownership).await;
+    let response = ExecControlResponse {
+        daemon_session_id: attach.daemon_session_id.clone(),
+        daemon_instance_id: state.daemon_instance_id().to_string(),
+        warnings: Vec::new(),
+    };
+    if write_json(&mut stream, MessageKind::ExecOpened, &response)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    serve_output(stream, attach, output, attachment, cancel).await;
 }
 
 async fn serve_output(
     stream: MuxStream,
-    attach: ExecAttach,
+    attach: ExecResume,
     output: remote_exec_host::exec::session::SessionOutput,
     attachment: remote_exec_host::exec::session::SessionAttachment,
-    state: Arc<AppState>,
     cancel: CancellationToken,
-    ownership: crate::ownership::Ownership,
 ) {
     use remote_exec_mux::FrameWrite;
     let (mut reader, mut writer) = stream.into_split();
     let mut tail = output.tail(attachment, attach.from_offset);
     let mut pending = None;
-    let mut exit_sent = false;
     let mut input_closed = false;
-    let mut terminal_ack = None;
     loop {
-        if exit_sent && input_closed {
-            break;
-        }
-        if exit_sent && terminal_ack.is_some() {
-            drop(tail);
-            let retired_ownership = ownership.clone();
-            if state
-                .retire_exec_session(&attach.daemon_session_id, move |id| {
-                    retired_ownership.release_session(id);
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let retired = ExecAck {
-                through_offset: output.state().total_bytes,
-                terminal: true,
-                caller_fetch: false,
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = write_json(&mut writer, MessageKind::ExecAck, &retired) => {},
-            }
-            let _ = writer.shutdown().await;
-            return;
-        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = output.cancelled() => break,
             frame = read_frame(&mut reader), if !input_closed => {
-                let body = match frame {
-                    Ok((MessageKind::ExecAck, body)) => body,
-                    Err(remote_exec_mux::FrameError::Eof) => { input_closed = true; continue; }
+                match frame {
+                    Ok((MessageKind::ExecProgress, body)) => {
+                        let Ok(progress) = serde_json::from_slice::<ExecProgress>(&body) else { break; };
+                        if progress.through_offset > output.state().total_bytes { break; }
+                        output.acknowledge(progress.through_offset).await;
+                    }
+                    Err(remote_exec_mux::FrameError::Eof) => input_closed = true,
                     _ => break,
-                };
-                let Ok(ack) = serde_json::from_slice::<ExecAck>(&body) else { break; };
-                let snapshot = output.state();
-                if ack.through_offset > snapshot.total_bytes { break; }
-                output.acknowledge(ack.through_offset).await;
-                if ack.caller_fetch {
-                    state.touch_exec_session(&attach.daemon_session_id).await;
-                }
-                if ack.terminal {
-                    if !snapshot.finished() || ack.through_offset != snapshot.total_bytes { break; }
-                    terminal_ack = Some(ack);
                 }
             }
             result = flush_frame(&mut writer), if pending.is_some() => {
                 if result.is_err() { break; }
-                match pending.take() {
-                    Some(MessageKind::ExecExit) => exit_sent = true,
-                    Some(MessageKind::Error) => break,
-                    _ => {},
+                if matches!(pending.take(), Some(MessageKind::ExecTerminal | MessageKind::ExecReadFailure)) {
+                    let _ = writer.shutdown().await;
+                    return;
                 }
             }
-            event = tail.recv(), if pending.is_none() && !exit_sent => {
+            event = tail.recv(), if pending.is_none() => {
                 let Some(event) = event else { break; };
                 let (kind, body) = match encode_event(event) {
                     Ok(frame) => frame,
@@ -239,15 +272,6 @@ async fn serve_output(
         }
     }
     drop(tail);
-    if output.capture_error().is_some()
-        || matches!(output.state().outcome, Some(Ok(SessionExit::Unknown)))
-    {
-        // A failed source cannot be repaired by reattaching. Cleanup belongs to
-        // this accepted stream owner and needs no terminal output ACK.
-        state.abandon_exec_session(&attach.daemon_session_id).await;
-        ownership.release_session(&attach.daemon_session_id);
-        let _ = writer.shutdown().await;
-    }
 }
 
 async fn reject(stream: &mut MuxStream, code: RpcErrorCode, message: &str) {
@@ -266,13 +290,9 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
                 gaps: snapshot.gaps.into_iter().map(map_gap).collect(),
             })?,
         )),
-        SessionEvent::Output { seq, text } => Ok((
+        SessionEvent::Output { from_offset, text } => Ok((
             MessageKind::ExecOutputChunk,
-            serde_json::to_vec(&ExecOutputChunk {
-                seq,
-                stream: OutputStream::Stdout,
-                text,
-            })?,
+            serde_json::to_vec(&ExecOutputChunk { from_offset, text })?,
         )),
         SessionEvent::Gap {
             from_offset,
@@ -285,33 +305,12 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
                 reason: GapReason::ReplayOverflow,
             })?,
         )),
-        SessionEvent::Exit { exit, wall_time_ms } => {
-            let (code, signal) = match exit {
-                SessionExit::Exited(code) => (code, None),
-                SessionExit::Signaled(signal) => (0, Some(signal)),
-                SessionExit::Unknown => {
-                    return encode_event(SessionEvent::Error(
-                        DomainError::internal(
-                            RpcErrorCode::Internal,
-                            "the host could not determine the process exit status",
-                        )
-                        .with_operation("exec_capture"),
-                    ));
-                }
-            };
-            Ok((
-                MessageKind::ExecExit,
-                serde_json::to_vec(&ExecExit {
-                    code,
-                    signal,
-                    wall_time_ms,
-                })?,
-            ))
+        SessionEvent::Terminal(terminal) => {
+            Ok((MessageKind::ExecTerminal, serde_json::to_vec(&terminal)?))
         }
-        SessionEvent::Error(error) => Ok((
-            MessageKind::Error,
-            serde_json::to_vec(&remote_exec_mux::domain_to_wire(&error))?,
-        )),
+        SessionEvent::ReadFailure(failure) => {
+            Ok((MessageKind::ExecReadFailure, serde_json::to_vec(&failure)?))
+        }
     }
 }
 

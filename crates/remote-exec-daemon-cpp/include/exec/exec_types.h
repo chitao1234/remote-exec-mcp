@@ -1,9 +1,38 @@
 #pragma once
 
 #include <cstdint>
+#include <future>
+#include <memory>
+
+#include "platform/basic_mutex.h"
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+// The batch and reader share one completion resource. Taking the producer
+// token is the completion fact, so capture, cancellation, and shutdown can all
+// release a blocked reader without a second flag or duplicate set_value().
+class ExecCaptureAcceptance {
+public:
+    ExecCaptureAcceptance()
+        : producer_(new std::promise<void>()), ready_(producer_->get_future().share()) {}
+    void wait() const { ready_.wait(); }
+    void accept() {
+        std::unique_ptr<std::promise<void>> producer;
+        {
+            BasicLockGuard lock(mutex_);
+            producer = std::move(producer_);
+        }
+        if (producer)
+            producer->set_value();
+    }
+
+private:
+    BasicMutex mutex_;
+    std::unique_ptr<std::promise<void>> producer_;
+    std::shared_future<void> ready_;
+};
 
 struct ExecSessionWarning {
     ExecSessionWarning() {}

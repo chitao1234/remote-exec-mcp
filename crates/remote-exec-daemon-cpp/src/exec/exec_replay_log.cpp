@@ -8,9 +8,12 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/blocking_pool.h"
+#include "core/event_loop.h"
 #include "core/json_value.h"
 #include "core/logging.h"
 #include "core/utf8_text.h"
+#include "generated/wire_codecs.h"
 #include "platform/path_utils.h"
 
 namespace {
@@ -31,8 +34,7 @@ ExecReplayLog::ExecReplayLog(const std::string& session_dir, std::uint64_t windo
     : mutex_(), session_dir_(session_dir),
       output_path_(path_utils::join_path(session_dir, "output.log")),
       exit_path_(path_utils::join_path(session_dir, "exit.json")), file_(),
-      window_bytes_(window_bytes), earliest_offset_(0U), total_bytes_(0U), finished_(false),
-      signaled_(false), signal_(0), exit_code_(0), wall_time_ms_(0U), gaps_(),
+      window_bytes_(window_bytes), earliest_offset_(0U), total_bytes_(0U), terminal_(), gaps_(),
       retention_active_(false), retention_floor_(0U), discard_(false) {
     path_utils::create_parent_directories(output_path_);
     if (!open_file()) {
@@ -40,7 +42,7 @@ ExecReplayLog::ExecReplayLog(const std::string& session_dir, std::uint64_t windo
     }
     path_utils::PathMetadata metadata;
     if (path_utils::path_metadata(output_path_, &metadata) && metadata.exists) {
-        total_bytes_ = metadata.size;
+        total_bytes_.store(metadata.size);
     }
     path_utils::set_path_mode(session_dir_, 0700U);
 }
@@ -70,7 +72,7 @@ bool ExecReplayLog::append(const std::string& text) {
         return true;
     }
     BasicLockGuard lock(mutex_);
-    if (!file_.valid()) {
+    if (!file_.valid() || terminal() || discard_) {
         return false;
     }
     const std::size_t written = std::fwrite(text.data(), 1U, text.size(), file_.get());
@@ -82,10 +84,10 @@ bool ExecReplayLog::append(const std::string& text) {
         log_message(LOG_WARN, "exec_replay", "failed to flush exec replay output");
         return false;
     }
-    total_bytes_ += static_cast<std::uint64_t>(written);
+    total_bytes_.fetch_add(static_cast<std::uint64_t>(written));
     changed_locked();
     const std::uint64_t window_floor =
-        total_bytes_ > window_bytes_ ? total_bytes_ - window_bytes_ : 0U;
+        total_bytes_.load() > window_bytes_ ? total_bytes_.load() - window_bytes_ : 0U;
     if (window_floor > earliest_offset_) {
         if (!trim_to_locked(window_floor, true)) {
             log_message(LOG_WARN, "exec_replay", "failed to trim the exec replay window");
@@ -101,7 +103,7 @@ bool ExecReplayLog::trim_to(std::uint64_t through_offset, bool record_gap) {
 }
 
 bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset, bool record_overflow) {
-    std::uint64_t target = std::min(through_offset, total_bytes_);
+    std::uint64_t target = std::min(through_offset, total_bytes_.load());
     if (!record_overflow && retention_active_) {
         target = std::min(target, retention_floor_);
     }
@@ -124,49 +126,113 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset, bool record_ove
     return true;
 }
 
-bool ExecReplayLog::finish(int exit_code, int signal, std::uint64_t wall_time_ms) {
+bool ExecReplayLog::write_terminal(const remote_exec::wire::SourceTerminal& terminal) {
     BasicLockGuard lock(mutex_);
-    finished_ = true;
-    signaled_ = signal != 0;
-    signal_ = signal;
-    exit_code_ = exit_code;
-    wall_time_ms_ = wall_time_ms;
-    changed_locked();
-    return write_exit_record();
+    const std::string body = remote_exec::wire::encode(terminal).dump();
+    ScopedFile out(path_utils::open_file(exit_path_, "wb"));
+    if (!out.valid())
+        return false;
+    if (std::fwrite(body.data(), 1U, body.size(), out.get()) != body.size())
+        return false;
+    return out.close() == 0;
 }
 
-bool ExecReplayLog::write_exit_record() {
-    Json record;
-    record["exit_code"] = signaled_ ? Json(nullptr) : Json(exit_code_);
-    record["signal"] = signaled_ ? Json(signal_) : Json(nullptr);
-    record["wall_time_ms"] = wall_time_ms_;
-    const std::string body = record.dump();
-    ScopedFile out(path_utils::open_file(exit_path_, "wb"));
-    if (!out.valid()) {
-        log_message(LOG_WARN, "exec_replay", "failed to open exec replay exit record");
-        return false;
+void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& terminal) {
+    BasicLockGuard lock(terminal_mutex_);
+    if (terminal_)
+        throw std::logic_error("exec terminal is already committed");
+    if (terminal.final_offset != total_bytes_.load())
+        throw std::logic_error("exec terminal does not match captured output");
+    terminal_ = std::make_shared<const remote_exec::wire::SourceTerminal>(terminal);
+    changed_locked();
+}
+
+struct ExecReplayLog::IoWork {
+    explicit IoWork(const std::function<void()>& value) : run(value) {}
+    std::function<void()> run;
+};
+
+void ExecReplayLog::configure_io(EventLoop* owner, BlockingPool* pool) {
+    io_owner_ = owner;
+    io_pool_ = pool;
+}
+void ExecReplayLog::enqueue_io(const std::function<void()>& work) {
+    const auto job = std::make_shared<IoWork>(work);
+    bool dispatch = false;
+    {
+        BasicLockGuard lock(io_mutex_);
+        if (!io_pool_)
+            return; // Runtime shutdown owns cancellation, not a recoverable source failure.
+        if (!io_active_) {
+            io_active_ = job;
+            dispatch = true;
+        } else
+            io_queue_.push_back(job);
     }
-    if (std::fwrite(body.data(), 1U, body.size(), out.get()) != body.size()) {
-        log_message(LOG_WARN, "exec_replay", "failed to write exec replay exit record");
-        return false;
+    if (dispatch)
+        dispatch_io(job);
+}
+void ExecReplayLog::stop_io() {
+    BasicLockGuard lock(io_mutex_);
+    io_pool_ = nullptr;
+    io_queue_.clear();
+    io_active_.reset();
+}
+void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
+    BlockingPool* pool;
+    {
+        BasicLockGuard lock(io_mutex_);
+        if (io_active_ != job || !io_pool_)
+            return;
+        pool = io_pool_;
     }
-    if (out.close() != 0) {
-        log_message(LOG_WARN, "exec_replay", "failed to close exec replay exit record");
-        return false;
+    const auto self = shared_from_this();
+    if (!pool->post([self, job]() {
+            // A job must return its own typed result to its owner on every path.
+            try {
+                job->run();
+            } catch (const std::exception& error) {
+                log_message(
+                    LOG_ERROR,
+                    "exec_replay",
+                    std::string("I/O owner failed: ") + error.what()
+                );
+            } catch (...) {
+                log_message(LOG_ERROR, "exec_replay", "I/O owner failed with unknown exception");
+            }
+            self->io_owner_->post([self, job]() {
+                std::shared_ptr<IoWork> next;
+                {
+                    BasicLockGuard lock(self->io_mutex_);
+                    if (self->io_active_ != job)
+                        return;
+                    self->io_active_.reset();
+                    if (!self->io_queue_.empty()) {
+                        next = self->io_queue_.front();
+                        self->io_queue_.pop_front();
+                        self->io_active_ = next;
+                    }
+                }
+                if (next)
+                    self->dispatch_io(next);
+            });
+        })) {
+        pool->when_available([self, job]() {
+            self->io_owner_->post([self, job]() { self->dispatch_io(job); });
+        });
     }
-    return true;
 }
 
 void ExecReplayLog::set_retention_floor(std::uint64_t offset) {
     BasicLockGuard lock(mutex_);
     retention_active_ = true;
-    retention_floor_ = std::min(std::max(offset, earliest_offset_), total_bytes_);
+    retention_floor_ = std::min(std::max(offset, earliest_offset_), total_bytes_.load());
 }
 
 void ExecReplayLog::clear_retention_floor() {
     BasicLockGuard lock(mutex_);
     retention_active_ = false;
-    retention_floor_ = total_bytes_;
+    retention_floor_ = total_bytes_.load();
 }
 
 std::uint64_t ExecReplayLog::earliest_offset() const {
@@ -175,27 +241,21 @@ std::uint64_t ExecReplayLog::earliest_offset() const {
 }
 
 std::uint64_t ExecReplayLog::total_bytes() const {
-    BasicLockGuard lock(mutex_);
-    return total_bytes_;
+    return total_bytes_.load();
 }
 
-bool ExecReplayLog::finished() const {
-    BasicLockGuard lock(mutex_);
-    return finished_;
+std::shared_ptr<const remote_exec::wire::SourceTerminal> ExecReplayLog::terminal() const {
+    BasicLockGuard lock(terminal_mutex_);
+    return terminal_;
 }
 
 ExecReplayLog::Snapshot ExecReplayLog::snapshot() const {
     BasicLockGuard lock(mutex_);
     Snapshot result;
     result.discarded = discard_;
-    result.failure = failure();
     result.earliest_offset = earliest_offset_;
-    result.total_bytes = total_bytes_;
-    result.finished = finished_;
-    result.exit_code = exit_code_;
-    result.signal = signal_;
-    result.signaled = signaled_;
-    result.wall_time_ms = wall_time_ms_;
+    result.total_bytes = total_bytes_.load();
+    result.terminal = terminal();
     result.gaps = gaps_;
     return result;
 }
@@ -207,15 +267,15 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
     BasicLockGuard lock(mutex_);
     ReadResult result;
     const std::uint64_t from = std::max(from_offset, earliest_offset_);
-    if (from >= total_bytes_ || max_bytes == 0U) {
-        result.from_offset = std::min(from, total_bytes_);
+    if (from >= total_bytes_.load() || max_bytes == 0U) {
+        result.from_offset = std::min(from, total_bytes_.load());
         return result;
     }
     result.from_offset = from;
     if (!file_.valid() || !seek_file(file_.get(), from - earliest_offset_)) {
         return result;
     }
-    const std::uint64_t available = std::min<std::uint64_t>(total_bytes_ - from, max_bytes);
+    const std::uint64_t available = std::min<std::uint64_t>(total_bytes_.load() - from, max_bytes);
     result.bytes.resize(static_cast<std::size_t>(available));
     const std::size_t received = std::fread(&result.bytes[0], 1U, result.bytes.size(), file_.get());
     result.bytes.resize(received);
@@ -223,8 +283,8 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
 }
 
 std::uint64_t ExecReplayLog::utf8_boundary_at_or_before(std::uint64_t target) {
-    if (target >= total_bytes_) {
-        return total_bytes_;
+    if (target >= total_bytes_.load()) {
+        return total_bytes_.load();
     }
     const std::uint64_t start =
         target > 3U ? std::max(target - 3U, earliest_offset_) : earliest_offset_;
@@ -265,7 +325,7 @@ bool ExecReplayLog::rewrite_suffix(std::uint64_t aligned) {
     if (!temp.valid()) {
         return false;
     }
-    std::uint64_t remaining = total_bytes_ - aligned;
+    std::uint64_t remaining = total_bytes_.load() - aligned;
     std::vector<char> buffer(COPY_BUFFER_BYTES);
     while (remaining > 0U) {
         const std::size_t chunk =
@@ -331,7 +391,6 @@ bool ExecReplayLog::remove_session_dir() {
 }
 
 void ExecReplayLog::mark_discard() {
-    BasicLockGuard lock(mutex_);
     discard_ = true;
     changed_locked();
 }
@@ -364,18 +423,4 @@ bool ExecReplayLog::has_subscribers() const {
 }
 std::uint64_t ExecReplayLog::version() const {
     return version_.load();
-}
-
-void ExecReplayLog::fail(const std::string& message) {
-    BasicLockGuard lock(subscribers_mutex_);
-    if (!failure_.empty())
-        return;
-    failure_ = message;
-    ++version_;
-    for (const auto& subscriber : subscribers_)
-        subscriber.second();
-}
-std::string ExecReplayLog::failure() const {
-    BasicLockGuard lock(subscribers_mutex_);
-    return failure_;
 }

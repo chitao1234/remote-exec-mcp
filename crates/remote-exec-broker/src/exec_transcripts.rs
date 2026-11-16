@@ -1,64 +1,92 @@
-//! Broker-side exec transcript relay and fetch views.
-//!
-//! The execution daemon owns the process and its replay window. The broker
-//! relays pushed output into the local transcript store and keeps a bounded
-//! head/tail delta so each fetch can render a compact preview.
-
-use std::collections::{HashMap, VecDeque};
-#[cfg(test)]
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-
-use futures_util::FutureExt;
-use remote_exec_host::exec::session::{ReplaySnapshot, SessionEvent, SessionExit};
-use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore};
-use remote_exec_proto::generated::contract::limits;
-use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::wire_contract::{ExecAttach, ExecExit, TerminalReason};
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
-use tokio_util::sync::CancellationToken;
-
+//! Broker exec ownership. SessionRecord is the only result/delivery/intent authority.
 use crate::daemon_client::DaemonClientError;
-use crate::exec_stream::ExecStream;
-use crate::session_store::SessionStore;
+use crate::exec_stream::{ExecEvent, ExecStream};
+use crate::session_store::{SessionRecord, SessionStore};
 use crate::target::TargetBackend;
 use crate::transcript_sink::RemoteTranscriptSink;
-
+use futures_util::FutureExt;
+use remote_exec_host::exec::transcript_store::{
+    TranscriptConfig, TranscriptGapReason, TranscriptStore,
+};
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::generated::contract::limits;
+use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::wire_contract::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio_util::sync::CancellationToken;
 const BYTES_PER_TOKEN: u64 = 4;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
 const RELAY_MIN_BACKOFF: Duration = Duration::from_millis(100);
 const RELAY_MAX_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Where one session's transcript is materialized.
 #[derive(Clone)]
-struct TranscriptStart {
+pub(crate) enum ViewTranscript {
+    Local(Arc<TranscriptStore>),
+    Remote(RemoteTranscriptSink),
+}
+#[derive(Debug, thiserror::Error)]
+#[error("exec archive is unavailable: {error}")]
+struct ArchiveFailure {
+    error: DomainError,
+    known_terminal: Option<SourceTerminal>,
+}
+
+// Only archive operations use this marker. In particular, an interrupted mux
+// stream and a failed SessionRecord commit must not become archive failures.
+fn archive_operation_error(
+    transcript: &ViewTranscript,
+    error: anyhow::Error,
+    known_terminal: Option<SourceTerminal>,
+    code: RpcErrorCode,
+) -> anyhow::Error {
+    let domain = match transcript {
+        ViewTranscript::Local(_) => error.downcast_ref::<std::io::Error>().and_then(|io| {
+            use std::io::ErrorKind;
+            if matches!(
+                io.kind(),
+                ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+            ) {
+                return None;
+            }
+            Some(DomainError::new(code, io.to_string()))
+        }),
+        ViewTranscript::Remote(_) => error
+            .downcast_ref::<DomainError>()
+            .filter(|domain| !domain.retryable)
+            .cloned(),
+    };
+    if let Some(error) = domain {
+        ArchiveFailure {
+            error,
+            known_terminal,
+        }
+        .into()
+    } else {
+        error
+    }
+}
+struct ArchiveOpen {
     path: String,
     received: u64,
     total: u64,
     earliest: u64,
-    delta_start: u64,
-    delta_head: Vec<u8>,
-    delta_tail: Vec<u8>,
-    gap: bool,
+    seal: Option<TranscriptSeal>,
 }
-
-#[derive(Clone)]
-pub(crate) enum ViewTranscript {
-    /// The broker host is the local endpoint.
-    Local(Arc<TranscriptStore>),
-    /// The local endpoint is another target; relay over its transcript sink.
-    Remote(RemoteTranscriptSink),
+struct PreviewCache {
+    delta: DeltaBuffer,
+    total: u64,
+    earliest: u64,
+    gap_generation: u64,
+    reported_gap: u64,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecViewStatus {
     Running,
     Exited,
     Lost,
 }
-
 impl ExecViewStatus {
     pub(crate) fn wire_value(self) -> &'static str {
         match self {
@@ -68,21 +96,38 @@ impl ExecViewStatus {
         }
     }
 }
-
-impl From<SessionExit> for ExecViewStatus {
-    fn from(_exit: SessionExit) -> Self {
-        Self::Exited
+fn projection(
+    completion: Option<&BrokerCompletion>,
+) -> (ExecViewStatus, Option<i32>, Option<DomainError>, u64) {
+    match completion {
+        None => (ExecViewStatus::Running, None, None, 0),
+        Some(BrokerCompletion::Captured(terminal)) => match &terminal.outcome {
+            SourceOutcome::Exited(exit) => (
+                ExecViewStatus::Exited,
+                Some(match exit {
+                    ProcessExit::Code(code) => *code,
+                    ProcessExit::Signal(signal) => 128 + *signal,
+                }),
+                None,
+                terminal.wall_time_ms,
+            ),
+            SourceOutcome::CaptureFailed(failure) => (
+                ExecViewStatus::Lost,
+                None,
+                Some(remote_exec_mux::wire_to_domain(&failure.error)),
+                terminal.wall_time_ms,
+            ),
+        },
+        Some(BrokerCompletion::SourceLost(lost)) => (
+            ExecViewStatus::Lost,
+            None,
+            lost.error.as_ref().map(remote_exec_mux::wire_to_domain),
+            lost.known_terminal
+                .as_ref()
+                .map_or(0, |terminal| terminal.wall_time_ms),
+        ),
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Progress {
-    received: u64,
-    finished: bool,
-    ready: bool,
-}
-
-/// Result of one fetch from a session's delta window.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExecFetch {
     pub(crate) text: String,
@@ -98,476 +143,310 @@ pub(crate) struct ExecFetch {
     pub(crate) exit_code: Option<i32>,
     pub(crate) wall_time_seconds: f64,
     pub(crate) running: bool,
-    pub(crate) error: Option<remote_exec_proto::error::Error>,
+    pub(crate) error: Option<DomainError>,
 }
-
 pub(crate) struct ExecView {
     pub(crate) public_session_id: String,
     pub(crate) target: String,
     pub(crate) session_command: String,
+    sessions: SessionStore,
     transcript: ViewTranscript,
     transcript_path: String,
     started_at: Instant,
-    received: AtomicU64,
-    total: AtomicU64,
-    earliest: AtomicU64,
-    delivered: AtomicU64,
-    wall_time_ms: AtomicU64,
-    status: StdMutex<ExecViewStatus>,
-    retired: AtomicBool,
-    terminal_published: AtomicBool,
-    exit_code: StdMutex<Option<i32>>,
-    terminal_error: StdMutex<Option<remote_exec_proto::error::Error>>,
-    delta: StdMutex<DeltaBuffer>,
-    gap_generation: AtomicU64,
-    reported_gap_generation: AtomicU64,
-    seen_replay: AtomicBool,
-    progress: watch::Sender<Progress>,
-    cancel: CancellationToken,
-    close_requested: CancellationToken,
-    fetch_lock: Mutex<()>,
+    cache: StdMutex<PreviewCache>,
+    capture_lock: Mutex<()>,
     fetch_gate: Arc<Mutex<()>>,
-    forced_terminal_reason: StdMutex<Option<TerminalReason>>,
-    acker: StdMutex<Option<crate::exec_stream::ExecAcker>>,
+    cancel: CancellationToken,
+    // Immutable result returned by archive open, only used to recover a commit
+    // interrupted between seal and the broker record persistence.
+    archive_seal: Option<TranscriptSeal>,
 }
-
 impl ExecView {
-    fn new(
-        public_session_id: String,
-        target: String,
-        session_command: String,
-        transcript: ViewTranscript,
-        start: TranscriptStart,
-        initial_delivered: Option<u64>,
-    ) -> Self {
-        let (progress, _) = watch::channel(Progress {
-            received: start.received,
-            finished: false,
-            ready: false,
-        });
-        let delivered = initial_delivered.unwrap_or(start.received);
-        let effective_delivered = start.delta_start.max(delivered.min(start.received));
-        let delta = DeltaBuffer::recovered(
-            effective_delivered,
-            start.received,
-            start.delta_head,
-            start.delta_tail,
-        );
-        Self {
-            public_session_id,
-            target,
-            session_command,
-            transcript,
-            transcript_path: start.path,
-            started_at: Instant::now(),
-            received: AtomicU64::new(start.received),
-            total: AtomicU64::new(start.total.max(start.received)),
-            earliest: AtomicU64::new(start.earliest),
-            delivered: AtomicU64::new(effective_delivered),
-            wall_time_ms: AtomicU64::new(0),
-            status: StdMutex::new(ExecViewStatus::Running),
-            retired: AtomicBool::new(false),
-            terminal_published: AtomicBool::new(false),
-            exit_code: StdMutex::new(None),
-            terminal_error: StdMutex::new(None),
-            delta: StdMutex::new(delta),
-            gap_generation: AtomicU64::new(u64::from(start.gap)),
-            reported_gap_generation: AtomicU64::new(0),
-            seen_replay: AtomicBool::new(false),
-            progress,
-            cancel: CancellationToken::new(),
-            close_requested: CancellationToken::new(),
-            fetch_lock: Mutex::new(()),
-            fetch_gate: Arc::new(Mutex::new(())),
-            forced_terminal_reason: StdMutex::new(None),
-            acker: StdMutex::new(None),
-        }
-    }
-
     pub(crate) fn received(&self) -> u64 {
-        self.received.load(Ordering::Acquire)
+        self.sessions.snapshot(&self.public_session_id).map_or_else(
+            || {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .delta
+                    .end_offset()
+            },
+            |record| record.captured_through,
+        )
     }
-
     pub(crate) fn delivered(&self) -> u64 {
-        self.delivered.load(Ordering::Acquire)
+        self.sessions
+            .snapshot(&self.public_session_id)
+            .map_or(0, |record| record.delivery.through_offset())
     }
-
     pub(crate) fn status(&self) -> ExecViewStatus {
-        *self.status.lock().unwrap_or_else(|p| p.into_inner())
+        projection(
+            self.sessions
+                .snapshot(&self.public_session_id)
+                .and_then(|r| r.completion)
+                .as_ref(),
+        )
+        .0
     }
-
-    pub(crate) fn mark_retired(&self) {
-        self.retired.store(true, Ordering::Release);
-        self.notify();
-    }
-
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
     }
-
-    pub(crate) fn mark_capacity_evicted(&self) {
-        *self
-            .forced_terminal_reason
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(TerminalReason::CapacityEvicted);
-        self.close_requested.cancel();
-        self.notify();
-    }
-
     pub(crate) fn is_closing(&self) -> bool {
-        self.close_requested.is_cancelled()
+        self.sessions
+            .snapshot(&self.public_session_id)
+            .is_some_and(|record| record.intent.is_some())
     }
-
-    pub(crate) fn set_acker(&self, acker: crate::exec_stream::ExecAcker) {
-        *self.acker.lock().unwrap_or_else(|p| p.into_inner()) = Some(acker);
+    pub(crate) async fn mark_capacity_evicted(&self) -> anyhow::Result<()> {
+        self.sessions
+            .set_intent(&self.public_session_id, ExecCloseCause::CapacityEvicted)
+            .await
     }
-
-    async fn observe_replay(&self, snapshot: &ReplaySnapshot) {
-        let _guard = self.fetch_lock.lock().await;
-        self.earliest
-            .fetch_max(snapshot.earliest_offset, Ordering::AcqRel);
-        self.total.fetch_max(snapshot.total_bytes, Ordering::AcqRel);
-        if snapshot.earliest_offset > self.received() {
-            self.gap_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        self.notify();
+    async fn observe_replay(&self, replay: &ReplayInfo) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.earliest = cache.earliest.max(replay.earliest_offset);
+        cache.total = cache.total.max(replay.total_bytes);
     }
-
-    pub(crate) async fn append(&self, text: &str) -> Result<(), String> {
-        let _guard = self.fetch_lock.lock().await;
-        let offset = self.received();
-        let bytes = text.as_bytes();
-        match &self.transcript {
-            ViewTranscript::Local(store) => {
-                store
-                    .append(&self.public_session_id, offset, bytes)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            ViewTranscript::Remote(sink) => {
-                sink.append(offset, bytes)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        self.record_output(text);
-        Ok(())
-    }
-
-    pub(crate) async fn close(&self, status: &str) {
-        match &self.transcript {
-            ViewTranscript::Local(store) => {
-                let transcript_status = if self
-                    .forced_terminal_reason
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_some()
-                {
-                    "capacity_evicted"
-                } else {
-                    status
-                };
-                if let Err(error) = store
-                    .close(&self.public_session_id, transcript_status)
-                    .await
-                {
-                    tracing::debug!(%error, "failed to close local transcript");
-                }
-            }
-            ViewTranscript::Remote(sink) => {
-                let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-                let terminal_reason = self
-                    .forced_terminal_reason
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .unwrap_or_else(|| {
-                        if status == "lost" {
-                            TerminalReason::DaemonRestarted
-                        } else {
-                            TerminalReason::Exited
-                        }
-                    });
-                sink.close(
-                    ExecExit {
-                        code: exit_code.unwrap_or(0),
-                        signal: None,
-                        wall_time_ms: self.wall_time_ms.load(Ordering::Acquire),
-                    },
-                    terminal_reason,
-                )
-                .await;
-            }
-        }
-    }
-
-    fn record_output(&self, text: &str) {
-        let len = text.len() as u64;
-        let received = self.received.fetch_add(len, Ordering::AcqRel) + len;
-        self.total.fetch_max(received, Ordering::AcqRel);
-        self.delta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(text.as_bytes());
-        self.notify();
-    }
-
-    async fn record_gap(&self, from_offset: u64, to_offset: u64) -> Result<(), String> {
-        let _guard = self.fetch_lock.lock().await;
-        if to_offset <= self.received() {
+    async fn append(&self, from: u64, text: &str) -> anyhow::Result<()> {
+        let _capture = self.capture_lock.lock().await;
+        let through = self.received();
+        anyhow::ensure!(from <= through, "exec output is missing an explicit gap");
+        let skip = (through - from).min(text.len() as u64) as usize;
+        if skip == text.len() {
             return Ok(());
         }
-        match &self.transcript {
+        let text = &text[skip..];
+        let saved = match &self.transcript {
             ViewTranscript::Local(store) => store
-                .record_gap(
-                    &self.public_session_id,
-                    from_offset,
-                    to_offset,
-                    remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow,
-                )
+                .append(&self.public_session_id, through, text.as_bytes())
                 .await
-                .map_err(|error| error.to_string())?,
-            ViewTranscript::Remote(sink) => {
-                sink.record_gap(remote_exec_proto::wire_contract::GapInfo {
-                    from_offset,
-                    to_offset,
-                    reason: remote_exec_proto::wire_contract::GapReason::ReplayOverflow,
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            }
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            ViewTranscript::Remote(sink) => sink.append(through, text.as_bytes()).await.map(|_| ()),
+        };
+        saved.map_err(|error| {
+            archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
+        })?;
+        let end = through + text.len() as u64;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.delta.push(text.as_bytes());
+            cache.total = cache.total.max(end);
         }
-        self.received.store(to_offset, Ordering::Release);
-        self.total.fetch_max(to_offset, Ordering::AcqRel);
-        self.delta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .advance_to(to_offset);
-        self.gap_generation.fetch_add(1, Ordering::AcqRel);
-        self.earliest.fetch_max(to_offset, Ordering::AcqRel);
-        self.notify();
+        self.sessions.capture(&self.public_session_id, end);
         Ok(())
     }
-
-    pub(crate) async fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
-        let _guard = self.fetch_lock.lock().await;
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Exited;
-        *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit.code();
-        self.wall_time_ms.store(wall_time_ms, Ordering::Release);
-        self.notify();
-    }
-
-    pub(crate) async fn mark_capture_failed(&self, error: remote_exec_proto::error::Error) {
-        let _guard = self.fetch_lock.lock().await;
-        *self
-            .terminal_error
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(error);
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
-        self.close("lost").await;
-        self.notify();
-    }
-
-    pub(crate) async fn mark_lost(&self) {
-        let _guard = self.fetch_lock.lock().await;
-        if self.status() == ExecViewStatus::Exited {
-            return;
+    async fn record_gap(&self, gap: GapInfo) -> anyhow::Result<()> {
+        let _capture = self.capture_lock.lock().await;
+        if gap.to_offset <= self.received() {
+            return Ok(());
         }
-        // Close the retained archive before exposing the terminal fetch. Losing
-        // a process instance is final, rather than a transient sink outage.
-        self.close("lost").await;
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
-        self.notify();
+        let saved = match &self.transcript {
+            ViewTranscript::Local(store) => {
+                let reason = match gap.reason {
+                    GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
+                    GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
+                    GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
+                };
+                store
+                    .record_gap(
+                        &self.public_session_id,
+                        gap.from_offset,
+                        gap.to_offset,
+                        reason,
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            ViewTranscript::Remote(sink) => sink.record_gap(gap.clone()).await.map(|_| ()),
+        };
+        saved.map_err(|error| {
+            archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
+        })?;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.delta.advance_to(gap.to_offset);
+            cache.total = cache.total.max(gap.to_offset);
+            cache.earliest = cache.earliest.max(gap.to_offset);
+            cache.gap_generation = cache.gap_generation.wrapping_add(1);
+        }
+        self.sessions
+            .capture(&self.public_session_id, gap.to_offset);
+        Ok(())
     }
-
-    fn notify(&self) {
-        let _ = self.progress.send_replace(Progress {
-            received: self.received(),
-            finished: self.status() != ExecViewStatus::Running,
-            ready: self.seen_replay.load(Ordering::Acquire),
-        });
+    async fn commit_completion(&self, completion: BrokerCompletion) -> anyhow::Result<()> {
+        if let Some(existing) = self
+            .sessions
+            .snapshot(&self.public_session_id)
+            .and_then(|record| record.completion)
+        {
+            anyhow::ensure!(existing == completion, "conflicting broker completion");
+            return Ok(());
+        }
+        let record = self
+            .sessions
+            .snapshot(&self.public_session_id)
+            .context("exec mapping disappeared before completion")?;
+        let seal = TranscriptSeal {
+            completion: completion.clone(),
+            captured_through: record.captured_through,
+            close_cause: record.intent,
+        };
+        let sealed = match &self.transcript {
+            ViewTranscript::Local(store) => store
+                .seal(&self.public_session_id, &seal)
+                .await
+                .map_err(anyhow::Error::from),
+            ViewTranscript::Remote(sink) => sink.seal(seal).await,
+        };
+        sealed.map_err(|error| {
+            let terminal = match &completion {
+                BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
+                BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
+            };
+            archive_operation_error(
+                &self.transcript,
+                error,
+                terminal,
+                RpcErrorCode::FileWriteFailed,
+            )
+        })?;
+        self.sessions
+            .complete(&self.public_session_id, record.captured_through, completion)
+            .await
     }
-
+    pub(crate) async fn mark_lost(&self, reason: ExecLossReason) -> anyhow::Result<()> {
+        if self
+            .sessions
+            .snapshot(&self.public_session_id)
+            .is_some_and(|r| r.completion.is_some())
+        {
+            return Ok(());
+        }
+        self.commit_completion(BrokerCompletion::SourceLost(ExecSourceLost {
+            reason,
+            error: None,
+            known_terminal: None,
+        }))
+        .await
+    }
     pub(crate) async fn wait_until_finished(&self, timeout: Duration) -> bool {
-        let mut changes = self.progress.subscribe();
+        let mut changes = self.sessions.subscribe();
         if self.status() != ExecViewStatus::Running {
             return true;
         }
+        let waiting = async {
+            loop {
+                if self.status() != ExecViewStatus::Running {
+                    return true;
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, waiting)
+            .await
+            .unwrap_or(false)
+    }
+    pub(crate) async fn wait_for_change(&self, after: u64, timeout: Duration) -> bool {
+        let mut changes = self.sessions.subscribe();
         tokio::time::timeout(timeout, async {
             loop {
-                if changes.changed().await.is_err() || self.status() != ExecViewStatus::Running {
-                    return self.status() != ExecViewStatus::Running;
+                if self.received() > after || self.status() != ExecViewStatus::Running {
+                    return true;
+                }
+                if changes.changed().await.is_err() {
+                    return false;
                 }
             }
         })
         .await
         .unwrap_or(false)
     }
-
-    pub(crate) async fn wait_for_change(&self, after_received: u64, timeout: Duration) -> bool {
-        let mut changes = self.progress.subscribe();
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.received() > after_received || self.status() != ExecViewStatus::Running {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            match tokio::time::timeout(remaining, changes.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => return self.received() > after_received,
-            }
-        }
-    }
-
-    #[cfg(test)]
-    async fn fetch(&self, max_output_tokens: Option<u32>) -> ExecFetch {
-        let _guard = self.fetch_lock.lock().await;
-        let fetch = self.fetch_snapshot(max_output_tokens);
-        self.commit_fetch(fetch.to_offset, self.gap_generation.load(Ordering::Acquire));
-        fetch
-    }
-
-    /// A snapshot is only consumed when the complete tool result is handed out.
-    /// Holding this gate serializes consuming callers without blocking capture.
     pub(crate) async fn prepare_fetch(
         self: &Arc<Self>,
-        max_output_tokens: Option<u32>,
-        sessions: SessionStore,
-    ) -> ExecFetchHandoff {
+        max: Option<u32>,
+        _sessions: SessionStore,
+    ) -> anyhow::Result<ExecFetchHandoff> {
         let gate = self.fetch_gate.clone().lock_owned().await;
-        let _capture = self.fetch_lock.lock().await;
-        ExecFetchHandoff {
-            fetch: self.fetch_snapshot(max_output_tokens),
-            gap_generation: self.gap_generation.load(Ordering::Acquire),
-            view: self.clone(),
-            sessions,
-            _gate: gate,
-            creation: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn fetch_and_persist<F, Fut>(
-        &self,
-        max_output_tokens: Option<u32>,
-        persist: F,
-    ) -> anyhow::Result<ExecFetch>
-    where
-        F: FnOnce(u64) -> Fut,
-        Fut: Future<Output = anyhow::Result<()>>,
-    {
-        let _guard = self.fetch_lock.lock().await;
-        let fetch = self.fetch_snapshot(max_output_tokens);
-        persist(fetch.to_offset).await?;
-        self.commit_fetch(fetch.to_offset, self.gap_generation.load(Ordering::Acquire));
-        let acker = self.acker.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let Some(acker) = acker {
-            let _ = acker.acknowledge_fetch(fetch.to_offset).await;
-        }
-        Ok(fetch)
-    }
-
-    fn fetch_snapshot(&self, max_output_tokens: Option<u32>) -> ExecFetch {
-        let (rendered, to_offset, delta_bytes) = {
-            let delta = self.delta.lock().unwrap_or_else(|p| p.into_inner());
-            let to_offset = delta.end_offset();
-            let rendered = delta.render(&self.transcript_path, max_output_tokens);
-            let delta_bytes = to_offset.saturating_sub(delta.start_offset());
-            (rendered, to_offset, delta_bytes)
-        };
-        let status = self.status();
-        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-        ExecFetch {
+        let _capture = self.capture_lock.lock().await;
+        let record = self
+            .sessions
+            .snapshot(&self.public_session_id)
+            .ok_or_else(|| {
+                DomainError::new(
+                    RpcErrorCode::UnknownSession,
+                    "exec mapping ended before the fetch was prepared",
+                )
+            })?;
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let rendered = cache.delta.render(&self.transcript_path, max);
+        let (status, exit_code, error, wall) = projection(record.completion.as_ref());
+        let fetch = ExecFetch {
             text: rendered.text,
             from_offset: rendered.from_offset,
-            to_offset,
-            total_bytes: self.total.load(Ordering::Acquire).max(to_offset),
-            earliest_offset: self.earliest.load(Ordering::Acquire),
-            delta_token_count: delta_bytes.div_ceil(BYTES_PER_TOKEN),
+            to_offset: record.captured_through,
+            total_bytes: cache.total.max(record.captured_through),
+            earliest_offset: cache.earliest,
+            delta_token_count: record
+                .captured_through
+                .saturating_sub(record.delivery.through_offset())
+                .div_ceil(BYTES_PER_TOKEN),
             truncated: rendered.omitted > 0,
-            gap: self.gap_generation.load(Ordering::Acquire)
-                > self.reported_gap_generation.load(Ordering::Acquire),
+            gap: cache.gap_generation > cache.reported_gap,
             output_path: Some(self.transcript_path.clone()),
             status,
             exit_code,
-            wall_time_seconds: if status == ExecViewStatus::Running {
+            wall_time_seconds: if record.completion.is_none() {
                 self.started_at.elapsed().as_secs_f64()
             } else {
-                self.wall_time_ms.load(Ordering::Acquire) as f64 / 1000.0
+                wall as f64 / 1000.0
             },
-            running: status == ExecViewStatus::Running,
-            error: self
-                .terminal_error
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-        }
-    }
-
-    fn commit_fetch(&self, to_offset: u64, gap_generation: u64) {
-        self.delta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .discard_through(to_offset);
-        self.delivered.fetch_max(to_offset, Ordering::AcqRel);
-        self.reported_gap_generation
-            .fetch_max(gap_generation, Ordering::AcqRel);
+            running: record.completion.is_none(),
+            error,
+        };
+        Ok(ExecFetchHandoff {
+            fetch,
+            gap_generation: cache.gap_generation,
+            view: self.clone(),
+            _gate: gate,
+            creation: None,
+        })
     }
 }
-
-/// Unaccepted results release only the consuming-caller gate. Capture, gaps and
-/// delivered cursors are unchanged, including when a ready future is dropped.
 pub(crate) struct ExecFetchHandoff {
     fetch: ExecFetch,
     gap_generation: u64,
     view: Arc<ExecView>,
-    sessions: SessionStore,
     _gate: OwnedMutexGuard<()>,
     creation: Option<ExecCreationInterest>,
 }
-
 impl ExecFetchHandoff {
     pub(crate) fn fetch(&self) -> &ExecFetch {
         &self.fetch
     }
-
     pub(crate) fn with_creation(mut self, creation: ExecCreationInterest) -> Self {
         self.creation = Some(creation);
         self
     }
-
     pub(crate) fn accept(mut self) {
+        self.view.sessions.publish_delivered(
+            &self.view.public_session_id,
+            self.fetch.to_offset,
+            !self.fetch.running,
+        );
+        let mut cache = self.view.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.delta.discard_through(self.fetch.to_offset);
+        cache.reported_gap = cache.reported_gap.max(self.gap_generation);
         if let Some(creation) = self.creation.take() {
             creation.accept();
         }
-        self.view
-            .commit_fetch(self.fetch.to_offset, self.gap_generation);
-        self.sessions
-            .publish_delivered(&self.view.public_session_id, self.fetch.to_offset);
-        if !self.fetch.running {
-            self.view.terminal_published.store(true, Ordering::Release);
-            self.view.notify();
-        }
-        if let Some(acker) = self
-            .view
-            .acker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            acker.notify_fetch(self.fetch.to_offset);
-        }
     }
 }
-
 pub(crate) struct ExecCreationInterest {
     cancel: CancellationToken,
     accepted: bool,
 }
-
 impl ExecCreationInterest {
     pub(crate) fn new() -> Self {
         Self {
@@ -575,16 +454,13 @@ impl ExecCreationInterest {
             accepted: false,
         }
     }
-
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
     }
-
     fn accept(mut self) {
         self.accepted = true;
     }
 }
-
 impl Drop for ExecCreationInterest {
     fn drop(&mut self) {
         if !self.accepted {
@@ -592,7 +468,7 @@ impl Drop for ExecCreationInterest {
         }
     }
 }
-
+use anyhow::Context;
 struct Rendered {
     text: String,
     from_offset: u64,
@@ -626,6 +502,7 @@ impl DeltaBuffer {
         }
     }
 
+    #[cfg(test)]
     fn start_offset(&self) -> u64 {
         self.start_offset
     }
@@ -766,58 +643,42 @@ where
 
     let head_limit = max_head_bytes() as u64;
     let tail_limit = max_tail_bytes() as u64;
-    let mut cursor = start;
-    let mut head = Vec::new();
-    let mut found_gap = gap;
-    let budget = if received_offset - start <= head_limit + tail_limit {
-        head_limit + tail_limit
-    } else {
-        head_limit
-    };
-    while cursor < received_offset && (head.len() as u64) < budget {
-        let (actual, bytes) = read(
-            cursor,
-            (budget - head.len() as u64).min(received_offset - cursor),
-        )
+    let (actual, mut head) = read(start, (received_offset - start).min(head_limit))
         .await
         .map_err(Into::into)?;
-        if actual < cursor {
-            anyhow::bail!("transcript read returned bytes before its requested logical cursor");
-        }
-        found_gap |= actual > cursor;
-        if head.is_empty() {
-            start = actual;
-        }
-        let next = actual.saturating_add(bytes.len() as u64);
-        if next <= cursor {
-            break;
-        }
-        cursor = next;
-        head.extend(bytes);
-    }
-    if cursor >= received_offset {
-        return Ok((start, head, Vec::new(), found_gap));
-    }
-    let tail_start = received_offset.saturating_sub(tail_limit).max(cursor);
-    let mut cursor = tail_start;
+    let mut found_gap = gap || actual > start;
+    start = actual;
+    let mut cursor = actual + head.len() as u64;
     let mut tail = Vec::new();
+    // Keep only contiguous head/tail ranges. Concatenating across a logical
+    // hole would mislabel file bytes and make the cache claim gap bytes exist.
+    let tail_start = received_offset.saturating_sub(tail_limit).max(cursor);
+    cursor = tail_start;
     while cursor < received_offset && (tail.len() as u64) < tail_limit {
         let (actual, bytes) = read(
             cursor,
-            (tail_limit - tail.len() as u64).min(received_offset - cursor),
+            (received_offset - cursor).min(tail_limit - tail.len() as u64),
         )
         .await
         .map_err(Into::into)?;
-        if actual < cursor {
-            anyhow::bail!("transcript read returned bytes before the requested tail");
+        anyhow::ensure!(actual >= cursor, "transcript read moved backwards");
+        if actual > cursor {
+            found_gap = true;
+            tail.clear();
         }
-        found_gap |= actual > cursor;
-        let next = actual.saturating_add(bytes.len() as u64);
+        let next = actual + bytes.len() as u64;
         if next <= cursor {
             break;
         }
+        if tail.is_empty()
+            && actual == start + head.len() as u64
+            && head.len() + bytes.len() <= max_head_bytes()
+        {
+            head.extend(bytes);
+        } else {
+            tail.extend(bytes);
+        }
         cursor = next;
-        tail.extend(bytes);
     }
     Ok((start, head, tail, found_gap))
 }
@@ -841,14 +702,14 @@ struct Inner {
 }
 
 struct ExecRuntimeEntry {
-    ready: watch::Receiver<Option<Arc<ExecView>>>,
+    ready: watch::Receiver<Option<Result<Arc<ExecView>, DomainError>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         for (_, entry) in self.views.get_mut().drain() {
-            if let Some(view) = entry.ready.borrow().as_ref() {
+            if let Some(Ok(view)) = entry.ready.borrow().as_ref() {
                 view.cancel();
             }
             entry.task.abort();
@@ -864,6 +725,50 @@ pub(crate) struct ExecRuntimeStart {
     pub(crate) stream: Option<ExecStream>,
     pub(crate) startup_cancel: Option<CancellationToken>,
     pub(crate) sessions: SessionStore,
+}
+
+// The failed initialization work owns its cleanup context. This is not a
+// second result record, and ExecView does not retain a permanent failure flag.
+pub(crate) struct ExecInitializationFailure {
+    error: DomainError,
+    cleanup: Option<FailedArchiveRecovery>,
+}
+
+struct FailedArchiveRecovery {
+    record: SessionRecord,
+    sessions: SessionStore,
+    backend: Option<TargetBackend>,
+    failure: ArchiveFailure,
+}
+
+impl ExecInitializationFailure {
+    pub(crate) fn archive(
+        error: anyhow::Error,
+        record: SessionRecord,
+        sessions: SessionStore,
+        backend: Option<TargetBackend>,
+    ) -> Self {
+        match error.downcast::<ArchiveFailure>() {
+            Ok(failure) => Self {
+                error: failure.error.clone(),
+                cleanup: Some(FailedArchiveRecovery {
+                    record,
+                    sessions,
+                    backend,
+                    failure,
+                }),
+            },
+            Err(error) => Self {
+                error: error
+                    .downcast_ref::<DomainError>()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        DomainError::new(RpcErrorCode::DaemonUnavailable, error.to_string())
+                    }),
+                cleanup: None,
+            },
+        }
+    }
 }
 
 impl ExecTranscripts {
@@ -883,83 +788,98 @@ impl ExecTranscripts {
 
     pub(crate) async fn open_view(
         &self,
-        public_session_id: &str,
-        target: &str,
-        session_command: &str,
+        record: &SessionRecord,
+        sessions: SessionStore,
         transcript: ViewTranscript,
-        initial_delivered: Option<u64>,
     ) -> anyhow::Result<Arc<ExecView>> {
-        let start = match &transcript {
+        let opened = match &transcript {
             ViewTranscript::Local(store) => {
-                let opened = store.open_session(public_session_id, "running").await?;
-                let (delta_start, delta_head, delta_tail, gap) = recover_preview(
-                    opened.earliest_offset,
-                    opened.received_offset,
-                    initial_delivered,
-                    |offset, max_bytes| async move {
-                        store
-                            .read_chunk(public_session_id, offset, max_bytes as usize)
-                            .await
-                            .map(|chunk| (chunk.from_offset, chunk.bytes))
-                    },
-                )
-                .await?;
-                TranscriptStart {
+                let opened = store
+                    .open_session(&record.session_id)
+                    .await
+                    .map_err(|error| {
+                        archive_operation_error(
+                            &transcript,
+                            error.into(),
+                            None,
+                            RpcErrorCode::FileReadFailed,
+                        )
+                    })?;
+                ArchiveOpen {
                     path: opened.path.display().to_string(),
                     received: opened.received_offset,
                     total: opened.total_bytes,
                     earliest: opened.earliest_offset,
-                    delta_start,
-                    delta_head,
-                    delta_tail,
-                    gap,
+                    seal: opened.seal,
                 }
             }
             ViewTranscript::Remote(sink) => {
-                let location = sink.open().await?;
-                let (delta_start, delta_head, delta_tail, gap) = recover_preview(
-                    location.earliest_offset,
-                    location.received_offset,
-                    initial_delivered,
-                    |offset, max_bytes| async move {
-                        sink.read(offset, max_bytes)
-                            .await
-                            .map(|(actual_offset, _, bytes)| (actual_offset, bytes))
-                    },
-                )
-                .await?;
-                TranscriptStart {
-                    path: location.path,
-                    received: location.received_offset,
-                    total: location.total_bytes,
-                    earliest: location.earliest_offset,
-                    delta_start,
-                    delta_head,
-                    delta_tail,
-                    gap,
+                let opened = sink.open().await.map_err(|error| {
+                    archive_operation_error(&transcript, error, None, RpcErrorCode::FileReadFailed)
+                })?;
+                ArchiveOpen {
+                    path: opened.path,
+                    received: opened.received_offset,
+                    total: opened.total_bytes,
+                    earliest: opened.earliest_offset,
+                    seal: opened.seal,
                 }
             }
         };
-        let view = Arc::new(ExecView::new(
-            public_session_id.to_string(),
-            target.to_string(),
-            session_command.to_string(),
+        let delivered = record.delivery.through_offset();
+        let (start, head, tail, gap) = recover_preview(
+            opened.earliest,
+            opened.received,
+            Some(delivered),
+            |offset, max_bytes| {
+                let transcript = transcript.clone();
+                let id = record.session_id.clone();
+                async move {
+                    match transcript {
+                        ViewTranscript::Local(store) => {
+                            let chunk = store.read_chunk(&id, offset, max_bytes as usize).await?;
+                            anyhow::Ok((chunk.from_offset, chunk.bytes))
+                        }
+                        ViewTranscript::Remote(sink) => {
+                            let (from, _, bytes) = sink.read(offset, max_bytes).await?;
+                            Ok((from, bytes))
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|error| {
+            let terminal = opened
+                .seal
+                .as_ref()
+                .and_then(|seal| match &seal.completion {
+                    BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
+                    BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
+                });
+            archive_operation_error(&transcript, error, terminal, RpcErrorCode::FileReadFailed)
+        })?;
+        let view = Arc::new(ExecView {
+            public_session_id: record.session_id.clone(),
+            target: record.target.clone(),
+            session_command: record.session_command.clone(),
+            sessions,
             transcript,
-            start,
-            initial_delivered,
-        ));
+            transcript_path: opened.path,
+            started_at: Instant::now(),
+            cache: StdMutex::new(PreviewCache {
+                delta: DeltaBuffer::recovered(start, opened.received, head, tail),
+                total: opened.total,
+                earliest: opened.earliest,
+                gap_generation: u64::from(gap),
+                reported_gap: 0,
+            }),
+            capture_lock: Mutex::new(()),
+            fetch_gate: Arc::new(Mutex::new(())),
+            cancel: CancellationToken::new(),
+            archive_seal: opened.seal,
+        });
         Ok(view)
-    }
-
-    pub(crate) async fn view(&self, public_session_id: &str) -> Option<Arc<ExecView>> {
-        let ready = self
-            .inner
-            .views
-            .lock()
-            .await
-            .get(public_session_id)
-            .map(|entry| entry.ready.clone())?;
-        wait_for_runtime(ready).await
     }
 
     pub(crate) async fn wait_closed(&self, public_session_id: &str, timeout: Duration) -> bool {
@@ -984,9 +904,12 @@ impl ExecTranscripts {
         &self,
         public_session_id: &str,
         initialize: F,
-    ) -> Option<Arc<ExecView>>
+    ) -> Result<Option<Arc<ExecView>>, DomainError>
     where
-        F: std::future::Future<Output = Option<ExecRuntimeStart>> + Send + 'static,
+        F: std::future::Future<
+                Output = Result<Option<ExecRuntimeStart>, ExecInitializationFailure>,
+            > + Send
+            + 'static,
     {
         let mut entries = self.inner.views.lock().await;
         let ready = if let Some(entry) = entries.get(public_session_id) {
@@ -1000,8 +923,8 @@ impl ExecTranscripts {
                 let initialized = std::panic::AssertUnwindSafe(initialize)
                     .catch_unwind()
                     .await;
-                if let Ok(Some(mut runtime)) = initialized {
-                    publish.send_replace(Some(runtime.view.clone()));
+                if let Ok(Ok(Some(mut runtime))) = initialized {
+                    publish.send_replace(Some(Ok(runtime.view.clone())));
                     loop {
                         let recovery = ExecRuntimeStart {
                             view: runtime.view.clone(),
@@ -1012,7 +935,7 @@ impl ExecTranscripts {
                             startup_cancel: runtime.startup_cancel.clone(),
                             sessions: runtime.sessions.clone(),
                         };
-                        if std::panic::AssertUnwindSafe(run_owned_runtime(runtime))
+                        if std::panic::AssertUnwindSafe(run_runtime(runtime))
                             .catch_unwind()
                             .await
                             .is_ok()
@@ -1025,6 +948,11 @@ impl ExecTranscripts {
                         );
                         tokio::time::sleep(RELAY_MIN_BACKOFF).await;
                         runtime = recovery;
+                    }
+                } else if let Ok(Err(failed)) = initialized {
+                    publish.send_replace(Some(Err(failed.error)));
+                    if let Some(cleanup) = failed.cleanup {
+                        finish_failed_archive_recovery(cleanup).await;
                     }
                 } else if initialized.is_err() {
                     tracing::error!(
@@ -1054,180 +982,284 @@ impl ExecTranscripts {
         drop(entries);
         wait_for_runtime(ready).await
     }
-
-    #[cfg(test)]
-    pub(crate) async fn remove(&self, public_session_id: &str) {
-        if let Some(entry) = self.inner.views.lock().await.remove(public_session_id) {
-            if let Some(view) = entry.ready.borrow().as_ref() {
-                view.cancel();
-            }
-            entry.task.abort();
-        }
-    }
 }
 
 async fn wait_for_runtime(
-    mut ready: watch::Receiver<Option<Arc<ExecView>>>,
-) -> Option<Arc<ExecView>> {
+    mut ready: watch::Receiver<Option<Result<Arc<ExecView>, DomainError>>>,
+) -> Result<Option<Arc<ExecView>>, DomainError> {
     loop {
         if let Some(view) = ready.borrow().clone() {
-            return Some(view);
+            return view.map(Some);
         }
         if ready.changed().await.is_err() {
-            return None;
+            return Ok(None);
         }
     }
 }
 
-async fn run_owned_runtime(runtime: ExecRuntimeStart) {
+async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &ArchiveFailure) {
+    tracing::error!(session_id=id,error=%failure.error,"exec archive failed; retaining captured prefix and abandoning source capture");
+    loop {
+        let Some(record) = sessions.snapshot(id) else {
+            return;
+        };
+        if record.completion.is_some() {
+            return;
+        }
+        let completion = BrokerCompletion::SourceLost(ExecSourceLost {
+            reason: ExecLossReason::ArchiveUnavailable,
+            error: Some(remote_exec_mux::domain_to_wire(&failure.error)),
+            known_terminal: failure.known_terminal.clone(),
+        });
+        // The failed archive cannot certify a seal. Persist that failure in the
+        // one broker record instead of retrying the same impossible seal.
+        match sessions
+            .complete(id, record.captured_through, completion)
+            .await
+        {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(%error,"preserving unavailable exec archive result");
+                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+            }
+        }
+    }
+}
+
+async fn commit_owned_completion(
+    view: &ExecView,
+    completion: BrokerCompletion,
+) -> anyhow::Result<()> {
+    match view.commit_completion(completion).await {
+        Err(error) if error.is::<ArchiveFailure>() => {
+            preserve_archive_failure(
+                &view.sessions,
+                &view.public_session_id,
+                error.downcast_ref::<ArchiveFailure>().unwrap(),
+            )
+            .await;
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn release_mode(record: &SessionRecord) -> ExecReleaseMode {
+    match &record.completion {
+        Some(BrokerCompletion::Captured(SourceTerminal {
+            final_offset,
+            outcome: SourceOutcome::Exited(_),
+            ..
+        })) if *final_offset == record.captured_through => {
+            ExecReleaseMode::Committed(*final_offset)
+        }
+        _ => ExecReleaseMode::Abandon(record.intent.unwrap_or(ExecCloseCause::Abandoned)),
+    }
+}
+
+async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
+    let FailedArchiveRecovery {
+        record,
+        sessions,
+        backend,
+        failure,
+    } = failed;
+    preserve_archive_failure(&sessions, &record.session_id, &failure).await;
+    let Some(current) = sessions.snapshot(&record.session_id) else {
+        return;
+    };
+    if let Some(backend) = backend {
+        if !release_source(
+            &backend,
+            &(record.daemon_id, record.daemon_instance_id),
+            &record.daemon_session_id,
+            release_mode(&current),
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            return;
+        }
+    } else {
+        tracing::warn!(session_id=%record.session_id,"failed exec archive has no configured source endpoint; relinquishing broker recovery without a release receipt; daemon owner TTL remains responsible for source cleanup");
+    }
+    if sessions
+        .snapshot(&record.session_id)
+        .is_some_and(|current| current.intent.is_some() || current.delivery.terminal_delivered())
+    {
+        while let Err(error) = sessions.remove(&record.session_id).await {
+            tracing::warn!(%error,"removing abandoned unavailable exec archive mapping");
+            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+        }
+    }
+}
+
+async fn run_runtime(runtime: ExecRuntimeStart) {
     let ExecRuntimeStart {
         view,
         backend,
         daemon_identity,
         daemon_session_id,
-        stream,
+        mut stream,
         startup_cancel,
         sessions,
     } = runtime;
-    let run = run_runtime(
-        backend.clone(),
-        view.clone(),
-        daemon_identity.clone(),
-        daemon_session_id.clone(),
-        stream,
-        sessions.clone(),
-    );
-    if let Some(cancel) = startup_cancel {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                *view.forced_terminal_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(TerminalReason::Abandoned);
-                if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
-                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist abandoned exec cleanup intent");
-                }
-                if let Some(backend) = backend {
-                    retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
-                }
-                loop {
-                    match sessions.remove(&view.public_session_id).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove abandoned exec mapping; retrying");
-                            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                        }
+    if let Some(seal) = &view.archive_seal {
+        sessions.capture(&view.public_session_id, seal.captured_through);
+        if sessions
+            .snapshot(&view.public_session_id)
+            .is_some_and(|record| record.completion.is_none())
+        {
+            loop {
+                match sessions
+                    .complete(
+                        &view.public_session_id,
+                        seal.captured_through,
+                        seal.completion.clone(),
+                    )
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) => {
+                        tracing::warn!(%error,"resuming sealed exec record commit");
+                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
                     }
                 }
-                view.close("abandoned").await;
             }
-            _ = run => {}
         }
     } else {
-        run.await;
-    }
-}
-
-async fn run_runtime(
-    backend: Option<TargetBackend>,
-    view: Arc<ExecView>,
-    daemon_identity: (String, String),
-    daemon_session_id: String,
-    stream: Option<ExecStream>,
-    sessions: SessionStore,
-) {
-    if let Some(backend) = backend {
-        if view
-            .terminal_error
+        let through = view
+            .cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+            .delta
+            .end_offset();
+        sessions.capture(&view.public_session_id, through);
+    }
+    if backend.is_none() {
+        tracing::warn!(
+            session_id = %view.public_session_id,
+            daemon_id = %daemon_identity.0,
+            "exec endpoint removed; abandoning broker recovery without a source release receipt; daemon owner TTL remains responsible for source cleanup"
+        );
+        if sessions
+            .snapshot(&view.public_session_id)
+            .is_some_and(|record| record.completion.is_none())
         {
-            retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
-            view.mark_retired();
-        } else {
-            let relay = relay_loop(
-                backend.clone(),
-                view.clone(),
-                daemon_identity.clone(),
-                daemon_session_id.clone(),
-                stream,
-                sessions.clone(),
-            );
-            tokio::pin!(relay);
-            let close = async {
-                view.close_requested.cancelled().await;
-                loop {
-                    if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
-                        tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec retirement; retrying");
-                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                        continue;
-                    }
-                    let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
-                        daemon_session_id: daemon_session_id.to_string(),
-                    };
-                    let terminated = match bound_exec_link(&backend, &daemon_identity) {
-                        Ok(link) => {
-                            link.exec_terminate(&request, exec_request_timeout(&backend))
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match terminated {
-                        Ok(_) => break,
-                        Err(error) if is_unknown_session(&error) => break,
-                        Err(error) => {
-                            tracing::debug!(%error, session_id = %view.public_session_id, "exec retirement terminate failed; retrying");
-                            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                        }
-                    }
+            let completion = BrokerCompletion::SourceLost(ExecSourceLost {
+                reason: ExecLossReason::EndpointRemoved,
+                error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
+                    RpcErrorCode::DaemonUnavailable,
+                    "exec endpoint was removed from broker configuration; broker recovery was abandoned without confirming source release; daemon owner TTL remains responsible for source cleanup",
+                ))),
+                known_terminal: None,
+            });
+            while let Err(error) = commit_owned_completion(&view, completion.clone()).await {
+                tracing::warn!(%error,"preserving abandoned endpoint result");
+                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+            }
+        }
+    }
+    if let Some(backend) = &backend {
+        let capture = relay_loop(
+            backend.clone(),
+            view.clone(),
+            daemon_identity.clone(),
+            daemon_session_id.clone(),
+            stream.take(),
+        );
+        tokio::pin!(capture);
+        let stop = async {
+            let mut changes = sessions.subscribe();
+            let cause = loop {
+                if let Some(cause) = sessions
+                    .snapshot(&view.public_session_id)
+                    .and_then(|record| record.intent)
+                {
+                    break cause;
+                }
+                if changes.changed().await.is_err() {
+                    return;
                 }
             };
-            let lost = async {
-                let mut changes = view.progress.subscribe();
-                while view.status() != ExecViewStatus::Lost
-                    || view
-                        .terminal_error
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .is_some()
-                {
-                    if changes.changed().await.is_err() {
+            loop {
+                let result = bound_exec_link(backend, &daemon_identity);
+                if let Ok(link) = result {
+                    if link
+                        .exec_stop(
+                            &ExecStop {
+                                daemon_session_id: daemon_session_id.clone(),
+                                cause,
+                            },
+                            exec_request_timeout(backend),
+                        )
+                        .await
+                        .is_ok()
+                    {
                         return;
                     }
                 }
-            };
-            tokio::select! {
-                _ = &mut relay => {},
-                _ = close => relay.await,
-                _ = lost => {
-                    view.mark_retired();
-                },
-            }
-        }
-    } else {
-        view.mark_retired();
-    }
-    if !view.retired.load(Ordering::Acquire) {
-        return;
-    }
-    let mut changes = view.progress.subscribe();
-    loop {
-        if view.terminal_published.load(Ordering::Acquire) || view.is_closing() {
-            if let Err(error) = sessions.remove(&view.public_session_id).await {
-                tracing::warn!(%error, session_id = %view.public_session_id, "failed to remove retired exec mapping; retrying");
                 tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                continue;
             }
+        };
+        let abandoned = async {
+            if let Some(cancel) = startup_cancel {
+                cancel.cancelled().await;
+                let _ = sessions
+                    .set_intent(&view.public_session_id, ExecCloseCause::Abandoned)
+                    .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        if sessions
+            .snapshot(&view.public_session_id)
+            .is_some_and(|record| record.completion.is_none())
+        {
+            tokio::select! {_=&mut capture=>{},_ = stop=>capture.await,_=abandoned=>{
+             let completion=BrokerCompletion::SourceLost(ExecSourceLost{reason:ExecLossReason::SourceGone,error:Some(remote_exec_mux::domain_to_wire(&DomainError::new(RpcErrorCode::UnknownSession,"exec creation was abandoned before its first result"))),known_terminal:None});
+             while let Err(error)=commit_owned_completion(&view,completion.clone()).await{tracing::warn!(%error,"preserving abandoned exec result");tokio::time::sleep(RELAY_MIN_BACKOFF).await;}
+            },_ = view.cancel.cancelled()=>return}
+        }
+        let Some(record) = sessions.snapshot(&view.public_session_id) else {
+            return;
+        };
+        let mode = release_mode(&record);
+        if !release_source(
+            backend,
+            &daemon_identity,
+            &daemon_session_id,
+            mode,
+            &view.cancel,
+        )
+        .await
+        {
             return;
         }
-        tokio::select! {
-            _ = view.cancel.cancelled() => return,
-            changed = changes.changed() => if changed.is_err() { return },
+    }
+    // A configured endpoint gets here only after an actual release receipt or
+    // verified instance loss. Removing its configuration explicitly relinquishes
+    // broker recovery instead; it does not prove that daemon resources are gone.
+    // In either case, preserve the archived result until caller delivery.
+    let mut changes = sessions.subscribe();
+    loop {
+        let Some(record) = sessions.snapshot(&view.public_session_id) else {
+            return;
+        };
+        if record.delivery.terminal_delivered() || record.intent.is_some() {
+            match sessions.remove(&view.public_session_id).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error,"removing delivered exec mapping");
+                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                    continue;
+                }
+            }
         }
+        tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
     }
 }
 
-/// Select one verified transport and keep that exact connection for the RPC.
-/// A replacement instance cannot inherit an old daemon-local session ID.
 pub(crate) fn bound_exec_link(
     backend: &TargetBackend,
     identity: &(String, String),
@@ -1240,9 +1272,14 @@ pub(crate) fn bound_exec_link(
             "execution endpoint identity is unavailable"
         ))
     })?;
-    if info.daemon_id != identity.0 || info.daemon_instance_id != identity.1 {
+    if info.daemon_id != identity.0 {
+        return Err(DaemonClientError::Transport(anyhow::anyhow!(
+            "execution endpoint selects another daemon principal"
+        )));
+    }
+    if info.daemon_instance_id != identity.1 {
         return Err(DaemonClientError::Rpc {
-            error: remote_exec_proto::error::Error::new(
+            error: DomainError::new(
                 RpcErrorCode::UnknownSession,
                 "execution daemon instance changed",
             ),
@@ -1250,610 +1287,628 @@ pub(crate) fn bound_exec_link(
     }
     Ok(link)
 }
-
-async fn bound_exec_attach(
-    backend: &TargetBackend,
-    identity: &(String, String),
-    attach: &ExecAttach,
-) -> Result<Option<ExecStream>, DaemonClientError> {
-    let link = bound_exec_link(backend, identity)?;
-    if !link.supports_exec_stream() {
-        return Ok(None);
-    }
-    tokio::time::timeout(exec_request_timeout(backend), link.attach_exec(attach))
-        .await
-        .map_err(|_| {
-            DaemonClientError::RequestTimeout(anyhow::anyhow!(
-                "exec attach initialization timed out"
-            ))
-        })?
-        .map(Some)
-}
-
 pub(crate) fn exec_request_timeout(backend: &TargetBackend) -> Duration {
     backend.remote_client().map_or_else(
         || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
         crate::daemon_client::DaemonClient::request_timeout,
     )
 }
-
-/// Abandoning an unpublished creation explicitly discards its output. Cleanup
-/// must work even when the transcript that caused setup to fail is unavailable.
-pub(crate) async fn retire_abandoned_session(
+async fn bound_exec_attach(
     backend: &TargetBackend,
     identity: &(String, String),
-    daemon_session_id: &str,
-) {
+    resume: &ExecResume,
+) -> Result<ExecStream, DaemonClientError> {
+    let link = bound_exec_link(backend, identity)?;
+    tokio::time::timeout(exec_request_timeout(backend), link.attach_exec(resume))
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("exec open initialization timed out"))
+        })?
+}
+async fn release_source(
+    backend: &TargetBackend,
+    identity: &(String, String),
+    id: &str,
+    mode: ExecReleaseMode,
+    cancel: &CancellationToken,
+) -> bool {
     let mut backoff = RELAY_MIN_BACKOFF;
     loop {
-        let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
-            daemon_session_id: daemon_session_id.to_string(),
-        };
-        let terminated = match bound_exec_link(backend, identity) {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let result = match bound_exec_link(backend, identity) {
             Ok(link) => {
-                link.exec_terminate(&request, exec_request_timeout(backend))
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        match terminated {
-            Err(error) if is_unknown_session(&error) => return,
-            Ok(_) => {
-                let attach = ExecAttach {
-                    daemon_session_id: daemon_session_id.to_string(),
-                    from_offset: 0,
-                };
-                let attached = bound_exec_attach(backend, identity, &attach).await;
-                match attached {
-                    Err(error) if is_unknown_session(&error) => return,
-                    Ok(Some(mut stream)) => {
-                        let mut offset = 0;
-                        while let Some(event) = stream.recv().await {
-                            match event {
-                                SessionEvent::Error(_) => break,
-                                SessionEvent::ReplayInfo(_) => {}
-                                SessionEvent::Output { text, .. } => offset += text.len() as u64,
-                                SessionEvent::Gap { to_offset, .. } => {
-                                    offset = offset.max(to_offset)
-                                }
-                                SessionEvent::Exit { .. } => {
-                                    if stream.acknowledge_terminal(offset).await {
-                                        return;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => return,
-                    Err(error) => {
-                        tracing::debug!(%error, daemon_session_id, "abandoned exec attach failed; retrying")
-                    }
-                }
+                link.exec_release(
+                    &ExecRelease {
+                        daemon_session_id: id.to_owned(),
+                        mode: mode.clone(),
+                    },
+                    exec_request_timeout(backend),
+                )
+                .await
             }
             Err(error) => {
-                tracing::debug!(%error, daemon_session_id, "abandoned exec terminate failed; retrying")
+                // Only a verified new instance of the same principal proves old resources
+                // gone. An RPC/auth UnknownSession never substitutes for ExecReleased.
+                if backend
+                    .daemon_link()
+                    .and_then(|link| link.cached_info())
+                    .is_some_and(|info| {
+                        info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
+                    })
+                {
+                    return true;
+                }
+                Err(error)
             }
+        };
+        if result.is_ok() {
+            return true;
         }
-        tokio::time::sleep(backoff).await;
+        tracing::debug!(daemon_session_id=id,error=%result.unwrap_err(),"exec release remains owned; retrying");
+        tokio::select! {_=cancel.cancelled()=>return false,_=tokio::time::sleep(backoff)=>{}}
         backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
     }
 }
-
 async fn relay_loop(
     backend: TargetBackend,
     view: Arc<ExecView>,
-    daemon_identity: (String, String),
-    daemon_session_id: String,
+    identity: (String, String),
+    id: String,
     mut stream: Option<ExecStream>,
-    sessions: SessionStore,
 ) {
+    let mut backoff = RELAY_MIN_BACKOFF;
     loop {
-        if let Some(attached) = stream.take() {
-            view.set_acker(attached.acker());
-            match relay_stream(&view, attached, &sessions).await {
-                StreamEnd::Exit => return,
-                StreamEnd::CaptureFailed => {
-                    retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
-                    view.mark_retired();
-                    return;
-                }
-                StreamEnd::Closed => {
-                    tracing::debug!(
-                        session_id = %view.public_session_id,
-                        "exec relay stream closed; reattaching"
-                    );
-                }
-            }
-        }
-        if view.cancel.is_cancelled() && view.status() != ExecViewStatus::Exited {
+        if view
+            .sessions
+            .snapshot(&view.public_session_id)
+            .is_some_and(|record| record.completion.is_some())
+        {
             return;
         }
-        let mut backoff = RELAY_MIN_BACKOFF;
-        loop {
-            let attach = ExecAttach {
-                daemon_session_id: daemon_session_id.clone(),
-                from_offset: view.received(),
-            };
-            let attached = bound_exec_attach(&backend, &daemon_identity, &attach).await;
-            match attached {
-                Ok(Some(next)) => {
-                    tracing::debug!(
-                        session_id = %view.public_session_id,
-                        from_offset = attach.from_offset,
-                        "exec relay reattached"
-                    );
-                    stream = Some(next);
-                    break;
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        session_id = %view.public_session_id,
-                        "exec relay attach unsupported"
-                    );
-                    view.mark_lost().await;
-                    let _ = sessions.mark_finished(&view.public_session_id).await;
-                    view.mark_retired();
-                    view.close("lost").await;
-                    return;
-                }
-                Err(error) if is_unknown_session(&error) => {
-                    tracing::debug!(
-                        %error,
-                        session_id = %view.public_session_id,
-                        "exec relay session is gone"
-                    );
-                    // An interrupted terminal handshake may have retired the
-                    // daemon slot before its confirmation reached the broker.
-                    if view.status() != ExecViewStatus::Exited {
-                        view.mark_lost().await;
-                        view.close("lost").await;
-                        let _ = sessions.mark_finished(&view.public_session_id).await;
-                    }
-                    view.mark_retired();
-                    return;
-                }
+        if let Some(attached) = stream.take() {
+            match relay_stream(&view, attached).await {
+                Ok(()) => return,
                 Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        target = %view.target,
-                        session_id = %view.public_session_id,
-                        "exec relay reattach failed"
-                    );
-                    if view.status() == ExecViewStatus::Exited {
-                        // Fetching terminal output may remove its public
-                        // mapping before the daemon receives terminal ACK.
-                        tokio::time::sleep(backoff).await;
-                    } else {
-                        tokio::select! {
-                            _ = view.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
+                    if let Some(failed) = error.downcast_ref::<ArchiveFailure>() {
+                        preserve_archive_failure(&view.sessions, &view.public_session_id, failed)
+                            .await;
+                        return;
                     }
-                    backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
+                    tracing::debug!(%error,"exec output stream interrupted; resuming");
                 }
             }
         }
-    }
-}
-
-fn is_unknown_session(error: &DaemonClientError) -> bool {
-    error.is_rpc_error_code(RpcErrorCode::UnknownSession)
-}
-
-enum StreamEnd {
-    Exit,
-    CaptureFailed,
-    Closed,
-}
-
-async fn relay_stream(
-    view: &ExecView,
-    mut stream: ExecStream,
-    sessions: &SessionStore,
-) -> StreamEnd {
-    loop {
-        match stream.recv().await {
-            Some(SessionEvent::Error(error)) => {
-                if let Err(persist) = sessions
-                    .mark_capture_failed(&view.public_session_id, error.clone())
-                    .await
-                {
-                    tracing::error!(%persist, session_id = %view.public_session_id, "failed to preserve exec capture failure");
-                    return StreamEnd::Closed;
-                }
-                view.mark_capture_failed(error).await;
-                return StreamEnd::CaptureFailed;
+        let opened = bound_exec_attach(
+            &backend,
+            &identity,
+            &ExecResume {
+                daemon_session_id: id.clone(),
+                from_offset: view.received(),
+            },
+        )
+        .await;
+        match opened {
+            Ok(next) => {
+                stream = Some(next);
+                backoff = RELAY_MIN_BACKOFF;
             }
-            Some(SessionEvent::ReplayInfo(snapshot)) => view.observe_replay(&snapshot).await,
-            Some(SessionEvent::Output { text, .. }) => {
-                if let Err(error) = view.append(&text).await {
-                    tracing::error!(
-                        %error,
-                        session_id = %view.public_session_id,
-                        "failed to append exec transcript output"
-                    );
-                    return StreamEnd::Closed;
-                }
-                stream.acknowledge(view.received()).await;
-            }
-            Some(SessionEvent::Gap {
-                from_offset,
-                to_offset,
-            }) => {
-                if let Err(error) = view.record_gap(from_offset, to_offset).await {
-                    tracing::error!(%error, session_id = %view.public_session_id, "failed to preserve exec transcript gap");
-                    return StreamEnd::Closed;
-                }
-                stream.acknowledge(view.received()).await;
-            }
-            Some(SessionEvent::Exit { exit, wall_time_ms }) => {
-                let terminal = ExecExit {
-                    code: exit.code().unwrap_or(0),
-                    signal: match exit {
-                        SessionExit::Signaled(signal) => Some(signal),
-                        SessionExit::Exited(_) | SessionExit::Unknown => None,
-                    },
-                    wall_time_ms,
+            Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
+                let reason = if backend
+                    .daemon_link()
+                    .and_then(|link| link.cached_info())
+                    .is_some_and(|info| {
+                        info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
+                    }) {
+                    ExecLossReason::DaemonRestarted
+                } else {
+                    ExecLossReason::SourceGone
                 };
-                if let Err(error) = sessions
-                    .mark_exited(&view.public_session_id, terminal)
-                    .await
-                {
-                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec completion");
-                    return StreamEnd::Closed;
+                if let Err(error) = view.mark_lost(reason).await {
+                    if let Some(failed) = error.downcast_ref::<ArchiveFailure>() {
+                        preserve_archive_failure(&view.sessions, &view.public_session_id, failed)
+                            .await;
+                        return;
+                    }
+                    tracing::warn!(%error,"preserving lost exec outcome");
+                } else {
+                    return;
                 }
-                // Publishing completion can wake a caller that removes the
-                // mapping, so save its terminal event before making it visible.
-                view.finish(exit, wall_time_ms).await;
-                view.close("exited").await;
-                if stream.acknowledge_terminal(view.received()).await {
-                    view.mark_retired();
-                    return StreamEnd::Exit;
-                }
-                return StreamEnd::Closed;
             }
-            None => return StreamEnd::Closed,
+            Err(error) => {
+                tracing::debug!(%error,"exec open remains recoverable");
+                tokio::select! {_=view.cancel.cancelled()=>return,_=tokio::time::sleep(backoff)=>{}}
+                backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
+            }
         }
     }
+}
+async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> anyhow::Result<()> {
+    while let Some(event) = stream.recv().await {
+        match event {
+            ExecEvent::Replay(info) => view.observe_replay(&info).await,
+            ExecEvent::Output { from_offset, text } => {
+                view.append(from_offset, &text).await?;
+                stream.saved(view.received());
+            }
+            ExecEvent::Gap(gap) => {
+                view.record_gap(gap).await?;
+                stream.saved(view.received());
+            }
+            ExecEvent::Terminal(terminal) => {
+                if matches!(terminal.outcome, SourceOutcome::Exited(_)) {
+                    anyhow::ensure!(
+                        terminal.final_offset == view.received(),
+                        "source terminal does not match saved logical cursor"
+                    );
+                }
+                view.cache.lock().unwrap_or_else(|p| p.into_inner()).total =
+                    terminal.final_offset.max(view.received());
+                view.commit_completion(BrokerCompletion::Captured(terminal))
+                    .await?;
+                return Ok(());
+            }
+            ExecEvent::ReadFailure(failure) => {
+                view.commit_completion(BrokerCompletion::SourceLost(ExecSourceLost {
+                    reason: ExecLossReason::ReplayUnavailable,
+                    error: Some(failure.error),
+                    known_terminal: failure.known_terminal,
+                }))
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("exec output stream ended before a captured terminal")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DeltaBuffer, ExecFetch, ExecTranscripts, ExecView, ExecViewStatus, ViewTranscript,
-    };
-    use remote_exec_host::exec::session::SessionExit;
-    use remote_exec_host::exec::transcript_store::TranscriptConfig;
-    use std::time::Duration;
-
-    fn config(root: &std::path::Path) -> TranscriptConfig {
-        TranscriptConfig {
-            dir: root.to_path_buf(),
-            per_session_bytes: 4096,
-            max_entries: 4,
-            total_bytes: 16384,
-            ttl: Duration::from_secs(3600),
+    use super::*;
+    use crate::session_store::{SessionDelivery, TranscriptEndpoint};
+    async fn context() -> (
+        tempfile::TempDir,
+        ExecTranscripts,
+        Arc<ExecView>,
+        SessionStore,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = SessionStore::load(root.path().join("sessions.json"), "broker-test", 64)
+            .await
+            .unwrap();
+        let record = sessions
+            .insert_new(
+                "builder-a".into(),
+                "daemon-a".into(),
+                "private".into(),
+                "instance".into(),
+                "command".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        let transcripts = ExecTranscripts::open(TranscriptConfig {
+            dir: root.path().join("transcripts"),
+            ..TranscriptConfig::default()
+        })
+        .await
+        .unwrap();
+        let view = transcripts
+            .open_view(
+                &record,
+                sessions.clone(),
+                ViewTranscript::Local(transcripts.local_store()),
+            )
+            .await
+            .unwrap();
+        (root, transcripts, view, sessions)
+    }
+    fn terminal(offset: u64) -> SourceTerminal {
+        SourceTerminal {
+            final_offset: offset,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(7)),
+            wall_time_ms: 1200,
         }
     }
-
-    async fn view(root: &std::path::Path) -> (ExecTranscripts, ArcView) {
-        let transcripts = ExecTranscripts::open(config(root)).await.unwrap();
-        let view = transcripts
-            .open_view(
-                "sess_1",
-                "builder-a",
-                "echo hi",
-                ViewTranscript::Local(transcripts.local_store()),
-                None,
-            )
+    async fn offer(view: &Arc<ExecView>, sessions: &SessionStore) -> ExecFetchHandoff {
+        view.prepare_fetch(Some(100), sessions.clone())
+            .await
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn cancelled_snapshot_does_not_consume_output_gap_or_terminal() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.append(0, "pre").await.unwrap();
+        view.record_gap(GapInfo {
+            from_offset: 3,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
+        })
+        .await
+        .unwrap();
+        view.append(100, "END").await.unwrap();
+        view.commit_completion(BrokerCompletion::Captured(terminal(103)))
             .await
             .unwrap();
-        (transcripts, view)
+        let first = offer(&view, &sessions).await;
+        assert!(first.fetch().gap);
+        assert_eq!(first.fetch().to_offset, 103);
+        assert_eq!(first.fetch().exit_code, Some(7));
+        drop(first);
+        assert_eq!(
+            sessions.snapshot(&view.public_session_id).unwrap().delivery,
+            SessionDelivery::Pending(0)
+        );
+        let second = offer(&view, &sessions).await;
+        assert!(second.fetch().text.contains("pre") && second.fetch().text.ends_with("END"));
+        second.accept();
+        assert_eq!(
+            sessions.snapshot(&view.public_session_id).unwrap().delivery,
+            SessionDelivery::TerminalDelivered(103)
+        );
+        let next = offer(&view, &sessions).await;
+        assert!(next.fetch().text.is_empty());
+        assert!(!next.fetch().gap);
     }
-
-    type ArcView = std::sync::Arc<ExecView>;
-
-    #[test]
-    fn delta_buffer_renders_head_and_tail_with_offsets() {
-        let mut buffer = DeltaBuffer::new(10);
-        buffer.push(b"0123456789");
-        buffer.push(&vec![b'x'; 3 * 1024 * 1024]);
-        buffer.push(b"abcdefghij");
-        let rendered = buffer.render("/tmp/out.log", Some(10));
-        assert!(rendered.text.contains("bytes omitted (offsets"));
-        assert!(rendered.text.contains("full output: /tmp/out.log"));
-        assert!(rendered.text.starts_with("0123456789"));
-        assert!(rendered.text.ends_with("abcdefghij"));
-        assert!(rendered.omitted > 0);
-        assert_eq!(rendered.from_offset, 10);
-    }
-
-    #[test]
-    fn delta_buffer_renders_the_whole_delta_when_it_fits() {
-        let mut buffer = DeltaBuffer::new(4);
-        buffer.push(b"hello");
-        let rendered = buffer.render("/tmp/out.log", Some(10));
-        assert_eq!(rendered.text, "hello");
-        assert_eq!(rendered.omitted, 0);
-        assert_eq!(rendered.from_offset, 4);
-    }
-
     #[tokio::test]
-    async fn fetch_advances_delivery_and_resets_the_delta() {
-        let root = tempfile::tempdir().unwrap();
-        let (transcripts, view) = view(root.path()).await;
-        view.record_output("hello ");
-        view.record_output("world");
-        let fetch: ExecFetch = view.fetch(Some(100)).await;
-        assert_eq!(fetch.text, "hello world");
-        assert_eq!(fetch.from_offset, 0);
-        assert_eq!(fetch.to_offset, 11);
-        assert_eq!(fetch.delta_token_count, 3);
-        assert!(fetch.running);
-
-        let second = view.fetch(Some(100)).await;
-        assert!(second.text.is_empty());
-        assert_eq!(second.from_offset, 11);
-        assert_eq!(second.to_offset, 11);
-
-        assert_eq!(view.received(), 11);
-        let _ = transcripts;
-    }
-
-    #[tokio::test]
-    async fn failed_cursor_persist_keeps_the_delta_available() {
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.record_output("retry me");
-
-        let failed = view
-            .fetch_and_persist(Some(100), |_| async {
-                Err(anyhow::anyhow!("store unavailable"))
-            })
-            .await;
-        assert!(failed.is_err());
-
-        let fetch = view.fetch(Some(100)).await;
-        assert_eq!(fetch.text, "retry me");
-        assert_eq!(fetch.to_offset, 8);
-    }
-
-    #[tokio::test]
-    async fn abandoned_tool_result_does_not_consume_output_or_gap() {
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.append("retry me").await.unwrap();
-        view.record_gap(8, 9).await.unwrap();
-
-        let offered = view
-            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
-            .await;
-        assert!(offered.fetch().text.starts_with("retry me"));
-        assert!(offered.fetch().gap);
-        drop(offered);
-        assert_eq!(view.delivered(), 0);
-
-        let retry = view
-            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
-            .await;
-        assert!(retry.fetch().text.starts_with("retry me"));
-        assert!(retry.fetch().gap);
-        retry.accept();
-        assert_eq!(view.delivered(), 9);
-    }
-
-    #[tokio::test]
-    async fn published_snapshot_preserves_output_and_gaps_arriving_during_handoff() {
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.append("first").await.unwrap();
-        view.record_gap(5, 6).await.unwrap();
-        let offered = view
-            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
-            .await;
-        assert_eq!(offered.fetch().to_offset, 6);
-
-        view.append(" second").await.unwrap();
-        view.record_gap(13, 14).await.unwrap();
+    async fn zero_output_terminal_delivery_is_explicit() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.commit_completion(BrokerCompletion::Captured(terminal(0)))
+            .await
+            .unwrap();
+        let offered = offer(&view, &sessions).await;
+        assert!(!offered.fetch().running);
+        assert!(offered.fetch().text.is_empty());
+        assert_eq!(
+            sessions.snapshot(&view.public_session_id).unwrap().delivery,
+            SessionDelivery::Pending(0)
+        );
         offered.accept();
-        assert_eq!(view.delivered(), 6);
-
-        let next = view
-            .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
-            .await;
-        assert!(next.fetch().text.contains(" second"));
-        assert_eq!(next.fetch().from_offset, 6);
-        assert_eq!(next.fetch().to_offset, 14);
-        assert!(next.fetch().gap);
-        next.accept();
+        assert_eq!(
+            sessions.snapshot(&view.public_session_id).unwrap().delivery,
+            SessionDelivery::TerminalDelivered(0)
+        );
     }
-
     #[tokio::test]
-    async fn consuming_fetches_serialize_without_blocking_capture() {
-        use futures_util::FutureExt;
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.append("first").await.unwrap();
-        let sessions = crate::session_store::SessionStore::default();
-        let first = view.prepare_fetch(Some(100), sessions.clone()).await;
-        let second = view.prepare_fetch(Some(100), sessions);
+    async fn publishing_snapshot_keeps_later_output_and_gap() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.append(0, "first").await.unwrap();
+        let first = offer(&view, &sessions).await;
+        view.append(5, " second").await.unwrap();
+        view.record_gap(GapInfo {
+            from_offset: 12,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
+        })
+        .await
+        .unwrap();
+        view.append(100, "tail").await.unwrap();
+        first.accept();
+        let next = offer(&view, &sessions).await;
+        assert!(next.fetch().text.contains(" second") && next.fetch().text.ends_with("tail"));
+        assert!(next.fetch().gap);
+        assert_eq!(next.fetch().to_offset, 104);
+    }
+    #[tokio::test]
+    async fn consuming_callers_serialize_without_stopping_capture() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.append(0, "first").await.unwrap();
+        let first = offer(&view, &sessions).await;
+        let second = offer(&view, &sessions);
         tokio::pin!(second);
         assert!(second.as_mut().now_or_never().is_none());
-        view.append(" second").await.unwrap();
+        view.append(5, " second").await.unwrap();
         drop(first);
-        let second = second.await;
-        assert_eq!(second.fetch().text, "first second");
+        assert_eq!(second.await.fetch().text, "first second");
     }
-
     #[tokio::test]
-    async fn cancelled_resume_waiter_keeps_one_runtime_initialization_owner() {
-        use super::ExecRuntimeStart;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let root = tempfile::tempdir().unwrap();
-        let (transcripts, view) = view(root.path()).await;
-        view.finish(SessionExit::Exited(0), 1).await;
-        let sessions = crate::session_store::SessionStore::default();
-        let initialized = Arc::new(AtomicUsize::new(0));
-        let (began, started) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let first = tokio::spawn({
-            let transcripts = transcripts.clone();
-            let view = view.clone();
-            let initialized = initialized.clone();
-            async move {
-                transcripts
-                    .get_or_start("sess_owned", async move {
-                        initialized.fetch_add(1, Ordering::AcqRel);
-                        let _ = began.send(());
-                        let _ = released.await;
-                        Some(ExecRuntimeStart {
-                            view,
-                            backend: None,
-                            daemon_identity: (String::new(), String::new()),
-                            daemon_session_id: "unused".to_string(),
-                            stream: None,
-                            startup_cancel: None,
-                            sessions,
-                        })
-                    })
-                    .await
-            }
-        });
-        started.await.unwrap();
-        first.abort();
-        assert!(matches!(first.await, Err(error) if error.is_cancelled()));
-        let second = tokio::spawn({
-            let transcripts = transcripts.clone();
-            async move {
-                transcripts
-                    .get_or_start("sess_owned", async { panic!("duplicate initialization") })
-                    .await
-            }
-        });
-        release.send(()).unwrap();
-        let restored = second.await.unwrap().unwrap();
-        assert!(Arc::ptr_eq(&restored, &view));
-        assert_eq!(initialized.load(Ordering::Acquire), 1);
-        transcripts.remove("sess_owned").await;
-    }
-
-    #[tokio::test]
-    async fn recovered_transcript_delta_uses_absolute_offsets() {
-        let root = tempfile::tempdir().unwrap();
-        let transcripts = ExecTranscripts::open(config(root.path())).await.unwrap();
-        let store = transcripts.local_store();
-        store.open_session("sess_recover", "running").await.unwrap();
-        store
-            .append("sess_recover", 0, b"first second")
-            .await
-            .unwrap();
-
-        let view = transcripts
-            .open_view(
-                "sess_recover",
-                "builder-a",
-                "echo hi",
-                ViewTranscript::Local(store),
-                Some(5),
+    async fn sealed_archive_recovers_the_same_completion_before_broker_commit() {
+        let (_root, transcripts, view, sessions) = context().await;
+        view.append(0, "pre").await.unwrap();
+        view.record_gap(GapInfo {
+            from_offset: 3,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
+        })
+        .await
+        .unwrap();
+        view.append(100, "END").await.unwrap();
+        let completion = BrokerCompletion::Captured(terminal(103));
+        transcripts
+            .local_store()
+            .seal(
+                &view.public_session_id,
+                &TranscriptSeal {
+                    completion: completion.clone(),
+                    captured_through: 103,
+                    close_cause: None,
+                },
             )
             .await
             .unwrap();
-        let fetch = view.fetch(Some(100)).await;
-        assert_eq!(fetch.text, " second");
-        assert_eq!(fetch.from_offset, 5);
-        assert_eq!(fetch.to_offset, 12);
-    }
-
-    #[tokio::test]
-    async fn gap_capture_advances_absolute_cursor_and_does_not_duplicate_tail() {
-        let root = tempfile::tempdir().unwrap();
-        let (transcripts, view) = view(root.path()).await;
-        view.append("pre").await.unwrap();
-        view.record_gap(3, 100).await.unwrap();
-        assert_eq!(view.received(), 100);
-        view.append("END").await.unwrap();
-        assert_eq!(view.received(), 103);
-        let fetch = view.fetch(Some(100)).await;
-        assert_eq!((fetch.to_offset, fetch.total_bytes), (103, 103));
-        assert!(fetch.gap);
-        assert!(fetch.text.starts_with("pre") && fetch.text.ends_with("END"));
-        assert_eq!(
-            tokio::fs::read(transcripts.local_store().entries().await[0].path.clone())
-                .await
-                .unwrap(),
-            b"preEND"
+        assert!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion
+                .is_none()
         );
-        view.close("exited").await;
+        let record = sessions.snapshot(&view.public_session_id).unwrap();
         let resumed = transcripts
             .open_view(
-                &view.public_session_id,
-                "builder-a",
-                "echo hi",
+                &record,
+                sessions.clone(),
                 ViewTranscript::Local(transcripts.local_store()),
-                Some(0),
             )
             .await
             .unwrap();
-        let recovered = resumed.fetch(Some(100)).await;
-        assert!(
-            recovered.text.contains("pre") && recovered.text.contains("END"),
-            "{}",
-            recovered.text
-        );
-        assert_eq!(recovered.to_offset, 103);
+        let runtime = ExecRuntimeStart {
+            view: resumed.clone(),
+            backend: None,
+            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            daemon_session_id: record.daemon_session_id,
+            stream: None,
+            startup_cancel: None,
+            sessions: sessions.clone(),
+        };
+        let task = tokio::spawn(run_runtime(runtime));
+        let mut changes = sessions.subscribe();
+        while sessions
+            .snapshot(&view.public_session_id)
+            .unwrap()
+            .completion
+            .is_none()
+        {
+            changes.changed().await.unwrap();
+        }
+        let fetch = offer(&resumed, &sessions).await;
+        assert!(fetch.fetch().text.contains("pre") && fetch.fetch().text.ends_with("END"));
+        assert_eq!(fetch.fetch().to_offset, 103);
         assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion,
+            Some(completion)
+        );
+        fetch.accept();
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn removed_endpoint_abandons_recovery_without_claiming_daemon_restart() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.append(0, "saved prefix").await.unwrap();
+        let record = sessions.snapshot(&view.public_session_id).unwrap();
+        let task = tokio::spawn(run_runtime(ExecRuntimeStart {
+            view: view.clone(),
+            backend: None,
+            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            daemon_session_id: record.daemon_session_id,
+            stream: None,
+            startup_cancel: None,
+            sessions: sessions.clone(),
+        }));
+        let mut changes = sessions.subscribe();
+        while sessions
+            .snapshot(&view.public_session_id)
+            .unwrap()
+            .completion
+            .is_none()
+        {
+            changes.changed().await.unwrap();
+        }
+        let record = sessions.snapshot(&view.public_session_id).unwrap();
+        assert!(matches!(
+            record.completion,
+            Some(BrokerCompletion::SourceLost(ExecSourceLost {
+                reason: ExecLossReason::EndpointRemoved,
+                known_terminal: None,
+                ..
+            }))
+        ));
+        assert!(record.intent.is_none());
+        let fetched = offer(&view, &sessions).await;
+        assert_eq!(fetched.fetch().text, "saved prefix");
+        assert!(!fetched.fetch().running);
+        assert!(fetched.fetch().error.is_some());
+        fetched.accept();
+        task.await.unwrap();
+        assert!(sessions.snapshot(&view.public_session_id).is_none());
+    }
+    #[tokio::test]
+    async fn caller_intent_never_changes_a_committed_result() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        let completion = BrokerCompletion::Captured(terminal(0));
+        view.commit_completion(completion.clone()).await.unwrap();
+        sessions
+            .set_intent(&view.public_session_id, ExecCloseCause::CapacityEvicted)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion,
+            Some(completion)
+        );
+        let fetched = offer(&view, &sessions).await;
+        assert_eq!(fetched.fetch().status, ExecViewStatus::Exited);
+        assert!(fetched.fetch().error.is_none());
+    }
+    #[tokio::test]
+    async fn failed_archive_read_has_owned_cleanup_and_preserves_an_existing_result() {
+        for (completed, directory) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (_root, transcripts, view, sessions) = context().await;
+            view.append(0, "prefix").await.unwrap();
+            if completed {
+                view.commit_completion(BrokerCompletion::Captured(terminal(6)))
+                    .await
+                    .unwrap();
+            }
+            let record = sessions.snapshot(&view.public_session_id).unwrap();
+            let path = transcripts.local_store().entries().await[0].path.clone();
             transcripts
                 .local_store()
-                .read_chunk(&view.public_session_id, 3, 100)
+                .read(&record.session_id, 0, 6)
                 .await
+                .unwrap();
+            if directory {
+                tokio::fs::remove_file(&path).await.unwrap();
+                tokio::fs::create_dir(&path).await.unwrap();
+            } else {
+                // read_exact must observe a real archive truncation, rather
+                // than treating its EOF as a broker-daemon transport failure.
+                tokio::fs::write(&path, b"p").await.unwrap();
+            }
+            let restoring = transcripts.clone();
+            let failure_sessions = sessions.clone();
+            let id = record.session_id.clone();
+            let error = match transcripts
+                .get_or_start(&id, async move {
+                    let opened = restoring
+                        .open_view(
+                            &record,
+                            failure_sessions.clone(),
+                            ViewTranscript::Local(restoring.local_store()),
+                        )
+                        .await;
+                    match opened {
+                        Ok(_) => panic!("reading a damaged archive must fail"),
+                        Err(error) => Err(ExecInitializationFailure::archive(
+                            error,
+                            record,
+                            failure_sessions,
+                            None,
+                        )),
+                    }
+                })
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("archive read error must reach the caller"),
+            };
+            assert_eq!(
+                error.code.as_str(),
+                RpcErrorCode::FileReadFailed.wire_value()
+            );
+            assert!(transcripts.wait_closed(&id, Duration::from_secs(2)).await);
+            let record = sessions.snapshot(&id).unwrap();
+            assert_eq!(record.delivery, SessionDelivery::Pending(0));
+            if completed {
+                assert_eq!(
+                    record.completion,
+                    Some(BrokerCompletion::Captured(terminal(6)))
+                );
+            } else {
+                assert!(matches!(
+                    &record.completion,
+                    Some(BrokerCompletion::SourceLost(ExecSourceLost {
+                        reason: ExecLossReason::ArchiveUnavailable,
+                        ..
+                    }))
+                ));
+            }
+            if directory {
+                tokio::fs::remove_dir(&path).await.unwrap();
+            }
+            tokio::fs::write(&path, b"prefix").await.unwrap();
+            let restored = transcripts
+                .open_view(
+                    &record,
+                    sessions.clone(),
+                    ViewTranscript::Local(transcripts.local_store()),
+                )
+                .await
+                .unwrap();
+            let offered = offer(&restored, &sessions).await;
+            assert_eq!(offered.fetch().text, "prefix");
+            assert_eq!(record.delivery, SessionDelivery::Pending(0));
+        }
+    }
+    #[tokio::test]
+    async fn conflicting_terminal_is_rejected_and_prior_result_stays_authoritative() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        let first = BrokerCompletion::Captured(terminal(0));
+        view.commit_completion(first.clone()).await.unwrap();
+        let conflict = BrokerCompletion::SourceLost(ExecSourceLost {
+            reason: ExecLossReason::ReplayUnavailable,
+            error: None,
+            known_terminal: None,
+        });
+        assert!(view.commit_completion(conflict).await.is_err());
+        assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
                 .unwrap()
-                .bytes,
-            b"END"
+                .completion,
+            Some(first)
         );
     }
-
     #[tokio::test]
-    async fn fetch_reports_a_gap_once() {
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.record_gap(0, 4).await.unwrap();
-        let fetch = view.fetch(Some(100)).await;
-        assert!(fetch.gap);
-        assert_eq!(fetch.earliest_offset, 4);
-        let next = view.fetch(Some(100)).await;
-        assert!(!next.gap);
+    async fn failed_runtime_initialization_is_retryable_and_cancelled_waiter_keeps_one_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_root, transcripts, view, sessions) = context().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start = CancellationToken::new();
+        let release = CancellationToken::new();
+        let first_transcripts = transcripts.clone();
+        let id = view.public_session_id.clone();
+        let first_attempts = attempts.clone();
+        let first_start = start.clone();
+        let first_release = release.clone();
+        let waiter = tokio::spawn(async move {
+            first_transcripts
+                .get_or_start(&id, async move {
+                    first_attempts.fetch_add(1, Ordering::SeqCst);
+                    first_start.cancel();
+                    first_release.cancelled().await;
+                    Ok(None)
+                })
+                .await
+        });
+        start.cancelled().await;
+        waiter.abort();
+        assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+        let second = transcripts.get_or_start(&view.public_session_id, async {
+            panic!("cancelled waiter must not launch a duplicate initializer")
+        });
+        tokio::pin!(second);
+        assert!(second.as_mut().now_or_never().is_none());
+        release.cancel();
+        assert!(second.await.unwrap().is_none());
+        view.commit_completion(BrokerCompletion::Captured(terminal(0)))
+            .await
+            .unwrap();
+        let runtime = ExecRuntimeStart {
+            view: view.clone(),
+            backend: None,
+            daemon_identity: ("daemon-a".into(), "instance".into()),
+            daemon_session_id: "private".into(),
+            stream: None,
+            startup_cancel: None,
+            sessions: sessions.clone(),
+        };
+        let recovered = transcripts
+            .get_or_start(&view.public_session_id, async move { Ok(Some(runtime)) })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(recovered.status(), ExecViewStatus::Exited);
+        offer(&recovered, &sessions).await.accept();
     }
-
-    #[tokio::test]
-    async fn replay_info_ahead_of_received_bytes_is_a_gap() {
-        let root = tempfile::tempdir().unwrap();
-        let (_transcripts, view) = view(root.path()).await;
-        view.observe_replay(&remote_exec_host::exec::session::ReplaySnapshot {
-            earliest_offset: 10,
-            total_bytes: 10,
-            gaps: Vec::new(),
-        })
-        .await;
-        let fetch = view.fetch(Some(100)).await;
-        assert!(fetch.gap);
-        assert_eq!(fetch.earliest_offset, 10);
-        assert_eq!(fetch.total_bytes, 10);
-    }
-
-    #[tokio::test]
-    async fn exit_status_is_reported_by_fetches() {
-        let root = tempfile::tempdir().unwrap();
-        let (transcripts, view) = view(root.path()).await;
-        view.record_output("done");
-        view.finish(SessionExit::Exited(7), 1200).await;
-        let fetch = view.fetch(Some(100)).await;
-        assert_eq!(fetch.status, ExecViewStatus::Exited);
-        assert_eq!(fetch.exit_code, Some(7));
-        assert!(!fetch.running);
-        assert_eq!(fetch.wall_time_seconds, 1.2);
-        let _ = transcripts;
+    #[test]
+    fn bounded_preview_preserves_head_tail_and_absolute_offsets() {
+        let mut delta = DeltaBuffer::new(10);
+        delta.push(b"head");
+        delta.push(&vec![b'x'; 3 * 1024 * 1024]);
+        delta.push(b"tail");
+        let rendered = delta.render("archive", Some(10));
+        assert!(rendered.text.starts_with("head") && rendered.text.ends_with("tail"));
+        assert_eq!(rendered.from_offset, 10);
+        assert!(rendered.omitted > 0);
+        delta.discard_through(delta.end_offset());
+        assert_eq!(delta.start_offset(), delta.end_offset());
     }
 }

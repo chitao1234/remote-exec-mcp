@@ -139,40 +139,47 @@ impl HostRuntimeState {
             .await
     }
 
-    /// Release a finished session after its last consumer has detached.
-    pub async fn retire_exec_session(
+    /// Accept one physical source retirement, shared by every release waiter.
+    pub async fn begin_exec_release(
         &self,
         session_id: &str,
+        committed_offset: Option<u64>,
         on_retired: impl FnOnce(&str) + Send + 'static,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<crate::exec::store::ExecSourceRetirement>> {
         let sessions = self.sessions.clone();
         let id = session_id.to_string();
-        let (done, result) = tokio::sync::oneshot::channel();
+        let (publish, result) = tokio::sync::oneshot::channel();
         self.background_tasks
-            .spawn("exec-finished-retirement", async move {
-                loop {
-                    match sessions.retire_if_finished(&id).await {
-                        Ok(Some(_)) => break,
-                        Ok(None) if sessions.output(&id).await.is_none() => break,
-                        Ok(None) => {
-                            let _ = done.send(Err(anyhow::anyhow!("exec session is not finished")));
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, session_id = %id,
-                            "finished source cleanup failed; retaining capacity and retrying");
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
+            .spawn("exec-source-release", async move {
+                let claimed = match sessions.claim_release(&id, committed_offset).await {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        let _ = publish.send(Err(error));
+                        return Ok(());
                     }
+                };
+                let Some((receipt, work)) = claimed else {
+                    let _ = publish.send(Ok(None));
+                    on_retired(&id);
+                    return Ok(());
+                };
+                let _ = publish.send(Ok(Some(receipt.clone())));
+                if let Some(work) = work {
+                    sessions.complete_retirement(work).await;
+                } else {
+                    receipt.wait().await;
                 }
                 on_retired(&id);
-                let _ = done.send(Ok(()));
                 Ok(())
             })
             .await;
         result
             .await
-            .map_err(|_| anyhow::anyhow!("finished source cleanup owner ended"))?
+            .map_err(|_| anyhow::anyhow!("source release owner ended"))?
+    }
+
+    pub async fn exec_source_owner(&self, session_id: &str) -> Option<String> {
+        self.sessions.owner(session_id).await
     }
 
     /// Once a victim is claimed, the existing host work group owns it and its
@@ -181,7 +188,7 @@ impl HostRuntimeState {
         &self,
         owner: &str,
         on_retired: impl FnOnce(&str) + Send + 'static,
-    ) -> Option<crate::exec::store::ExecCapacityRetirement> {
+    ) -> Option<crate::exec::store::ExecSourceRetirement> {
         let sessions = self.sessions.clone();
         let owner = owner.to_string();
         let (publish, result) = tokio::sync::oneshot::channel();
@@ -197,7 +204,7 @@ impl HostRuntimeState {
                 };
                 let _ = publish.send(Some(receipt.clone()));
                 if let Some(victim) = victim {
-                    sessions.complete_capacity_retirement(victim).await;
+                    sessions.complete_retirement(victim).await;
                 } else {
                     receipt.wait().await;
                 }
@@ -215,19 +222,10 @@ impl HostRuntimeState {
     /// Accept source-session eviction independently of the requesting waiter.
     /// No offline ACK is required: this owner has abandoned replay rights.
     pub async fn evict_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        let sessions = self.sessions.clone();
-        let id = session_id.to_string();
-        let (done, result) = tokio::sync::oneshot::channel();
-        self.background_tasks
-            .spawn("exec-source-retirement", async move {
-                let result = sessions.evict(&id).await;
-                let _ = done.send(result);
-                Ok(())
-            })
-            .await;
-        result
-            .await
-            .map_err(|_| anyhow::anyhow!("exec retirement owner ended"))?
+        if let Some(receipt) = self.begin_exec_release(session_id, None, |_| {}).await? {
+            receipt.wait().await;
+        }
+        Ok(true)
     }
 
     /// Discard an unaccepted start after its physical process/capture has ended.

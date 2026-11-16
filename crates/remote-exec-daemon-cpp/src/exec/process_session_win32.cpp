@@ -874,8 +874,7 @@ public:
     )
         : winpty_(std::move(winpty)), process_handle_(std::move(process_handle)),
           process_id_(process_id), stdin_write_(std::move(stdin_write)),
-          stdout_read_(std::move(stdout_read)), console_closed_(false),
-          stdin_write_timeout_ms_(stdin_write_timeout_ms),
+          stdout_read_(std::move(stdout_read)), stdin_write_timeout_ms_(stdin_write_timeout_ms),
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
     ~WinptyProcessSession() override { terminate(); }
@@ -1044,12 +1043,11 @@ private:
     std::string flush_due_output() { return output_filter_.flush_due(); }
 
     void close_console() {
-        if (console_closed_) {
+        if (!winpty_.valid()) {
             return;
         }
         stdin_write_.reset();
         winpty_.reset();
-        console_closed_ = true;
     }
 
     bool attempt_process_tree_termination() {
@@ -1077,7 +1075,6 @@ private:
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
-    bool console_closed_;
     unsigned long stdin_write_timeout_ms_;
     WinptyOutputFilter output_filter_;
 };

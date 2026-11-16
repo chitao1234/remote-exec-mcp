@@ -28,8 +28,8 @@ class MuxForwardRegistry;
 class MuxRpc;
 
 // One listener-side yamux session. The first inbound stream carries the
-// Hello/Welcome handshake; management requests have separate streams. ExecStart
-// continues as the first output stream after the broker's initial ExecAck.
+// Hello/Welcome handshake; management requests have separate streams. ExecOpen
+// starts/resumes output; a new source waits for explicit broker takeover.
 struct ExecAttachState;
 struct ExecStartup;
 struct ExecRequestInterest;
@@ -121,10 +121,12 @@ private:
     void process_transfer_import_input(std::uint32_t stream_id);
     void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
+    void dispatch_exec_open(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void dispatch_exec_attach(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);
     void process_exec_attach_input(std::uint32_t stream_id);
+    void pump_exec_progress(const std::shared_ptr<ExecAttachState>& state);
     void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void drop_exec_attach(std::uint32_t stream_id);
@@ -133,7 +135,11 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
-    void dispatch_exec_terminate(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void dispatch_exec_control(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& body
+    );
     void dispatch_transfer_export(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void dispatch_transfer_import(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void handle_transfer_data(

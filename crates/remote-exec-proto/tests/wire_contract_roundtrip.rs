@@ -1,7 +1,8 @@
 use remote_exec_proto::wire_contract::{
-    EntryEnd, EntryStart, Error, ExecExit, ExecOutputChunk, FetchResponse, ForwardRegister,
-    GapInfo, Hello, ImportOpen, InstanceId, ObjectId, ReplayInfo, TargetId, TranscriptAck,
-    TranscriptClose, TranscriptOpenResult, TranscriptReadResult, TransferAccept, Warning, Welcome,
+    EntryEnd, EntryStart, Error, ExecOpen, ExecOutputChunk, ExecReadFailure, ExecRelease,
+    ForwardRegister, GapInfo, Hello, ImportOpen, InstanceId, ObjectId, ReplayInfo, SourceTerminal,
+    TargetId, TranscriptAck, TranscriptOpenResult, TranscriptReadResult, TranscriptSeal,
+    TransferAccept, Warning, Welcome,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -19,15 +20,20 @@ fn pilot_messages_round_trip() {
     roundtrip::<Hello>(include_str!("fixtures/wire/hello.json"));
     roundtrip::<Welcome>(include_str!("fixtures/wire/welcome.json"));
     roundtrip::<ExecOutputChunk>(include_str!("fixtures/wire/output_chunk.json"));
-    roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit.json"));
-    roundtrip::<ExecExit>(include_str!("fixtures/wire/exec_exit_signalled.json"));
+    roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal.json"));
+    roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal_signalled.json"));
+    roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal_failed.json"));
+    roundtrip::<ExecOpen>(include_str!("fixtures/wire/exec_open_start.json"));
+    roundtrip::<ExecOpen>(include_str!("fixtures/wire/exec_open_resume.json"));
+    roundtrip::<ExecRelease>(include_str!("fixtures/wire/exec_release_committed.json"));
+    roundtrip::<ExecRelease>(include_str!("fixtures/wire/exec_release_abandon.json"));
+    roundtrip::<ExecReadFailure>(include_str!("fixtures/wire/exec_read_failure.json"));
     roundtrip::<Warning>(include_str!("fixtures/wire/warning.json"));
     roundtrip::<Warning>(include_str!("fixtures/wire/warning_detail.json"));
-    roundtrip::<FetchResponse>(include_str!("fixtures/wire/fetch_response.json"));
-    roundtrip::<FetchResponse>(include_str!("fixtures/wire/fetch_response_plain.json"));
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register.json"));
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register_udp.json"));
-    roundtrip::<TranscriptClose>(include_str!("fixtures/wire/transcript_close.json"));
+    roundtrip::<TranscriptSeal>(include_str!("fixtures/wire/transcript_seal.json"));
+    roundtrip::<TranscriptSeal>(include_str!("fixtures/wire/transcript_seal_lost.json"));
     roundtrip::<GapInfo>(include_str!("fixtures/wire/transcript_gap.json"));
     roundtrip::<TranscriptAck>(include_str!("fixtures/wire/transcript_gap_ack.json"));
     roundtrip::<TranscriptReadResult>(include_str!("fixtures/wire/transcript_gap_read.json"));

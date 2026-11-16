@@ -9,7 +9,7 @@ use remote_exec_proto::rpc::{
     ExecStartRequest, ExecWriteRequest, FileEditRequest, FileReadRequest, FileWriteRequest,
     ImageReadRequest, PatchApplyRequest, RpcErrorCode,
 };
-use remote_exec_proto::wire_contract::ExecTerminateRequest;
+use remote_exec_proto::wire_contract::ExecStop;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -104,10 +104,28 @@ async fn dispatch(
 ) -> Result<serde_json::Value, DomainError> {
     match operation {
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
-        RpcOperation::ExecStart => {
-            let request = decode(operation, body)?;
-            let (response, _creation) = start_session(state, request, ownership, broker_id).await?;
-            to_value(response)
+        RpcOperation::ExecOpen | RpcOperation::ExecRelease => Err(DomainError::new(
+            RpcErrorCode::BadRequest,
+            "exec output/release requires its dedicated stream owner",
+        )),
+        RpcOperation::ExecActivity => {
+            let request: remote_exec_proto::wire_contract::ExecActivity = decode(operation, body)?;
+            if super::exec::authorize_source(
+                state,
+                ownership,
+                broker_id,
+                &request.daemon_session_id,
+            )
+            .await?
+            .is_none()
+            {
+                return Err(DomainError::new(
+                    RpcErrorCode::UnknownSession,
+                    "Unknown daemon session",
+                ));
+            }
+            state.touch_exec_session(&request.daemon_session_id).await;
+            to_value(remote_exec_proto::wire_contract::ExecActivityAck {})
         }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
@@ -131,29 +149,25 @@ async fn dispatch(
             let response = remote_exec_host::exec::exec_write_local(state.clone(), request).await?;
             to_value(response)
         }
-        RpcOperation::ExecTerminate => {
-            let request: ExecTerminateRequest = decode(operation, body)?;
-            match ownership.session_owner(&request.daemon_session_id) {
-                None => {
-                    return Err(DomainError::new(
-                        RpcErrorCode::UnknownSession,
-                        "Unknown daemon session",
-                    ));
-                }
-                Some(owner) if owner != broker_id => {
-                    return Err(DomainError::new(
-                        RpcErrorCode::Unauthorized,
-                        "session belongs to another broker",
-                    ));
-                }
-                Some(_) => {}
+        RpcOperation::ExecStop => {
+            let request: ExecStop = decode(operation, body)?;
+            if super::exec::authorize_source(
+                state,
+                ownership,
+                broker_id,
+                &request.daemon_session_id,
+            )
+            .await?
+            .is_none()
+            {
+                return Err(DomainError::new(
+                    RpcErrorCode::UnknownSession,
+                    "Unknown daemon session",
+                ));
             }
             to_value(
-                remote_exec_host::exec::exec_terminate_local(
-                    state.clone(),
-                    request.daemon_session_id,
-                )
-                .await?,
+                remote_exec_host::exec::exec_stop_local(state.clone(), request.daemon_session_id)
+                    .await?,
             )
         }
         RpcOperation::PatchApply => {

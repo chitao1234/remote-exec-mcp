@@ -39,19 +39,6 @@ pub struct ExecWriteRequest {
     pub pty_size: Option<ExecPtySize>,
 }
 
-/// Terminate a daemon-owned exec session and wait for its output stream to finish.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecTerminateRequest {
-    /// Daemon-local session identifier.
-    pub daemon_session_id: String,
-}
-
-/// Acknowledgement that the process has exited and output capture has finished.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecTerminateResponse {
-    pub terminated: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ExecWarning {
     /// Stable warning code.

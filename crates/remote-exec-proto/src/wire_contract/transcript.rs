@@ -3,26 +3,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ExecExit;
+use super::TranscriptSeal;
 
 /// Open or resume a transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptOpen {
     /// Public session identifier.
     pub public_session_id: String,
-}
-
-/// Current state of a transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum TranscriptStatus {
-    /// The session is still running.
-    Running,
-    /// The session exited normally or was signalled.
-    Exited,
-    /// The session was lost because the daemon restarted.
-    Lost,
 }
 
 /// Result of opening a transcript.
@@ -36,8 +23,9 @@ pub struct TranscriptOpenResult {
     pub total_bytes: u64,
     /// Oldest retained logical offset.
     pub earliest_offset: u64,
-    /// Current session state.
-    pub status: TranscriptStatus,
+    /// Immutable sealed result, if finalization has been saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal: Option<TranscriptSeal>,
 }
 
 /// Header for an append frame. The payload follows the header.
@@ -81,34 +69,6 @@ pub struct TranscriptReadResult {
     pub total_bytes: u64,
 }
 
-/// Why a session ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum TerminalReason {
-    /// The process exited.
-    Exited,
-    /// The daemon restarted.
-    DaemonRestarted,
-    /// The broker was lost.
-    BrokerLost,
-    /// The broker terminated the session to enforce its mapping capacity.
-    CapacityEvicted,
-    /// The session was abandoned.
-    Abandoned,
-}
-
-/// Close a transcript.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TranscriptClose {
-    /// Total bytes produced.
-    pub total_bytes: u64,
-    /// Terminal event.
-    pub exit: ExecExit,
-    /// Why the session ended.
-    pub terminal_reason: TerminalReason,
-}
-
 /// Why a gap exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -143,27 +103,4 @@ pub struct ReplayInfo {
     pub total_bytes: u64,
     /// Known gaps.
     pub gaps: Vec<GapInfo>,
-}
-
-/// Acknowledge output the broker has durably forwarded.
-/// The daemon echoes a terminal acknowledgement after retiring the session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecAck {
-    /// Durable logical offset.
-    pub through_offset: u64,
-    /// Broker: all output and the exit event were received. Daemon reply: the
-    /// session and its ownership slot have been retired.
-    pub terminal: bool,
-    /// The broker completed a caller fetch and advanced its durable cursor.
-    #[serde(default)]
-    pub caller_fetch: bool,
-}
-
-/// Attach to a session output stream, starting at a logical offset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecAttach {
-    /// Daemon-local session identifier.
-    pub daemon_session_id: String,
-    /// First logical offset the broker has not received.
-    pub from_offset: u64,
 }

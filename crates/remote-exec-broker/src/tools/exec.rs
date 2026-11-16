@@ -63,7 +63,7 @@ pub async fn exec_command(
     let handoff = started
         .view
         .prepare_fetch(input.max_output_tokens, state.sessions.clone())
-        .await;
+        .await?;
     let output = push_output(
         input.target,
         input.cmd,
@@ -114,7 +114,7 @@ async fn write_stdin_inner(
     state
         .touch_exec_session(&input.session_id, input.target.as_deref())
         .await?;
-    let view = state.exec_view(&input.session_id).await.ok_or_else(|| {
+    let view = state.exec_view(&input.session_id).await?.ok_or_else(|| {
         DomainError::new(
             RpcErrorCode::DaemonUnavailable,
             format!(
@@ -164,7 +164,7 @@ async fn write_stdin_inner(
     }
     let handoff = view
         .prepare_fetch(input.max_output_tokens, state.sessions.clone())
-        .await;
+        .await?;
     let running = handoff.fetch().running;
     let exit_code = handoff.fetch().exit_code;
     let output = push_output(

@@ -11,8 +11,8 @@ use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    TerminalReason, TranscriptAck, TranscriptAppendHeader, TranscriptClose, TranscriptOpen,
-    TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus,
+    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenResult, TranscriptRead,
+    TranscriptReadResult, TranscriptSeal, TranscriptSealed,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -44,7 +44,7 @@ pub(crate) async fn serve(
         reject(&mut stream, RpcErrorCode::Unauthorized, &error.message).await;
         return;
     }
-    let opened = match store.open_session(&session_id, "running").await {
+    let opened = match store.open_session(&session_id).await {
         Ok(opened) => opened,
         Err(error) => {
             reject(
@@ -61,13 +61,7 @@ pub(crate) async fn serve(
         received_offset: opened.received_offset,
         total_bytes: opened.total_bytes,
         earliest_offset: opened.earliest_offset,
-        status: if opened.status == "running" {
-            TranscriptStatus::Running
-        } else if opened.status == "exited" {
-            TranscriptStatus::Exited
-        } else {
-            TranscriptStatus::Lost
-        },
+        seal: opened.seal,
     };
     if write_json(&mut stream, MessageKind::TranscriptOpenResult, &result)
         .await
@@ -308,22 +302,35 @@ pub(crate) async fn serve(
                     break;
                 }
             }
-            MessageKind::TranscriptClose => {
-                if let Ok(close) = serde_json::from_slice::<TranscriptClose>(&body) {
-                    let status = match close.terminal_reason {
-                        TerminalReason::Exited => "exited",
-                        TerminalReason::DaemonRestarted
-                        | TerminalReason::BrokerLost
-                        | TerminalReason::Abandoned => "lost",
-                        TerminalReason::CapacityEvicted => "capacity_evicted",
-                    };
-                    if let Err(error) = store.close(&session_id, status).await {
-                        tracing::debug!(%error, "transcript close failed");
+            MessageKind::TranscriptSeal => {
+                let seal: TranscriptSeal = match serde_json::from_slice(&body) {
+                    Ok(seal) => seal,
+                    Err(error) => {
+                        reject_invalid(&mut stream, &format!("invalid transcript seal: {error}"))
+                            .await;
+                        break;
+                    }
+                };
+                match store.seal(&session_id, &seal).await {
+                    Ok(()) => {
+                        let _ = write_json(
+                            &mut stream,
+                            MessageKind::TranscriptSealed,
+                            &TranscriptSealed {},
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        reject_invalid(&mut stream, &format!("failed to seal transcript: {error}"))
+                            .await;
                     }
                 }
                 break;
             }
-            _ => {}
+            _ => {
+                reject_invalid(&mut stream, "unexpected transcript message").await;
+                break;
+            }
         }
     }
     let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;

@@ -6,9 +6,10 @@
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::wire_contract::{ExecReadFailure, SourceTerminal};
 use tokio::sync::mpsc;
 
-use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionExit, SessionOutput};
+use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionOutput};
 
 const TAIL_QUEUE: usize = 64;
 const TAIL_CHUNK_BYTES: usize = 64 * 1024;
@@ -18,16 +19,13 @@ pub enum SessionEvent {
     /// Initial replay window state.
     ReplayInfo(ReplaySnapshot),
     /// One chunk of canonical output.
-    Output { seq: u64, text: String },
+    Output { from_offset: u64, text: String },
     /// Bytes that are no longer retained.
     Gap { from_offset: u64, to_offset: u64 },
     /// Terminal event. No event follows it.
-    Exit {
-        exit: SessionExit,
-        wall_time_ms: u64,
-    },
-    /// Capture failed permanently for this source. No event follows it.
-    Error(DomainError),
+    Terminal(SourceTerminal),
+    /// Current replay is unavailable; previously committed terminal is retained.
+    ReadFailure(ExecReadFailure),
 }
 
 pub struct SessionTail {
@@ -90,13 +88,8 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
     next = next.min(snapshot.total_bytes);
 
     let mut changes = output.subscribe();
-    let mut seq = 0u64;
     loop {
         let state = output.state();
-        if let Some(Err(error)) = state.outcome.as_ref() {
-            let _ = sender.send(SessionEvent::Error(error.clone())).await;
-            return;
-        }
         if next < state.earliest_offset {
             if !send_gap(&sender, next, state.earliest_offset).await {
                 return;
@@ -108,12 +101,12 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 Ok(bytes) => bytes,
                 Err(error) => {
                     let error = output
-                        .fail_capture(
+                        .report_capture_failure(
                             RpcErrorCode::FileReadFailed,
                             format!("failed to read exec replay output: {error}"),
                         )
                         .await;
-                    let _ = sender.send(SessionEvent::Error(error)).await;
+                    send_read_failure(&sender, &output, error).await;
                     return;
                 }
             };
@@ -127,12 +120,12 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             }
             if valid == 0 {
                 let error = output
-                    .fail_capture(
+                    .report_capture_failure(
                         RpcErrorCode::FileReadFailed,
                         "exec replay output is truncated or contains invalid text",
                     )
                     .await;
-                let _ = sender.send(SessionEvent::Error(error)).await;
+                send_read_failure(&sender, &output, error).await;
                 return;
             }
             let text = match std::str::from_utf8(&bytes[..valid]) {
@@ -140,23 +133,20 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 Err(_) => return,
             };
             if sender
-                .send(SessionEvent::Output { seq, text })
+                .send(SessionEvent::Output {
+                    from_offset: next,
+                    text,
+                })
                 .await
                 .is_err()
             {
                 return;
             }
-            seq += 1;
             next += valid as u64;
             continue;
         }
-        if let Some(Ok(exit)) = state.outcome {
-            let _ = sender
-                .send(SessionEvent::Exit {
-                    exit,
-                    wall_time_ms: output.wall_time_ms(),
-                })
-                .await;
+        if let Some(terminal) = state.terminal {
+            let _ = sender.send(SessionEvent::Terminal(terminal)).await;
             return;
         }
         tokio::select! {
@@ -168,6 +158,19 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             }
         }
     }
+}
+
+async fn send_read_failure(
+    sender: &mpsc::Sender<SessionEvent>,
+    output: &SessionOutput,
+    error: DomainError,
+) {
+    let _ = sender
+        .send(SessionEvent::ReadFailure(ExecReadFailure {
+            error: super::output_pump::domain_to_wire(error),
+            known_terminal: output.state().terminal,
+        }))
+        .await;
 }
 
 async fn send_gap(sender: &mpsc::Sender<SessionEvent>, from_offset: u64, to_offset: u64) -> bool {
@@ -223,11 +226,11 @@ mod tests {
             tail.recv().await,
             Some(SessionEvent::ReplayInfo(_))
         ));
-        let Some(SessionEvent::Error(error)) = tail.recv().await else {
+        let Some(SessionEvent::ReadFailure(failure)) = tail.recv().await else {
             panic!("typed capture failure expected");
         };
-        assert_eq!(error.code.as_str(), "file_read_failed");
-        assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+        assert_eq!(failure.error.code, "file_read_failed");
+        assert_eq!(failure.error.operation.as_deref(), Some("exec_capture"));
         assert!(tail.recv().await.is_none());
         tokio::time::timeout(Duration::from_secs(2), output.join_capture())
             .await
@@ -267,16 +270,23 @@ mod tests {
             loop {
                 match tail.recv().await.expect("tail event") {
                     SessionEvent::Output { text: chunk, .. } => text.push_str(&chunk),
-                    SessionEvent::Exit { exit, .. } => return exit,
+                    SessionEvent::Terminal(terminal) => return terminal,
                     SessionEvent::ReplayInfo(_) | SessionEvent::Gap { .. } => {}
-                    SessionEvent::Error(error) => panic!("unexpected capture failure: {error}"),
+                    SessionEvent::ReadFailure(failure) => {
+                        panic!("unexpected replay failure: {failure:?}")
+                    }
                 }
             }
         })
         .await
         .expect("tail should finish");
         assert_eq!(text, "hello");
-        assert_eq!(exit.code(), Some(0));
+        assert_eq!(
+            exit.outcome,
+            remote_exec_proto::wire_contract::SourceOutcome::Exited(
+                remote_exec_proto::wire_contract::ProcessExit::Code(0)
+            )
+        );
     }
 
     #[tokio::test]

@@ -5,9 +5,9 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecStartRequest, ExecWarning, ExecWriteRequest, FileEditRequest,
-    FileReadRequest, FileWriteRequest, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
+    DaemonIdentity, ExecWarning, ExecWriteRequest, FileEditRequest, FileReadRequest,
+    FileWriteRequest, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
+    RpcErrorCode, TargetCapabilities, TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -35,6 +35,7 @@ pub(crate) struct StubDaemonState {
     pub(super) forward: Arc<super::forward_stub::ForwardStub>,
     pub(super) transcript_dir: Arc<tempfile::TempDir>,
     pub(super) transcript_blocked: tokio::sync::watch::Sender<Option<MessageKind>>,
+    pub(super) transcript_rejected: tokio::sync::watch::Sender<Option<MessageKind>>,
     pub(super) transcript_open_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) transcript_append_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) transcript_read_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -45,6 +46,9 @@ pub(crate) struct StubDaemonState {
     pub(super) exec_start_delay: Arc<Mutex<Duration>>,
     pub(super) exec_finished: tokio::sync::watch::Sender<bool>,
     pub(super) exec_active: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) exec_release_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) exec_release_unknown: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) exec_release_blocked: tokio::sync::watch::Sender<bool>,
     pub(super) exec_attach_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) exec_initial_ack_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) exec_terminate_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -87,6 +91,7 @@ pub(super) fn stub_daemon_state(
         forward: Arc::new(super::forward_stub::ForwardStub::default()),
         transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
         transcript_blocked: tokio::sync::watch::channel(None).0,
+        transcript_rejected: tokio::sync::watch::channel(None).0,
         transcript_open_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         transcript_append_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         transcript_read_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -96,6 +101,9 @@ pub(super) fn stub_daemon_state(
         exec_start_delay: Arc::new(Mutex::new(Duration::ZERO)),
         exec_finished: tokio::sync::watch::channel(false).0,
         exec_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        exec_release_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        exec_release_unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        exec_release_blocked: tokio::sync::watch::channel(false).0,
         exec_attach_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         exec_initial_ack_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         exec_terminate_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -416,8 +424,14 @@ async fn handle_stub_stream(
     ) {
         return state.forward.handle(stream, handle, kind, &body).await;
     }
-    if kind == MessageKind::ExecAttach {
-        return stub_daemon_exec::attach(stream, state, &body).await;
+    if matches!(
+        kind,
+        MessageKind::ExecOpen
+            | MessageKind::ExecStop
+            | MessageKind::ExecRelease
+            | MessageKind::ExecActivity
+    ) {
+        return stub_daemon_exec::serve(stream, state, kind, &body).await;
     }
     if kind == MessageKind::TranscriptOpen {
         return stub_daemon_exec::transcript(stream, state, &body).await;
@@ -436,42 +450,11 @@ async fn handle_stub_stream(
             let response = target_info(state).await;
             remote_exec_mux::write_json(stream, response_kind, &response).await?;
         }
-        remote_exec_mux::RpcOperation::ExecStart => {
-            let request: ExecStartRequest = serde_json::from_slice(&body)?;
-            let response = stub_daemon_exec::exec_start(state.clone(), request).await;
-            let session_id = state.daemon_session_id.lock().await.clone();
-            let delay = *state.exec_start_delay.lock().await;
-            let mut byte = [0u8; 1];
-            let response_sent = tokio::select! {
-                _ = tokio::time::sleep(delay) => remote_exec_mux::write_json(stream, response_kind, &response).await.map_err(anyhow::Error::from),
-                _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => Err(anyhow::anyhow!("start cancelled before response")),
-            };
-            let accepted = match response_sent {
-                Ok(()) => remote_exec_mux::read_frame(stream).await.ok(),
-                Err(_) => None,
-            };
-            let valid = accepted.as_ref().is_some_and(|(kind, body)| {
-                *kind == MessageKind::ExecAck
-                    && serde_json::from_slice::<remote_exec_proto::wire_contract::ExecAck>(body)
-                        .is_ok_and(|ack| ack.through_offset == 0 && !ack.terminal)
-            });
-            if !valid {
-                if *state.daemon_session_id.lock().await == session_id {
-                    state
-                        .exec_active
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    state.exec_finished.send_replace(true);
-                }
-                return Ok(());
-            }
-            state
-                .exec_initial_ack_calls
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let attach = remote_exec_proto::wire_contract::ExecAttach {
-                daemon_session_id: session_id,
-                from_offset: 0,
-            };
-            return stub_daemon_exec::attach(stream, state, &serde_json::to_vec(&attach)?).await;
+        remote_exec_mux::RpcOperation::ExecOpen
+        | remote_exec_mux::RpcOperation::ExecStop
+        | remote_exec_mux::RpcOperation::ExecRelease
+        | remote_exec_mux::RpcOperation::ExecActivity => {
+            unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = serde_json::from_slice(&body)?;
@@ -481,33 +464,6 @@ async fn handle_stub_stream(
                 stub_daemon_exec::exec_write(state, request).await,
             )
             .await?;
-        }
-        remote_exec_mux::RpcOperation::ExecTerminate => {
-            state
-                .exec_terminate_calls
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let request: remote_exec_proto::wire_contract::ExecTerminateRequest =
-                serde_json::from_slice(&body)?;
-            if request.daemon_session_id == *state.daemon_session_id.lock().await
-                && state.exec_active.load(std::sync::atomic::Ordering::Acquire)
-            {
-                state.exec_finished.send_replace(true);
-                remote_exec_mux::write_json(
-                    stream,
-                    MessageKind::ExecTerminateResponse,
-                    &remote_exec_proto::wire_contract::ExecTerminateResponse { terminated: true },
-                )
-                .await?;
-            } else {
-                remote_exec_mux::write_error(
-                    stream,
-                    &remote_exec_proto::error::Error::new(
-                        RpcErrorCode::UnknownSession,
-                        "Unknown daemon session",
-                    ),
-                )
-                .await?;
-            }
         }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = serde_json::from_slice(&body)?;

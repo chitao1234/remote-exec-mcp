@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 4;
+constexpr std::uint32_t kProtocolVersion = 5;
 constexpr std::size_t kTargetIdBytes = 16;
 constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
@@ -31,18 +31,16 @@ enum class MessageKind {
     Welcome,
     Error,
     ExecOutputChunk,
-    ExecExit,
-    ExecAck,
+    ExecTerminal,
+    ExecProgress,
     ReplayInfo,
-    FetchRequest,
-    FetchResponse,
     TranscriptOpen,
     TranscriptOpenResult,
     TranscriptAppendHeader,
     TranscriptAck,
     TranscriptRead,
     TranscriptReadResult,
-    TranscriptClose,
+    TranscriptSeal,
     ForwardRegister,
     ForwardRemove,
     ForwardAccept,
@@ -59,8 +57,8 @@ enum class MessageKind {
     RawData,
     TargetInfoRequest,
     TargetInfoResponse,
-    ExecStartRequest,
-    ExecStartResponse,
+    ExecOpen,
+    ExecOpened,
     ExecWriteRequest,
     ExecWriteResponse,
     PatchApplyRequest,
@@ -75,10 +73,16 @@ enum class MessageKind {
     FileEditResponse,
     ForwardRegisterAck,
     ForwardRemoveAck,
-    ExecAttach,
+    ExecTakeover,
     ExecGap,
-    ExecTerminateRequest,
-    ExecTerminateResponse,
+    ExecStop,
+    ExecStopped,
+    ExecActivity,
+    ExecReadFailure,
+    ExecRelease,
+    ExecReleased,
+    TranscriptSealed,
+    ExecActivityAck,
 };
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
@@ -91,16 +95,12 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 3;
     case MessageKind::ExecOutputChunk:
         return 4;
-    case MessageKind::ExecExit:
+    case MessageKind::ExecTerminal:
         return 5;
-    case MessageKind::ExecAck:
+    case MessageKind::ExecProgress:
         return 6;
     case MessageKind::ReplayInfo:
         return 7;
-    case MessageKind::FetchRequest:
-        return 8;
-    case MessageKind::FetchResponse:
-        return 9;
     case MessageKind::TranscriptOpen:
         return 10;
     case MessageKind::TranscriptOpenResult:
@@ -113,7 +113,7 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 15;
     case MessageKind::TranscriptReadResult:
         return 16;
-    case MessageKind::TranscriptClose:
+    case MessageKind::TranscriptSeal:
         return 17;
     case MessageKind::ForwardRegister:
         return 18;
@@ -147,9 +147,9 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 32;
     case MessageKind::TargetInfoResponse:
         return 33;
-    case MessageKind::ExecStartRequest:
+    case MessageKind::ExecOpen:
         return 34;
-    case MessageKind::ExecStartResponse:
+    case MessageKind::ExecOpened:
         return 35;
     case MessageKind::ExecWriteRequest:
         return 36;
@@ -179,14 +179,26 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 50;
     case MessageKind::ForwardRemoveAck:
         return 51;
-    case MessageKind::ExecAttach:
+    case MessageKind::ExecTakeover:
         return 52;
     case MessageKind::ExecGap:
         return 53;
-    case MessageKind::ExecTerminateRequest:
+    case MessageKind::ExecStop:
         return 54;
-    case MessageKind::ExecTerminateResponse:
+    case MessageKind::ExecStopped:
         return 55;
+    case MessageKind::ExecActivity:
+        return 56;
+    case MessageKind::ExecReadFailure:
+        return 57;
+    case MessageKind::ExecRelease:
+        return 58;
+    case MessageKind::ExecReleased:
+        return 59;
+    case MessageKind::TranscriptSealed:
+        return 60;
+    case MessageKind::ExecActivityAck:
+        return 61;
     }
     return 0;
 }
@@ -201,16 +213,12 @@ inline const char* message_kind_name(MessageKind kind) {
         return "Error";
     case MessageKind::ExecOutputChunk:
         return "ExecOutputChunk";
-    case MessageKind::ExecExit:
-        return "ExecExit";
-    case MessageKind::ExecAck:
-        return "ExecAck";
+    case MessageKind::ExecTerminal:
+        return "ExecTerminal";
+    case MessageKind::ExecProgress:
+        return "ExecProgress";
     case MessageKind::ReplayInfo:
         return "ReplayInfo";
-    case MessageKind::FetchRequest:
-        return "FetchRequest";
-    case MessageKind::FetchResponse:
-        return "FetchResponse";
     case MessageKind::TranscriptOpen:
         return "TranscriptOpen";
     case MessageKind::TranscriptOpenResult:
@@ -223,8 +231,8 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TranscriptRead";
     case MessageKind::TranscriptReadResult:
         return "TranscriptReadResult";
-    case MessageKind::TranscriptClose:
-        return "TranscriptClose";
+    case MessageKind::TranscriptSeal:
+        return "TranscriptSeal";
     case MessageKind::ForwardRegister:
         return "ForwardRegister";
     case MessageKind::ForwardRemove:
@@ -257,10 +265,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TargetInfoRequest";
     case MessageKind::TargetInfoResponse:
         return "TargetInfoResponse";
-    case MessageKind::ExecStartRequest:
-        return "ExecStartRequest";
-    case MessageKind::ExecStartResponse:
-        return "ExecStartResponse";
+    case MessageKind::ExecOpen:
+        return "ExecOpen";
+    case MessageKind::ExecOpened:
+        return "ExecOpened";
     case MessageKind::ExecWriteRequest:
         return "ExecWriteRequest";
     case MessageKind::ExecWriteResponse:
@@ -289,14 +297,26 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ForwardRegisterAck";
     case MessageKind::ForwardRemoveAck:
         return "ForwardRemoveAck";
-    case MessageKind::ExecAttach:
-        return "ExecAttach";
+    case MessageKind::ExecTakeover:
+        return "ExecTakeover";
     case MessageKind::ExecGap:
         return "ExecGap";
-    case MessageKind::ExecTerminateRequest:
-        return "ExecTerminateRequest";
-    case MessageKind::ExecTerminateResponse:
-        return "ExecTerminateResponse";
+    case MessageKind::ExecStop:
+        return "ExecStop";
+    case MessageKind::ExecStopped:
+        return "ExecStopped";
+    case MessageKind::ExecActivity:
+        return "ExecActivity";
+    case MessageKind::ExecReadFailure:
+        return "ExecReadFailure";
+    case MessageKind::ExecRelease:
+        return "ExecRelease";
+    case MessageKind::ExecReleased:
+        return "ExecReleased";
+    case MessageKind::TranscriptSealed:
+        return "TranscriptSealed";
+    case MessageKind::ExecActivityAck:
+        return "ExecActivityAck";
     }
     return "";
 }
@@ -316,19 +336,13 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         *out = MessageKind::ExecOutputChunk;
         return true;
     case 5:
-        *out = MessageKind::ExecExit;
+        *out = MessageKind::ExecTerminal;
         return true;
     case 6:
-        *out = MessageKind::ExecAck;
+        *out = MessageKind::ExecProgress;
         return true;
     case 7:
         *out = MessageKind::ReplayInfo;
-        return true;
-    case 8:
-        *out = MessageKind::FetchRequest;
-        return true;
-    case 9:
-        *out = MessageKind::FetchResponse;
         return true;
     case 10:
         *out = MessageKind::TranscriptOpen;
@@ -349,7 +363,7 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         *out = MessageKind::TranscriptReadResult;
         return true;
     case 17:
-        *out = MessageKind::TranscriptClose;
+        *out = MessageKind::TranscriptSeal;
         return true;
     case 18:
         *out = MessageKind::ForwardRegister;
@@ -400,10 +414,10 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         *out = MessageKind::TargetInfoResponse;
         return true;
     case 34:
-        *out = MessageKind::ExecStartRequest;
+        *out = MessageKind::ExecOpen;
         return true;
     case 35:
-        *out = MessageKind::ExecStartResponse;
+        *out = MessageKind::ExecOpened;
         return true;
     case 36:
         *out = MessageKind::ExecWriteRequest;
@@ -448,16 +462,34 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         *out = MessageKind::ForwardRemoveAck;
         return true;
     case 52:
-        *out = MessageKind::ExecAttach;
+        *out = MessageKind::ExecTakeover;
         return true;
     case 53:
         *out = MessageKind::ExecGap;
         return true;
     case 54:
-        *out = MessageKind::ExecTerminateRequest;
+        *out = MessageKind::ExecStop;
         return true;
     case 55:
-        *out = MessageKind::ExecTerminateResponse;
+        *out = MessageKind::ExecStopped;
+        return true;
+    case 56:
+        *out = MessageKind::ExecActivity;
+        return true;
+    case 57:
+        *out = MessageKind::ExecReadFailure;
+        return true;
+    case 58:
+        *out = MessageKind::ExecRelease;
+        return true;
+    case 59:
+        *out = MessageKind::ExecReleased;
+        return true;
+    case 60:
+        *out = MessageKind::TranscriptSealed;
+        return true;
+    case 61:
+        *out = MessageKind::ExecActivityAck;
         return true;
     }
     return false;

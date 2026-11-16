@@ -114,11 +114,20 @@ impl DaemonFixture {
         let operation = operation_for_path(path);
         let io = connect_io(self.addr, self.tls.as_ref()).await?;
         let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
-        let mut stream = mux.write_request(operation, body).await;
+        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
+            mux.write_request(
+                operation,
+                &remote_exec_proto::wire_contract::ExecOpen::Start(start),
+            )
+            .await
+        } else {
+            mux.write_request(operation, body).await
+        };
         let response = read_response_json(&mut stream, operation)
             .await
             .map_err(|error| anyhow::anyhow!(error))?;
-        if operation == remote_exec_mux::RpcOperation::ExecStart {
+        if operation == remote_exec_mux::RpcOperation::ExecOpen {
             super::exec::accept_start(&mut stream).await;
         }
         Ok(response)
@@ -134,7 +143,16 @@ impl DaemonFixture {
             &self.broker_id,
         )
         .await;
-        let mut stream = mux.write_request(operation, body).await;
+        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
+            mux.write_request(
+                operation,
+                &remote_exec_proto::wire_contract::ExecOpen::Start(start),
+            )
+            .await
+        } else {
+            mux.write_request(operation, body).await
+        };
         match read_response_json::<serde_json::Value>(&mut stream, operation).await {
             Ok(value) => panic!("expected an RPC error, got {value}"),
             Err(error) => match error {
@@ -152,7 +170,7 @@ fn unique_broker_id() -> String {
 fn operation_for_path(path: &str) -> remote_exec_mux::RpcOperation {
     match path {
         "/v1/target-info" => remote_exec_mux::RpcOperation::TargetInfo,
-        "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecStart,
+        "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecOpen,
         "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
         "/v1/patch/apply" => remote_exec_mux::RpcOperation::PatchApply,
         "/v1/image/read" => remote_exec_mux::RpcOperation::ImageRead,

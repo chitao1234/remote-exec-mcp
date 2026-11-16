@@ -19,7 +19,6 @@
 
 class BlockingPool;
 struct ExecSession;
-struct ExecTerminationWaiter;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
 struct MuxBrokerOwner;
@@ -45,7 +44,6 @@ struct ExecRpcOutcome {
 };
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
-using ExecTerminateCallback = std::function<void(bool, const std::string&)>;
 
 // Owns command sessions and advances them from one loop. Process spawn and
 // stdin writes run on the blocking pool; output, exit detection, and termination
@@ -82,11 +80,22 @@ public:
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS
     );
-    void terminate_async(const std::string& session_id, const ExecTerminateCallback& done);
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
     void abandon_async(const std::string& session_id, const std::function<void()>& done);
-    void touch_session(const std::string& session_id);
+    void stop_async(
+        const std::string& id,
+        const ExecOwner& owner,
+        remote_exec::wire::ExecCloseCause cause,
+        const ExecCallback& done
+    );
+    void activity_async(const std::string& id, const ExecOwner& owner, const ExecCallback& done);
+    void release_async(
+        const std::string& id,
+        const ExecOwner& owner,
+        const remote_exec::wire::ExecReleaseMode& mode,
+        const ExecCallback& done
+    );
     bool adopt_session(const std::string& session_id, const ExecOwner& owner);
 
     void cancel_all();
@@ -95,8 +104,6 @@ public:
     // Pushed-output access used by mux attach streams. Both are safe to call
     // from a connection loop.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
-    void retire_finished(const std::string& id);
-    void retire_finished_async(const std::string& id, const std::function<void(bool)>& done);
 
     ExecService(const ExecService&) = delete;
     ExecService& operator=(const ExecService&) = delete;
@@ -107,15 +114,19 @@ private:
     void pump_controls(const std::shared_ptr<ExecSession>& session);
     void finish_control(const std::shared_ptr<ExecSession>& session, const ExecRpcOutcome& result);
     void update_output_interest(const std::shared_ptr<ExecSession>& session);
-    void stop_session(const std::shared_ptr<ExecSession>& session, bool discard);
+    void stop_session(
+        const std::shared_ptr<ExecSession>& session,
+        bool discard,
+        remote_exec::wire::ExecCloseCause cause = remote_exec::wire::ExecCloseCause::Abandoned
+    );
+    void cleanup_process(const std::shared_ptr<ExecSession>& session);
     void maybe_complete(const std::shared_ptr<ExecSession>& session);
-    void retire_session(const std::string& id, bool abandoned);
+    void retire_session(const std::string& id);
     void finish_retirement(const std::shared_ptr<ExecSession>& session);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     void drain_session(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
-    void complete_terminations(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);

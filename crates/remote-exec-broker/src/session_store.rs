@@ -1,24 +1,38 @@
-//! Broker-owned public session mappings and delivery cursors.
-
+//! The broker's authority for captured results, caller delivery, and close intent.
+use anyhow::Context;
+use remote_exec_proto::wire_contract::{BrokerCompletion, ExecCloseCause};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{Mutex, Notify, watch};
 
-use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify};
-
-pub(crate) const STORE_VERSION: u32 = 1;
-
+pub(crate) const STORE_VERSION: u32 = 2;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptEndpoint {
     EmbeddedLocal,
     Daemon { daemon_id: String },
 }
-
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "through_offset", rename_all = "snake_case")]
+pub enum SessionDelivery {
+    Pending(u64),
+    TerminalDelivered(u64),
+}
+impl SessionDelivery {
+    pub fn through_offset(&self) -> u64 {
+        match self {
+            Self::Pending(n) | Self::TerminalDelivered(n) => *n,
+        }
+    }
+    pub fn terminal_delivered(&self) -> bool {
+        matches!(self, Self::TerminalDelivered(_))
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionRecord {
     pub session_id: String,
     pub target: String,
@@ -26,48 +40,36 @@ pub struct SessionRecord {
     pub daemon_session_id: String,
     pub daemon_instance_id: String,
     pub session_command: String,
-    #[serde(default)]
-    pub delivered_offset: u64,
-    #[serde(default)]
+    pub captured_through: u64,
+    pub completion: Option<BrokerCompletion>,
+    pub delivery: SessionDelivery,
+    pub intent: Option<ExecCloseCause>,
     pub last_used_order: u64,
-    #[serde(default)]
-    pub finished: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_exit: Option<remote_exec_proto::wire_contract::ExecExit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_error: Option<remote_exec_proto::error::Error>,
-    #[serde(default)]
-    pub evicting: bool,
     pub transcript_endpoint: TranscriptEndpoint,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
     broker_id: String,
-    #[serde(default)]
     sessions: BTreeMap<String, SessionRecord>,
-    #[serde(default)]
     next_use_order: u64,
 }
-
 #[derive(Clone)]
 pub struct SessionStore {
-    inner: Arc<Mutex<StoreFile>>,
+    inner: Arc<StdMutex<StoreFile>>,
     path: Arc<PathBuf>,
     capacity: usize,
     pending: Arc<AtomicUsize>,
     capacity_changed: Arc<Notify>,
+    changed: Arc<watch::Sender<u64>>,
+    persistence: Arc<Mutex<()>>,
     delivery: Arc<DeliveryUpdates>,
 }
-
 #[derive(Default)]
 struct DeliveryUpdates {
-    pending: StdMutex<BTreeMap<String, u64>>,
     notify: Arc<Notify>,
     task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
-
 impl Drop for DeliveryUpdates {
     fn drop(&mut self) {
         if let Some(task) = self
@@ -80,120 +82,129 @@ impl Drop for DeliveryUpdates {
         }
     }
 }
-
 pub(crate) struct SessionReservation {
     pending: Option<Arc<AtomicUsize>>,
     capacity_changed: Arc<Notify>,
 }
-
 impl SessionReservation {
     pub(crate) fn commit(mut self) {
+        self.release();
+    }
+    fn release(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.fetch_sub(1, Ordering::AcqRel);
             self.capacity_changed.notify_waiters();
         }
     }
 }
-
 impl Drop for SessionReservation {
     fn drop(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            pending.fetch_sub(1, Ordering::AcqRel);
-            self.capacity_changed.notify_waiters();
-        }
+        self.release();
     }
 }
-
 impl Default for SessionStore {
     fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(StoreFile {
+        Self::from_file(
+            std::env::temp_dir()
+                .join(format!("broker-sessions-{}", uuid::Uuid::new_v4()))
+                .join("sessions.json"),
+            StoreFile {
                 version: STORE_VERSION,
-                broker_id: "broker-test".to_string(),
+                broker_id: "broker-test".into(),
                 sessions: BTreeMap::new(),
                 next_use_order: 0,
-            })),
-            path: Arc::new(
-                std::env::temp_dir()
-                    .join(format!("remote-exec-broker-store-{}", uuid::Uuid::new_v4()))
-                    .join("sessions.json"),
-            ),
-            capacity: crate::config::DEFAULT_MAX_EXEC_SESSIONS,
+            },
+            crate::config::DEFAULT_MAX_EXEC_SESSIONS,
+        )
+    }
+}
+impl SessionStore {
+    fn from_file(path: PathBuf, file: StoreFile, capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(file)),
+            path: Arc::new(path),
+            capacity,
             pending: Arc::new(AtomicUsize::new(0)),
             capacity_changed: Arc::new(Notify::new()),
+            changed: Arc::new(watch::channel(0).0),
+            persistence: Arc::new(Mutex::new(())),
             delivery: Arc::new(DeliveryUpdates::default()),
         }
     }
-}
-
-impl SessionStore {
     pub async fn load(path: PathBuf, broker_id: &str, capacity: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(
             capacity > 0,
             "session mapping capacity must be greater than zero"
         );
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("reading broker session state `{}`", path.display()));
-            }
-        };
-        let store_file = match bytes {
-            Some(bytes) => {
-                let stored: StoreFile = serde_json::from_slice(&bytes).with_context(|| {
+        let file = match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                let header: serde_json::Value = serde_json::from_slice(&bytes)
+                    .context("parsing broker session metadata header")?;
+                anyhow::ensure!(
+                    header.get("version").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(STORE_VERSION)),
+                    "unsupported broker session state version in `{}`: expected {}, existing records require explicit migration",
+                    path.display(),
+                    STORE_VERSION
+                );
+                let file: StoreFile = serde_json::from_slice(&bytes).with_context(|| {
                     format!("parsing broker session state `{}`", path.display())
                 })?;
-                if stored.version != STORE_VERSION {
-                    bail!(
-                        "unsupported broker session state version {} in `{}`",
-                        stored.version,
-                        path.display()
-                    );
-                }
-                if stored.broker_id != broker_id {
-                    bail!(
-                        "broker session state in `{}` belongs to broker `{}`, not `{broker_id}`",
-                        path.display(),
-                        stored.broker_id
-                    );
-                }
-                stored
+                anyhow::ensure!(
+                    file.version == STORE_VERSION,
+                    "unsupported broker session state version {}",
+                    file.version
+                );
+                anyhow::ensure!(
+                    file.broker_id == broker_id,
+                    "broker session state belongs to another broker"
+                );
+                file
             }
-            None => StoreFile {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreFile {
                 version: STORE_VERSION,
-                broker_id: broker_id.to_string(),
+                broker_id: broker_id.into(),
                 sessions: BTreeMap::new(),
                 next_use_order: 0,
             },
+            Err(error) => return Err(error.into()),
         };
-        Ok(Self {
-            inner: Arc::new(Mutex::new(store_file)),
-            path: Arc::new(path),
-            capacity,
-            pending: Arc::new(AtomicUsize::new(0)),
-            capacity_changed: Arc::new(Notify::new()),
-            delivery: Arc::new(DeliveryUpdates::default()),
-        })
+        Ok(Self::from_file(path, file, capacity))
     }
-
-    pub(crate) fn capacity_changes(&self) -> Arc<Notify> {
-        self.capacity_changed.clone()
+    fn notify(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
-
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+    pub(crate) fn snapshot(&self, id: &str) -> Option<SessionRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .cloned()
+    }
+    pub async fn get(&self, id: &str) -> Option<SessionRecord> {
+        self.snapshot(id)
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
-
     pub async fn len(&self) -> usize {
-        self.inner.lock().await.sessions.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .len()
     }
-
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
     }
-
+    pub(crate) fn capacity_changes(&self) -> Arc<Notify> {
+        self.capacity_changed.clone()
+    }
     pub fn reserve_slot(&self) -> SessionReservation {
         self.pending.fetch_add(1, Ordering::AcqRel);
         SessionReservation {
@@ -201,155 +212,240 @@ impl SessionStore {
             capacity_changed: self.capacity_changed.clone(),
         }
     }
-
-    #[cfg(test)]
-    pub async fn eviction_candidate(&self) -> Option<SessionRecord> {
-        self.inner
-            .lock()
-            .await
-            .sessions
-            .values()
-            .filter(|record| !record.evicting)
-            .min_by_key(eviction_order)
-            .cloned()
+    // Durable mutations are serialized, but never hold the memory authority lock
+    // across disk I/O. Concurrent caller delivery is merged, not overwritten.
+    async fn update<T>(
+        &self,
+        mutate: impl Fn(&mut StoreFile) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _writer = self.persistence.lock().await;
+        let mut candidate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let result = mutate(&mut candidate)?;
+        let path = self.path.clone();
+        let stored = candidate.clone();
+        tokio::task::spawn_blocking(move || persist_file(&path, &stored)).await??;
+        let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, record) in &mut candidate.sessions {
+            if let Some(current) = authority.sessions.get(id) {
+                if current.delivery.through_offset() > record.delivery.through_offset()
+                    || current.delivery.terminal_delivered()
+                {
+                    record.delivery = current.delivery.clone();
+                }
+                record.captured_through = record.captured_through.max(current.captured_through);
+            }
+        }
+        *authority = candidate;
+        drop(authority);
+        self.notify();
+        Ok(result)
     }
-
-    /// Claim one mapping under the short admission lock. The caller transfers
-    /// retirement to an owned task before allowing cancellation of its wait.
+    pub(crate) async fn insert_allocated(
+        &self,
+        record: SessionRecord,
+    ) -> anyhow::Result<SessionRecord> {
+        self.update(|file| {
+            anyhow::ensure!(
+                !file.sessions.contains_key(&record.session_id),
+                "public session id already exists"
+            );
+            let mut record = record.clone();
+            file.next_use_order = file.next_use_order.saturating_add(1);
+            record.last_used_order = file.next_use_order;
+            file.sessions
+                .insert(record.session_id.clone(), record.clone());
+            Ok(record)
+        })
+        .await
+    }
+    pub(crate) fn capture(&self, id: &str, through: u64) {
+        if let Some(record) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get_mut(id)
+        {
+            record.captured_through = record.captured_through.max(through);
+        }
+        self.notify();
+        self.schedule_persist();
+    }
+    pub(crate) async fn complete(
+        &self,
+        id: &str,
+        through: u64,
+        completion: BrokerCompletion,
+    ) -> anyhow::Result<()> {
+        self.update(|file| {
+            if let Some(record) = file.sessions.get_mut(id) {
+                if let Some(existing) = &record.completion {
+                    anyhow::ensure!(*existing == completion, "conflicting exec completion");
+                } else {
+                    record.completion = Some(completion.clone());
+                }
+                record.captured_through = record.captured_through.max(through);
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn rebind_target(&self, id: &str, target: &str) -> anyhow::Result<()> {
+        self.update(|file| {
+            if let Some(record) = file.sessions.get_mut(id) {
+                record.target = target.to_owned();
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn set_intent(&self, id: &str, cause: ExecCloseCause) -> anyhow::Result<()> {
+        self.update(|file| {
+            if let Some(record) = file.sessions.get_mut(id) {
+                record.intent.get_or_insert(cause);
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) fn publish_delivered(&self, id: &str, through: u64, terminal: bool) {
+        if let Some(record) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get_mut(id)
+        {
+            let through = through.max(record.delivery.through_offset());
+            record.delivery = if terminal || record.delivery.terminal_delivered() {
+                SessionDelivery::TerminalDelivered(through)
+            } else {
+                SessionDelivery::Pending(through)
+            };
+        }
+        self.notify();
+        self.schedule_persist();
+    }
+    fn schedule_persist(&self) {
+        let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
+        if task.is_none() {
+            let delivery = Arc::downgrade(&self.delivery);
+            let inner = self.inner.clone();
+            let path = self.path.clone();
+            let persistence = self.persistence.clone();
+            let notify = self.delivery.notify.clone();
+            *task = Some(tokio::spawn(async move {
+                loop {
+                    notify.notified().await;
+                    if delivery.upgrade().is_none() {
+                        return;
+                    }
+                    loop {
+                        let _writer = persistence.lock().await;
+                        let candidate = inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        let file = path.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || persist_file(&file, &candidate))
+                                .await;
+                        if matches!(result, Ok(Ok(()))) {
+                            break;
+                        }
+                        drop(_writer);
+                        tracing::warn!("failed to persist exec session updates; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }));
+        }
+        self.delivery.notify.notify_one();
+    }
+    pub async fn record_use(&self, id: &str) -> anyhow::Result<()> {
+        self.update(|file| {
+            file.next_use_order = file.next_use_order.saturating_add(1);
+            if let Some(record) = file.sessions.get_mut(id) {
+                record.last_used_order = file.next_use_order;
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
+        self.update(|file| {
+            file.sessions.remove(id);
+            Ok(())
+        })
+        .await?;
+        self.capacity_changed.notify_waiters();
+        Ok(())
+    }
     pub(crate) async fn claim_eviction(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Option<SessionRecord>> {
-        let mut guard = self.inner.lock().await;
-        anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
-        let Some(victim) = guard
+        self.update(|file| {
+            anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
+            let victim = file
+                .sessions
+                .values()
+                .filter(|record| record.intent.is_none())
+                .min_by_key(|record| {
+                    (
+                        u8::from(record.completion.is_none()),
+                        record.last_used_order,
+                    )
+                })
+                .cloned();
+            if let Some(victim) = &victim {
+                file.sessions.get_mut(&victim.session_id).unwrap().intent =
+                    Some(ExecCloseCause::CapacityEvicted);
+            }
+            Ok(victim)
+        })
+        .await
+    }
+    pub(crate) async fn evicting_records(&self) -> Vec<SessionRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .sessions
             .values()
-            .filter(|record| !record.evicting)
-            .min_by_key(eviction_order)
+            .filter(|record| record.intent.is_some())
             .cloned()
-        else {
-            return Ok(None);
-        };
-        let mut candidate = guard.clone();
-        candidate
+            .collect()
+    }
+    pub(crate) fn needs_retirement_recovery(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .sessions
-            .get_mut(&victim.session_id)
-            .unwrap()
-            .evicting = true;
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(Some(victim))
+            .values()
+            .any(|record| record.intent.is_some())
     }
-
-    pub async fn set_evicting(&self, session_id: &str, evicting: bool) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        let Some(existing) = guard.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if existing.evicting == evicting {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.evicting = evicting;
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
-    }
-
-    pub async fn mark_finished(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        let Some(existing) = guard.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if existing.finished {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.finished = true;
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
-    }
-
-    /// Keep the terminal event before acknowledging retirement at the daemon.
-    pub async fn mark_exited(
+    pub(crate) async fn records_for_daemon_instance(
         &self,
-        session_id: &str,
-        exit: remote_exec_proto::wire_contract::ExecExit,
-    ) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        let Some(existing) = guard.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if existing.finished && existing.terminal_exit.as_ref() == Some(&exit) {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.finished = true;
-            record.terminal_exit = Some(exit);
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
+        daemon: &str,
+        instance: &str,
+    ) -> Vec<SessionRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .values()
+            .filter(|record| {
+                record.completion.is_none()
+                    && record.daemon_id == daemon
+                    && record.daemon_instance_id == instance
+            })
+            .cloned()
+            .collect()
     }
-
-    pub(crate) async fn mark_capture_failed(
-        &self,
-        session_id: &str,
-        error: remote_exec_proto::error::Error,
-    ) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        let Some(existing) = guard.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if existing.finished && existing.terminal_error.as_ref() == Some(&error) {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.finished = true;
-            record.terminal_error = Some(error);
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
-    }
-
-    fn bump_use_order(store: &mut StoreFile) -> u64 {
-        store.next_use_order = store.next_use_order.saturating_add(1);
-        store.next_use_order
-    }
-
     #[cfg(test)]
-    pub async fn insert(&self, record: SessionRecord) -> anyhow::Result<SessionRecord> {
-        self.insert_allocated(record).await
+    pub async fn set_delivered_offset(&self, id: &str, offset: u64) -> anyhow::Result<()> {
+        self.publish_delivered(id, offset, false);
+        let _writer = self.persistence.lock().await;
+        let candidate = self.inner.lock().unwrap().clone();
+        persist_file(&self.path, &candidate)
     }
-
-    pub(crate) async fn insert_allocated(
-        &self,
-        mut record: SessionRecord,
-    ) -> anyhow::Result<SessionRecord> {
-        let mut guard = self.inner.lock().await;
-        if guard.sessions.contains_key(&record.session_id) {
-            bail!("public session id `{}` already exists", record.session_id);
-        }
-        let mut candidate = guard.clone();
-        record.last_used_order = Self::bump_use_order(&mut candidate);
-        candidate
-            .sessions
-            .insert(record.session_id.clone(), record.clone());
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(record)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub async fn insert_new(
         &self,
@@ -360,395 +456,212 @@ impl SessionStore {
         session_command: String,
         transcript_endpoint: TranscriptEndpoint,
     ) -> anyhow::Result<SessionRecord> {
-        let mut guard = self.inner.lock().await;
-        let mut candidate = guard.clone();
-        let session_id = loop {
-            let session_id = remote_exec_host::ids::new_public_session_id();
-            if !candidate.sessions.contains_key(&session_id) {
-                break session_id;
-            }
-        };
-        let record = SessionRecord {
-            session_id,
+        self.insert_allocated(SessionRecord {
+            session_id: remote_exec_host::ids::new_public_session_id(),
             target,
             daemon_id,
             daemon_session_id,
             daemon_instance_id,
             session_command,
-            delivered_offset: 0,
-            last_used_order: Self::bump_use_order(&mut candidate),
-            finished: false,
-            terminal_exit: None,
-            terminal_error: None,
-            evicting: false,
+            captured_through: 0,
+            completion: None,
+            delivery: SessionDelivery::Pending(0),
+            intent: None,
+            last_used_order: 0,
             transcript_endpoint,
-        };
-        candidate
-            .sessions
-            .insert(record.session_id.clone(), record.clone());
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(record)
-    }
-
-    pub async fn get(&self, session_id: &str) -> Option<SessionRecord> {
-        self.inner.lock().await.sessions.get(session_id).cloned()
-    }
-
-    pub(crate) async fn evicting_records(&self) -> Vec<SessionRecord> {
-        self.inner
-            .lock()
-            .await
-            .sessions
-            .values()
-            .filter(|record| record.evicting)
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn needs_retirement_recovery(&self) -> bool {
-        self.inner
-            .try_lock()
-            .map(|store| store.sessions.values().any(|record| record.evicting))
-            .unwrap_or(true)
-    }
-
-    #[cfg(test)]
-    pub async fn set_delivered_offset(&self, session_id: &str, offset: u64) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        if !guard.sessions.contains_key(session_id) {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        let order = Self::bump_use_order(&mut candidate);
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.delivered_offset = record.delivered_offset.max(offset);
-            record.last_used_order = order;
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
-    }
-
-    /// Publish a caller-visible cursor without waiting for persistence at the
-    /// tool-result boundary. One store-owned worker coalesces monotonic updates.
-    pub(crate) fn publish_delivered(&self, session_id: &str, offset: u64) {
-        self.delivery
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(session_id.to_string())
-            .and_modify(|current| *current = (*current).max(offset))
-            .or_insert(offset);
-        let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
-        if task.is_none() {
-            let delivery = Arc::downgrade(&self.delivery);
-            let notify = self.delivery.notify.clone();
-            let inner = self.inner.clone();
-            let path = self.path.clone();
-            *task = Some(tokio::spawn(async move {
-                loop {
-                    let notified = notify.notified();
-                    let Some(updates) = delivery.upgrade() else {
-                        return;
-                    };
-                    let batch = std::mem::take(
-                        &mut *updates.pending.lock().unwrap_or_else(|p| p.into_inner()),
-                    );
-                    drop(updates);
-                    if batch.is_empty() {
-                        notified.await;
-                        continue;
-                    }
-                    let mut guard = inner.lock().await;
-                    let mut candidate = guard.clone();
-                    for (session_id, offset) in &batch {
-                        if let Some(record) = candidate.sessions.get_mut(session_id) {
-                            record.delivered_offset = record.delivered_offset.max(*offset);
-                        }
-                    }
-                    match persist_file(&path, &candidate) {
-                        Ok(()) => *guard = candidate,
-                        Err(error) => {
-                            tracing::warn!(%error, "failed to persist published exec cursors; retrying");
-                            drop(guard);
-                            if let Some(updates) = delivery.upgrade() {
-                                let mut pending =
-                                    updates.pending.lock().unwrap_or_else(|p| p.into_inner());
-                                for (session_id, offset) in batch {
-                                    pending
-                                        .entry(session_id)
-                                        .and_modify(|current| *current = (*current).max(offset))
-                                        .or_insert(offset);
-                                }
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    }
-                }
-            }));
-        }
-        self.delivery.notify.notify_one();
-    }
-
-    pub async fn record_use(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        if !guard.sessions.contains_key(session_id) {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        let order = Self::bump_use_order(&mut candidate);
-        if let Some(record) = candidate.sessions.get_mut(session_id) {
-            record.last_used_order = order;
-        }
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        Ok(())
-    }
-
-    pub async fn remove(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        if !guard.sessions.contains_key(session_id) {
-            return Ok(());
-        }
-        let mut candidate = guard.clone();
-        let removed = candidate.sessions.remove(session_id);
-        self.persist(&candidate).await?;
-        *guard = candidate;
-        self.capacity_changed.notify_waiters();
-        if let Some(record) = removed {
-            tracing::info!(
-                session_id = %record.session_id,
-                target = %record.target,
-                daemon_session_id = %record.daemon_session_id,
-                "removed broker session mapping"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn records_for_daemon_instance(
-        &self,
-        daemon_id: &str,
-        instance: &str,
-    ) -> Vec<SessionRecord> {
-        self.inner
-            .lock()
-            .await
-            .sessions
-            .values()
-            .filter(|record| {
-                !record.finished
-                    && record.daemon_id == daemon_id
-                    && record.daemon_instance_id == instance
-            })
-            .cloned()
-            .collect()
-    }
-
-    async fn persist(&self, store: &StoreFile) -> anyhow::Result<()> {
-        persist_file(&self.path, store)
+        })
+        .await
     }
 }
-
-fn persist_file(path: &std::path::Path, store: &StoreFile) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec_pretty(store).context("encoding broker session state")?;
-    remote_exec_host::state_lock::write_atomic(path, &bytes)
-        .with_context(|| format!("persisting broker session state `{}`", path.display()))
-}
-
-fn eviction_order(record: &&SessionRecord) -> (u8, u64) {
-    let priority = u8::from(!record.finished);
-    (priority, record.last_used_order)
+fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(file)?;
+    remote_exec_host::state_lock::write_atomic(path, &bytes).context("persisting broker exec state")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionRecord, SessionStore, TranscriptEndpoint};
-
-    fn record(session_id: &str, target: &str, instance: &str) -> SessionRecord {
-        SessionRecord {
-            session_id: session_id.to_string(),
-            target: target.to_string(),
-            daemon_id: format!("daemon-{target}"),
-            daemon_session_id: format!("daemon-session-{session_id}"),
-            daemon_instance_id: instance.to_string(),
-            session_command: "echo hi".to_string(),
-            delivered_offset: 0,
-            last_used_order: 0,
-            finished: false,
-            terminal_exit: None,
-            terminal_error: None,
-            evicting: false,
-            transcript_endpoint: TranscriptEndpoint::EmbeddedLocal,
-        }
-    }
-
-    #[tokio::test]
-    async fn records_and_cursors_round_trip_through_the_state_file() {
+    use super::*;
+    use remote_exec_proto::wire_contract::{ProcessExit, SourceOutcome, SourceTerminal};
+    async fn store() -> (tempfile::TempDir, SessionStore, SessionRecord) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a", 64)
+        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
             .await
             .unwrap();
-        let session_id = remote_exec_host::ids::new_public_session_id();
-        store
-            .insert(record(&session_id, "target-a", "instance-a"))
+        let record = store
+            .insert_new(
+                "target".into(),
+                "daemon".into(),
+                "private".into(),
+                "instance".into(),
+                "command".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
             .await
             .unwrap();
-        store.set_delivered_offset(&session_id, 42).await.unwrap();
-        drop(store);
-
-        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
-        let restored = loaded.get(&session_id).await.unwrap();
-        assert_eq!(restored.target, "target-a");
-        assert_eq!(restored.daemon_id, "daemon-target-a");
-        assert_eq!(restored.delivered_offset, 42);
+        (dir, store, record)
     }
-
-    #[tokio::test]
-    async fn terminal_capture_error_survives_reload_without_a_success_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a", 64)
-            .await
-            .unwrap();
-        store
-            .insert(record("sess-failed", "target-a", "instance-a"))
-            .await
-            .unwrap();
-        let error = remote_exec_proto::error::Error::new(
-            remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed,
-            "capture storage failed",
-        )
-        .with_operation("exec_capture");
-        store
-            .mark_capture_failed("sess-failed", error.clone())
-            .await
-            .unwrap();
-        drop(store);
-        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
-        let restored = reloaded.get("sess-failed").await.unwrap();
-        assert!(restored.finished);
-        assert!(restored.terminal_exit.is_none());
-        assert_eq!(restored.terminal_error, Some(error));
+    fn completion() -> BrokerCompletion {
+        BrokerCompletion::Captured(SourceTerminal {
+            final_offset: 0,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(23)),
+            wall_time_ms: 12,
+        })
     }
-
-    #[tokio::test]
-    async fn public_ids_keep_the_documented_format_and_length() {
-        let id = remote_exec_host::ids::new_public_session_id();
-        assert_eq!(id.len(), 37);
-        assert!(id.starts_with("sess_"));
-        let uuid = &id[5..];
-        assert!(
-            uuid.chars()
-                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-        );
-        let parsed = uuid::Uuid::parse_str(uuid).unwrap();
-        assert_eq!(parsed.get_version_num(), 4);
+    async fn flush(store: &SessionStore) {
+        let _writer = store.persistence.lock().await;
+        let snapshot = store.inner.lock().unwrap().clone();
+        persist_file(&store.path, &snapshot).unwrap();
     }
-
     #[tokio::test]
-    async fn state_for_another_broker_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a", 64)
+    async fn records_and_zero_byte_terminal_delivery_round_trip() {
+        let (dir, store, record) = store().await;
+        store
+            .complete(&record.session_id, 0, completion())
+            .await
+            .unwrap();
+        store.publish_delivered(&record.session_id, 0, true);
+        flush(&store).await;
+        let loaded = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
+            .await
+            .unwrap();
+        let restored = loaded.snapshot(&record.session_id).unwrap();
+        assert_eq!(restored.delivery, SessionDelivery::TerminalDelivered(0));
+        assert_eq!(restored.completion, Some(completion()));
+    }
+    #[tokio::test]
+    async fn one_immutable_result_survives_intent_and_conflicting_commit() {
+        let (_dir, store, record) = store().await;
+        store
+            .complete(&record.session_id, 0, completion())
             .await
             .unwrap();
         store
-            .insert(record(
-                &remote_exec_host::ids::new_public_session_id(),
-                "target-a",
-                "instance-a",
-            ))
+            .set_intent(&record.session_id, ExecCloseCause::Abandoned)
             .await
             .unwrap();
-        assert!(
-            SessionStore::load(path.clone(), "broker-b", 64)
+        let other =
+            BrokerCompletion::SourceLost(remote_exec_proto::wire_contract::ExecSourceLost {
+                reason: remote_exec_proto::wire_contract::ExecLossReason::SourceGone,
+                error: None,
+                known_terminal: None,
+            });
+        assert!(store.complete(&record.session_id, 0, other).await.is_err());
+        let record = store.snapshot(&record.session_id).unwrap();
+        assert_eq!(record.completion, Some(completion()));
+        assert_eq!(record.intent, Some(ExecCloseCause::Abandoned));
+    }
+    #[tokio::test]
+    async fn delivery_and_capture_concurrent_with_disk_mutation_are_merged() {
+        let (_dir, store, record) = store().await;
+        let persisting = store.record_use(&record.session_id);
+        tokio::pin!(persisting);
+        assert!(futures_util::FutureExt::now_or_never(persisting.as_mut()).is_none());
+        store.capture(&record.session_id, 42);
+        store.publish_delivered(&record.session_id, 21, false);
+        persisting.await.unwrap();
+        let snapshot = store.snapshot(&record.session_id).unwrap();
+        assert_eq!(snapshot.captured_through, 42);
+        assert_eq!(snapshot.delivery, SessionDelivery::Pending(21));
+    }
+    #[tokio::test]
+    async fn candidate_claim_is_single_and_prefers_completed_history() {
+        let (_dir, store, first) = store().await;
+        let second = store
+            .insert_new(
+                "target".into(),
+                "daemon".into(),
+                "second".into(),
+                "instance".into(),
+                "command".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        store
+            .complete(&second.session_id, 0, completion())
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            store
+                .claim_eviction(&cancel)
                 .await
-                .is_err()
+                .unwrap()
+                .unwrap()
+                .session_id,
+            second.session_id
         );
-    }
-
-    #[tokio::test]
-    async fn corrupt_state_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        std::fs::write(&path, b"{not json").unwrap();
-        assert!(SessionStore::load(path, "broker-a", 64).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn concurrent_mutations_are_serialized_and_durable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let store = SessionStore::load(path.clone(), "broker-a", 64)
-            .await
-            .unwrap();
-        let mut tasks = Vec::new();
-        for _ in 0..32 {
-            let store = store.clone();
-            tasks.push(tokio::spawn(async move {
-                let id = remote_exec_host::ids::new_public_session_id();
-                store
-                    .insert(record(&id, "target-a", "instance-a"))
-                    .await
-                    .unwrap();
-                store.set_delivered_offset(&id, 7).await.unwrap();
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
-        let records = loaded.inner.lock().await.clone();
-        assert_eq!(records.sessions.len(), 32);
-        assert!(
-            records
-                .sessions
-                .values()
-                .all(|record| record.delivered_offset == 7)
-        );
-    }
-
-    #[tokio::test]
-    async fn finished_and_least_recent_mappings_are_selected_for_eviction() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 2)
-            .await
-            .unwrap();
-        store
-            .insert(record("sess-a", "target-a", "instance-a"))
-            .await
-            .unwrap();
-        store
-            .insert(record("sess-b", "target-a", "instance-a"))
-            .await
-            .unwrap();
-        store.record_use("sess-b").await.unwrap();
-
-        store.mark_finished("sess-b").await.unwrap();
         assert_eq!(
-            store.eviction_candidate().await.unwrap().session_id,
-            "sess-b"
+            store
+                .claim_eviction(&cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .session_id,
+            first.session_id
         );
-
-        store.remove("sess-b").await.unwrap();
-        assert_eq!(
-            store.eviction_candidate().await.unwrap().session_id,
-            "sess-a"
-        );
+        assert!(store.claim_eviction(&cancel).await.unwrap().is_none());
     }
-
     #[tokio::test]
-    async fn pending_mapping_reservations_count_against_capacity() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 1)
-            .await
-            .unwrap();
+    async fn capacity_reservations_return_on_drop_and_commit() {
+        let (_dir, store, _record) = store().await;
         let reservation = store.reserve_slot();
         assert_eq!(store.pending_count(), 1);
         drop(reservation);
         assert_eq!(store.pending_count(), 0);
+        store.reserve_slot().commit();
+        assert_eq!(store.pending_count(), 0);
+    }
+    #[tokio::test]
+    async fn wrong_principal_and_corrupt_store_fail_closed() {
+        let (dir, store, _record) = store().await;
+        assert!(
+            SessionStore::load(store.path.as_ref().clone(), "other-broker", 64)
+                .await
+                .is_err()
+        );
+        tokio::fs::write(dir.path().join("bad"), b"{bad")
+            .await
+            .unwrap();
+        assert!(
+            SessionStore::load(dir.path().join("bad"), "broker-a", 64)
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn legacy_metadata_is_rejected_before_its_records_are_deserialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let legacy = br#"{"version":1,"broker_id":"broker-a","sessions":{"old":{"finished":true,"terminal_exit":0,"delivered_offset":0}},"next_use_order":1}"#;
+        tokio::fs::write(&path, legacy).await.unwrap();
+        let error = match SessionStore::load(path.clone(), "broker-a", 64).await {
+            Ok(_) => panic!("legacy metadata must require explicit migration"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("unsupported broker session state version"));
+        assert!(message.contains("explicit migration"));
+        assert_eq!(tokio::fs::read(path).await.unwrap(), legacy);
+    }
+    #[tokio::test]
+    async fn concurrent_mutations_and_delivery_remain_monotonic() {
+        let (_dir, store, record) = store().await;
+        let mut jobs = Vec::new();
+        for offset in 0..16 {
+            let store = store.clone();
+            let id = record.session_id.clone();
+            jobs.push(tokio::spawn(async move {
+                store.publish_delivered(&id, offset, false);
+                store.record_use(&id).await.unwrap();
+            }));
+        }
+        for job in jobs {
+            job.await.unwrap();
+        }
+        assert_eq!(
+            store.snapshot(&record.session_id).unwrap().delivery,
+            SessionDelivery::Pending(15)
+        );
     }
 }

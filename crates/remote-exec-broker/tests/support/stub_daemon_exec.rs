@@ -24,6 +24,7 @@ pub enum ExecStartBehavior {
     ReplayGap,
     CaptureFailure,
     CaptureFailureFirst,
+    ZeroOutput,
 }
 
 pub(crate) async fn set_exec_start_behavior(state: &StubDaemonState, behavior: ExecStartBehavior) {
@@ -58,7 +59,8 @@ pub(super) async fn exec_start(
         ExecStartBehavior::Success
         | ExecStartBehavior::ReplayGap
         | ExecStartBehavior::CaptureFailure
-        | ExecStartBehavior::CaptureFailureFirst => serde_json::to_value(ExecControlResponse {
+        | ExecStartBehavior::CaptureFailureFirst
+        | ExecStartBehavior::ZeroOutput => serde_json::to_value(ExecControlResponse {
             daemon_session_id,
             daemon_instance_id,
             warnings,
@@ -124,48 +126,173 @@ pub(super) async fn exec_write(
     Ok(body)
 }
 
-pub(super) async fn attach(
+pub(super) async fn serve(
     stream: &mut remote_exec_mux::MuxStream,
     state: StubDaemonState,
+    kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
 ) -> anyhow::Result<()> {
+    use remote_exec_mux::{read_frame, write_json};
     use remote_exec_proto::generated::contract::MessageKind;
-    use remote_exec_proto::wire_contract::{
-        ExecAck, ExecAttach, ExecExit, ExecOutputChunk, OutputStream, ReplayInfo,
-    };
+    use remote_exec_proto::wire_contract::*;
+    match kind {
+        MessageKind::ExecOpen => match serde_json::from_slice::<ExecOpen>(body)? {
+            ExecOpen::Start(request) => {
+                let response = exec_start(state.clone(), request).await;
+                let id = state.daemon_session_id.lock().await.clone();
+                let delay = *state.exec_start_delay.lock().await;
+                let mut byte = [0; 1];
+                let sent = tokio::select! {_=tokio::time::sleep(delay)=>write_json(stream,MessageKind::ExecOpened,&response).await.is_ok(),_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>false};
+                let takeover = if sent {
+                    read_frame(stream).await.ok()
+                } else {
+                    None
+                };
+                if !takeover.is_some_and(|(kind, _)| kind == MessageKind::ExecTakeover) {
+                    state
+                        .exec_active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    state.exec_finished.send_replace(true);
+                    return Ok(());
+                }
+                state
+                    .exec_initial_ack_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                output(
+                    stream,
+                    state,
+                    &ExecResume {
+                        daemon_session_id: id,
+                        from_offset: 0,
+                    },
+                )
+                .await
+            }
+            ExecOpen::Resume(resume) => {
+                if resume.daemon_session_id != *state.daemon_session_id.lock().await
+                    || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    remote_exec_mux::write_error(
+                        stream,
+                        &DomainError::new(RpcErrorCode::UnknownSession, "Unknown daemon session"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                write_json(
+                    stream,
+                    MessageKind::ExecOpened,
+                    &ExecControlResponse {
+                        daemon_session_id: resume.daemon_session_id.clone(),
+                        daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
+                        warnings: Vec::new(),
+                    },
+                )
+                .await?;
+                output(stream, state, &resume).await
+            }
+        },
+        MessageKind::ExecStop => {
+            state
+                .exec_terminate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            state.exec_finished.send_replace(true);
+            write_json(stream, MessageKind::ExecStopped, &ExecStopped {}).await?;
+            Ok(())
+        }
+        MessageKind::ExecRelease => {
+            let release: ExecRelease = serde_json::from_slice(body)?;
+            state
+                .exec_release_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if state
+                .exec_release_unknown
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                remote_exec_mux::write_error(
+                    stream,
+                    &DomainError::new(
+                        RpcErrorCode::UnknownSession,
+                        "ownership index no longer has the source",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut blocked = state.exec_release_blocked.subscribe();
+            let mut byte = [0; 1];
+            while *blocked.borrow_and_update() {
+                tokio::select! {changed=blocked.changed()=>changed?,_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>return Ok(())}
+            }
+
+            if let ExecReleaseMode::Committed(offset) = release.mode {
+                let expected = if matches!(
+                    *state.exec_start_behavior.lock().await,
+                    ExecStartBehavior::ReplayGap
+                ) {
+                    103
+                } else if matches!(
+                    *state.exec_start_behavior.lock().await,
+                    ExecStartBehavior::ZeroOutput
+                ) {
+                    0
+                } else {
+                    16
+                };
+                anyhow::ensure!(
+                    offset == expected,
+                    "release must confirm exact terminal coordinate"
+                );
+            }
+            state
+                .exec_active
+                .store(false, std::sync::atomic::Ordering::Release);
+            write_json(stream, MessageKind::ExecReleased, &ExecReleased {}).await?;
+            Ok(())
+        }
+        MessageKind::ExecActivity => {
+            write_json(stream, MessageKind::ExecActivityAck, &ExecActivityAck {}).await?;
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+async fn output(
+    stream: &mut remote_exec_mux::MuxStream,
+    state: StubDaemonState,
+    request: &remote_exec_proto::wire_contract::ExecResume,
+) -> anyhow::Result<()> {
+    use remote_exec_mux::{read_frame, write_json};
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::wire_contract::*;
     let delay = *state.exec_attach_delay.lock().await;
     tokio::time::sleep(delay).await;
     let mut blocked = state.exec_attach_blocked.subscribe();
-    let mut byte = [0u8; 1];
+    let mut byte = [0; 1];
     while *blocked.borrow_and_update() {
-        tokio::select! {
-            changed = blocked.changed() => { changed?; }
-            _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => return Ok(()),
-        }
+        tokio::select! {changed=blocked.changed()=>changed?,_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>return Ok(())}
     }
-    let request: ExecAttach = serde_json::from_slice(body)?;
-    if request.daemon_session_id != *state.daemon_session_id.lock().await
-        || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)
-    {
-        remote_exec_mux::write_error(
+    let behavior = *state.exec_start_behavior.lock().await;
+    if matches!(behavior, ExecStartBehavior::ZeroOutput) {
+        write_json(
             stream,
-            &remote_exec_proto::error::Error::new(
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            ),
+            MessageKind::ExecTerminal,
+            &SourceTerminal {
+                final_offset: 0,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+                wall_time_ms: 1,
+            },
         )
         .await?;
+        tokio::io::AsyncWriteExt::shutdown(stream).await?;
         return Ok(());
     }
     if matches!(
-        *state.exec_start_behavior.lock().await,
+        behavior,
         ExecStartBehavior::CaptureFailure | ExecStartBehavior::CaptureFailureFirst
     ) {
-        if matches!(
-            *state.exec_start_behavior.lock().await,
-            ExecStartBehavior::CaptureFailure
-        ) {
-            remote_exec_mux::write_json(
+        let end = if matches!(behavior, ExecStartBehavior::CaptureFailure) {
+            write_json(
                 stream,
                 MessageKind::ReplayInfo,
                 &ReplayInfo {
@@ -175,100 +302,131 @@ pub(super) async fn attach(
                 },
             )
             .await?;
-            remote_exec_mux::write_json(
+            write_json(
                 stream,
                 MessageKind::ExecOutputChunk,
                 &ExecOutputChunk {
-                    seq: 0,
-                    stream: OutputStream::Stdout,
-                    text: "kept".to_owned(),
+                    from_offset: 0,
+                    text: "kept".into(),
                 },
             )
             .await?;
-        }
-        remote_exec_mux::write_error(
-            stream,
+            4
+        } else {
+            0
+        };
+        let error = remote_exec_mux::domain_to_wire(
             &DomainError::new(RpcErrorCode::FileWriteFailed, "replay capture failed")
                 .with_operation("exec_capture"),
+        );
+        write_json(
+            stream,
+            MessageKind::ExecTerminal,
+            &SourceTerminal {
+                final_offset: end,
+                outcome: SourceOutcome::CaptureFailed(CaptureFailure {
+                    error,
+                    process_exit: None,
+                }),
+                wall_time_ms: 1,
+            },
         )
         .await?;
-        state
-            .exec_active
-            .store(false, std::sync::atomic::Ordering::Release);
-        return Ok(());
-    }
-    if matches!(
-        *state.exec_start_behavior.lock().await,
-        ExecStartBehavior::ReplayGap
-    ) {
-        write_json_gap_replay(stream, &request, &state).await?;
-        return Ok(());
-    }
-    let mut finished = state.exec_finished.subscribe();
-    state
-        .exec_attach_calls
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let initial = *finished.borrow_and_update();
-    remote_exec_mux::write_json(
-        stream,
-        MessageKind::ReplayInfo,
-        &ReplayInfo {
-            gaps: Vec::new(),
-            earliest_offset: 0,
-            total_bytes: if initial { 16 } else { 5 },
-        },
-    )
-    .await?;
-    let mut offset = request.from_offset;
-    let chunks = [(0, "ready"), (5, "poll output")];
-    for (index, (start, text)) in chunks.into_iter().enumerate() {
-        if index == 1 && !initial {
-            while !*finished.borrow_and_update() {
-                tokio::select! {
-                    changed = finished.changed() => { changed?; }
-                    frame = remote_exec_mux::read_frame(stream) => { frame?; }
-                }
-            }
-        }
-        let end = start + text.len() as u64;
-        if offset < end {
-            let skip = offset.saturating_sub(start) as usize;
-            remote_exec_mux::write_json(
+    } else if matches!(behavior, ExecStartBehavior::ReplayGap) {
+        write_json(
+            stream,
+            MessageKind::ReplayInfo,
+            &ReplayInfo {
+                earliest_offset: 100,
+                total_bytes: 103,
+                gaps: Vec::new(),
+            },
+        )
+        .await?;
+        if request.from_offset < 100 {
+            write_json(
                 stream,
-                MessageKind::ExecOutputChunk,
-                &ExecOutputChunk {
-                    seq: start + skip as u64,
-                    stream: OutputStream::Stdout,
-                    text: text[skip..].to_string(),
+                MessageKind::ExecGap,
+                &GapInfo {
+                    from_offset: request.from_offset,
+                    to_offset: 100,
+                    reason: GapReason::ReplayOverflow,
                 },
             )
             .await?;
-            offset = end;
         }
-    }
-    remote_exec_mux::write_json(
-        stream,
-        MessageKind::ExecExit,
-        &ExecExit {
-            code: 0,
-            signal: None,
-            wall_time_ms: 500,
-        },
-    )
-    .await?;
-    loop {
-        let (kind, body) = remote_exec_mux::read_frame(stream).await?;
-        if kind == MessageKind::ExecAck && serde_json::from_slice::<ExecAck>(&body)?.terminal {
-            let ack: ExecAck = serde_json::from_slice(&body)?;
-            if request.daemon_session_id == *state.daemon_session_id.lock().await {
-                state
-                    .exec_active
-                    .store(false, std::sync::atomic::Ordering::Release);
+        if request.from_offset < 103 {
+            write_json(
+                stream,
+                MessageKind::ExecOutputChunk,
+                &ExecOutputChunk {
+                    from_offset: request.from_offset.max(100),
+                    text: "END"[(request.from_offset.max(100) - 100) as usize..].into(),
+                },
+            )
+            .await?;
+        }
+        write_json(
+            stream,
+            MessageKind::ExecTerminal,
+            &SourceTerminal {
+                final_offset: 103,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+                wall_time_ms: 1,
+            },
+        )
+        .await?;
+    } else {
+        state
+            .exec_attach_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut finished = state.exec_finished.subscribe();
+        let initial = *finished.borrow_and_update();
+        write_json(
+            stream,
+            MessageKind::ReplayInfo,
+            &ReplayInfo {
+                earliest_offset: 0,
+                total_bytes: if initial { 16 } else { 5 },
+                gaps: Vec::new(),
+            },
+        )
+        .await?;
+        let mut offset = request.from_offset;
+        for (index, (start, text)) in [(0, "ready"), (5, "poll output")].into_iter().enumerate() {
+            if index == 1 && !initial {
+                while !*finished.borrow_and_update() {
+                    tokio::select! {changed=finished.changed()=>changed?,frame=read_frame(stream)=>{frame?;}}
+                }
             }
-            remote_exec_mux::write_json(stream, MessageKind::ExecAck, &ack).await?;
-            return Ok(());
+            let end = start + text.len() as u64;
+            if offset < end {
+                let skip = offset.saturating_sub(start) as usize;
+                write_json(
+                    stream,
+                    MessageKind::ExecOutputChunk,
+                    &ExecOutputChunk {
+                        from_offset: start + skip as u64,
+                        text: text[skip..].into(),
+                    },
+                )
+                .await?;
+                offset = end;
+            }
         }
+        write_json(
+            stream,
+            MessageKind::ExecTerminal,
+            &SourceTerminal {
+                final_offset: 16,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+                wall_time_ms: 500,
+            },
+        )
+        .await?;
     }
+    tokio::io::AsyncWriteExt::shutdown(stream).await?;
+    Ok(())
 }
 
 async fn wait_transcript_response(
@@ -306,9 +464,7 @@ pub(super) async fn transcript(
             })
         })
         .await?;
-    let opened = store
-        .open_session(&open.public_session_id, "running")
-        .await?;
+    let opened = store.open_session(&open.public_session_id).await?;
     state
         .transcript_open_calls
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -324,6 +480,18 @@ pub(super) async fn transcript(
                     kind == MessageKind::RawData && bytes.len() as u64 == header.length,
                     "invalid transcript append"
                 );
+                if *state.transcript_rejected.borrow() == Some(MessageKind::TranscriptAppendHeader)
+                {
+                    remote_exec_mux::write_error(
+                        stream,
+                        &DomainError::new(
+                            RpcErrorCode::FileWriteFailed,
+                            "transcript archive append storage failed",
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 store
                     .append(&open.public_session_id, header.from_offset, &bytes)
                     .await?;
@@ -394,82 +562,24 @@ pub(super) async fn transcript(
                 .await?;
                 write_frame(stream, MessageKind::RawData, &bytes).await?;
             }
-            MessageKind::TranscriptClose => {
-                store.close(&open.public_session_id, "exited").await?;
-                return Ok(());
+            MessageKind::TranscriptSeal => {
+                let seal: TranscriptSeal = serde_json::from_slice(&body)?;
+                if *state.transcript_rejected.borrow() == Some(MessageKind::TranscriptSeal) {
+                    remote_exec_mux::write_error(
+                        stream,
+                        &DomainError::new(
+                            RpcErrorCode::FileWriteFailed,
+                            "transcript archive seal storage failed",
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                store.seal(&open.public_session_id, &seal).await?;
+                write_json(stream, MessageKind::TranscriptSealed, &TranscriptSealed {}).await?;
             }
-            other => anyhow::bail!("unexpected transcript request {other:?}"),
-        }
-    }
-}
 
-async fn write_json_gap_replay(
-    stream: &mut remote_exec_mux::MuxStream,
-    request: &remote_exec_proto::wire_contract::ExecAttach,
-    state: &StubDaemonState,
-) -> anyhow::Result<()> {
-    use remote_exec_mux::{read_frame, write_json};
-    use remote_exec_proto::generated::contract::MessageKind;
-    use remote_exec_proto::wire_contract::*;
-    write_json(
-        stream,
-        MessageKind::ReplayInfo,
-        &ReplayInfo {
-            earliest_offset: 100,
-            total_bytes: 103,
-            gaps: Vec::new(),
-        },
-    )
-    .await?;
-    if request.from_offset < 100 {
-        write_json(
-            stream,
-            MessageKind::ExecGap,
-            &GapInfo {
-                from_offset: request.from_offset,
-                to_offset: 100,
-                reason: GapReason::ReplayOverflow,
-            },
-        )
-        .await?;
-    }
-    if request.from_offset < 103 {
-        write_json(
-            stream,
-            MessageKind::ExecOutputChunk,
-            &ExecOutputChunk {
-                seq: 0,
-                stream: OutputStream::Stdout,
-                text: "END"[(request.from_offset.max(100) - 100) as usize..].to_owned(),
-            },
-        )
-        .await?;
-    }
-    write_json(
-        stream,
-        MessageKind::ExecExit,
-        &ExecExit {
-            code: 0,
-            signal: None,
-            wall_time_ms: 1,
-        },
-    )
-    .await?;
-    loop {
-        let (kind, body) = read_frame(stream).await?;
-        if kind == MessageKind::ExecAck {
-            let ack: ExecAck = serde_json::from_slice(&body)?;
-            if ack.terminal {
-                anyhow::ensure!(
-                    ack.through_offset == 103,
-                    "terminal ACK must use the actual logical total"
-                );
-                state
-                    .exec_active
-                    .store(false, std::sync::atomic::Ordering::Release);
-                write_json(stream, MessageKind::ExecAck, &ack).await?;
-                return Ok(());
-            }
+            other => anyhow::bail!("unexpected transcript request {other:?}"),
         }
     }
 }

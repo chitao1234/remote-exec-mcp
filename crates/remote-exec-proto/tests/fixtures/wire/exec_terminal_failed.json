@@ -1,0 +1,21 @@
+{
+  "final_offset": 10,
+  "outcome": {
+    "kind": "capture_failed",
+    "value": {
+      "error": {
+        "kind": "internal",
+        "code": "file_write_failed",
+        "message": "output write failed",
+        "details": {},
+        "retryable": false,
+        "operation": "exec_capture"
+      },
+      "process_exit": {
+        "kind": "code",
+        "value": 1
+      }
+    }
+  },
+  "wall_time_ms": 7
+}

@@ -4,7 +4,7 @@ use std::time::Duration;
 use remote_exec_proto::rpc::{
     ExecControlResponse, ExecStartRequest, ExecWarning, ExecWriteRequest, RpcErrorCode,
 };
-use remote_exec_proto::wire_contract::ExecTerminateResponse;
+use remote_exec_proto::wire_contract::ExecStopped;
 
 use crate::{AppState, HostRpcError, error::logged_bad_request, sandbox::SandboxAccess};
 
@@ -112,6 +112,13 @@ pub async fn exec_write_local(
         .ok_or_else(|| {
             logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
         })?;
+    if req.chars.is_empty() && req.pty_size.is_none() {
+        return Ok(ExecControlResponse {
+            daemon_session_id,
+            daemon_instance_id: state.daemon_instance_id.clone(),
+            warnings: Vec::new(),
+        });
+    }
     let permit = state
         .sessions
         .reserve_control(&daemon_session_id)
@@ -137,7 +144,7 @@ pub async fn exec_write_local(
             let mut session = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(logged_bad_request(RpcErrorCode::RequestTimeout, "session control request was cancelled before execution")),
-                _ = output.control_cancelled() => return Err(logged_bad_request(RpcErrorCode::UnknownSession, "session is stopping")),
+                _ = output.control_cancelled() => return Err(logged_bad_request(RpcErrorCode::StdinClosed, "session input is closed")),
                 result = tokio::time::timeout_at(deadline, preparing) => match result {
                     Ok(result) => result?,
                     Err(_) => return Err(logged_bad_request(RpcErrorCode::ExecSessionLockTimeout, "session control queue deadline expired")),
@@ -171,47 +178,28 @@ pub async fn exec_write_local(
         .map_err(|_| internal_error(anyhow::anyhow!("session control owner ended")))?
 }
 
-pub async fn exec_terminate_local(
+pub async fn exec_stop_local(
     state: Arc<AppState>,
     daemon_session_id: String,
-) -> Result<ExecTerminateResponse, HostRpcError> {
+) -> Result<ExecStopped, HostRpcError> {
     if !state.config.allow_exec {
         return Err(logged_bad_request(
             RpcErrorCode::ExecDisabled,
             "command execution is disabled by daemon config",
         ));
     }
-    if let Some(output) = state.sessions.output(&daemon_session_id).await {
-        output.stop_process().await.map_err(internal_error)?;
-    }
-    let mut session = match state
+    let output = state
         .sessions
-        .lock_with_timeout(&daemon_session_id, EXEC_WRITE_SESSION_LOCK_TIMEOUT)
+        .output(&daemon_session_id)
         .await
-    {
-        Ok(session) => session,
-        Err(SessionLockError::UnknownSession) => {
-            return Err(logged_bad_request(
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            ));
-        }
-        Err(SessionLockError::TimedOut) => {
-            return Err(crate::error::bad_request(
-                RpcErrorCode::ExecSessionLockTimeout,
-                format!("Timed out waiting for daemon session `{daemon_session_id}` lock"),
-            ));
-        }
-    };
-    session.terminate().await.map_err(internal_error)?;
-    let output = session.output_handle();
-    if !output.wait_finished(Duration::from_secs(5)).await {
-        return Err(crate::error::bad_request(
-            RpcErrorCode::RequestTimeout,
-            "timed out waiting for terminated exec output to drain",
-        ));
-    }
-    Ok(ExecTerminateResponse { terminated: true })
+        .ok_or_else(|| {
+            logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
+        })?;
+    output.request_stop();
+    state
+        .spawn_background_task("exec-stop", async move { output.stop_process().await })
+        .await;
+    Ok(ExecStopped {})
 }
 
 async fn prepare_exec_write_session(

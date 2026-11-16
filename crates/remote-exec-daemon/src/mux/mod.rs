@@ -12,8 +12,8 @@ use std::time::Duration;
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    ExecAttach, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck, ForwardRemove,
-    ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
+    ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister, ForwardRegisterAck,
+    ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
@@ -261,27 +261,33 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                             }
-                            Ok((MessageKind::ExecAttach, body)) => {
-                                match serde_json::from_slice::<ExecAttach>(&body) {
-                                    Ok(attach) => {
+                            Ok((MessageKind::ExecOpen, body)) => {
+                                match serde_json::from_slice::<ExecOpen>(&body) {
+                                    Ok(open) => {
                                         let worker_state = state.clone();
-                                        state.spawn_background_task("exec-attach-stream", async move {
-                                            exec::serve_attach(stream, attach, worker_state, cancel, ownership, broker_id).await;
+                                        state.spawn_background_task("exec-output-stream", async move {
+                                            exec::serve_open(stream, open, worker_state, cancel, ownership, broker_id, request_timeout).await;
                                             Ok(())
                                         }).await;
-                                    },
-                                    Err(error) => {
-                                        tracing::debug!(%error, "invalid ExecAttach preface");
                                     }
+                                    Err(error) => { let _ = remote_exec_mux::write_error(&mut stream,
+                                        &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                            format!("invalid exec open: {error}"))).await; }
                                 }
                             }
-                            Ok((MessageKind::ExecStartRequest, body)) => {
-                                let worker_state = state.clone();
-                                state.spawn_background_task("exec-start-stream", async move {
-                                    exec::serve_start(stream, &body, worker_state, cancel,
-                                        ownership, broker_id, request_timeout).await;
-                                    Ok(())
-                                }).await;
+                            Ok((MessageKind::ExecRelease, body)) => {
+                                match serde_json::from_slice::<ExecRelease>(&body) {
+                                    Ok(release) => {
+                                        let worker_state = state.clone();
+                                        state.spawn_background_task("exec-release-stream", async move {
+                                            exec::serve_release(stream, release, worker_state, cancel, ownership, broker_id).await;
+                                            Ok(())
+                                        }).await;
+                                    }
+                                    Err(error) => { let _ = remote_exec_mux::write_error(&mut stream,
+                                        &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                            format!("invalid exec release: {error}"))).await; }
+                                }
                             }
                             Ok((MessageKind::ExportOpen, body)) => {
                                 match serde_json::from_slice::<ExportOpen>(&body) {

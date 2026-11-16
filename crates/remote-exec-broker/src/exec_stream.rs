@@ -1,112 +1,50 @@
-//! Broker-side live exec session output stream.
+//! Output subscription and independently meaningful replay progress.
+use remote_exec_proto::wire_contract::{ExecReadFailure, GapInfo, ReplayInfo, SourceTerminal};
+use tokio::sync::mpsc;
 
-use remote_exec_host::exec::session::SessionEvent;
-use tokio::sync::{mpsc, oneshot};
-
-pub(crate) struct ExecAckRequest {
-    pub(crate) through_offset: u64,
-    pub(crate) terminal: bool,
-    pub(crate) caller_fetch: bool,
-    pub(crate) confirmed: Option<oneshot::Sender<()>>,
+#[derive(Debug)]
+pub(crate) enum ExecEvent {
+    Replay(ReplayInfo),
+    Output { from_offset: u64, text: String },
+    Gap(GapInfo),
+    Terminal(SourceTerminal),
+    ReadFailure(ExecReadFailure),
 }
-
 #[derive(Clone)]
-pub(crate) struct ExecAcker {
-    acks: mpsc::Sender<ExecAckRequest>,
+pub(crate) struct ExecProgressSender {
+    updates: mpsc::Sender<u64>,
 }
-
-impl ExecAcker {
-    pub(crate) fn notify_fetch(&self, through_offset: u64) {
-        // Caller LRU notifications do not gate output delivery. Capture ACKs
-        // remain owned by the relay and carry the actual saved offset.
-        let _ = self.acks.try_send(ExecAckRequest {
-            through_offset,
-            terminal: false,
-            caller_fetch: true,
-            confirmed: None,
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn acknowledge_fetch(&self, through_offset: u64) -> bool {
-        self.acks
-            .send(ExecAckRequest {
-                through_offset,
-                terminal: false,
-                caller_fetch: true,
-                confirmed: None,
-            })
-            .await
-            .is_ok()
+impl ExecProgressSender {
+    pub(crate) fn publish(&self, through: u64) {
+        let _ = self.updates.try_send(through);
     }
 }
-use tokio::task::JoinHandle;
-
-/// Events and acknowledgement channel for one attached session.
 pub(crate) struct ExecStream {
-    events: mpsc::Receiver<SessionEvent>,
-    acks: mpsc::Sender<ExecAckRequest>,
-    tasks: Vec<JoinHandle<()>>,
+    events: mpsc::Receiver<ExecEvent>,
+    progress: ExecProgressSender,
+    task: tokio::task::JoinHandle<()>,
 }
-
 impl ExecStream {
     pub(crate) fn new(
-        events: mpsc::Receiver<SessionEvent>,
-        acks: mpsc::Sender<ExecAckRequest>,
-        tasks: Vec<JoinHandle<()>>,
+        events: mpsc::Receiver<ExecEvent>,
+        updates: mpsc::Sender<u64>,
+        task: tokio::task::JoinHandle<()>,
     ) -> Self {
         Self {
             events,
-            acks,
-            tasks,
+            progress: ExecProgressSender { updates },
+            task,
         }
     }
-
-    pub(crate) async fn recv(&mut self) -> Option<SessionEvent> {
+    pub(crate) async fn recv(&mut self) -> Option<ExecEvent> {
         self.events.recv().await
     }
-
-    pub(crate) async fn acknowledge(&self, through_offset: u64) {
-        let _ = self
-            .acks
-            .send(ExecAckRequest {
-                through_offset,
-                terminal: false,
-                caller_fetch: false,
-                confirmed: None,
-            })
-            .await;
-    }
-
-    pub(crate) async fn acknowledge_terminal(&self, through_offset: u64) -> bool {
-        let (written, confirmed) = oneshot::channel();
-        if self
-            .acks
-            .send(ExecAckRequest {
-                through_offset,
-                terminal: true,
-                caller_fetch: false,
-                confirmed: Some(written),
-            })
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        confirmed.await.is_ok()
-    }
-
-    pub(crate) fn acker(&self) -> ExecAcker {
-        ExecAcker {
-            acks: self.acks.clone(),
-        }
+    pub(crate) fn saved(&self, through: u64) {
+        self.progress.publish(through);
     }
 }
-
 impl Drop for ExecStream {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.task.abort();
     }
 }

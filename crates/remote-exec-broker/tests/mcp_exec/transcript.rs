@@ -186,7 +186,7 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
         assert_eq!(
             retired,
             ReadinessWaitOutcome::Ready,
-            "terminal ACK did not release its source session"
+            "explicit release did not retire its source session"
         );
         assert_eq!(
             fixture.exec_attach_count(),
@@ -242,4 +242,185 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
         assert_eq!(next.structured_content["status"], "exited");
         assert_eq!(next.structured_content["next_offset"], 103);
     }
+}
+
+#[tokio::test]
+async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_without_restart() {
+    use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+    for rejected in [
+        MessageKind::TranscriptAppendHeader,
+        MessageKind::TranscriptSeal,
+    ] {
+        let fixture = fixture(500).await;
+        fixture.reject_transcript(Some(rejected));
+        fixture.block_exec_release_after_unknown();
+        let started = fixture
+            .call_tool(
+                "exec_command",
+                serde_json::json!({
+                    "target":"local", "cmd":"archive failure", "yield_time_ms":200,
+                }),
+            )
+            .await;
+        let failed = if rejected == MessageKind::TranscriptSeal {
+            let id = started.structured_content["session_id"].as_str().unwrap();
+            fixture.finish_exec_session();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let fetched = fixture
+                        .call_tool(
+                            "write_stdin",
+                            serde_json::json!({"session_id":id,"yield_time_ms":1000}),
+                        )
+                        .await;
+                    if fetched.structured_content["status"] != "running" {
+                        break fetched;
+                    }
+                }
+            })
+            .await
+            .expect("a hard seal error must end capture instead of reattaching forever")
+        } else {
+            started
+        };
+        assert_eq!(failed.structured_content["status"], "lost");
+        assert!(failed.structured_content["exit_code"].is_null());
+        assert_eq!(
+            failed.structured_content["error"]["code"],
+            "file_write_failed"
+        );
+        assert!(failed.text_output.contains("storage failed"));
+        let waiting = poll_until_ready(
+            100,
+            Duration::from_millis(10),
+            || async { fixture.exec_release_calls() >= 2 },
+            || false,
+        )
+        .await;
+        assert_eq!(waiting, ReadinessWaitOutcome::Ready);
+        let config =
+            remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
+                .await
+                .unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(config.state_dir().join("sessions.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let record = stored["sessions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        let lost = &record["completion"]["value"];
+        assert_eq!(record["completion"]["kind"], "source_lost");
+        assert_eq!(lost["reason"], "archive_unavailable");
+        assert_eq!(
+            lost.get("known_terminal").is_some(),
+            rejected == MessageKind::TranscriptSeal
+        );
+        assert_eq!(
+            fixture.exec_attach_count(),
+            1,
+            "hard archive IO must not enter the transport resume loop"
+        );
+        fixture.unblock_exec_release();
+        let released = poll_until_ready(
+            100,
+            Duration::from_millis(10),
+            || async { !fixture.exec_session_active() },
+            || false,
+        )
+        .await;
+        assert_eq!(released, ReadinessWaitOutcome::Ready);
+        fixture.reject_transcript(None);
+        fixture.set_exec_replay_gap().await;
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.call_tool(
+                "exec_command",
+                serde_json::json!({"target":"local","cmd":"next","yield_time_ms":250}),
+            ),
+        )
+        .await
+        .expect("archive failure must release admission without restarting broker");
+        assert_eq!(recovered.structured_content["status"], "exited");
+        assert_eq!(recovered.structured_content["next_offset"], 103);
+    }
+}
+
+#[tokio::test]
+async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_index() {
+    use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+    use std::time::Duration;
+    let fixture = super::support::spawners::spawn_broker_with_stub_daemon().await;
+    fixture.set_exec_zero_output().await;
+    fixture.block_exec_release_after_unknown();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.call_tool(
+            "exec_command",
+            serde_json::json!({"target":"builder-a","cmd":"empty","yield_time_ms":100}),
+        ),
+    )
+    .await
+    .expect("source retirement must not delay the terminal MCP result");
+    assert_eq!(result.structured_content["status"], "exited");
+    assert_eq!(result.structured_content["next_offset"], 0);
+    assert_eq!(result.structured_content["output"], "");
+    assert_eq!(result.structured_content["exit_code"], 0);
+    let retried = poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async { fixture.exec_release_calls() >= 2 },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        retried,
+        ReadinessWaitOutcome::Ready,
+        "UnknownSession from an index must not count as the resource receipt"
+    );
+    assert!(
+        fixture.exec_session_active(),
+        "blocked release still owns the source"
+    );
+    let config =
+        remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
+            .await
+            .unwrap();
+    let bytes = tokio::fs::read(config.state_dir().join("sessions.json"))
+        .await
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let records = stored["sessions"].as_object().unwrap();
+    assert_eq!(
+        records.len(),
+        1,
+        "delivered terminal must keep its release continuation until actual cleanup"
+    );
+    let record = records.values().next().unwrap();
+    assert_eq!(record["completion"]["kind"], "captured");
+    assert_eq!(record["delivery"]["kind"], "terminal_delivered");
+    assert_eq!(record["delivery"]["through_offset"], 0);
+    for obsolete in [
+        "finished",
+        "terminal_exit",
+        "terminal_error",
+        "delivered_offset",
+        "evicting",
+    ] {
+        assert!(record.get(obsolete).is_none());
+    }
+    fixture.unblock_exec_release();
+    let released = poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async { !fixture.exec_session_active() },
+        || false,
+    )
+    .await;
+    assert_eq!(released, ReadinessWaitOutcome::Ready);
 }

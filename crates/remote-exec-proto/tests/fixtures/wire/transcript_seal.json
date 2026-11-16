@@ -1,0 +1,18 @@
+{
+  "completion": {
+    "kind": "captured",
+    "value": {
+      "final_offset": 10,
+      "outcome": {
+        "kind": "exited",
+        "value": {
+          "kind": "signal",
+          "value": 15
+        }
+      },
+      "wall_time_ms": 5
+    }
+  },
+  "captured_through": 10,
+  "close_cause": "stopped"
+}

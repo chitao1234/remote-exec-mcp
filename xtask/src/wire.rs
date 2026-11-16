@@ -49,6 +49,7 @@ struct EnumDef {
     name: String,
     docs: Vec<String>,
     variants: Vec<VariantDef>,
+    tagging: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,7 @@ struct VariantDef {
     rust: String,
     wire: String,
     docs: Vec<String>,
+    payload: Option<TypeRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,19 +299,29 @@ fn parse_enum(item: &syn::ItemEnum) -> Result<EnumDef> {
     let name = item.ident.to_string();
     let type_docs = docs(&item.attrs);
     let attrs = serde_attrs(&item.attrs)?;
-    if attrs.contains_key("tag")
-        || attrs.contains_key("untagged")
-        || attrs.contains_key("transparent")
-    {
-        bail!("{name}: only unit enums are supported");
+    let tagging = match (attrs.get("tag"), attrs.get("content")) {
+        (Some(Some(tag)), Some(Some(content))) => Some((tag.clone(), content.clone())),
+        (None, None) => None,
+        _ => bail!("{name}: data enums require adjacent tag and content"),
+    };
+    if attrs.contains_key("untagged") || attrs.contains_key("transparent") {
+        bail!("{name}: untagged/transparent enums are not supported");
     }
     let rename_all = attrs.get("rename_all").cloned().flatten();
     let mut variants = Vec::new();
     let mut wire_names = BTreeSet::new();
     for variant in &item.variants {
-        if !matches!(variant.fields, Fields::Unit) {
-            bail!("{name}: enum variants must be unit variants");
-        }
+        let payload = match (&variant.fields, &tagging) {
+            (Fields::Unit, None) => None,
+            (Fields::Unnamed(fields), Some(_)) if fields.unnamed.len() == 1 => {
+                let payload = parse_type(&fields.unnamed[0].ty)?;
+                if matches!(payload, TypeRef::Vec(_)) {
+                    bail!("{name}: wrap vector enum payloads in a named struct");
+                }
+                Some(payload)
+            }
+            _ => bail!("{name}: use unit variants or adjacent tagged single-field variants"),
+        };
         let rust = variant.ident.to_string();
         let variant_attrs = serde_attrs(&variant.attrs)?;
         let wire = variant_attrs
@@ -329,12 +341,14 @@ fn parse_enum(item: &syn::ItemEnum) -> Result<EnumDef> {
             rust,
             wire,
             docs: docs(&variant.attrs),
+            payload,
         });
     }
     Ok(EnumDef {
         name,
         docs: type_docs,
         variants,
+        tagging,
     })
 }
 
@@ -361,6 +375,13 @@ fn validate(model: &Model) -> Result<()> {
         .iter()
         .map(|item| item.name.as_str())
         .collect();
+    for item in &model.enums {
+        for variant in &item.variants {
+            if let Some(payload) = &variant.payload {
+                validate_type(payload, &names)?;
+            }
+        }
+    }
     for item in &model.structs {
         for field in &item.fields {
             validate_type(&field.ty, &names)?;
@@ -404,26 +425,32 @@ fn validate_type(ty: &TypeRef, names: &BTreeSet<String>) -> Result<()> {
 }
 
 fn order(model: &Model) -> Result<Vec<OrderedItem<'_>>> {
-    let structs: BTreeMap<&str, &StructDef> = model
-        .structs
-        .iter()
-        .map(|item| (item.name.as_str(), item))
-        .collect();
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    let mut ordered = Vec::new();
-
+    let mut types = BTreeMap::new();
     for item in &model.enums {
-        ordered.push(OrderedItem::Enum(item));
+        types.insert(item.name.as_str(), OrderedItem::Enum(item));
     }
     for item in &model.structs {
-        visit_struct(item.name.as_str(), &structs, &mut state, &mut ordered)?;
+        types.insert(item.name.as_str(), OrderedItem::Struct(item));
+    }
+    let mut state = BTreeMap::new();
+    let mut ordered = Vec::new();
+    for name in types.keys() {
+        visit_type(name, &types, &mut state, &mut ordered)?;
     }
     Ok(ordered)
 }
 
-fn visit_struct<'a>(
+fn type_dependencies<'a>(ty: &'a TypeRef, dependencies: &mut Vec<&'a str>) {
+    match ty {
+        TypeRef::Named(name) => dependencies.push(name),
+        TypeRef::Vec(inner) => type_dependencies(inner, dependencies),
+        _ => {}
+    }
+}
+
+fn visit_type<'a>(
     name: &'a str,
-    structs: &BTreeMap<&'a str, &'a StructDef>,
+    types: &BTreeMap<&'a str, OrderedItem<'a>>,
     state: &mut BTreeMap<&'a str, u8>,
     ordered: &mut Vec<OrderedItem<'a>>,
 ) -> Result<()> {
@@ -433,21 +460,33 @@ fn visit_struct<'a>(
         _ => {}
     }
     state.insert(name, 1);
-    let item = structs
+    let item = *types
         .get(name)
-        .with_context(|| format!("missing struct `{name}`"))?;
-    for field in &item.fields {
-        if let TypeRef::Named(dep) = &field.ty {
-            if structs.contains_key(dep.as_str()) {
-                visit_struct(dep, structs, state, ordered)?;
+        .with_context(|| format!("missing wire type `{name}`"))?;
+    let mut dependencies = Vec::new();
+    match item {
+        OrderedItem::Struct(item) => {
+            for field in &item.fields {
+                type_dependencies(&field.ty, &mut dependencies);
+            }
+        }
+        OrderedItem::Enum(item) => {
+            for variant in &item.variants {
+                if let Some(payload) = &variant.payload {
+                    type_dependencies(payload, &mut dependencies);
+                }
             }
         }
     }
+    for dep in dependencies {
+        visit_type(dep, types, state, ordered)?;
+    }
     state.insert(name, 2);
-    ordered.push(OrderedItem::Struct(item));
+    ordered.push(item);
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum OrderedItem<'a> {
     Enum(&'a EnumDef),
     Struct(&'a StructDef),
@@ -459,7 +498,7 @@ fn render_types(items: &[OrderedItem<'_>]) -> String {
         "// @generated by `cargo xtask gen` from the wire_contract module. Do not edit.\n\n",
     );
     out.push_str("#pragma once\n\n");
-    out.push_str("#include <array>\n#include <cstdint>\n#include <string>\n#include <vector>\n\n");
+    out.push_str("#include <array>\n#include <cstdint>\n#include <memory>\n#include <string>\n#include <vector>\n\n");
     out.push_str("#include \"core/json_value.h\"\n\n");
     out.push_str("namespace remote_exec {\nnamespace wire {\n\n");
     out.push_str(
@@ -476,6 +515,10 @@ fn render_types(items: &[OrderedItem<'_>]) -> String {
 }
 
 fn render_enum_type(out: &mut String, item: &EnumDef) {
+    if item.tagging.is_some() {
+        render_sum_type(out, item);
+        return;
+    }
     render_docs(out, &item.docs, "");
     out.push_str(&format!("enum class {} {{\n", item.name));
     for variant in &item.variants {
@@ -483,6 +526,33 @@ fn render_enum_type(out: &mut String, item: &EnumDef) {
         out.push_str(&format!("    {},\n", variant.rust));
     }
     out.push_str("};\n\n");
+}
+
+fn render_sum_type(out: &mut String, item: &EnumDef) {
+    render_docs(out, &item.docs, "");
+    let name = &item.name;
+    out.push_str(&format!(
+        "class {name} {{\npublic:\n    enum class Kind {{\n"
+    ));
+    for variant in &item.variants {
+        out.push_str(&format!("        {},\n", variant.rust));
+    }
+    out.push_str("    };\n");
+    let first = &item.variants[0];
+    let first_ty = cpp_type(first.payload.as_ref().expect("sum payload"));
+    out.push_str(&format!(
+        "    {name}() : kind_(Kind::{}), payload_(std::make_shared<const {first_ty}>()) {{}}\n",
+        first.rust
+    ));
+    out.push_str("    Kind kind() const { return kind_; }\n");
+    for variant in &item.variants {
+        let ty = cpp_type(variant.payload.as_ref().expect("sum payload"));
+        let factory = snake_case(&variant.rust);
+        let kind = &variant.rust;
+        out.push_str(&format!("    static {name} {factory}(const {ty}& value) {{ return {name}(Kind::{kind}, std::make_shared<const {ty}>(value)); }}\n"));
+        out.push_str(&format!("    const {ty}* as_{factory}() const {{ return kind_ == Kind::{kind} ? static_cast<const {ty}*>(payload_.get()) : nullptr; }}\n"));
+    }
+    out.push_str(&format!("private:\n    {name}(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {{}}\n    Kind kind_;\n    std::shared_ptr<const void> payload_;\n}};\n\n"));
 }
 
 fn render_struct_type(out: &mut String, item: &StructDef) {
@@ -531,7 +601,11 @@ fn render_codecs_h(items: &[OrderedItem<'_>]) -> String {
                     "bool decode(const Json& value, {}* out, std::string* error);\n",
                     item.name
                 ));
-                out.push_str(&format!("Json encode({} value);\n\n", item.name));
+                if item.tagging.is_some() {
+                    out.push_str(&format!("Json encode(const {}& value);\n\n", item.name));
+                } else {
+                    out.push_str(&format!("Json encode({} value);\n\n", item.name));
+                }
             }
             OrderedItem::Struct(item) => {
                 out.push_str(&format!(
@@ -564,9 +638,18 @@ impl Usage {
     fn scan(items: &[OrderedItem<'_>]) -> Self {
         let mut usage = Self::default();
         for item in items {
-            if let OrderedItem::Struct(item) = item {
-                for field in &item.fields {
-                    usage.scan_type(&field.ty);
+            match item {
+                OrderedItem::Struct(item) => {
+                    for field in &item.fields {
+                        usage.scan_type(&field.ty);
+                    }
+                }
+                OrderedItem::Enum(item) => {
+                    for variant in &item.variants {
+                        if let Some(payload) = &variant.payload {
+                            usage.scan_type(payload);
+                        }
+                    }
                 }
             }
         }
@@ -708,6 +791,10 @@ fn render_codecs_cpp(items: &[OrderedItem<'_>]) -> String {
 }
 
 fn render_enum_codec(out: &mut String, item: &EnumDef) {
+    if item.tagging.is_some() {
+        render_sum_codec(out, item);
+        return;
+    }
     out.push_str(&format!(
         "bool decode(const Json& value, {}* out, std::string* error) {{\n",
         item.name
@@ -737,6 +824,25 @@ fn render_enum_codec(out: &mut String, item: &EnumDef) {
         ));
     }
     out.push_str("    }\n    return \"\";\n}\n\n");
+}
+
+fn render_sum_codec(out: &mut String, item: &EnumDef) {
+    let name = &item.name;
+    let (tag, content) = item.tagging.as_ref().expect("sum tagging");
+    out.push_str(&format!(
+        "bool decode(const Json& value, {name}* out, std::string* error) {{\n"
+    ));
+    out.push_str(&format!("    if (!value.is_object()) return fail(\"{name} must be an object\", error);\n    const auto tag = value.find(\"{tag}\");\n    const auto payload = value.find(\"{content}\");\n    if (tag == value.end() || !tag->is_string() || payload == value.end()) return fail(\"{name} requires {tag} and {content}\", error);\n    const std::string kind = tag->get<std::string>();\n"));
+    for variant in &item.variants {
+        let ty = variant.payload.as_ref().expect("sum payload");
+        out.push_str(&format!("    if (kind == \"{}\") {{\n        {} decoded{{}};\n        {}\n        *out = {name}::{}(decoded);\n        return true;\n    }}\n",variant.wire, cpp_type(ty), decode_scalar(ty, "*payload", "decoded", name), snake_case(&variant.rust)));
+    }
+    out.push_str(&format!("    return fail(\"unknown {name} kind\", error);\n}}\n\nJson encode(const {name}& value) {{\n    Json out = Json::object();\n    switch (value.kind()) {{\n"));
+    for variant in &item.variants {
+        let factory = snake_case(&variant.rust);
+        out.push_str(&format!("        case {name}::Kind::{}: {{\n            out[\"{tag}\"] = \"{}\";\n            out[\"{content}\"] = {};\n            return out;\n        }}\n", variant.rust, variant.wire, encode_scalar(variant.payload.as_ref().expect("sum payload"), &format!("*value.as_{factory}()"))));
+    }
+    out.push_str("    }\n    return out;\n}\n\n");
 }
 
 fn render_struct_codec(out: &mut String, item: &StructDef) {
@@ -1234,5 +1340,64 @@ fn quote_type(ty: &Type) -> String {
             .map(|segment| segment.ident.to_string())
             .unwrap_or_else(|| "<path>".to_string()),
         _ => "<type>".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tagged_payload_dependencies_precede_their_owner_and_generate_checked_accessors() {
+        let definition: syn::File = syn::parse_str(
+            r#"
+            #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+            pub enum Result { Exited(Exit), Failed(String) }
+            pub struct Exit { pub code: i32 }
+            pub struct Envelope { pub result: Result }
+            "#,
+        )
+        .unwrap();
+        let mut model = Model::default();
+        for item in definition.items {
+            match item {
+                Item::Struct(item) => model.structs.push(parse_struct(&item).unwrap()),
+                Item::Enum(item) => model.enums.push(parse_enum(&item).unwrap()),
+                _ => unreachable!(),
+            }
+        }
+        validate(&model).unwrap();
+        let ordered = order(&model).unwrap();
+        let header = render_types(&ordered);
+        assert!(header.find("struct Exit").unwrap() < header.find("class Result").unwrap());
+        assert!(header.find("class Result").unwrap() < header.find("struct Envelope").unwrap());
+        assert!(header.contains("const Exit* as_exited() const"));
+        assert!(header.contains("std::shared_ptr<const void> payload_"));
+        assert!(!header.contains("Optional<Exit>"));
+        let codec = render_codecs_cpp(&ordered);
+        assert!(codec.contains("Result::exited(decoded)"));
+        assert!(codec.contains("unknown Result kind"));
+    }
+
+    #[test]
+    fn rejects_ambiguous_enum_shapes_and_recursive_payloads() {
+        for definition in [
+            "pub enum Result { Exited(i32) }",
+            r#"#[serde(tag = "kind", content = "value")] pub enum Result { Exited }"#,
+            r#"#[serde(tag = "kind")] pub enum Result { Exited(i32) }"#,
+            r#"#[serde(tag = "kind", content = "value")] pub enum Result { Values(Vec<i32>) }"#,
+        ] {
+            let item: syn::ItemEnum = syn::parse_str(definition).unwrap();
+            assert!(parse_enum(&item).is_err());
+        }
+        let item: syn::ItemEnum = syn::parse_str(
+            r#"#[serde(tag = "kind", content = "value")] pub enum Result { Nested(Result) }"#,
+        )
+        .unwrap();
+        let model = Model {
+            enums: vec![parse_enum(&item).unwrap()],
+            ..Model::default()
+        };
+        assert!(order(&model).is_err());
     }
 }

@@ -1,9 +1,6 @@
 use remote_exec_mux::{read_frame, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::wire_contract::{
-    ExecExit, TerminalReason, TranscriptAck, TranscriptAppendHeader, TranscriptClose,
-    TranscriptOpen, TranscriptOpenResult, TranscriptRead, TranscriptReadResult, TranscriptStatus,
-};
+use remote_exec_proto::wire_contract::*;
 
 mod support;
 
@@ -73,7 +70,7 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
     assert_eq!(opened.received_offset, 0);
     assert_eq!(opened.total_bytes, 0);
     assert_eq!(opened.earliest_offset, 0);
-    assert_eq!(opened.status, TranscriptStatus::Running);
+    assert!(opened.seal.is_none());
     assert!(std::path::Path::new(&opened.path).exists());
 
     assert_eq!(append(&mut stream, 0, b"hello").await, 5);
@@ -104,23 +101,24 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
 
     write_json(
         &mut stream,
-        MessageKind::TranscriptClose,
-        &TranscriptClose {
-            total_bytes: 11,
-            exit: ExecExit {
-                code: 0,
-                signal: None,
+        MessageKind::TranscriptSeal,
+        &TranscriptSeal {
+            completion: BrokerCompletion::Captured(SourceTerminal {
+                final_offset: 11,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
                 wall_time_ms: 10,
-            },
-            terminal_reason: TerminalReason::Exited,
+            }),
+            captured_through: 11,
+            close_cause: None,
         },
     )
     .await
     .unwrap();
-    assert!(
-        read_frame(&mut stream).await.is_err(),
-        "sink should close after TranscriptClose"
+    assert_eq!(
+        read_frame(&mut stream).await.unwrap().0,
+        MessageKind::TranscriptSealed
     );
+    assert!(read_frame(&mut stream).await.is_err());
 
     assert_eq!(
         std::fs::read_to_string(&opened.path).unwrap(),
@@ -128,7 +126,12 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
     );
     let sidecar =
         std::fs::read_to_string(std::path::Path::new(&opened.path).with_extension("json")).unwrap();
-    assert!(sidecar.contains("\"status\":\"exited\""), "{sidecar}");
+    let metadata: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+    assert_eq!(metadata["seal"]["completion"]["kind"], "captured");
+    assert_eq!(
+        metadata["seal"]["completion"]["value"]["outcome"]["value"]["value"],
+        0
+    );
 }
 
 #[tokio::test]
@@ -354,24 +357,31 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
     assert_eq!(append(&mut stream, 100, b"END").await, 103);
     write_json(
         &mut stream,
-        MessageKind::TranscriptClose,
-        &TranscriptClose {
-            total_bytes: 103,
-            exit: ExecExit {
-                code: 0,
-                signal: None,
+        MessageKind::TranscriptSeal,
+        &TranscriptSeal {
+            completion: BrokerCompletion::Captured(SourceTerminal {
+                final_offset: 103,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
                 wall_time_ms: 1,
-            },
-            terminal_reason: TerminalReason::Exited,
+            }),
+            captured_through: 103,
+            close_cause: None,
         },
     )
     .await
     .unwrap();
+    assert_eq!(
+        read_frame(&mut stream).await.unwrap().0,
+        MessageKind::TranscriptSealed
+    );
     assert!(read_frame(&mut stream).await.is_err());
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
     let (mut stream, reopened) = open_sink(&mux, "sess_gap_range").await;
     assert_eq!(reopened.received_offset, 103);
-    assert_eq!(reopened.status, TranscriptStatus::Exited);
+    assert!(matches!(
+        reopened.seal.as_ref().map(|seal| &seal.completion),
+        Some(BrokerCompletion::Captured(_))
+    ));
     for (requested, actual, physical, expected) in
         [(0, 0, 0, b"pre".as_slice()), (3, 100, 3, b"END".as_slice())]
     {

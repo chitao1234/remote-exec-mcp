@@ -8,14 +8,14 @@ mod support;
 
 async fn create(mux: &support::mux_client::TestMux, command: &str) -> remote_exec_mux::MuxStream {
     mux.write_request(
-        RpcOperation::ExecStart,
-        &ExecStartRequest {
+        RpcOperation::ExecOpen,
+        &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
             cmd: command.into(),
             workdir: None,
             shell: None,
             tty: false,
             login: Some(false),
-        },
+        }),
     )
     .await
 }
@@ -30,7 +30,7 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
         .await;
         let first = support::mux_client::connect(fixture.addr, "old-owner").await;
         let mut output = create(&first, command).await;
-        let old: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecStart)
+        let old: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
             .await
             .unwrap();
         support::exec::accept_start(&mut output).await;
@@ -49,7 +49,7 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
             loop {
                 let mut attempt = create(&other, "printf reclaimed").await;
                 let (kind, body) = read_frame(&mut attempt).await.unwrap();
-                if kind == MessageKind::ExecStartResponse {
+                if kind == MessageKind::ExecOpened {
                     let new: ExecControlResponse = serde_json::from_slice(&body).unwrap();
                     assert_ne!(new.daemon_session_id, old.daemon_session_id);
                     support::exec::accept_start(&mut attempt).await;
@@ -77,7 +77,7 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
     .await;
     let first = support::mux_client::connect(fixture.addr, "same-owner").await;
     let mut output = create(&first, "printf retained; sleep 30").await;
-    let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecStart)
+    let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
@@ -88,19 +88,96 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
     let mut restored = support::exec::attach(&replacement, &response.daemon_session_id, 0).await;
     assert_eq!(
         read_frame(&mut restored).await.unwrap().0,
+        MessageKind::ExecOpened
+    );
+    assert_eq!(
+        read_frame(&mut restored).await.unwrap().0,
         MessageKind::ReplayInfo
     );
     let mut stop = replacement
         .write_request(
-            RpcOperation::ExecTerminate,
-            &remote_exec_proto::wire_contract::ExecTerminateRequest {
+            RpcOperation::ExecStop,
+            &remote_exec_proto::wire_contract::ExecStop {
                 daemon_session_id: response.daemon_session_id,
+                cause: remote_exec_proto::wire_contract::ExecCloseCause::Stopped,
             },
         )
         .await;
-    let terminated: remote_exec_proto::wire_contract::ExecTerminateResponse =
-        read_response_json(&mut stop, RpcOperation::ExecTerminate)
+    let terminated: remote_exec_proto::wire_contract::ExecStopped =
+        read_response_json(&mut stop, RpcOperation::ExecStop)
             .await
             .unwrap();
-    assert!(terminated.terminated);
+    assert_eq!(terminated, remote_exec_proto::wire_contract::ExecStopped {});
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
+    use remote_exec_proto::wire_contract::{
+        ExecCloseCause, ExecRelease, ExecReleaseMode, ExecReleased,
+    };
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        support::test_helpers::DEFAULT_TEST_TARGET,
+        "broker_disconnect_ttl_seconds = 1\n",
+    )
+    .await;
+    let first = support::mux_client::connect(fixture.addr, "retained-owner").await;
+    let daemon_id = first.target_info().await.daemon_id;
+    let mut output = create(&first, "printf retained").await;
+    let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+        .await
+        .unwrap();
+    support::exec::accept_start(&mut output).await;
+    support::exec::collect_to_exit(&mut output).await;
+    let path = fixture
+        .workdir
+        .parent()
+        .unwrap()
+        .join("exec-replay")
+        .join(daemon_id)
+        .join(&response.daemon_instance_id)
+        .join(&response.daemon_session_id);
+    let fault = support::DirectoryCleanupFault::new(&path);
+    first.client.close();
+    drop(output);
+    // This is the configured owner-expiry deadline, not a cleanup grace.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let replacement = support::mux_client::connect(fixture.addr, "retained-owner").await;
+    let release = ExecRelease {
+        daemon_session_id: response.daemon_session_id.clone(),
+        mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+    };
+    let mut denied = replacement
+        .write_request(RpcOperation::ExecRelease, &release)
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_response_json::<ExecReleased>(&mut denied, RpcOperation::ExecRelease),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.to_string().contains("unauthorized"), "{error}");
+    assert!(
+        path.exists(),
+        "auth ledger disappearance cannot confirm physical resource release"
+    );
+    fault.restore();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut probe = replacement
+                .write_request(RpcOperation::ExecRelease, &release)
+                .await;
+            match read_response_json::<ExecReleased>(&mut probe, RpcOperation::ExecRelease).await {
+                Ok(_) => {
+                    assert!(!path.exists());
+                    break;
+                }
+                Err(error) => assert!(error.to_string().contains("unauthorized"), "{error}"),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the original cleanup owner must finish after the fault is removed");
 }

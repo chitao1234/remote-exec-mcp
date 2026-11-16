@@ -25,7 +25,9 @@ fn terminate_unix_group(pid: u32) {
     use nix::unistd::Pid;
 
     let pgid = Pid::from_raw(pid as i32);
-    let _ = killpg(pgid, Signal::SIGTERM);
+    if killpg(pgid, Signal::SIGTERM) == Err(nix::errno::Errno::ESRCH) {
+        return;
+    }
     std::thread::sleep(Duration::from_millis(50));
     let _ = killpg(pgid, Signal::SIGKILL);
 }

@@ -96,7 +96,7 @@ async fn creation_interest_excludes_a_provisional_source_from_capacity() {
     assert!(store.reserve_slot("test").await.is_err());
     drop(creation);
     let (_, victim) = store.claim_capacity_retirement("test").await.unwrap();
-    store.complete_capacity_retirement(victim.unwrap()).await;
+    store.complete_retirement(victim.unwrap()).await;
     assert!(store.output("provisional").await.is_none());
 }
 
@@ -538,7 +538,7 @@ async fn concurrent_capacity_requests_share_one_claim_and_retirement_survives_a_
     let work = tokio::spawn({
         let store = store.clone();
         async move {
-            store.complete_capacity_retirement(victim.unwrap()).await;
+            store.complete_retirement(victim.unwrap()).await;
         }
     });
     let waiting = tokio::spawn({

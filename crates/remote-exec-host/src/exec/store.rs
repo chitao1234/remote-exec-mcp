@@ -24,17 +24,17 @@ struct SessionEntry {
     last_touched_at: Instant,
     controls: Arc<tokio::sync::Semaphore>,
     removed: tokio_util::sync::CancellationToken,
-    retirement: Option<ExecCapacityRetirement>,
+    retirement: Option<ExecSourceRetirement>,
 }
 
 /// Receipt for one actual source retirement, shared by concurrent admissions.
 #[derive(Clone)]
-pub struct ExecCapacityRetirement {
+pub struct ExecSourceRetirement {
     session_id: String,
     done: tokio_util::sync::CancellationToken,
 }
 
-impl ExecCapacityRetirement {
+impl ExecSourceRetirement {
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -43,10 +43,20 @@ impl ExecCapacityRetirement {
     }
 }
 
-pub(crate) struct CapacityVictim {
-    receipt: ExecCapacityRetirement,
+pub(crate) struct RetirementWork {
+    receipt: ExecSourceRetirement,
     output: SessionOutput,
-    removed: tokio_util::sync::CancellationToken,
+    mode: RetirementMode,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RetirementMode {
+    /// Stop and preserve the last output attachment until it sees completion.
+    Capacity,
+    /// The broker has saved the exact terminal boundary.
+    Committed,
+    /// Recovery/output rights were explicitly abandoned.
+    Abandon,
 }
 
 pub struct InsertOutcome {
@@ -226,6 +236,67 @@ impl SessionStore {
             .map(|entry| entry.output.clone())
     }
 
+    /// Physical registry identity, independent of the connection auth ledger.
+    pub async fn owner(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .read()
+            .await
+            .get(session_id)
+            .map(|entry| entry.owner.clone())
+    }
+
+    pub(crate) async fn claim_release(
+        &self,
+        session_id: &str,
+        committed_offset: Option<u64>,
+    ) -> anyhow::Result<Option<(ExecSourceRetirement, Option<RetirementWork>)>> {
+        let mut sessions = self.inner.write().await;
+        let Some(entry) = sessions.get_mut(session_id) else {
+            return Ok(None);
+        };
+        if let Some(offset) = committed_offset {
+            let state = entry.output.state();
+            anyhow::ensure!(
+                state
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.final_offset == offset
+                        && matches!(
+                            terminal.outcome,
+                            remote_exec_proto::wire_contract::SourceOutcome::Exited(_)
+                        )),
+                "committed release requires the exact source terminal offset"
+            );
+        } else {
+            // Abandon relinquishes replay rights even if a capacity retirement
+            // already owns the work. Its existing cancellation resource wakes
+            // attachments and that same retirement owner; no second job starts.
+            entry.output.cancel_capture();
+        }
+        if let Some(receipt) = &entry.retirement {
+            return Ok(Some((receipt.clone(), None)));
+        }
+        let receipt = ExecSourceRetirement {
+            session_id: session_id.to_string(),
+            done: entry.removed.clone(),
+        };
+        entry.retirement = Some(receipt.clone());
+        let mode = if committed_offset.is_some() {
+            RetirementMode::Committed
+        } else {
+            entry.output.request_stop();
+            RetirementMode::Abandon
+        };
+        Ok(Some((
+            receipt.clone(),
+            Some(RetirementWork {
+                receipt,
+                output: entry.output.clone(),
+                mode,
+            }),
+        )))
+    }
+
     pub async fn reserve_control(
         &self,
         session_id: &str,
@@ -287,7 +358,7 @@ impl SessionStore {
     pub(crate) async fn claim_capacity_retirement(
         &self,
         owner: &str,
-    ) -> Option<(ExecCapacityRetirement, Option<CapacityVictim>)> {
+    ) -> Option<(ExecSourceRetirement, Option<RetirementWork>)> {
         let mut sessions = self.inner.write().await;
         if let Some(receipt) = sessions
             .values()
@@ -302,33 +373,39 @@ impl SessionStore {
             .min_by_key(|(_, entry)| (!entry.output.state().finished(), entry.last_touched_at))
             .map(|(id, _)| id.clone())?;
         let entry = sessions.get_mut(&victim).expect("selected capacity victim");
-        let receipt = ExecCapacityRetirement {
+        let receipt = ExecSourceRetirement {
             session_id: victim,
-            done: tokio_util::sync::CancellationToken::new(),
+            done: entry.removed.clone(),
         };
         entry.retirement = Some(receipt.clone());
         // Stop accepts the close intent while the claim is still exclusive.
         entry.output.request_stop();
         Some((
             receipt.clone(),
-            Some(CapacityVictim {
+            Some(RetirementWork {
                 receipt,
                 output: entry.output.clone(),
-                removed: entry.removed.clone(),
+                mode: RetirementMode::Capacity,
             }),
         ))
     }
 
-    pub(crate) async fn complete_capacity_retirement(&self, victim: CapacityVictim) {
+    pub(crate) async fn complete_retirement(&self, victim: RetirementWork) {
         loop {
             let work = async {
-                if victim.removed.is_cancelled() {
+                if victim.receipt.done.is_cancelled() {
                     return anyhow::Ok(());
                 }
-                victim.output.stop_process().await?;
+                if matches!(victim.mode, RetirementMode::Abandon) {
+                    self.evict(victim.receipt.session_id()).await?;
+                    return Ok(());
+                }
+                if matches!(victim.mode, RetirementMode::Capacity) {
+                    victim.output.stop_process().await?;
+                }
                 let mut changes = victim.output.subscribe();
                 loop {
-                    if victim.removed.is_cancelled() {
+                    if victim.receipt.done.is_cancelled() {
                         return Ok(());
                     }
                     if victim.output.state().finished() && victim.output.attachment_count() == 0 {
@@ -336,7 +413,11 @@ impl SessionStore {
                         return Ok(());
                     }
                     tokio::select! {
-                        _ = victim.removed.cancelled() => return Ok(()),
+                        _ = victim.receipt.wait() => return Ok(()),
+                        _ = victim.output.cancelled() => {
+                            self.evict(victim.receipt.session_id()).await?;
+                            return Ok(());
+                        },
                         changed = changes.changed() => if changed.is_err() {
                             anyhow::bail!("capacity victim output owner ended before retirement");
                         },
@@ -346,7 +427,6 @@ impl SessionStore {
             .await;
             match work {
                 Ok(()) => {
-                    victim.receipt.done.cancel();
                     return;
                 }
                 Err(error) => {

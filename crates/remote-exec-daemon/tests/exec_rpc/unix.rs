@@ -717,22 +717,37 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
     let mux = fixture.connect_mux().await;
     let mut slow = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &unix_start_request("sleep 30", true, None),
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(
+                serde_json::from_value(
+                    serde_json::to_value(unix_start_request("sleep 30", true, None)).unwrap(),
+                )
+                .unwrap(),
+            ),
         )
         .await;
-    let slow_response: ExecControlResponse = read_response_json(&mut slow, RpcOperation::ExecStart)
+    let slow_response: ExecControlResponse = read_response_json(&mut slow, RpcOperation::ExecOpen)
         .await
         .unwrap();
     crate::support::exec::accept_start(&mut slow).await;
     let slow = slow_response;
     let mut fast = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &unix_start_request("read line; printf '%s' \"$line\"", true, None),
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(
+                serde_json::from_value(
+                    serde_json::to_value(unix_start_request(
+                        "read line; printf '%s' \"$line\"",
+                        true,
+                        None,
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
         )
         .await;
-    let fast_response: ExecControlResponse = read_response_json(&mut fast, RpcOperation::ExecStart)
+    let fast_response: ExecControlResponse = read_response_json(&mut fast, RpcOperation::ExecOpen)
         .await
         .unwrap();
     crate::support::exec::accept_start(&mut fast).await;

@@ -308,7 +308,14 @@ HOST_PATH_AUTHORITY_SRCS = \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
 
+EXEC_REPLAY_RUNTIME_SRCS = \
+	$(SOURCE_PREFIX)src/core/event_loop_posix.cpp \
+	$(SOURCE_PREFIX)src/core/event_loop_win32.cpp \
+	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
+	$(SOURCE_PREFIX)src/generated/wire_codecs.cpp
+
 HOST_EXEC_REPLAY_SRCS = \
+	$(EXEC_REPLAY_RUNTIME_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \
@@ -321,6 +328,7 @@ HOST_EXEC_REPLAY_SRCS = \
 	$(BASIC_MUTEX_POSIX_SRCS)
 
 WINDOWS_EXEC_REPLAY_TEST_SRCS = \
+	$(EXEC_REPLAY_RUNTIME_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \

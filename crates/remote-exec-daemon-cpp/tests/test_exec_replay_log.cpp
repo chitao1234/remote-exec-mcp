@@ -1,13 +1,20 @@
 #include "test_assert.h"
 
+#include "core/blocking_pool.h"
+#include "core/event_loop.h"
+#include <atomic>
 #include <cstddef>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "core/config.h"
 #include "exec/exec_replay_log.h"
 #include "exec/exec_replay_root.h"
+#include "exec/exec_types.h"
 #include "exec/transcript_store.h"
+#include "test_exec_wire.h"
 #include "test_filesystem.h"
 
 namespace {
@@ -28,7 +35,7 @@ void test_window_trims_and_reads_absolute_offsets() {
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.earliest_offset == 4U);
     TEST_ASSERT(snapshot.total_bytes == 12U);
-    TEST_ASSERT(!snapshot.finished);
+    TEST_ASSERT(!snapshot.terminal);
     TEST_ASSERT(snapshot.gaps.size() == 1U);
     TEST_ASSERT(snapshot.gaps[0].from_offset == 0U);
     TEST_ASSERT(snapshot.gaps[0].to_offset == 4U);
@@ -81,32 +88,37 @@ void test_finish_records_terminal_state_and_exit_json() {
     const test_fs::path root = make_root("cpp-replay-exit");
     ExecReplayLog log((root / "session").string(), 1024U);
     TEST_ASSERT(log.append("done"));
-    TEST_ASSERT(log.finish(7, 0, 1250U));
+    const auto terminal = test_exec::terminal(4U, 7, 1250U);
+    TEST_ASSERT(log.write_terminal(terminal));
+    TEST_ASSERT(!log.terminal());
+    log.publish_terminal(terminal);
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.finished);
-    TEST_ASSERT(snapshot.exit_code == 7);
-    TEST_ASSERT(!snapshot.signaled);
-    TEST_ASSERT(snapshot.wall_time_ms == 1250U);
+    TEST_ASSERT(snapshot.terminal);
+    TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_code() == 7);
+    TEST_ASSERT(!snapshot.terminal->outcome.as_exited()->as_signal());
+    TEST_ASSERT(snapshot.terminal->wall_time_ms == 1250U);
 
     const std::string exit_record = test_fs::read_file_bytes(root / "session" / "exit.json");
-    TEST_ASSERT(exit_record.find("\"exit_code\":7") != std::string::npos);
-    TEST_ASSERT(exit_record.find("\"signal\":null") != std::string::npos);
+    TEST_ASSERT(Json::parse(exit_record) == remote_exec::wire::encode(terminal));
     TEST_ASSERT(exit_record.find("\"wall_time_ms\":1250") != std::string::npos);
 }
 
 void test_finish_records_a_signal() {
     const test_fs::path root = make_root("cpp-replay-signal");
     ExecReplayLog log((root / "session").string(), 1024U);
-    TEST_ASSERT(log.finish(137, 9, 20U));
+    auto terminal = test_exec::terminal(0U, 137, 20U);
+    terminal.outcome =
+        remote_exec::wire::SourceOutcome::exited(remote_exec::wire::ProcessExit::signal(9));
+    TEST_ASSERT(log.write_terminal(terminal));
+    log.publish_terminal(terminal);
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.finished);
-    TEST_ASSERT(snapshot.signaled);
+    TEST_ASSERT(snapshot.terminal);
+    TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_signal() == 9);
 
     const std::string exit_record = test_fs::read_file_bytes(root / "session" / "exit.json");
-    TEST_ASSERT(exit_record.find("\"exit_code\":null") != std::string::npos);
-    TEST_ASSERT(exit_record.find("\"signal\":9") != std::string::npos);
+    TEST_ASSERT(Json::parse(exit_record) == remote_exec::wire::encode(terminal));
 }
 
 void test_retention_floor_blocks_ack_trim() {
@@ -172,7 +184,7 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("prefix", "running", &opened, &error));
+        TEST_ASSERT(store.open_session("prefix", &opened, &error));
         TEST_ASSERT(store.append("prefix", 0U, "pre", nullptr, &error));
         TEST_ASSERT(store.record_gap("prefix", 3U, 100U, "replay_overflow", &error));
         TEST_ASSERT(store.append("prefix", 100U, "END", nullptr, &error));
@@ -187,18 +199,20 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
             store.read("prefix", 3U, 100U, &bytes, &from, &total, &earliest, &error, &file)
         );
         TEST_ASSERT(bytes == "END" && from == 100U && file == 3U && total == 103U);
-        TEST_ASSERT(store.close("prefix", "exited", &error));
-        TEST_ASSERT(store.open_session("tail", "running", &opened, &error));
+        TEST_ASSERT(store.seal("prefix", test_exec::seal(103U), &error));
+        TEST_ASSERT(store.open_session("tail", &opened, &error));
         TEST_ASSERT(store.record_gap("tail", 0U, 100U, "replay_overflow", &error));
         TEST_ASSERT(store.append("tail", 100U, "END", nullptr, &error));
     }
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("prefix", "running", &opened, &error));
-        TEST_ASSERT(opened.status == "exited" && opened.received_offset == 103U);
+        TEST_ASSERT(store.open_session("prefix", &opened, &error));
+        TEST_ASSERT(
+            opened.seal && opened.seal->captured_through == 103U && opened.received_offset == 103U
+        );
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
-        TEST_ASSERT(store.open_session("tail", "running", &opened, &error));
+        TEST_ASSERT(store.open_session("tail", &opened, &error));
         TEST_ASSERT(opened.received_offset == 103U);
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "END");
     }
@@ -212,7 +226,8 @@ void test_replay_changes_notify_only_on_real_progress() {
     TEST_ASSERT(log.version() == 0U && changed == 0U);
     TEST_ASSERT(log.append("data"));
     TEST_ASSERT(changed == 1U);
-    TEST_ASSERT(log.finish(0, 0, 1U));
+    TEST_ASSERT(log.write_terminal(test_exec::terminal(4U)));
+    log.publish_terminal(test_exec::terminal(4U));
     TEST_ASSERT(changed == 2U);
     log.unsubscribe(subscription);
     log.mark_discard();
@@ -224,7 +239,8 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     const auto session = root / "session";
     ExecReplayLog log(session.string(), 1024U);
     TEST_ASSERT(log.append("data"));
-    TEST_ASSERT(log.finish(0, 0, 1U));
+    TEST_ASSERT(log.write_terminal(test_exec::terminal(4U)));
+    log.publish_terminal(test_exec::terminal(4U));
     test_fs::remove_all(session / "exit.json");
     test_fs::create_directories(session / "exit.json");
     test_fs::write_file_bytes(session / "exit.json" / "blocker", "keep");
@@ -237,9 +253,151 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     TEST_ASSERT(log.discard_files());
 }
 
+void test_capture_acceptance_wakes_without_polling_and_completes_once() {
+    const auto acceptance = std::make_shared<ExecCaptureAcceptance>();
+    const auto entered = std::make_shared<std::promise<void>>();
+    auto entered_ready = entered->get_future();
+    const auto done = std::make_shared<std::promise<void>>();
+    auto ready = done->get_future();
+    std::thread reader([acceptance, entered, done]() {
+        entered->set_value();
+        acceptance->wait();
+        done->set_value();
+    });
+    TEST_ASSERT(entered_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    // Capture completion and cancellation can race for the same producer.
+    std::thread capture([acceptance]() { acceptance->accept(); });
+    acceptance->accept();
+    capture.join();
+    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    reader.join();
+    acceptance->accept(); // A later retirement/shutdown wake is harmless.
+    acceptance->wait();
+}
+
+void test_seal_preserves_typed_failure_and_rejects_conflicts() {
+    const auto root = make_root("cpp-transcript-seal");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.open_session("source", &opened, &error));
+    TEST_ASSERT(store.append("source", 0U, "pre", nullptr, &error));
+    auto seal = test_exec::seal(10U);
+    seal.captured_through = 3U;
+    TEST_ASSERT(!store.seal("source", seal, &error)); // A normal exit requires all output.
+    remote_exec::wire::CaptureFailure failure;
+    failure.error.kind = "internal";
+    failure.error.code = "internal_error";
+    failure.error.message = "capture write failed";
+    auto terminal = test_exec::terminal(10U);
+    terminal.outcome = remote_exec::wire::SourceOutcome::capture_failed(failure);
+    seal.completion = remote_exec::wire::BrokerCompletion::captured(terminal);
+    TEST_ASSERT(store.seal("source", seal, &error));
+    TEST_ASSERT(store.seal("source", seal, &error));
+    auto conflict = seal;
+    conflict.completion =
+        remote_exec::wire::BrokerCompletion::source_lost(remote_exec::wire::ExecSourceLost());
+    TEST_ASSERT(!store.seal("source", conflict, &error));
+    TEST_ASSERT(!store.append("source", 3U, "late", nullptr, &error));
+    TEST_ASSERT(!store.record_gap("source", 3U, 10U, "replay_overflow", &error));
+    TranscriptStore reopened(config);
+    TEST_ASSERT(reopened.open_session("source", &opened, &error));
+    TEST_ASSERT(
+        opened.seal && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(seal)
+    );
+    // Failure to persist never publishes a seal or acknowledges it as saved.
+    TEST_ASSERT(store.open_session("blocked", &opened, &error));
+    const auto temporary = root / "session-blocked.json.tmp";
+    test_fs::create_directories(temporary);
+    test_fs::write_file_bytes(temporary / "blocker", "keep");
+    TEST_ASSERT(!store.seal("blocked", test_exec::seal(0U), &error));
+    TEST_ASSERT(store.open_session("blocked", &opened, &error));
+    TEST_ASSERT(!opened.seal);
+    test_fs::remove_all(temporary);
+    TEST_ASSERT(store.seal("blocked", test_exec::seal(0U), &error));
+#ifndef _WIN32
+    if (test_fs::exists(test_fs::path("/dev/full"))) {
+        TEST_ASSERT(store.open_session("close-failure", &opened, &error));
+        const auto temporary = root / "session-close-failure.json.tmp";
+        test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
+        TEST_ASSERT(!store.seal("close-failure", test_exec::seal(0U), &error));
+        TEST_ASSERT(store.open_session("close-failure", &opened, &error));
+        TEST_ASSERT(!opened.seal);
+        test_fs::remove_all(temporary);
+        TEST_ASSERT(store.seal("close-failure", test_exec::seal(0U), &error));
+    }
+#endif
+}
+
+#ifndef _WIN32
+void test_source_io_waits_for_pool_capacity_and_serializes_work() {
+    const auto root = make_root("cpp-replay-io-owner");
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    BlockingPool pool(1U, 1U);
+    const auto entered = std::make_shared<std::promise<void>>();
+    auto entered_ready = entered->get_future();
+    const auto release = std::make_shared<std::promise<void>>();
+    const auto released = release->get_future().share();
+    TEST_ASSERT(pool.post([entered, released]() {
+        entered->set_value();
+        released.wait();
+    }));
+    TEST_ASSERT(entered_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(pool.post([]() {})); // Fill the worker queue as well.
+    const auto output = std::make_shared<ExecReplayLog>((root / "session").string(), 1024U);
+    output->configure_io(&loop, &pool);
+    std::atomic<unsigned> completed(0U);
+    std::thread owner([&loop]() { loop.run(); });
+    output->enqueue_io([output, &completed]() {
+        TEST_ASSERT(output->append("first"));
+        TEST_ASSERT(++completed == 1U);
+    });
+    output->enqueue_io([output, &completed]() {
+        TEST_ASSERT(output->read(0U, 100U).bytes == "first");
+        TEST_ASSERT(output->append("second"));
+        TEST_ASSERT(++completed == 2U);
+    });
+    const auto done = std::make_shared<std::promise<void>>();
+    auto ready = done->get_future();
+    output->enqueue_io([output, &loop, &completed, done]() {
+        const auto terminal = test_exec::terminal(11U);
+        TEST_ASSERT(output->write_terminal(terminal));
+        TEST_ASSERT(!output->terminal());
+        TEST_ASSERT(++completed == 3U);
+        loop.post([output, terminal, done]() {
+            output->publish_terminal(terminal);
+            done->set_value();
+        });
+    });
+    TEST_ASSERT(completed.load() == 0U);
+    TEST_ASSERT(!output->terminal());
+    release->set_value();
+    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(output->terminal() && output->terminal()->final_offset == 11U);
+    TEST_ASSERT(output->read(0U, 100U).bytes == "firstsecond");
+    // Merely leaving a terminal source idle does not enqueue more disk work.
+    const auto drained = std::make_shared<std::promise<void>>();
+    auto drained_ready = drained->get_future();
+    loop.post([&loop, drained]() { loop.post([drained]() { drained->set_value(); }); });
+    TEST_ASSERT(drained_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(completed.load() == 3U);
+    loop.stop();
+    owner.join();
+}
+#endif
+
 } // namespace
 
 int main() {
+    test_capture_acceptance_wakes_without_polling_and_completes_once();
+    test_seal_preserves_typed_failure_and_rejects_conflicts();
+#ifndef _WIN32
+    test_source_io_waits_for_pool_capacity_and_serializes_work();
+#endif
     test_discard_requires_actual_file_removal_and_can_retry();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
     test_replay_changes_notify_only_on_real_progress();

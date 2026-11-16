@@ -4,7 +4,7 @@
 # Run `cargo run -p xtask -- gen` after editing, and `gen --check` in CI.
 
 [protocol]
-version = 4
+version = 5
 
 [ids]
 target_id_bytes = 16
@@ -365,24 +365,18 @@ name = "ExecOutputChunk"
 id = 4
 
 [[message]]
-name = "ExecExit"
+name = "ExecTerminal"
 id = 5
 
 [[message]]
-name = "ExecAck"
+name = "ExecProgress"
 id = 6
 
 [[message]]
 name = "ReplayInfo"
 id = 7
 
-[[message]]
-name = "FetchRequest"
-id = 8
-
-[[message]]
-name = "FetchResponse"
-id = 9
+# Message ids 8 and 9 are reserved for removed daemon-side fetch messages.
 
 [[message]]
 name = "TranscriptOpen"
@@ -411,7 +405,7 @@ name = "TranscriptReadResult"
 id = 16
 
 [[message]]
-name = "TranscriptClose"
+name = "TranscriptSeal"
 id = 17
 
 [[message]]
@@ -479,11 +473,11 @@ name = "TargetInfoResponse"
 id = 33
 
 [[message]]
-name = "ExecStartRequest"
+name = "ExecOpen"
 id = 34
 
 [[message]]
-name = "ExecStartResponse"
+name = "ExecOpened"
 id = 35
 
 [[message]]
@@ -545,7 +539,7 @@ name = "ForwardRemoveAck"
 id = 51
 
 [[message]]
-name = "ExecAttach"
+name = "ExecTakeover"
 id = 52
 
 [[message]]
@@ -553,9 +547,33 @@ name = "ExecGap"
 id = 53
 
 [[message]]
-name = "ExecTerminateRequest"
+name = "ExecStop"
 id = 54
 
 [[message]]
-name = "ExecTerminateResponse"
+name = "ExecStopped"
 id = 55
+
+[[message]]
+name = "ExecActivity"
+id = 56
+
+[[message]]
+name = "ExecReadFailure"
+id = 57
+
+[[message]]
+name = "ExecRelease"
+id = 58
+
+[[message]]
+name = "ExecReleased"
+id = 59
+
+[[message]]
+name = "TranscriptSealed"
+id = 60
+
+[[message]]
+name = "ExecActivityAck"
+id = 61

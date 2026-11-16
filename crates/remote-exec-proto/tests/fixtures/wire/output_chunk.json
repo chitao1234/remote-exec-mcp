@@ -1,5 +1,4 @@
 {
-  "seq": 7,
-  "stream": "stdout",
-  "text": "hello\n"
+  "from_offset": 100,
+  "text": "END"
 }

@@ -43,6 +43,7 @@
 #include "runtime/app_state.h"
 #include "runtime/route_context.h"
 #include "test_commands.h"
+#include "test_exec_wire.h"
 #include "test_filesystem.h"
 #include "transfer/transfer_stream.h"
 
@@ -1020,9 +1021,8 @@ void test_transcript_sink_over_mux() {
         client,
         client_fd,
         sink,
-        MessageKind::TranscriptClose,
-        "{\"total_bytes\":5,\"exit\":{\"code\":0,\"wall_time_ms\":1},"
-        "\"terminal_reason\":\"exited\"}"
+        MessageKind::TranscriptSeal,
+        remote_exec::wire::encode(test_exec::seal(5U)).dump()
     );
     Event closed;
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
@@ -1166,9 +1166,8 @@ void test_transcript_rotation_releases_quota_over_mux() {
         client,
         client_fd,
         sink,
-        MessageKind::TranscriptClose,
-        "{\"total_bytes\":8,\"exit\":{\"code\":0,\"wall_time_ms\":1},"
-        "\"terminal_reason\":\"exited\"}"
+        MessageKind::TranscriptSeal,
+        remote_exec::wire::encode(test_exec::seal(8U)).dump()
     );
     Event closed;
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
@@ -1184,7 +1183,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
     TranscriptStore reloaded(store_config);
     TranscriptOpenResult reopened;
     std::string reopen_error;
-    TEST_ASSERT(reloaded.open_session("sess_cpp_rotation", "exited", &reopened, &reopen_error));
+    TEST_ASSERT(reloaded.open_session("sess_cpp_rotation", &reopened, &reopen_error));
     TEST_ASSERT(reopened.earliest_offset == 4UL);
     TEST_ASSERT(reopened.total_bytes == 8UL);
 
@@ -1730,14 +1729,23 @@ remote_exec::wire::ExecControlResponse exec_control(
     std::uint32_t stream = 0U;
     TEST_ASSERT(client.open_stream(&stream));
     pump(client, fd);
-    send_json(client, fd, stream, request_kind, remote_exec::wire::encode(request).dump());
+    const auto body_json = remote_exec::wire::encode(request);
+    send_json(
+        client,
+        fd,
+        stream,
+        request_kind,
+        (request_kind == MessageKind::ExecOpen ? Json{{"kind", "start"}, {"value", body_json}}
+                                               : body_json)
+            .dump()
+    );
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
     TEST_ASSERT(
         kind
-        == (request_kind == MessageKind::ExecStartRequest ? MessageKind::ExecStartResponse
-                                                          : MessageKind::ExecWriteResponse)
+        == (request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
+                                                  : MessageKind::ExecWriteResponse)
     );
     const Json value = Json::parse(bytes_string(body), nullptr, false);
     TEST_ASSERT(!value.is_discarded());
@@ -1748,18 +1756,8 @@ remote_exec::wire::ExecControlResponse exec_control(
     TEST_ASSERT(remote_exec::wire::decode(value, &response, &error));
     TEST_ASSERT(!response.daemon_session_id.empty());
     TEST_ASSERT(!response.daemon_instance_id.empty());
-    if (request_kind == MessageKind::ExecStartRequest) {
-        remote_exec::wire::ExecAck accepted;
-        accepted.through_offset = 0U;
-        accepted.terminal = false;
-        accepted.caller_fetch = false;
-        send_json(
-            client,
-            fd,
-            stream,
-            MessageKind::ExecAck,
-            remote_exec::wire::encode(accepted).dump()
-        );
+    if (request_kind == MessageKind::ExecOpen) {
+        send_json(client, fd, stream, MessageKind::ExecTakeover, "{}");
         started_exec_streams[response.daemon_session_id] = stream;
     } else {
         TEST_ASSERT(client.finish_stream(stream));
@@ -1782,61 +1780,69 @@ CollectedExec collect_exec(Connection& client, int fd, const std::string& sessio
     } else {
         TEST_ASSERT(client.open_stream(&stream));
         pump(client, fd);
-        remote_exec::wire::ExecAttach attach;
-        attach.daemon_session_id = session_id;
-        attach.from_offset = 0U;
+        remote_exec::wire::ExecResume resume;
+        resume.daemon_session_id = session_id;
+        resume.from_offset = 0U;
         send_json(
             client,
             fd,
             stream,
-            MessageKind::ExecAttach,
-            remote_exec::wire::encode(attach).dump()
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
         );
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::ExecOpened);
     }
-    std::vector<std::uint8_t> pending;
     CollectedExec result;
+    std::uint64_t final_offset = 0U;
     for (;;) {
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
-        TEST_ASSERT(read_buffered(client, fd, stream, &pending, &kind, &body));
+        TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
         const Json value = Json::parse(bytes_string(body), nullptr, false);
         std::string error;
-        if (kind == MessageKind::ReplayInfo) {
+        if (kind == MessageKind::ReplayInfo || kind == MessageKind::ExecGap)
             continue;
-        }
         if (kind == MessageKind::ExecOutputChunk) {
             remote_exec::wire::ExecOutputChunk chunk;
             TEST_ASSERT(remote_exec::wire::decode(value, &chunk, &error));
             result.output += chunk.text;
             continue;
         }
-        TEST_ASSERT(kind == MessageKind::ExecExit);
-        remote_exec::wire::ExecExit exited;
-        TEST_ASSERT(remote_exec::wire::decode(value, &exited, &error));
-        result.exit_code = exited.code;
+        TEST_ASSERT(kind == MessageKind::ExecTerminal);
+        remote_exec::wire::SourceTerminal terminal;
+        TEST_ASSERT(remote_exec::wire::decode(value, &terminal, &error));
+        TEST_ASSERT(terminal.outcome.as_exited());
+        const auto exited = terminal.outcome.as_exited();
+        result.exit_code = exited->as_code() ? *exited->as_code() : 128 + *exited->as_signal();
+        final_offset = terminal.final_offset;
         break;
     }
-    remote_exec::wire::ExecAck ack;
-    ack.through_offset = static_cast<std::uint64_t>(result.output.size());
-    ack.terminal = true;
-    ack.caller_fetch = true;
-    send_json(client, fd, stream, MessageKind::ExecAck, remote_exec::wire::encode(ack).dump());
-    MessageKind confirmed_kind = MessageKind::Error;
-    std::vector<std::uint8_t> confirmed_body;
-    TEST_ASSERT(read_buffered(client, fd, stream, &pending, &confirmed_kind, &confirmed_body));
-    TEST_ASSERT(confirmed_kind == MessageKind::ExecAck);
-    remote_exec::wire::ExecAck confirmed;
-    std::string error;
-    TEST_ASSERT(
-        remote_exec::wire::decode(
-            Json::parse(bytes_string(confirmed_body), nullptr, false),
-            &confirmed,
-            &error
-        )
-    );
-    TEST_ASSERT(confirmed.terminal);
-    TEST_ASSERT(confirmed.through_offset == ack.through_offset);
+    Event ended;
+    TEST_ASSERT(wait_event(client, fd, EventType::StreamClosed, stream, 3000U, &ended));
     TEST_ASSERT(client.finish_stream(stream));
+    pump(client, fd);
+    // Source terminal is already authoritative: release immediately on a new
+    // stream, without another completion flag or terminal ACK handshake.
+    std::uint32_t release_stream;
+    TEST_ASSERT(client.open_stream(&release_stream));
+    remote_exec::wire::ExecRelease release;
+    release.daemon_session_id = session_id;
+    release.mode = remote_exec::wire::ExecReleaseMode::committed(final_offset);
+    send_json(
+        client,
+        fd,
+        release_stream,
+        MessageKind::ExecRelease,
+        remote_exec::wire::encode(release).dump()
+    );
+    MessageKind confirmed;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, release_stream, &confirmed, &body));
+    TEST_ASSERT(confirmed == MessageKind::ExecReleased);
+    TEST_ASSERT(client.finish_stream(release_stream));
     pump(client, fd);
     return result;
 }
@@ -1940,12 +1946,7 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecStartRequest unpublished;
     unpublished.cmd = "sleep 30";
     unpublished.tty = false;
-    remote_exec::wire::ExecAck acceptance;
-    acceptance.through_offset = 0U;
-    acceptance.terminal = false;
-    acceptance.caller_fetch = false;
-    const auto accept_frame =
-        request_frame(MessageKind::ExecAck, remote_exec::wire::encode(acceptance).dump());
+    const auto accept_frame = request_frame(MessageKind::ExecTakeover, "{}");
     const std::size_t cuts[] = {0U, 1U, accept_frame.size() / 2U, accept_frame.size() - 1U};
     for (std::size_t cut : cuts) {
         std::uint32_t starting = 0U;
@@ -1954,13 +1955,13 @@ void test_exec_rpc_over_mux() {
             client,
             client_fd,
             starting,
-            MessageKind::ExecStartRequest,
-            remote_exec::wire::encode(unpublished).dump()
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
         );
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+        TEST_ASSERT(kind == MessageKind::ExecOpened);
         remote_exec::wire::ExecControlResponse response;
         std::string error;
         TEST_ASSERT(remote_exec::wire::decode(Json::parse(bytes_string(body)), &response, &error));
@@ -1988,13 +1989,13 @@ void test_exec_rpc_over_mux() {
             client,
             client_fd,
             starting,
-            MessageKind::ExecStartRequest,
-            remote_exec::wire::encode(immediate).dump()
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(immediate)).dump()
         );
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::ExecStartResponse);
+        TEST_ASSERT(kind == MessageKind::ExecOpened);
         remote_exec::wire::ExecControlResponse response;
         std::string error;
         TEST_ASSERT(remote_exec::wire::decode(Json::parse(bytes_string(body)), &response, &error));
@@ -2019,8 +2020,8 @@ void test_exec_rpc_over_mux() {
             client,
             client_fd,
             starting,
-            MessageKind::ExecStartRequest,
-            remote_exec::wire::encode(unpublished).dump()
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
         );
         native_ping(client, client_fd, 200U);
         TEST_ASSERT(client.reset_stream(starting));
@@ -2047,53 +2048,48 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecStartRequest start;
     start.cmd = "printf 'mux-exec-ok\\n'; exit 7";
     start.tty = false;
-    const auto quick = exec_control(client, client_fd, MessageKind::ExecStartRequest, start);
+    const auto quick = exec_control(client, client_fd, MessageKind::ExecOpen, start);
     TEST_ASSERT(quick.daemon_instance_id == metadata.daemon_instance_id);
     const auto quick_replay = exec.find_output(quick.daemon_session_id);
     TEST_ASSERT(quick_replay);
     const std::uint64_t quick_deadline = platform::monotonic_ms() + 3000U;
-    while (!quick_replay->finished() && platform::monotonic_ms() < quick_deadline) {
+    while (!quick_replay->terminal() && platform::monotonic_ms() < quick_deadline) {
         platform::sleep_ms(1UL);
     }
-    TEST_ASSERT(quick_replay->finished());
+    TEST_ASSERT(quick_replay->terminal());
     const CollectedExec quick_output = collect_exec(client, client_fd, quick.daemon_session_id);
     TEST_ASSERT(quick_output.exit_code == 7);
     TEST_ASSERT(quick_output.output.find("mux-exec-ok") != std::string::npos);
 
-    // Terminal ACK must cover the source's actual logical end. An incomplete
-    // ACK resets only this attachment and cannot retire its replay/capacity.
+    // Release must cover the exact final offset. A mismatched request cannot
+    // retire replay or free source capacity.
     remote_exec::wire::ExecStartRequest terminal_request;
     terminal_request.cmd = "printf END";
     terminal_request.tty = false;
     const auto terminal_session =
-        exec_control(client, client_fd, MessageKind::ExecStartRequest, terminal_request);
+        exec_control(client, client_fd, MessageKind::ExecOpen, terminal_request);
     const auto terminal_stream = started_exec_streams.at(terminal_session.daemon_session_id);
     started_exec_streams.erase(terminal_session.daemon_session_id);
     MessageKind terminal_kind = MessageKind::Error;
     std::vector<std::uint8_t> terminal_body;
     do {
         TEST_ASSERT(read_one(client, client_fd, terminal_stream, &terminal_kind, &terminal_body));
-    } while (terminal_kind != MessageKind::ExecExit);
-    remote_exec::wire::ExecAck incomplete;
-    incomplete.through_offset = 2U;
-    incomplete.terminal = true;
-    incomplete.caller_fetch = true;
+    } while (terminal_kind != MessageKind::ExecTerminal);
+    std::uint32_t incomplete_stream;
+    TEST_ASSERT(client.open_stream(&incomplete_stream));
+    remote_exec::wire::ExecRelease incomplete;
+    incomplete.daemon_session_id = terminal_session.daemon_session_id;
+    incomplete.mode = remote_exec::wire::ExecReleaseMode::committed(2U);
     send_json(
         client,
         client_fd,
-        terminal_stream,
-        MessageKind::ExecAck,
+        incomplete_stream,
+        MessageKind::ExecRelease,
         remote_exec::wire::encode(incomplete).dump()
     );
-    Event incomplete_reset;
-    TEST_ASSERT(wait_event(
-        client,
-        client_fd,
-        EventType::StreamReset,
-        terminal_stream,
-        3000U,
-        &incomplete_reset
-    ));
+    TEST_ASSERT(read_one(client, client_fd, incomplete_stream, &terminal_kind, &terminal_body));
+    TEST_ASSERT(terminal_kind == MessageKind::Error);
+    TEST_ASSERT(Json::parse(bytes_string(terminal_body))["code"] == "bad_request");
     TEST_ASSERT(exec.find_output(terminal_session.daemon_session_id));
     const auto terminal_recovered =
         collect_exec(client, client_fd, terminal_session.daemon_session_id);
@@ -2104,14 +2100,14 @@ void test_exec_rpc_over_mux() {
     const test_fs::path gate = root / "release-exec";
     start.cmd = "while [ ! -f " + test_commands::quote_shell_path(gate)
                 + " ]; do sleep 0.01; done; printf 'mux-exec-done\\n'";
-    const auto background = exec_control(client, client_fd, MessageKind::ExecStartRequest, start);
-    TEST_ASSERT(!exec.find_output(background.daemon_session_id)->finished());
+    const auto background = exec_control(client, client_fd, MessageKind::ExecOpen, start);
+    TEST_ASSERT(!exec.find_output(background.daemon_session_id)->terminal());
     remote_exec::wire::ExecWriteRequest write;
     write.daemon_session_id = background.daemon_session_id;
     write.chars = "";
     const auto empty_write = exec_control(client, client_fd, MessageKind::ExecWriteRequest, write);
     TEST_ASSERT(empty_write.daemon_session_id == background.daemon_session_id);
-    TEST_ASSERT(!exec.find_output(background.daemon_session_id)->finished());
+    TEST_ASSERT(!exec.find_output(background.daemon_session_id)->terminal());
 
     // An input failure must preserve the session and its eventual output.
     write.chars = "not accepted";
@@ -2151,15 +2147,15 @@ void test_exec_rpc_over_mux() {
         std::uint32_t retired_stream = 0U;
         TEST_ASSERT(client.open_stream(&retired_stream));
         pump(client, client_fd);
-        remote_exec::wire::ExecAttach attach;
+        remote_exec::wire::ExecResume attach;
         attach.daemon_session_id = background.daemon_session_id;
         attach.from_offset = 0U;
         send_json(
             client,
             client_fd,
             retired_stream,
-            MessageKind::ExecAttach,
-            remote_exec::wire::encode(attach).dump()
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(attach)).dump()
         );
         TEST_ASSERT(read_one(client, client_fd, retired_stream, &kind, &body));
         if (kind == MessageKind::Error) {
@@ -2195,7 +2191,7 @@ void test_exec_rpc_over_mux() {
     tty_start.cmd =
         "printf 'TTY-READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"; stty size";
     tty_start.tty = true;
-    const auto tty = exec_control(client, client_fd, MessageKind::ExecStartRequest, tty_start);
+    const auto tty = exec_control(client, client_fd, MessageKind::ExecOpen, tty_start);
     // The child sets initial PTY attributes before entering its shell. Resize
     // only after the shell is ready, rather than racing that startup setup.
     const auto tty_log = exec.find_output(tty.daemon_session_id);
@@ -2227,7 +2223,7 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecStartRequest color_start;
     color_start.cmd = "printf '\\033[31mred\\033[0m\\n'";
     color_start.tty = true;
-    const auto color = exec_control(client, client_fd, MessageKind::ExecStartRequest, color_start);
+    const auto color = exec_control(client, client_fd, MessageKind::ExecOpen, color_start);
     const CollectedExec color_output = collect_exec(client, client_fd, color.daemon_session_id);
     TEST_ASSERT(color_output.exit_code == 0);
     TEST_ASSERT(color_output.output.find("red") != std::string::npos);
@@ -2237,8 +2233,9 @@ void test_exec_rpc_over_mux() {
     terminate_start.cmd = "sleep 30";
     terminate_start.tty = false;
     const auto terminate_session =
-        exec_control(client, client_fd, MessageKind::ExecStartRequest, terminate_start);
-    remote_exec::wire::ExecTerminateRequest terminate;
+        exec_control(client, client_fd, MessageKind::ExecOpen, terminate_start);
+    remote_exec::wire::ExecStop terminate;
+    terminate.cause = remote_exec::wire::ExecCloseCause::Stopped;
     terminate.daemon_session_id = terminate_session.daemon_session_id;
     std::uint32_t terminate_stream = 0U;
     TEST_ASSERT(client.open_stream(&terminate_stream));
@@ -2247,43 +2244,49 @@ void test_exec_rpc_over_mux() {
         client,
         client_fd,
         terminate_stream,
-        MessageKind::ExecTerminateRequest,
+        MessageKind::ExecStop,
         remote_exec::wire::encode(terminate).dump()
     );
     TEST_ASSERT(read_one(client, client_fd, terminate_stream, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::ExecTerminateResponse);
-    remote_exec::wire::ExecTerminateResponse terminated;
+    TEST_ASSERT(kind == MessageKind::ExecStopped);
+    remote_exec::wire::ExecStopped terminated;
     std::string decode_error;
     TEST_ASSERT(
         remote_exec::wire::decode(Json::parse(bytes_string(body)), &terminated, &decode_error)
     );
-    TEST_ASSERT(terminated.terminated);
     // Termination acknowledgement preserves replay until the stream terminal ACK.
     collect_exec(client, client_fd, terminate.daemon_session_id);
 
-    // Capture failure has its own final error, never a fabricated successful
-    // Exit. It must not resubmit the failed pump on each writable notification.
+    // Failure while writing the final capture record becomes one typed source
+    // terminal. The source stays releasable without reading or ACKing output.
+    const auto capture_gate = root / "capture-release";
     remote_exec::wire::ExecStartRequest capture_request;
-    capture_request.cmd = "sleep 30";
+    capture_request.cmd = "while [ ! -f capture-release ]; do sleep 0.01; done";
     capture_request.tty = false;
     const auto capture_session =
-        exec_control(client, client_fd, MessageKind::ExecStartRequest, capture_request);
+        exec_control(client, client_fd, MessageKind::ExecOpen, capture_request);
     const auto capture_stream = started_exec_streams.at(capture_session.daemon_session_id);
     started_exec_streams.erase(capture_session.daemon_session_id);
     TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ReplayInfo);
     const auto capture_output = exec.find_output(capture_session.daemon_session_id);
-    TEST_ASSERT(capture_output);
-    capture_output->fail("injected capture storage failure");
+    const test_fs::path capture_path(capture_output->session_dir());
+    test_fs::create_directories(capture_path / "exit.json");
+    test_fs::write_file_bytes(capture_path / "exit.json" / "blocker", "keep");
+    test_fs::write_file_bytes(capture_gate, "ready");
     TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::Error);
-    remote_exec::wire::Error capture_error;
+    TEST_ASSERT(kind == MessageKind::ExecTerminal);
+    remote_exec::wire::SourceTerminal failed_terminal;
     TEST_ASSERT(
-        remote_exec::wire::decode(Json::parse(bytes_string(body)), &capture_error, &decode_error)
+        remote_exec::wire::decode(Json::parse(bytes_string(body)), &failed_terminal, &decode_error)
     );
-    TEST_ASSERT(capture_error.operation.has && capture_error.operation.value == "exec_capture");
-    TEST_ASSERT(!capture_error.retryable);
-    TEST_ASSERT(capture_error.message == "injected capture storage failure");
+    const auto capture_error = failed_terminal.outcome.as_capture_failed();
+    TEST_ASSERT(capture_error);
+    TEST_ASSERT(
+        capture_error->error.operation.has && capture_error->error.operation.value == "exec_capture"
+    );
+    TEST_ASSERT(capture_error->process_exit.has && capture_error->process_exit.value.as_code());
+    TEST_ASSERT(*capture_error->process_exit.value.as_code() == 0);
     native_ping(client, client_fd, 401U);
     std::uint32_t sibling = 0U;
     TEST_ASSERT(client.open_stream(&sibling));
@@ -2291,24 +2294,106 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(read_one(client, client_fd, sibling, &kind, &body));
     TEST_ASSERT(kind == MessageKind::TargetInfoResponse);
     TEST_ASSERT(pending_frames[capture_stream].empty());
-    Event repeated_capture_error;
-    TEST_ASSERT(!wait_event(
+    // Release is source-owned once accepted. Its waiter can reset while file
+    // removal retries; retrying the business request joins the same work.
+    remote_exec::wire::ExecRelease abandoned;
+    abandoned.daemon_session_id = capture_session.daemon_session_id;
+    abandoned.mode =
+        remote_exec::wire::ExecReleaseMode::abandon(remote_exec::wire::ExecCloseCause::Abandoned);
+    std::uint32_t cancelled_release;
+    TEST_ASSERT(client.open_stream(&cancelled_release));
+    send_json(
         client,
         client_fd,
-        EventType::StreamData,
-        capture_stream,
-        100U,
-        &repeated_capture_error
-    ));
-    // Capture failure ends replay rights through the actual source owner;
-    // callers must not need a successful-output ACK to reclaim this capacity.
-    const auto capture_cleanup_deadline = platform::monotonic_ms() + 3000U;
-    while (exec.find_output(capture_session.daemon_session_id)
-           && platform::monotonic_ms() < capture_cleanup_deadline)
+        cancelled_release,
+        MessageKind::ExecRelease,
+        remote_exec::wire::encode(abandoned).dump()
+    );
+    const auto attempt = platform::monotonic_ms() + 3000U;
+    while (test_fs::exists(capture_path / "output.log") && platform::monotonic_ms() < attempt)
         platform::sleep_ms(1UL);
+    TEST_ASSERT(!test_fs::exists(capture_path / "output.log"));
+    TEST_ASSERT(exec.find_output(capture_session.daemon_session_id));
+    TEST_ASSERT(client.reset_stream(cancelled_release));
+    pump(client, client_fd);
+    native_ping(client, client_fd, 402U);
+    std::uint32_t resumed_release;
+    TEST_ASSERT(client.open_stream(&resumed_release));
+    send_json(
+        client,
+        client_fd,
+        resumed_release,
+        MessageKind::ExecRelease,
+        remote_exec::wire::encode(abandoned).dump()
+    );
+    test_fs::remove_all(capture_path / "exit.json");
+    TEST_ASSERT(read_one(client, client_fd, resumed_release, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecReleased);
     TEST_ASSERT(!exec.find_output(capture_session.daemon_session_id));
+    TEST_ASSERT(!test_fs::exists(capture_path));
+
+    // A later replay read failure carries the already committed exit unchanged.
+    // It does not create a competing source failure or block Abandon cleanup.
+    remote_exec::wire::ExecStartRequest read_request;
+    read_request.cmd = "printf replay; exit 7";
+    read_request.tty = false;
+    const auto read_session = exec_control(client, client_fd, MessageKind::ExecOpen, read_request);
+    const auto original_stream = started_exec_streams.at(read_session.daemon_session_id);
+    started_exec_streams.erase(read_session.daemon_session_id);
+    do {
+        TEST_ASSERT(read_one(client, client_fd, original_stream, &kind, &body));
+    } while (kind != MessageKind::ExecTerminal);
+    const auto read_output = exec.find_output(read_session.daemon_session_id);
+    const auto original_terminal = read_output->terminal();
+    TEST_ASSERT(original_terminal && *original_terminal->outcome.as_exited()->as_code() == 7);
+    const auto damaged = std::make_shared<std::promise<void>>();
+    auto damaged_ready = damaged->get_future();
+    read_output->enqueue_io([read_output, damaged]() {
+        TEST_ASSERT(read_output->discard_files());
+        damaged->set_value();
+    });
+    TEST_ASSERT(damaged_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    remote_exec::wire::ExecResume resume;
+    resume.daemon_session_id = read_session.daemon_session_id;
+    resume.from_offset = 0U;
+    std::uint32_t broken_reader;
+    TEST_ASSERT(client.open_stream(&broken_reader));
+    send_json(
+        client,
+        client_fd,
+        broken_reader,
+        MessageKind::ExecOpen,
+        remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, broken_reader, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecOpened);
+    TEST_ASSERT(read_one(client, client_fd, broken_reader, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecReadFailure);
+    remote_exec::wire::ExecReadFailure read_failure;
+    TEST_ASSERT(
+        remote_exec::wire::decode(Json::parse(bytes_string(body)), &read_failure, &decode_error)
+    );
+    TEST_ASSERT(read_failure.known_terminal.has);
+    TEST_ASSERT(
+        remote_exec::wire::encode(read_failure.known_terminal.value)
+        == remote_exec::wire::encode(*original_terminal)
+    );
+    TEST_ASSERT(read_output->terminal() == original_terminal);
+    abandoned.daemon_session_id = read_session.daemon_session_id;
+    std::uint32_t failed_read_release;
+    TEST_ASSERT(client.open_stream(&failed_read_release));
+    send_json(
+        client,
+        client_fd,
+        failed_read_release,
+        MessageKind::ExecRelease,
+        remote_exec::wire::encode(abandoned).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, failed_read_release, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ExecReleased);
+    TEST_ASSERT(!exec.find_output(read_session.daemon_session_id));
     const auto after_capture_error =
-        exec_control(client, client_fd, MessageKind::ExecStartRequest, color_start);
+        exec_control(client, client_fd, MessageKind::ExecOpen, color_start);
     TEST_ASSERT(
         collect_exec(client, client_fd, after_capture_error.daemon_session_id).exit_code == 0
     );
@@ -2894,7 +2979,7 @@ int run_mux_client(
     remote_exec::wire::ExecStartRequest start;
     start.cmd = "printf cpp-mux-interop";
     start.tty = false;
-    const auto response = exec_control(client, fd, MessageKind::ExecStartRequest, start);
+    const auto response = exec_control(client, fd, MessageKind::ExecOpen, start);
     const CollectedExec output = collect_exec(client, fd, response.daemon_session_id);
     TEST_ASSERT(output.exit_code == 0);
     TEST_ASSERT(output.output.find("cpp-mux-interop") != std::string::npos);
@@ -2912,8 +2997,7 @@ int run_mux_client(
     remote_exec::wire::ExecStartRequest attached_start;
     attached_start.cmd = "sleep 1; printf attach-done";
     attached_start.tty = false;
-    const auto attached_response =
-        exec_control(client, fd, MessageKind::ExecStartRequest, attached_start);
+    const auto attached_response = exec_control(client, fd, MessageKind::ExecOpen, attached_start);
     const CollectedExec attached_output =
         collect_exec(client, fd, attached_response.daemon_session_id);
     TEST_ASSERT(attached_output.exit_code == 0);
@@ -3325,9 +3409,9 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(!recovered.has_error);
     const auto completed_replay = exec.find_output(recovered.response.daemon_session_id);
     const auto completed_deadline = platform::monotonic_ms() + 3000U;
-    while (!completed_replay->finished() && platform::monotonic_ms() < completed_deadline)
+    while (!completed_replay->terminal() && platform::monotonic_ms() < completed_deadline)
         platform::sleep_ms(1UL);
-    TEST_ASSERT(completed_replay->finished());
+    TEST_ASSERT(completed_replay->terminal());
     // A blocked PTY write and a second control waiter never occupy shared
     // workers. The backend deadline kills the group and HUP ends the write.
     const auto ready_file = root / "stdin-ready";
@@ -3370,18 +3454,20 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(!cleanup_source.has_error);
     const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
     const auto cleanup_deadline = platform::monotonic_ms() + 3000U;
-    while (!cleanup_replay->finished() && platform::monotonic_ms() < cleanup_deadline)
+    while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
         platform::sleep_ms(1UL);
-    TEST_ASSERT(cleanup_replay->finished());
+    TEST_ASSERT(cleanup_replay->terminal());
     const test_fs::path replay_path(cleanup_replay->session_dir());
     test_fs::remove_all(replay_path / "exit.json");
     test_fs::create_directories(replay_path / "exit.json");
     test_fs::write_file_bytes(replay_path / "exit.json" / "blocker", "keep");
     const auto retirement = std::make_shared<std::promise<bool>>();
     auto retirement_ready = retirement->get_future();
-    exec.retire_finished_async(
+    exec.release_async(
         cleanup_source.response.daemon_session_id,
-        [retirement](bool retired) { retirement->set_value(retired); }
+        new_owner,
+        remote_exec::wire::ExecReleaseMode::committed(cleanup_replay->terminal()->final_offset),
+        [retirement](const ExecRpcOutcome& result) { retirement->set_value(!result.has_error); }
     );
     const auto attempt_deadline = platform::monotonic_ms() + 3000U;
     while (test_fs::exists(replay_path / "output.log")

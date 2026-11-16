@@ -1020,7 +1020,7 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
     );
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["status"], "lost");
+    assert_eq!(metadata["seal"]["completion"]["kind"], "source_lost");
     assert_eq!(std::fs::read_to_string(output_path).unwrap(), "embedded");
     // A terminal result has been accepted, so the existing retirement owner may
     // now remove the mapping. The first caller did not get a retryable fiction.
@@ -1169,7 +1169,7 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output_path.with_extension("json")).unwrap())
             .unwrap();
-    assert_eq!(metadata["status"], "lost");
+    assert_eq!(metadata["seal"]["completion"]["kind"], "source_lost");
 }
 
 #[tokio::test]
@@ -2151,7 +2151,7 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
                 .await
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|store| store["sessions"][old_id]["evicting"] == true)
+                .is_some_and(|store| store["sessions"][old_id]["intent"] == "capacity_evicted")
         },
         || false,
     )

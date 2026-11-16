@@ -3,7 +3,10 @@
 use remote_exec_mux::{read_frame, read_response_json, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecWarning};
-use remote_exec_proto::wire_contract::{ExecAck, ExecAttach, ExecExit, ExecOutputChunk, GapInfo};
+use remote_exec_proto::wire_contract::{
+    ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode, ExecResume,
+    ExecTakeover, GapInfo, ProcessExit, SourceOutcome, SourceTerminal,
+};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -66,17 +69,22 @@ impl super::fixture::DaemonFixture {
         body: &Req,
     ) -> CollectedExec {
         let operation = match path {
-            "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecStart,
+            "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecOpen,
             "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
             _ => panic!("unexpected exec operation: {path}"),
         };
         let mux = self.connect_mux().await;
-        let mut rpc = mux.write_request(operation, body).await;
+        let mut rpc = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
+            mux.write_request(operation, &ExecOpen::Start(start)).await
+        } else {
+            mux.write_request(operation, body).await
+        };
         let ack: ExecControlResponse = read_response_json(&mut rpc, operation).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms());
         let mut offsets = self.exec_offsets.lock().await;
         let offset = offsets.entry(ack.daemon_session_id.clone()).or_default();
-        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecStart {
+        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
             accept_start(&mut rpc).await;
             rpc
         } else {
@@ -87,7 +95,7 @@ impl super::fixture::DaemonFixture {
         while let Ok(frame) = tokio::time::timeout_at(deadline, read_frame(&mut stream)).await {
             let (kind, body) = frame.unwrap();
             match kind {
-                MessageKind::ReplayInfo => {}
+                MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
                 MessageKind::ExecOutputChunk => {
                     let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
                     *offset += chunk.text.len() as u64;
@@ -97,8 +105,8 @@ impl super::fixture::DaemonFixture {
                     let gap: GapInfo = serde_json::from_slice(&body).unwrap();
                     panic!("unexpected output gap in behavior test: {gap:?}");
                 }
-                MessageKind::ExecExit => {
-                    exit = Some(serde_json::from_slice::<ExecExit>(&body).unwrap());
+                MessageKind::ExecTerminal => {
+                    exit = Some(serde_json::from_slice::<SourceTerminal>(&body).unwrap());
                     break;
                 }
                 other => panic!(
@@ -107,22 +115,23 @@ impl super::fixture::DaemonFixture {
                 ),
             }
         }
-        write_json(
-            &mut stream,
-            MessageKind::ExecAck,
-            &ExecAck {
-                through_offset: *offset,
-                terminal: exit.is_some(),
-                caller_fetch: true,
-            },
-        )
-        .await
-        .unwrap();
-        if exit.is_some() {
-            let (kind, body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(kind, MessageKind::ExecAck);
-            let retired: ExecAck = serde_json::from_slice(&body).unwrap();
-            assert!(retired.terminal);
+        if let Some(terminal) = &exit {
+            release(
+                &mux,
+                &ack.daemon_session_id,
+                ExecReleaseMode::Committed(terminal.final_offset),
+            )
+            .await;
+        } else {
+            write_json(
+                &mut stream,
+                MessageKind::ExecProgress,
+                &ExecProgress {
+                    through_offset: *offset,
+                },
+            )
+            .await
+            .unwrap();
         }
         tokio::io::AsyncWriteExt::shutdown(&mut stream)
             .await
@@ -130,7 +139,10 @@ impl super::fixture::DaemonFixture {
         CollectedExec {
             original_token_count: Some(text.len().div_ceil(4) as u32),
             output: text,
-            exit_code: exit.as_ref().map(|event| event.code),
+            exit_code: exit.as_ref().and_then(|event| match event.outcome {
+                SourceOutcome::Exited(ProcessExit::Code(code)) => Some(code),
+                _ => None,
+            }),
             warnings: ack.warnings,
             session_id: exit.is_none().then_some(ack.daemon_session_id),
         }
@@ -140,17 +152,9 @@ impl super::fixture::DaemonFixture {
 /// Confirm that the caller saved the start identity, then wait for the same
 /// stream to enter the shared output protocol before detaching or reading it.
 pub async fn accept_start(stream: &mut remote_exec_mux::MuxStream) {
-    write_json(
-        stream,
-        MessageKind::ExecAck,
-        &ExecAck {
-            through_offset: 0,
-            terminal: false,
-            caller_fetch: false,
-        },
-    )
-    .await
-    .unwrap();
+    write_json(stream, MessageKind::ExecTakeover, &ExecTakeover {})
+        .await
+        .unwrap();
     let (kind, _) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ReplayInfo);
 }
@@ -163,30 +167,68 @@ pub async fn attach(
     let mut stream = mux.client.open_stream().await.unwrap();
     write_json(
         &mut stream,
-        MessageKind::ExecAttach,
-        &ExecAttach {
+        MessageKind::ExecOpen,
+        &ExecOpen::Resume(ExecResume {
             daemon_session_id: id.to_string(),
             from_offset: offset,
-        },
+        }),
     )
     .await
     .unwrap();
     stream
 }
 
-pub async fn collect_to_exit(stream: &mut remote_exec_mux::MuxStream) -> (String, ExecExit) {
+pub async fn collect_to_exit(stream: &mut remote_exec_mux::MuxStream) -> (String, ObservedExit) {
     let mut output = String::new();
     loop {
         let (kind, body) = read_frame(stream).await.unwrap();
         match kind {
-            MessageKind::ReplayInfo => {}
+            MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
             MessageKind::ExecOutputChunk => output.push_str(
                 &serde_json::from_slice::<ExecOutputChunk>(&body)
                     .unwrap()
                     .text,
             ),
-            MessageKind::ExecExit => return (output, serde_json::from_slice(&body).unwrap()),
+            MessageKind::ExecTerminal => {
+                let terminal: SourceTerminal = serde_json::from_slice(&body).unwrap();
+                let (code, signal) = match terminal.outcome {
+                    SourceOutcome::Exited(ProcessExit::Code(code)) => (code, None),
+                    SourceOutcome::Exited(ProcessExit::Signal(signal)) => (0, Some(signal)),
+                    other => panic!("unexpected terminal: {other:?}"),
+                };
+                return (
+                    output,
+                    ObservedExit {
+                        code,
+                        signal,
+                        final_offset: terminal.final_offset,
+                    },
+                );
+            }
             other => panic!("unexpected exec stream message: {other:?}"),
         }
     }
+}
+
+#[derive(Debug)]
+pub struct ObservedExit {
+    pub code: i32,
+    pub signal: Option<i32>,
+    pub final_offset: u64,
+}
+
+pub async fn release(mux: &super::mux_client::TestMux, id: &str, mode: ExecReleaseMode) {
+    let mut stream = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecRelease,
+            &ExecRelease {
+                daemon_session_id: id.to_string(),
+                mode,
+            },
+        )
+        .await;
+    let _: remote_exec_proto::wire_contract::ExecReleased =
+        read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecRelease)
+            .await
+            .unwrap();
 }

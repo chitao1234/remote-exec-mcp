@@ -1024,17 +1024,19 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     let mux = fixture.connect_mux().await;
     let mut started = mux
         .write_request(
-            RpcOperation::ExecStart,
-            &remote_exec_proto::rpc::ExecStartRequest {
-                cmd: "echo ready & ping -n 31 127.0.0.1 >nul".into(),
-                workdir: None,
-                shell: Some("cmd.exe".into()),
-                tty: true,
-                login: Some(false),
-            },
+            RpcOperation::ExecOpen,
+            &remote_exec_proto::wire_contract::ExecOpen::Start(
+                remote_exec_proto::rpc::ExecStartRequest {
+                    cmd: "echo ready & ping -n 31 127.0.0.1 >nul".into(),
+                    workdir: None,
+                    shell: Some("cmd.exe".into()),
+                    tty: true,
+                    login: Some(false),
+                },
+            ),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut started, RpcOperation::ExecStart)
+    let response: ExecControlResponse = read_response_json(&mut started, RpcOperation::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut started).await;
@@ -1067,38 +1069,30 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
     let mut stop = mux
         .write_request(
-            RpcOperation::ExecTerminate,
-            &remote_exec_proto::wire_contract::ExecTerminateRequest {
-                daemon_session_id: response.daemon_session_id,
+            RpcOperation::ExecStop,
+            &remote_exec_proto::wire_contract::ExecStop {
+                daemon_session_id: response.daemon_session_id.clone(),
+                cause: remote_exec_proto::wire_contract::ExecCloseCause::Stopped,
             },
         )
         .await;
-    let _: remote_exec_proto::wire_contract::ExecTerminateResponse = tokio::time::timeout(
+    let _: remote_exec_proto::wire_contract::ExecStopped = tokio::time::timeout(
         Duration::from_secs(5),
-        read_response_json(&mut stop, RpcOperation::ExecTerminate),
+        read_response_json(&mut stop, RpcOperation::ExecStop),
     )
     .await
     .unwrap()
     .unwrap();
-    let (text, _) = tokio::time::timeout(
+    let (_, exit) = tokio::time::timeout(
         Duration::from_secs(5),
         support::exec::collect_to_exit(&mut started),
     )
     .await
     .expect("stopped WinPTY must release output and worker ownership");
-    remote_exec_mux::write_json(
-        &mut started,
-        remote_exec_proto::generated::contract::MessageKind::ExecAck,
-        &remote_exec_proto::wire_contract::ExecAck {
-            through_offset: text.len() as u64,
-            terminal: true,
-            caller_fetch: true,
-        },
+    support::exec::release(
+        &mux,
+        &response.daemon_session_id,
+        remote_exec_proto::wire_contract::ExecReleaseMode::Committed(exit.final_offset),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        remote_exec_mux::read_frame(&mut started).await.unwrap().0,
-        remote_exec_proto::generated::contract::MessageKind::ExecAck
-    );
+    .await;
 }

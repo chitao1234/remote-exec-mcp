@@ -1,31 +1,30 @@
-//! Contract types for the v2 broker/daemon protocol.
+//! Contract types for the broker/daemon protocol.
 //!
 //! This module is the source for the generated C++ types and codecs. Keep it
-//! to the shapes the generator supports: named structs, unit enums, `String`,
+//! to the shapes the generator supports: named structs, unit/adjacent tagged enums, `String`,
 //! integers, `bool`, `Vec<T>`, `Option<T>`, and named types from this module.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod exec;
-mod fetch;
+mod exec_authority;
 mod forward;
 mod transcript;
 mod transfer;
 
 pub use exec::{
-    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecTerminateRequest,
-    ExecTerminateResponse, ExecWarning, ExecWriteRequest, ExecYieldPolicy, ExecYieldTime,
+    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest,
+    ExecYieldPolicy, ExecYieldTime,
 };
-pub use fetch::{FetchRequest, FetchResponse};
+pub use exec_authority::*;
 pub use forward::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
 pub use transcript::{
-    ExecAck, ExecAttach, GapInfo, GapReason, ReplayInfo, TerminalReason, TranscriptAck,
-    TranscriptAppendHeader, TranscriptClose, TranscriptOpen, TranscriptOpenResult, TranscriptRead,
-    TranscriptReadResult, TranscriptStatus,
+    GapInfo, GapReason, ReplayInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpen,
+    TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
 };
 pub use transfer::{
     DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,
@@ -186,38 +185,11 @@ pub struct Welcome {
     pub capabilities: Vec<String>,
 }
 
-/// Output stream of an exec session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum OutputStream {
-    /// Standard output.
-    Stdout,
-    /// Standard error.
-    Stderr,
-}
-
-/// One pushed output chunk.
+/// One pushed canonical output range in source logical coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecOutputChunk {
-    /// Monotonic sequence number.
-    pub seq: u64,
-    /// Which stream produced the bytes.
-    pub stream: OutputStream,
-    /// Canonical text.
+    pub from_offset: u64,
     pub text: String,
-}
-
-/// Terminal event for an exec session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecExit {
-    /// Exit code, or 0 when the process was signalled.
-    pub code: i32,
-    /// Signal number when the process was signalled.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signal: Option<i32>,
-    /// Wall-clock duration in milliseconds.
-    pub wall_time_ms: u64,
 }
 
 /// Non-fatal warning attached to a response.

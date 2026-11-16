@@ -231,6 +231,15 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   Output EOF is separate from process exit, and source session capacity is freed
   only after owned process, capture and control work has actually ended. Do not
   restore per-session output scanners or worker threads waiting for control locks.
+- Keep exec source terminal results immutable and publish them once from the
+  source owner. Broker session records own captured results and caller delivery;
+  views and archives consume that typed result instead of maintaining parallel
+  finished/status/exit/error fields. Replay read failures do not overwrite an
+  already committed process result.
+- Keep exec output completion separate from source release. Output streams end
+  after their terminal event; an accepted release remains owned until actual
+  resource cleanup and source registry removal. Transport FIN, caller fetch,
+  and a missing authorization entry do not prove resources were released.
 - Do not churn the broker-daemon protocol casually. It is internal to this
   workspace and may be changed when the old protocol is badly designed,
   insufficient for a new requirement, or clearly increasing maintenance risk,
