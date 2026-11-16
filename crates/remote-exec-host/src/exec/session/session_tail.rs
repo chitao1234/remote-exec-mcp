@@ -4,6 +4,8 @@
 //! exit events. The daemon maps these to wire frames; a same-process consumer
 //! can read them directly.
 
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::rpc::RpcErrorCode;
 use tokio::sync::mpsc;
 
 use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionExit, SessionOutput};
@@ -11,7 +13,7 @@ use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionExit, Session
 const TAIL_QUEUE: usize = 64;
 const TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     /// Initial replay window state.
     ReplayInfo(ReplaySnapshot),
@@ -24,6 +26,8 @@ pub enum SessionEvent {
         exit: SessionExit,
         wall_time_ms: u64,
     },
+    /// Capture failed permanently for this source. No event follows it.
+    Error(DomainError),
 }
 
 pub struct SessionTail {
@@ -89,6 +93,10 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
     let mut seq = 0u64;
     loop {
         let state = output.state();
+        if let Some(Err(error)) = state.outcome.as_ref() {
+            let _ = sender.send(SessionEvent::Error(error.clone())).await;
+            return;
+        }
         if next < state.earliest_offset {
             if !send_gap(&sender, next, state.earliest_offset).await {
                 return;
@@ -99,7 +107,13 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             let bytes = match output.read(next, TAIL_CHUNK_BYTES).await {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    tracing::debug!(%error, "session tail read failed");
+                    let error = output
+                        .fail_capture(
+                            RpcErrorCode::FileReadFailed,
+                            format!("failed to read exec replay output: {error}"),
+                        )
+                        .await;
+                    let _ = sender.send(SessionEvent::Error(error)).await;
                     return;
                 }
             };
@@ -107,8 +121,18 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 Ok(_) => bytes.len(),
                 Err(error) => error.valid_up_to(),
             };
+            if bytes.is_empty() && next < output.state().earliest_offset {
+                // An ACK can trim while this tail waits for the replay mutex.
+                continue;
+            }
             if valid == 0 {
-                tracing::warn!("session tail read ended inside a character");
+                let error = output
+                    .fail_capture(
+                        RpcErrorCode::FileReadFailed,
+                        "exec replay output is truncated or contains invalid text",
+                    )
+                    .await;
+                let _ = sender.send(SessionEvent::Error(error)).await;
                 return;
             }
             let text = match std::str::from_utf8(&bytes[..valid]) {
@@ -126,7 +150,7 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             next += valid as u64;
             continue;
         }
-        if let Some(exit) = state.exit {
+        if let Some(Ok(exit)) = state.outcome {
             let _ = sender
                 .send(SessionEvent::Exit {
                     exit,
@@ -169,6 +193,47 @@ mod tests {
     use super::SessionEvent;
 
     #[tokio::test]
+    async fn truncated_replay_emits_a_terminal_error_and_stops_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let log =
+            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 1024).unwrap();
+        let (sender, receiver) = channel(64);
+        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        let mut changes = output.subscribe();
+        sender.send("persisted".into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while output.state().total_bytes == 0 {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(output.session_dir().join("output.log"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let mut tail = output.tail(output.attach().unwrap(), 0);
+        assert!(matches!(
+            tail.recv().await,
+            Some(SessionEvent::ReplayInfo(_))
+        ));
+        let Some(SessionEvent::Error(error)) = tail.recv().await else {
+            panic!("typed capture failure expected");
+        };
+        assert_eq!(error.code.as_str(), "file_read_failed");
+        assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+        assert!(tail.recv().await.is_none());
+        tokio::time::timeout(Duration::from_secs(2), output.join_capture())
+            .await
+            .unwrap();
+        assert!(sender.send("stopped".into()).await.is_err());
+        drop(tail);
+        output.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn tail_replays_then_streams_until_exit() {
         let root = tempfile::tempdir().unwrap();
         let log =
@@ -200,6 +265,7 @@ mod tests {
                     SessionEvent::Output { text: chunk, .. } => text.push_str(&chunk),
                     SessionEvent::Exit { exit, .. } => return exit,
                     SessionEvent::ReplayInfo(_) | SessionEvent::Gap { .. } => {}
+                    SessionEvent::Error(error) => panic!("unexpected capture failure: {error}"),
                 }
             }
         })

@@ -56,6 +56,50 @@ fn spawn_pipe_session(script: &str) -> session::LiveSession {
     .expect("session should spawn")
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_cleanup_failure_keeps_the_real_source_slot_reserved() {
+    let store = SessionStore::new(1);
+    let session = spawn_pipe_session("printf finished");
+    let output = session.output_handle();
+    store.insert_for_test("cleanup-fault".into(), session).await;
+    assert!(output.wait_finished(Duration::from_secs(3)).await);
+    output.join_capture().await;
+    let path = output.session_dir().to_path_buf();
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::write(&path, b"not a directory").unwrap();
+    assert!(store.retire_if_finished("cleanup-fault").await.is_err());
+    assert!(store.output("cleanup-fault").await.is_some());
+    assert!(store.reserve_slot("test").await.is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert!(
+        store
+            .retire_if_finished("cleanup-fault")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!path.exists());
+    assert!(store.reserve_slot("test").await.is_ok());
+}
+
+#[tokio::test]
+async fn creation_interest_excludes_a_provisional_source_from_capacity() {
+    let store = SessionStore::new(1);
+    let session = spawn_pipe_session(&sleep_script(30));
+    let output = session.output_handle();
+    let creation = output.creation_interest();
+    store.insert_for_test("provisional".into(), session).await;
+    assert!(store.claim_capacity_retirement("test").await.is_none());
+    assert!(store.reserve_slot("test").await.is_err());
+    drop(creation);
+    let (_, victim) = store.claim_capacity_retirement("test").await.unwrap();
+    store.complete_capacity_retirement(victim.unwrap()).await;
+    assert!(store.output("provisional").await.is_none());
+}
+
 #[tokio::test]
 async fn lock_rejects_stale_snapshot_after_session_replacement() {
     let store = SessionStore::default();
@@ -343,7 +387,13 @@ async fn terminate_session_waits_until_output_capture_finishes() {
 
     assert!(store.terminate_session("session-a").await.unwrap());
     assert!(store.output("session-a").await.unwrap().state().finished());
-    assert!(store.retire_if_finished("session-a").await.is_some());
+    assert!(
+        store
+            .retire_if_finished("session-a")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

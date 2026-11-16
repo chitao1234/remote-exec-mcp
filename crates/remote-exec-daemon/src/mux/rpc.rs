@@ -106,7 +106,8 @@ async fn dispatch(
         RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecStart => {
             let request = decode(operation, body)?;
-            to_value(start_session(state, request, ownership, broker_id).await?)
+            let (response, _creation) = start_session(state, request, ownership, broker_id).await?;
+            to_value(response)
         }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
@@ -183,7 +184,14 @@ pub(crate) async fn start_session(
     request: ExecStartRequest,
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
-) -> Result<remote_exec_proto::rpc::ExecControlResponse, DomainError> {
+) -> Result<
+    (
+        remote_exec_proto::rpc::ExecControlResponse,
+        remote_exec_host::exec::session::SessionCreationInterest,
+    ),
+    DomainError,
+> {
+    let prepared = remote_exec_host::exec::prepare_exec_start(state, &request)?;
     let owner_token = ownership.owner_token(broker_id)?;
     let reservation = loop {
         match ownership.reserve_session(broker_id) {
@@ -197,10 +205,14 @@ pub(crate) async fn start_session(
         }
     };
     ensure_session_capacity(state, ownership, broker_id, false).await?;
-    match remote_exec_host::exec::exec_start_local_for_owner(state.clone(), request, &owner_token)
-        .await
+    match remote_exec_host::exec::exec_start_prepared_local_for_owner(
+        state.clone(),
+        prepared,
+        &owner_token,
+    )
+    .await
     {
-        Ok(response) => {
+        Ok((response, creation)) => {
             if let Err(error) = ownership.record_session(broker_id, &response.daemon_session_id) {
                 // Expiry can win while OS creation is already in progress.
                 // Retire the late result before returning its reservation.
@@ -210,7 +222,7 @@ pub(crate) async fn start_session(
                 return Err(error);
             }
             reservation.commit();
-            Ok(response)
+            Ok((response, creation))
         }
         Err(mut error) => {
             if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() {

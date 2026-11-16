@@ -40,7 +40,7 @@ pub(crate) async fn serve_start(
     };
     let deadline = tokio::time::Instant::now() + request_timeout;
     let creation = super::rpc::start_session(&state, request, &ownership, &broker_id);
-    let response = tokio::select! {
+    let (response, creation_interest) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
@@ -86,6 +86,7 @@ pub(crate) async fn serve_start(
         ownership.release_session(&session_id);
         return;
     }
+    drop(creation_interest);
     serve_output(
         stream,
         ExecAttach {
@@ -143,8 +144,8 @@ pub(crate) async fn serve_attach(
     let Some(attachment) = output.attach() else {
         reject(
             &mut stream,
-            RpcErrorCode::UnknownSession,
-            "Session output is no longer available",
+            RpcErrorCode::DaemonBusy,
+            "session source cleanup is still in progress",
         )
         .await;
         return;
@@ -175,12 +176,15 @@ async fn serve_output(
         }
         if exit_sent && terminal_ack.is_some() {
             drop(tail);
-            let retired_output = state
-                .take_finished_exec_output(&attach.daemon_session_id)
-                .await;
-            ownership.release_session(&attach.daemon_session_id);
-            if let Some(retired_output) = retired_output {
-                retired_output.cleanup().await;
+            let retired_ownership = ownership.clone();
+            if state
+                .retire_exec_session(&attach.daemon_session_id, move |id| {
+                    retired_ownership.release_session(id);
+                })
+                .await
+                .is_err()
+            {
+                return;
             }
             let retired = ExecAck {
                 through_offset: output.state().total_bytes,
@@ -217,16 +221,14 @@ async fn serve_output(
             }
             result = flush_frame(&mut writer), if pending.is_some() => {
                 if result.is_err() { break; }
-                if pending.take() == Some(MessageKind::ExecExit) { exit_sent = true; }
+                match pending.take() {
+                    Some(MessageKind::ExecExit) => exit_sent = true,
+                    Some(MessageKind::Error) => break,
+                    _ => {},
+                }
             }
             event = tail.recv(), if pending.is_none() && !exit_sent => {
                 let Some(event) = event else { break; };
-                if matches!(event, SessionEvent::Exit { exit: SessionExit::Unknown, .. }) {
-                    let error = DomainError::new(RpcErrorCode::Internal,
-                        "the host could not determine the process exit status");
-                    let _ = write_error(&mut writer, &error).await;
-                    break;
-                }
                 let (kind, body) = match encode_event(event) {
                     Ok(frame) => frame,
                     Err(_) => break,
@@ -235,6 +237,16 @@ async fn serve_output(
                 pending = Some(kind);
             }
         }
+    }
+    drop(tail);
+    if output.capture_error().is_some()
+        || matches!(output.state().outcome, Some(Ok(SessionExit::Unknown)))
+    {
+        // A failed source cannot be repaired by reattaching. Cleanup belongs to
+        // this accepted stream owner and needs no terminal output ACK.
+        state.abandon_exec_session(&attach.daemon_session_id).await;
+        ownership.release_session(&attach.daemon_session_id);
+        let _ = writer.shutdown().await;
     }
 }
 
@@ -277,7 +289,15 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
             let (code, signal) = match exit {
                 SessionExit::Exited(code) => (code, None),
                 SessionExit::Signaled(signal) => (0, Some(signal)),
-                SessionExit::Unknown => (0, None),
+                SessionExit::Unknown => {
+                    return encode_event(SessionEvent::Error(
+                        DomainError::internal(
+                            RpcErrorCode::Internal,
+                            "the host could not determine the process exit status",
+                        )
+                        .with_operation("exec_capture"),
+                    ));
+                }
             };
             Ok((
                 MessageKind::ExecExit,
@@ -288,6 +308,10 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
                 })?,
             ))
         }
+        SessionEvent::Error(error) => Ok((
+            MessageKind::Error,
+            serde_json::to_vec(&remote_exec_mux::domain_to_wire(&error))?,
+        )),
     }
 }
 

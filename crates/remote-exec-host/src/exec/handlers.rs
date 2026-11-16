@@ -28,14 +28,17 @@ pub async fn exec_start_local_for_owner(
     req: ExecStartRequest,
     owner: &str,
 ) -> Result<ExecControlResponse, HostRpcError> {
-    if !state.config.allow_exec {
-        return Err(logged_bad_request(
-            RpcErrorCode::ExecDisabled,
-            "command execution is disabled by daemon config",
-        ));
-    }
-    log_exec_start_request(&state, &req);
     let prepared = prepare_exec_start(&state, &req)?;
+    let (response, _creation) = exec_start_prepared_local_for_owner(state, prepared, owner).await?;
+    Ok(response)
+}
+
+/// The creator owns the returned interest across publication and takeover.
+pub async fn exec_start_prepared_local_for_owner(
+    state: Arc<AppState>,
+    prepared: PreparedExecStart,
+    owner: &str,
+) -> Result<(ExecControlResponse, session::SessionCreationInterest), HostRpcError> {
     let reservation = state.sessions.reserve_slot(owner).await.map_err(|_| {
         HostRpcError::new(
             RpcErrorCode::ExecSessionLimitExceeded,
@@ -47,13 +50,14 @@ pub async fn exec_start_local_for_owner(
     let session = session::spawn_with_windows_pty_backend_override(
         &prepared.command,
         &prepared.cwd,
-        req.tty,
+        prepared.tty,
         state.windows_pty_backend_override,
         &prepared.process_environment,
         &state.replay_root,
         &daemon_session_id,
     )
     .map_err(internal_error)?;
+    let creation = session.output_handle().creation_interest();
 
     let insert = state
         .sessions
@@ -73,11 +77,14 @@ pub async fn exec_start_local_for_owner(
     } else {
         Vec::new()
     };
-    Ok(ExecControlResponse {
-        daemon_session_id,
-        daemon_instance_id: state.daemon_instance_id.clone(),
-        warnings,
-    })
+    Ok((
+        ExecControlResponse {
+            daemon_session_id,
+            daemon_instance_id: state.daemon_instance_id.clone(),
+            warnings,
+        },
+        creation,
+    ))
 }
 
 pub async fn exec_write_local(
@@ -256,21 +263,43 @@ async fn prepare_exec_write_session(
     Ok(session)
 }
 
-struct PreparedExecStart {
+pub struct PreparedExecStart {
     cwd: std::path::PathBuf,
     command: session::SpawnCommand,
     process_environment: crate::config::ProcessEnvironment,
+    tty: bool,
 }
 
-fn prepare_exec_start(
+/// Validate once before capacity admission; the prepared value owns the exact
+/// paths, shell selection, and environment consumed by process creation.
+pub fn prepare_exec_start(
     state: &Arc<AppState>,
     req: &ExecStartRequest,
 ) -> Result<PreparedExecStart, HostRpcError> {
+    if !state.config.allow_exec {
+        return Err(logged_bad_request(
+            RpcErrorCode::ExecDisabled,
+            "command execution is disabled by daemon config",
+        ));
+    }
+    log_exec_start_request(state, req);
     let resolved_cwd =
         resolve_workdir_for_operation(state, req.workdir.as_deref()).map_err(internal_error)?;
     ensure_resolved_sandbox_access(state, SandboxAccess::ExecCwd, &resolved_cwd)
         .map_err(|err| logged_bad_request(RpcErrorCode::SandboxDenied, err.to_string()))?;
     let cwd = resolved_cwd.into_path_buf();
+    let cwd_metadata = std::fs::metadata(&cwd).map_err(|error| {
+        logged_bad_request(
+            RpcErrorCode::BadRequest,
+            format!("exec workdir `{}` is unavailable: {error}", cwd.display()),
+        )
+    })?;
+    if !cwd_metadata.is_dir() {
+        return Err(logged_bad_request(
+            RpcErrorCode::BadRequest,
+            format!("exec workdir `{}` is not a directory", cwd.display()),
+        ));
+    }
     ensure_requested_tty_supported(state, req.tty)?;
     let login = resolve_login_request(state, req.login)?;
     let shell = shell::selected_shell(
@@ -298,6 +327,7 @@ fn prepare_exec_start(
         cwd,
         command: shell::shell_command(&shell, login, &req.cmd),
         process_environment,
+        tty: req.tty,
     })
 }
 

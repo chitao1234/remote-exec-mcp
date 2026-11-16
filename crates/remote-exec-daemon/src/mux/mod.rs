@@ -263,7 +263,13 @@ pub(crate) async fn serve_stream(
                             }
                             Ok((MessageKind::ExecAttach, body)) => {
                                 match serde_json::from_slice::<ExecAttach>(&body) {
-                                    Ok(attach) => exec::serve_attach(stream, attach, state, cancel, ownership, broker_id).await,
+                                    Ok(attach) => {
+                                        let worker_state = state.clone();
+                                        state.spawn_background_task("exec-attach-stream", async move {
+                                            exec::serve_attach(stream, attach, worker_state, cancel, ownership, broker_id).await;
+                                            Ok(())
+                                        }).await;
+                                    },
                                     Err(error) => {
                                         tracing::debug!(%error, "invalid ExecAttach preface");
                                     }

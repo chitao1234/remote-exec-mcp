@@ -140,18 +140,39 @@ impl HostRuntimeState {
     }
 
     /// Release a finished session after its last consumer has detached.
-    pub async fn retire_exec_session(&self, session_id: &str) {
-        if let Some(output) = self.sessions.retire_if_finished(session_id).await {
-            output.cleanup().await;
-        }
-    }
-
-    /// Remove the live slot before asynchronously deleting its replay files.
-    pub async fn take_finished_exec_output(
+    pub async fn retire_exec_session(
         &self,
         session_id: &str,
-    ) -> Option<crate::exec::session::SessionOutput> {
-        self.sessions.retire_if_finished(session_id).await
+        on_retired: impl FnOnce(&str) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let sessions = self.sessions.clone();
+        let id = session_id.to_string();
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.background_tasks
+            .spawn("exec-finished-retirement", async move {
+                loop {
+                    match sessions.retire_if_finished(&id).await {
+                        Ok(Some(_)) => break,
+                        Ok(None) if sessions.output(&id).await.is_none() => break,
+                        Ok(None) => {
+                            let _ = done.send(Err(anyhow::anyhow!("exec session is not finished")));
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, session_id = %id,
+                            "finished source cleanup failed; retaining capacity and retrying");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+                on_retired(&id);
+                let _ = done.send(Ok(()));
+                Ok(())
+            })
+            .await;
+        result
+            .await
+            .map_err(|_| anyhow::anyhow!("finished source cleanup owner ended"))?
     }
 
     /// Once a victim is claimed, the existing host work group owns it and its

@@ -48,6 +48,342 @@ async fn read_replay_info(stream: &mut MuxStream) -> ReplayInfo {
     serde_json::from_slice(&body).unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_takeover_is_not_a_capacity_victim_for_a_concurrent_start() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-slow-ack0").await;
+    let release = fixture.workdir.join("release-provisional");
+    let mut first = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: format!(
+                    "printf preserved; while [ ! -f '{}' ]; do sleep 0.02; done",
+                    release.display()
+                ),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: None,
+            },
+        )
+        .await;
+    let response: ExecControlResponse =
+        read_response_json(&mut first, remote_exec_mux::RpcOperation::ExecStart)
+            .await
+            .unwrap();
+    let mut second = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: "printf must-not-start".into(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: None,
+            },
+        )
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_response_json::<ExecControlResponse>(
+            &mut second,
+            remote_exec_mux::RpcOperation::ExecStart,
+        ),
+    )
+    .await
+    .expect("a provisional source is unavailable for eviction")
+    .unwrap_err();
+    let remote_exec_mux::RpcError::Remote(error) = error else {
+        panic!("typed limit expected");
+    };
+    assert_eq!(error.code.as_str(), "exec_session_limit_exceeded");
+    support::exec::accept_start(&mut first).await;
+    std::fs::write(release, b"finish").unwrap();
+    let (text, exit) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut first))
+        .await
+        .unwrap();
+    assert_eq!(text, "preserved");
+    assert_eq!(exit.code, 0);
+    write_json(
+        &mut first,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut first).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+    let mut gone = attach(&mux, &response.daemon_session_id, 0).await;
+    assert_eq!(read_frame(&mut gone).await.unwrap().0, MessageKind::Error);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_start_is_rejected_before_selecting_a_capacity_victim() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\nallow_login_shell = false\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-preflight").await;
+    let release = fixture.workdir.join("release-valid");
+    let id = start_detached(
+        &mux,
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.02; done; printf survived",
+            release.display()
+        ),
+    )
+    .await;
+    for (workdir, login, tty, expected_code) in [
+        (
+            Some(fixture.workdir.join("missing-cwd").display().to_string()),
+            None,
+            false,
+            "bad_request",
+        ),
+        (None, Some(true), false, "login_shell_disabled"),
+    ] {
+        let mut invalid = mux
+            .write_request(
+                remote_exec_mux::RpcOperation::ExecStart,
+                &ExecStartRequest {
+                    cmd: "printf invalid".into(),
+                    workdir,
+                    shell: None,
+                    tty,
+                    login,
+                },
+            )
+            .await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_response_json::<ExecControlResponse>(
+                &mut invalid,
+                remote_exec_mux::RpcOperation::ExecStart,
+            ),
+        )
+        .await
+        .expect("validation occurs before any source stop or wait for eviction ACK")
+        .unwrap_err();
+        let remote_exec_mux::RpcError::Remote(error) = error else {
+            panic!("typed request error expected");
+        };
+        assert_eq!(error.code.as_str(), expected_code);
+    }
+    std::fs::write(release, b"finish").unwrap();
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let (text, exit) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    assert_eq!(text, "survived");
+    assert_eq!(exit.code, 0);
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_capture_completion_is_typed_and_retires_without_terminal_ack() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-capture-failure").await;
+    let daemon_id = mux.target_info().await.daemon_id;
+    let release = fixture.workdir.join("release-capture");
+    let mut stream = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: format!(
+                    "while [ ! -f '{}' ]; do sleep 0.02; done; exit 0",
+                    release.display()
+                ),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: None,
+            },
+        )
+        .await;
+    let response: ExecControlResponse =
+        read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecStart)
+            .await
+            .unwrap();
+    let source_dir = fixture
+        .workdir
+        .parent()
+        .unwrap()
+        .join("exec-replay")
+        .join(daemon_id)
+        .join(&response.daemon_instance_id)
+        .join(&response.daemon_session_id);
+    std::fs::create_dir(source_dir.join("exit.json")).unwrap();
+    support::exec::accept_start(&mut stream).await;
+    std::fs::write(release, b"finish").unwrap();
+    let (kind, body) = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        kind,
+        MessageKind::Error,
+        "capture failure must never become ExecExit(0)"
+    );
+    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "file_write_failed");
+    assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut probe = attach(&mux, &response.daemon_session_id, 0).await;
+            let (kind, body) = read_frame(&mut probe).await.unwrap();
+            if kind == MessageKind::Error {
+                let error: remote_exec_proto::wire_contract::Error =
+                    serde_json::from_slice(&body).unwrap();
+                if error.code == "unknown_session" {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed source cleanup does not need output acknowledgement");
+    assert!(
+        !source_dir.exists(),
+        "UnknownSession follows actual replay cleanup"
+    );
+    let id = start_detached(&mux, "printf recovered").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    assert_eq!(pump_to_exit(&mut output).await.0, "recovered");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_replay_cleanup_keeps_ownership_and_survives_a_cancelled_ack_waiter() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-delete-failure").await;
+    let daemon_id = mux.target_info().await.daemon_id;
+    let mut stream = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: "printf retained".into(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: None,
+            },
+        )
+        .await;
+    let response: ExecControlResponse =
+        read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecStart)
+            .await
+            .unwrap();
+    support::exec::accept_start(&mut stream).await;
+    let (text, _) = pump_to_exit(&mut stream).await;
+    assert_eq!(text, "retained");
+    let source_dir = fixture
+        .workdir
+        .parent()
+        .unwrap()
+        .join("exec-replay")
+        .join(daemon_id)
+        .join(&response.daemon_instance_id)
+        .join(&response.daemon_session_id);
+    let saved = source_dir.with_extension("saved");
+    std::fs::rename(&source_dir, &saved).unwrap();
+    std::fs::write(&source_dir, b"hold cleanup at a real filesystem failure").unwrap();
+    write_json(
+        &mut stream,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream))
+            .await
+            .is_err(),
+        "terminal retirement cannot confirm deletion while it is failing"
+    );
+    let mut control = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: response.daemon_session_id.clone(),
+                chars: String::new(),
+                pty_size: None,
+            },
+        )
+        .await;
+    let retained: ExecControlResponse =
+        read_response_json(&mut control, remote_exec_mux::RpcOperation::ExecWrite)
+            .await
+            .expect("failed cleanup retains the real source and owner quota");
+    assert_eq!(retained.daemon_session_id, response.daemon_session_id);
+    drop(stream);
+    std::fs::remove_file(&source_dir).unwrap();
+    std::fs::rename(&saved, &source_dir).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut probe = attach(&mux, &response.daemon_session_id, 0).await;
+            if let Ok((MessageKind::Error, body)) = read_frame(&mut probe).await {
+                let error: remote_exec_proto::wire_contract::Error =
+                    serde_json::from_slice(&body).unwrap();
+                if error.code == "unknown_session" && !source_dir.exists() {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owned cleanup continues after cancellation and removes actual files");
+    let id = start_detached(&mux, "printf reused").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    assert_eq!(pump_to_exit(&mut output).await.0, "reused");
+}
+
 #[tokio::test]
 async fn incomplete_start_ack_is_reclaimed_at_every_byte_without_restarting() {
     use tokio::io::AsyncWriteExt;
@@ -91,8 +427,13 @@ async fn incomplete_start_ack_is_reclaimed_at_every_byte_without_restarting() {
                 if let Ok((MessageKind::Error, body)) = read_frame(&mut probe).await {
                     let error: remote_exec_proto::wire_contract::Error =
                         serde_json::from_slice(&body).unwrap();
-                    assert_eq!(error.code, "unknown_session");
-                    break;
+                    if error.code == "unknown_session" {
+                        break;
+                    }
+                    assert_eq!(
+                        error.code, "busy",
+                        "cleanup must retain its source until actual retirement"
+                    );
                 }
                 tokio::task::yield_now().await;
             }

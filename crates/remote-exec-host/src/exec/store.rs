@@ -298,7 +298,7 @@ impl SessionStore {
         }
         let victim = sessions
             .iter()
-            .filter(|(_, entry)| entry.owner == owner)
+            .filter(|(_, entry)| entry.owner == owner && !entry.output.has_creation_interest())
             .min_by_key(|(_, entry)| (!entry.output.state().finished(), entry.last_touched_at))
             .map(|(id, _)| id.clone())?;
         let entry = sessions.get_mut(&victim).expect("selected capacity victim");
@@ -332,11 +332,7 @@ impl SessionStore {
                         return Ok(());
                     }
                     if victim.output.state().finished() && victim.output.attachment_count() == 0 {
-                        if let Some(output) =
-                            self.retire_if_finished(victim.receipt.session_id()).await
-                        {
-                            output.cleanup().await;
-                        }
+                        self.retire_if_finished(victim.receipt.session_id()).await?;
                         return Ok(());
                     }
                     tokio::select! {
@@ -401,23 +397,29 @@ impl SessionStore {
     }
 
     /// Remove a finished session only after its capture and OS waiters ended.
-    pub async fn retire_if_finished(&self, session_id: &str) -> Option<SessionOutput> {
-        let output = self.output(session_id).await?;
+    pub async fn retire_if_finished(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<SessionOutput>> {
+        let Some(output) = self.output(session_id).await else {
+            return Ok(None);
+        };
         if !output.state().finished() {
-            return None;
+            return Ok(None);
         }
         output.join_capture().await;
+        output.cleanup().await?;
         let mut sessions = self.inner.write().await;
         if !sessions
             .get(session_id)
             .is_some_and(|entry| entry.output.same_capture(&output))
         {
-            return None;
+            return Ok(None);
         }
-        sessions.remove(session_id).map(|entry| {
+        Ok(sessions.remove(session_id).map(|entry| {
             entry.removed.cancel();
             entry.output
-        })
+        }))
     }
 
     pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
@@ -444,7 +446,7 @@ impl SessionStore {
         output.cancel_capture();
         output.join_capture().await;
         output.wait_detached().await;
-        output.cleanup().await;
+        output.cleanup().await?;
         session.retire().await;
         Ok(true)
     }

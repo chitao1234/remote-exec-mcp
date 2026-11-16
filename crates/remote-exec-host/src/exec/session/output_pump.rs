@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::rpc::RpcErrorCode;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc::Receiver, watch};
 use tokio_util::sync::CancellationToken;
@@ -159,23 +161,26 @@ impl SessionExit {
     }
 }
 
-/// Point-in-time capture state. Cheap to copy so callers never hold the log
+/// Point-in-time capture state. Cheap to clone so callers never hold the log
 /// lock just to inspect offsets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputState {
     pub total_bytes: u64,
     pub earliest_offset: u64,
     /// `None` while the session is still running.
-    pub exit: Option<SessionExit>,
+    pub outcome: Option<Result<SessionExit, DomainError>>,
 }
 
 impl OutputState {
     pub fn finished(&self) -> bool {
-        self.exit.is_some()
+        self.outcome.is_some()
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        self.exit.and_then(SessionExit::code)
+        self.outcome
+            .as_ref()
+            .and_then(|outcome| outcome.as_ref().ok())
+            .and_then(|exit| exit.code())
     }
 }
 
@@ -207,6 +212,7 @@ struct Inner {
     session_dir: PathBuf,
     started_at: Instant,
     attachments: AtomicUsize,
+    creation_interests: AtomicUsize,
     discard_requested: AtomicBool,
     cancel: CancellationToken,
     control_cancel: CancellationToken,
@@ -219,6 +225,19 @@ struct Inner {
 /// Keeps a session's replay log alive while a consumer tails it.
 pub struct SessionAttachment {
     inner: Arc<Inner>,
+}
+
+/// The Start owner holds this resource until takeover ACK0 or real cleanup.
+/// Capacity admission cannot select a session still owned by its creator.
+pub struct SessionCreationInterest {
+    inner: Arc<Inner>,
+}
+
+impl Drop for SessionCreationInterest {
+    fn drop(&mut self) {
+        self.inner.creation_interests.fetch_sub(1, Ordering::AcqRel);
+        self.inner.state.send_modify(|_| {});
+    }
 }
 
 struct StopJob {
@@ -256,7 +275,7 @@ impl SessionOutput {
         let initial = OutputState {
             total_bytes: replay.total_bytes(),
             earliest_offset: replay.earliest_offset(),
-            exit: None,
+            outcome: None,
         };
         let session_dir = replay.session_dir().to_path_buf();
         let (state, _) = watch::channel(initial);
@@ -284,6 +303,7 @@ impl SessionOutput {
                 session_dir,
                 started_at: Instant::now(),
                 attachments: AtomicUsize::new(0),
+                creation_interests: AtomicUsize::new(0),
                 discard_requested: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 control_cancel: CancellationToken::new(),
@@ -421,7 +441,40 @@ impl SessionOutput {
     }
 
     pub fn state(&self) -> OutputState {
-        *self.inner.state.borrow()
+        self.inner.state.borrow().clone()
+    }
+
+    pub(crate) fn creation_interest(&self) -> SessionCreationInterest {
+        self.inner.creation_interests.fetch_add(1, Ordering::AcqRel);
+        SessionCreationInterest {
+            inner: self.inner.clone(),
+        }
+    }
+
+    pub(crate) fn has_creation_interest(&self) -> bool {
+        self.inner.creation_interests.load(Ordering::Acquire) != 0
+    }
+
+    pub fn capture_error(&self) -> Option<DomainError> {
+        self.state().outcome.and_then(Result::err)
+    }
+
+    pub(super) async fn fail_capture(
+        &self,
+        code: RpcErrorCode,
+        message: impl Into<String>,
+    ) -> DomainError {
+        let error = DomainError::internal(code, message).with_operation("exec_capture");
+        self.inner.state.send_modify(|state| {
+            if !matches!(state.outcome, Some(Err(_))) {
+                state.outcome = Some(Err(error.clone()));
+            }
+        });
+        self.request_stop();
+        if let Err(stop_error) = self.stop_process().await {
+            tracing::error!(%stop_error, "failed to stop process after capture failure");
+        }
+        self.capture_error().unwrap_or(error)
     }
 
     pub fn attachment_count(&self) -> usize {
@@ -471,7 +524,9 @@ impl SessionOutput {
     pub fn attach(&self) -> Option<SessionAttachment> {
         self.inner.attachments.fetch_add(1, Ordering::SeqCst);
         if self.inner.discard_requested.load(Ordering::SeqCst) {
-            self.inner.attachments.fetch_sub(1, Ordering::SeqCst);
+            if self.inner.attachments.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.inner.state.send_modify(|_| {});
+            }
             return None;
         }
         Some(SessionAttachment {
@@ -510,31 +565,46 @@ impl SessionOutput {
             tracing::warn!(%error, "failed to trim acknowledged exec replay output");
             return;
         }
-        let current = *self.inner.state.borrow();
+        let current = self.state();
         let _ = self.inner.state.send_replace(OutputState {
             earliest_offset: replay.earliest_offset(),
             ..current
         });
     }
 
-    async fn append(&self, text: &str) {
+    async fn append(&self, text: &str) -> std::io::Result<()> {
+        if self.capture_error().is_some() {
+            return Err(std::io::Error::other("session capture has failed"));
+        }
         if text.is_empty() {
-            return;
+            return Ok(());
         }
         let mut replay = self.inner.replay.lock().await;
-        if let Err(error) = replay.append(text).await {
-            tracing::error!(%error, "failed to append exec replay output");
-            return;
-        }
-        let current = *self.inner.state.borrow();
+        replay.append(text).await?;
+        let current = self.state();
         let _ = self.inner.state.send_replace(OutputState {
             total_bytes: replay.total_bytes(),
             earliest_offset: replay.earliest_offset(),
             ..current
         });
+        Ok(())
     }
 
-    async fn finish(&self, exit: SessionExit) {
+    async fn capture_text(&self, text: &str) -> bool {
+        match self.append(text).await {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail_capture(
+                    RpcErrorCode::FileWriteFailed,
+                    format!("failed to capture exec output: {error}"),
+                )
+                .await;
+                false
+            }
+        }
+    }
+
+    async fn finish(&self, exit: SessionExit) -> std::io::Result<()> {
         let replay = self.inner.replay.lock().await;
         let record = ReplayExit {
             exit_code: exit.code(),
@@ -544,27 +614,23 @@ impl SessionOutput {
             },
             wall_time_ms: self.wall_time_ms(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&record) {
-            if let Err(error) = replay.write_exit(&bytes).await {
-                tracing::warn!(%error, "failed to write exec replay exit record");
+        let bytes = serde_json::to_vec(&record)?;
+        replay.write_exit(&bytes).await?;
+        self.inner.state.send_modify(|state| {
+            if state.outcome.is_none() {
+                state.outcome = Some(Ok(exit));
             }
-        }
-        let current = *self.inner.state.borrow();
-        let _ = self.inner.state.send_replace(OutputState {
-            exit: Some(exit),
-            ..current
         });
+        Ok(())
     }
 
     /// Stop capturing and remove the session's replay directory.
     ///
-    /// Removal is deferred while a consumer is attached so an in-flight tail
-    /// cannot lose the log mid-stream.
-    pub async fn cleanup(&self) {
+    /// The caller owns cleanup until all consumers detach and deletion succeeds.
+    pub async fn cleanup(&self) -> std::io::Result<()> {
         self.inner.discard_requested.store(true, Ordering::SeqCst);
-        if self.inner.attachments.load(Ordering::SeqCst) == 0 {
-            remove_capture(&self.inner).await;
-        }
+        self.wait_detached().await;
+        self.inner.replay.lock().await.remove_session_dir().await
     }
 }
 
@@ -576,21 +642,6 @@ impl Drop for SessionAttachment {
             // detach after the process exited. Wake it without polling.
             self.inner.state.send_modify(|_| {});
         }
-        if remaining == 1 && self.inner.discard_requested.load(Ordering::SeqCst) {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let inner = self.inner.clone();
-                handle.spawn(async move {
-                    remove_capture(&inner).await;
-                });
-            }
-        }
-    }
-}
-
-async fn remove_capture(inner: &Inner) {
-    let mut replay = inner.replay.lock().await;
-    if let Err(error) = replay.remove_session_dir().await {
-        tracing::debug!(%error, "failed to remove exec replay session directory");
     }
 }
 
@@ -624,6 +675,7 @@ async fn run_pump(
     has_process: bool,
 ) {
     let mut exit_rx = output.subscribe_exit();
+    let mut capture_changes = output.subscribe();
     loop {
         let flush_delay = terminal
             .as_ref()
@@ -640,7 +692,7 @@ async fn run_pump(
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, &chunk).await;
-                    output.append(&text).await;
+                    if !output.capture_text(&text).await { return; }
                 }
                 None => break,
             },
@@ -649,10 +701,13 @@ async fn run_pump(
                     break;
                 }
             }
+            changed = capture_changes.changed() => {
+                if changed.is_err() || output.capture_error().is_some() { return; }
+            }
             _ = flush => {
                 if let Some(terminal) = terminal.as_mut() {
                     let text = terminal.flush_due();
-                    output.append(&text).await;
+                    if !output.capture_text(&text).await { return; }
                 }
             }
         }
@@ -660,11 +715,15 @@ async fn run_pump(
 
     if let Some(terminal) = terminal.as_mut() {
         let text = terminal.drain_pending();
-        output.append(&text).await;
+        if !output.capture_text(&text).await {
+            return;
+        }
     }
     if let Some(sanitizer) = sanitizer.as_mut() {
         let text = sanitizer.finish();
-        output.append(&text).await;
+        if !output.capture_text(&text).await {
+            return;
+        }
     }
     // EOF is a capture fact. A real process may keep running after closing its
     // output handles; wait for its OS exit instead of inventing a terminal code.
@@ -675,7 +734,14 @@ async fn run_pump(
         }
     }
     let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
-    output.finish(exit).await;
+    if let Err(error) = output.finish(exit).await {
+        output
+            .fail_capture(
+                RpcErrorCode::FileWriteFailed,
+                format!("failed to record exec capture completion: {error}"),
+            )
+            .await;
+    }
 }
 
 async fn filter_chunk(
@@ -789,11 +855,74 @@ mod tests {
 
     use crate::exec::canonical::TextSanitizer;
     use crate::exec::replay_log::ReplayLog;
+    use crate::exec::session::SessionEvent;
 
     #[cfg(windows)]
     use super::SessionExit;
     use super::{SessionWriter, start_output_pump};
 
+    #[tokio::test]
+    async fn append_failure_becomes_a_terminal_capture_error() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(64);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+        );
+        // Closing the actual log deterministically rejects the consumed chunk.
+        output
+            .inner
+            .replay
+            .lock()
+            .await
+            .remove_session_dir()
+            .await
+            .unwrap();
+        sender
+            .send("must not disappear into exit zero".into())
+            .await
+            .unwrap();
+        output.join_capture().await;
+        assert_eq!(output.state().total_bytes, 0);
+        let error = output.capture_error().expect("capture failure");
+        assert_eq!(error.code.as_str(), "file_write_failed");
+        assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+        assert_eq!(output.state().exit_code(), None);
+        let mut tail = output.tail(output.attach().unwrap(), 0);
+        assert!(matches!(
+            tail.recv().await,
+            Some(SessionEvent::ReplayInfo(_))
+        ));
+        assert_eq!(tail.recv().await, Some(SessionEvent::Error(error)));
+        assert!(tail.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_exit_record_cannot_publish_a_successful_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(64);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+        );
+        std::fs::create_dir(output.session_dir().join("exit.json")).unwrap();
+        output.report_exit(super::SessionExit::Exited(0));
+        drop(sender);
+        output.join_capture().await;
+        let error = output.capture_error().expect("failed terminal record");
+        assert_eq!(error.code.as_str(), "file_write_failed");
+        assert!(error.message.contains("completion"));
+        assert_eq!(output.state().exit_code(), None);
+        output.cleanup().await.unwrap();
+    }
     fn replay(root: &std::path::Path, window_bytes: u64) -> ReplayLog {
         ReplayLog::open_blocking(root, "daemon", "instance", "session", window_bytes).unwrap()
     }
@@ -874,7 +1003,7 @@ mod tests {
 
         drop(sender);
         assert!(output.wait_finished(Duration::from_secs(5)).await);
-        assert_eq!(output.state().exit, Some(SessionExit::Exited(23)));
+        assert_eq!(output.state().outcome, Some(Ok(SessionExit::Exited(23))));
     }
 
     #[tokio::test]
@@ -920,17 +1049,24 @@ mod tests {
 
         let attachment = output.attach().expect("attach before cleanup");
         let dir = output.session_dir().to_path_buf();
-        output.cleanup().await;
+        let cleanup_output = output.clone();
+        let cleanup = tokio::spawn(async move { cleanup_output.cleanup().await });
+        while !output
+            .inner
+            .discard_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
         assert!(dir.exists(), "attached capture must survive cleanup");
 
         drop(attachment);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while dir.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("detach should remove the capture");
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .expect("detach should remove the capture")
+            .unwrap()
+            .unwrap();
+        assert!(!dir.exists());
 
         assert!(output.attach().is_none(), "cleanup is terminal");
     }
@@ -993,6 +1129,6 @@ mod tests {
         drop(storage);
         output.join_capture().await;
         assert!(blocked.await.unwrap().is_err());
-        output.cleanup().await;
+        output.cleanup().await.unwrap();
     }
 }

@@ -23,7 +23,10 @@ pub(crate) use spawn::{spawn_test_session, test_replay_log};
 
 pub use child::PtySession;
 pub use live::LiveSession;
-pub use output_pump::{OutputState, ReplaySnapshot, SessionAttachment, SessionExit, SessionOutput};
+pub use output_pump::{
+    OutputState, ReplaySnapshot, SessionAttachment, SessionCreationInterest, SessionExit,
+    SessionOutput,
+};
 pub use session_tail::{SessionEvent, SessionTail};
 
 #[cfg(windows)]

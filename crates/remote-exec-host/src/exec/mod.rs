@@ -14,6 +14,8 @@ pub mod transcript_store;
 mod winpty;
 
 pub use handlers::{
-    exec_start_local, exec_start_local_for_owner, exec_terminate_local, exec_write_local,
+    PreparedExecStart, exec_start_local, exec_start_local_for_owner,
+    exec_start_prepared_local_for_owner, exec_terminate_local, exec_write_local,
+    prepare_exec_start,
 };
 pub use policy::{ensure_resolved_sandbox_access, internal_error, resolve_workdir_for_operation};

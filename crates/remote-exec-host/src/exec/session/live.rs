@@ -237,7 +237,9 @@ impl LiveSession {
 
     /// Remove this session's replay directory once it is no longer needed.
     pub async fn discard_capture(&mut self) {
-        self.output.cleanup().await;
+        if let Err(error) = self.output.cleanup().await {
+            tracing::error!(%error, "failed to discard unstored exec replay capture");
+        }
     }
 }
 
