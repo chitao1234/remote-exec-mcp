@@ -86,6 +86,10 @@ pub struct DaemonConfig {
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
     #[serde(default)]
+    pub liveness: remote_exec_mux::LivenessConfig,
+    #[serde(default = "default_broker_disconnect_ttl_seconds")]
+    pub broker_disconnect_ttl_seconds: u64,
+    #[serde(default)]
     pub port_forward_limits: HostPortForwardLimits,
     #[serde(default)]
     pub experimental_apply_patch_target_encoding_autodetect: bool,
@@ -201,6 +205,8 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             exec_replay,
             exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig::default(),
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            liveness: Default::default(),
+            broker_disconnect_ttl_seconds: default_broker_disconnect_ttl_seconds(),
             port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect,
             process_environment,
@@ -270,6 +276,15 @@ impl DaemonConfig {
             .into_normalized_validated()
             .map(|_| ())?;
         self.exec_output.validate()?;
+        self.liveness.validate()?;
+        anyhow::ensure!(
+            self.broker_disconnect_ttl_seconds > 0
+                && self
+                    .broker_disconnect_ttl_seconds
+                    .checked_mul(1000)
+                    .is_some(),
+            "broker_disconnect_ttl_seconds must be positive and fit in milliseconds"
+        );
         anyhow::ensure!(
             self.request_timeout_ms > 0,
             "request_timeout_ms must be greater than zero"
@@ -533,6 +548,10 @@ fn default_max_open_sessions() -> usize {
 
 fn default_max_sessions_per_broker() -> usize {
     remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS
+}
+
+const fn default_broker_disconnect_ttl_seconds() -> u64 {
+    3600
 }
 
 fn default_max_forward_streams_per_broker() -> usize {

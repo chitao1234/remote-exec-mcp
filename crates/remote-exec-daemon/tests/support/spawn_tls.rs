@@ -59,6 +59,8 @@ async fn spawn_daemon_with_tls_pty_mode(
             ..Default::default()
         },
         request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+        liveness: Default::default(),
+        broker_disconnect_ttl_seconds: 3600,
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,
@@ -148,6 +150,8 @@ pub async fn spawn_daemon_with_pinned_client_cert(
             ..Default::default()
         },
         request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+        liveness: Default::default(),
+        broker_disconnect_ttl_seconds: 3600,
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: ProcessEnvironment::capture_current(),
@@ -248,6 +252,8 @@ pub async fn spawn_daemon_with_principals(
             ..Default::default()
         },
         request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+        liveness: Default::default(),
+        broker_disconnect_ttl_seconds: 3600,
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment: ProcessEnvironment::capture_current(),

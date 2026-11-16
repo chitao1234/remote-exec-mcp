@@ -120,8 +120,14 @@ Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
 - Omit `target`, or supply the target that created the session.
 - Continue until the returned `session_id` is `null`.
 
-Cancelling a poll or input call keeps the existing session alive. Poll it again
-to collect output; do not resend input unless you know it was not written.
+Cancelling a poll keeps the existing session alive. Input can be partially
+written before cancellation; stopping a blocked input operation can terminate
+that command. Poll again to collect its output and outcome, and do not resend
+input unless you know it was not written.
+
+Sessions can recover across temporary disconnections. After the disconnected
+broker's retention expires, its remaining sessions are evicted. If a session
+reports lost or no longer resolves, inspect saved output before starting again.
 
 ### `remote_apply_patch`
 

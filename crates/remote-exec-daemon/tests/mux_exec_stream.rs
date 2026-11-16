@@ -14,6 +14,14 @@ use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 async fn start_detached(mux: &support::mux_client::TestMux, cmd: &str) -> String {
+    start_detached_with_tty(mux, cmd, false).await
+}
+
+async fn start_detached_with_tty(
+    mux: &support::mux_client::TestMux,
+    cmd: &str,
+    tty: bool,
+) -> String {
     let mut stream = mux
         .write_request(
             remote_exec_mux::RpcOperation::ExecStart,
@@ -21,7 +29,7 @@ async fn start_detached(mux: &support::mux_client::TestMux, cmd: &str) -> String
                 cmd: cmd.to_string(),
                 workdir: None,
                 shell: None,
-                tty: false,
+                tty,
                 login: None,
             },
         )
@@ -441,4 +449,124 @@ async fn explicit_stop_retires_descendants_after_the_process_leader_exits() {
     let mut next = attach(&mux, &next, 0).await;
     read_replay_info(&mut next).await;
     assert_eq!(pump_to_exit(&mut next).await.0, "reused");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_stalled_stdin_stops_its_session_without_blocking_control_or_capacity() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-stalled-stdin").await;
+    let id = start_detached_with_tty(&mux, "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null >/dev/null; printf consumed; sleep 30", true).await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let (kind, body) = read_frame(&mut output).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    let initial: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    assert_eq!(initial.text, "ready");
+    let request = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: id,
+                chars: "x".repeat(4 * 1024 * 1024),
+                pty_size: None,
+            },
+        )
+        .await;
+    let (kind, body) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    let consumed: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    assert_eq!(consumed.text, "consumed");
+    mux.client
+        .ping(Duration::from_secs(1))
+        .await
+        .expect("stalled stdin cannot occupy the mux event loop");
+    drop(request);
+    let (remaining, _) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .expect("cancelling an active stdin write must stop and join it");
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: (initial.text.len() + consumed.text.len() + remaining.len()) as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+    let next = start_detached(&mux, "printf capacity-reused").await;
+    let mut next = attach(&mux, &next, 0).await;
+    read_replay_info(&mut next).await;
+    assert_eq!(pump_to_exit(&mut next).await.0, "capacity-reused");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn request_deadline_stops_stalled_stdin_and_the_slot_can_be_retired() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "request_timeout_ms = 500\nmax_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-stdin-deadline").await;
+    let id = start_detached_with_tty(&mux, "stty raw -echo; printf ready; sleep 30", true).await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let (kind, body) = read_frame(&mut output).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    let initial: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    let mut request = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: id,
+                chars: "x".repeat(4 * 1024 * 1024),
+                pty_size: None,
+            },
+        )
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_response_json::<ExecControlResponse>(
+            &mut request,
+            remote_exec_mux::RpcOperation::ExecWrite,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.to_string().contains("request_timeout"), "{error}");
+    let (remaining, _) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: (initial.text.len() + remaining.len()) as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+    let next = start_detached(&mux, "true").await;
+    assert!(!next.is_empty());
 }

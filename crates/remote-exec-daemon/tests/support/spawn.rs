@@ -101,6 +101,8 @@ pub(crate) fn base_daemon_config(
             ..Default::default()
         },
         request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+        liveness: Default::default(),
+        broker_disconnect_ttl_seconds: 3600,
         port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
         experimental_apply_patch_target_encoding_autodetect: false,
         process_environment,

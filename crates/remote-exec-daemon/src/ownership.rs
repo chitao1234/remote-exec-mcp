@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnershipLimits {
@@ -25,7 +26,7 @@ impl Default for OwnershipLimits {
 
 #[derive(Debug, Default)]
 struct Inner {
-    session_owners: HashMap<String, String>,
+    session_owners: HashMap<String, (String, String)>,
     transcript_owners: HashMap<String, String>,
     session_counts: HashMap<String, usize>,
     forward_counts: HashMap<String, usize>,
@@ -37,6 +38,25 @@ struct Inner {
 pub(crate) struct Ownership {
     inner: Arc<Mutex<Inner>>,
     limits: OwnershipLimits,
+    owner: Option<Arc<BrokerOwner>>,
+}
+
+/// Identity of the retained resources, independent of any single connection.
+#[derive(Debug)]
+pub(crate) struct BrokerOwner {
+    pub(crate) principal: String,
+    pub(crate) token: String,
+    pub(crate) expired: CancellationToken,
+}
+
+impl BrokerOwner {
+    pub(crate) fn new(principal: &str) -> Arc<Self> {
+        Arc::new(Self {
+            principal: principal.to_string(),
+            token: uuid::Uuid::new_v4().to_string(),
+            expired: CancellationToken::new(),
+        })
+    }
 }
 
 /// A reserved per-broker session slot. Committing keeps the slot; dropping
@@ -84,7 +104,52 @@ impl Ownership {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             limits,
+            owner: None,
         }
+    }
+
+    pub(crate) fn bind(&self, owner: Arc<BrokerOwner>) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            limits: self.limits,
+            owner: Some(owner),
+        }
+    }
+
+    pub(crate) fn expire(&self, owner: &BrokerOwner) {
+        let _ledger = self.lock();
+        owner.expired.cancel();
+    }
+
+    pub(crate) fn owner_token(&self, broker_id: &str) -> Result<String, DomainError> {
+        match &self.owner {
+            Some(owner)
+                if !owner.expired.is_cancelled()
+                    && (broker_id == owner.principal || broker_id == owner.token) =>
+            {
+                Ok(owner.token.clone())
+            }
+            Some(_) => Err(DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "broker resource owner has expired",
+            )),
+            None => Ok(broker_id.to_string()),
+        }
+    }
+
+    pub(crate) fn release_owner_transcripts(&self, owner_token: &str) {
+        let mut inner = self.lock();
+        let ids = inner
+            .transcript_owners
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == owner_token)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            inner.transcript_owners.remove(&id);
+            inner.session_transcript_bytes.remove(&id);
+        }
+        inner.transcript_bytes.remove(owner_token);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -99,6 +164,7 @@ impl Ownership {
         broker_id: &str,
     ) -> Result<SessionReservation, DomainError> {
         let mut inner = self.lock();
+        let broker_id = self.owner_token(broker_id)?;
         let count = inner
             .session_counts
             .entry(broker_id.to_string())
@@ -114,22 +180,42 @@ impl Ownership {
         })
     }
 
-    /// Bind a started daemon session to its owning broker.
-    pub(crate) fn record_session(&self, broker_id: &str, daemon_session_id: &str) {
-        self.lock()
-            .session_owners
-            .insert(daemon_session_id.to_string(), broker_id.to_string());
+    /// Bind a started daemon session only while this resource owner is valid.
+    pub(crate) fn record_session(
+        &self,
+        broker_id: &str,
+        daemon_session_id: &str,
+    ) -> Result<(), DomainError> {
+        let mut inner = self.lock();
+        let owner_token = self.owner_token(broker_id)?;
+        inner.session_owners.insert(
+            daemon_session_id.to_string(),
+            (broker_id.to_string(), owner_token),
+        );
+        Ok(())
     }
 
     pub(crate) fn session_owner(&self, daemon_session_id: &str) -> Option<String> {
-        self.lock().session_owners.get(daemon_session_id).cloned()
+        let (principal, token) = self.lock().session_owners.get(daemon_session_id).cloned()?;
+        match &self.owner {
+            Some(bound)
+                if bound.principal == principal
+                    && (bound.expired.is_cancelled() || bound.token != token) =>
+            {
+                None
+            }
+            _ => Some(principal),
+        }
     }
 
     pub(crate) fn registered_session_count(&self, broker_id: &str) -> usize {
+        let Ok(owner_token) = self.owner_token(broker_id) else {
+            return 0;
+        };
         self.lock()
             .session_owners
             .values()
-            .filter(|owner| owner.as_str() == broker_id)
+            .filter(|(_, token)| *token == owner_token)
             .count()
     }
 
@@ -141,7 +227,7 @@ impl Ownership {
 
     pub(crate) fn release_session(&self, daemon_session_id: &str) {
         let mut inner = self.lock();
-        let Some(broker_id) = inner.session_owners.remove(daemon_session_id) else {
+        let Some((_, broker_id)) = inner.session_owners.remove(daemon_session_id) else {
             return;
         };
         if let Some(count) = inner.session_counts.get_mut(&broker_id) {
@@ -155,6 +241,7 @@ impl Ownership {
     /// Reserve one per-broker forward registration slot.
     pub(crate) fn reserve_forward(&self, broker_id: &str) -> Result<(), DomainError> {
         let mut inner = self.lock();
+        let broker_id = self.owner_token(broker_id)?;
         let count = inner
             .forward_counts
             .entry(broker_id.to_string())
@@ -170,6 +257,10 @@ impl Ownership {
     }
 
     pub(crate) fn release_forward(&self, broker_id: &str) {
+        let broker_id = self
+            .owner
+            .as_ref()
+            .map_or(broker_id, |owner| owner.token.as_str());
         let mut inner = self.lock();
         if let Some(count) = inner.forward_counts.get_mut(broker_id) {
             *count = count.saturating_sub(1);
@@ -187,8 +278,9 @@ impl Ownership {
         public_session_id: &str,
     ) -> Result<(), DomainError> {
         let mut inner = self.lock();
+        let broker_id = self.owner_token(broker_id)?;
         match inner.transcript_owners.get(public_session_id) {
-            Some(owner) if owner == broker_id => Ok(()),
+            Some(owner) if owner == &broker_id => Ok(()),
             Some(_) => Err(DomainError::new(
                 RpcErrorCode::Unauthorized,
                 "transcript belongs to another broker",
@@ -210,7 +302,8 @@ impl Ownership {
         delta: u64,
     ) -> Result<(), DomainError> {
         let mut inner = self.lock();
-        let current = inner.transcript_bytes.get(broker_id).copied().unwrap_or(0);
+        let broker_id = self.owner_token(broker_id)?;
+        let current = inner.transcript_bytes.get(&broker_id).copied().unwrap_or(0);
         if current.saturating_add(delta) > self.limits.max_transcript_bytes_per_broker {
             return Err(quota_error(
                 "transcript_bytes",
@@ -239,6 +332,10 @@ impl Ownership {
         public_session_id: &str,
         delta: u64,
     ) {
+        let broker_id = self
+            .owner
+            .as_ref()
+            .map_or(broker_id, |owner| owner.token.as_str());
         let mut inner = self.lock();
         if let Some(current) = inner.transcript_bytes.get_mut(broker_id) {
             *current = current.saturating_sub(delta);
@@ -313,7 +410,7 @@ fn quota_error(resource: &str, message: &str) -> DomainError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ownership, OwnershipLimits};
+    use super::{BrokerOwner, Ownership, OwnershipLimits};
 
     fn limits(max_sessions: usize) -> OwnershipLimits {
         OwnershipLimits {
@@ -324,11 +421,31 @@ mod tests {
     }
 
     #[test]
+    fn expired_owner_cannot_install_and_its_late_release_does_not_free_a_new_owner_slot() {
+        let ledger = Ownership::new(limits(1));
+        let old_owner = BrokerOwner::new("broker");
+        let old = ledger.bind(old_owner.clone());
+        old.reserve_session("broker").unwrap().commit();
+        old.record_session("broker", "old").unwrap();
+        ledger.expire(&old_owner);
+        assert!(old.record_session("broker", "late").is_err());
+        assert!(old.reserve_session("broker").is_err());
+        let new_owner = BrokerOwner::new("broker");
+        let new = ledger.bind(new_owner);
+        new.reserve_session("broker").unwrap().commit();
+        new.record_session("broker", "new").unwrap();
+        old.release_session("old");
+        assert!(new.reserve_session("broker").is_err());
+        assert_eq!(new.session_owner("old"), None);
+        assert_eq!(new.session_owner("new").as_deref(), Some("broker"));
+    }
+
+    #[test]
     fn sessions_are_bound_to_their_owning_broker() {
         let ownership = Ownership::new(limits(4));
         let reservation = ownership.reserve_session("broker-a").unwrap();
         reservation.commit();
-        ownership.record_session("broker-a", "daemon-1");
+        ownership.record_session("broker-a", "daemon-1").unwrap();
         assert!(ownership.check_session("broker-a", "daemon-1"));
         assert!(!ownership.check_session("broker-b", "daemon-1"));
     }
@@ -338,7 +455,7 @@ mod tests {
         let ownership = Ownership::new(limits(4));
         let reservation = ownership.reserve_session("broker-a").unwrap();
         reservation.commit();
-        ownership.record_session("broker-a", "daemon-1");
+        ownership.record_session("broker-a", "daemon-1").unwrap();
         assert!(!ownership.check_session("broker-b", "daemon-1"));
     }
 
@@ -347,10 +464,10 @@ mod tests {
         let ownership = Ownership::new(limits(1));
         let first = ownership.reserve_session("broker-a").unwrap();
         first.commit();
-        ownership.record_session("broker-a", "daemon-a");
+        ownership.record_session("broker-a", "daemon-a").unwrap();
         let second = ownership.reserve_session("broker-b").unwrap();
         second.commit();
-        ownership.record_session("broker-b", "daemon-b");
+        ownership.record_session("broker-b", "daemon-b").unwrap();
         assert!(ownership.reserve_session("broker-a").is_err());
     }
 

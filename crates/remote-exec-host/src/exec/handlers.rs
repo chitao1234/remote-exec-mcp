@@ -98,14 +98,70 @@ pub async fn exec_write_local(
         empty_poll = req.chars.is_empty(),
         "exec_write received"
     );
-    let mut session = prepare_exec_write_session(&state, &req).await?;
-
-    session.write(&req.chars).await.map_err(internal_error)?;
-    Ok(ExecControlResponse {
-        daemon_session_id,
-        daemon_instance_id: state.daemon_instance_id.clone(),
-        warnings: Vec::new(),
-    })
+    let output = state
+        .sessions
+        .output(&daemon_session_id)
+        .await
+        .ok_or_else(|| {
+            logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
+        })?;
+    let permit = state
+        .sessions
+        .reserve_control(&daemon_session_id)
+        .await
+        .map_err(|error| match error {
+            SessionLockError::UnknownSession => {
+                logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
+            }
+            SessionLockError::TimedOut => {
+                logged_bad_request(RpcErrorCode::DaemonBusy, "session control queue is full")
+            }
+        })?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _interest = cancel.clone().drop_guard();
+    let deadline = tokio::time::Instant::now() + EXEC_WRITE_SESSION_LOCK_TIMEOUT;
+    let sessions = state.sessions.clone();
+    let instance = state.daemon_instance_id.clone();
+    let (done, result) = tokio::sync::oneshot::channel();
+    state.background_tasks.spawn("exec-stdin-control", async move {
+        let _permit = permit;
+        let work = async {
+            let preparing = prepare_exec_write_session(&sessions, &req);
+            let mut session = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(logged_bad_request(RpcErrorCode::RequestTimeout, "session control request was cancelled before execution")),
+                _ = output.control_cancelled() => return Err(logged_bad_request(RpcErrorCode::UnknownSession, "session is stopping")),
+                result = tokio::time::timeout_at(deadline, preparing) => match result {
+                    Ok(result) => result?,
+                    Err(_) => return Err(logged_bad_request(RpcErrorCode::ExecSessionLockTimeout, "session control queue deadline expired")),
+                },
+            };
+            let writing = session.write_until(&req.chars, deadline);
+            tokio::pin!(writing);
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = output.stop_process().await;
+                    let _ = writing.await;
+                    Err(anyhow::anyhow!("session control request was cancelled"))
+                },
+                result = &mut writing => result,
+            };
+            if let Err(error) = result {
+                let _ = output.stop_process().await;
+                return Err(logged_bad_request(
+                    if error.to_string().contains("timed out") { RpcErrorCode::StdinWriteTimeout } else { RpcErrorCode::RequestTimeout },
+                    error.to_string(),
+                ));
+            }
+            Ok(ExecControlResponse { daemon_session_id, daemon_instance_id: instance, warnings: Vec::new() })
+        }.await;
+        let _ = done.send(work);
+        Ok(())
+    }).await;
+    result
+        .await
+        .map_err(|_| internal_error(anyhow::anyhow!("session control owner ended")))?
 }
 
 pub async fn exec_terminate_local(
@@ -117,6 +173,9 @@ pub async fn exec_terminate_local(
             RpcErrorCode::ExecDisabled,
             "command execution is disabled by daemon config",
         ));
+    }
+    if let Some(output) = state.sessions.output(&daemon_session_id).await {
+        output.stop_process().await.map_err(internal_error)?;
     }
     let mut session = match state
         .sessions
@@ -149,11 +208,10 @@ pub async fn exec_terminate_local(
 }
 
 async fn prepare_exec_write_session(
-    state: &Arc<AppState>,
+    sessions: &super::store::SessionStore,
     req: &ExecWriteRequest,
 ) -> Result<SessionLease, HostRpcError> {
-    let mut session = match state
-        .sessions
+    let mut session = match sessions
         .lock_with_timeout(&req.daemon_session_id, EXEC_WRITE_SESSION_LOCK_TIMEOUT)
         .await
     {

@@ -4,6 +4,7 @@
 //! whether or not a consumer is attached. Readers tail the log by absolute
 //! offset, so a slow or absent consumer never blocks the child.
 
+#[cfg(not(unix))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,7 +20,6 @@ use crate::exec::replay_log::{ReplayGap, ReplayLog};
 
 use super::pty_filter::TerminalOutputState;
 
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 64;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -29,6 +29,12 @@ pub(crate) const STDIN_CLOSED_MESSAGE: &str =
 /// Write side of a session. Shared by stdin writes and filter replies.
 #[derive(Clone)]
 pub(crate) enum SessionWriter {
+    #[cfg(unix)]
+    UnixPty(
+        Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+        Arc<Mutex<()>>,
+    ),
+    #[cfg(not(unix))]
     Pty(Arc<StdMutex<Box<dyn Write + Send>>>),
     #[cfg(all(windows, feature = "winpty"))]
     Winpty(Arc<super::super::winpty::WinptySession>),
@@ -36,22 +42,99 @@ pub(crate) enum SessionWriter {
 }
 
 impl SessionWriter {
-    pub(crate) fn write(&self, chars: &str) -> anyhow::Result<()> {
+    pub(crate) async fn write(
+        &self,
+        chars: &str,
+        deadline: tokio::time::Instant,
+        output: &SessionOutput,
+    ) -> anyhow::Result<()> {
         if chars.is_empty() {
             return Ok(());
         }
-        match self {
-            Self::Pty(writer) => {
-                let mut writer = writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session stdin mutex poisoned"))?;
-                writer.write_all(chars.as_bytes())?;
-                writer.flush()?;
-                Ok(())
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            match self {
+                Self::UnixPty(fd, serial) => {
+                    let work = async {
+                        let _serial = serial.lock().await;
+                        let mut bytes = chars.as_bytes();
+                        while !bytes.is_empty() {
+                            let mut ready = fd.writable().await?;
+                            match ready.try_io(|fd| {
+                                let written = unsafe {
+                                    nix::libc::write(
+                                        fd.get_ref().as_raw_fd(),
+                                        bytes.as_ptr().cast(),
+                                        bytes.len(),
+                                    )
+                                };
+                                match written.cmp(&0) {
+                                    std::cmp::Ordering::Less => {
+                                        Err(std::io::Error::last_os_error())
+                                    }
+                                    std::cmp::Ordering::Equal => Err(std::io::Error::new(
+                                        std::io::ErrorKind::WriteZero,
+                                        "session stdin closed",
+                                    )),
+                                    std::cmp::Ordering::Greater => Ok(written as usize),
+                                }
+                            }) {
+                                Ok(result) => bytes = &bytes[result?..],
+                                Err(_) => continue,
+                            }
+                        }
+                        anyhow::Ok(())
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = output.control_cancelled() => anyhow::bail!("session is stopping"),
+                        result = tokio::time::timeout_at(deadline, work) => match result {
+                            Ok(result) => result,
+                            Err(_) => anyhow::bail!("session stdin write timed out"),
+                        }
+                    }
+                }
+                Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
             }
-            #[cfg(all(windows, feature = "winpty"))]
-            Self::Winpty(pty) => pty.write(chars),
-            Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+        }
+        #[cfg(not(unix))]
+        {
+            if matches!(self, Self::Closed) {
+                anyhow::bail!(STDIN_CLOSED_MESSAGE);
+            }
+            let writer = self.clone();
+            let text = chars.to_string();
+            let (done, result) = tokio::sync::oneshot::channel();
+            let worker = spawn_capture_worker("remote-exec-stdin", move || {
+                let result = match writer {
+                    Self::Pty(writer) => writer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session stdin mutex poisoned"))
+                        .and_then(|mut writer| {
+                            writer.write_all(text.as_bytes())?;
+                            writer.flush()?;
+                            Ok(())
+                        }),
+                    #[cfg(all(windows, feature = "winpty"))]
+                    Self::Winpty(pty) => pty.write(&text),
+                    Self::Closed => unreachable!(),
+                };
+                let _ = done.send(result);
+            })?;
+            output.inner.workers.lock().await.push(worker);
+            tokio::pin!(result);
+            let interrupted = tokio::select! {
+                biased;
+                _ = output.control_cancelled() => "session is stopping",
+                _ = tokio::time::sleep_until(deadline) => "session stdin write timed out",
+                result = &mut result => return result.map_err(|_| anyhow::anyhow!("stdin worker ended without result"))?,
+            };
+            // A synchronous Windows write is interrupted by terminating its own
+            // process/pipe, then its actual worker is joined before returning.
+            output.stop_process().await?;
+            let _ = result.await;
+            anyhow::bail!(interrupted)
         }
     }
 }
@@ -126,6 +209,9 @@ struct Inner {
     attachments: AtomicUsize,
     discard_requested: AtomicBool,
     cancel: CancellationToken,
+    control_cancel: CancellationToken,
+    stopper: StdMutex<Option<super::child::SessionStopper>>,
+    stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
 }
@@ -133,6 +219,11 @@ struct Inner {
 /// Keeps a session's replay log alive while a consumer tails it.
 pub struct SessionAttachment {
     inner: Arc<Inner>,
+}
+
+struct StopJob {
+    worker: Option<CaptureWorker>,
+    outcome: watch::Receiver<Option<Result<(), String>>>,
 }
 
 /// A process reader/exit waiter stays with the session until its actual thread
@@ -195,9 +286,81 @@ impl SessionOutput {
                 attachments: AtomicUsize::new(0),
                 discard_requested: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
+                control_cancel: CancellationToken::new(),
+                stopper: std::sync::Mutex::new(None),
+                stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
                 workers: Mutex::new(workers),
             }),
+        }
+    }
+
+    pub(super) fn set_stopper(&self, stopper: super::child::SessionStopper) {
+        *self.inner.stopper.lock().unwrap_or_else(|p| p.into_inner()) = Some(stopper);
+    }
+
+    pub fn request_stop(&self) {
+        self.inner.control_cancel.cancel();
+    }
+    pub async fn control_cancelled(&self) {
+        self.inner.control_cancel.cancelled().await;
+    }
+
+    pub async fn stop_process(&self) -> anyhow::Result<()> {
+        self.request_stop();
+        let mut job = self.inner.stop_job.lock().await;
+        if job.is_none() {
+            if self.state().finished()
+                && self
+                    .exit_status()
+                    .is_some_and(|exit| exit != SessionExit::Unknown)
+            {
+                return Ok(());
+            }
+            let stopper = self
+                .inner
+                .stopper
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(stopper) = stopper else {
+                return Ok(());
+            };
+            let (outcome, result) = watch::channel(None);
+            // Stop work must not queue behind shared blocking filesystem or
+            // synchronous input work; one actual thread belongs to this stop.
+            let worker = spawn_capture_worker("remote-exec-stop", move || {
+                outcome.send_replace(Some(stopper.stop().map_err(|error| error.to_string())));
+            })?;
+            *job = Some(StopJob {
+                worker: Some(worker),
+                outcome: result,
+            });
+        }
+        let current = job.as_mut().expect("accepted stop job");
+        let outcome = loop {
+            if let Some(outcome) = current.outcome.borrow().clone() {
+                break outcome;
+            }
+            current
+                .outcome
+                .changed()
+                .await
+                .map_err(|_| anyhow::anyhow!("session stop worker ended without a result"))?;
+        };
+        if let Some(worker) = current.worker.as_mut() {
+            worker.done.cancelled().await;
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        current.worker = None;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                job.take();
+                Err(anyhow::anyhow!(error))
+            }
         }
     }
 
@@ -211,6 +374,7 @@ impl SessionOutput {
     }
 
     pub fn cancel_capture(&self) {
+        self.request_stop();
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
         self.inner.state.send_modify(|_| {});
@@ -460,16 +624,22 @@ async fn run_pump(
     has_process: bool,
 ) {
     let mut exit_rx = output.subscribe_exit();
-    let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
     loop {
+        let flush_delay = terminal
+            .as_ref()
+            .and_then(TerminalOutputState::next_flush_delay);
+        let flush = async {
+            match flush_delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = output.inner.cancel.cancelled() => return,
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
-                    let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &chunk);
+                    let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, &chunk).await;
                     output.append(&text).await;
                 }
                 None => break,
@@ -479,7 +649,7 @@ async fn run_pump(
                     break;
                 }
             }
-            _ = ticker.tick() => {
+            _ = flush => {
                 if let Some(terminal) = terminal.as_mut() {
                     let text = terminal.flush_due();
                     output.append(&text).await;
@@ -508,16 +678,25 @@ async fn run_pump(
     output.finish(exit).await;
 }
 
-fn filter_chunk(
+async fn filter_chunk(
     terminal: &mut Option<TerminalOutputState>,
     sanitizer: &mut Option<TextSanitizer>,
     writer: &SessionWriter,
+    output: &SessionOutput,
     chunk: &str,
 ) -> String {
     if let Some(terminal) = terminal.as_mut() {
         let result = terminal.filter_chunk(chunk);
-        if let Err(error) = writer.write(&result.response) {
+        if let Err(error) = writer
+            .write(
+                &result.response,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                output,
+            )
+            .await
+        {
             tracing::debug!(%error, "failed to write terminal filter reply");
+            let _ = output.stop_process().await;
         }
         return result.output;
     }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Duration;
 
 use vte::{Params, Parser, Perform};
 
@@ -36,6 +37,10 @@ impl TerminalOutputState {
         self.filter.filter_chunk(chunk)
     }
 
+    pub(super) fn next_flush_delay(&self) -> Option<Duration> {
+        self.filter.next_flush_delay()
+    }
+
     pub(super) fn flush_due(&mut self) -> String {
         self.filter.flush_due()
     }
@@ -48,6 +53,10 @@ impl TerminalOutputState {
 #[cfg_attr(not(windows), allow(dead_code))]
 trait TerminalOutputFilter: Send {
     fn filter_chunk(&mut self, chunk: &str) -> TerminalOutputResult;
+
+    fn next_flush_delay(&self) -> Option<Duration> {
+        None
+    }
 
     fn flush_due(&mut self) -> String {
         String::new()

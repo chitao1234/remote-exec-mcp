@@ -1007,3 +1007,98 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
         );
     }
 }
+
+#[tokio::test]
+async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
+    use remote_exec_mux::{RpcOperation, read_response_json};
+    use remote_exec_proto::rpc::ExecControlResponse;
+    use std::time::Duration;
+    if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {
+        return;
+    }
+    let fixture = support::spawn::spawn_daemon_for_windows_pty_backend(
+        DEFAULT_TEST_TARGET,
+        WindowsPtyTestBackend::Winpty,
+    )
+    .await;
+    let mux = fixture.connect_mux().await;
+    let mut started = mux
+        .write_request(
+            RpcOperation::ExecStart,
+            &remote_exec_proto::rpc::ExecStartRequest {
+                cmd: "echo ready & ping -n 31 127.0.0.1 >nul".into(),
+                workdir: None,
+                shell: Some("cmd.exe".into()),
+                tty: true,
+                login: Some(false),
+            },
+        )
+        .await;
+    let response: ExecControlResponse = read_response_json(&mut started, RpcOperation::ExecStart)
+        .await
+        .unwrap();
+    support::exec::accept_start(&mut started).await;
+    let mut request = mux
+        .write_request(
+            RpcOperation::ExecWrite,
+            &remote_exec_proto::rpc::ExecWriteRequest {
+                daemon_session_id: response.daemon_session_id.clone(),
+                chars: "x".repeat(7 * 1024 * 1024),
+                pty_size: None,
+            },
+        )
+        .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        read_response_json::<ExecControlResponse>(&mut request, RpcOperation::ExecWrite),
+    )
+    .await
+    .expect("the WinPTY input owner must return after its absolute deadline");
+    if let Err(error) = result {
+        assert!(
+            error.to_string().contains("stdin_write_timeout")
+                || error.to_string().contains("request_timeout"),
+            "{error}"
+        );
+    }
+    // WinPTY may accept this entire input into its console queue even while the
+    // child does not read it. Exercise its real writer and then explicit stop;
+    // do not infer a blocked WriteFile from the command's lack of stdin reads.
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    let mut stop = mux
+        .write_request(
+            RpcOperation::ExecTerminate,
+            &remote_exec_proto::wire_contract::ExecTerminateRequest {
+                daemon_session_id: response.daemon_session_id,
+            },
+        )
+        .await;
+    let _: remote_exec_proto::wire_contract::ExecTerminateResponse = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_response_json(&mut stop, RpcOperation::ExecTerminate),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (text, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        support::exec::collect_to_exit(&mut started),
+    )
+    .await
+    .expect("stopped WinPTY must release output and worker ownership");
+    remote_exec_mux::write_json(
+        &mut started,
+        remote_exec_proto::generated::contract::MessageKind::ExecAck,
+        &remote_exec_proto::wire_contract::ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        remote_exec_mux::read_frame(&mut started).await.unwrap().0,
+        remote_exec_proto::generated::contract::MessageKind::ExecAck
+    );
+}

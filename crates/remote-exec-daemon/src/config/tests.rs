@@ -70,6 +70,28 @@ async fn daemon_id_is_optional_and_must_not_be_empty() {
 }
 
 #[tokio::test]
+async fn disconnected_retention_is_independent_of_native_liveness() {
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = load_http_config_with_extra(&dir, "").await.unwrap();
+    assert_eq!(defaults.broker_disconnect_ttl_seconds, 3600);
+    let tuned = load_http_config_with_extra(&dir,
+        "broker_disconnect_ttl_seconds = 7200\n[liveness]\ninterval_ms = 25\ntimeout_ms = 40\nmissed_pongs = 2\n"
+    ).await.unwrap();
+    assert_eq!(tuned.broker_disconnect_ttl_seconds, 7200);
+    assert_eq!(tuned.liveness.interval_ms, 25);
+    assert!(
+        load_http_config_error(&dir, "broker_disconnect_ttl_seconds = 0\n")
+            .await
+            .contains("broker_disconnect_ttl_seconds")
+    );
+    assert!(
+        load_http_config_error(&dir, "[liveness]\ntimeout_ms = 0\n")
+            .await
+            .contains("liveness.timeout_ms")
+    );
+}
+
+#[tokio::test]
 async fn load_accepts_http_transport_without_tls_block() {
     let dir = tempfile::tempdir().unwrap();
     let config = load_http_config_with_extra(&dir, "").await.unwrap();

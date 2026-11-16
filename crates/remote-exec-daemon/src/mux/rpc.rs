@@ -48,14 +48,24 @@ pub(crate) async fn handle_frame(
     let outcome = tokio::time::timeout(timeout, async {
         let mut request_finished = false;
         loop {
+            if request_finished {
+                tokio::select! {
+                    _ = cancel.cancelled() => return None,
+                    _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return None,
+                    result = &mut dispatch => return Some(result),
+                }
+            }
             tokio::select! {
                 _ = cancel.cancelled() => return None,
                 result = &mut dispatch => return Some(result),
-                read = stream.read(&mut probe), if !request_finished => {
+                read = stream.read(&mut probe) => {
                     match read {
                         // A complete request followed by FIN only closes its
                         // input half; the peer still receives the RPC response.
-                        Ok(0) => request_finished = true,
+                        Ok(0) => {
+                            if stream.get_ref().get_ref().is_closed() { return None; }
+                            request_finished = true;
+                        },
                         // Extra input is not another request on this stream.
                         // A reset/read failure abandons the bounded handler.
                         Ok(_) | Err(_) => return None,
@@ -174,6 +184,7 @@ pub(crate) async fn start_session(
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
 ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DomainError> {
+    let owner_token = ownership.owner_token(broker_id)?;
     let reservation = loop {
         match ownership.reserve_session(broker_id) {
             Ok(reservation) => break reservation,
@@ -186,11 +197,18 @@ pub(crate) async fn start_session(
         }
     };
     ensure_session_capacity(state, ownership, broker_id, false).await?;
-    match remote_exec_host::exec::exec_start_local_for_owner(state.clone(), request, broker_id)
+    match remote_exec_host::exec::exec_start_local_for_owner(state.clone(), request, &owner_token)
         .await
     {
         Ok(response) => {
-            ownership.record_session(broker_id, &response.daemon_session_id);
+            if let Err(error) = ownership.record_session(broker_id, &response.daemon_session_id) {
+                // Expiry can win while OS creation is already in progress.
+                // Retire the late result before returning its reservation.
+                state
+                    .abandon_exec_session(&response.daemon_session_id)
+                    .await;
+                return Err(error);
+            }
             reservation.commit();
             Ok(response)
         }
@@ -210,13 +228,16 @@ async fn ensure_session_capacity(
     broker_id: &str,
     mut force_owner_eviction: bool,
 ) -> Result<(), DomainError> {
+    let owner_token = ownership.owner_token(broker_id)?;
     loop {
+        ownership.owner_token(broker_id)?;
         let (session_count, pending_count, limit) = state.exec_session_capacity().await;
         let global_full = session_count + pending_count >= limit;
         if !global_full && !force_owner_eviction {
             return Ok(());
         }
-        let Some((session_id, finished)) = state.exec_session_eviction_candidate(broker_id).await
+        let Some((session_id, finished)) =
+            state.exec_session_eviction_candidate(&owner_token).await
         else {
             return Err(DomainError::new(
                 RpcErrorCode::ExecSessionLimitExceeded,

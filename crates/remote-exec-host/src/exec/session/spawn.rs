@@ -4,9 +4,11 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+#[cfg(not(unix))]
+use std::sync::Mutex as StdMutex;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 
 use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
 use tokio::sync::mpsc::{Sender, channel};
@@ -248,11 +250,43 @@ pub(super) fn spawn_pty(
     super::environment::apply_overlay_builder(&mut builder, environment);
 
     let child = pty.slave.spawn_command(builder)?;
-    let writer = pty.master.take_writer()?;
+    #[cfg(unix)]
+    let (writer, poll_fd) = {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let fd = pty
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| anyhow::anyhow!("PTY does not expose its descriptor"))?;
+        let duplicate = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+        if flags < 0
+            || unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        (
+            SessionWriter::UnixPty(
+                Arc::new(tokio::io::unix::AsyncFd::new(owned)?),
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            Some(fd),
+        )
+    };
+    #[cfg(not(unix))]
+    let writer = SessionWriter::Pty(Arc::new(StdMutex::new(pty.master.take_writer()?)));
     let reader = pty.master.try_clone_reader()?;
-    let writer = SessionWriter::Pty(Arc::new(StdMutex::new(writer)));
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-    let reader = spawn_output_reader(reader, sender)?;
+    let reader = spawn_output_reader(
+        reader,
+        sender,
+        #[cfg(unix)]
+        poll_fd,
+    )?;
 
     let session = new_live_session(
         true,
@@ -318,14 +352,21 @@ fn spawn_pipe(
         replay,
     );
 
-    session
-        .output_handle()
-        .add_worker(spawn_output_reader(reader, sender)?);
+    session.output_handle().add_worker(spawn_output_reader(
+        reader,
+        sender,
+        #[cfg(unix)]
+        None,
+    )?);
 
     Ok(session)
 }
 
-fn spawn_output_reader<R>(mut reader: R, sender: Sender<String>) -> std::io::Result<CaptureWorker>
+fn spawn_output_reader<R>(
+    mut reader: R,
+    sender: Sender<String>,
+    #[cfg(unix)] poll_fd: Option<std::os::fd::RawFd>,
+) -> std::io::Result<CaptureWorker>
 where
     R: Read + Send + 'static,
 {
@@ -346,6 +387,27 @@ where
                     };
                     if sender.blocking_send(chunk).is_err() {
                         break;
+                    }
+                }
+                #[cfg(unix)]
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let Some(fd) = poll_fd else {
+                        break;
+                    };
+                    let mut descriptor = nix::libc::pollfd {
+                        fd,
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    loop {
+                        let result = unsafe { nix::libc::poll(&mut descriptor, 1, -1) };
+                        if result >= 0 {
+                            break;
+                        }
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                        {
+                            return;
+                        }
                     }
                 }
                 Err(_) => {

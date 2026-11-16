@@ -66,6 +66,30 @@ impl TerminalOutputFilter for WinptyOutputFilter {
         self.filter_chunk_at(chunk, monotonic_ms())
     }
 
+    fn next_flush_delay(&self) -> Option<std::time::Duration> {
+        let now = monotonic_ms();
+        self.pending_rows
+            .values()
+            .map(|pending| {
+                let debounce = pending
+                    .last_changed_at_ms
+                    .unwrap_or(now)
+                    .saturating_add(self.debounce_ms);
+                let due = if self.max_hold_ms > 0 {
+                    debounce.min(
+                        pending
+                            .first_pending_at_ms
+                            .unwrap_or(now)
+                            .saturating_add(self.max_hold_ms),
+                    )
+                } else {
+                    debounce
+                };
+                std::time::Duration::from_millis(due.saturating_sub(now))
+            })
+            .min()
+    }
+
     fn flush_due(&mut self) -> String {
         self.flush_due_at(monotonic_ms())
     }

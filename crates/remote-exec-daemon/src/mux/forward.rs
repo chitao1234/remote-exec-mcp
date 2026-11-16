@@ -250,6 +250,33 @@ impl ForwardRegistry {
         });
     }
 
+    pub(crate) async fn evict_owner(self: &Arc<Self>, owner_token: &str) {
+        let closing = {
+            let entries = self.entries.lock().await;
+            let mut closing = Vec::new();
+            for ((broker, _, _), entry) in entries.iter() {
+                if broker != owner_token {
+                    continue;
+                }
+                let mut state = entry.state();
+                let connection_id = match &*state {
+                    ForwardState::Opening(pending) => pending.connection_id.clone(),
+                    ForwardState::Open(open) => open.connection_id.clone(),
+                    ForwardState::Closing { connection_id } => connection_id.clone(),
+                };
+                match std::mem::replace(&mut *state, ForwardState::Closing { connection_id }) {
+                    ForwardState::Opening(pending) => pending.cancel.cancel(),
+                    ForwardState::Open(open) => self.close_open(entry.clone(), open),
+                    ForwardState::Closing { .. } => {}
+                }
+                entry.changed.notify_waiters();
+                closing.push(entry.clone());
+            }
+            closing
+        };
+        futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
+    }
+
     async fn sweep_expired(self: &Arc<Self>) {
         let entries = self.entries.lock().await;
         let expired_at = std::time::Instant::now()

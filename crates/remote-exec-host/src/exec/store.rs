@@ -22,6 +22,7 @@ struct SessionEntry {
     output: SessionOutput,
     owner: String,
     last_touched_at: Instant,
+    controls: Arc<tokio::sync::Semaphore>,
 }
 
 pub struct InsertOutcome {
@@ -157,6 +158,7 @@ impl SessionStore {
                 output: output.clone(),
                 owner: reservation.owner.clone(),
                 last_touched_at: Instant::now(),
+                controls: Arc::new(tokio::sync::Semaphore::new(64)),
             },
         );
         reservation.release();
@@ -196,6 +198,22 @@ impl SessionStore {
             .await
             .get(session_id)
             .map(|entry| entry.output.clone())
+    }
+
+    pub async fn reserve_control(
+        &self,
+        session_id: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, SessionLockError> {
+        let controls = self
+            .inner
+            .read()
+            .await
+            .get(session_id)
+            .map(|entry| entry.controls.clone())
+            .ok_or(SessionLockError::UnknownSession)?;
+        controls
+            .try_acquire_owned()
+            .map_err(|_| SessionLockError::TimedOut)
     }
 
     pub async fn touch(&self, session_id: &str) {
@@ -238,6 +256,9 @@ impl SessionStore {
     }
 
     pub async fn terminate_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        if let Some(output) = self.output(session_id).await {
+            output.stop_process().await?;
+        }
         let mut session = self
             .lock_with_timeout(session_id, std::time::Duration::from_secs(5))
             .await
@@ -302,6 +323,9 @@ impl SessionStore {
     /// An owner expiry abandons recovery/output rights. Its existing work owner
     /// waits for actual capture/readers/attachments before releasing the slot.
     pub async fn evict(&self, session_id: &str) -> anyhow::Result<bool> {
+        if let Some(output) = self.output(session_id).await {
+            output.stop_process().await?;
+        }
         let Some(mut session) = self.lock(session_id).await else {
             return Ok(true);
         };

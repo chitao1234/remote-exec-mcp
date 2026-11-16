@@ -33,11 +33,17 @@ where
         .clone();
     let state = Arc::new(state);
     let cancel = CancellationToken::new();
-    let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
-        daemon_config.ownership_limits(),
-        daemon_config.allowed_brokers.clone(),
-        daemon_config.expected_broker_id.clone(),
-    ));
+    let mux_registry = Arc::new(
+        crate::mux::MuxRegistry::new(
+            daemon_config.ownership_limits(),
+            daemon_config.allowed_brokers.clone(),
+            daemon_config.expected_broker_id.clone(),
+        )
+        .with_connection_policy(
+            daemon_config.liveness,
+            std::time::Duration::from_secs(daemon_config.broker_disconnect_ttl_seconds),
+        ),
+    );
     spawn_mux_worker(
         state.clone(),
         daemon_config.clone(),

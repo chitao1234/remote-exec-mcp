@@ -74,6 +74,7 @@ fn new_live_session_with_terminal_output_state(
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> LiveSession {
     let pid = child.process_id();
+    let stopper = child.stopper();
     let output = start_output_pump(
         receiver,
         writer.clone(),
@@ -82,6 +83,7 @@ fn new_live_session_with_terminal_output_state(
         replay,
         pid,
     );
+    output.set_stopper(stopper);
     LiveSession {
         tty,
         started_at: Instant::now(),
@@ -192,16 +194,24 @@ impl LiveSession {
     }
 
     pub async fn terminate(&mut self) -> anyhow::Result<()> {
-        if self.has_exited().await? && self.output.state().finished() {
-            return Ok(());
-        }
-        // The leader can already be reaped while its descendants still own the
-        // output pipe. Explicit stop still owns and must signal that group.
-        self.child.terminate()
+        self.output.stop_process().await
     }
 
     pub async fn write(&mut self, chars: &str) -> anyhow::Result<()> {
-        self.write_chars_internal(chars)
+        self.write_until(
+            chars,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+    }
+
+    pub async fn write_until(
+        &mut self,
+        chars: &str,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        let normalized = super::pty_filter::normalize_input(chars, self.tty);
+        self.writer.write(&normalized, deadline, &self.output).await
     }
 
     pub async fn resize_pty(
@@ -210,11 +220,6 @@ impl LiveSession {
     ) -> anyhow::Result<()> {
         self.child.resize_pty(size)?;
         Ok(())
-    }
-
-    fn write_chars_internal(&mut self, chars: &str) -> anyhow::Result<()> {
-        let normalized_chars = super::pty_filter::normalize_input(chars, self.tty);
-        self.writer.write(&normalized_chars)
     }
 
     pub fn exit_code(&self) -> Option<i32> {

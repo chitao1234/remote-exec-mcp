@@ -1393,6 +1393,8 @@ mod tests {
             },
             port_forward_limits: remote_exec_host::config::HostPortForwardLimits::default(),
             request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
+            liveness: Default::default(),
+            broker_disconnect_ttl_seconds: 3600,
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_host::config::ProcessEnvironment::capture_current(),
             tls: None,

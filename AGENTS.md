@@ -222,6 +222,15 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - Keep Rust and C++ daemon behavior aligned for MCP behavior and the
   broker-daemon protocol. Report capability differences through target metadata
   or documented errors.
+- Keep disconnected broker resource retention separate from connection liveness.
+  The daemon retains the same broker owner's resources for one hour by default,
+  then evicts what remains through the actual resource owners. Reconnection
+  before expiry resumes that owner; callbacks from an expired owner cannot act
+  on resources belonging to a later owner with the same principal.
+- Keep exec output driven by output, process-exit and transport readiness events.
+  Output EOF is separate from process exit, and source session capacity is freed
+  only after owned process, capture and control work has actually ended. Do not
+  restore per-session output scanners or worker threads waiting for control locks.
 - Do not churn the broker-daemon protocol casually. It is internal to this
   workspace and may be changed when the old protocol is badly designed,
   insufficient for a new requirement, or clearly increasing maintenance risk,

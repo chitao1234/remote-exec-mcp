@@ -142,9 +142,15 @@ pub(crate) async fn serve_stream(
 
     let connection_id = uuid::Uuid::new_v4().to_string();
     let connection_cancel = CancellationToken::new();
-    if let Some(previous) =
-        registry.install(&hello.broker_id, &connection_id, connection_cancel.clone())
-    {
+    let (previous, ownership) = registry
+        .install(
+            &hello.broker_id,
+            &connection_id,
+            connection_cancel.clone(),
+            &state,
+        )
+        .await;
+    if let Some(previous) = previous {
         tracing::error!(
             broker_id = %hello.broker_id,
             "broker opened a new connection while its previous connection was active; fencing the previous connection (same-broker-id contention)"
@@ -155,7 +161,9 @@ pub(crate) async fn serve_stream(
     let welcome = build_welcome(&state, &connection_id, daemon_id.as_deref());
     if let Err(error) = write_welcome(&mut control, &welcome).await {
         tracing::warn!(%error, "failed to write mux welcome");
-        registry.remove(&hello.broker_id, &connection_id);
+        registry
+            .remove(&hello.broker_id, &connection_id, &state)
+            .await;
         return false;
     }
     tracing::info!(
@@ -165,12 +173,13 @@ pub(crate) async fn serve_stream(
     );
 
     let handle = Arc::new(handle);
-    let ownership = registry.ownership().clone();
     let forwards = Arc::new(ForwardManager::new(
         handle.clone(),
         connection_cancel.clone(),
         connection_id.clone(),
-        hello.broker_id.clone(),
+        ownership
+            .owner_token(&hello.broker_id)
+            .expect("installed broker owner"),
         ownership.clone(),
         registry.forwards(),
         forward::ForwardRuntimeLimits {
@@ -182,13 +191,24 @@ pub(crate) async fn serve_stream(
         },
     ));
     if control.shutdown().await.is_err() {
+        registry
+            .remove(&hello.broker_id, &connection_id, &state)
+            .await;
         return false;
     }
     drop(control);
     let mut requests = JoinSet::new();
+    let probe_handle = handle.clone();
+    let probe_cancel = connection_cancel.clone();
+    let config = registry.liveness;
+    let liveness = async move {
+        remote_exec_mux::supervise_liveness(&probe_handle, config, &probe_cancel).await;
+    };
+    tokio::pin!(liveness);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = &mut liveness => break,
             _ = connection_cancel.cancelled() => break,
             changed = connection_state.changed() => {
                 if changed.is_err() || matches!(&*connection_state.borrow(), MuxState::Closed(_)) {
@@ -300,9 +320,12 @@ pub(crate) async fn serve_stream(
 
     requests.abort_all();
     connection_cancel.cancel();
+    handle.close();
+    registry
+        .remove(&hello.broker_id, &connection_id, &state)
+        .await;
     forwards.release_all().await;
     drop(handle);
-    registry.remove(&hello.broker_id, &connection_id);
     tracing::info!(
         broker_id = %hello.broker_id,
         connection_id = %connection_id,

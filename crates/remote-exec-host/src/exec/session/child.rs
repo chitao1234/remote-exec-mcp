@@ -38,7 +38,52 @@ fn terminate_unix_process_group(child: &mut std::process::Child) -> anyhow::Resu
     Ok(())
 }
 
+type StopAction = Box<dyn FnMut() -> anyhow::Result<()> + Send>;
+
+#[derive(Clone)]
+pub(super) struct SessionStopper(std::sync::Arc<std::sync::Mutex<StopAction>>);
+impl SessionStopper {
+    pub(super) fn stop(&self) -> anyhow::Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())()
+    }
+}
+
 impl SessionChild {
+    pub(super) fn stopper(&self) -> SessionStopper {
+        #[cfg(unix)]
+        let stop: StopAction = {
+            let pid = self.process_id();
+            Box::new(move || {
+                if let Some(pid) = pid {
+                    terminate_unix_group(pid);
+                }
+                Ok(())
+            })
+        };
+        #[cfg(not(unix))]
+        let stop: StopAction = match self {
+            Self::Pty(pty) => {
+                let mut killer = pty.child.clone_killer();
+                Box::new(move || killer.kill().map_err(Into::into))
+            }
+            #[cfg(all(windows, feature = "winpty"))]
+            Self::Winpty(pty) => {
+                let pty = pty.clone();
+                Box::new(move || pty.terminate())
+            }
+            Self::Pipe(child) => {
+                let pid = child.id();
+                Box::new(move || {
+                    let status = std::process::Command::new("taskkill.exe")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .status()?;
+                    anyhow::ensure!(status.success(), "taskkill failed for exec session");
+                    Ok(())
+                })
+            }
+        };
+        SessionStopper(std::sync::Arc::new(std::sync::Mutex::new(stop)))
+    }
     pub(super) fn process_id(&self) -> Option<u32> {
         match self {
             SessionChild::Pty(pty) => pty.child.process_id(),

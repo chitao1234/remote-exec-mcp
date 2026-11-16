@@ -396,3 +396,63 @@ async fn source_owner_eviction_stops_capture_and_unacked_attachments_before_rele
     assert!(output.attach().is_none());
     assert!(store.reserve_slot("replacement-owner").await.is_ok());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn source_eviction_interrupts_stdin_without_waiting_for_the_session_control_lock() {
+    let store = SessionStore::new(1);
+    let session = session::spawn_test_session(
+        &shell_argv("stty raw -echo; printf ready; sleep 30"),
+        test_workdir(),
+        true,
+        &crate::config::ProcessEnvironment::capture_current(),
+    )
+    .unwrap();
+    let output = session.output_handle();
+    store.insert("input-blocked".into(), session).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut changes = output.subscribe();
+        while output.state().total_bytes < 5 {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn({
+        let store = store.clone();
+        async move {
+            let mut session = store.lock("input-blocked").await.unwrap();
+            let _ = started.send(());
+            session.write(&"x".repeat(4 * 1024 * 1024)).await
+        }
+    });
+    running.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), store.evict("input-blocked"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(writer.await.unwrap().is_err());
+    assert!(store.is_empty().await);
+    assert!(store.reserve_slot("next").await.is_ok());
+}
+
+#[tokio::test]
+async fn control_queue_admission_is_bounded_and_reusable() {
+    let store = SessionStore::new(1);
+    store
+        .insert("bounded".into(), spawn_pipe_session(&sleep_script(30)))
+        .await
+        .unwrap();
+    let mut permits = Vec::new();
+    for _ in 0..64 {
+        permits.push(store.reserve_control("bounded").await.unwrap());
+    }
+    assert!(matches!(
+        store.reserve_control("bounded").await,
+        Err(super::SessionLockError::TimedOut)
+    ));
+    permits.pop();
+    assert!(store.reserve_control("bounded").await.is_ok());
+    store.evict("bounded").await.unwrap();
+}
