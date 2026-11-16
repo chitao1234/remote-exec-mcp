@@ -324,3 +324,75 @@ async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
     assert_eq!(std::fs::read(opened.path).unwrap(), b"firstsecond");
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
 }
+
+#[tokio::test]
+async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
+    use remote_exec_proto::wire_contract::{GapInfo, GapReason};
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
+    let (mut stream, opened) = open_sink(&mux, "sess_gap_range").await;
+    assert_eq!(append(&mut stream, 0, b"pre").await, 3);
+    write_json(
+        &mut stream,
+        MessageKind::ExecGap,
+        &GapInfo {
+            from_offset: 3,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TranscriptAck);
+    assert_eq!(
+        serde_json::from_slice::<TranscriptAck>(&body)
+            .unwrap()
+            .through_offset,
+        100
+    );
+    assert_eq!(append(&mut stream, 100, b"END").await, 103);
+    write_json(
+        &mut stream,
+        MessageKind::TranscriptClose,
+        &TranscriptClose {
+            total_bytes: 103,
+            exit: ExecExit {
+                code: 0,
+                signal: None,
+                wall_time_ms: 1,
+            },
+            terminal_reason: TerminalReason::Exited,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_frame(&mut stream).await.is_err());
+    assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
+    let (mut stream, reopened) = open_sink(&mux, "sess_gap_range").await;
+    assert_eq!(reopened.received_offset, 103);
+    assert_eq!(reopened.status, TranscriptStatus::Exited);
+    for (requested, actual, physical, expected) in
+        [(0, 0, 0, b"pre".as_slice()), (3, 100, 3, b"END".as_slice())]
+    {
+        write_json(
+            &mut stream,
+            MessageKind::TranscriptRead,
+            &TranscriptRead {
+                from_offset: requested,
+                max_bytes: 1000,
+            },
+        )
+        .await
+        .unwrap();
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::TranscriptReadResult);
+        let header: TranscriptReadResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (header.from_offset, header.file_offset, header.total_bytes),
+            (actual, physical, 103)
+        );
+        let (_, payload) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(payload, expected);
+    }
+}

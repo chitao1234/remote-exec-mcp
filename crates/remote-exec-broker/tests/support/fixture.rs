@@ -94,6 +94,28 @@ impl BrokerFixture {
             .unwrap()
     }
 
+    /// The following MCP ping is an ordered transport barrier: the server has
+    /// processed the cancellation notification before acknowledging that ping.
+    /// rmcp resolves the local request handle as Cancelled as soon as it sends
+    /// the notification, so that local result is not a server acknowledgement.
+    pub async fn cancel_tool_call_and_wait(
+        &self,
+        request: rmcp::service::RequestHandle<RoleClient>,
+        reason: &str,
+    ) {
+        request.cancel(Some(reason.to_owned())).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.client
+                .send_request(rmcp::model::ClientRequest::PingRequest(
+                    rmcp::model::PingRequest::default(),
+                )),
+        )
+        .await
+        .expect("server did not process the cancellation barrier")
+        .unwrap();
+    }
+
     pub async fn set_exec_attach_delay(&self, delay: std::time::Duration) {
         *self.stub_state.exec_attach_delay.lock().await = delay;
     }
@@ -251,6 +273,22 @@ impl BrokerFixture {
         warnings: Vec<remote_exec_proto::rpc::ExecWarning>,
     ) {
         *self.stub_state.exec_start_warnings.lock().await = warnings;
+    }
+
+    pub async fn set_exec_capture_failure(&self, first_event: bool) {
+        set_exec_start_behavior(
+            &self.stub_state,
+            if first_event {
+                ExecStartBehavior::CaptureFailureFirst
+            } else {
+                ExecStartBehavior::CaptureFailure
+            },
+        )
+        .await;
+    }
+
+    pub async fn set_exec_replay_gap(&self) {
+        set_exec_start_behavior(&self.stub_state, ExecStartBehavior::ReplayGap).await;
     }
 
     pub async fn set_malformed_exec_start_missing_session_id(&self) {

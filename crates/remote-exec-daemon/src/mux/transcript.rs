@@ -61,7 +61,13 @@ pub(crate) async fn serve(
         received_offset: opened.received_offset,
         total_bytes: opened.total_bytes,
         earliest_offset: opened.earliest_offset,
-        status: TranscriptStatus::Running,
+        status: if opened.status == "running" {
+            TranscriptStatus::Running
+        } else if opened.status == "exited" {
+            TranscriptStatus::Exited
+        } else {
+            TranscriptStatus::Lost
+        },
     };
     if write_json(&mut stream, MessageKind::TranscriptOpenResult, &result)
         .await
@@ -209,26 +215,62 @@ pub(crate) async fn serve(
                     break;
                 }
             }
+            MessageKind::ExecGap => {
+                let Ok(gap) =
+                    serde_json::from_slice::<remote_exec_proto::wire_contract::GapInfo>(&body)
+                else {
+                    reject_invalid(&mut stream, "invalid transcript gap").await;
+                    break;
+                };
+                use remote_exec_host::exec::transcript_store::TranscriptGapReason;
+                let reason = match gap.reason {
+                    remote_exec_proto::wire_contract::GapReason::ReplayOverflow => {
+                        TranscriptGapReason::ReplayOverflow
+                    }
+                    remote_exec_proto::wire_contract::GapReason::SinkOutage => {
+                        TranscriptGapReason::SinkOutage
+                    }
+                    remote_exec_proto::wire_contract::GapReason::TranscriptTrim => {
+                        TranscriptGapReason::TranscriptTrim
+                    }
+                };
+                if let Err(error) = store
+                    .record_gap(&session_id, gap.from_offset, gap.to_offset, reason)
+                    .await
+                {
+                    reject_invalid(
+                        &mut stream,
+                        &format!("failed to save transcript gap: {error}"),
+                    )
+                    .await;
+                    break;
+                }
+                let Ok((_, total)) = store.offsets(&session_id).await else {
+                    break;
+                };
+                if write_json(
+                    &mut stream,
+                    MessageKind::TranscriptAck,
+                    &TranscriptAck {
+                        through_offset: total,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
             MessageKind::TranscriptRead => {
                 let Ok(read) = serde_json::from_slice::<TranscriptRead>(&body) else {
                     reject_invalid(&mut stream, "invalid transcript read").await;
                     break;
                 };
-                let (earliest, total) = match store.offsets(&session_id).await {
-                    Ok(offsets) => offsets,
-                    Err(error) => {
-                        reject(
-                            &mut stream,
-                            RpcErrorCode::Internal,
-                            &format!("failed to read transcript offsets: {error}"),
-                        )
-                        .await;
-                        break;
-                    }
-                };
-                let from = read.from_offset.max(earliest).min(total);
-                let bytes = match store.read(&session_id, from, read.max_bytes as usize).await {
-                    Ok(bytes) => bytes,
+                let chunk = match store
+                    .read_chunk(&session_id, read.from_offset, read.max_bytes as usize)
+                    .await
+                {
+                    Ok(chunk) => chunk,
                     Err(error) => {
                         reject(
                             &mut stream,
@@ -239,13 +281,17 @@ pub(crate) async fn serve(
                         break;
                     }
                 };
+                let from = chunk.from_offset;
+                let file_offset = chunk.file_offset;
+                let total = chunk.total_bytes;
+                let bytes = chunk.bytes;
                 let length = bytes.len() as u64;
                 if write_json(
                     &mut stream,
                     MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
                         from_offset: from,
-                        file_offset: from.saturating_sub(earliest),
+                        file_offset,
                         length,
                         total_bytes: total,
                     },

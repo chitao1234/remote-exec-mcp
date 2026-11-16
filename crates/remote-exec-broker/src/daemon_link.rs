@@ -711,7 +711,9 @@ impl DaemonLink {
         if first_kind == MessageKind::Error {
             let error: DomainError = serde_json::from_slice(&first_body)
                 .map_err(|error| DaemonClientError::Decode(anyhow::Error::new(error)))?;
-            return Err(DaemonClientError::Rpc { error });
+            if error.operation.as_deref() != Some("exec_capture") {
+                return Err(DaemonClientError::Rpc { error });
+            }
         }
         let first_event = decode_exec_event(first_kind, &first_body).ok_or_else(|| {
             DaemonClientError::Decode(anyhow::anyhow!(
@@ -736,7 +738,7 @@ impl DaemonLink {
                     }
                     frame = read_frame(&mut reader), if event.is_none() && (!flushing || terminal.is_none()) => {
                         let Ok((kind, body)) = frame else { break; };
-                        if kind == MessageKind::Error { break; }
+                        if kind == MessageKind::Error && decode_exec_event(kind, &body).is_none() { break; }
                         if kind == MessageKind::ExecAck {
                             let Ok(peer) = serde_json::from_slice::<ExecAck>(&body) else { break; };
                             let Some(request) = terminal.take() else { break; };
@@ -911,6 +913,11 @@ impl Drop for RpcInFlight<'_> {
 
 fn decode_exec_event(kind: MessageKind, body: &[u8]) -> Option<SessionEvent> {
     match kind {
+        MessageKind::Error => {
+            let error = serde_json::from_slice::<DomainError>(body).ok()?;
+            (error.operation.as_deref() == Some("exec_capture"))
+                .then_some(SessionEvent::Error(error))
+        }
         MessageKind::ReplayInfo => serde_json::from_slice::<ReplayInfo>(body).ok().map(|info| {
             SessionEvent::ReplayInfo(ReplaySnapshot {
                 earliest_offset: info.earliest_offset,

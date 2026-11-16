@@ -2095,3 +2095,89 @@ async fn mux_udp_forward_recovers_after_transport_loss() {
         );
     }
 }
+
+#[tokio::test]
+async fn invalid_target_does_not_evict_a_live_mapping_at_broker_capacity() {
+    let cluster = support::spawn_mux_cluster_with_extra_config("max_exec_sessions = 1\n").await;
+    let first = cluster.broker.call_tool("exec_command", serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"printf retained; sleep 30","yield_time_ms":1})).await;
+    let id = first.structured_content["session_id"].as_str().unwrap();
+    let invalid = cluster
+        .broker
+        .raw_call_tool(
+            "exec_command",
+            serde_json::json!({"target":"not-configured","cmd":"ignored","yield_time_ms":1}),
+        )
+        .await;
+    assert!(invalid.is_error);
+    assert!(invalid.text_output.contains("unknown target"));
+    let original = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id":id,"chars":"","yield_time_ms":1}),
+        )
+        .await;
+    assert_eq!(original.structured_content["status"], "running");
+    assert_eq!(original.structured_content["session_id"], id);
+}
+
+#[tokio::test]
+async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot() {
+    use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest};
+    let mut cluster = support::spawn_mux_cluster_with_extra_config(
+        "max_exec_sessions = 2\nconnection_rotate_after_ms = 0\n",
+    )
+    .await;
+    let old = cluster.broker.call_tool("exec_command", serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"printf old; sleep 30","yield_time_ms":1})).await;
+    let old_id = old.structured_content["session_id"].as_str().unwrap();
+    let finishing = cluster.broker.call_tool("exec_command", serde_json::json!({"target":"builder-b","cmd":"printf freeing; while [ ! -f release-capacity ]; do sleep 0.02; done","yield_time_ms":1})).await;
+    let finishing_id = finishing.structured_content["session_id"].as_str().unwrap();
+    cluster.daemon_a.stop_proxy();
+    cluster.daemon_a.drop_connections().await;
+    let waiting = cluster.broker.client.send_cancellable_request(ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new("remote_exec_command").with_arguments(serde_json::json!({"target":"builder-b","cmd":"printf waiting; sleep 30","yield_time_ms":1}).as_object().unwrap().clone()))), rmcp::service::PeerRequestOptions::no_options()).await.unwrap();
+    // Observing persisted retirement does not refresh the victim's LRU.
+    // Polling write_stdin here would itself make that mapping newest and race
+    // the admission's candidate selection.
+    let config =
+        remote_exec_broker::BrokerConfig::load(cluster.broker._tempdir.path().join("broker.toml"))
+            .await
+            .unwrap();
+    let sessions_file = config.state_dir().join("sessions.json");
+    let claimed = remote_exec_test_support::test_helpers::poll_until_ready(
+        150,
+        Duration::from_millis(10),
+        || async {
+            tokio::fs::read(&sessions_file)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|store| store["sessions"][old_id]["evicting"] == true)
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        claimed,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    std::fs::write(
+        cluster.daemon_b.workdir.join("release-capacity"),
+        b"release",
+    )
+    .unwrap();
+    let finished = cluster
+        .broker
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id":finishing_id,"chars":"","yield_time_ms":1000}),
+        )
+        .await;
+    assert_eq!(finished.structured_content["status"], "exited");
+    let admitted = tokio::time::timeout(Duration::from_secs(3), cluster.broker.call_tool("exec_command", serde_json::json!({"target":"builder-b","cmd":"printf free; sleep 30","yield_time_ms":1}))).await.expect("one offline retirement held global admission despite a free mapping slot");
+    assert_eq!(admitted.structured_content["status"], "running");
+    waiting
+        .cancel(Some("stop waiting for offline retirement".into()))
+        .await
+        .unwrap();
+    cluster.daemon_a.start_proxy().await;
+}

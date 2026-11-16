@@ -33,7 +33,10 @@ pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
         .map(|count| format!("\nOriginal token count: {count}"))
         .unwrap_or_default();
     let status = match result.status.as_str() {
-        "lost" => "Process lost: the daemon no longer has this session".to_string(),
+        "lost" => result.error.as_ref().map_or_else(
+            || "Process lost: the daemon no longer has this session".to_string(),
+            |error| format!("Process lost: {}", error.render_text()),
+        ),
         "exited" => result.exit_code.map_or_else(
             || "Process exited".to_string(),
             |code| format!("Process exited with code {code}"),
@@ -114,6 +117,7 @@ mod tests {
             original_token_count: Some(6),
             output: "one two three".to_string(),
             status: "exited".to_string(),
+            error: None,
             output_path: None,
             next_offset: 13,
             total_bytes: 13,

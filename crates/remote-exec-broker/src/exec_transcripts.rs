@@ -98,6 +98,7 @@ pub(crate) struct ExecFetch {
     pub(crate) exit_code: Option<i32>,
     pub(crate) wall_time_seconds: f64,
     pub(crate) running: bool,
+    pub(crate) error: Option<remote_exec_proto::error::Error>,
 }
 
 pub(crate) struct ExecView {
@@ -116,6 +117,7 @@ pub(crate) struct ExecView {
     retired: AtomicBool,
     terminal_published: AtomicBool,
     exit_code: StdMutex<Option<i32>>,
+    terminal_error: StdMutex<Option<remote_exec_proto::error::Error>>,
     delta: StdMutex<DeltaBuffer>,
     gap_generation: AtomicU64,
     reported_gap_generation: AtomicU64,
@@ -167,6 +169,7 @@ impl ExecView {
             retired: AtomicBool::new(false),
             terminal_published: AtomicBool::new(false),
             exit_code: StdMutex::new(None),
+            terminal_error: StdMutex::new(None),
             delta: StdMutex::new(delta),
             gap_generation: AtomicU64::new(u64::from(start.gap)),
             reported_gap_generation: AtomicU64::new(0),
@@ -308,13 +311,41 @@ impl ExecView {
         self.notify();
     }
 
-    async fn record_gap(&self, from_offset: u64, to_offset: u64) {
+    async fn record_gap(&self, from_offset: u64, to_offset: u64) -> Result<(), String> {
         let _guard = self.fetch_lock.lock().await;
-        if from_offset < to_offset {
-            self.gap_generation.fetch_add(1, Ordering::AcqRel);
+        if to_offset <= self.received() {
+            return Ok(());
         }
+        match &self.transcript {
+            ViewTranscript::Local(store) => store
+                .record_gap(
+                    &self.public_session_id,
+                    from_offset,
+                    to_offset,
+                    remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow,
+                )
+                .await
+                .map_err(|error| error.to_string())?,
+            ViewTranscript::Remote(sink) => {
+                sink.record_gap(remote_exec_proto::wire_contract::GapInfo {
+                    from_offset,
+                    to_offset,
+                    reason: remote_exec_proto::wire_contract::GapReason::ReplayOverflow,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        self.received.store(to_offset, Ordering::Release);
+        self.total.fetch_max(to_offset, Ordering::AcqRel);
+        self.delta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .advance_to(to_offset);
+        self.gap_generation.fetch_add(1, Ordering::AcqRel);
         self.earliest.fetch_max(to_offset, Ordering::AcqRel);
         self.notify();
+        Ok(())
     }
 
     pub(crate) async fn finish(&self, exit: SessionExit, wall_time_ms: u64) {
@@ -322,6 +353,17 @@ impl ExecView {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Exited;
         *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit.code();
         self.wall_time_ms.store(wall_time_ms, Ordering::Release);
+        self.notify();
+    }
+
+    pub(crate) async fn mark_capture_failed(&self, error: remote_exec_proto::error::Error) {
+        let _guard = self.fetch_lock.lock().await;
+        *self
+            .terminal_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(error);
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = ExecViewStatus::Lost;
+        self.close("lost").await;
         self.notify();
     }
 
@@ -457,6 +499,11 @@ impl ExecView {
                 self.wall_time_ms.load(Ordering::Acquire) as f64 / 1000.0
             },
             running: status == ExecViewStatus::Running,
+            error: self
+                .terminal_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         }
     }
 
@@ -587,6 +634,10 @@ impl DeltaBuffer {
         self.end_offset
     }
 
+    fn advance_to(&mut self, offset: u64) {
+        self.end_offset = self.end_offset.max(offset);
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let head_limit = max_head_bytes();
         let mut remaining = bytes;
@@ -715,34 +766,60 @@ where
 
     let head_limit = max_head_bytes() as u64;
     let tail_limit = max_tail_bytes() as u64;
-    let available = received_offset - start;
-    if available <= head_limit + tail_limit {
-        let (actual_start, bytes) = read(start, available).await.map_err(Into::into)?;
-        if actual_start > start {
-            start = actual_start;
-        }
-        return Ok((start, bytes, Vec::new(), gap || actual_start > delivered));
-    }
-
-    let (actual_start, head) = read(start, head_limit).await.map_err(Into::into)?;
-    if actual_start > start {
-        start = actual_start;
-    }
-    let tail_start = received_offset - tail_limit;
-    let (actual_tail_start, tail) = read(tail_start, tail_limit).await.map_err(Into::into)?;
-    if actual_tail_start < tail_start {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "transcript read returned bytes before the requested tail",
+    let mut cursor = start;
+    let mut head = Vec::new();
+    let mut found_gap = gap;
+    let budget = if received_offset - start <= head_limit + tail_limit {
+        head_limit + tail_limit
+    } else {
+        head_limit
+    };
+    while cursor < received_offset && (head.len() as u64) < budget {
+        let (actual, bytes) = read(
+            cursor,
+            (budget - head.len() as u64).min(received_offset - cursor),
         )
-        .into());
+        .await
+        .map_err(Into::into)?;
+        if actual < cursor {
+            anyhow::bail!("transcript read returned bytes before its requested logical cursor");
+        }
+        found_gap |= actual > cursor;
+        if head.is_empty() {
+            start = actual;
+        }
+        let next = actual.saturating_add(bytes.len() as u64);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+        head.extend(bytes);
     }
-    Ok((
-        start,
-        head,
-        tail,
-        gap || actual_start > delivered || actual_tail_start > tail_start,
-    ))
+    if cursor >= received_offset {
+        return Ok((start, head, Vec::new(), found_gap));
+    }
+    let tail_start = received_offset.saturating_sub(tail_limit).max(cursor);
+    let mut cursor = tail_start;
+    let mut tail = Vec::new();
+    while cursor < received_offset && (tail.len() as u64) < tail_limit {
+        let (actual, bytes) = read(
+            cursor,
+            (tail_limit - tail.len() as u64).min(received_offset - cursor),
+        )
+        .await
+        .map_err(Into::into)?;
+        if actual < cursor {
+            anyhow::bail!("transcript read returned bytes before the requested tail");
+        }
+        found_gap |= actual > cursor;
+        let next = actual.saturating_add(bytes.len() as u64);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+        tail.extend(bytes);
+    }
+    Ok((start, head, tail, found_gap))
 }
 
 fn max_head_bytes() -> usize {
@@ -821,9 +898,9 @@ impl ExecTranscripts {
                     initial_delivered,
                     |offset, max_bytes| async move {
                         store
-                            .read(public_session_id, offset, max_bytes as usize)
+                            .read_chunk(public_session_id, offset, max_bytes as usize)
                             .await
-                            .map(|bytes| (offset, bytes))
+                            .map(|chunk| (chunk.from_offset, chunk.bytes))
                     },
                 )
                 .await?;
@@ -1058,57 +1135,73 @@ async fn run_runtime(
     sessions: SessionStore,
 ) {
     if let Some(backend) = backend {
-        let relay = relay_loop(
-            backend.clone(),
-            view.clone(),
-            daemon_identity.clone(),
-            daemon_session_id.clone(),
-            stream,
-            sessions.clone(),
-        );
-        tokio::pin!(relay);
-        let close = async {
-            view.close_requested.cancelled().await;
-            loop {
-                if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
-                    tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec retirement; retrying");
-                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
-                    continue;
-                }
-                let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
-                    daemon_session_id: daemon_session_id.to_string(),
-                };
-                let terminated = match bound_exec_link(&backend, &daemon_identity) {
-                    Ok(link) => {
-                        link.exec_terminate(&request, exec_request_timeout(&backend))
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                match terminated {
-                    Ok(_) => break,
-                    Err(error) if is_unknown_session(&error) => break,
-                    Err(error) => {
-                        tracing::debug!(%error, session_id = %view.public_session_id, "exec retirement terminate failed; retrying");
+        if view
+            .terminal_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
+            view.mark_retired();
+        } else {
+            let relay = relay_loop(
+                backend.clone(),
+                view.clone(),
+                daemon_identity.clone(),
+                daemon_session_id.clone(),
+                stream,
+                sessions.clone(),
+            );
+            tokio::pin!(relay);
+            let close = async {
+                view.close_requested.cancelled().await;
+                loop {
+                    if let Err(error) = sessions.set_evicting(&view.public_session_id, true).await {
+                        tracing::warn!(%error, session_id = %view.public_session_id, "failed to persist exec retirement; retrying");
                         tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                        continue;
+                    }
+                    let request = remote_exec_proto::wire_contract::ExecTerminateRequest {
+                        daemon_session_id: daemon_session_id.to_string(),
+                    };
+                    let terminated = match bound_exec_link(&backend, &daemon_identity) {
+                        Ok(link) => {
+                            link.exec_terminate(&request, exec_request_timeout(&backend))
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match terminated {
+                        Ok(_) => break,
+                        Err(error) if is_unknown_session(&error) => break,
+                        Err(error) => {
+                            tracing::debug!(%error, session_id = %view.public_session_id, "exec retirement terminate failed; retrying");
+                            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                        }
                     }
                 }
-            }
-        };
-        let lost = async {
-            let mut changes = view.progress.subscribe();
-            while view.status() != ExecViewStatus::Lost {
-                if changes.changed().await.is_err() {
-                    return;
+            };
+            let lost = async {
+                let mut changes = view.progress.subscribe();
+                while view.status() != ExecViewStatus::Lost
+                    || view
+                        .terminal_error
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_some()
+                {
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
                 }
+            };
+            tokio::select! {
+                _ = &mut relay => {},
+                _ = close => relay.await,
+                _ = lost => {
+                    view.mark_retired();
+                },
             }
-        };
-        tokio::select! {
-            _ = &mut relay => {},
-            _ = close => relay.await,
-            _ = lost => {
-                view.mark_retired();
-            },
         }
     } else {
         view.mark_retired();
@@ -1217,6 +1310,7 @@ pub(crate) async fn retire_abandoned_session(
                         let mut offset = 0;
                         while let Some(event) = stream.recv().await {
                             match event {
+                                SessionEvent::Error(_) => break,
                                 SessionEvent::ReplayInfo(_) => {}
                                 SessionEvent::Output { text, .. } => offset += text.len() as u64,
                                 SessionEvent::Gap { to_offset, .. } => {
@@ -1259,6 +1353,11 @@ async fn relay_loop(
             view.set_acker(attached.acker());
             match relay_stream(&view, attached, &sessions).await {
                 StreamEnd::Exit => return,
+                StreamEnd::CaptureFailed => {
+                    retire_abandoned_session(&backend, &daemon_identity, &daemon_session_id).await;
+                    view.mark_retired();
+                    return;
+                }
                 StreamEnd::Closed => {
                     tracing::debug!(
                         session_id = %view.public_session_id,
@@ -1344,6 +1443,7 @@ fn is_unknown_session(error: &DaemonClientError) -> bool {
 
 enum StreamEnd {
     Exit,
+    CaptureFailed,
     Closed,
 }
 
@@ -1354,6 +1454,17 @@ async fn relay_stream(
 ) -> StreamEnd {
     loop {
         match stream.recv().await {
+            Some(SessionEvent::Error(error)) => {
+                if let Err(persist) = sessions
+                    .mark_capture_failed(&view.public_session_id, error.clone())
+                    .await
+                {
+                    tracing::error!(%persist, session_id = %view.public_session_id, "failed to preserve exec capture failure");
+                    return StreamEnd::Closed;
+                }
+                view.mark_capture_failed(error).await;
+                return StreamEnd::CaptureFailed;
+            }
             Some(SessionEvent::ReplayInfo(snapshot)) => view.observe_replay(&snapshot).await,
             Some(SessionEvent::Output { text, .. }) => {
                 if let Err(error) = view.append(&text).await {
@@ -1369,7 +1480,13 @@ async fn relay_stream(
             Some(SessionEvent::Gap {
                 from_offset,
                 to_offset,
-            }) => view.record_gap(from_offset, to_offset).await,
+            }) => {
+                if let Err(error) = view.record_gap(from_offset, to_offset).await {
+                    tracing::error!(%error, session_id = %view.public_session_id, "failed to preserve exec transcript gap");
+                    return StreamEnd::Closed;
+                }
+                stream.acknowledge(view.received()).await;
+            }
             Some(SessionEvent::Exit { exit, wall_time_ms }) => {
                 let terminal = ExecExit {
                     code: exit.code().unwrap_or(0),
@@ -1507,12 +1624,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (_transcripts, view) = view(root.path()).await;
         view.append("retry me").await.unwrap();
-        view.record_gap(0, 1).await;
+        view.record_gap(8, 9).await.unwrap();
 
         let offered = view
             .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
             .await;
-        assert_eq!(offered.fetch().text, "retry me");
+        assert!(offered.fetch().text.starts_with("retry me"));
         assert!(offered.fetch().gap);
         drop(offered);
         assert_eq!(view.delivered(), 0);
@@ -1520,10 +1637,10 @@ mod tests {
         let retry = view
             .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
             .await;
-        assert_eq!(retry.fetch().text, "retry me");
+        assert!(retry.fetch().text.starts_with("retry me"));
         assert!(retry.fetch().gap);
         retry.accept();
-        assert_eq!(view.delivered(), 8);
+        assert_eq!(view.delivered(), 9);
     }
 
     #[tokio::test]
@@ -1531,23 +1648,23 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (_transcripts, view) = view(root.path()).await;
         view.append("first").await.unwrap();
-        view.record_gap(0, 1).await;
+        view.record_gap(5, 6).await.unwrap();
         let offered = view
             .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
             .await;
-        assert_eq!(offered.fetch().to_offset, 5);
+        assert_eq!(offered.fetch().to_offset, 6);
 
         view.append(" second").await.unwrap();
-        view.record_gap(5, 6).await;
+        view.record_gap(13, 14).await.unwrap();
         offered.accept();
-        assert_eq!(view.delivered(), 5);
+        assert_eq!(view.delivered(), 6);
 
         let next = view
             .prepare_fetch(Some(100), crate::session_store::SessionStore::default())
             .await;
-        assert_eq!(next.fetch().text, " second");
-        assert_eq!(next.fetch().from_offset, 5);
-        assert_eq!(next.fetch().to_offset, 12);
+        assert!(next.fetch().text.contains(" second"));
+        assert_eq!(next.fetch().from_offset, 6);
+        assert_eq!(next.fetch().to_offset, 14);
         assert!(next.fetch().gap);
         next.accept();
     }
@@ -1651,10 +1768,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gap_capture_advances_absolute_cursor_and_does_not_duplicate_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let (transcripts, view) = view(root.path()).await;
+        view.append("pre").await.unwrap();
+        view.record_gap(3, 100).await.unwrap();
+        assert_eq!(view.received(), 100);
+        view.append("END").await.unwrap();
+        assert_eq!(view.received(), 103);
+        let fetch = view.fetch(Some(100)).await;
+        assert_eq!((fetch.to_offset, fetch.total_bytes), (103, 103));
+        assert!(fetch.gap);
+        assert!(fetch.text.starts_with("pre") && fetch.text.ends_with("END"));
+        assert_eq!(
+            tokio::fs::read(transcripts.local_store().entries().await[0].path.clone())
+                .await
+                .unwrap(),
+            b"preEND"
+        );
+        view.close("exited").await;
+        let resumed = transcripts
+            .open_view(
+                &view.public_session_id,
+                "builder-a",
+                "echo hi",
+                ViewTranscript::Local(transcripts.local_store()),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let recovered = resumed.fetch(Some(100)).await;
+        assert!(
+            recovered.text.contains("pre") && recovered.text.contains("END"),
+            "{}",
+            recovered.text
+        );
+        assert_eq!(recovered.to_offset, 103);
+        assert_eq!(
+            transcripts
+                .local_store()
+                .read_chunk(&view.public_session_id, 3, 100)
+                .await
+                .unwrap()
+                .bytes,
+            b"END"
+        );
+    }
+
+    #[tokio::test]
     async fn fetch_reports_a_gap_once() {
         let root = tempfile::tempdir().unwrap();
         let (_transcripts, view) = view(root.path()).await;
-        view.record_gap(0, 4).await;
+        view.record_gap(0, 4).await.unwrap();
         let fetch = view.fetch(Some(100)).await;
         assert!(fetch.gap);
         assert_eq!(fetch.earliest_offset, 4);

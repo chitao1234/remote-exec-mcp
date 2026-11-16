@@ -89,6 +89,11 @@ depending on those capabilities.
 - Expect long output to be truncated when `max_output_tokens` is set.
 - Use `remote_apply_patch` for patch text instead of sending it through a shell.
 
+A result with `status: "lost"` and a structured `error` means the service could
+not preserve the command's output or determine its final outcome. Inspect the
+saved `output` and `output_path` before deciding whether to run the command again;
+do not interpret a missing exit code as success.
+
 Cancelling a new exec before its first result asks the service to terminate and
 reclaim it. Changes the command already made to files or services remain.
 

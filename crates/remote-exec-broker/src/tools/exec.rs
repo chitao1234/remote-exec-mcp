@@ -201,6 +201,7 @@ fn push_output(
         original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
         output: fetch.text.clone(),
         status: fetch.status.wire_value().to_string(),
+        error: fetch.error.clone(),
         output_path: fetch.output_path.clone(),
         next_offset: fetch.to_offset,
         total_bytes: fetch.total_bytes,

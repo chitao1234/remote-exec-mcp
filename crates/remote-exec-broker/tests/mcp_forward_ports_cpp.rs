@@ -140,7 +140,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
 }
 
 #[tokio::test]
-async fn broker_evicts_cpp_exec_session_and_retries_at_daemon_limit() {
+async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history() {
     let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(
         "max_open_sessions = 2\n\
 yield_time_exec_command_default_ms = 1\n\
@@ -157,6 +157,29 @@ yield_time_write_stdin_input_min_ms = 1\n",
     else {
         return;
     };
+
+    let history = fixture
+        .client
+        .call_tool("exec_command", &exec_request("printf history; sleep 1"))
+        .await
+        .unwrap();
+    assert!(!history.is_error, "{}", history.text_output);
+    let history_id = history.structured_content["session_id"]
+        .as_str()
+        .expect("history starts running")
+        .to_owned();
+    let history_path = history.structured_content["output_path"].as_str().unwrap();
+    let archived = support::test_helpers::poll_until_ready(
+        150,
+        Duration::from_millis(10),
+        || async {
+            std::fs::read_to_string(std::path::Path::new(history_path).with_extension("json"))
+                .is_ok_and(|text| text.contains("\"status\":\"exited\""))
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(archived, support::test_helpers::ReadinessWaitOutcome::Ready);
 
     let first = fixture
         .client
@@ -204,26 +227,36 @@ yield_time_write_stdin_input_min_ms = 1\n",
         .unwrap();
     assert!(
         !third.is_error,
-        "third exec should evict an older mapping and retry: {} ({:?})",
+        "daemon should retire its own oldest live session and admit the new exec: {} ({:?})",
         third.text_output, third.structured_content
     );
     assert!(
-        third.structured_content["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|warning| {
-                warning["code"] == "exec_session_evicted"
-                    && warning["message"]
-                        .as_str()
-                        .is_some_and(|message| message.contains(&first_session_id))
-            })
+        third
+            .structured_content
+            .get("warnings")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|warnings| warnings
+                .iter()
+                .all(|warning| warning["code"] != "exec_session_evicted")),
+        "daemon pressure must not delete broker mappings"
     );
+    let history = fixture
+        .client
+        .call_tool("write_stdin", &poll_request(&history_id))
+        .await
+        .unwrap();
+    assert!(
+        !history.is_error,
+        "unread finished history was lost: {}",
+        history.text_output
+    );
+    assert_eq!(history.structured_content["status"], "exited");
+    assert_eq!(history.structured_content["exit_code"], 0);
     assert!(
         std::fs::read_to_string(first_output_path)
             .unwrap()
             .contains("first"),
-        "evicting the mapping should retain its transcript"
+        "daemon retirement should retain the archived transcript"
     );
 
     let first_poll = fixture
@@ -232,10 +265,12 @@ yield_time_write_stdin_input_min_ms = 1\n",
         .await
         .unwrap();
     assert!(
-        first_poll.is_error,
-        "evicted session should no longer be mapped"
+        !first_poll.is_error,
+        "daemon-retired session should retain its broker outcome: {}",
+        first_poll.text_output
     );
-    assert!(first_poll.text_output.contains("unknown_session"));
+    assert_ne!(first_poll.structured_content["status"], "running");
+    assert!(first_poll.structured_content["session_id"].is_null());
 
     let second_poll = fixture
         .client

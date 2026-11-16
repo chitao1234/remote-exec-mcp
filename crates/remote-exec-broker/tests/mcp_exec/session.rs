@@ -465,10 +465,9 @@ async fn mcp_cancelled_poll_keeps_existing_session_and_its_output() {
             }),
         )
         .await;
-    request
-        .cancel(Some("stop waiting".to_string()))
-        .await
-        .unwrap();
+    fixture
+        .cancel_tool_call_and_wait(request, "stop waiting")
+        .await;
     assert!(fixture.exec_session_active());
     fixture.finish_exec_session();
     let finished = fixture
@@ -620,4 +619,39 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
         )
         .await;
     assert_eq!(next.structured_content["output"], "ready");
+}
+
+#[tokio::test]
+async fn unusable_sink_does_not_evict_a_live_mapping_at_broker_capacity() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_config(
+        "max_exec_sessions = 1\n",
+    )
+    .await;
+    let first = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"first","yield_time_ms":100}),
+        )
+        .await;
+    let id = first.structured_content["session_id"].as_str().unwrap();
+    let transcripts = fixture._tempdir.path().join("transcripts");
+    let saved = fixture._tempdir.path().join("saved-transcripts");
+    tokio::fs::rename(&transcripts, &saved).await.unwrap();
+    tokio::fs::write(&transcripts, b"not a directory")
+        .await
+        .unwrap();
+    let failed = fixture.raw_call_tool("exec_command", serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"never admitted","yield_time_ms":1})).await;
+    assert!(failed.is_error);
+    assert_eq!(fixture.exec_start_calls().await, 1);
+    assert!(fixture.exec_session_active());
+    tokio::fs::remove_file(&transcripts).await.unwrap();
+    tokio::fs::rename(saved, transcripts).await.unwrap();
+    let original = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id":id,"chars":"","yield_time_ms":1}),
+        )
+        .await;
+    assert_eq!(original.structured_content["status"], "running");
+    assert_eq!(original.structured_content["session_id"], id);
 }

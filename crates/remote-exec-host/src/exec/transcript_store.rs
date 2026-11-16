@@ -77,6 +77,7 @@ pub struct TranscriptGap {
 pub enum TranscriptGapReason {
     TranscriptTrim,
     ReplayOverflow,
+    SinkOutage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,15 @@ struct Entry {
     created_at_ms: u64,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
+}
+
+/// One contiguous retained payload range in source logical coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptReadChunk {
+    pub from_offset: u64,
+    pub file_offset: u64,
+    pub total_bytes: u64,
+    pub bytes: Vec<u8>,
 }
 
 pub struct TranscriptStore {
@@ -140,7 +150,9 @@ impl TranscriptStore {
         let mut entries = self.entries.lock().await;
         if let Some(entry) = entries.get_mut(id) {
             entry.last_touched_ms = now_ms();
-            entry.status = status.to_string();
+            if status != "running" || entry.status == "running" {
+                entry.status = status.to_string();
+            }
             let result = open_result(entry);
             drop(entries);
             self.persist(id).await?;
@@ -227,7 +239,7 @@ impl TranscriptStore {
         let Some(entry) = entries.get_mut(id) else {
             return Ok(0);
         };
-        let target = entry.earliest_offset.saturating_add(max_free);
+        let target = logical_offset(entry, max_free);
         let target = self.aligned_offset(entry, target).await?;
         let freed = self.rotate_to(entry, target).await?;
         if freed > 0 {
@@ -242,20 +254,82 @@ impl TranscriptStore {
         from_offset: u64,
         max_bytes: usize,
     ) -> std::io::Result<Vec<u8>> {
+        Ok(self.read_chunk(id, from_offset, max_bytes).await?.bytes)
+    }
+
+    pub async fn read_chunk(
+        &self,
+        id: &str,
+        from_offset: u64,
+        max_bytes: usize,
+    ) -> std::io::Result<TranscriptReadChunk> {
         let entries = self.entries.lock().await;
         let entry = entries.get(id).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
         })?;
-        let from = from_offset
-            .max(entry.earliest_offset)
-            .min(entry.total_bytes);
-        let available = (entry.total_bytes - from).min(max_bytes as u64) as usize;
+        let mut from = from_offset.clamp(entry.earliest_offset, entry.total_bytes);
+        for gap in &entry.gaps {
+            if gap.from_offset <= from && from < gap.to_offset {
+                from = gap.to_offset;
+            }
+        }
+        let end = entry
+            .gaps
+            .iter()
+            .find(|gap| gap.from_offset > from)
+            .map_or(entry.total_bytes, |gap| gap.from_offset);
+        let available = end.saturating_sub(from).min(max_bytes as u64) as usize;
+        let file_offset = physical_offset(entry, from);
         let mut file = tokio::fs::File::open(&entry.path).await?;
-        file.seek(std::io::SeekFrom::Start(from - entry.earliest_offset))
-            .await?;
-        let mut buffer = vec![0u8; available];
-        file.read_exact(&mut buffer).await?;
-        Ok(buffer)
+        file.seek(std::io::SeekFrom::Start(file_offset)).await?;
+        let mut bytes = vec![0u8; available];
+        file.read_exact(&mut bytes).await?;
+        Ok(TranscriptReadChunk {
+            from_offset: from,
+            file_offset,
+            total_bytes: entry.total_bytes,
+            bytes,
+        })
+    }
+
+    /// Save a missing logical suffix before acknowledging its source cursor.
+    /// A replayed gap cannot overwrite an already archived prefix.
+    pub async fn record_gap(
+        &self,
+        id: &str,
+        from_offset: u64,
+        to_offset: u64,
+        reason: TranscriptGapReason,
+    ) -> std::io::Result<()> {
+        let mut entries = self.entries.lock().await;
+        let entry = entries.get_mut(id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
+        })?;
+        if from_offset > entry.total_bytes || to_offset < from_offset {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "transcript gap is not contiguous with the logical end",
+            ));
+        }
+        if to_offset > entry.total_bytes {
+            let from = entry.total_bytes;
+            if let Some(last) = entry
+                .gaps
+                .last_mut()
+                .filter(|gap| gap.to_offset == from && gap.reason == reason)
+            {
+                last.to_offset = to_offset;
+            } else {
+                entry.gaps.push(TranscriptGap {
+                    from_offset: from,
+                    to_offset,
+                    reason,
+                });
+            }
+            entry.total_bytes = to_offset;
+        }
+        entry.last_touched_ms = now_ms();
+        self.persist_entry(entry).await
     }
 
     /// Current `(earliest_offset, total_bytes)` for a transcript.
@@ -295,7 +369,7 @@ impl TranscriptStore {
             }
             let needed = retained - self.config.per_session_bytes;
             let target = self
-                .aligned_offset(entry, entry.earliest_offset.saturating_add(needed))
+                .aligned_offset(entry, logical_offset(entry, needed))
                 .await?;
             let freed = self.rotate_to(entry, target).await?;
             if freed == 0 {
@@ -322,28 +396,18 @@ impl TranscriptStore {
     }
 
     async fn aligned_offset(&self, entry: &Entry, offset: u64) -> std::io::Result<u64> {
-        let offset = offset.min(entry.total_bytes);
-        if offset >= entry.total_bytes {
+        let physical = physical_offset(entry, offset.min(entry.total_bytes));
+        if physical >= retained_bytes(entry) {
             return Ok(entry.total_bytes);
         }
-        if offset <= entry.earliest_offset {
-            return Ok(entry.earliest_offset);
-        }
-        let physical = offset - entry.earliest_offset;
         let start = physical.saturating_sub(3);
-        let len = (physical - start + 1) as usize;
         let mut file = tokio::fs::File::open(&entry.path).await?;
         file.seek(std::io::SeekFrom::Start(start)).await?;
-        let mut buffer = vec![0u8; len];
+        let mut buffer = vec![0u8; (physical - start + 1) as usize];
         file.read_exact(&mut buffer).await?;
-        for back in 0..=3u64 {
-            let candidate = offset - back;
-            if candidate <= entry.earliest_offset {
-                break;
-            }
-            let index = (candidate - entry.earliest_offset - start) as usize;
-            if index >= buffer.len() || buffer[index] & 0xC0 != 0x80 {
-                return Ok(candidate);
+        for candidate in (start..=physical).rev() {
+            if buffer[(candidate - start) as usize] & 0xC0 != 0x80 {
+                return Ok(logical_offset(entry, candidate));
             }
         }
         Ok(entry.earliest_offset)
@@ -353,12 +417,14 @@ impl TranscriptStore {
         let temp_path = entry.path.with_extension("log.tmp");
         let mut source = tokio::fs::File::open(&entry.path).await?;
         source
-            .seek(std::io::SeekFrom::Start(
-                from_offset - entry.earliest_offset,
-            ))
+            .seek(std::io::SeekFrom::Start(physical_offset(
+                entry,
+                from_offset,
+            )))
             .await?;
         let mut temp = tokio::fs::File::create(&temp_path).await?;
-        let mut remaining = entry.total_bytes - from_offset;
+        let mut remaining =
+            retained_bytes(entry).saturating_sub(physical_offset(entry, from_offset));
         let mut buffer = vec![0u8; 64 * 1024];
         while remaining > 0 {
             let chunk = remaining.min(buffer.len() as u64) as usize;
@@ -419,7 +485,7 @@ impl TranscriptStore {
             let over = total.saturating_sub(self.config.total_bytes);
             let needed = over.min(retained);
             let target = self
-                .aligned_offset(entry, entry.earliest_offset.saturating_add(needed))
+                .aligned_offset(entry, logical_offset(entry, needed))
                 .await?;
             let freed = self.rotate_to(entry, target).await?;
             if freed == 0 {
@@ -498,6 +564,35 @@ impl TranscriptStore {
     }
 }
 
+fn physical_offset(entry: &Entry, logical: u64) -> u64 {
+    let end = logical.clamp(entry.earliest_offset, entry.total_bytes);
+    let missing: u64 = entry
+        .gaps
+        .iter()
+        .map(|gap| {
+            gap.to_offset
+                .min(end)
+                .saturating_sub(gap.from_offset.max(entry.earliest_offset).min(end))
+        })
+        .sum();
+    end - entry.earliest_offset - missing
+}
+
+fn logical_offset(entry: &Entry, physical: u64) -> u64 {
+    let mut logical = entry.earliest_offset.saturating_add(physical);
+    for gap in &entry.gaps {
+        if gap.from_offset <= logical {
+            logical = logical.saturating_add(
+                gap.to_offset
+                    .saturating_sub(gap.from_offset.max(entry.earliest_offset)),
+            );
+        } else {
+            break;
+        }
+    }
+    logical.min(entry.total_bytes)
+}
+
 fn retained_bytes(entry: &Entry) -> u64 {
     let span = entry.total_bytes.saturating_sub(entry.earliest_offset);
     let gaps: u64 = entry
@@ -546,6 +641,89 @@ mod tests {
             total_bytes: 64,
             ttl: Duration::from_secs(3600),
         }
+    }
+
+    #[tokio::test]
+    async fn logical_gaps_preserve_prefix_and_map_physical_reads_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("gap", "running").await.unwrap();
+        store.append("gap", 0, b"pre").await.unwrap();
+        store
+            .record_gap("gap", 3, 100, TranscriptGapReason::ReplayOverflow)
+            .await
+            .unwrap();
+        store.append("gap", 100, b"END").await.unwrap();
+        store
+            .record_gap("gap", 3, 100, TranscriptGapReason::ReplayOverflow)
+            .await
+            .unwrap();
+        store.append("gap", 100, b"END").await.unwrap();
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
+        let prefix = store.read_chunk("gap", 0, 1000).await.unwrap();
+        assert_eq!(
+            (prefix.from_offset, prefix.file_offset, prefix.total_bytes),
+            (0, 0, 103)
+        );
+        assert_eq!(prefix.bytes, b"pre");
+        let tail = store.read_chunk("gap", 50, 1000).await.unwrap();
+        assert_eq!(
+            (tail.from_offset, tail.file_offset, tail.total_bytes),
+            (100, 3, 103)
+        );
+        assert_eq!(tail.bytes, b"END");
+        store.close("gap", "exited").await.unwrap();
+        drop(store);
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("gap", "running").await.unwrap();
+        assert_eq!(
+            (opened.received_offset, opened.status.as_str()),
+            (103, "exited")
+        );
+        assert_eq!(store.read_chunk("gap", 3, 100).await.unwrap().bytes, b"END");
+    }
+
+    #[tokio::test]
+    async fn gap_without_tail_advances_cursor_without_consuming_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("empty-gap", "running").await.unwrap();
+        store
+            .record_gap(
+                "empty-gap",
+                0,
+                1_000_000,
+                TranscriptGapReason::ReplayOverflow,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.offsets("empty-gap").await.unwrap(), (0, 1_000_000));
+        assert!(std::fs::read(opened.path).unwrap().is_empty());
+        let chunk = store.read_chunk("empty-gap", 0, 32).await.unwrap();
+        assert_eq!((chunk.from_offset, chunk.file_offset), (1_000_000, 0));
+        assert!(chunk.bytes.is_empty());
+        assert_eq!(store.rotate_for_quota("empty-gap", 10).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rotation_counts_payload_bytes_across_a_logical_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.per_session_bytes = 4;
+        let store = TranscriptStore::open(limits).await.unwrap();
+        let opened = store.open_session("rotate-gap", "running").await.unwrap();
+        store.append("rotate-gap", 0, b"A").await.unwrap();
+        store
+            .record_gap("rotate-gap", 1, 100, TranscriptGapReason::ReplayOverflow)
+            .await
+            .unwrap();
+        let rotations = store.append("rotate-gap", 100, b"BCDE").await.unwrap();
+        assert_eq!(rotations[0].freed_bytes, 1);
+        assert_eq!(store.offsets("rotate-gap").await.unwrap(), (100, 104));
+        assert_eq!(std::fs::read(opened.path).unwrap(), b"BCDE");
+        let read = store.read_chunk("rotate-gap", 0, 32).await.unwrap();
+        assert_eq!((read.from_offset, read.file_offset), (100, 0));
+        assert_eq!(read.bytes, b"BCDE");
     }
 
     #[tokio::test]

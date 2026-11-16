@@ -145,3 +145,101 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
         "readypoll output"
     );
 }
+
+#[tokio::test]
+async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoints() {
+    use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+    use std::time::Duration;
+    for relay in [false, true] {
+        let fixture =
+            super::support::spawners::spawn_broker_with_stub_daemon_and_extra_config(if relay {
+                "local = \"builder-a\"\n"
+            } else {
+                ""
+            })
+            .await;
+        fixture.set_exec_replay_gap().await;
+        let result = fixture.call_tool("exec_command", serde_json::json!({
+            "target": if relay { "local" } else { "builder-a" }, "cmd":"replay fixture", "yield_time_ms":250,
+        })).await;
+        assert_eq!(result.structured_content["status"], "exited");
+        assert_eq!(result.structured_content["next_offset"], 103);
+        assert_eq!(result.structured_content["total_bytes"], 103);
+        assert_eq!(result.structured_content["gap"], true);
+        assert_eq!(
+            result.structured_content["output"]
+                .as_str()
+                .unwrap()
+                .matches("END")
+                .count(),
+            1
+        );
+        let path = result.structured_content["output_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"END");
+        let retired = poll_until_ready(
+            100,
+            Duration::from_millis(10),
+            || async { !fixture.exec_session_active() },
+            || false,
+        )
+        .await;
+        assert_eq!(
+            retired,
+            ReadinessWaitOutcome::Ready,
+            "terminal ACK did not release its source session"
+        );
+        assert_eq!(
+            fixture.exec_attach_count(),
+            0,
+            "correct logical capture must not replay the same tail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_success_exit() {
+    for first_event in [false, true] {
+        let fixture = super::support::spawners::spawn_broker_with_stub_daemon().await;
+        fixture.set_exec_capture_failure(first_event).await;
+        let failed = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target":"builder-a", "cmd":"capture fixture", "yield_time_ms":250}),
+        )
+        .await;
+        assert_eq!(failed.structured_content["status"], "lost");
+        assert!(failed.structured_content["exit_code"].is_null());
+        assert!(failed.structured_content["session_id"].is_null());
+        assert_eq!(
+            failed.structured_content["error"]["code"],
+            "file_write_failed"
+        );
+        assert_eq!(
+            failed.structured_content["error"]["operation"],
+            "exec_capture"
+        );
+        assert_eq!(
+            failed.structured_content["output"],
+            if first_event { "" } else { "kept" }
+        );
+        assert!(failed.text_output.contains("replay capture failed"));
+        assert_eq!(
+            std::fs::read(failed.structured_content["output_path"].as_str().unwrap()).unwrap(),
+            if first_event {
+                b"".as_slice()
+            } else {
+                b"kept".as_slice()
+            }
+        );
+        assert!(!fixture.exec_session_active());
+        fixture.set_exec_replay_gap().await;
+        let next = fixture
+            .call_tool(
+                "exec_command",
+                serde_json::json!({"target":"builder-a", "cmd":"next", "yield_time_ms":250}),
+            )
+            .await;
+        assert_eq!(next.structured_content["status"], "exited");
+        assert_eq!(next.structured_content["next_offset"], 103);
+    }
+}

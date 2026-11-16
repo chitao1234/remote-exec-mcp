@@ -27,7 +27,7 @@ macro_rules! broker_tools {
             }
             ExecCommand {
                 name = "exec_command",
-                description = "Run a command on a configured target machine.",
+                description = "Run a command on a configured target machine. A lost result can include a capture error; inspect its saved output before retrying.",
                 input = ExecCommandInput,
                 handler = crate::tools::exec::exec_command,
                 read_only = false,

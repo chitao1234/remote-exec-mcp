@@ -21,6 +21,9 @@ pub enum ExecStartBehavior {
     Success,
     #[allow(dead_code, reason = "Shared across broker integration test crates")]
     RunningMissingDaemonSessionId,
+    ReplayGap,
+    CaptureFailure,
+    CaptureFailureFirst,
 }
 
 pub(crate) async fn set_exec_start_behavior(state: &StubDaemonState, behavior: ExecStartBehavior) {
@@ -52,7 +55,10 @@ pub(super) async fn exec_start(
 
     state.exec_finished.send_replace(false);
     match behavior {
-        ExecStartBehavior::Success => serde_json::to_value(ExecControlResponse {
+        ExecStartBehavior::Success
+        | ExecStartBehavior::ReplayGap
+        | ExecStartBehavior::CaptureFailure
+        | ExecStartBehavior::CaptureFailureFirst => serde_json::to_value(ExecControlResponse {
             daemon_session_id,
             daemon_instance_id,
             warnings,
@@ -149,6 +155,53 @@ pub(super) async fn attach(
             ),
         )
         .await?;
+        return Ok(());
+    }
+    if matches!(
+        *state.exec_start_behavior.lock().await,
+        ExecStartBehavior::CaptureFailure | ExecStartBehavior::CaptureFailureFirst
+    ) {
+        if matches!(
+            *state.exec_start_behavior.lock().await,
+            ExecStartBehavior::CaptureFailure
+        ) {
+            remote_exec_mux::write_json(
+                stream,
+                MessageKind::ReplayInfo,
+                &ReplayInfo {
+                    earliest_offset: 0,
+                    total_bytes: 4,
+                    gaps: Vec::new(),
+                },
+            )
+            .await?;
+            remote_exec_mux::write_json(
+                stream,
+                MessageKind::ExecOutputChunk,
+                &ExecOutputChunk {
+                    seq: 0,
+                    stream: OutputStream::Stdout,
+                    text: "kept".to_owned(),
+                },
+            )
+            .await?;
+        }
+        remote_exec_mux::write_error(
+            stream,
+            &DomainError::new(RpcErrorCode::FileWriteFailed, "replay capture failed")
+                .with_operation("exec_capture"),
+        )
+        .await?;
+        state
+            .exec_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        return Ok(());
+    }
+    if matches!(
+        *state.exec_start_behavior.lock().await,
+        ExecStartBehavior::ReplayGap
+    ) {
+        write_json_gap_replay(stream, &request, &state).await?;
         return Ok(());
     }
     let mut finished = state.exec_finished.subscribe();
@@ -288,23 +341,52 @@ pub(super) async fn transcript(
                 )
                 .await?;
             }
+            MessageKind::ExecGap => {
+                let gap: GapInfo = serde_json::from_slice(&body)?;
+                let reason = match gap.reason {
+                    GapReason::ReplayOverflow => remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow,
+                    GapReason::SinkOutage => remote_exec_host::exec::transcript_store::TranscriptGapReason::SinkOutage,
+                    GapReason::TranscriptTrim => remote_exec_host::exec::transcript_store::TranscriptGapReason::TranscriptTrim,
+                };
+                store
+                    .record_gap(
+                        &open.public_session_id,
+                        gap.from_offset,
+                        gap.to_offset,
+                        reason,
+                    )
+                    .await?;
+                write_json(
+                    stream,
+                    MessageKind::TranscriptAck,
+                    &TranscriptAck {
+                        through_offset: store.offsets(&open.public_session_id).await?.1,
+                    },
+                )
+                .await?;
+            }
             MessageKind::TranscriptRead => {
                 let request: TranscriptRead = serde_json::from_slice(&body)?;
                 state
                     .transcript_read_calls
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 wait_transcript_response(stream, &state, MessageKind::TranscriptRead).await?;
-                let (earliest, total) = store.offsets(&open.public_session_id).await?;
-                let from = request.from_offset.max(earliest).min(total);
-                let bytes = store
-                    .read(&open.public_session_id, from, request.max_bytes as usize)
+                let chunk = store
+                    .read_chunk(
+                        &open.public_session_id,
+                        request.from_offset,
+                        request.max_bytes as usize,
+                    )
                     .await?;
+                let from = chunk.from_offset;
+                let total = chunk.total_bytes;
+                let bytes = chunk.bytes;
                 write_json(
                     stream,
                     MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
                         from_offset: from,
-                        file_offset: from - earliest,
+                        file_offset: chunk.file_offset,
                         length: bytes.len() as u64,
                         total_bytes: total,
                     },
@@ -317,6 +399,77 @@ pub(super) async fn transcript(
                 return Ok(());
             }
             other => anyhow::bail!("unexpected transcript request {other:?}"),
+        }
+    }
+}
+
+async fn write_json_gap_replay(
+    stream: &mut remote_exec_mux::MuxStream,
+    request: &remote_exec_proto::wire_contract::ExecAttach,
+    state: &StubDaemonState,
+) -> anyhow::Result<()> {
+    use remote_exec_mux::{read_frame, write_json};
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::wire_contract::*;
+    write_json(
+        stream,
+        MessageKind::ReplayInfo,
+        &ReplayInfo {
+            earliest_offset: 100,
+            total_bytes: 103,
+            gaps: Vec::new(),
+        },
+    )
+    .await?;
+    if request.from_offset < 100 {
+        write_json(
+            stream,
+            MessageKind::ExecGap,
+            &GapInfo {
+                from_offset: request.from_offset,
+                to_offset: 100,
+                reason: GapReason::ReplayOverflow,
+            },
+        )
+        .await?;
+    }
+    if request.from_offset < 103 {
+        write_json(
+            stream,
+            MessageKind::ExecOutputChunk,
+            &ExecOutputChunk {
+                seq: 0,
+                stream: OutputStream::Stdout,
+                text: "END"[(request.from_offset.max(100) - 100) as usize..].to_owned(),
+            },
+        )
+        .await?;
+    }
+    write_json(
+        stream,
+        MessageKind::ExecExit,
+        &ExecExit {
+            code: 0,
+            signal: None,
+            wall_time_ms: 1,
+        },
+    )
+    .await?;
+    loop {
+        let (kind, body) = read_frame(stream).await?;
+        if kind == MessageKind::ExecAck {
+            let ack: ExecAck = serde_json::from_slice(&body)?;
+            if ack.terminal {
+                anyhow::ensure!(
+                    ack.through_offset == 103,
+                    "terminal ACK must use the actual logical total"
+                );
+                state
+                    .exec_active
+                    .store(false, std::sync::atomic::Ordering::Release);
+                write_json(stream, MessageKind::ExecAck, &ack).await?;
+                return Ok(());
+            }
         }
     }
 }

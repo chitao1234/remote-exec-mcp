@@ -54,6 +54,9 @@ pub struct CommandToolResult {
     pub output: String,
     /// Session status at fetch time: `running`, `exited`, or `lost`.
     pub status: String,
+    /// Terminal source capture failure, when the process outcome is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<crate::error::Error>,
     /// Agent-readable transcript path on the local endpoint, when archived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,

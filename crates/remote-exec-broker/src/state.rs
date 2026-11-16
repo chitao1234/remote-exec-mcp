@@ -54,6 +54,7 @@ pub struct BrokerState {
     pub(crate) sessions: SessionStore,
     exec_admission: Arc<tokio::sync::Mutex<()>>,
     owned_work: Arc<StdMutex<tokio::task::JoinSet<()>>>,
+    owner_work: std::sync::Weak<StdMutex<tokio::task::JoinSet<()>>>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     non_resumable_operations: Arc<AtomicUsize>,
@@ -105,6 +106,7 @@ impl ExecMappingReservation {
 
 impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
+        let owned_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
         let state = Self {
             enable_transfer_compression: init.enable_transfer_compression,
             exec_transcripts: init.exec_transcripts,
@@ -116,7 +118,8 @@ impl BrokerState {
             port_forward_limits: init.port_forward_limits,
             sessions: init.sessions,
             exec_admission: Arc::new(tokio::sync::Mutex::new(())),
-            owned_work: Arc::new(StdMutex::new(tokio::task::JoinSet::new())),
+            owner_work: Arc::downgrade(&owned_work),
+            owned_work,
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             non_resumable_operations: Arc::new(AtomicUsize::new(0)),
@@ -170,66 +173,82 @@ impl BrokerState {
         self.targets.len()
     }
 
-    pub(crate) async fn reserve_exec_mapping(&self) -> anyhow::Result<ExecMappingReservation> {
-        let _admission = self.exec_admission.lock().await;
+    pub(crate) async fn reserve_exec_mapping(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<ExecMappingReservation> {
         let mut evicted = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let changes = self.sessions.capacity_changes();
         loop {
-            let used = self.sessions.len().await + self.sessions.pending_count();
-            if used < self.sessions.capacity() {
+            let notified = changes.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let admission = tokio::select! { biased; _ = cancel.cancelled() => anyhow::bail!("exec creation was cancelled"), admission = self.exec_admission.lock() => admission };
+            anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
+            if self.sessions.len().await + self.sessions.pending_count() < self.sessions.capacity()
+            {
                 return Ok(ExecMappingReservation {
                     slot: Some(self.sessions.reserve_slot()),
                     evicted_session_ids: evicted,
                 });
             }
-            let Some(victim) = self.sessions.eviction_candidate().await else {
-                return Err(Error::new(
-                    RpcErrorCode::ExecSessionLimitExceeded,
-                    "exec session mapping capacity is exhausted",
-                )
-                .into());
+            let owners = self
+                .owner_work
+                .upgrade()
+                .context("exec operation owner is shutting down")?;
+            let Some(victim) = self.sessions.claim_eviction(cancel).await? else {
+                drop(admission);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                    _ = &mut notified => continue,
+                    _ = tokio::time::sleep_until(deadline) => return Err(Error::new(RpcErrorCode::RequestTimeout, "exec mapping admission is waiting for pending creation or retirement").into()),
+                }
             };
-            self.evict_exec_mapping(&victim).await?;
-            evicted.push(victim.session_id);
+            let state = self.owned_worker_state();
+            let victim_id = victim.session_id.clone();
+            let (done, completion) = tokio::sync::oneshot::channel();
+            // The claim and its owner are committed together. The task keeps
+            // retrying unavailable endpoints; abandoning the request only stops
+            // its wait and cannot strand an evicting record without an owner.
+            owners
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .spawn(async move {
+                    state.retire_exec_mapping(victim).await;
+                    let _ = done.send(());
+                });
+            drop(admission);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                result = tokio::time::timeout_at(deadline, completion) => {
+                    result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec mapping retirement is still pending; cleanup continues"))?.context("exec mapping retirement owner stopped")?;
+                }
+            }
+            evicted.push(victim_id);
         }
     }
 
-    pub(crate) async fn evict_lru_exec_mapping_for_daemon(
-        &self,
-        daemon_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let _admission = self.exec_admission.lock().await;
-        let Some(victim) = self.sessions.eviction_candidate_for_daemon(daemon_id).await else {
-            return Ok(None);
-        };
-        self.evict_exec_mapping(&victim).await?;
-        Ok(Some(victim.session_id))
-    }
-
-    async fn evict_exec_mapping(&self, victim: &SessionRecord) -> anyhow::Result<()> {
-        let view = self
-            .exec_view_inner(&victim.session_id, true)
-            .await
-            .with_context(|| {
-                format!(
-                    "could not attach while evicting session `{}`",
-                    victim.session_id
-                )
-            })?;
-        // The runtime accepts a monotonic close intent. Cancelling this waiter
-        // never cancels termination, output capture or remote retirement.
-        view.mark_capacity_evicted();
-        let transcripts = self
-            .exec_transcripts
-            .as_ref()
-            .context("exec transcripts are disabled")?;
-        anyhow::ensure!(
-            transcripts
-                .wait_closed(&victim.session_id, Duration::from_secs(10))
-                .await,
-            "timed out waiting for evicted session `{}` retirement; cleanup continues",
-            victim.session_id
-        );
-        Ok(())
+    async fn retire_exec_mapping(&self, victim: SessionRecord) {
+        loop {
+            if self.sessions.get(&victim.session_id).await.is_none() {
+                return;
+            }
+            if let Some(view) = self.exec_view_inner(&victim.session_id, true).await {
+                view.mark_capacity_evicted();
+                if let Some(transcripts) = &self.exec_transcripts {
+                    if transcripts
+                        .wait_closed(&victim.session_id, Duration::from_secs(10))
+                        .await
+                    {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub(crate) fn begin_non_resumable_operation(&self) -> OperationGuard {
@@ -529,7 +548,6 @@ impl BrokerState {
         startup_cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<StartedExecStream> {
         let _setup = self.begin_non_resumable_operation();
-        let mut admission = self.reserve_exec_mapping().await?;
         anyhow::ensure!(
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
@@ -561,6 +579,7 @@ impl BrokerState {
             last_used_order: 0,
             finished: false,
             terminal_exit: None,
+            terminal_error: None,
             evicting: false,
             transcript_endpoint: self.transcript_endpoint_for().await?,
         };
@@ -584,45 +603,14 @@ impl BrokerState {
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
         );
+        let mut admission = self.reserve_exec_mapping(&startup_cancel).await?;
         let backend = target.backend();
         let starting = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
             result = backend.start_exec(&request) => result,
         };
-        let pending = match starting {
-            Ok(pending) => pending,
-            Err(error) if error.is_rpc_error_code(RpcErrorCode::ExecSessionLimitExceeded) => {
-                let same_owner = match &error {
-                    DaemonClientError::Rpc { error } => error
-                        .details
-                        .get("same_owner_sessions")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0),
-                    _ => 0,
-                };
-                if same_owner == 0 {
-                    return Err(error.into_anyhow());
-                }
-                let Some(evicted) = self
-                    .evict_lru_exec_mapping_for_daemon(&info.daemon_id)
-                    .await?
-                else {
-                    return Err(error.into_anyhow());
-                };
-                admission.evicted_session_ids.push(evicted);
-                anyhow::ensure!(
-                    !startup_cancel.is_cancelled(),
-                    "exec creation was cancelled"
-                );
-                tokio::select! {
-                    biased;
-                    _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-                    result = backend.start_exec(&request) => result.map_err(DaemonClientError::into_anyhow)?,
-                }
-            }
-            Err(error) => return Err(error.into_anyhow()),
-        };
+        let pending = starting.map_err(DaemonClientError::into_anyhow)?;
         let acknowledged_at = tokio::time::Instant::now();
         let response = pending.response().clone();
         anyhow::ensure!(
@@ -772,7 +760,14 @@ impl BrokerState {
                 return None;
             }
         };
-        let backend = if let Some(exit) = &record.terminal_exit {
+        let backend = if let Some(error) = &record.terminal_error {
+            view.mark_capture_failed(error.clone()).await;
+            resolved.and_then(|name| {
+                self.configured_target(&name)
+                    .ok()
+                    .map(|target| target.backend())
+            })
+        } else if let Some(exit) = &record.terminal_exit {
             let status = match exit.signal {
                 Some(signal) => remote_exec_host::exec::session::SessionExit::Signaled(signal),
                 None => remote_exec_host::exec::session::SessionExit::Exited(exit.code),
@@ -1216,5 +1211,120 @@ mod recovery_tests {
                 assert_eq!(fetch.exit_code, None);
             }
         }
+    }
+    #[tokio::test]
+    async fn cancelled_admission_waiter_does_not_claim_or_retire_an_existing_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")}, "max_exec_sessions":1,
+        })).unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let record = state
+            .sessions
+            .insert_new(
+                "missing".into(),
+                "missing-daemon".into(),
+                "private".into(),
+                "instance".into(),
+                "live".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        let admission = state.exec_admission.lock().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waiter_state = state.clone();
+        let waiter_cancel = cancel.clone();
+        let waiter =
+            tokio::spawn(async move { waiter_state.reserve_exec_mapping(&waiter_cancel).await });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        drop(admission);
+        assert!(waiter.await.unwrap().is_err());
+        assert!(
+            !state
+                .sessions
+                .get(&record.session_id)
+                .await
+                .unwrap()
+                .evicting
+        );
+        assert_eq!(state.sessions.len().await, 1);
+        assert_eq!(state.sessions.pending_count(), 0);
+    }
+    #[tokio::test]
+    async fn cancelled_start_waiter_keeps_claimed_retirement_in_the_root_work_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")}, "max_exec_sessions":1,
+        })).unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let record = state
+            .sessions
+            .insert_new(
+                "missing".into(),
+                "missing-daemon".into(),
+                "private".into(),
+                "instance".into(),
+                "live".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        let worker = state.owned_worker_state();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waiter_cancel = cancel.clone();
+        let waiter = tokio::spawn(async move { worker.reserve_exec_mapping(&waiter_cancel).await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !state
+            .sessions
+            .get(&record.session_id)
+            .await
+            .unwrap()
+            .evicting
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retirement was never claimed"
+            );
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        assert!(waiter.await.unwrap().is_err());
+        {
+            let mut tasks = state.owned_work.lock().unwrap();
+            assert_eq!(
+                tasks.len(),
+                1,
+                "retirement belongs to the broker, not the cancelled setup state"
+            );
+            assert!(
+                tasks.try_join_next().is_none(),
+                "retirement was aborted with the caller"
+            );
+        }
+        // Simulate the endpoint's recovery confirming that this claimed record
+        // has retired; its existing owner must now complete successfully.
+        state.sessions.remove(&record.session_id).await.unwrap();
+        let result = loop {
+            if let Some(result) = state.owned_work.lock().unwrap().try_join_next() {
+                break result;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retirement owner did not complete"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            result.is_ok(),
+            "retirement task was aborted instead of completing"
+        );
     }
 }

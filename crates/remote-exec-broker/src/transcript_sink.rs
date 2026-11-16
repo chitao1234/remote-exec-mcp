@@ -6,8 +6,8 @@ use std::time::Duration;
 use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
-    ExecExit, TranscriptAck, TranscriptAppendHeader, TranscriptClose, TranscriptOpenResult,
-    TranscriptRead, TranscriptReadResult,
+    ExecExit, GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptClose,
+    TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -39,6 +39,10 @@ enum SinkRequest {
     Append {
         from_offset: u64,
         bytes: Vec<u8>,
+        reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
+    },
+    Gap {
+        gap: GapInfo,
         reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Read {
@@ -110,6 +114,10 @@ impl RemoteTranscriptSink {
         .await
     }
 
+    pub(crate) async fn record_gap(&self, gap: GapInfo) -> anyhow::Result<TranscriptLocation> {
+        self.request(|reply| SinkRequest::Gap { gap, reply }).await
+    }
+
     pub(crate) async fn read(&self, from_offset: u64, max_bytes: u64) -> SinkReadResult {
         self.request(|reply| SinkRequest::Read {
             from_offset,
@@ -170,6 +178,10 @@ async fn run(
                     serve_request(&mut reply, append(&mut manager, from_offset, &bytes)).await;
                 manager.complete(reply, result);
             }
+            SinkRequest::Gap { gap, mut reply } => {
+                let result = serve_request(&mut reply, record_gap(&mut manager, &gap)).await;
+                manager.complete(reply, result);
+            }
             SinkRequest::Read {
                 from_offset,
                 max_bytes,
@@ -187,7 +199,6 @@ async fn run(
                 let result =
                     serve_request(&mut reply, close(&mut manager, exit, terminal_reason)).await;
                 manager.complete(reply, result);
-                return;
             }
         }
     }
@@ -227,6 +238,7 @@ async fn close(
     exit: ExecExit,
     terminal_reason: remote_exec_proto::wire_contract::TerminalReason,
 ) -> anyhow::Result<()> {
+    ensure_open(manager).await?;
     if let Some(mut stream) = manager.stream.take() {
         let total_bytes = manager
             .location
@@ -244,7 +256,36 @@ async fn close(
         .await?;
         tokio::io::AsyncWriteExt::shutdown(&mut stream).await?;
     }
+    manager.location = None;
     Ok(())
+}
+
+async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<TranscriptLocation> {
+    ensure_open(manager).await?;
+    let stream = manager
+        .stream
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
+    write_json(stream, MessageKind::ExecGap, gap).await?;
+    let (kind, body) = read_frame(stream).await?;
+    let through = match kind {
+        MessageKind::TranscriptAck => {
+            serde_json::from_slice::<TranscriptAck>(&body)?.through_offset
+        }
+        MessageKind::Error => {
+            let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)?;
+            return Err(remote_exec_mux::wire_to_domain(&error).into());
+        }
+        other => anyhow::bail!("unexpected transcript gap response {}", other.name()),
+    };
+    anyhow::ensure!(
+        through >= gap.to_offset,
+        "transcript gap acknowledgement is behind its logical end"
+    );
+    let location = manager.location.as_mut().unwrap();
+    location.received_offset = through;
+    location.total_bytes = location.total_bytes.max(through);
+    Ok(location.clone())
 }
 
 async fn read(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkReadResult {

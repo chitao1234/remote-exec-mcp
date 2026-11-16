@@ -34,6 +34,8 @@ pub struct SessionRecord {
     pub finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_exit: Option<remote_exec_proto::wire_contract::ExecExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_error: Option<remote_exec_proto::error::Error>,
     #[serde(default)]
     pub evicting: bool,
     pub transcript_endpoint: TranscriptEndpoint,
@@ -55,6 +57,7 @@ pub struct SessionStore {
     path: Arc<PathBuf>,
     capacity: usize,
     pending: Arc<AtomicUsize>,
+    capacity_changed: Arc<Notify>,
     delivery: Arc<DeliveryUpdates>,
 }
 
@@ -80,12 +83,14 @@ impl Drop for DeliveryUpdates {
 
 pub(crate) struct SessionReservation {
     pending: Option<Arc<AtomicUsize>>,
+    capacity_changed: Arc<Notify>,
 }
 
 impl SessionReservation {
     pub(crate) fn commit(mut self) {
         if let Some(pending) = self.pending.take() {
             pending.fetch_sub(1, Ordering::AcqRel);
+            self.capacity_changed.notify_waiters();
         }
     }
 }
@@ -94,6 +99,7 @@ impl Drop for SessionReservation {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.fetch_sub(1, Ordering::AcqRel);
+            self.capacity_changed.notify_waiters();
         }
     }
 }
@@ -114,6 +120,7 @@ impl Default for SessionStore {
             ),
             capacity: crate::config::DEFAULT_MAX_EXEC_SESSIONS,
             pending: Arc::new(AtomicUsize::new(0)),
+            capacity_changed: Arc::new(Notify::new()),
             delivery: Arc::new(DeliveryUpdates::default()),
         }
     }
@@ -166,8 +173,13 @@ impl SessionStore {
             path: Arc::new(path),
             capacity,
             pending: Arc::new(AtomicUsize::new(0)),
+            capacity_changed: Arc::new(Notify::new()),
             delivery: Arc::new(DeliveryUpdates::default()),
         })
+    }
+
+    pub(crate) fn capacity_changes(&self) -> Arc<Notify> {
+        self.capacity_changed.clone()
     }
 
     pub fn capacity(&self) -> usize {
@@ -186,22 +198,48 @@ impl SessionStore {
         self.pending.fetch_add(1, Ordering::AcqRel);
         SessionReservation {
             pending: Some(self.pending.clone()),
+            capacity_changed: self.capacity_changed.clone(),
         }
     }
 
+    #[cfg(test)]
     pub async fn eviction_candidate(&self) -> Option<SessionRecord> {
-        let guard = self.inner.lock().await;
-        guard.sessions.values().min_by_key(eviction_order).cloned()
-    }
-
-    pub async fn eviction_candidate_for_daemon(&self, daemon_id: &str) -> Option<SessionRecord> {
-        let guard = self.inner.lock().await;
-        guard
+        self.inner
+            .lock()
+            .await
             .sessions
             .values()
-            .filter(|record| record.daemon_id == daemon_id)
+            .filter(|record| !record.evicting)
             .min_by_key(eviction_order)
             .cloned()
+    }
+
+    /// Claim one mapping under the short admission lock. The caller transfers
+    /// retirement to an owned task before allowing cancellation of its wait.
+    pub(crate) async fn claim_eviction(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Option<SessionRecord>> {
+        let mut guard = self.inner.lock().await;
+        anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
+        let Some(victim) = guard
+            .sessions
+            .values()
+            .filter(|record| !record.evicting)
+            .min_by_key(eviction_order)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let mut candidate = guard.clone();
+        candidate
+            .sessions
+            .get_mut(&victim.session_id)
+            .unwrap()
+            .evicting = true;
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(Some(victim))
     }
 
     pub async fn set_evicting(&self, session_id: &str, evicting: bool) -> anyhow::Result<()> {
@@ -255,6 +293,28 @@ impl SessionStore {
         if let Some(record) = candidate.sessions.get_mut(session_id) {
             record.finished = true;
             record.terminal_exit = Some(exit);
+        }
+        self.persist(&candidate).await?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    pub(crate) async fn mark_capture_failed(
+        &self,
+        session_id: &str,
+        error: remote_exec_proto::error::Error,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock().await;
+        let Some(existing) = guard.sessions.get(session_id) else {
+            return Ok(());
+        };
+        if existing.finished && existing.terminal_error.as_ref() == Some(&error) {
+            return Ok(());
+        }
+        let mut candidate = guard.clone();
+        if let Some(record) = candidate.sessions.get_mut(session_id) {
+            record.finished = true;
+            record.terminal_error = Some(error);
         }
         self.persist(&candidate).await?;
         *guard = candidate;
@@ -319,6 +379,7 @@ impl SessionStore {
             last_used_order: Self::bump_use_order(&mut candidate),
             finished: false,
             terminal_exit: None,
+            terminal_error: None,
             evicting: false,
             transcript_endpoint,
         };
@@ -454,6 +515,7 @@ impl SessionStore {
         let removed = candidate.sessions.remove(session_id);
         self.persist(&candidate).await?;
         *guard = candidate;
+        self.capacity_changed.notify_waiters();
         if let Some(record) = removed {
             tracing::info!(
                 session_id = %record.session_id,
@@ -496,13 +558,7 @@ fn persist_file(path: &std::path::Path, store: &StoreFile) -> anyhow::Result<()>
 }
 
 fn eviction_order(record: &&SessionRecord) -> (u8, u64) {
-    let priority = if record.evicting {
-        0
-    } else if record.finished {
-        1
-    } else {
-        2
-    };
+    let priority = u8::from(!record.finished);
     (priority, record.last_used_order)
 }
 
@@ -522,6 +578,7 @@ mod tests {
             last_used_order: 0,
             finished: false,
             terminal_exit: None,
+            terminal_error: None,
             evicting: false,
             transcript_endpoint: TranscriptEndpoint::EmbeddedLocal,
         }
@@ -547,6 +604,34 @@ mod tests {
         assert_eq!(restored.target, "target-a");
         assert_eq!(restored.daemon_id, "daemon-target-a");
         assert_eq!(restored.delivered_offset, 42);
+    }
+
+    #[tokio::test]
+    async fn terminal_capture_error_survives_reload_without_a_success_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let store = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
+        store
+            .insert(record("sess-failed", "target-a", "instance-a"))
+            .await
+            .unwrap();
+        let error = remote_exec_proto::error::Error::new(
+            remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed,
+            "capture storage failed",
+        )
+        .with_operation("exec_capture");
+        store
+            .mark_capture_failed("sess-failed", error.clone())
+            .await
+            .unwrap();
+        drop(store);
+        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        let restored = reloaded.get("sess-failed").await.unwrap();
+        assert!(restored.finished);
+        assert!(restored.terminal_exit.is_none());
+        assert_eq!(restored.terminal_error, Some(error));
     }
 
     #[tokio::test]
