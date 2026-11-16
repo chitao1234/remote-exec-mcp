@@ -1058,6 +1058,9 @@ enum UdpListenEvent {
 struct UdpPeer {
     socket: UdpSocket,
     last_used: u64,
+    // Declared after the socket so tests observe its completed destruction.
+    #[cfg(test)]
+    _lifetime: Option<Arc<()>>,
 }
 
 enum UdpConnectEvent {
@@ -1104,6 +1107,7 @@ async fn write_datagram(
 tokio::task_local! {
     // Scoped to one lane test, so fault injection cannot affect concurrent tests.
     static UDP_BIND_FAILURE_AFTER: std::cell::Cell<usize>;
+    static UDP_PEER_LIFETIME: Arc<()>;
 }
 
 async fn bind_udp_peer(family: &str) -> std::io::Result<UdpSocket> {
@@ -1198,6 +1202,8 @@ async fn relay_udp_connect(
                         UdpPeer {
                             socket,
                             last_used: sequence,
+                            #[cfg(test)]
+                            _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
                         },
                     );
                 }
@@ -1694,9 +1700,11 @@ mod lifecycle_tests {
         let mut lane = client.open_stream().await.unwrap();
         write_datagram(&mut lane, "first", b"one").await.unwrap();
         let stream = inbound.recv().await.unwrap();
-        let relay = tokio::spawn(UDP_BIND_FAILURE_AFTER.scope(
-            std::cell::Cell::new(1),
-            async move {
+        let lifetime = Arc::new(());
+        let peer_lifetime = Arc::downgrade(&lifetime);
+        let relay = tokio::spawn(UDP_PEER_LIFETIME.scope(
+            lifetime,
+            UDP_BIND_FAILURE_AFTER.scope(std::cell::Cell::new(1), async move {
                 relay_udp_connect(
                     stream,
                     &endpoint,
@@ -1705,15 +1713,20 @@ mod lifecycle_tests {
                     Duration::from_secs(1),
                 )
                 .await
-            },
+            }),
         ));
         let mut bytes = [0u8; 32];
-        let (length, peer) =
+        let (length, _) =
             tokio::time::timeout(Duration::from_secs(1), destination.recv_from(&mut bytes))
                 .await
                 .unwrap()
                 .unwrap();
         assert_eq!(&bytes[..length], b"one");
+        assert_eq!(
+            peer_lifetime.strong_count(),
+            2,
+            "the task-local scope and the existing peer each own a lifetime witness"
+        );
         write_datagram(&mut lane, "second", b"two").await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_secs(1), relay)
@@ -1728,9 +1741,10 @@ mod lifecycle_tests {
                 .unwrap()
                 .is_err()
         );
-        UdpSocket::bind(peer)
-            .await
-            .expect("failed lane must drop its existing peer socket");
+        assert!(
+            peer_lifetime.upgrade().is_none(),
+            "failed lane must drop its existing peer socket"
+        );
         client.close();
         server.close();
     }
