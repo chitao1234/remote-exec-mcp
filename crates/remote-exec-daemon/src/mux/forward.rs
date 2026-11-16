@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
 
 use remote_exec_mux::{MuxHandle, MuxStream, read_frame, write_frame, write_json};
 use remote_exec_proto::error::Error as DomainError;
@@ -83,11 +84,57 @@ struct PreparingForward {
 
 struct OpenForward {
     connection_id: String,
-    bound_endpoint: Option<String>,
-    listener: Option<RetainedListener>,
+    resources: Arc<ForwardResources>,
     cancel: CancellationToken,
-    task: Option<JoinHandle<()>>,
     detached_at: Option<std::time::Instant>,
+}
+
+/// One role keeps its listener and every current/retiring worker until they
+/// have actually stopped. Awaiting a worker never removes its join ownership.
+struct ForwardResources {
+    bound_endpoint: Option<String>,
+    workers: Mutex<ForwardWorkers>,
+}
+
+struct ForwardWorkers {
+    listener: Option<RetainedListener>,
+    listener_task: Option<JoinHandle<()>>,
+    children: JoinSet<()>,
+}
+
+impl ForwardWorkers {
+    fn listener_stopped(&self) -> bool {
+        self.listener.is_some()
+            && self
+                .listener_task
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+    }
+
+    async fn retire(&mut self) {
+        if let Some(task) = self.listener_task.as_mut() {
+            let _ = task.await;
+        }
+        self.listener_task = None;
+        while self.children.join_next().await.is_some() {}
+    }
+
+    fn reap_children(&mut self) {
+        while let Some(result) = self.children.try_join_next() {
+            if let Err(error) = result {
+                tracing::debug!(%error, "forward child task ended");
+            }
+        }
+    }
+}
+
+impl Drop for ForwardWorkers {
+    fn drop(&mut self) {
+        if let Some(task) = &self.listener_task {
+            task.abort();
+        }
+        // JoinSet aborts its children if the enclosing daemon runtime is dropped.
+    }
 }
 
 enum RetainedListener {
@@ -128,10 +175,7 @@ impl RetainedForward {
 }
 
 impl ForwardRegistry {
-    pub(crate) fn new(
-        _ownership: crate::ownership::Ownership,
-        grace: std::time::Duration,
-    ) -> Arc<Self> {
+    pub(crate) fn new(grace: std::time::Duration) -> Arc<Self> {
         let registry = Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
             grace,
@@ -192,12 +236,14 @@ impl ForwardRegistry {
         entry.changed.notify_waiters();
     }
 
-    fn close_open(self: &Arc<Self>, entry: Arc<RetainedForward>, mut open: OpenForward) {
+    fn close_open(self: &Arc<Self>, entry: Arc<RetainedForward>, open: OpenForward) {
         open.cancel.cancel();
         let registry = self.clone();
         self.spawn_job(async move {
-            if let Some(task) = open.task.take() {
-                let _ = task.await;
+            {
+                let mut workers = open.resources.workers.lock().await;
+                workers.retire().await;
+                workers.listener.take();
             }
             drop(open);
             registry.finish(&entry).await;
@@ -291,26 +337,57 @@ impl ForwardManager {
                 let notified = entry.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let existing = {
-                    let mut state = entry.state();
-                    match &mut *state {
-                        ForwardState::Open(open) => {
-                            let listener_stopped = open.listener.is_some()
-                                && open.task.as_ref().is_none_or(|task| task.is_finished());
-                            if open.connection_id != self.connection_id
-                                || open.detached_at.is_some()
-                                || listener_stopped
+                let resources = match &*entry.state() {
+                    ForwardState::Open(open) => Some(open.resources.clone()),
+                    _ => None,
+                };
+                drop(entries);
+                if let Some(resources) = resources {
+                    let mut workers = tokio::select! {
+                        _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
+                        workers = resources.workers.lock() => workers,
+                    };
+                    let retire = {
+                        let entries = self.registry.entries.lock().await;
+                        if self.shutdown.is_cancelled() {
+                            return Err(cancelled_registration());
+                        }
+                        let mut state = entry.state();
+                        match &mut *state {
+                            ForwardState::Open(open)
+                                if entries
+                                    .get(&key)
+                                    .is_some_and(|current| Arc::ptr_eq(current, &entry)) =>
                             {
-                                open.cancel.cancel();
-                                if let Some(task) = open.task.take() {
-                                    self.registry.spawn_job(async move {
-                                        let _ = task.await;
-                                    });
+                                if open.connection_id == self.connection_id
+                                    && open.detached_at.is_none()
+                                    && !open.cancel.is_cancelled()
+                                    && !workers.listener_stopped()
+                                {
+                                    return Ok(resources.bound_endpoint.clone());
                                 }
+                                open.cancel.cancel();
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if retire {
+                        workers.retire().await;
+                        let entries = self.registry.entries.lock().await;
+                        if self.shutdown.is_cancelled() {
+                            return Err(cancelled_registration());
+                        }
+                        let mut state = entry.state();
+                        if let ForwardState::Open(open) = &mut *state {
+                            if entries
+                                .get(&key)
+                                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                            {
                                 open.connection_id = self.connection_id.clone();
                                 open.detached_at = None;
                                 open.cancel = self.shutdown.child_token();
-                                open.task = open.listener.as_ref().map(|listener| {
+                                workers.listener_task = workers.listener.as_ref().map(|listener| {
                                     spawn_listener_task(
                                         self.handle.clone(),
                                         registration.forward_id.clone(),
@@ -320,15 +397,11 @@ impl ForwardManager {
                                         self.max_active_tcp_streams,
                                     )
                                 });
+                                return Ok(resources.bound_endpoint.clone());
                             }
-                            Some(open.bound_endpoint.clone())
                         }
-                        ForwardState::Opening(_) | ForwardState::Closing { .. } => None,
                     }
-                };
-                drop(entries);
-                if let Some(endpoint) = existing {
-                    return Ok(endpoint);
+                    continue;
                 }
                 tokio::select! {
                     _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
@@ -457,10 +530,15 @@ impl ForwardManager {
                         });
                         *state = ForwardState::Open(OpenForward {
                             connection_id: self.connection_id.clone(),
-                            bound_endpoint: bound_endpoint.clone(),
-                            listener,
+                            resources: Arc::new(ForwardResources {
+                                bound_endpoint: bound_endpoint.clone(),
+                                workers: Mutex::new(ForwardWorkers {
+                                    listener,
+                                    listener_task: task,
+                                    children: JoinSet::new(),
+                                }),
+                            }),
                             cancel,
-                            task,
                             detached_at: None,
                         });
                         interest.accepted = true;
@@ -516,105 +594,123 @@ impl ForwardManager {
     /// A real transport loss retains accepted listeners for reconnect. Pending
     /// registrations were never accepted and are cancelled instead.
     pub(crate) async fn release_all(&self) {
-        let entries = self.registry.entries.lock().await;
-        let now = std::time::Instant::now();
-        for entry in entries.values() {
-            if entry.broker_id != self.broker_id {
-                continue;
-            }
-            let mut state = entry.state();
-            match &mut *state {
-                ForwardState::Opening(pending) if pending.connection_id == self.connection_id => {
-                    pending.cancel.cancel();
-                    *state = ForwardState::Closing {
-                        connection_id: self.connection_id.clone(),
-                    };
-                    entry.changed.notify_waiters();
+        let retiring = {
+            let entries = self.registry.entries.lock().await;
+            let now = std::time::Instant::now();
+            let mut retiring = Vec::new();
+            for entry in entries.values() {
+                if entry.broker_id != self.broker_id {
+                    continue;
                 }
-                ForwardState::Open(open) if open.connection_id == self.connection_id => {
-                    open.cancel.cancel();
-                    if let Some(task) = open.task.take() {
-                        self.registry.spawn_job(async move {
-                            let _ = task.await;
-                        });
+                let mut state = entry.state();
+                match &mut *state {
+                    ForwardState::Opening(pending)
+                        if pending.connection_id == self.connection_id =>
+                    {
+                        pending.cancel.cancel();
+                        *state = ForwardState::Closing {
+                            connection_id: self.connection_id.clone(),
+                        };
+                        entry.changed.notify_waiters();
                     }
-                    open.detached_at = Some(now);
+                    ForwardState::Open(open) if open.connection_id == self.connection_id => {
+                        open.cancel.cancel();
+                        open.detached_at = Some(now);
+                        retiring.push((entry.clone(), open.resources.clone()));
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            retiring
+        };
+        for (entry, resources) in retiring {
+            let mut workers = resources.workers.lock().await;
+            let detached = matches!(&*entry.state(), ForwardState::Open(open)
+                if open.connection_id == self.connection_id && open.detached_at.is_some());
+            if detached {
+                workers.retire().await;
             }
         }
     }
 
-    pub(crate) async fn handle_dial(&self, mut stream: MuxStream, dial: ForwardDial) {
+    pub(crate) async fn handle_dial(&self, stream: MuxStream, dial: ForwardDial) {
         let entry = {
             let entries = self.registry.entries.lock().await;
             entries
                 .get(&(self.broker_id.clone(), dial.forward_id.clone(), true))
-                .and_then(|entry| {
-                    let state = entry.state();
-                    match &*state {
-                        ForwardState::Open(open)
-                            if open.detached_at.is_none()
-                                && open.connection_id == self.connection_id =>
-                        {
-                            Some((
-                                entry.role,
-                                entry.protocol,
-                                entry.connect_endpoint.clone(),
-                                entry.active_tcp_streams.clone(),
-                                open.cancel.clone(),
-                            ))
-                        }
-                        _ => None,
-                    }
-                })
+                .cloned()
         };
-        let Some((role, protocol, connect_endpoint, active_tcp_streams, cancel)) = entry else {
+        let Some(entry) = entry else {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
-        if role != ForwardRole::Connect {
-            tracing::warn!(forward_id = %dial.forward_id, "listen side received ForwardDial");
+        let resources = match &*entry.state() {
+            ForwardState::Open(open) => open.resources.clone(),
+            _ => return,
+        };
+        let mut workers = tokio::select! {
+            _ = self.shutdown.cancelled() => return,
+            workers = resources.workers.lock() => workers,
+        };
+        // Removal/adoption may have begun while this request waited for the
+        // resource owner. Commit the child under the same role state lock.
+        let state = entry.state();
+        let ForwardState::Open(open) = &*state else {
+            return;
+        };
+        if open.detached_at.is_some()
+            || open.connection_id != self.connection_id
+            || open.cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+        {
             return;
         }
-        match protocol {
-            ForwardProtocol::Tcp => {
-                let mut current = active_tcp_streams.load(Ordering::Acquire);
-                loop {
-                    if current >= self.max_active_tcp_streams {
-                        tracing::debug!(
-                            forward_id = %dial.forward_id,
-                            limit = self.max_active_tcp_streams,
-                            "TCP forward dial rejected at the daemon stream limit"
-                        );
-                        return;
-                    }
-                    match active_tcp_streams.compare_exchange_weak(
-                        current,
-                        current + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(observed) => current = observed,
-                    }
-                }
-                let _active = ActiveTcpGuard(active_tcp_streams);
-                if let Err(error) =
-                    relay_tcp_connect(&mut stream, &connect_endpoint, cancel, self.connect_timeout)
-                        .await
-                {
-                    log_relay_error(&dial.forward_id, "TCP", &error);
-                }
+        workers.reap_children();
+        let cancel = open.cancel.clone();
+        let connect_endpoint = entry.connect_endpoint.clone();
+        let protocol = entry.protocol;
+        let active = if protocol == ForwardProtocol::Tcp {
+            if entry.active_tcp_streams.load(Ordering::Acquire) >= self.max_active_tcp_streams {
+                tracing::debug!(forward_id = %dial.forward_id, limit = self.max_active_tcp_streams,
+                    "TCP forward dial rejected at the daemon stream limit");
+                return;
             }
-            ForwardProtocol::Udp => {
-                if let Err(error) =
-                    relay_udp_connect(stream, &connect_endpoint, self.max_udp_peers, cancel).await
-                {
-                    log_relay_error(&dial.forward_id, "UDP", &error);
+            entry.active_tcp_streams.fetch_add(1, Ordering::AcqRel);
+            Some(ActiveTcpGuard(entry.active_tcp_streams.clone()))
+        } else {
+            None
+        };
+        let connect_timeout = self.connect_timeout;
+        let max_udp_peers = self.max_udp_peers;
+        workers.children.spawn(async move {
+            let _active = active;
+            let result = match protocol {
+                ForwardProtocol::Tcp => {
+                    let mut stream = stream;
+                    relay_tcp_connect(&mut stream, &connect_endpoint, cancel, connect_timeout).await
                 }
+                ForwardProtocol::Udp => {
+                    relay_udp_connect(
+                        stream,
+                        &connect_endpoint,
+                        max_udp_peers,
+                        cancel,
+                        connect_timeout,
+                    )
+                    .await
+                }
+            };
+            if let Err(error) = result {
+                log_relay_error(
+                    &dial.forward_id,
+                    match protocol {
+                        ForwardProtocol::Tcp => "TCP",
+                        ForwardProtocol::Udp => "UDP",
+                    },
+                    &error,
+                );
             }
-        }
+        });
     }
 }
 
@@ -822,237 +918,257 @@ async fn run_udp_listener(
     socket: Arc<UdpSocket>,
     cancel: CancellationToken,
 ) {
-    let mut stream = match handle.open_stream().await {
+    let opened = tokio::select! {
+        _ = cancel.cancelled() => return,
+        opened = handle.open_stream() => opened,
+    };
+    let mut stream = match opened {
         Ok(stream) => stream,
         Err(error) => {
             tracing::debug!(forward_id = %forward_id, %error, "UDP forward stream open failed");
             return;
         }
     };
-    if let Err(error) = write_json(
-        &mut stream,
-        MessageKind::ForwardAccept,
-        &ForwardAccept {
-            forward_id: forward_id.clone(),
-            stream_seq: 0,
-            peer: String::new(),
-        },
-    )
-    .await
-    {
+    let accept = ForwardAccept {
+        forward_id: forward_id.clone(),
+        stream_seq: 0,
+        peer: String::new(),
+    };
+    let preface = tokio::select! {
+        _ = cancel.cancelled() => return,
+        result = write_json(&mut stream, MessageKind::ForwardAccept, &accept) => result,
+    };
+    if let Err(error) = preface {
         tracing::debug!(forward_id = %forward_id, %error, "UDP forward preface failed");
         return;
     }
-    let (mut reader, mut writer) = stream.into_split();
-    let read_cancel = cancel.clone();
-    let read_socket = socket.clone();
-    let mut read_task = tokio::spawn(async move {
-        let mut pending_header = None;
-        loop {
-            let frame = tokio::select! {
-                _ = read_cancel.cancelled() => break,
-                frame = read_frame(&mut reader) => frame,
-            };
-            let Ok((kind, body)) = frame else {
-                break;
-            };
-            let datagram = match decode_datagram_frame(&mut pending_header, kind, body) {
-                Ok(datagram) => datagram,
-                Err(_) => break,
-            };
-            if let Some((peer, body)) = datagram {
-                let Ok(peer) = peer.parse::<SocketAddr>() else {
+    let mut buffer = vec![0u8; 65_536];
+    let mut pending_header = None;
+    loop {
+        let event = tokio::select! {
+            _ = cancel.cancelled() => break,
+            frame = read_frame(&mut stream) => UdpListenEvent::Frame(frame),
+            received = socket.recv_from(&mut buffer) => UdpListenEvent::Packet(received),
+        };
+        match event {
+            UdpListenEvent::Frame(frame) => {
+                let Ok((kind, body)) = frame else {
                     break;
                 };
-                if let Err(error) = read_socket.send_to(&body, peer).await {
-                    let domain = system_error::write_error(&peer.to_string(), &error);
-                    tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
-                        message = %domain.message, "UDP forward send failed");
+                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body) else {
+                    break;
+                };
+                if let Some((peer, body)) = datagram {
+                    let Ok(peer) = peer.parse::<SocketAddr>() else {
+                        break;
+                    };
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        result = socket.send_to(&body, peer) => result,
+                    };
+                    if let Err(error) = result {
+                        let domain = system_error::write_error(&peer.to_string(), &error);
+                        tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
+                            message = %domain.message, "UDP forward send failed");
+                        break;
+                    }
+                }
+            }
+            UdpListenEvent::Packet(received) => {
+                let (length, peer) = match received {
+                    Ok(received) => received,
+                    Err(error) => {
+                        let domain = system_error::read_error("udp listener", &error);
+                        tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
+                            message = %domain.message, "UDP forward read failed");
+                        break;
+                    }
+                };
+                let peer = peer.to_string();
+                let written = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    result = write_datagram(&mut stream, &peer, &buffer[..length]) => result,
+                };
+                if written.is_err() {
                     break;
                 }
             }
         }
-    });
-    let write_cancel = cancel.clone();
-    let mut write_task = tokio::spawn(async move {
-        let mut buffer = vec![0u8; 65_536];
-        loop {
-            let received = tokio::select! {
-                _ = write_cancel.cancelled() => break,
-                received = socket.recv_from(&mut buffer) => received,
-            };
-            let (length, peer) = match received {
-                Ok(received) => received,
-                Err(error) => {
-                    let domain = system_error::read_error("udp listener", &error);
-                    tracing::debug!(
-                        kind = %domain.kind.as_str(),
-                        details = ?domain.details,
-                        message = %domain.message,
-                        "UDP forward read failed"
-                    );
-                    break;
-                }
-            };
-            if write_json(
-                &mut writer,
-                MessageKind::DatagramHeader,
-                &DatagramHeader {
-                    peer: peer.to_string(),
-                    length: length as u32,
-                },
-            )
-            .await
-            .is_err()
-            {
-                break;
-            }
-            if write_frame(&mut writer, MessageKind::RawData, &buffer[..length])
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = &mut read_task => {}
-        _ = &mut write_task => {}
     }
-    read_task.abort();
-    write_task.abort();
+}
+
+enum UdpListenEvent {
+    Frame(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
+    Packet(std::io::Result<(usize, SocketAddr)>),
+}
+
+struct UdpPeer {
+    socket: UdpSocket,
+    last_used: u64,
+}
+
+enum UdpConnectEvent {
+    Frame(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
+    Reply(String, std::io::Result<usize>),
+}
+
+/// Poll the bounded peer set in the lane owner itself. No peer reader or writer
+/// task can outlive a lane error, cancellation, or LRU eviction.
+fn poll_udp_reply(
+    peers: &HashMap<String, UdpPeer>,
+    buffer: &mut [u8],
+    cx: &mut Context<'_>,
+) -> Poll<(String, std::io::Result<usize>)> {
+    for (peer, state) in peers {
+        let mut bytes = tokio::io::ReadBuf::new(buffer);
+        match state.socket.poll_recv_from(cx, &mut bytes) {
+            Poll::Ready(Ok(_)) => return Poll::Ready((peer.clone(), Ok(bytes.filled().len()))),
+            Poll::Ready(Err(error)) => return Poll::Ready((peer.clone(), Err(error))),
+            Poll::Pending => {}
+        }
+    }
+    Poll::Pending
+}
+
+async fn write_datagram(
+    stream: &mut MuxStream,
+    peer: &str,
+    bytes: &[u8],
+) -> Result<(), remote_exec_mux::FrameError> {
+    write_json(
+        stream,
+        MessageKind::DatagramHeader,
+        &DatagramHeader {
+            peer: peer.to_string(),
+            length: bytes.len() as u32,
+        },
+    )
+    .await?;
+    write_frame(stream, MessageKind::RawData, bytes).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // Scoped to one lane test, so fault injection cannot affect concurrent tests.
+    static UDP_BIND_FAILURE_AFTER: std::cell::Cell<usize>;
+}
+
+async fn bind_udp_peer(family: &str) -> std::io::Result<UdpSocket> {
+    #[cfg(test)]
+    if UDP_BIND_FAILURE_AFTER
+        .try_with(|remaining| {
+            let value = remaining.get();
+            remaining.set(value.saturating_sub(1));
+            value == 0
+        })
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::other("injected UDP peer bind failure"));
+    }
+    UdpSocket::bind(family).await
 }
 
 async fn relay_udp_connect(
-    stream: MuxStream,
+    mut stream: MuxStream,
     connect_endpoint: &str,
     max_udp_peers: usize,
     cancel: CancellationToken,
+    connect_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let destination = resolve_endpoint(connect_endpoint).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(256);
-    let writer_task = tokio::spawn(async move {
-        while let Some((peer, bytes)) = reply_rx.recv().await {
-            if write_json(
-                &mut writer,
-                MessageKind::DatagramHeader,
-                &DatagramHeader {
-                    peer,
-                    length: bytes.len() as u32,
-                },
-            )
-            .await
-            .is_err()
-            {
-                break;
-            }
-            if write_frame(&mut writer, MessageKind::RawData, &bytes)
-                .await
-                .is_err()
-            {
-                break;
-            }
+    let destination = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        destination = tokio::time::timeout(connect_timeout, resolve_endpoint(connect_endpoint)) => {
+            destination.map_err(|_| anyhow::Error::new(system_error::connect_error(
+                connect_endpoint, &std::io::Error::new(std::io::ErrorKind::TimedOut, "resolve timed out"),
+            )))??
         }
-    });
-
-    let mut peers: HashMap<
-        String,
-        (
-            Arc<UdpSocket>,
-            CancellationToken,
-            tokio::task::JoinHandle<()>,
-        ),
-    > = HashMap::new();
+    };
+    let mut peers: HashMap<String, UdpPeer> = HashMap::new();
+    let mut sequence = 0u64;
+    let mut buffer = vec![0u8; 65_536];
     let mut pending_header = None;
     loop {
-        let frame = tokio::select! {
+        let event = tokio::select! {
             _ = cancel.cancelled() => break,
-            frame = read_frame(&mut reader) => frame,
+            frame = read_frame(&mut stream) => UdpConnectEvent::Frame(frame),
+            (peer, received) = std::future::poll_fn(|cx| poll_udp_reply(&peers, &mut buffer, cx)) => {
+                UdpConnectEvent::Reply(peer, received)
+            }
         };
-        let (kind, body) = match frame {
-            Ok(frame) => frame,
-            Err(_) => break,
-        };
-        let datagram = match decode_datagram_frame(&mut pending_header, kind, body) {
-            Ok(datagram) => datagram,
-            Err(_) => break,
-        };
-        if let Some((peer, body)) = datagram {
-            let socket = match peers.get(&peer) {
-                Some((socket, _, _)) => socket.clone(),
-                None => {
+        sequence = sequence.saturating_add(1);
+        match event {
+            UdpConnectEvent::Frame(frame) => {
+                let Ok((kind, body)) = frame else {
+                    break;
+                };
+                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body) else {
+                    break;
+                };
+                let Some((peer, body)) = datagram else {
+                    continue;
+                };
+                if !peers.contains_key(&peer) {
                     if peers.len() >= max_udp_peers {
-                        tracing::debug!(
-                            peer = %peer,
-                            limit = max_udp_peers,
-                            "UDP forward peer rejected at the daemon peer limit"
-                        );
-                        continue;
+                        let oldest = peers
+                            .iter()
+                            .min_by_key(|(_, state)| state.last_used)
+                            .map(|(peer, _)| peer.clone());
+                        if let Some(oldest) = oldest {
+                            peers.remove(&oldest);
+                        }
                     }
                     let family = if destination.is_ipv6() {
                         "[::]:0"
                     } else {
                         "0.0.0.0:0"
                     };
-                    let socket = Arc::new(UdpSocket::bind(family).await.map_err(|error| {
-                        anyhow::Error::new(system_error::bind_error(family, &error))
-                    })?);
-                    let reply_tx = reply_tx.clone();
-                    let peer_for_reply = peer.clone();
-                    let socket_for_read = socket.clone();
-                    let read_cancel = cancel.child_token();
-                    let peer_cancel = read_cancel.clone();
-                    let task = tokio::spawn(async move {
-                        let mut buffer = vec![0u8; 65_536];
-                        loop {
-                            let received = tokio::select! {
-                                _ = read_cancel.cancelled() => break,
-                                received = socket_for_read.recv_from(&mut buffer) => received,
-                            };
-                            let (length, _) = match received {
-                                Ok(received) => received,
-                                Err(error) => {
-                                    let domain = system_error::read_error(&peer_for_reply, &error);
-                                    tracing::debug!(
-                                        kind = %domain.kind.as_str(),
-                                        details = ?domain.details,
-                                        message = %domain.message,
-                                        "UDP forward peer read failed"
-                                    );
-                                    break;
-                                }
-                            };
-                            if reply_tx
-                                .send((peer_for_reply.clone(), buffer[..length].to_vec()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                    peers.insert(peer.clone(), (socket.clone(), peer_cancel, task));
-                    socket
+                    let socket = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        socket = bind_udp_peer(family) => socket.map_err(|error| {
+                            anyhow::Error::new(system_error::bind_error(family, &error))
+                        })?,
+                    };
+                    peers.insert(
+                        peer.clone(),
+                        UdpPeer {
+                            socket,
+                            last_used: sequence,
+                        },
+                    );
                 }
-            };
-            if let Err(error) = socket.send_to(&body, destination).await {
-                let domain = system_error::write_error(&destination.to_string(), &error);
-                tracing::debug!(
-                    kind = %domain.kind.as_str(),
-                    details = ?domain.details,
-                    message = %domain.message,
-                    "UDP forward send failed"
-                );
-                continue;
+                let state = peers.get_mut(&peer).expect("new or existing UDP peer");
+                state.last_used = sequence;
+                let sent = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    sent = state.socket.send_to(&body, destination) => sent,
+                };
+                if let Err(error) = sent {
+                    let domain = system_error::write_error(&destination.to_string(), &error);
+                    tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
+                        message = %domain.message, "UDP forward send failed");
+                    peers.remove(&peer);
+                }
+            }
+            UdpConnectEvent::Reply(peer, received) => {
+                let length = match received {
+                    Ok(length) => length,
+                    Err(error) => {
+                        let domain = system_error::read_error(&peer, &error);
+                        tracing::debug!(kind = %domain.kind.as_str(), details = ?domain.details,
+                            message = %domain.message, "UDP forward peer read failed");
+                        peers.remove(&peer);
+                        continue;
+                    }
+                };
+                if let Some(state) = peers.get_mut(&peer) {
+                    state.last_used = sequence;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    result = write_datagram(&mut stream, &peer, &buffer[..length]) => result?,
+                }
             }
         }
-    }
-    writer_task.abort();
-    for (_, peer_cancel, task) in peers.into_values() {
-        peer_cancel.cancel();
-        task.abort();
     }
     Ok(())
 }
@@ -1138,12 +1254,16 @@ mod lifecycle_tests {
             max_forward_streams_per_broker: limit,
             ..OwnershipLimits::default()
         });
-        let registry = ForwardRegistry::new(ownership.clone(), Duration::from_secs(10));
         let (socket, _peer) = tokio::io::duplex(1024);
         let (handle, _inbound, _state) =
             remote_exec_mux::start_server(Box::new(socket), Default::default());
+        manager_with_handle(ownership, Arc::new(handle))
+    }
+
+    fn manager_with_handle(ownership: Ownership, handle: Arc<MuxHandle>) -> Arc<ForwardManager> {
+        let registry = ForwardRegistry::new(Duration::from_secs(10));
         Arc::new(ForwardManager::new(
-            Arc::new(handle),
+            handle,
             CancellationToken::new(),
             "connection-test".to_string(),
             "broker-test".to_string(),
@@ -1323,16 +1443,17 @@ mod lifecycle_tests {
         let entry = record(&manager, "accepted", ForwardRole::Connect).await;
         let (stopping_tx, stopping_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        {
-            let mut state = entry.state();
-            let ForwardState::Open(open) = &mut *state else {
+        let resources = {
+            let state = entry.state();
+            let ForwardState::Open(open) = &*state else {
                 panic!("accepted record must be open");
             };
-            open.task = Some(tokio::spawn(async move {
-                let _ = stopping_tx.send(());
-                let _ = release_rx.await;
-            }));
-        }
+            open.resources.clone()
+        };
+        resources.workers.lock().await.listener_task = Some(tokio::spawn(async move {
+            let _ = stopping_tx.send(());
+            let _ = release_rx.await;
+        }));
         let removing = tokio::spawn({
             let manager = manager.clone();
             async move { manager.remove("accepted").await }
@@ -1400,5 +1521,152 @@ mod lifecycle_tests {
             assert!(!open.cancel.is_cancelled());
         }
         replacement.remove("retained").await;
+    }
+
+    #[tokio::test]
+    async fn udp_remove_cancels_blocked_stream_admission_and_releases_the_socket() {
+        let (socket, _peer) = tokio::io::duplex(64 * 1024);
+        let (handle, _inbound, _) =
+            remote_exec_mux::start_server(Box::new(socket), Default::default());
+        let handle = Arc::new(handle);
+        let mut backlog = Vec::new();
+        for _ in 0..256 {
+            backlog.push(handle.open_stream().await.unwrap());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), handle.open_stream())
+                .await
+                .is_err()
+        );
+        let ownership = Ownership::new(OwnershipLimits {
+            max_forward_streams_per_broker: 1,
+            ..Default::default()
+        });
+        let manager = manager_with_handle(ownership.clone(), handle.clone());
+        let bound = manager
+            .register(ForwardRegister {
+                protocol: ForwardProtocol::Udp,
+                ..registration("blocked", ForwardRole::Listen)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), manager.remove("blocked"))
+            .await
+            .unwrap();
+        UdpSocket::bind(&bound).await.unwrap();
+        ownership.reserve_forward("broker-test").unwrap();
+        ownership.release_forward("broker-test");
+        handle.close();
+    }
+
+    #[tokio::test]
+    async fn detached_remove_keeps_retiring_children_and_quota_until_they_finish() {
+        let manager = manager(1);
+        let bound = manager
+            .register(registration("retiring", ForwardRole::Listen))
+            .await
+            .unwrap()
+            .unwrap();
+        let entry = record(&manager, "retiring", ForwardRole::Listen).await;
+        let resources = match &*entry.state() {
+            ForwardState::Open(open) => open.resources.clone(),
+            _ => panic!("accepted role"),
+        };
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        resources.workers.lock().await.children.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        });
+        started_rx.await.unwrap();
+        let detaching = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.release_all().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(&*entry.state(), ForwardState::Open(open) if open.detached_at.is_some())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let removing = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.remove("retiring").await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!entry.closed.is_cancelled());
+        assert!(manager.ownership.reserve_forward("broker-test").is_err());
+        assert!(TcpListener::bind(&bound).await.is_err());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), detaching)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), removing)
+            .await
+            .unwrap()
+            .unwrap();
+        TcpListener::bind(&bound).await.unwrap();
+        manager.ownership.reserve_forward("broker-test").unwrap();
+        manager.ownership.release_forward("broker-test");
+    }
+
+    #[tokio::test]
+    async fn udp_peer_bind_failure_closes_the_lane_and_every_existing_peer() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _client_inbound, _) =
+            remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = destination.local_addr().unwrap().to_string();
+        let mut lane = client.open_stream().await.unwrap();
+        write_datagram(&mut lane, "first", b"one").await.unwrap();
+        let stream = inbound.recv().await.unwrap();
+        let relay = tokio::spawn(UDP_BIND_FAILURE_AFTER.scope(
+            std::cell::Cell::new(1),
+            async move {
+                relay_udp_connect(
+                    stream,
+                    &endpoint,
+                    2,
+                    CancellationToken::new(),
+                    Duration::from_secs(1),
+                )
+                .await
+            },
+        ));
+        let mut bytes = [0u8; 32];
+        let (length, peer) =
+            tokio::time::timeout(Duration::from_secs(1), destination.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&bytes[..length], b"one");
+        write_datagram(&mut lane, "second", b"two").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), relay)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), read_frame(&mut lane))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        UdpSocket::bind(peer)
+            .await
+            .expect("failed lane must drop its existing peer socket");
+        client.close();
+        server.close();
     }
 }

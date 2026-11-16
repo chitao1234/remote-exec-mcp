@@ -39,7 +39,7 @@ impl MuxRegistry {
         let ownership = Ownership::new(limits);
         Self {
             connections: Mutex::new(HashMap::new()),
-            forwards: ForwardRegistry::new(ownership.clone(), Duration::from_secs(10)),
+            forwards: ForwardRegistry::new(Duration::from_secs(10)),
             ownership,
             allowed_brokers,
             expected_broker_id,

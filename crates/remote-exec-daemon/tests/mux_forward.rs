@@ -1,7 +1,8 @@
 use remote_exec_mux::{read_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
-    ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRegisterAck, ForwardRole,
+    DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,
+    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -42,6 +43,50 @@ async fn register(
     let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
     assert_eq!(ack.forward_id, "fwd-test");
     assert!(ack.error.is_none(), "{:?}", ack.error);
+}
+
+async fn remove(mux: &mut support::mux_client::TestMux) {
+    mux.send_control(
+        MessageKind::ForwardRemove,
+        &ForwardRemove {
+            forward_id: "fwd-test".into(),
+        },
+    )
+    .await;
+    let ack: ForwardRemoveAck = mux.read_control(MessageKind::ForwardRemoveAck).await;
+    assert_eq!(ack.forward_id, "fwd-test");
+}
+
+async fn dial(mux: &support::mux_client::TestMux) -> remote_exec_mux::MuxStream {
+    let mut stream = mux.client.open_stream().await.unwrap();
+    write_json(
+        &mut stream,
+        MessageKind::ForwardDial,
+        &ForwardDial {
+            forward_id: "fwd-test".into(),
+            stream_seq: 1,
+            peer: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    stream
+}
+
+async fn send_datagram(stream: &mut remote_exec_mux::MuxStream, peer: &str, bytes: &[u8]) {
+    write_json(
+        stream,
+        MessageKind::DatagramHeader,
+        &DatagramHeader {
+            peer: peer.into(),
+            length: bytes.len() as u32,
+        },
+    )
+    .await
+    .unwrap();
+    remote_exec_mux::write_frame(stream, MessageKind::RawData, bytes)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -313,7 +358,7 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
 }
 
 #[tokio::test]
-async fn udp_forward_rejects_peers_at_the_daemon_limit() {
+async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
     let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let connect_fixture = spawn::spawn_daemon_with_extra_config(
         "builder-b",
@@ -396,15 +441,14 @@ async fn udp_forward_rejects_peers_at_the_daemon_limit() {
         .send_to(b"peer-two", listen_endpoint.as_str())
         .await
         .unwrap();
-    let rejected = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+    let (length, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
         second.recv_from(&mut buffer),
     )
-    .await;
-    assert!(
-        rejected.is_err(),
-        "second UDP peer should be rejected at the daemon limit"
-    );
+    .await
+    .expect("new peer should replace the least recently used mapping")
+    .unwrap();
+    assert_eq!(&buffer[..length], b"peer-two");
 
     first
         .send_to(b"peer-one-again", listen_endpoint.as_str())
@@ -415,7 +459,7 @@ async fn udp_forward_rejects_peers_at_the_daemon_limit() {
         first.recv_from(&mut buffer),
     )
     .await
-    .expect("existing UDP peer should stay usable")
+    .expect("evicted UDP peer should be able to establish a new mapping")
     .unwrap();
     assert_eq!(&buffer[..length], b"peer-one-again");
 
@@ -801,4 +845,172 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
             .unwrap();
     assert_eq!(length, 0);
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}
+
+#[tokio::test]
+async fn remove_ack_closes_an_active_tcp_connector_lane() {
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-remove-tcp").await;
+    register(
+        &mut mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Tcp,
+        "127.0.0.1:0".into(),
+        destination.local_addr().unwrap().to_string(),
+    )
+    .await;
+    let mut stream = dial(&mux).await;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), destination.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    stream.write_all(b"active").await.unwrap();
+    let mut bytes = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"active");
+    remove(&mut mux).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), socket.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    match tokio::time::timeout(Duration::from_secs(1), stream.read(&mut bytes))
+        .await
+        .unwrap()
+    {
+        Ok(0) | Err(_) => {}
+        Ok(length) => panic!("removed TCP lane still delivered {length} bytes"),
+    }
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}
+
+#[tokio::test]
+async fn remove_ack_drops_udp_connector_peer_sockets_and_resets_the_lane() {
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-remove-udp").await;
+    register(
+        &mut mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Udp,
+        "127.0.0.1:0".into(),
+        destination.local_addr().unwrap().to_string(),
+    )
+    .await;
+    let mut stream = dial(&mux).await;
+    send_datagram(&mut stream, "peer", b"active").await;
+    let mut bytes = [0u8; 32];
+    let (length, peer) =
+        tokio::time::timeout(Duration::from_secs(5), destination.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&bytes[..length], b"active");
+    remove(&mut mux).await;
+    UdpSocket::bind(peer)
+        .await
+        .expect("Remove ACK must follow actual peer socket release");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+}
+
+#[tokio::test]
+async fn udp_lru_releases_evicted_return_sockets_and_keeps_admitting_new_peers() {
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "[port_forward_limits]\nmax_udp_binds = 1\n",
+    )
+    .await;
+    let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-lru").await;
+    register(
+        &mut mux,
+        ForwardRole::Connect,
+        ForwardProtocol::Udp,
+        "127.0.0.1:0".into(),
+        destination.local_addr().unwrap().to_string(),
+    )
+    .await;
+    let mut stream = dial(&mux).await;
+    let mut previous = None;
+    let mut bytes = [0u8; 32];
+    for sequence in 0..4 {
+        let peer = format!("peer-{sequence}");
+        send_datagram(&mut stream, &peer, b"request").await;
+        let (length, socket) =
+            tokio::time::timeout(Duration::from_secs(5), destination.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&bytes[..length], b"request");
+        if let Some(previous) = previous {
+            if previous != socket {
+                UdpSocket::bind(previous)
+                    .await
+                    .expect("eviction must drop the old return-path socket");
+            }
+            // The OS may immediately reuse the evicted port for the new peer.
+        }
+        destination.send_to(b"reply", socket).await.unwrap();
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, MessageKind::DatagramHeader);
+        assert_eq!(
+            serde_json::from_slice::<DatagramHeader>(&body)
+                .unwrap()
+                .peer,
+            peer
+        );
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, MessageKind::RawData);
+        assert_eq!(body, b"reply");
+        previous = Some(socket);
+    }
+    remove(&mut mux).await;
+    UdpSocket::bind(previous.unwrap())
+        .await
+        .expect("removal must release the last peer");
+}
+
+#[tokio::test]
+async fn remove_ack_releases_a_bound_listener_for_immediate_rebind() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mut mux = support::mux_client::connect(fixture.addr, "broker-remove-listener").await;
+    mux.send_control(
+        MessageKind::ForwardRegister,
+        &ForwardRegister {
+            forward_id: "fwd-test".into(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: "127.0.0.1:0".into(),
+            connect_endpoint: "127.0.0.1:12345".into(),
+        },
+    )
+    .await;
+    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert!(ack.error.is_none());
+    let bound = ack.listen_endpoint.unwrap();
+    remove(&mut mux).await;
+    TcpListener::bind(bound)
+        .await
+        .expect("Remove ACK must follow listener socket release");
 }

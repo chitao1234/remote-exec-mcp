@@ -335,20 +335,22 @@ connect_timeout_ms = 7000
 }
 
 #[tokio::test]
-async fn load_rejects_zero_port_forward_connect_timeout() {
+async fn load_rejects_zero_port_forward_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let err = load_http_config_error(
-        &dir,
-        r#"
-[port_forward_limits]
-connect_timeout_ms = 0
-"#,
-    )
-    .await;
-    assert!(
-        err.contains("port_forward_limits.connect_timeout_ms must be greater than zero"),
-        "unexpected error: {err}"
-    );
+    for setting in [
+        "connect_timeout_ms",
+        "max_udp_binds",
+        "max_active_tcp_streams",
+    ] {
+        let err =
+            load_http_config_error(&dir, &format!("[port_forward_limits]\n{setting} = 0\n")).await;
+        assert!(
+            err.contains(&format!(
+                "port_forward_limits.{setting} must be greater than zero"
+            )),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[tokio::test]

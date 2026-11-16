@@ -499,7 +499,7 @@ mod management_tests {
             "connection".into(),
             "broker".into(),
             ownership.clone(),
-            forward::ForwardRegistry::new(ownership.clone(), Duration::from_secs(10)),
+            forward::ForwardRegistry::new(Duration::from_secs(10)),
             forward::ForwardRuntimeLimits {
                 connect_timeout: Duration::from_secs(1),
                 max_active_tcp_streams: 1,
