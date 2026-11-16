@@ -21,12 +21,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::tagged_stream::TaggedStream;
 use crate::{
-    Config, DEFAULT_CREDIT,
     error::ConnectionError,
-    frame::header::{self, CONNECTION_ID, Data, GoAway, Header, Ping, StreamId, Tag, WindowUpdate},
+    frame::header::{self, Data, GoAway, Header, Ping, StreamId, Tag, WindowUpdate, CONNECTION_ID},
     frame::{self, Frame},
+    Config, DEFAULT_CREDIT,
 };
-use crate::{MAX_ACK_BACKLOG, Result};
+use crate::{Result, MAX_ACK_BACKLOG};
 use cleanup::Cleanup;
 use closing::Closing;
 use futures::stream::SelectAll;

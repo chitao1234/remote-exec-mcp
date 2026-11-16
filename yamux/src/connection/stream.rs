@@ -8,25 +8,24 @@
 // at https://www.apache.org/licenses/LICENSE-2.0 and a copy of the MIT license
 // at https://opensource.org/licenses/MIT.
 
-use crate::ConnectionError;
 use crate::connection::rtt::Rtt;
 use crate::frame::header::ACK;
+use crate::ConnectionError;
 use crate::{
-    Config, DEFAULT_CREDIT,
     chunks::Chunks,
-    connection::{self, StreamCommand, rtt},
+    connection::{self, rtt, StreamCommand},
     frame::{
-        Frame,
         header::{Data, Header, StreamId, WindowUpdate},
+        Frame,
     },
+    Config, DEFAULT_CREDIT,
 };
 use flow_control::FlowController;
 use futures::{
-    SinkExt,
     channel::mpsc,
     future::Either,
     io::{AsyncRead, AsyncWrite},
-    ready,
+    ready, SinkExt,
 };
 use parking_lot::{Mutex, MutexGuard};
 use std::{
@@ -292,11 +291,10 @@ impl Stream {
             return Poll::Ready(Ok(()));
         }
 
-        ready!(
-            self.window_update_sender
-                .poll_ready(cx)
-                .map_err(|_| self.write_zero_err())?
-        );
+        ready!(self
+            .window_update_sender
+            .poll_ready(cx)
+            .map_err(|_| self.write_zero_err())?);
 
         let Some(credit) = self.shared.lock().next_window_update() else {
             return Poll::Ready(Ok(()));
@@ -433,11 +431,10 @@ impl AsyncWrite for Stream {
         cx: &mut Context,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(
-            self.sender
-                .poll_ready(cx)
-                .map_err(|_| self.write_zero_err())?
-        );
+        ready!(self
+            .sender
+            .poll_ready(cx)
+            .map_err(|_| self.write_zero_err())?);
         let body = {
             let mut shared = self.shared();
             if !shared.state().can_write() {
@@ -487,11 +484,10 @@ impl AsyncWrite for Stream {
         if !self.shared().state().can_write() {
             return Poll::Ready(Ok(()));
         }
-        ready!(
-            self.sender
-                .poll_ready(cx)
-                .map_err(|_| self.write_zero_err())?
-        );
+        ready!(self
+            .sender
+            .poll_ready(cx)
+            .map_err(|_| self.write_zero_err())?);
         let ack = if self.flag == Flag::Ack {
             self.flag = Flag::None;
             true
@@ -619,7 +615,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::task::{ArcWake, waker};
+    use futures::task::{waker, ArcWake};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A [`Waker`] that only records whether it has been woken.
@@ -666,26 +662,20 @@ mod tests {
         let mut read_cx = Context::from_waker(&read_waker_ref);
 
         // The write half queues a frame, filling up the channel.
-        assert!(
-            Pin::new(&mut stream)
-                .poll_write(&mut write_cx, b"hello")
-                .is_ready()
-        );
+        assert!(Pin::new(&mut stream)
+            .poll_write(&mut write_cx, b"hello")
+            .is_ready());
 
         // It wants to send more, hence it waits for capacity and registers `write_waker`.
-        assert!(
-            Pin::new(&mut stream)
-                .poll_write(&mut write_cx, b"world")
-                .is_pending()
-        );
+        assert!(Pin::new(&mut stream)
+            .poll_write(&mut write_cx, b"world")
+            .is_pending());
 
         // In the meantime the read half is polled from another task. It sends window updates
         // over the very same channel and thus must not clobber `write_waker`.
-        assert!(
-            Pin::new(&mut stream)
-                .poll_read(&mut read_cx, &mut [0u8; 16])
-                .is_pending()
-        );
+        assert!(Pin::new(&mut stream)
+            .poll_read(&mut read_cx, &mut [0u8; 16])
+            .is_pending());
 
         // The connection consumes one command, making room for the write half again.
         receiver.try_recv().unwrap();

@@ -176,6 +176,9 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - `configs/*.example.toml`: canonical Rust broker/daemon config examples.
 - `tests/support/`: shared test support outside a single crate.
 - `portable-pty/` and `winptyrs/`: vendored/local PTY support crates.
+- `yamux/`: maintained yamux fork for native probes, stream cancellation, and
+  connection scheduling. Its README records the upstream baseline and local
+  changes; transport integration tests live in `crates/remote-exec-mux/tests/`.
 
 ## Architecture Rules
 

@@ -9,8 +9,8 @@
 // at https://opensource.org/licenses/MIT.
 
 use super::{
-    Frame,
     header::{self, HeaderDecodeError},
+    Frame,
 };
 use crate::connection::Id;
 use futures::{prelude::*, ready};

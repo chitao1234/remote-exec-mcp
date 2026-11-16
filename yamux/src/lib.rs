@@ -34,8 +34,8 @@ mod tagged_stream;
 pub use crate::connection::{AbortHandle, Connection, Mode, Packet, Stream};
 pub use crate::error::ConnectionError;
 pub use crate::frame::{
-    FrameDecodeError,
     header::{HeaderDecodeError, StreamId},
+    FrameDecodeError,
 };
 
 const KIB: usize = 1024;
