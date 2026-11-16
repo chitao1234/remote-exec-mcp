@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -214,6 +215,71 @@ bool check_frame_vectors(const std::string& path) {
     return ok;
 }
 
+bool check_integer_boundaries() {
+    remote_exec::wire::TranscriptRead read;
+    remote_exec::wire::ExecPtySize size;
+    EntryStart entry;
+    remote_exec::wire::ProcessExit exit;
+    std::string error;
+    for (const auto maximum :
+         {std::uint64_t(9223372036854775808ULL), std::numeric_limits<std::uint64_t>::max()}) {
+        const Json request =
+            Json::parse("{\"from_offset\":0,\"max_bytes\":" + std::to_string(maximum) + "}");
+        if (!remote_exec::wire::decode(request, &read, &error) || read.max_bytes != maximum) {
+            std::fprintf(stderr, "valid u64 boundary rejected: %s\n", error.c_str());
+            return false;
+        }
+    }
+    // Both programmatic signed integers and parsed unsigned integers must pass
+    // the same range checks, without truncation before validation.
+    for (const Json& value : {Json(std::int64_t(65535)), Json(std::uint64_t(65535))}) {
+        if (!remote_exec::wire::decode(Json{{"rows", value}, {"cols", 1}}, &size, &error)
+            || size.rows != 65535U)
+            return false;
+    }
+    for (const Json& value : {Json(std::int64_t(65536)), Json(std::uint64_t(65536)), Json(-1)}) {
+        if (remote_exec::wire::decode(Json{{"rows", value}, {"cols", 1}}, &size, &error)) {
+            std::fprintf(stderr, "invalid u16 boundary accepted\n");
+            return false;
+        }
+    }
+    Json entry_json{
+        {"root_index", std::uint64_t(4294967295ULL)},
+        {"rel_path", "file"},
+        {"kind", "file"},
+        {"size", 0}
+    };
+    if (!remote_exec::wire::decode(entry_json, &entry, &error)
+        || entry.root_index != std::numeric_limits<std::uint32_t>::max())
+        return false;
+    for (const Json& value :
+         {Json(std::int64_t(4294967296LL)), Json(std::uint64_t(4294967296ULL)), Json(-1)}) {
+        entry_json["root_index"] = value;
+        if (remote_exec::wire::decode(entry_json, &entry, &error)) {
+            std::fprintf(stderr, "invalid u32 boundary accepted\n");
+            return false;
+        }
+    }
+    for (const Json& value :
+         {Json(-1), Json(std::int64_t(-2147483648LL)), Json(std::uint64_t(2147483647ULL))}) {
+        if (!remote_exec::wire::decode(Json{{"kind", "code"}, {"value", value}}, &exit, &error))
+            return false;
+    }
+    for (const Json& value :
+         {Json(std::uint64_t(2147483648ULL)),
+          Json(std::numeric_limits<std::uint64_t>::max()),
+          Json(std::int64_t(-2147483649LL))}) {
+        if (remote_exec::wire::decode(Json{{"kind", "code"}, {"value", value}}, &exit, &error)) {
+            std::fprintf(stderr, "invalid i32 boundary accepted\n");
+            return false;
+        }
+    }
+    if (remote_exec::wire::decode(Json{{"from_offset", 0}, {"max_bytes", -1}}, &read, &error)
+        || remote_exec::wire::decode(Json{{"from_offset", 0}, {"max_bytes", 1.5}}, &read, &error))
+        return false;
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -224,6 +290,7 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const std::string wire = dir + "/wire";
     bool ok = true;
+    ok = check_integer_boundaries() && ok;
     ok = check<Error>(wire + "/error.json") && ok;
     ok = check<Hello>(wire + "/hello.json") && ok;
     ok = check<Welcome>(wire + "/welcome.json") && ok;

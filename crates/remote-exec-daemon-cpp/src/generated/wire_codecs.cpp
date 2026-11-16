@@ -46,13 +46,8 @@ bool decode_u16(const Json& value, std::uint16_t* out, const char* field, std::s
     if (!require_integer(value, field, error)) {
         return false;
     }
-    if (value.is_number_integer()) {
-        const auto raw = value.get<std::int64_t>();
-        if (raw < 0) {
-            return fail(std::string(field) + " must not be negative", error);
-        }
-        *out = static_cast<std::uint16_t>(raw);
-        return true;
+    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
+        return fail(std::string(field) + " must not be negative", error);
     }
     const auto raw = value.get<std::uint64_t>();
     if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint16_t>::max())) {
@@ -66,13 +61,8 @@ bool decode_u32(const Json& value, std::uint32_t* out, const char* field, std::s
     if (!require_integer(value, field, error)) {
         return false;
     }
-    if (value.is_number_integer()) {
-        const auto raw = value.get<std::int64_t>();
-        if (raw < 0) {
-            return fail(std::string(field) + " must not be negative", error);
-        }
-        *out = static_cast<std::uint32_t>(raw);
-        return true;
+    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
+        return fail(std::string(field) + " must not be negative", error);
     }
     const auto raw = value.get<std::uint64_t>();
     if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
@@ -86,13 +76,8 @@ bool decode_u64(const Json& value, std::uint64_t* out, const char* field, std::s
     if (!require_integer(value, field, error)) {
         return false;
     }
-    if (value.is_number_integer()) {
-        const auto raw = value.get<std::int64_t>();
-        if (raw < 0) {
-            return fail(std::string(field) + " must not be negative", error);
-        }
-        *out = static_cast<std::uint64_t>(raw);
-        return true;
+    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
+        return fail(std::string(field) + " must not be negative", error);
     }
     const auto raw = value.get<std::uint64_t>();
     *out = static_cast<std::uint64_t>(raw);
@@ -102,6 +87,11 @@ bool decode_u64(const Json& value, std::uint64_t* out, const char* field, std::s
 bool decode_i32(const Json& value, std::int32_t* out, const char* field, std::string* error) {
     if (!require_integer(value, field, error)) {
         return false;
+    }
+    if (value.is_number_unsigned()
+        && value.get<std::uint64_t>()
+               > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+        return fail(std::string(field) + " is out of range", error);
     }
     const auto raw = value.get<std::int64_t>();
     if (raw < static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min())

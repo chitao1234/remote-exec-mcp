@@ -730,12 +730,9 @@ fn render_codecs_cpp(items: &[OrderedItem<'_>]) -> String {
                 "    if (!require_integer(value, field, error)) {\n        return false;\n    }\n",
             );
             if ty.starts_with("std::uint") {
-                out.push_str("    if (value.is_number_integer()) {\n");
-                out.push_str("        const auto raw = value.get<std::int64_t>();\n");
-                out.push_str("        if (raw < 0) {\n            return fail(std::string(field) + \" must not be negative\", error);\n        }\n");
-                out.push_str("        *out = static_cast<");
-                out.push_str(ty);
-                out.push_str(">(raw);\n        return true;\n    }\n");
+                // nlohmann::json considers unsigned values integers too. Never
+                // narrow them through int64_t before checking their range.
+                out.push_str("    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {\n        return fail(std::string(field) + \" must not be negative\", error);\n    }\n");
                 out.push_str("    const auto raw = value.get<std::uint64_t>();\n");
                 if ty != "std::uint64_t" {
                     out.push_str(&format!(
@@ -746,6 +743,9 @@ fn render_codecs_cpp(items: &[OrderedItem<'_>]) -> String {
                 out.push_str(ty);
                 out.push_str(">(raw);\n    return true;\n}\n\n");
             } else {
+                out.push_str(&format!(
+                    "    if (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<{ty}>::max())) {{\n        return fail(std::string(field) + \" is out of range\", error);\n    }}\n"
+                ));
                 out.push_str("    const auto raw = value.get<std::int64_t>();\n");
                 out.push_str(&format!(
                     "    if (raw < static_cast<std::int64_t>(std::numeric_limits<{ty}>::min()) || raw > static_cast<std::int64_t>(std::numeric_limits<{ty}>::max())) {{\n        return fail(std::string(field) + \" is out of range\", error);\n    }}\n"
