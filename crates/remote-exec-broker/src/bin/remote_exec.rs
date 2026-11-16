@@ -448,7 +448,9 @@ struct ForwardPortsArgs {
 enum ForwardPortsActionArgs {
     #[command(about = "Open one or more broker-mediated TCP/UDP port forwards.")]
     Open(ForwardPortsOpenArgs),
-    #[command(about = "List open port forwards, optionally filtered by side or id.")]
+    #[command(
+        about = "List managed port forwards and retained outcomes, optionally filtered by side or id."
+    )]
     List(ForwardPortsListArgs),
     #[command(about = "Close one or more existing port forwards by id.")]
     Close(ForwardPortsCloseArgs),

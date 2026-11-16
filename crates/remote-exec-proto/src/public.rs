@@ -11,9 +11,8 @@ pub use exec::{
 };
 pub use file::{EditInput, ReadInput, WriteInput};
 pub use forward_ports::{
-    ForwardPortEntry, ForwardPortLimitSummary, ForwardPortPhase, ForwardPortProtocol,
-    ForwardPortSideHealth, ForwardPortSideRole, ForwardPortSideState, ForwardPortSpec,
-    ForwardPortStatus, ForwardPortsAction, ForwardPortsInput, ForwardPortsResult, Timestamp,
+    ForwardPortEntry, ForwardPortPhase, ForwardPortProtocol, ForwardPortSpec, ForwardPortsAction,
+    ForwardPortsInput, ForwardPortsResult,
 };
 pub use transfer::{
     TransferDestinationMode, TransferEndpoint, TransferFilesInput, TransferFilesResult,
@@ -54,7 +53,12 @@ mod tests {
     }
 
     #[test]
-    fn forward_port_entry_serializes_additive_v4_state() {
+    fn forward_snapshot_exposes_one_phase_and_a_structured_error() {
+        let error = crate::error::Error::new(
+            crate::rpc::RpcErrorCode::DaemonUnavailable,
+            "connector is reconnecting",
+        )
+        .with_details(serde_json::json!({"side": "builder-a"}));
         let entry = ForwardPortEntry {
             forward_id: ForwardId::new("fwd_test"),
             listen_side: "local".to_string(),
@@ -62,39 +66,31 @@ mod tests {
             connect_side: "builder-a".to_string(),
             connect_endpoint: "127.0.0.1:10001".to_string(),
             protocol: ForwardPortProtocol::Tcp,
-            status: ForwardPortStatus::Open,
-            last_error: None,
             phase: ForwardPortPhase::Reconnecting,
-            listen_state: ForwardPortSideState {
-                side: "local".to_string(),
-                role: ForwardPortSideRole::Listen,
-                health: ForwardPortSideHealth::Ready,
-                last_error: None,
-            },
-            connect_state: ForwardPortSideState {
-                side: "builder-a".to_string(),
-                role: ForwardPortSideRole::Connect,
-                health: ForwardPortSideHealth::Reconnecting,
-                last_error: Some("transport loss".to_string()),
-            },
+            error: Some(error),
             active_tcp_streams: 1,
-            reconnect_attempts: 4,
-            last_reconnect_at: Some(Timestamp::from_unix_secs(1715126400)),
-            limits: ForwardPortLimitSummary {
-                max_active_tcp_streams: 256,
-                max_reconnecting_forwards: 16,
-            },
         };
-
-        let value = serde_json::to_value(entry).unwrap();
+        let value = serde_json::to_value(&entry).unwrap();
         assert_eq!(value["phase"], "reconnecting");
-        assert_eq!(value["connect_state"]["health"], "reconnecting");
-        assert!(value.get("dropped_tcp_streams").is_none());
-        assert!(value.get("dropped_udp_datagrams").is_none());
-        assert!(value["listen_state"].get("generation").is_none());
-        assert!(value["connect_state"].get("generation").is_none());
-        assert_eq!(value["limits"]["max_active_tcp_streams"], 256);
-        assert_eq!(value["limits"]["max_reconnecting_forwards"], 16);
+        assert_eq!(value["error"]["code"], "unavailable");
+        assert_eq!(value["error"]["details"]["side"], "builder-a");
+        for obsolete in [
+            "status",
+            "listen_state",
+            "connect_state",
+            "last_error",
+            "limits",
+            "reconnect_attempts",
+            "last_reconnect_at",
+        ] {
+            assert!(value.get(obsolete).is_none(), "obsolete field {obsolete}");
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(ForwardPortEntry)).unwrap();
+        assert!(schema["properties"]["error"].is_object());
+        assert_eq!(
+            schema["properties"]["phase"]["$ref"],
+            "#/$defs/ForwardPortPhase"
+        );
     }
 
     #[test]

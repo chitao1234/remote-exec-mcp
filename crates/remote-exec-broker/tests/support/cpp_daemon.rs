@@ -607,7 +607,7 @@ pub async fn wait_for_forward_ready(
             .await
             .unwrap();
         let entry = response.structured_content["forwards"][0].clone();
-        if entry["status"] == "open" && entry["phase"] == "ready" {
+        if entry["phase"] == "ready" {
             return entry;
         }
         if started.elapsed() >= timeout {

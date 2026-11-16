@@ -1,19 +1,19 @@
 use anyhow::Context;
-use remote_exec_proto::public::{ForwardPortLimitSummary, ForwardPortSpec};
+use remote_exec_proto::public::ForwardPortSpec;
 use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
 
+use super::super::BrokerPortForwardLimits;
 use super::super::side::SideHandle;
 use super::super::store::{OpenForwardReservation, PortForwardStore};
-use super::OpenedForward;
 
 pub async fn open_forward(
     store: PortForwardStore,
     reservation: OpenForwardReservation,
-    limits: ForwardPortLimitSummary,
+    limits: BrokerPortForwardLimits,
     listen_side: SideHandle,
     connect_side: SideHandle,
     spec: &ForwardPortSpec,
-) -> anyhow::Result<OpenedForward> {
+) -> anyhow::Result<()> {
     let listen_link = listen_side
         .daemon_link()
         .with_context(|| format!("`{}` has no mux link for forwarding", listen_side.name()))?;
@@ -35,7 +35,5 @@ pub async fn open_forward(
             .into());
         }
     }
-    super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec, store)
-        .await?
-        .context("mux forward setup returned no forward")
+    super::mux::open_mux_forward(reservation, limits, listen_side, connect_side, spec, store).await
 }

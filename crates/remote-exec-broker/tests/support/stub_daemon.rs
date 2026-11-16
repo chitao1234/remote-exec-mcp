@@ -323,7 +323,7 @@ async fn serve_mux_connection(
     stream: tokio::net::TcpStream,
     state: StubDaemonState,
 ) -> anyhow::Result<()> {
-    let (_handle, mut inbound, mut connection_state) =
+    let (handle, mut inbound, mut connection_state) =
         remote_exec_mux::start_server(Box::new(stream), yamux::Config::default());
     let Some(mut control) = inbound.recv().await else {
         return Ok(());
@@ -344,8 +344,9 @@ async fn serve_mux_connection(
             stream = inbound.recv() => {
                 let Some(mut stream) = stream else { break };
                 let state = state.clone();
+                let handle = handle.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_stub_stream(&mut stream, state).await {
+                    if let Err(error) = handle_stub_stream(&mut stream, state, &handle).await {
                         tracing::debug!(%error, "stub mux stream ended");
                     }
                 });
@@ -406,13 +407,14 @@ fn hex_nibble(value: u8) -> u8 {
 async fn handle_stub_stream(
     stream: &mut remote_exec_mux::MuxStream,
     state: StubDaemonState,
+    handle: &remote_exec_mux::MuxHandle,
 ) -> anyhow::Result<()> {
     let (kind, body) = remote_exec_mux::read_frame(stream).await?;
     if matches!(
         kind,
         MessageKind::ForwardRegister | MessageKind::ForwardRemove | MessageKind::ForwardDial
     ) {
-        return state.forward.handle(stream, kind, &body).await;
+        return state.forward.handle(stream, handle, kind, &body).await;
     }
     if kind == MessageKind::ExecAttach {
         return stub_daemon_exec::attach(stream, state, &body).await;

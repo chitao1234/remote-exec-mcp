@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::generated::contract::ErrorKind;
 use crate::rpc::RpcErrorCode;
 
 /// Stable wire code, or an opaque code that is not in the catalogue.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct DomainCode(Cow<'static, str>);
 
@@ -37,9 +38,10 @@ impl fmt::Display for DomainCode {
 }
 
 /// One error with a stable kind, code, message, and optional edge context.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Error {
     /// Stable error kind.
+    #[schemars(with = "String")]
     pub kind: ErrorKind,
     /// Stable wire code.
     pub code: DomainCode,

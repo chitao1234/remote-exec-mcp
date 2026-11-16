@@ -209,8 +209,13 @@ C++11, and Windows-compatibility C++11 split actually needs them.
     `remote_forward_ports` network access.
 - Use yamux forwarding. The legacy v4 port tunnel is removed; do not
   reintroduce it.
-- Treat `remote_forward_ports` `phase` as the precise live state. Legacy
-  `status = "open"` can coexist with `phase = "reconnecting"`.
+- Keep `remote_forward_ports` state authoritative in its runtime. Public `phase`
+  is a snapshot of that lifecycle and its actual relay resources. Do not restore
+  parallel `status`, per-side health, or unused Draining/Degraded states.
+- Retain finished forward outcomes after resources are released. The first MCP
+  result that publishes a terminal snapshot starts a fixed 60-second retention;
+  subsequent reads do not extend it. Finished records consume no live quota and
+  do not prevent connection rotation.
 - Forwarding reconnect preserves the forward and future listen-side traffic when
   only broker-daemon transport is lost and the daemon stays alive. Active TCP
   streams and UDP per-peer connector state are not preserved.

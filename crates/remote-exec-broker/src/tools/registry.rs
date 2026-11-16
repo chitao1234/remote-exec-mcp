@@ -67,7 +67,7 @@ macro_rules! broker_tools {
             }
             ForwardPorts {
                 name = "forward_ports",
-                description = "Open, list, or close TCP/UDP port forwards between local or configured target machines.",
+                description = "Open, list, or close TCP/UDP port forwards between local or configured target machines. Check phase for readiness and error for recovery or failure details.",
                 input = ForwardPortsInput,
                 handler = crate::tools::port_forward::forward_ports,
                 read_only = false,

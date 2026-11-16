@@ -284,12 +284,18 @@ Close:
 - Bind to a non-loopback address only when the service should be exposed beyond
   the listening machine.
 - Treat the forward as usable only when `phase` is `ready`.
-- Keep each `forward_id`, inspect `last_error` when a forward is not ready, and
+- Keep each `forward_id`, inspect `error` when a forward is not ready, and
   close every forward when finished.
+
+Batch opens can begin forwarding before every item finishes setup. If a later
+item fails or the request is cancelled, the service closes the batch; traffic
+already delivered to a destination is not rolled back.
 
 An accepted close continues if its caller cancels. If close times out, list the
 forward: `phase: "closing"` means cleanup is still pending. Keep its ID until it
-disappears or a later close completes.
+reports `closed` or `failed`. Finished records remain briefly after they are
+first returned, so seeing a terminal entry does not mean its resources remain
+open. Check `error` on failed entries; repeated reads do not extend retention.
 
 ## Use the CLI
 
@@ -351,6 +357,6 @@ Use a port forward:
 - Do not copy CLI shorthand into MCP JSON.
 - Do not send relative paths to `remote_transfer_files`.
 - Do not expect `overwrite: "merge"` to delete unrelated destination entries.
-- Do not treat `status: "open"` alone as forward readiness; check `phase`.
+- Wait for `phase: "ready"` before depending on a forward.
 - Do not leave port forwards open after use.
 - Do not reuse a session or forward ID after it stops resolving.

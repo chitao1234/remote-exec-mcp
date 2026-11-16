@@ -38,7 +38,13 @@ async fn missing_forward_capability_is_unsupported_on_remote_and_relay_local() {
         let listed = fixture
             .call_tool("forward_ports", serde_json::json!({ "action": "list" }))
             .await;
-        assert_eq!(listed.structured_content["forwards"], serde_json::json!([]));
+        assert!(
+            listed.structured_content["forwards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["phase"] == "closed")
+        );
     }
 }
 
@@ -228,7 +234,8 @@ async fn mcp_cancelled_open_reclaims_late_registration_without_restart() {
             listed.structured_content["forwards"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .iter()
+                .all(|entry| entry["phase"] == "closed" || entry["phase"] == "failed")
                 && stub.registration_count().await == 0
         },
         || false,
@@ -314,10 +321,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
                     serde_json::json!({"action":"list", "forward_ids":[id]}),
                 )
                 .await;
-            listed.structured_content["forwards"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+            listed.structured_content["forwards"][0]["phase"] == "closed"
         },
         || false,
     )
@@ -326,7 +330,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
 }
 
 #[tokio::test]
-async fn slow_batch_member_cannot_expire_an_earlier_prepared_forward() {
+async fn slow_batch_member_keeps_earlier_tcp_forward_running_before_publication() {
     use std::time::Duration;
     use support::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -350,18 +354,35 @@ async fn slow_batch_member_cannot_expire_an_earlier_prepared_forward() {
     tokio::time::timeout(Duration::from_secs(2), barrier.entered())
         .await
         .unwrap();
-    // Explicitly hold beyond the removed one-second startup guess. The real
-    // first listener must remain owned while the second item is still pending.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The first owner serves real data while another item is still preparing.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(first_endpoint)
+        .await
+        .unwrap();
+    stream.write_all(b"before publication").await.unwrap();
+    let mut bytes = [0u8; 18];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"before publication");
     assert!(tokio::net::TcpListener::bind(first_endpoint).await.is_err());
     let pending_list = fixture
         .call_tool("forward_ports", serde_json::json!({"action":"list"}))
         .await;
+    let pending_entries = pending_list.structured_content["forwards"]
+        .as_array()
+        .unwrap();
+    assert_eq!(pending_entries.len(), 2);
     assert!(
-        pending_list.structured_content["forwards"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+        pending_entries
+            .iter()
+            .any(|entry| entry["phase"] == "ready")
+    );
+    assert!(
+        pending_entries
+            .iter()
+            .any(|entry| entry["phase"] == "opening")
     );
     barrier.release();
     let result = tokio::time::timeout(Duration::from_secs(2), pending.await_response())
@@ -376,6 +397,24 @@ async fn slow_batch_member_cannot_expire_an_earlier_prepared_forward() {
     let entries = result.structured_content["forwards"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry["phase"] == "ready"));
+    assert_eq!(
+        stub.register_call_count(),
+        2,
+        "initial setup must not re-register prepared roles"
+    );
+    assert!(entries.iter().all(|entry| {
+        [
+            "status",
+            "listen_state",
+            "connect_state",
+            "limits",
+            "last_error",
+            "reconnect_attempts",
+            "last_reconnect_at",
+        ]
+        .iter()
+        .all(|field| entry.get(*field).is_none())
+    }));
     assert!(tokio::net::TcpListener::bind(first_endpoint).await.is_err());
     fixture.call_tool("forward_ports", serde_json::json!({
         "action":"close", "forward_ids":entries.iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
@@ -384,7 +423,7 @@ async fn slow_batch_member_cannot_expire_an_earlier_prepared_forward() {
 }
 
 #[tokio::test]
-async fn udp_stream_and_datagram_survive_waiting_for_a_slow_batch_commit() {
+async fn udp_datagram_is_forwarded_before_a_slow_batch_is_published() {
     use std::time::Duration;
     use support::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -408,12 +447,15 @@ async fn udp_stream_and_datagram_survive_waiting_for_a_slow_batch_commit() {
         .unwrap();
     let caller = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     caller
-        .send_to(b"before-commit", first_endpoint)
+        .send_to(b"before-publication", first_endpoint)
         .await
         .unwrap();
-    // Hold the batch after the first UDP listener has opened its sole mux
-    // stream. Neither that stream nor its queued datagram may be discarded.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut bytes = [0u8; 32];
+    let (received, _) = tokio::time::timeout(Duration::from_secs(2), caller.recv_from(&mut bytes))
+        .await
+        .expect("initial UDP datagram must run before batch publication")
+        .unwrap();
+    assert_eq!(&bytes[..received], b"before-publication");
     barrier.release();
     let response = tokio::time::timeout(Duration::from_secs(2), pending.await_response())
         .await
@@ -424,14 +466,242 @@ async fn udp_stream_and_datagram_survive_waiting_for_a_slow_batch_commit() {
     };
     let response = support::fixture::ToolResult::from_call_tool_result(response);
     assert!(!response.is_error, "{}", response.text_output);
-    let mut bytes = [0u8; 32];
-    let (received, _) = tokio::time::timeout(Duration::from_secs(2), caller.recv_from(&mut bytes))
-        .await
-        .expect("initial UDP stream/datagram was lost before commit")
-        .unwrap();
-    assert_eq!(&bytes[..received], b"before-commit");
     fixture.call_tool("forward_ports", serde_json::json!({
         "action":"close", "forward_ids":response.structured_content["forwards"].as_array().unwrap()
             .iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
     })).await;
+}
+
+#[tokio::test]
+async fn later_batch_bind_failure_closes_an_earlier_running_forward() {
+    use std::time::Duration;
+    use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+    )
+    .await;
+    let stub = fixture.forward_stub();
+    let barrier = stub.pause_register_after(1).await;
+    let endpoint_reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_endpoint = endpoint_reservation.local_addr().unwrap();
+    drop(endpoint_reservation);
+    let busy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let busy_endpoint = busy_listener.local_addr().unwrap();
+    let pending = fixture.cancellable_tool_call("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[
+            {"listen_endpoint":first_endpoint.to_string(),"connect_endpoint":"127.0.0.1:9","protocol":"tcp"},
+            {"listen_endpoint":busy_endpoint.to_string(),"connect_endpoint":"127.0.0.1:9","protocol":"tcp"},
+        ],
+    })).await;
+    tokio::time::timeout(Duration::from_secs(2), barrier.entered())
+        .await
+        .unwrap();
+    let mut stream = tokio::net::TcpStream::connect(first_endpoint)
+        .await
+        .unwrap();
+    stream.write_all(b"live").await.unwrap();
+    let mut bytes = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"live");
+    barrier.release();
+    let response = tokio::time::timeout(Duration::from_secs(3), pending.await_response())
+        .await
+        .unwrap()
+        .unwrap();
+    let rmcp::model::ServerResult::CallToolResult(response) = response else {
+        panic!("expected tool result");
+    };
+    let response = support::fixture::ToolResult::from_call_tool_result(response);
+    assert!(response.is_error, "later bind must fail");
+    let released = poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async {
+            tokio::net::TcpListener::bind(first_endpoint).await.is_ok()
+                && stub.registration_count().await == 0
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(released, ReadinessWaitOutcome::Ready);
+    let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes))
+        .await
+        .unwrap();
+    support::assert_stream_closed(closed, "already-running batch TCP child");
+    let listed = fixture
+        .call_tool("forward_ports", serde_json::json!({"action":"list"}))
+        .await;
+    let entries = listed.structured_content["forwards"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["phase"] == "closed" || entry["phase"] == "failed")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["phase"] == "failed" && entry["error"]["code"] == "port_in_use")
+    );
+}
+
+#[tokio::test]
+async fn udp_missing_data_lane_times_out_while_ping_is_healthy_and_next_open_recovers() {
+    use std::time::Duration;
+    use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
+
+    let fixture = support::spawners::spawn_broker_with_forward_setup_timeout(150).await;
+    let stub = fixture.forward_stub();
+    stub.suppress_udp_lane(true);
+    let barrier = stub.pause_next_register().await;
+    let input = serde_json::json!({
+        "action":"open", "listen_side":DEFAULT_TEST_TARGET, "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[{"listen_endpoint":"127.0.0.1:0", "connect_endpoint":"127.0.0.1:9", "protocol":"udp"}],
+    });
+    let pending = fixture
+        .cancellable_tool_call("forward_ports", input.clone())
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), barrier.entered())
+        .await
+        .unwrap();
+    barrier.release();
+    stub.ping()
+        .await
+        .expect("transport ping must stay healthy despite missing UDP lane");
+    let response = tokio::time::timeout(Duration::from_secs(2), pending.await_response())
+        .await
+        .expect("UDP preparation must have a finite bound")
+        .unwrap();
+    let rmcp::model::ServerResult::CallToolResult(response) = response else {
+        panic!("expected tool result");
+    };
+    let response = support::fixture::ToolResult::from_call_tool_result(response);
+    assert!(response.is_error);
+    assert_eq!(
+        response.structured_content["error"]["code"],
+        "request_timeout"
+    );
+    let listed = fixture
+        .call_tool("forward_ports", serde_json::json!({"action":"list"}))
+        .await;
+    assert_eq!(listed.structured_content["forwards"][0]["phase"], "failed");
+    assert_eq!(stub.registration_count().await, 0);
+    stub.ping()
+        .await
+        .expect("a business lane failure must not kill the transport");
+    stub.suppress_udp_lane(false);
+    let recovered = fixture.call_tool("forward_ports", input).await;
+    assert_eq!(
+        recovered.structured_content["forwards"][0]["phase"],
+        "ready"
+    );
+    let id = recovered.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap();
+    stub.suppress_udp_lane(true);
+    stub.end_udp_lanes().await;
+    let timed_out = poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async {
+            let listed = fixture
+                .call_tool(
+                    "forward_ports",
+                    serde_json::json!({"action":"list", "forward_ids":[id]}),
+                )
+                .await;
+            listed.structured_content["forwards"][0]["phase"] == "reconnecting"
+                && listed.structured_content["forwards"][0]["error"]["code"] == "request_timeout"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        timed_out,
+        ReadinessWaitOutcome::Ready,
+        "a failed recovery lane cannot remain Ready on healthy links"
+    );
+    stub.ping().await.unwrap();
+    stub.suppress_udp_lane(false);
+    let ready = poll_until_ready(
+        150,
+        Duration::from_millis(10),
+        || async {
+            let listed = fixture
+                .call_tool(
+                    "forward_ports",
+                    serde_json::json!({"action":"list", "forward_ids":[id]}),
+                )
+                .await;
+            listed.structured_content["forwards"][0]["phase"] == "ready"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        ready,
+        ReadinessWaitOutcome::Ready,
+        "the same forward must recover without restarting the broker or target"
+    );
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[id]}),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn cancelled_register_releases_setup_without_waiting_for_its_ack() {
+    use std::time::Duration;
+    use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
+
+    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+    )
+    .await;
+    let stub = fixture.forward_stub();
+    let barrier = stub.pause_next_register().await;
+    let pending = fixture.cancellable_tool_call("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[{"listen_endpoint":"127.0.0.1:0", "connect_endpoint":"127.0.0.1:9", "protocol":"tcp"}],
+    })).await;
+    tokio::time::timeout(Duration::from_secs(2), barrier.entered())
+        .await
+        .unwrap();
+    let id = barrier.forward_id().await;
+    pending
+        .cancel(Some(
+            "stop setup without waiting for registration ack".into(),
+        ))
+        .await
+        .unwrap();
+    // Keep the register barrier closed. Its RPC stream must reset, and the
+    // original owner must run removal without depending on a late ACK.
+    tokio::time::timeout(Duration::from_secs(1), stub.wait_removed(&id))
+        .await
+        .expect("cancelled register still blocked cleanup");
+    let finished = poll_until_ready(
+        100,
+        Duration::from_millis(10),
+        || async {
+            let result = fixture
+                .call_tool(
+                    "forward_ports",
+                    serde_json::json!({"action":"list", "forward_ids":[id]}),
+                )
+                .await;
+            result.structured_content["forwards"][0]["phase"] == "closed"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(finished, ReadinessWaitOutcome::Ready);
+    assert_eq!(stub.registration_count().await, 0);
 }

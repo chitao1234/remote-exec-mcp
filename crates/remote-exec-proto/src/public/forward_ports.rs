@@ -110,6 +110,7 @@ pub enum ForwardPortsAction {
     Close,
 }
 
+/// A snapshot of one broker-owned forward runtime.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ForwardPortEntry {
     pub forward_id: ForwardId,
@@ -118,45 +119,12 @@ pub struct ForwardPortEntry {
     pub connect_side: String,
     pub connect_endpoint: String,
     pub protocol: ForwardPortProtocol,
-    pub status: ForwardPortStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
+    /// Current lifecycle, projected from the runtime and its actual resources.
     pub phase: ForwardPortPhase,
-    pub listen_state: ForwardPortSideState,
-    pub connect_state: ForwardPortSideState,
-    pub active_tcp_streams: u64,
-    pub reconnect_attempts: u64,
+    /// Current recovery diagnostic or the retained terminal failure.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_reconnect_at: Option<Timestamp>,
-    pub limits: ForwardPortLimitSummary,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct Timestamp(String);
-
-impl Timestamp {
-    pub fn now() -> Self {
-        Self(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .to_string(),
-        )
-    }
-
-    pub fn from_unix_secs(secs: u64) -> Self {
-        Self(secs.to_string())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardPortStatus {
-    Open,
-    Closed,
-    Failed,
+    pub error: Option<crate::error::Error>,
+    pub active_tcp_streams: u64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -165,81 +133,7 @@ pub enum ForwardPortPhase {
     Opening,
     Ready,
     Reconnecting,
-    Draining,
     Closing,
     Closed,
     Failed,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardPortSideRole {
-    Listen,
-    Connect,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardPortSideHealth {
-    Starting,
-    Ready,
-    Reconnecting,
-    Degraded,
-    Closed,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
-pub struct ForwardPortSideState {
-    pub side: String,
-    pub role: ForwardPortSideRole,
-    pub health: ForwardPortSideHealth,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
-pub struct ForwardPortLimitSummary {
-    pub max_active_tcp_streams: u64,
-    pub max_reconnecting_forwards: usize,
-}
-
-impl ForwardPortEntry {
-    pub fn new_open(
-        forward_id: ForwardId,
-        listen_side: String,
-        listen_endpoint: String,
-        connect_side: String,
-        connect_endpoint: String,
-        protocol: ForwardPortProtocol,
-        limits: ForwardPortLimitSummary,
-    ) -> Self {
-        Self {
-            forward_id,
-            listen_side: listen_side.clone(),
-            listen_endpoint,
-            connect_side: connect_side.clone(),
-            connect_endpoint,
-            protocol,
-            status: ForwardPortStatus::Open,
-            last_error: None,
-            phase: ForwardPortPhase::Ready,
-            listen_state: ForwardPortSideState {
-                side: listen_side,
-                role: ForwardPortSideRole::Listen,
-                health: ForwardPortSideHealth::Ready,
-                last_error: None,
-            },
-            connect_state: ForwardPortSideState {
-                side: connect_side,
-                role: ForwardPortSideRole::Connect,
-                health: ForwardPortSideHealth::Ready,
-                last_error: None,
-            },
-            active_tcp_streams: 0,
-            reconnect_attempts: 0,
-            last_reconnect_at: None,
-            limits,
-        }
-    }
 }

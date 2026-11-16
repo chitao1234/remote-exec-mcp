@@ -599,6 +599,24 @@ async fn spawn_broker_with_local_and_stub_port_forward_version_and_extra_config(
     version: u32,
     extra_top_level: Option<&str>,
 ) -> BrokerFixture {
+    spawn_broker_with_forward_stub_options(version, extra_top_level, None).await
+}
+
+pub async fn spawn_broker_with_forward_setup_timeout(request_ms: u64) -> BrokerFixture {
+    let config = format!("[targets.builder-a.timeouts]\nrequest_ms = {request_ms}\n");
+    spawn_broker_with_forward_stub_options(
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+        None,
+        Some(&config),
+    )
+    .await
+}
+
+async fn spawn_broker_with_forward_stub_options(
+    version: u32,
+    extra_top_level: Option<&str>,
+    extra_target: Option<&str>,
+) -> BrokerFixture {
     remote_exec_daemon::install_crypto_provider().unwrap();
 
     let tempdir = tempfile::tempdir().unwrap();
@@ -620,7 +638,7 @@ async fn spawn_broker_with_local_and_stub_port_forward_version_and_extra_config(
             name: DEFAULT_TEST_TARGET,
             addr,
             transport: BrokerTargetTransport::Http,
-            extra_config: None,
+            extra_config: extra_target,
         }],
         Some(&LocalBrokerConfig {
             default_workdir: &local_workdir,

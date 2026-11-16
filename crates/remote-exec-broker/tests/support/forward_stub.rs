@@ -1,12 +1,14 @@
 //! Deterministic barriers for MCP forward setup and cleanup cancellation tests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use remote_exec_mux::{MuxStream, write_json};
+use remote_exec_mux::{MuxHandle, MuxStream, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
-    ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
+    ForwardAccept, ForwardProtocol, ForwardRegister, ForwardRegisterAck, ForwardRemove,
+    ForwardRemoveAck, ForwardRole,
 };
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -14,10 +16,14 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub struct ForwardStub {
     registrations: Mutex<HashSet<(String, bool)>>,
+    register_calls: AtomicUsize,
     register_barrier: Mutex<Option<(usize, Arc<ForwardBarrier>)>>,
     remove_barrier: Mutex<Option<Arc<ForwardBarrier>>>,
     removed: Mutex<HashSet<String>>,
     changed: Notify,
+    suppress_udp_lane: AtomicBool,
+    udp_lanes: Mutex<HashMap<String, CancellationToken>>,
+    mux: Mutex<Option<MuxHandle>>,
 }
 
 pub struct ForwardBarrier {
@@ -56,6 +62,27 @@ impl ForwardBarrier {
 }
 
 impl ForwardStub {
+    pub fn suppress_udp_lane(&self, suppress: bool) {
+        self.suppress_udp_lane.store(suppress, Ordering::Release);
+    }
+
+    pub async fn end_udp_lanes(&self) {
+        for (_, lane) in self.udp_lanes.lock().await.drain() {
+            lane.cancel();
+        }
+    }
+
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        let handle = self
+            .mux
+            .lock()
+            .await
+            .clone()
+            .expect("stub has handled a forward request");
+        handle.ping(std::time::Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
     pub async fn pause_next_register(&self) -> Arc<ForwardBarrier> {
         self.pause_register_after(0).await
     }
@@ -70,6 +97,10 @@ impl ForwardStub {
         let barrier = ForwardBarrier::new();
         *self.remove_barrier.lock().await = Some(barrier.clone());
         barrier
+    }
+
+    pub fn register_call_count(&self) -> usize {
+        self.register_calls.load(Ordering::Acquire)
     }
 
     pub async fn registration_count(&self) -> usize {
@@ -91,11 +122,14 @@ impl ForwardStub {
     pub async fn handle(
         &self,
         stream: &mut MuxStream,
+        mux: &MuxHandle,
         kind: MessageKind,
         body: &[u8],
     ) -> anyhow::Result<()> {
+        *self.mux.lock().await = Some(mux.clone());
         match kind {
             MessageKind::ForwardRegister => {
+                self.register_calls.fetch_add(1, Ordering::Release);
                 let request: ForwardRegister = serde_json::from_slice(body)?;
                 let barrier = {
                     let mut pending = self.register_barrier.lock().await;
@@ -109,7 +143,11 @@ impl ForwardStub {
                     }
                 };
                 if let Some(barrier) = barrier {
-                    barrier.pause(&request.forward_id).await;
+                    let mut byte = [0u8; 1];
+                    tokio::select! {
+                        _ = barrier.pause(&request.forward_id) => {},
+                        _ = tokio::io::AsyncReadExt::read(stream, &mut byte) => return Ok(()),
+                    }
                 }
                 self.registrations.lock().await.insert((
                     request.forward_id.clone(),
@@ -120,18 +158,57 @@ impl ForwardStub {
                     stream,
                     MessageKind::ForwardRegisterAck,
                     &ForwardRegisterAck {
-                        forward_id: request.forward_id,
+                        forward_id: request.forward_id.clone(),
                         listen_endpoint: None,
                         error: None,
                     },
                 )
                 .await?;
+                if request.role == ForwardRole::Listen
+                    && request.protocol == ForwardProtocol::Udp
+                    && !self.suppress_udp_lane.load(Ordering::Acquire)
+                {
+                    let cancel = CancellationToken::new();
+                    if let Some(old) = self
+                        .udp_lanes
+                        .lock()
+                        .await
+                        .insert(request.forward_id.clone(), cancel.clone())
+                    {
+                        old.cancel();
+                    }
+                    let mux = mux.clone();
+                    tokio::spawn(async move {
+                        let opening = async {
+                            let mut lane = mux.open_stream().await?;
+                            write_json(
+                                &mut lane,
+                                MessageKind::ForwardAccept,
+                                &ForwardAccept {
+                                    forward_id: request.forward_id,
+                                    stream_seq: 0,
+                                    peer: String::new(),
+                                },
+                            )
+                            .await?;
+                            // Keep this healthy lane until remove/reset. No fake
+                            // liveness event substitutes for a ForwardAccept.
+                            let mut byte = [0u8; 1];
+                            let _ = tokio::io::AsyncReadExt::read(&mut lane, &mut byte).await;
+                            anyhow::Ok(())
+                        };
+                        tokio::select! { _ = cancel.cancelled() => {}, _ = opening => {} }
+                    });
+                }
             }
             MessageKind::ForwardRemove => {
                 let request: ForwardRemove = serde_json::from_slice(body)?;
                 let barrier = self.remove_barrier.lock().await.take();
                 if let Some(barrier) = barrier {
                     barrier.pause(&request.forward_id).await;
+                }
+                if let Some(lane) = self.udp_lanes.lock().await.remove(&request.forward_id) {
+                    lane.cancel();
                 }
                 self.registrations
                     .lock()

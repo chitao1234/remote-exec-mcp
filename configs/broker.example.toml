@@ -67,7 +67,6 @@ disable_structured_content = true
 #max_open_forwards_total = 1000000
 #max_forwards_per_side_pair = 1000000
 #max_active_tcp_streams_per_forward = 1000000
-#max_reconnecting_forwards = 1000000
 
 # Exec transcript storage on the broker host, also used when [local] is absent.
 # In local relay mode the selected daemon's exec_output store is used instead.

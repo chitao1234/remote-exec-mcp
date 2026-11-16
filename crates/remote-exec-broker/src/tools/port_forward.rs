@@ -1,9 +1,7 @@
-use futures_util::StreamExt;
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
 use remote_exec_proto::public::{
-    ForwardPortEntry, ForwardPortPhase, ForwardPortStatus, ForwardPortsAction, ForwardPortsInput,
-    ForwardPortsResult,
+    ForwardPortEntry, ForwardPortPhase, ForwardPortsAction, ForwardPortsInput, ForwardPortsResult,
 };
 use remote_exec_proto::rpc::RpcErrorCode;
 
@@ -89,61 +87,47 @@ async fn open_forwards(
 
     let listen_side = state.port_forward_side(&listen_side_name).await?;
     let connect_side = state.port_forward_side(&connect_side_name).await?;
-    let mut reservations = state
+    let forwards = forwards
+        .iter()
+        .map(crate::port_forward::normalize_spec)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let reservations = state
         .port_forwards
         .reserve_open_batch(
-            &listen_side_name,
-            &connect_side_name,
-            forwards.len(),
+            &listen_side,
+            &connect_side,
+            &forwards,
             state.port_forward_limits,
         )
         .await?;
-    let mut opened = Vec::with_capacity(forwards.len());
-
-    for spec in &forwards {
-        let reservation = reservations
-            .pop()
-            .expect("reservation count should match requested forwards");
-        match open_forward(
+    let ids = reservations
+        .iter()
+        .map(|reservation| reservation.forward_id().clone())
+        .collect::<Vec<_>>();
+    let interest =
+        crate::port_forward::OpenBatchInterest::new(state.port_forwards.clone(), ids.clone());
+    for (reservation, spec) in reservations.into_iter().zip(&forwards) {
+        if let Err(error) = open_forward(
             state.port_forwards.clone(),
             reservation,
-            state.port_forward_limits.public_summary(),
+            state.port_forward_limits,
             listen_side.clone(),
             connect_side.clone(),
             spec,
         )
         .await
         {
-            Ok(forward) => opened.push(forward),
-            Err(err) => {
-                drop(reservations);
-                for forward in &opened {
-                    forward.cancel();
-                }
-                futures_util::stream::iter(opened)
-                    .for_each_concurrent(16, |forward| async move {
-                        let _ = forward.close_unregistered().await;
-                    })
-                    .await;
-                return Err(err);
-            }
+            drop(interest);
+            // Cancellation transfers no cleanup work to this request. Owners
+            // keep progressing if this bounded wait itself is cancelled.
+            let _ = state.port_forwards.close(&ids).await;
+            return Err(error);
         }
     }
-
-    let result_entries = opened
-        .iter()
-        .map(|forward| forward.entry().clone())
-        .collect::<Vec<_>>();
-    let ids = result_entries
-        .iter()
-        .map(|entry| entry.forward_id.clone())
-        .collect::<Vec<_>>();
-    // Build the fallible response before making the batch externally visible.
-    let output = finish_forward_ports(ForwardPortsAction::Open, result_entries)?;
-    state.port_forwards.commit_open_batch(&ids)?;
-    for forward in &mut opened {
-        forward.accept();
-    }
+    let entries = state.port_forwards.opened_batch(&ids)?;
+    let handoff = state.port_forwards.handoff(&entries).with_batch(interest);
+    let output =
+        finish_forward_ports(ForwardPortsAction::Open, entries)?.with_forward_handoff(handoff);
 
     tracing::info!(
         tool = "forward_ports",
@@ -180,7 +164,8 @@ async fn list_forwards(
         forward_count = entries.len(),
         "port forwards listed"
     );
-    finish_forward_ports(ForwardPortsAction::List, entries)
+    let handoff = state.port_forwards.handoff(&entries);
+    Ok(finish_forward_ports(ForwardPortsAction::List, entries)?.with_forward_handoff(handoff))
 }
 
 async fn close_forwards(
@@ -204,7 +189,8 @@ async fn close_forwards(
         closed_forwards = entries.len(),
         "port forwards closed"
     );
-    finish_forward_ports(ForwardPortsAction::Close, entries)
+    let handoff = state.port_forwards.handoff(&entries);
+    Ok(finish_forward_ports(ForwardPortsAction::Close, entries)?.with_forward_handoff(handoff))
 }
 
 fn finish_forward_ports(
@@ -263,18 +249,22 @@ where
 }
 
 fn is_ready(entry: &ForwardPortEntry) -> bool {
-    entry.status == ForwardPortStatus::Open && entry.phase == ForwardPortPhase::Ready
+    entry.phase == ForwardPortPhase::Ready
 }
 
 fn failed_error_suffix(entry: &ForwardPortEntry) -> String {
-    if entry.status != ForwardPortStatus::Failed {
-        return String::new();
+    let phase = match entry.phase {
+        ForwardPortPhase::Opening => "opening",
+        ForwardPortPhase::Ready => "ready",
+        ForwardPortPhase::Reconnecting => "reconnecting",
+        ForwardPortPhase::Closing => "closing",
+        ForwardPortPhase::Closed => "closed",
+        ForwardPortPhase::Failed => "failed",
+    };
+    match &entry.error {
+        Some(error) => format!(", phase={phase}, error={error}"),
+        None => format!(", phase={phase}"),
     }
-    entry
-        .last_error
-        .as_ref()
-        .map(|err| format!(", error={err}"))
-        .unwrap_or_default()
 }
 
 fn format_protocol(protocol: remote_exec_proto::public::ForwardPortProtocol) -> &'static str {

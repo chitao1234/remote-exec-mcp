@@ -46,8 +46,8 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
     assert!(!open.is_error, "open failed: {}", open.text_output);
     let opened = &open.structured_content["forwards"][0];
     assert_eq!(opened["phase"], "ready");
-    assert!(opened["listen_state"].get("generation").is_none());
-    assert!(opened["connect_state"].get("generation").is_none());
+    assert!(opened.get("listen_state").is_none());
+    assert!(opened.get("connect_state").is_none());
     let opened_forward_id = opened["forward_id"].as_str().unwrap().to_string();
     let opened_listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
 
@@ -93,7 +93,7 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
 
     let close = fixture.close_forward(opened_forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -314,7 +314,7 @@ async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -388,7 +388,7 @@ async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -515,7 +515,7 @@ async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -625,7 +625,7 @@ async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
 }
 
 #[tokio::test]
-async fn cpp_mux_udp_forward_rejects_peers_at_daemon_limit() {
+async fn cpp_mux_udp_forward_reuses_bounded_peer_capacity_with_lru_eviction() {
     let Some(fixture) =
         CppMuxPairBrokerFixture::spawn_with_extra_config("", "port_forward_max_udp_binds = 1\n")
             .await
@@ -677,22 +677,22 @@ async fn cpp_mux_udp_forward_rejects_peers_at_daemon_limit() {
     assert_eq!(&buf[..read], b"peer-one");
 
     let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    second.send_to(b"peer-two", &listen_endpoint).await.unwrap();
-    let rejected = tokio::time::timeout(Duration::from_millis(500), second.recv(&mut buf)).await;
-    assert!(
-        rejected.is_err(),
-        "second UDP peer should be rejected at the daemon limit"
-    );
-
-    first
-        .send_to(b"peer-one-again", &listen_endpoint)
-        .await
-        .unwrap();
-    let read = tokio::time::timeout(Duration::from_secs(5), first.recv(&mut buf))
-        .await
-        .expect("existing UDP peer should stay usable")
-        .unwrap();
-    assert_eq!(&buf[..read], b"peer-one-again");
+    // The connector holds one peer at a time. Each completed exchange makes
+    // that peer idle, so another source can replace it; an evicted source must
+    // also be able to return without leaking or exhausting the same one slot.
+    for (peer, payload) in [
+        (&second, b"peer-two".as_slice()),
+        (&first, b"peer-one-again".as_slice()),
+        (&second, b"peer-two-again".as_slice()),
+        (&first, b"peer-one-final".as_slice()),
+    ] {
+        peer.send_to(payload, &listen_endpoint).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf))
+            .await
+            .expect("the bounded UDP peer slot must admit a new or previously evicted source")
+            .unwrap();
+        assert_eq!(&buf[..read], payload);
+    }
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
@@ -946,8 +946,10 @@ async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
             .unwrap();
         let entry = &listed.structured_content["forwards"][0];
         if entry["phase"] == "reconnecting" {
-            assert_eq!(entry["listen_state"]["health"], "ready", "{entry}");
-            assert_eq!(entry["connect_state"]["health"], "reconnecting", "{entry}");
+            assert_eq!(entry["forward_id"], forward_id, "{entry}");
+            assert_eq!(entry["listen_endpoint"], listen_endpoint, "{entry}");
+            assert_eq!(entry["error"]["code"], "forward_unavailable", "{entry}");
+            assert_eq!(entry["error"]["retryable"], true, "{entry}");
             break;
         }
         assert!(
@@ -1236,11 +1238,7 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
             )
             .await
             .unwrap();
-        if listed.structured_content["forwards"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-        {
+        if listed.structured_content["forwards"][0]["phase"] == "closed" {
             break;
         }
         assert!(
@@ -1396,7 +1394,7 @@ async fn windows_cpp_daemon_smoke() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
-    assert_eq!(close.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
 }
 
 fn exec_request(cmd: &str) -> ExecCommandInput {

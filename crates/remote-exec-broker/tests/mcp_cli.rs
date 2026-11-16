@@ -436,8 +436,8 @@ async fn remote_exec_cli_forward_ports_opens_lists_and_closes_local_tcp_forward(
     let list_stdout = String::from_utf8(list_output.stdout).unwrap();
     let list_response: serde_json::Value = serde_json::from_str(&list_stdout).unwrap();
     assert_eq!(
-        list_response["structured_content"]["forwards"][0]["status"],
-        "open"
+        list_response["structured_content"]["forwards"][0]["phase"],
+        "ready"
     );
 
     let close_output = run_cli(&[
@@ -461,7 +461,7 @@ async fn remote_exec_cli_forward_ports_opens_lists_and_closes_local_tcp_forward(
     let close_stdout = String::from_utf8(close_output.stdout).unwrap();
     let close_response: serde_json::Value = serde_json::from_str(&close_stdout).unwrap();
     assert_eq!(
-        close_response["structured_content"]["forwards"][0]["status"],
+        close_response["structured_content"]["forwards"][0]["phase"],
         "closed"
     );
 }

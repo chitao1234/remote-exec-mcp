@@ -197,7 +197,7 @@ async fn forward_ports_relays_remote_udp_datagrams_from_two_peers_full_duplex() 
             }),
         )
         .await;
-    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -277,7 +277,7 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
             }),
         )
         .await;
-    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -552,7 +552,7 @@ async fn mux_cluster_forwards_tcp_and_closes_cleanly() {
             }),
         )
         .await;
-    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
 }
 
 #[tokio::test]
@@ -589,7 +589,96 @@ async fn mux_cluster_forwards_tcp_on_the_same_daemon() {
             }),
         )
         .await;
-    assert_eq!(closed.structured_content["forwards"][0]["status"], "closed");
+    assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+}
+
+#[tokio::test]
+async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capacity() {
+    let mut cluster = support::spawn_mux_cluster_with_extra_config(
+        "[port_forward_limits]\nmax_open_forwards_total = 1\n",
+    )
+    .await;
+    let echo = support::spawn_tcp_echo().await;
+    let opened = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            "127.0.0.1:0",
+            &echo.to_string(),
+        )
+        .await;
+    let id = opened.forward_id();
+    let endpoint = opened.listen_endpoint();
+    cluster.daemon_a.restart().await;
+
+    let finished = remote_exec_test_support::test_helpers::poll_until_ready(
+        200,
+        Duration::from_millis(25),
+        || async {
+            let listed = cluster
+                .broker
+                .call_tool(
+                    "forward_ports",
+                    serde_json::json!({"action": "list", "forward_ids": [id]}),
+                )
+                .await;
+            let entry = &listed.structured_content["forwards"][0];
+            assert!(
+                entry.is_object(),
+                "failed forward disappeared: {}",
+                listed.text_output
+            );
+            entry["phase"] == "failed"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        finished,
+        remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    for _ in 0..3 {
+        let listed = cluster
+            .broker
+            .call_tool(
+                "forward_ports",
+                serde_json::json!({"action": "list", "forward_ids": [id]}),
+            )
+            .await;
+        let entry = &listed.structured_content["forwards"][0];
+        assert_eq!(entry["phase"], "failed");
+        assert!(entry["error"]["code"].is_string());
+        assert!(entry["error"]["message"].is_string());
+    }
+    // The only record slot held a terminal outcome. A new open may evict that
+    // history, and the old listener must already be available for reuse.
+    let next = cluster
+        .broker
+        .open_tcp_forward(
+            DEFAULT_TEST_TARGET,
+            "builder-b",
+            &endpoint,
+            &echo.to_string(),
+        )
+        .await;
+    let mut socket = tokio::net::TcpStream::connect(next.listen_endpoint())
+        .await
+        .unwrap();
+    socket.write_all(b"reused").await.unwrap();
+    let mut bytes = [0; 6];
+    tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"reused");
+    cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[next.forward_id()]}),
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -1396,11 +1485,13 @@ async fn rotation_defers_while_a_forward_is_open() {
         )
         .await;
     assert_eq!(listed.structured_content["forwards"][0]["phase"], "ready");
-    assert!(
-        listed.structured_content["forwards"][0]["listen_state"]
-            .get("generation")
-            .is_none()
-    );
+    for obsolete in ["status", "listen_state", "connect_state", "limits"] {
+        assert!(
+            listed.structured_content["forwards"][0]
+                .get(obsolete)
+                .is_none()
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1681,8 +1772,8 @@ async fn connect_side_link_loss_keeps_the_listen_listener() {
             .await;
         let entry = &listed.structured_content["forwards"][0];
         if entry["phase"] == "reconnecting" {
-            assert_eq!(entry["listen_state"]["health"], "ready", "{entry}");
-            assert_eq!(entry["connect_state"]["health"], "reconnecting", "{entry}");
+            assert!(entry.get("listen_state").is_none(), "{entry}");
+            assert!(entry.get("connect_state").is_none(), "{entry}");
             break;
         }
         assert!(
@@ -1945,11 +2036,7 @@ async fn close_during_connect_side_outage_releases_the_listener() {
                 }),
             )
             .await;
-        if listed.structured_content["forwards"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-        {
+        if listed.structured_content["forwards"][0]["phase"] == "closed" {
             break;
         }
         assert!(

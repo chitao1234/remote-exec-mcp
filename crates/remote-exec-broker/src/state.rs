@@ -1020,6 +1020,7 @@ impl BrokerState {
         Ok(port_forward::SideHandle::target(
             name.to_string(),
             handle.clone(),
+            info.daemon_id,
             info.daemon_instance_id,
         ))
     }
