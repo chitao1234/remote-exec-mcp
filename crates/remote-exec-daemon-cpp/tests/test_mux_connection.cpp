@@ -2728,29 +2728,36 @@ static void test_ownership_quotas() {
         new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
     );
     registry->set_self(std::weak_ptr<MuxForwardRegistry>(registry));
-    remote_exec::wire::ForwardRegister registration;
-    registration.forward_id = "fwd-registry";
-    registration.role = remote_exec::wire::ForwardRole::Listen;
-    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
-    registration.listen_endpoint = "127.0.0.1:0";
-    registration.connect_endpoint = "127.0.0.1:9";
-    bool quota = false;
-    const auto role = registry->acquire("broker-a", registration, &error, &quota);
-    TEST_ASSERT(role);
-    TEST_ASSERT(!registry->acquire("broker-a", registration, &error, &quota));
-    registry->detached(role);
-    TEST_ASSERT(registry->acquire("broker-a", registration, &error, &quota) == role);
-    TEST_ASSERT(!registry_ownership->reserve_forward("broker-a", &error));
-    registry->erase(role);
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    MuxForwardRegistry::Retained retained;
+    retained.protocol = "tcp";
+    retained.connect_endpoint = "127.0.0.1:9";
+    retained.bound_endpoint = "127.0.0.1:40000";
+    retained.broker_id = "broker-a";
+    retained.socket.reset(sockets[0]);
+    registry->retain("broker-a", "fwd-registry", false, std::move(retained));
+    MuxForwardRegistry::Retained taken;
+    TEST_ASSERT(registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
+    TEST_ASSERT(taken.socket.valid());
+    TEST_ASSERT(!registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
+
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    registry_ownership->release_forward("broker-a");
-    const auto removed = registry->acquire("broker-a", registration, &error, &quota);
-    TEST_ASSERT(removed);
-    registry->detached(removed);
-    registry->remove_detached("broker-a", registration.forward_id);
+    int remove_sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, remove_sockets) == 0);
+    MuxForwardRegistry::Retained to_remove;
+    to_remove.protocol = "tcp";
+    to_remove.connect_endpoint = "127.0.0.1:9";
+    to_remove.bound_endpoint = "127.0.0.1:40001";
+    to_remove.broker_id = "broker-a";
+    to_remove.socket.reset(remove_sockets[0]);
+    registry->retain("broker-a", "fwd-remove", true, std::move(to_remove));
+    registry->remove("broker-a", "fwd-remove", true);
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    registry_ownership->release_forward("broker-a");
+    ::close(remove_sockets[1]);
+
     registry->shutdown();
+    ::close(sockets[1]);
 }
 
 void test_forward_registry_sweep_expiry() {
@@ -2762,16 +2769,17 @@ void test_forward_registry_sweep_expiry() {
     std::thread loop_thread([&loop]() { loop.run(); });
 
     std::string error;
-    remote_exec::wire::ForwardRegister registration;
-    registration.forward_id = "fwd-sweep";
-    registration.role = remote_exec::wire::ForwardRole::Listen;
-    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
-    registration.listen_endpoint = "127.0.0.1:0";
-    registration.connect_endpoint = "127.0.0.1:9";
-    bool quota = false;
-    const auto role = registry->acquire("broker-a", registration, &error, &quota);
-    TEST_ASSERT(role);
-    registry->detached(role);
+    TEST_ASSERT(ownership->reserve_forward("broker-a", &error));
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    MuxForwardRegistry::Retained retained;
+    retained.protocol = "tcp";
+    retained.connect_endpoint = "127.0.0.1:9";
+    retained.bound_endpoint = "127.0.0.1:40002";
+    retained.broker_id = "broker-a";
+    retained.socket.reset(sockets[0]);
+    registry->retain("broker-a", "fwd-sweep", false, std::move(retained));
+
     bool expired = false;
     const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
     while (platform::monotonic_ms() < deadline) {
@@ -2786,6 +2794,7 @@ void test_forward_registry_sweep_expiry() {
     registry->shutdown();
     loop.post([&loop]() { loop.stop(); });
     loop_thread.join();
+    ::close(sockets[1]);
 }
 
 void test_exec_global_cap_reports_daemon_details() {
