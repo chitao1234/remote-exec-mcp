@@ -106,7 +106,8 @@ async fn open_forwards(
         .collect::<Vec<_>>();
     let interest =
         crate::port_forward::OpenBatchInterest::new(state.port_forwards.clone(), ids.clone());
-    for (reservation, spec) in reservations.into_iter().zip(&forwards) {
+    let mut reservations = reservations.into_iter().zip(&forwards);
+    while let Some((reservation, spec)) = reservations.next() {
         if let Err(error) = open_forward(
             state.port_forwards.clone(),
             reservation,
@@ -117,10 +118,12 @@ async fn open_forwards(
         )
         .await
         {
+            // Release the untouched tail before waiting for actual owners.
+            drop(reservations);
             drop(interest);
             // Cancellation transfers no cleanup work to this request. Owners
             // keep progressing if this bounded wait itself is cancelled.
-            let _ = state.port_forwards.close(&ids).await;
+            state.port_forwards.wait_started_batch(&ids).await;
             return Err(error);
         }
     }

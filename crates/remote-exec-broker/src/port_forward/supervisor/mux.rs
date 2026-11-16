@@ -80,7 +80,7 @@ pub(super) async fn open_mux_forward(
     let connect_link = connect_side
         .daemon_link()
         .ok_or_else(|| unavailable(&connect_side, "connect link unavailable"))?;
-    let (forward_id, cancel) = reservation.start();
+    let (forward_id, cancel) = reservation.start()?;
     let (prepared_tx, prepared_rx) = oneshot::channel();
     let mut registration = MuxForwardRegistration {
         forward_id: forward_id.clone(),

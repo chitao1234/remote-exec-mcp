@@ -37,6 +37,7 @@ impl FinishReason {
 }
 
 enum RuntimeState {
+    Reserved,
     Opening,
     Active {
         binding: Option<RelayBinding>,
@@ -48,7 +49,6 @@ enum RuntimeState {
     },
     Finished {
         reason: FinishReason,
-        ended_at: Instant,
         expires_at: Option<Instant>,
     },
 }
@@ -67,8 +67,9 @@ struct RuntimeData {
 }
 
 impl RuntimeData {
-    fn snapshot(&self) -> ForwardPortEntry {
+    fn snapshot(&self) -> Option<ForwardPortEntry> {
         let (phase, error) = match &self.state {
+            RuntimeState::Reserved => return None,
             RuntimeState::Opening => (ForwardPortPhase::Opening, None),
             RuntimeState::Active { binding, error } => {
                 let ready = binding
@@ -99,7 +100,7 @@ impl RuntimeData {
                 reason.error().cloned(),
             ),
         };
-        ForwardPortEntry {
+        Some(ForwardPortEntry {
             forward_id: self.forward_id.clone(),
             listen_side: self.listen_side.clone(),
             listen_endpoint: self.spec.listen_endpoint.clone(),
@@ -109,7 +110,7 @@ impl RuntimeData {
             phase,
             error,
             active_tcp_streams: self.active_tcp_streams,
-        }
+        })
     }
 
     fn begin_close(&mut self, reason: FinishReason) {
@@ -126,6 +127,13 @@ impl RuntimeData {
     }
 
     fn is_live(&self) -> bool {
+        matches!(
+            self.state,
+            RuntimeState::Opening | RuntimeState::Active { .. } | RuntimeState::Closing { .. }
+        )
+    }
+
+    fn occupies_open_slot(&self) -> bool {
         !matches!(self.state, RuntimeState::Finished { .. })
     }
 }
@@ -141,25 +149,45 @@ pub struct PortForwardStore {
 pub struct OpenForwardReservation {
     forward_id: ForwardId,
     store: PortForwardStore,
-    cancel: CancellationToken,
-    unstarted: bool,
+    runtime: Arc<Mutex<RuntimeData>>,
 }
 
 impl OpenForwardReservation {
     pub fn forward_id(&self) -> &ForwardId {
         &self.forward_id
     }
-    pub(super) fn start(mut self) -> (ForwardId, CancellationToken) {
-        self.unstarted = false;
-        (self.forward_id.clone(), self.cancel.clone())
+    pub(super) fn start(self) -> anyhow::Result<(ForwardId, CancellationToken)> {
+        let state = self
+            .store
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut runtime = runtime_lock(&self.runtime);
+        anyhow::ensure!(
+            state
+                .get(&self.forward_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.runtime))
+                && matches!(runtime.state, RuntimeState::Reserved),
+            "forward reservation was cancelled"
+        );
+        runtime.state = RuntimeState::Opening;
+        Ok((self.forward_id.clone(), runtime.cancel.clone()))
     }
 }
 
 impl Drop for OpenForwardReservation {
     fn drop(&mut self) {
-        if self.unstarted {
-            self.store.abandon(&[self.forward_id.clone()]);
-            self.store.finished(&self.forward_id);
+        let mut state = self
+            .store
+            .state
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state
+            .get(&self.forward_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.runtime))
+            && matches!(runtime_lock(&self.runtime).state, RuntimeState::Reserved)
+        {
+            state.remove(&self.forward_id);
         }
     }
 }
@@ -253,7 +281,7 @@ impl PortForwardStore {
             .values()
             .filter(|runtime| {
                 let runtime = runtime_lock(runtime);
-                runtime.is_live()
+                runtime.occupies_open_slot()
                     && runtime.listen_side == listen_side.name()
                     && runtime.connect_side == connect_side.name()
             })
@@ -264,23 +292,11 @@ impl PortForwardStore {
                 "broker side-pair forward limit reached",
             ));
         }
-        if state.len().saturating_add(specs.len()) > limits.max_open_forwards_total {
-            let mut finished = state
-                .iter()
-                .filter_map(|(id, runtime)| match runtime_lock(runtime).state {
-                    RuntimeState::Finished { ended_at, .. } => Some((ended_at, id.clone())),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            finished.sort_by_key(|(ended_at, _)| *ended_at);
-            for (_, id) in finished {
-                if state.len().saturating_add(specs.len()) <= limits.max_open_forwards_total {
-                    break;
-                }
-                state.remove(&id);
-            }
-        }
-        if state.len().saturating_add(specs.len()) > limits.max_open_forwards_total {
+        let open_total = state
+            .values()
+            .filter(|runtime| runtime_lock(runtime).occupies_open_slot())
+            .count();
+        if open_total.saturating_add(specs.len()) > limits.max_open_forwards_total {
             return Err(limit_error(
                 "open_forwards",
                 "broker open forward limit reached",
@@ -290,26 +306,23 @@ impl PortForwardStore {
         for spec in specs {
             let forward_id = remote_exec_host::ids::new_forward_id();
             let cancel = CancellationToken::new();
-            state.insert(
-                forward_id.clone(),
-                Arc::new(Mutex::new(RuntimeData {
-                    forward_id: forward_id.clone(),
-                    listen_side: listen_side.name().to_owned(),
-                    connect_side: connect_side.name().to_owned(),
-                    spec: spec.clone(),
-                    listen_owner: listen_side.owner(),
-                    connect_owner: connect_side.owner(),
-                    state: RuntimeState::Opening,
-                    cancel: cancel.clone(),
-                    completion: watch::channel(false).0,
-                    active_tcp_streams: 0,
-                })),
-            );
+            let runtime = Arc::new(Mutex::new(RuntimeData {
+                forward_id: forward_id.clone(),
+                listen_side: listen_side.name().to_owned(),
+                connect_side: connect_side.name().to_owned(),
+                spec: spec.clone(),
+                listen_owner: listen_side.owner(),
+                connect_owner: connect_side.owner(),
+                state: RuntimeState::Reserved,
+                cancel: cancel.clone(),
+                completion: watch::channel(false).0,
+                active_tcp_streams: 0,
+            }));
+            state.insert(forward_id.clone(), runtime.clone());
             reservations.push(OpenForwardReservation {
                 forward_id,
                 store: self.clone(),
-                cancel,
-                unstarted: true,
+                runtime,
             });
         }
         Ok(reservations)
@@ -395,16 +408,8 @@ impl PortForwardStore {
             let old = std::mem::replace(&mut runtime.state, RuntimeState::Opening);
             let reason = match old {
                 RuntimeState::Closing { reason, .. } => reason,
-                RuntimeState::Finished {
-                    reason,
-                    ended_at,
-                    expires_at,
-                } => {
-                    runtime.state = RuntimeState::Finished {
-                        reason,
-                        ended_at,
-                        expires_at,
-                    };
+                RuntimeState::Finished { reason, expires_at } => {
+                    runtime.state = RuntimeState::Finished { reason, expires_at };
                     return;
                 }
                 _ => FinishReason::Failed(DomainError::new(
@@ -415,7 +420,6 @@ impl PortForwardStore {
             runtime.active_tcp_streams = 0;
             runtime.state = RuntimeState::Finished {
                 reason,
-                ended_at: Instant::now(),
                 expires_at: None,
             };
             runtime.completion.send_replace(true);
@@ -423,13 +427,19 @@ impl PortForwardStore {
     }
 
     fn abandon(&self, ids: &[ForwardId]) {
-        let state = self
+        let mut state = self
             .state
-            .read()
+            .write()
             .unwrap_or_else(|poison| poison.into_inner());
         for id in ids {
             if let Some(runtime) = state.get(id) {
-                runtime_lock(runtime).begin_close(FinishReason::AbandonedOpening);
+                let mut runtime = runtime_lock(runtime);
+                if matches!(runtime.state, RuntimeState::Reserved) {
+                    drop(runtime);
+                    state.remove(id);
+                } else {
+                    runtime.begin_close(FinishReason::AbandonedOpening);
+                }
             }
         }
     }
@@ -463,7 +473,7 @@ impl PortForwardStore {
                     .ok_or_else(|| anyhow::anyhow!("forward `{id}` disappeared during setup"))?;
                 let runtime = runtime_lock(runtime);
                 match &runtime.state {
-                    RuntimeState::Active { .. } => Ok(runtime.snapshot()),
+                    RuntimeState::Active { .. } => Ok(runtime.snapshot().unwrap()),
                     RuntimeState::Closing { reason, .. }
                     | RuntimeState::Finished { reason, .. } => Err(reason
                         .error()
@@ -475,7 +485,7 @@ impl PortForwardStore {
                             )
                         })
                         .into()),
-                    RuntimeState::Opening => {
+                    RuntimeState::Reserved | RuntimeState::Opening => {
                         anyhow::bail!("forward `{id}` has not completed setup")
                     }
                 }
@@ -493,7 +503,10 @@ impl PortForwardStore {
             .values()
             .filter_map(|runtime| {
                 let runtime = runtime_lock(runtime);
-                filter.matches(&runtime).then(|| runtime.snapshot())
+                filter
+                    .matches(&runtime)
+                    .then(|| runtime.snapshot())
+                    .flatten()
             })
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| a.forward_id.cmp(&b.forward_id));
@@ -508,7 +521,13 @@ impl PortForwardStore {
                 .unwrap_or_else(|poison| poison.into_inner());
             Self::prune(&mut state, Instant::now());
             for id in ids {
-                anyhow::ensure!(state.contains_key(id), "unknown forward_id `{id}`");
+                anyhow::ensure!(
+                    state.get(id).is_some_and(|runtime| !matches!(
+                        runtime_lock(runtime).state,
+                        RuntimeState::Reserved
+                    )),
+                    "unknown forward_id `{id}`"
+                );
             }
             let mut seen = HashSet::new();
             ids.iter()
@@ -551,8 +570,26 @@ impl PortForwardStore {
         }
         Ok(completions
             .iter()
-            .map(|(runtime, _)| runtime_lock(runtime).snapshot())
+            .filter_map(|(runtime, _)| runtime_lock(runtime).snapshot())
             .collect())
+    }
+
+    pub(crate) async fn wait_started_batch(&self, ids: &[ForwardId]) {
+        let completions = {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            ids.iter()
+                .filter_map(|id| {
+                    let runtime = state.get(id)?;
+                    let data = runtime_lock(runtime);
+                    data.snapshot()?;
+                    Some((runtime.clone(), data.completion.subscribe()))
+                })
+                .collect()
+        };
+        let _ = self.wait_closed(completions).await;
     }
 
     pub async fn close_target_instance(
@@ -655,6 +692,7 @@ pub async fn close_all(store: &PortForwardStore) {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         PortForwardStore::prune(&mut state, Instant::now());
+        state.retain(|_, runtime| !matches!(runtime_lock(runtime).state, RuntimeState::Reserved));
         state
             .values()
             .filter_map(|runtime| {

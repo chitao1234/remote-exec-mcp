@@ -705,3 +705,91 @@ async fn cancelled_register_releases_setup_without_waiting_for_its_ack() {
     assert_eq!(finished, ReadinessWaitOutcome::Ready);
     assert_eq!(stub.registration_count().await, 0);
 }
+
+#[tokio::test]
+async fn failed_batch_releases_unstarted_tail_without_ghost_results_or_close_delay() {
+    use std::time::Duration;
+
+    let fixture = support::spawners::spawn_broker_local_only_with_port_forward_limit(2).await;
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), fixture.raw_call_tool("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":"local",
+        "forwards":[
+            {"listen_endpoint":busy.local_addr().unwrap().to_string(),"connect_endpoint":"127.0.0.1:9","protocol":"tcp"},
+            {"listen_endpoint":"127.0.0.1:0","connect_endpoint":"127.0.0.1:9","protocol":"tcp"}
+        ]
+    }))).await.expect("unstarted tail must not wait for an actor that does not exist");
+    assert!(response.is_error);
+    assert_eq!(response.structured_content["error"]["code"], "port_in_use");
+    let listed = fixture
+        .call_tool("forward_ports", serde_json::json!({"action":"list"}))
+        .await;
+    let entries = listed.structured_content["forwards"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "unstarted tail must leave no Closed record"
+    );
+    assert_eq!(entries[0]["phase"], "failed");
+    let echo = support::spawn_tcp_echo().await;
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn new_open_preserves_published_and_unread_terminal_history_outside_live_quota() {
+    let fixture = support::spawners::spawn_broker_local_only_with_port_forward_limit(1).await;
+    let echo = support::spawn_tcp_echo().await;
+    let first = fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+    let closed_id = first.structured_content["forwards"][0]["forward_id"].clone();
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[closed_id]}),
+        )
+        .await;
+    // An open error does not publish the failed forward's terminal snapshot.
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failed = fixture.raw_call_tool("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":"local",
+        "forwards":[{"listen_endpoint":busy.local_addr().unwrap().to_string(),"connect_endpoint":echo.to_string(),"protocol":"tcp"}]
+    })).await;
+    assert!(failed.is_error);
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::to_value(local_forward(echo)).unwrap(),
+        )
+        .await;
+    let listed = fixture
+        .call_tool("forward_ports", serde_json::json!({"action":"list"}))
+        .await;
+    let entries = listed.structured_content["forwards"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["forward_id"] == closed_id && entry["phase"] == "closed")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["phase"] == "failed" && entry["error"]["code"] == "port_in_use")
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["phase"] == "ready")
+            .count(),
+        1
+    );
+}

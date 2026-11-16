@@ -43,7 +43,6 @@ fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
 fn finished(reason: FinishReason) -> RuntimeState {
     RuntimeState::Finished {
         reason,
-        ended_at: Instant::now(),
         expires_at: None,
     }
 }
@@ -54,6 +53,48 @@ fn expiry(store: &PortForwardStore, id: &ForwardId) -> Option<Instant> {
         RuntimeState::Finished { expires_at, .. } => expires_at,
         _ => None,
     }
+}
+
+fn reservation(store: &PortForwardStore, id: &ForwardId) -> OpenForwardReservation {
+    OpenForwardReservation {
+        forward_id: id.clone(),
+        store: store.clone(),
+        runtime: store.state.read().unwrap().get(id).unwrap().clone(),
+    }
+}
+
+#[tokio::test]
+async fn unstarted_reservations_are_hidden_and_drop_without_history() {
+    let store = PortForwardStore::default();
+    let id = add(&store, "reserved", RuntimeState::Reserved);
+    let guard = reservation(&store, &id);
+    assert!(store.list(&all()).await.is_empty());
+    assert!(!store.has_forward_involving("listen").await);
+    assert!(store.close(&[id.clone()]).await.is_err());
+    assert!(runtime_lock(&guard.runtime).occupies_open_slot());
+    drop(guard);
+    assert!(store.state.read().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn batch_cancellation_and_start_transfer_ownership_once() {
+    let store = PortForwardStore::default();
+    let unstarted = add(&store, "reserved", RuntimeState::Reserved);
+    let cancelled = reservation(&store, &unstarted);
+    let started = add(&store, "started", RuntimeState::Reserved);
+    let (_, cancel) = reservation(&store, &started).start().unwrap();
+    store.abandon(&[unstarted.clone(), started.clone()]);
+    assert!(
+        cancelled.start().is_err(),
+        "cancelled reservation must not restart"
+    );
+    assert!(cancel.is_cancelled());
+    let entries = store.list(&all()).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].forward_id, started);
+    assert_eq!(entries[0].phase, ForwardPortPhase::Closing);
+    store.finished(&started);
+    assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closed);
 }
 
 #[tokio::test]
@@ -186,7 +227,7 @@ async fn first_terminal_reason_survives_cleanup_and_repeated_close() {
 }
 
 #[tokio::test]
-async fn close_keeps_the_finished_runtime_even_if_new_open_evicts_its_history() {
+async fn close_keeps_its_result_even_after_history_is_removed() {
     let store = PortForwardStore::default();
     let id = add(&store, "pinned", RuntimeState::Opening);
     let waiting_store = store.clone();
@@ -195,7 +236,7 @@ async fn close_keeps_the_finished_runtime_even_if_new_open_evicts_its_history() 
     tokio::task::yield_now().await;
     assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
     store.finished(&id);
-    // No await between finishing and eviction: the waiter still owns the same
+    // No await between finishing and removal: the waiter still owns the same
     // runtime, independent of whether the registry retains its history.
     store.state.write().unwrap().remove(&id);
     let result = waiting.await.unwrap().unwrap();
@@ -272,7 +313,6 @@ async fn shutdown_closes_live_owner_when_expired_finished_history_exists() {
         "expired",
         RuntimeState::Finished {
             reason: FinishReason::RequestedClose,
-            ended_at: Instant::now() - Duration::from_secs(120),
             expires_at: Some(Instant::now() - Duration::from_secs(1)),
         },
     );
