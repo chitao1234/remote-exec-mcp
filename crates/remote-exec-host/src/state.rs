@@ -107,14 +107,6 @@ impl HostRuntimeState {
         self.sessions.touch(session_id).await;
     }
 
-    pub async fn exec_session_eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
-        self.sessions.eviction_candidate(owner).await
-    }
-
-    pub async fn terminate_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        self.sessions.terminate_session(session_id).await
-    }
-
     /// Configure the daemon-side transcript sink store.
     pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {
         *self
@@ -160,6 +152,39 @@ impl HostRuntimeState {
         session_id: &str,
     ) -> Option<crate::exec::session::SessionOutput> {
         self.sessions.retire_if_finished(session_id).await
+    }
+
+    /// Once a victim is claimed, the existing host work group owns it and its
+    /// completion callback even when the incoming admission drops its receipt.
+    pub async fn begin_exec_capacity_retirement(
+        &self,
+        owner: &str,
+        on_retired: impl FnOnce(&str) + Send + 'static,
+    ) -> Option<crate::exec::store::ExecCapacityRetirement> {
+        let sessions = self.sessions.clone();
+        let owner = owner.to_string();
+        let (publish, result) = tokio::sync::oneshot::channel();
+        self.background_tasks
+            .spawn("exec-capacity-retirement", async move {
+                if publish.is_closed() {
+                    return Ok(());
+                }
+                let Some((receipt, victim)) = sessions.claim_capacity_retirement(&owner).await
+                else {
+                    let _ = publish.send(None);
+                    return Ok(());
+                };
+                let _ = publish.send(Some(receipt.clone()));
+                if let Some(victim) = victim {
+                    sessions.complete_capacity_retirement(victim).await;
+                } else {
+                    receipt.wait().await;
+                }
+                on_retired(receipt.session_id());
+                Ok(())
+            })
+            .await;
+        result.await.ok().flatten()
     }
 
     pub async fn exec_session_ids_for_owner(&self, owner: &str) -> Vec<String> {

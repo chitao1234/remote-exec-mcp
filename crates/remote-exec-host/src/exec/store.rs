@@ -23,6 +23,30 @@ struct SessionEntry {
     owner: String,
     last_touched_at: Instant,
     controls: Arc<tokio::sync::Semaphore>,
+    removed: tokio_util::sync::CancellationToken,
+    retirement: Option<ExecCapacityRetirement>,
+}
+
+/// Receipt for one actual source retirement, shared by concurrent admissions.
+#[derive(Clone)]
+pub struct ExecCapacityRetirement {
+    session_id: String,
+    done: tokio_util::sync::CancellationToken,
+}
+
+impl ExecCapacityRetirement {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    pub async fn wait(&self) {
+        self.done.cancelled().await;
+    }
+}
+
+pub(crate) struct CapacityVictim {
+    receipt: ExecCapacityRetirement,
+    output: SessionOutput,
+    removed: tokio_util::sync::CancellationToken,
 }
 
 pub struct InsertOutcome {
@@ -159,6 +183,8 @@ impl SessionStore {
                 owner: reservation.owner.clone(),
                 last_touched_at: Instant::now(),
                 controls: Arc::new(tokio::sync::Semaphore::new(64)),
+                removed: tokio_util::sync::CancellationToken::new(),
+                retirement: None,
             },
         );
         reservation.release();
@@ -239,6 +265,7 @@ impl SessionStore {
         self.pending.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub async fn eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
         let sessions = self.inner.read().await;
         if let Some((id, _)) = sessions
@@ -255,6 +282,86 @@ impl SessionStore {
             .map(|(id, _)| (id.clone(), false))
     }
 
+    /// Select and claim under the source table lock. Concurrent requests for
+    /// this owner wait on the same accepted retirement before claiming more work.
+    pub(crate) async fn claim_capacity_retirement(
+        &self,
+        owner: &str,
+    ) -> Option<(ExecCapacityRetirement, Option<CapacityVictim>)> {
+        let mut sessions = self.inner.write().await;
+        if let Some(receipt) = sessions
+            .values()
+            .filter(|entry| entry.owner == owner)
+            .find_map(|entry| entry.retirement.clone())
+        {
+            return Some((receipt, None));
+        }
+        let victim = sessions
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .min_by_key(|(_, entry)| (!entry.output.state().finished(), entry.last_touched_at))
+            .map(|(id, _)| id.clone())?;
+        let entry = sessions.get_mut(&victim).expect("selected capacity victim");
+        let receipt = ExecCapacityRetirement {
+            session_id: victim,
+            done: tokio_util::sync::CancellationToken::new(),
+        };
+        entry.retirement = Some(receipt.clone());
+        // Stop accepts the close intent while the claim is still exclusive.
+        entry.output.request_stop();
+        Some((
+            receipt.clone(),
+            Some(CapacityVictim {
+                receipt,
+                output: entry.output.clone(),
+                removed: entry.removed.clone(),
+            }),
+        ))
+    }
+
+    pub(crate) async fn complete_capacity_retirement(&self, victim: CapacityVictim) {
+        loop {
+            let work = async {
+                if victim.removed.is_cancelled() {
+                    return anyhow::Ok(());
+                }
+                victim.output.stop_process().await?;
+                let mut changes = victim.output.subscribe();
+                loop {
+                    if victim.removed.is_cancelled() {
+                        return Ok(());
+                    }
+                    if victim.output.state().finished() && victim.output.attachment_count() == 0 {
+                        if let Some(output) =
+                            self.retire_if_finished(victim.receipt.session_id()).await
+                        {
+                            output.cleanup().await;
+                        }
+                        return Ok(());
+                    }
+                    tokio::select! {
+                        _ = victim.removed.cancelled() => return Ok(()),
+                        changed = changes.changed() => if changed.is_err() {
+                            anyhow::bail!("capacity victim output owner ended before retirement");
+                        },
+                    }
+                }
+            }
+            .await;
+            match work {
+                Ok(()) => {
+                    victim.receipt.done.cancel();
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(%error, session_id = %victim.receipt.session_id(), "source capacity retirement failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub async fn terminate_session(&self, session_id: &str) -> anyhow::Result<bool> {
         if let Some(output) = self.output(session_id).await {
             output.stop_process().await?;
@@ -307,7 +414,10 @@ impl SessionStore {
         {
             return None;
         }
-        sessions.remove(session_id).map(|entry| entry.output)
+        sessions.remove(session_id).map(|entry| {
+            entry.removed.cancel();
+            entry.output
+        })
     }
 
     pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
@@ -341,7 +451,8 @@ impl SessionStore {
 
     pub async fn remove(&self, session_id: &str) {
         let mut sessions = self.inner.write().await;
-        if sessions.remove(session_id).is_some() {
+        if let Some(entry) = sessions.remove(session_id) {
+            entry.removed.cancel();
             tracing::info!(
                 session_id,
                 open_sessions = sessions.len(),
@@ -428,7 +539,9 @@ impl SessionLease {
             .get(&self.session_id)
             .is_some_and(|current| session_matches(current, &self.session));
         if is_current {
-            sessions.remove(&self.session_id);
+            if let Some(entry) = sessions.remove(&self.session_id) {
+                entry.removed.cancel();
+            }
             tracing::info!(
                 session_id = %self.session_id,
                 open_sessions = sessions.len(),

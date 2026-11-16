@@ -570,3 +570,165 @@ async fn request_deadline_stops_stalled_stdin_and_the_slot_can_be_retired() {
     let next = start_detached(&mux, "true").await;
     assert!(!next.is_empty());
 }
+
+#[tokio::test]
+async fn cancelled_capacity_admission_keeps_retiring_its_selected_source_without_an_ack() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-capacity-cancel").await;
+    let id = start_detached(&mux, "sleep 30").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let request = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecStart,
+            &ExecStartRequest {
+                cmd: "true".into(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: Some(false),
+            },
+        )
+        .await;
+    // A real terminal event proves the daemon accepted the victim's stop.
+    tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    drop(request);
+    mux.client.ping(Duration::from_secs(1)).await.unwrap();
+    // Disconnecting this source attachment abandons the detached replay policy,
+    // while the selected retirement continues without the cancelled creator.
+    drop(output);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut probe = attach(&mux, &id, 0).await;
+            let (kind, _) = read_frame(&mut probe).await.unwrap();
+            if kind == MessageKind::Error {
+                break;
+            }
+            assert_eq!(kind, MessageKind::ReplayInfo);
+            drop(probe);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an accepted capacity retirement must have an owner after caller cancellation");
+    let next = start_detached(&mux, "printf capacity-restored").await;
+    let mut output = attach(&mux, &next, 0).await;
+    read_replay_info(&mut output).await;
+    let (text, _) = pump_to_exit(&mut output).await;
+    assert_eq!(text, "capacity-restored");
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+}
+
+#[tokio::test]
+async fn concurrent_capacity_waiters_preserve_one_attached_victim_until_terminal_ack() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-capacity-shared").await;
+    let id = start_detached(&mux, "sleep 30").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let request = ExecStartRequest {
+        cmd: "printf replacement".into(),
+        workdir: None,
+        shell: None,
+        tty: false,
+        login: Some(false),
+    };
+    let mut first = mux
+        .write_request(remote_exec_mux::RpcOperation::ExecStart, &request)
+        .await;
+    let mut second = mux
+        .write_request(remote_exec_mux::RpcOperation::ExecStart, &request)
+        .await;
+    let (text, _) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    // Both calls must wait for the attached victim's real retirement, rather
+    // than racing its disappearance or silently discarding its replay.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            read_response_json::<ExecControlResponse>(
+                &mut first,
+                remote_exec_mux::RpcOperation::ExecStart
+            )
+        )
+        .await
+        .is_err()
+    );
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: text.len() as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+    async fn finish_creation(stream: &mut MuxStream) -> Result<(), remote_exec_mux::RpcError> {
+        let _: ExecControlResponse =
+            read_response_json(stream, remote_exec_mux::RpcOperation::ExecStart).await?;
+        support::exec::accept_start(stream).await;
+        let (text, _) = pump_to_exit(stream).await;
+        write_json(
+            stream,
+            MessageKind::ExecAck,
+            &ExecAck {
+                through_offset: text.len() as u64,
+                terminal: true,
+                caller_fetch: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_frame(stream).await.unwrap().0, MessageKind::ExecAck);
+        Ok(())
+    }
+    let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(finish_creation(&mut first), finish_creation(&mut second))
+    })
+    .await
+    .unwrap();
+    assert!(first_result.is_ok() || second_result.is_ok());
+    for result in [first_result, second_result] {
+        if let Err(error) = result {
+            let remote_exec_mux::RpcError::Remote(error) = error else {
+                panic!("expected admission error")
+            };
+            assert_eq!(
+                error.code.as_str(),
+                "exec_session_limit_exceeded",
+                "a concurrent loser is a capacity error, not a stale victim error"
+            );
+        }
+    }
+}

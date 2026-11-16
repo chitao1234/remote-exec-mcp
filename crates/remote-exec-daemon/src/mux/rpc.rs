@@ -236,78 +236,24 @@ async fn ensure_session_capacity(
         if !global_full && !force_owner_eviction {
             return Ok(());
         }
-        let Some((session_id, finished)) =
-            state.exec_session_eviction_candidate(&owner_token).await
+        let retired_ownership = ownership.clone();
+        let Some(retirement) = state
+            .begin_exec_capacity_retirement(&owner_token, move |session_id| {
+                // This callback belongs to the accepted retirement owner, not its
+                // incoming request waiter. Source capacity has actually been freed.
+                retired_ownership.release_session(session_id);
+            })
+            .await
         else {
             return Err(DomainError::new(
                 RpcErrorCode::ExecSessionLimitExceeded,
                 "exec session capacity is exhausted and this broker has no evictable session",
             ));
         };
-        let output = state.session_output(&session_id).await;
-        if !finished {
-            let terminated = state
-                .terminate_exec_session(&session_id)
-                .await
-                .map_err(|error| {
-                    DomainError::internal(RpcErrorCode::Internal, error.to_string())
-                })?;
-            if !terminated {
-                return Err(DomainError::new(
-                    RpcErrorCode::RequestTimeout,
-                    format!("timed out waiting for exec session `{session_id}` to terminate"),
-                ));
-            }
-        }
-        if output
-            .as_ref()
-            .is_none_or(|output| output.attachment_count() == 0)
-        {
-            let retired_output = state.take_finished_exec_output(&session_id).await;
-            ownership.release_session(&session_id);
-            if let Some(output) = retired_output {
-                output.cleanup().await;
-            }
-            force_owner_eviction = false;
-            continue;
-        }
-
-        let mut attachment_changes = output.as_ref().map(|output| output.subscribe());
-        let released = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if ownership.session_owner(&session_id).is_none() {
-                    return true;
-                }
-                if output
-                    .as_ref()
-                    .is_none_or(|output| output.attachment_count() == 0)
-                {
-                    let retired_output = state.take_finished_exec_output(&session_id).await;
-                    ownership.release_session(&session_id);
-                    if let Some(output) = retired_output {
-                        output.cleanup().await;
-                    }
-                    return true;
-                }
-                if let Some(changes) = attachment_changes.as_mut() {
-                    if changes.changed().await.is_err() {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if !released {
-            return Err(DomainError::new(
-                RpcErrorCode::RequestTimeout,
-                format!(
-                    "timed out waiting for exec session `{session_id}` eviction acknowledgement"
-                ),
-            ));
-        }
+        tokio::time::timeout(Duration::from_secs(10), retirement.wait()).await.map_err(|_| {
+            DomainError::new(RpcErrorCode::RequestTimeout,
+                format!("timed out waiting for exec session `{}` eviction acknowledgement; cleanup continues", retirement.session_id()))
+        })?;
         force_owner_eviction = false;
     }
 }

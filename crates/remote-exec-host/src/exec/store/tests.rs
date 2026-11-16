@@ -456,3 +456,61 @@ async fn control_queue_admission_is_bounded_and_reusable() {
     assert!(store.reserve_control("bounded").await.is_ok());
     store.evict("bounded").await.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_capacity_requests_share_one_claim_and_retirement_survives_a_cancelled_waiter() {
+    let store = SessionStore::new(2);
+    for id in ["victim", "preserved"] {
+        let reservation = store.reserve_slot("same-owner").await.unwrap();
+        store
+            .insert_reserved(
+                id.into(),
+                spawn_pipe_session(&sleep_script(30)),
+                reservation,
+            )
+            .await
+            .unwrap();
+    }
+    let output = store.output("victim").await.unwrap();
+    let attached = output.attach().unwrap();
+    let (first, second) = tokio::join!(
+        store.claim_capacity_retirement("same-owner"),
+        store.claim_capacity_retirement("same-owner"),
+    );
+    let (first, victim) = first.unwrap();
+    let (second, duplicate) = second.unwrap();
+    assert_eq!(first.session_id(), "victim");
+    assert_eq!(second.session_id(), first.session_id());
+    assert!(
+        duplicate.is_none(),
+        "one accepted source retirement owns the work"
+    );
+    let work = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store.complete_capacity_retirement(victim.unwrap()).await;
+        }
+    });
+    let waiting = tokio::spawn({
+        let first = first.clone();
+        async move { first.wait().await }
+    });
+    assert!(output.wait_finished(Duration::from_secs(3)).await);
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    assert!(
+        store.output("victim").await.is_some(),
+        "attached output remains recoverable"
+    );
+    drop(attached);
+    tokio::time::timeout(Duration::from_secs(3), second.wait())
+        .await
+        .unwrap();
+    work.await.unwrap();
+    assert!(store.output("victim").await.is_none());
+    assert!(
+        store.output("preserved").await.is_some(),
+        "concurrent admission must not claim another LRU session"
+    );
+    store.evict("preserved").await.unwrap();
+}
