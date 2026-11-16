@@ -162,63 +162,7 @@ const fn default_connection_rotate_after_ms() -> u64 {
     600_000
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-pub struct LivenessConfig {
-    #[serde(default = "default_liveness_interval_ms")]
-    pub interval_ms: u64,
-    #[serde(default = "default_liveness_timeout_ms")]
-    pub timeout_ms: u64,
-    #[serde(default = "default_liveness_missed_pongs")]
-    pub missed_pongs: u32,
-}
-
-impl Default for LivenessConfig {
-    fn default() -> Self {
-        Self {
-            interval_ms: default_liveness_interval_ms(),
-            timeout_ms: default_liveness_timeout_ms(),
-            missed_pongs: default_liveness_missed_pongs(),
-        }
-    }
-}
-
-impl LivenessConfig {
-    pub(crate) fn validate(self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.interval_ms > 0,
-            "liveness.interval_ms must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.timeout_ms > 0,
-            "liveness.timeout_ms must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.missed_pongs > 0,
-            "liveness.missed_pongs must be greater than zero"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn interval(self) -> Duration {
-        Duration::from_millis(self.interval_ms)
-    }
-
-    pub(crate) fn timeout(self) -> Duration {
-        Duration::from_millis(self.timeout_ms)
-    }
-}
-
-const fn default_liveness_interval_ms() -> u64 {
-    10_000
-}
-
-const fn default_liveness_timeout_ms() -> u64 {
-    10_000
-}
-
-const fn default_liveness_missed_pongs() -> u32 {
-    3
-}
+pub use remote_exec_mux::LivenessConfig;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub struct FileToolConfig {

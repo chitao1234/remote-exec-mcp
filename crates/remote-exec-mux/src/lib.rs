@@ -3,6 +3,7 @@
 pub mod error;
 pub mod frame;
 pub mod handshake;
+pub mod liveness;
 pub mod mux;
 pub mod rpc;
 
@@ -12,6 +13,7 @@ pub use frame::{
     read_json, write_frame, write_json,
 };
 pub use handshake::{read_hello, read_welcome, write_hello, write_welcome};
+pub use liveness::{LivenessConfig, supervise_liveness};
 pub use mux::{BoxedIo, BoxedIoStream, MuxHandle, MuxState, MuxStream, start_client, start_server};
 pub use rpc::{
     RpcOperation, read_request, read_response, read_response_json, write_error, write_request,
