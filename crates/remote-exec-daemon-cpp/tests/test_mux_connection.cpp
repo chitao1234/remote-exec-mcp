@@ -2904,8 +2904,24 @@ static void test_ownership_quotas() {
     ownership.expire_owner(transcript_owner);
     TEST_ASSERT(!ownership.claim_transcript(transcript_owner, "late", &error));
     TEST_ASSERT(!ownership.add_transcript_bytes(transcript_owner, "sess_a", 1U, &error));
+    // Archive authorization survives runtime expiry; knowing its opaque ID
+    // does not let another principal adopt retained output or charge bytes.
+    TEST_ASSERT(!ownership.claim_transcript(owner_b, "sess_a", &error));
+    TEST_ASSERT(!ownership.add_transcript_bytes(owner_b, "sess_a", 1U, &error));
     const auto reconnected = std::make_shared<MuxBrokerOwner>("broker-a");
+    TEST_ASSERT(ownership.claim_transcript(reconnected, "sess_a", &error));
     TEST_ASSERT(ownership.add_transcript_bytes(reconnected, "sess_a", 8U, &error));
+    // A late completion from the expired runtime cannot subtract the newly
+    // reclaimed archive's quota or its logical per-session charge.
+    ownership.subtract_transcript_bytes(transcript_owner->token, "sess_a", 8U);
+    TEST_ASSERT(ownership.transcript_bytes_for_session("sess_a") == 8U);
+    TEST_ASSERT(!ownership.add_transcript_bytes(reconnected, "sess_a", 1U, &error));
+    ownership.subtract_transcript_bytes(reconnected->token, "sess_a", 3U);
+    TEST_ASSERT(ownership.transcript_bytes_for_session("sess_a") == 5U);
+    TEST_ASSERT(ownership.add_transcript_bytes(reconnected, "sess_a", 3U, &error));
+    ownership.release_transcript("sess_a");
+    TEST_ASSERT(ownership.claim_transcript(owner_b, "sess_a", &error));
+    TEST_ASSERT(ownership.add_transcript_bytes(owner_b, "sess_a", 8U, &error));
 
     std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL, 8U));
     std::shared_ptr<MuxForwardRegistry> registry(

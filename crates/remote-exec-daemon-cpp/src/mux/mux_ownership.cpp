@@ -77,13 +77,14 @@ bool MuxOwnership::claim_transcript(
         return false;
     }
     const auto& broker_id = resource_owner->token;
-    const std::map<std::string, std::string>::iterator owner =
-        transcript_owners_.find(public_session_id);
-    if (owner != transcript_owners_.end() && owner->second != broker_id) {
+    const auto owner = transcript_owners_.find(public_session_id);
+    if (owner != transcript_owners_.end()
+        && (owner->second.principal != resource_owner->principal
+            || (!owner->second.token.empty() && owner->second.token != broker_id))) {
         *error = "transcript belongs to another broker";
         return false;
     }
-    transcript_owners_[public_session_id] = broker_id;
+    transcript_owners_[public_session_id] = {resource_owner->principal, broker_id};
     return true;
 }
 
@@ -99,6 +100,13 @@ bool MuxOwnership::add_transcript_bytes(
         return false;
     }
     const auto& broker_id = resource_owner->token;
+    const auto owner = transcript_owners_.find(public_session_id);
+    if (owner != transcript_owners_.end()
+        && (owner->second.principal != resource_owner->principal
+            || (!owner->second.token.empty() && owner->second.token != broker_id))) {
+        *error = "transcript belongs to another broker";
+        return false;
+    }
     std::uint64_t& current = transcript_bytes_[broker_id];
     if (delta > max_transcript_bytes_per_broker_
         || current > max_transcript_bytes_per_broker_ - delta) {
@@ -107,9 +115,7 @@ bool MuxOwnership::add_transcript_bytes(
     }
     current += delta;
     session_transcript_bytes_[public_session_id] += delta;
-    if (transcript_owners_.find(public_session_id) == transcript_owners_.end()) {
-        transcript_owners_[public_session_id] = broker_id;
-    }
+    transcript_owners_[public_session_id] = {resource_owner->principal, broker_id};
     return true;
 }
 
@@ -119,6 +125,9 @@ void MuxOwnership::subtract_transcript_bytes(
     std::uint64_t delta
 ) {
     BasicLockGuard lock(mutex_);
+    const auto owner = transcript_owners_.find(public_session_id);
+    if (owner == transcript_owners_.end() || owner->second.token != broker_id)
+        return;
     const std::map<std::string, std::uint64_t>::iterator current =
         transcript_bytes_.find(broker_id);
     if (current != transcript_bytes_.end()) {
@@ -136,13 +145,12 @@ void MuxOwnership::subtract_transcript_bytes_for_session(
     std::uint64_t delta
 ) {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::string>::iterator owner =
-        transcript_owners_.find(public_session_id);
+    const auto owner = transcript_owners_.find(public_session_id);
     if (owner == transcript_owners_.end()) {
         return;
     }
     const std::map<std::string, std::uint64_t>::iterator current =
-        transcript_bytes_.find(owner->second);
+        transcript_bytes_.find(owner->second.token);
     if (current != transcript_bytes_.end()) {
         current->second = current->second > delta ? current->second - delta : 0U;
         if (current->second == 0U) {
@@ -171,12 +179,11 @@ std::uint64_t MuxOwnership::max_transcript_bytes_per_broker() const {
 
 void MuxOwnership::release_transcript(const std::string& public_session_id) {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::string>::iterator owner =
-        transcript_owners_.find(public_session_id);
+    const auto owner = transcript_owners_.find(public_session_id);
     if (owner == transcript_owners_.end()) {
         return;
     }
-    const std::string broker_id = owner->second;
+    const std::string broker_id = owner->second.token;
     transcript_owners_.erase(owner);
     const std::map<std::string, std::uint64_t>::iterator session =
         session_transcript_bytes_.find(public_session_id);
@@ -199,12 +206,12 @@ void MuxOwnership::expire_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
     BasicLockGuard lock(mutex_);
     owner->expired.store(true);
     const auto& owner_token = owner->token;
-    for (auto it = transcript_owners_.begin(); it != transcript_owners_.end();) {
-        if (it->second == owner_token) {
-            session_transcript_bytes_.erase(it->first);
-            it = transcript_owners_.erase(it);
-        } else {
-            ++it;
+    for (auto& entry : transcript_owners_) {
+        if (entry.second.token == owner_token) {
+            session_transcript_bytes_.erase(entry.first);
+            // The archive survives runtime expiry. Its stable principal keeps
+            // authorization; only the retired runtime token/quota is released.
+            entry.second.token.clear();
         }
     }
     transcript_bytes_.erase(owner_token);

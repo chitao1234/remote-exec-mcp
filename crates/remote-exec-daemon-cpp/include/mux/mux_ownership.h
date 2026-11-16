@@ -76,7 +76,11 @@ private:
     unsigned long max_forward_streams_per_broker_;
     std::uint64_t max_transcript_bytes_per_broker_;
     std::map<std::string, std::shared_ptr<MuxBrokerOwner>> session_owners_;
-    std::map<std::string, std::string> transcript_owners_;
+    struct TranscriptOwner {
+        std::string principal;
+        std::string token;
+    };
+    std::map<std::string, TranscriptOwner> transcript_owners_;
     std::map<std::string, unsigned long> forward_counts_;
     std::map<std::string, std::uint64_t> transcript_bytes_;
     std::map<std::string, std::uint64_t> session_transcript_bytes_;

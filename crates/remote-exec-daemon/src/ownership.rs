@@ -24,10 +24,16 @@ impl Default for OwnershipLimits {
     }
 }
 
+#[derive(Debug)]
+struct TranscriptOwner {
+    principal: String,
+    token: String,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     session_owners: HashMap<String, (String, String)>,
-    transcript_owners: HashMap<String, String>,
+    transcript_owners: HashMap<String, TranscriptOwner>,
     session_counts: HashMap<String, usize>,
     forward_counts: HashMap<String, usize>,
     transcript_bytes: HashMap<String, u64>,
@@ -142,11 +148,13 @@ impl Ownership {
         let ids = inner
             .transcript_owners
             .iter()
-            .filter(|(_, owner)| owner.as_str() == owner_token)
+            .filter(|(_, owner)| owner.token == owner_token)
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in ids {
-            inner.transcript_owners.remove(&id);
+            if let Some(owner) = inner.transcript_owners.get_mut(&id) {
+                owner.token.clear();
+            }
             inner.session_transcript_bytes.remove(&id);
         }
         inner.transcript_bytes.remove(owner_token);
@@ -278,17 +286,24 @@ impl Ownership {
         public_session_id: &str,
     ) -> Result<(), DomainError> {
         let mut inner = self.lock();
-        let broker_id = self.owner_token(broker_id)?;
-        match inner.transcript_owners.get(public_session_id) {
-            Some(owner) if owner == &broker_id => Ok(()),
+        let token = self.owner_token(broker_id)?;
+        match inner.transcript_owners.get_mut(public_session_id) {
+            Some(owner) if owner.principal == broker_id => {
+                owner.token = token;
+                Ok(())
+            }
             Some(_) => Err(DomainError::new(
                 RpcErrorCode::Unauthorized,
                 "transcript belongs to another broker",
             )),
             None => {
-                inner
-                    .transcript_owners
-                    .insert(public_session_id.to_string(), broker_id.to_string());
+                inner.transcript_owners.insert(
+                    public_session_id.to_string(),
+                    TranscriptOwner {
+                        principal: broker_id.to_string(),
+                        token,
+                    },
+                );
                 Ok(())
             }
         }
@@ -302,7 +317,18 @@ impl Ownership {
         delta: u64,
     ) -> Result<(), DomainError> {
         let mut inner = self.lock();
-        let broker_id = self.owner_token(broker_id)?;
+        let principal = broker_id;
+        let broker_id = self.owner_token(principal)?;
+        if inner
+            .transcript_owners
+            .get(public_session_id)
+            .is_some_and(|owner| owner.principal != principal || owner.token != broker_id)
+        {
+            return Err(DomainError::new(
+                RpcErrorCode::Unauthorized,
+                "transcript belongs to another broker owner",
+            ));
+        }
         let current = inner.transcript_bytes.get(&broker_id).copied().unwrap_or(0);
         if current.saturating_add(delta) > self.limits.max_transcript_bytes_per_broker {
             return Err(quota_error(
@@ -322,7 +348,10 @@ impl Ownership {
         inner
             .transcript_owners
             .entry(public_session_id.to_string())
-            .or_insert_with(|| broker_id.to_string());
+            .or_insert_with(|| TranscriptOwner {
+                principal: principal.to_string(),
+                token: broker_id.clone(),
+            });
         Ok(())
     }
 
@@ -337,6 +366,13 @@ impl Ownership {
             .as_ref()
             .map_or(broker_id, |owner| owner.token.as_str());
         let mut inner = self.lock();
+        if inner
+            .transcript_owners
+            .get(public_session_id)
+            .is_none_or(|owner| owner.token != broker_id)
+        {
+            return;
+        }
         if let Some(current) = inner.transcript_bytes.get_mut(broker_id) {
             *current = current.saturating_sub(delta);
         }
@@ -354,7 +390,11 @@ impl Ownership {
         delta: u64,
     ) {
         let mut inner = self.lock();
-        let Some(broker_id) = inner.transcript_owners.get(public_session_id).cloned() else {
+        let Some(broker_id) = inner
+            .transcript_owners
+            .get(public_session_id)
+            .map(|owner| owner.token.clone())
+        else {
             return;
         };
         if let Some(current) = inner.transcript_bytes.get_mut(&broker_id) {
@@ -382,9 +422,10 @@ impl Ownership {
 
     pub(crate) fn release_transcript(&self, public_session_id: &str) {
         let mut inner = self.lock();
-        let Some(broker_id) = inner.transcript_owners.remove(public_session_id) else {
+        let Some(owner) = inner.transcript_owners.remove(public_session_id) else {
             return;
         };
+        let broker_id = owner.token;
         let bytes = inner
             .session_transcript_bytes
             .remove(public_session_id)
@@ -438,6 +479,27 @@ mod tests {
         assert!(new.reserve_session("broker").is_err());
         assert_eq!(new.session_owner("old"), None);
         assert_eq!(new.session_owner("new").as_deref(), Some("broker"));
+    }
+
+    #[test]
+    fn expired_runtime_quota_keeps_archive_principal_isolation() {
+        let ledger = Ownership::new(limits(1));
+        let old_owner = BrokerOwner::new("broker-a");
+        let old = ledger.bind(old_owner.clone());
+        old.claim_transcript("broker-a", "archive").unwrap();
+        old.add_transcript_bytes("broker-a", "archive", 8).unwrap();
+        ledger.expire(&old_owner);
+        ledger.release_owner_transcripts(&old_owner.token);
+        let other = ledger.bind(BrokerOwner::new("broker-b"));
+        assert!(other.claim_transcript("broker-b", "archive").is_err());
+        let restored = ledger.bind(BrokerOwner::new("broker-a"));
+        restored.claim_transcript("broker-a", "archive").unwrap();
+        restored
+            .add_transcript_bytes("broker-a", "archive", 8)
+            .unwrap();
+        old.subtract_transcript_bytes("broker-a", "archive", 8);
+        assert_eq!(restored.transcript_bytes_for_session("archive"), 8);
+        assert!(old.add_transcript_bytes("broker-a", "archive", 1).is_err());
     }
 
     #[test]
