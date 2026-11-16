@@ -1,4 +1,7 @@
 #include "test_assert.h"
+#ifdef _WIN32
+#include "test_exec_output_cancel_windows.h"
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -242,6 +245,8 @@ int main() {
 #ifndef _WIN32
     test_event_loop();
     test_shutdown_waits_for_each_shards_owner_cleanup();
+#else
+    test_windows_output_reader_cancel();
 #endif
     return 0;
 }

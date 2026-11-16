@@ -120,6 +120,7 @@ private:
         remote_exec::wire::ExecCloseCause cause = remote_exec::wire::ExecCloseCause::Abandoned
     );
     void cleanup_process(const std::shared_ptr<ExecSession>& session);
+    void abandon_output(const std::shared_ptr<ExecSession>& session);
     void maybe_complete(const std::shared_ptr<ExecSession>& session);
     void retire_session(const std::string& id);
     void finish_retirement(const std::shared_ptr<ExecSession>& session);

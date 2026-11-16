@@ -21,6 +21,7 @@
 
 #include "core/logging.h"
 #include "core/shell_policy_internal.h"
+#include "core/state_lock.h"
 #include "core/text_utils.h"
 #include "exec/console_output.h"
 #include "exec/process_environment.h"
@@ -297,6 +298,171 @@ PipePair create_pipe_pair(const char* label) {
     return pair;
 }
 
+bool needs_pipe_eof_fallback();
+
+PipePair create_output_pipe_pair() {
+    // Win9x has no named-pipe server. Its existing EOF fallback keeps the
+    // anonymous pipe path; every NT version we support can wait on overlapped I/O.
+    if (needs_pipe_eof_fallback())
+        return create_pipe_pair("CreatePipe(stdout)");
+    // Resolve NT-only server APIs lazily so the same binary still starts on
+    // Win9x, where this branch is never used.
+    typedef HANDLE(WINAPI * CreateNamedPipeFn)(
+        LPCSTR,
+        DWORD,
+        DWORD,
+        DWORD,
+        DWORD,
+        DWORD,
+        DWORD,
+        LPSECURITY_ATTRIBUTES
+    );
+    typedef BOOL(WINAPI * ConnectNamedPipeFn)(HANDLE, LPOVERLAPPED);
+    const auto kernel = GetModuleHandleA("kernel32.dll");
+    const auto create_named_pipe = remote_exec_win32::proc_address_as<CreateNamedPipeFn>(
+        GetProcAddress(kernel, "CreateNamedPipeA")
+    );
+    const auto connect_named_pipe = remote_exec_win32::proc_address_as<ConnectNamedPipeFn>(
+        GetProcAddress(kernel, "ConnectNamedPipe")
+    );
+    if (!create_named_pipe || !connect_named_pipe)
+        throw std::runtime_error("NT output pipe APIs are unavailable");
+    const std::string name = "\\\\.\\pipe\\remote-exec-output-" + generate_uuid();
+    PipePair pair;
+    pair.read_end.reset(create_named_pipe(
+        name.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        1U,
+        4096U,
+        4096U,
+        0U,
+        nullptr
+    ));
+    if (!pair.read_end.valid())
+        throw std::runtime_error(last_error_message("CreateNamedPipe(stdout)"));
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    pair.write_end.reset(CreateFileA(
+        name.c_str(),
+        GENERIC_WRITE,
+        0U,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    ));
+    if (!pair.write_end.valid())
+        throw std::runtime_error(last_error_message("CreateFile(stdout writer)"));
+    // The client already connected. Complete server connection before its first
+    // read; do not publish an inheritable daemon-side read handle.
+    OVERLAPPED connection = {};
+    UniqueHandle connected(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    if (!connected.valid())
+        throw std::runtime_error(last_error_message("CreateEvent(stdout connect)"));
+    connection.hEvent = connected.get();
+    if (!connect_named_pipe(pair.read_end.get(), &connection)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            DWORD ignored = 0U;
+            if (!GetOverlappedResult(pair.read_end.get(), &connection, &ignored, TRUE))
+                throw std::runtime_error(last_error_message("ConnectNamedPipe(stdout)"));
+        } else if (error != ERROR_PIPE_CONNECTED)
+            throw std::runtime_error(last_error_message("ConnectNamedPipe(stdout)"));
+    }
+    return pair;
+}
+
+// This object and its buffer belong to the actual output reader. Cancellation
+// only signals an event; the initiating thread cancels and collects its own I/O
+// before it returns, using APIs available on NT 3.51 and later.
+class CancellablePipeReader {
+public:
+    CancellablePipeReader()
+        : ready_(CreateEvent(nullptr, TRUE, FALSE, nullptr)),
+          cancelled_(CreateEvent(nullptr, TRUE, FALSE, nullptr)) {
+        if (!ready_.valid() || !cancelled_.valid())
+            throw std::runtime_error(last_error_message("CreateEvent(exec output)"));
+        cancel_io_ = remote_exec_win32::proc_address_as<CancelIoFn>(
+            GetProcAddress(GetModuleHandleA("kernel32.dll"), "CancelIo")
+        );
+        operation_.hEvent = ready_.get();
+    }
+    void cancel() { SetEvent(cancelled_.get()); }
+    void finish(HANDLE pipe) {
+        cancel();
+        finish_cancel(pipe);
+    }
+    bool cancelled() const { return WaitForSingleObject(cancelled_.get(), 0U) == WAIT_OBJECT_0; }
+    HANDLE cancellation_event() const { return cancelled_.get(); }
+    std::string read(HANDLE pipe, DWORD timeout, bool* eof) {
+        *eof = false;
+        if (!cancel_io_)
+            throw std::runtime_error("overlapped output cancellation is unavailable");
+        if (cancelled()) {
+            finish_cancel(pipe);
+            return "";
+        }
+        if (!pending_) {
+            ResetEvent(ready_.get());
+            DWORD received = 0U;
+            if (ReadFile(pipe, buffer_, sizeof(buffer_), &received, &operation_)) {
+                *eof = received == 0U;
+                return std::string(buffer_, received);
+            }
+            const DWORD error = GetLastError();
+            if (is_win32_pipe_closed_error(error)) {
+                *eof = true;
+                return "";
+            }
+            if (error != ERROR_IO_PENDING)
+                throw std::runtime_error(last_error_message("ReadFile(exec output)"));
+            pending_ = true;
+        }
+        HANDLE events[] = {cancelled_.get(), ready_.get()};
+        const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
+        if (ready == WAIT_TIMEOUT)
+            return "";
+        if (ready == WAIT_OBJECT_0) {
+            finish_cancel(pipe);
+            return "";
+        }
+        if (ready != WAIT_OBJECT_0 + 1U) {
+            finish_cancel(pipe);
+            throw std::runtime_error(last_error_message("WaitForMultipleObjects(exec output)"));
+        }
+        DWORD received = 0U;
+        const BOOL completed = GetOverlappedResult(pipe, &operation_, &received, FALSE);
+        pending_ = false;
+        if (!completed) {
+            const DWORD error = GetLastError();
+            if (is_win32_pipe_closed_error(error)) {
+                *eof = true;
+                return "";
+            }
+            throw std::runtime_error(last_error_message("GetOverlappedResult(exec output)"));
+        }
+        *eof = received == 0U;
+        return std::string(buffer_, received);
+    }
+
+private:
+    void finish_cancel(HANDLE pipe) {
+        if (!pending_)
+            return;
+        cancel_io_(pipe); // Same thread which submitted this OVERLAPPED operation.
+        DWORD ignored = 0U;
+        (void)GetOverlappedResult(pipe, &operation_, &ignored, TRUE);
+        pending_ = false;
+    }
+    UniqueHandle ready_;
+    UniqueHandle cancelled_;
+    typedef BOOL(WINAPI* CancelIoFn)(HANDLE);
+    CancelIoFn cancel_io_ = nullptr;
+    OVERLAPPED operation_{};
+    char buffer_[16384];
+    bool pending_ = false;
+};
+
 UniqueHandle duplicate_non_inheritable_handle(HANDLE handle, const char* label) {
     HANDLE duplicate = nullptr;
     if (DuplicateHandle(
@@ -468,9 +634,14 @@ public:
           simulate_missing_pipe_eof_(simulate_missing_pipe_eof)
 #endif
     {
+        if (needs_pipe_eof_fallback_ && !output_drain_event_.valid())
+            throw std::runtime_error(last_error_message("CreateEvent(legacy output drain)"));
     }
 
-    ~Win32ProcessSession() override { terminate(); }
+    ~Win32ProcessSession() override {
+        output_reader_.finish(stdout_read_.get());
+        terminate();
+    }
 
     void write_stdin(const std::string& chars) override {
         UniqueHandle input;
@@ -495,32 +666,36 @@ public:
     }
 
     std::string read_output(bool block, bool* eof, std::string* carry) override {
-        std::string output =
-            read_console_output(stdout_read_.get(), block && !needs_pipe_eof_fallback_, eof, carry);
+        *eof = false;
+        if (output_reader_.cancelled())
+            return "";
+        if (!needs_pipe_eof_fallback_) {
+            return canonical_filter_.push(decode_console_output_chunk(
+                output_reader_.read(stdout_read_.get(), block ? INFINITE : 0U, eof),
+                carry
+            ));
+        }
+        // Win9x lacks a named-pipe server and can keep detached COMMAND.COM
+        // writers open. Preserve that backend's existing 25ms fallback, with
+        // cancellation as an event wake rather than a new polling mechanism.
+        std::string output = read_console_output(stdout_read_.get(), false, eof, carry);
 #ifdef REMOTE_EXEC_CPP_TESTING
-        if (simulate_missing_pipe_eof_) {
+        if (simulate_missing_pipe_eof_)
             *eof = false;
-        }
 #endif
-        // Windows 9x can leave detached COMMAND.COM pipes open after exit.
-        // The store allows late output before requesting descendant cleanup.
-        // After that cleanup, drain the remaining bytes and end the stream
-        // even when PeekNamedPipe never reports that its writer has closed.
         if (block && output.empty() && !*eof) {
-            if (output_drain_event_.valid()) {
-                WaitForSingleObject(output_drain_event_.get(), WINDOWS_PIPE_READ_POLL_MS);
-            } else {
-                platform::sleep_ms(WINDOWS_PIPE_READ_POLL_MS);
-            }
+            HANDLE events[] = {output_reader_.cancellation_event(), output_drain_event_.get()};
+            WaitForMultipleObjects(2U, events, FALSE, WINDOWS_PIPE_READ_POLL_MS);
         }
-        if (needs_pipe_eof_fallback_ && output.empty() && output_drain_finished_.load()) {
-            // Cleanup can wake a reader whose last peek preceded the final
-            // write. Consume those bytes before synthesizing EOF.
+        if (output_reader_.cancelled())
+            return "";
+        if (output.empty() && output_drain_finished_.load()) {
             output = read_console_output(stdout_read_.get(), false, eof, carry);
             *eof = output.empty();
         }
         return canonical_filter_.push(output);
     }
+    void cancel_output() override { output_reader_.cancel(); }
 
     std::string flush_carry(std::string* carry) override {
         std::string output = canonical_filter_.push(flush_console_output_carry(carry));
@@ -607,6 +782,7 @@ public:
     }
 
 private:
+    CancellablePipeReader output_reader_;
     CanonicalTextFilter canonical_filter_;
     BasicMutex stop_mutex_;
     UniqueHandle process_handle_;
@@ -877,7 +1053,10 @@ public:
           stdout_read_(std::move(stdout_read)), stdin_write_timeout_ms_(stdin_write_timeout_ms),
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
-    ~WinptyProcessSession() override { terminate(); }
+    ~WinptyProcessSession() override {
+        output_reader_.finish(stdout_read_.get());
+        terminate();
+    }
 
     void write_stdin(const std::string& chars) override {
         UniqueHandle input;
@@ -918,41 +1097,6 @@ public:
             std::string output = flush_due_output();
             if (!output.empty())
                 return output;
-            if (!read_event_.valid()) {
-                read_event_.reset(CreateEvent(nullptr, TRUE, FALSE, nullptr));
-                ZeroMemory(&read_overlapped_, sizeof(read_overlapped_));
-                read_overlapped_.hEvent = read_event_.get();
-            }
-            if (!read_pending_) {
-                ResetEvent(read_event_.get());
-                DWORD received = 0U;
-                const BOOL ok = ReadFile(
-                    stdout_read_.get(),
-                    read_buffer_,
-                    sizeof(read_buffer_),
-                    &received,
-                    &read_overlapped_
-                );
-                if (ok) {
-                    if (!received) {
-                        *eof = true;
-                        return flush_carry(carry);
-                    }
-                    output = filter_raw(std::string(read_buffer_, received), carry);
-                    if (!output.empty())
-                        return output;
-                    continue;
-                }
-                const auto error = GetLastError();
-                if (error != ERROR_IO_PENDING) {
-                    if (is_win32_pipe_closed_error(error)) {
-                        *eof = true;
-                        return flush_carry(carry);
-                    }
-                    throw std::runtime_error(last_error_message("ReadFile(winpty)"));
-                }
-                read_pending_ = true;
-            }
             DWORD wait = block ? INFINITE : 0U;
             const auto deadline = output_filter_.next_deadline_ms();
             if (block && deadline) {
@@ -961,35 +1105,16 @@ public:
                     deadline <= now ? 0U : std::min<std::uint64_t>(deadline - now, 0xfffffffeU)
                 );
             }
-            const auto ready = WaitForSingleObject(read_event_.get(), wait);
-            if (ready == WAIT_TIMEOUT) {
-                if (!block)
-                    return flush_due_output();
-                continue;
-            }
-            DWORD received = 0U;
-            if (ready != WAIT_OBJECT_0
-                || !GetOverlappedResult(stdout_read_.get(), &read_overlapped_, &received, FALSE)) {
-                const auto error = GetLastError();
-                read_pending_ = false;
-                if (is_win32_pipe_closed_error(error) || error == ERROR_OPERATION_ABORTED) {
-                    *eof = true;
-                    return flush_carry(carry);
-                }
-                throw std::runtime_error(last_error_message("GetOverlappedResult(winpty)"));
-            }
-            read_pending_ = false;
-            if (!received) {
-                *eof = true;
-                return flush_carry(carry);
-            }
-            output = filter_raw(std::string(read_buffer_, received), carry);
-            if (!output.empty())
-                return output;
-            if (!block)
+            output = filter_raw(output_reader_.read(stdout_read_.get(), wait, eof), carry);
+            if (output_reader_.cancelled())
+                return "";
+            if (*eof)
+                return output + flush_carry(carry);
+            if (!output.empty() || !block)
                 return output;
         }
     }
+    void cancel_output() override { output_reader_.cancel(); }
 
     std::string flush_carry(std::string* carry) override {
         const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
@@ -1065,10 +1190,7 @@ private:
         TerminateProcess(process_handle_.get(), 1);
     }
 
-    UniqueHandle read_event_;
-    OVERLAPPED read_overlapped_{};
-    char read_buffer_[16384];
-    bool read_pending_ = false;
+    CancellablePipeReader output_reader_;
     BasicMutex stop_mutex_;
     UniqueWinpty winpty_;
     UniqueHandle process_handle_;
@@ -1134,7 +1256,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     }
 
     BasicLockGuard launch_lock(inherited_handle_launch_mutex());
-    PipePair stdout_pipe = create_pipe_pair("CreatePipe(stdout)");
+    PipePair stdout_pipe = create_output_pipe_pair();
     PipePair stdin_pipe = create_pipe_pair("CreatePipe(stdin)");
     make_handle_non_inheritable(&stdout_pipe.read_end, "DuplicateHandle(stdout)");
     make_handle_non_inheritable(&stdin_pipe.write_end, "DuplicateHandle(stdin)");

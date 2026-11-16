@@ -4300,6 +4300,7 @@ void test_transcript_quota_details_over_mux() {
 }
 
 #ifndef _WIN32
+#include "test_exec_abandon.h"
 #include "test_mux_session_lifecycle.h"
 #include "test_mux_transcript_lifecycle.h"
 #include "test_transfer_lifecycle.h"
@@ -4307,6 +4308,8 @@ void test_transcript_quota_details_over_mux() {
 
 int main(int argc, char** argv) {
 #ifndef _WIN32
+    if (run_exec_escape_fixture(argc, argv))
+        return 0;
     if ((argc == 4 || argc == 6) && std::string(argv[1]) == "--client") {
         return run_mux_client(argv[2], argv[3], argc == 6 ? argv[4] : "", argc == 6 ? argv[5] : "");
     }
@@ -4340,6 +4343,7 @@ int main(int argc, char** argv) {
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
+    test_exec_abandon_lifecycle(argv[0]);
     test_broker_liveness_and_disconnected_owner_deadlines();
     test_exec_global_cap_reports_daemon_details();
     test_forward_quota_details_over_mux();

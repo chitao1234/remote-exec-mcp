@@ -522,6 +522,13 @@ public:
         return pid_ > 0;
     }
 
+    void cancel_output() override {
+        // POSIX capture runs on the owner loop, which removes its registration
+        // before closing these handles. There is no concurrent blocking reader.
+        output_read_.reset();
+        input_write_.reset();
+    }
+
     int output_fd() const override {
         const int read_fd = output_read_.valid() ? output_read_.get() : input_write_.get();
         return tty_ ? read_fd : output_read_.get();

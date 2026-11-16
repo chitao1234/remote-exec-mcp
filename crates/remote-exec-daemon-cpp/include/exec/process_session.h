@@ -53,6 +53,10 @@ public:
     virtual void wait_for_exit(int* exit_code, int* signal) = 0;
     virtual void terminate() = 0;
     virtual bool terminate_descendants() { return false; }
+    // Explicit abandonment only: wake a blocking reader without depending on
+    // EOF from inherited writers. The caller cancels its capture interest first
+    // and joins the actual reader before destroying this backend.
+    virtual void cancel_output() = 0;
     // Descriptor that becomes readable when output is available, or -1 when
     // the platform cannot expose a pollable descriptor (Windows pipes/winpty).
     virtual int output_fd() const { return -1; }
