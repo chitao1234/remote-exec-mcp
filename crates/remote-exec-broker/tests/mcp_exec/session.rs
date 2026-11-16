@@ -575,9 +575,9 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("max_exec_sessions = 1")
             .await;
-    fixture
-        .set_exec_attach_delay(std::time::Duration::from_secs(30))
-        .await;
+    // Keep both the initial stream and any cleanup attach behind a live gate.
+    // A copied sleep duration would leave cleanup asleep after this test unblocks it.
+    fixture.block_exec_attach(true);
     let request = fixture
         .cancellable_tool_call(
             "exec_command",
@@ -610,9 +610,7 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
         .await,
         support::test_helpers::ReadinessWaitOutcome::Ready
     );
-    fixture
-        .set_exec_attach_delay(std::time::Duration::ZERO)
-        .await;
+    fixture.block_exec_attach(false);
     let next = fixture
         .call_tool(
             "exec_command",
