@@ -614,8 +614,9 @@ void MuxConnection::reset_stream(std::uint32_t stream_id) {
     }
     discard_pending(stream_id);
     core_.reset_stream(stream_id);
-    if (session_)
-        session_->on_stream_reset(stream_id);
+    const auto session = session_; // Match dispatch_events across a reentrant close.
+    if (session)
+        session->on_stream_reset(stream_id);
     request_pump();
 }
 

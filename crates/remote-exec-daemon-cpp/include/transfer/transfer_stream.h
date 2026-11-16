@@ -118,6 +118,7 @@ public:
     ExportStream& operator=(const ExportStream&) = delete;
 
 private:
+    enum class EntryPhase { None, DirectoryEnd, File, Symlink };
     bool begin_next_root(ExportStep* step);
     bool next_entry(ExportStep* step, std::string* error);
     void start_entry(const std::string& relative);
@@ -132,9 +133,7 @@ private:
     std::size_t root_index_;
     bool root_started_;
     bool root_entry_emitted_;
-    bool pending_directory_entry_end_;
-    bool entry_open_;
-    bool entry_is_file_;
+    EntryPhase entry_phase_;
     std::string entry_path_;
     FILE* file_;
     std::uint64_t entry_remaining_;
@@ -170,6 +169,7 @@ public:
     ImportWriter& operator=(const ImportWriter&) = delete;
 
 private:
+    enum class EntryPhase { None, Directory, File, Symlink };
     struct PendingDirectory {
         std::string path;
         remote_exec::wire::Optional<std::uint32_t> mode;
@@ -190,9 +190,7 @@ private:
     std::vector<std::set<std::string>> written_;
     std::size_t current_root_;
     bool has_current_root_;
-    bool entry_open_;
-    bool current_is_file_;
-    bool current_is_directory_;
+    EntryPhase entry_phase_;
     FILE* current_file_;
     std::string current_path_;
     std::string current_rel_;

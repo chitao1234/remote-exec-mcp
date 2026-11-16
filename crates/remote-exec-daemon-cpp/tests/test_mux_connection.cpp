@@ -1840,6 +1840,9 @@ void test_transfer_roundtrip_over_mux() {
     test_fs::create_directories(source / "sub");
     test_fs::write_file_bytes(source / "a.txt", "hello");
     test_fs::write_file_bytes(source / "sub" / "b.txt", "world");
+    test_fs::write_file_bytes(source / "empty-file", "");
+    test_fs::create_directories(source / "empty-directory");
+    test_fs::create_symlink("a.txt", source / "link");
     const test_fs::path destination = root / "destination";
     test_fs::create_directories(destination);
 
@@ -2006,6 +2009,9 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(import_complete);
     TEST_ASSERT(read_text_file(destination / "source" / "a.txt") == "hello");
     TEST_ASSERT(read_text_file(destination / "source" / "sub" / "b.txt") == "world");
+    TEST_ASSERT(read_text_file(destination / "source" / "empty-file").empty());
+    TEST_ASSERT(test_fs::is_directory(destination / "source" / "empty-directory"));
+    TEST_ASSERT(test_fs::read_symlink(destination / "source" / "link").string() == "a.txt");
 
     const auto open_import = [&](const remote_exec::wire::ImportOpen& request,
                                  remote_exec::wire::TransferAccept* accepted) {

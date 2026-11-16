@@ -85,6 +85,9 @@ public:
     MuxSession& operator=(const MuxSession&) = delete;
 
 private:
+    // Derived from the existing loop-owned handlers, never stored separately.
+    enum class StreamRole { None, Control, Request, Exec, Transcript, Export, Import, Forward };
+    StreamRole stream_role(std::uint32_t stream_id) const;
     struct StreamState {
         StreamState()
             : input(), handled(false), startup(), registering_forward(),

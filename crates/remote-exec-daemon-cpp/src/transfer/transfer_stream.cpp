@@ -613,9 +613,9 @@ ExportStream::ExportStream(
     : error_(), export_request_(export_request), root_plan_(root_plan),
       warnings_(std::move(warnings)), matcher_(new transfer_glob::Matcher(export_request.exclude)),
       dir_stack_(), ancestor_inodes_(), root_index_(0U), root_started_(false),
-      root_entry_emitted_(false), pending_directory_entry_end_(false), entry_open_(false),
-      entry_is_file_(false), entry_path_(), file_(nullptr), entry_remaining_(0U), bytes_(0U),
-      entries_(0U), max_bytes_(export_request.limits.max_archive_bytes),
+      root_entry_emitted_(false), entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr),
+      entry_remaining_(0U), bytes_(0U), entries_(0U),
+      max_bytes_(export_request.limits.max_archive_bytes),
       max_entry_bytes_(export_request.limits.max_entry_bytes), pending_entries_(0U),
       complete_(false) {
     if (root_plan_.size() != export_request_.prepared.size()) {
@@ -716,8 +716,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
                 fill_symlink_entry(&step->entry_start, relative, target);
                 start_entry(relative);
-                entry_open_ = true;
-                entry_is_file_ = false;
+                entry_phase_ = EntryPhase::Symlink;
                 entry_path_ = path;
                 return true;
             }
@@ -776,7 +775,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             step->entry_start = remote_exec::wire::EntryStart();
             step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
             fill_directory_entry(&step->entry_start, relative, metadata);
-            pending_directory_entry_end_ = true;
+            entry_phase_ = EntryPhase::DirectoryEnd;
             return true;
         }
         if (!metadata.is_regular_file) {
@@ -800,8 +799,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
         fill_file_entry(&step->entry_start, relative, metadata);
         start_entry(relative);
-        entry_open_ = true;
-        entry_is_file_ = true;
+        entry_phase_ = EntryPhase::File;
         entry_path_ = path;
         entry_remaining_ = metadata.size;
         return true;
@@ -829,13 +827,13 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
         if (!root_started_) {
             return begin_next_root(step);
         }
-        if (pending_directory_entry_end_) {
-            pending_directory_entry_end_ = false;
+        if (entry_phase_ == EntryPhase::DirectoryEnd) {
+            entry_phase_ = EntryPhase::None;
             step->kind = ExportStep::EntryEnd;
             return true;
         }
-        if (entry_open_) {
-            if (entry_is_file_ && entry_remaining_ > 0U) {
+        if (entry_phase_ != EntryPhase::None) {
+            if (entry_phase_ == EntryPhase::File && entry_remaining_ > 0U) {
                 const std::size_t wanted = static_cast<std::size_t>(
                     std::min<std::uint64_t>(entry_remaining_, EXPORT_CHUNK_BYTES)
                 );
@@ -864,8 +862,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 std::fclose(file_);
                 file_ = nullptr;
             }
-            entry_open_ = false;
-            entry_is_file_ = false;
+            entry_phase_ = EntryPhase::None;
             entry_path_.clear();
             step->kind = ExportStep::EntryEnd;
             return true;
@@ -1073,11 +1070,11 @@ PreparedImport prepare_import(
 
 ImportWriter::ImportWriter(const PreparedImport& plan)
     : plan_(plan), roots_started_(plan.root_paths.size(), false), written_(plan.root_paths.size()),
-      current_root_(0U), has_current_root_(false), entry_open_(false), current_is_file_(false),
-      current_is_directory_(false), current_file_(nullptr), current_path_(), current_rel_(),
-      current_size_(0U), current_written_(0U), current_has_mode_(false), current_mode_(0U),
-      entries_(0U), accepted_entries_(0U), files_(0U), directories_(0U), bytes_(0U),
-      committed_roots_(), modified_(false), finished_(false),
+      current_root_(0U), has_current_root_(false), entry_phase_(EntryPhase::None),
+      current_file_(nullptr), current_path_(), current_rel_(), current_size_(0U),
+      current_written_(0U), current_has_mode_(false), current_mode_(0U), entries_(0U),
+      accepted_entries_(0U), files_(0U), directories_(0U), bytes_(0U), committed_roots_(),
+      modified_(false), finished_(false),
       terminal_state_(remote_exec::wire::DestinationState::Unchanged),
       names_(new DestinationNames(plan.limits)), pending_directories_(plan.root_paths.size()),
       warnings_() {
@@ -1133,7 +1130,7 @@ void ImportWriter::commit_current_root() {
 
 void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name) {
     check_active();
-    if (entry_open_ || current_file_ != nullptr) {
+    if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer root changed during an entry");
     }
     if (root_index >= plan_.root_paths.size()) {
@@ -1190,7 +1187,7 @@ void ImportWriter::remove_existing(const std::string& path) {
 
 void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     check_active();
-    if (entry_open_ || current_file_ != nullptr) {
+    if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry already open");
     }
     const std::size_t index = entry.root_index;
@@ -1235,8 +1232,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     current_rel_ = rel;
     current_size_ = entry.size;
     current_written_ = 0U;
-    current_is_file_ = false;
-    current_is_directory_ = false;
     current_has_mode_ = entry.mode.has;
     current_mode_ = entry.mode.has ? entry.mode.value : 0U;
 
@@ -1263,7 +1258,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             modified_ = true;
         }
         transfer_filesystem::make_directory_if_missing(path);
-        current_is_directory_ = true;
     } else if (entry.kind == remote_exec::wire::EntryKind::File) {
         path_utils::PathMetadata existing;
         if (path_utils::path_metadata_no_follow(path, &existing)) {
@@ -1294,7 +1288,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
                 "unable to create destination file `" + path + "`"
             );
         }
-        current_is_file_ = true;
     } else {
         if (!entry.symlink_target.has) {
             throw TransferFailure(TransferRpcCode::BadRequest, "symlink entry is missing a target");
@@ -1324,7 +1317,9 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     if (!rel.empty())
         names_->remember(path);
     written.insert(entry_key(index, rel));
-    entry_open_ = true;
+    entry_phase_ = entry.kind == remote_exec::wire::EntryKind::Directory ? EntryPhase::Directory
+                   : entry.kind == remote_exec::wire::EntryKind::File    ? EntryPhase::File
+                                                                         : EntryPhase::Symlink;
 }
 
 std::string ImportWriter::entry_key(std::size_t index, const std::string& relative) {
@@ -1354,7 +1349,7 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
 
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
     check_active();
-    if (!entry_open_ || !current_is_file_ || current_file_ == nullptr) {
+    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr) {
         throw TransferFailure(
             TransferRpcCode::BadRequest,
             "transfer data arrived without a file entry"
@@ -1401,10 +1396,10 @@ void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
 
 void ImportWriter::end_entry() {
     check_active();
-    if (!entry_open_) {
+    if (entry_phase_ == EntryPhase::None) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry ended without starting");
     }
-    if (current_is_file_) {
+    if (entry_phase_ == EntryPhase::File) {
         if (current_written_ != current_size_) {
             throw TransferFailure(
                 TransferRpcCode::BadRequest,
@@ -1413,7 +1408,7 @@ void ImportWriter::end_entry() {
         }
         close_current(true);
     }
-    if (current_is_directory_) {
+    if (entry_phase_ == EntryPhase::Directory) {
         PendingDirectory pending;
         pending.path = current_path_;
         pending.mode.has = current_has_mode_;
@@ -1426,9 +1421,7 @@ void ImportWriter::end_entry() {
         ++entries_;
         ++files_;
     }
-    entry_open_ = false;
-    current_is_file_ = false;
-    current_is_directory_ = false;
+    entry_phase_ = EntryPhase::None;
 }
 
 void ImportWriter::remove_unwritten(const std::string& root, const std::set<std::string>& written) {
@@ -1533,7 +1526,7 @@ remote_exec::wire::TransferComplete ImportWriter::summary(
 
 remote_exec::wire::TransferComplete ImportWriter::finish() {
     check_active();
-    if (entry_open_ || current_file_ != nullptr) {
+    if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer ended during an open entry");
     }
     if (std::find(roots_started_.begin(), roots_started_.end(), false) != roots_started_.end()) {
@@ -1565,9 +1558,7 @@ remote_exec::wire::TransferComplete ImportWriter::finish() {
 remote_exec::wire::TransferComplete ImportWriter::abort() {
     if (!finished_) {
         close_current();
-        entry_open_ = false;
-        current_is_file_ = false;
-        current_is_directory_ = false;
+        entry_phase_ = EntryPhase::None;
         // An ordinary failure preserves the first cause while restoring modes
         // best-effort. Cancellation never starts additional mode operations.
         for (std::size_t i = 0U; i < pending_directories_.size(); ++i)

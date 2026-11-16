@@ -317,9 +317,41 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
     TEST_ASSERT(fixture.resets.load() == 0U);
 }
 
+void test_transfer_fin_and_late_events_follow_the_installed_handler() {
+    TransferHarness fixture;
+    const auto accepted = fixture.import(3U);
+    fixture.begin_file(3U, accepted.root_plan[0]);
+    on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
+    const auto failed = fixture.reply(3U);
+    TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
+    TEST_ASSERT(Json::parse(bytes_string(failed.body))["code"] == "bad_request");
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        // The transfer handler has retired. A decoded suffix or queued wake
+        // must not recreate a request handler or affect another live stream.
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::RawData, "late"));
+        fixture.session->on_stream_writable(3U);
+        fixture.session->on_stream_closed(3U);
+        fixture.session->on_stream_reset(3U);
+    });
+    const auto next = fixture.import(5U);
+    fixture.begin_file(5U, next.root_plan[0]);
+    fixture
+        .feed(5U, MessageKind::EntryEnd, remote_exec::wire::encode(remote_exec::wire::EntryEnd()));
+    fixture.feed(
+        5U,
+        MessageKind::TransferComplete,
+        remote_exec::wire::encode(remote_exec::wire::TransferComplete())
+    );
+    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TransferComplete);
+    TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "destination") == "data");
+    TEST_ASSERT(fixture.resets.load() == 0U);
+}
+
 void run_transfer_lifecycle_tests() {
     test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases();
     test_transfer_idle_cancel_owns_cleanup_under_full_pool();
     test_transfer_queued_work_checks_connection_lease();
     test_transfer_export_backpressure_waits_for_writable_without_timer();
+    test_transfer_fin_and_late_events_follow_the_installed_handler();
 }

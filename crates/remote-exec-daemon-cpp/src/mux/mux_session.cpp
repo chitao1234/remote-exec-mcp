@@ -2,6 +2,7 @@
 #include "mux/mux_session_io.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -259,6 +260,7 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
         }
         return;
     }
+    assert(stream_role(stream_id) == StreamRole::None);
     streams_[stream_id] = StreamState();
     if (options_.loop != nullptr) {
         const std::weak_ptr<MuxSession> weak = shared_from_this();
@@ -272,11 +274,32 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     }
 }
 
+MuxSession::StreamRole MuxSession::stream_role(std::uint32_t stream_id) const {
+    StreamRole role = StreamRole::None;
+    const auto claim = [&role](bool present, StreamRole candidate) {
+        if (present) {
+            assert(role == StreamRole::None && "mux stream has more than one handler");
+            role = candidate;
+        }
+    };
+    claim(handshake_stream_seen_ && stream_id == handshake_stream_id_, StreamRole::Control);
+    claim(streams_.count(stream_id) != 0U, StreamRole::Request);
+    claim(exec_attaches_.count(stream_id) != 0U, StreamRole::Exec);
+    claim(transcript_sinks_.count(stream_id) != 0U, StreamRole::Transcript);
+    claim(transfer_exports_.count(stream_id) != 0U, StreamRole::Export);
+    claim(transfer_imports_.count(stream_id) != 0U, StreamRole::Import);
+    // The forward manager's weak index routes to the forward-owned relay. It
+    // does not transfer relay or backend ownership into this classification.
+    claim(forward_ && forward_->owns_stream(stream_id), StreamRole::Forward);
+    return role;
+}
+
 void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data) {
     if (closed_) {
         return;
     }
-    if (handshake_stream_seen_ && stream_id == handshake_stream_id_) {
+    const auto role = stream_role(stream_id);
+    if (role == StreamRole::Control) {
         if (handshake_input_.size() > MAX_STREAM_INPUT_BYTES
             || data.size() > MAX_STREAM_INPUT_BYTES - handshake_input_.size()) {
             send_error(
@@ -299,41 +322,32 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         }
         return;
     }
-
-    if ((forward_ && forward_->owns_stream(stream_id))) {
-        if (forward_) {
-            forward_->on_stream_data(stream_id, data);
-        }
+    switch (role) {
+    case StreamRole::Forward:
+        forward_->on_stream_data(stream_id, data);
         return;
-    }
-
-    if (transfer_exports_.find(stream_id) != transfer_exports_.end()) {
+    case StreamRole::Export:
         handle_transfer_data(stream_id, data, true);
         return;
-    }
-
-    if (transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+    case StreamRole::Import:
         handle_transfer_data(stream_id, data, false);
         return;
-    }
-
-    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+    case StreamRole::Transcript:
         handle_transcript_sink_data(stream_id, data);
         return;
-    }
-
-    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
+    case StreamRole::Exec:
         handle_exec_attach_data(stream_id, data);
         return;
-    }
-
-    std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
-    if (it == streams_.end()) {
-        // A reset can leave already-decoded data events in the current yamux
-        // batch. Only on_stream_opened may create the request owner.
+    case StreamRole::Request:
+        break;
+    case StreamRole::None:
+    case StreamRole::Control:
+        // A reset can leave decoded data in the current yamux batch. Only
+        // on_stream_opened creates the initial request handler.
         return;
     }
-    StreamState& stream = it->second;
+
+    StreamState& stream = streams_.find(stream_id)->second;
     if (stream.handled && !stream.startup) {
         return;
     }
@@ -359,51 +373,49 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
-    if (handshake_stream_seen_ && stream_id == handshake_stream_id_) {
+    switch (stream_role(stream_id)) {
+    case StreamRole::Control:
         if (handshake_ != Handshake::Active || !handshake_input_.empty())
             request_close();
         return;
-    }
-    const auto starting = streams_.find(stream_id);
-    if (starting != streams_.end() && starting->second.startup) {
-        cancel_rpc_timer(stream_id);
-        streams_.erase(starting);
+    case StreamRole::Forward:
+        forward_->on_stream_closed(stream_id);
         return;
-    }
-    if ((forward_ && forward_->owns_stream(stream_id))) {
-        if (forward_) {
-            forward_->on_stream_closed(stream_id);
-        }
-        return;
-    }
-    if (transfer_exports_.count(stream_id) || transfer_imports_.count(stream_id)) {
+    case StreamRole::Export:
+    case StreamRole::Import:
         close_transfer_input(stream_id);
         return;
-    }
-    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
-        const auto state = exec_attaches_[stream_id];
+    case StreamRole::Exec: {
+        const auto state = exec_attaches_.find(stream_id)->second;
         if (!state->input.empty() && options_.reset)
             options_.reset(stream_id);
         drop_exec_attach(stream_id);
         return;
     }
-    if (transcript_sinks_.count(stream_id)) {
+    case StreamRole::Transcript:
         close_transcript_input(stream_id);
         return;
+    case StreamRole::Request: {
+        const auto it = streams_.find(stream_id);
+        if (it->second.startup) {
+            cancel_rpc_timer(stream_id);
+            streams_.erase(it);
+        } else if (!it->second.handled) {
+            // A complete request may half-close while its response is pending.
+            cancel_rpc_timer(stream_id);
+            send_error(
+                stream_id,
+                remote_exec::contract::ErrorKind::InvalidInput,
+                "bad_request",
+                "mux request stream closed before a complete envelope",
+                false
+            );
+            streams_.erase(it);
+        }
+        return;
     }
-    // A request stream may half-close after writing its request; the response is
-    // still sent on the same stream.
-    std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
-    if (it != streams_.end() && !it->second.handled) {
-        cancel_rpc_timer(stream_id);
-        send_error(
-            stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "mux request stream closed before a complete envelope",
-            false
-        );
-        streams_.erase(it);
+    case StreamRole::None:
+        return;
     }
 }
 
@@ -413,34 +425,34 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     }
     cancel_rpc_timer(stream_id);
     cancel_forward_request(stream_id);
-    const auto request = streams_.find(stream_id);
-    if (request != streams_.end() && request->second.interest)
-        request->second.interest->cancel();
-    if (stream_id == handshake_stream_id_) {
+    switch (stream_role(stream_id)) {
+    case StreamRole::Control:
         if (handshake_ != Handshake::Active)
             request_close();
         return;
-    }
-    if ((forward_ && forward_->owns_stream(stream_id))) {
-        if (forward_) {
-            forward_->on_stream_reset(stream_id);
-        }
+    case StreamRole::Forward:
+        forward_->on_stream_reset(stream_id);
         return;
-    }
-    if (transfer_exports_.find(stream_id) != transfer_exports_.end()
-        || transfer_imports_.find(stream_id) != transfer_imports_.end()) {
+    case StreamRole::Export:
+    case StreamRole::Import:
         drop_transfer(stream_id);
         return;
-    }
-    if (exec_attaches_.find(stream_id) != exec_attaches_.end()) {
+    case StreamRole::Exec:
         drop_exec_attach(stream_id);
         return;
-    }
-    if (transcript_sinks_.find(stream_id) != transcript_sinks_.end()) {
+    case StreamRole::Transcript:
         drop_transcript_sink(stream_id);
         return;
+    case StreamRole::Request: {
+        const auto request = streams_.find(stream_id);
+        if (request->second.interest)
+            request->second.interest->cancel();
+        streams_.erase(request);
+        return;
     }
-    streams_.erase(stream_id);
+    case StreamRole::None:
+        return;
+    }
 }
 
 void MuxSession::on_connection_closed() {
@@ -804,14 +816,26 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     dispatch_request(stream_id, kind, body);
     // A preface and the next envelope may share a yamux DATA frame. Transfer
     // the suffix to the installed stream handler rather than discarding it.
-    const auto starting = streams_.find(stream_id);
-    if (!leftover.empty() && starting != streams_.end() && starting->second.startup) {
-        starting->second.input = leftover;
-    }
-    if (!leftover.empty()
-        && (transfer_exports_.count(stream_id) != 0U || transfer_imports_.count(stream_id) != 0U
-            || transcript_sinks_.count(stream_id) != 0U || exec_attaches_.count(stream_id) != 0U)) {
-        on_stream_data(stream_id, leftover);
+    const auto installed = stream_role(stream_id);
+    if (!leftover.empty()) {
+        switch (installed) {
+        case StreamRole::Request: {
+            const auto starting = streams_.find(stream_id);
+            if (starting->second.startup)
+                starting->second.input = leftover;
+            break;
+        }
+        case StreamRole::Export:
+        case StreamRole::Import:
+        case StreamRole::Transcript:
+        case StreamRole::Exec:
+            on_stream_data(stream_id, leftover);
+            break;
+        case StreamRole::None:
+        case StreamRole::Control:
+        case StreamRole::Forward:
+            break;
+        }
     }
 }
 
@@ -1195,12 +1219,29 @@ void MuxSession::begin_exec_output(const std::shared_ptr<ExecAttachState>& state
     pump_exec_attach(state->stream_id);
 }
 void MuxSession::on_stream_writable(std::uint32_t stream_id) {
-    writable_transfer(stream_id);
-    writable_transcript(stream_id);
-    const auto it = exec_attaches_.find(stream_id);
-    if (it != exec_attaches_.end())
-        flush_exec_output(it->second);
+    if (closed_)
+        return;
+    switch (stream_role(stream_id)) {
+    case StreamRole::Export:
+    case StreamRole::Import:
+        writable_transfer(stream_id);
+        return;
+    case StreamRole::Transcript:
+        writable_transcript(stream_id);
+        return;
+    case StreamRole::Exec: {
+        const auto state = exec_attaches_.find(stream_id)->second;
+        flush_exec_output(state);
+        return;
+    }
+    case StreamRole::None:
+    case StreamRole::Control:
+    case StreamRole::Request:
+    case StreamRole::Forward:
+        return;
+    }
 }
+
 void MuxSession::flush_exec_output(const std::shared_ptr<ExecAttachState>& state) {
     while (!state->pending.empty()) {
         const auto& frame = state->pending.front();
