@@ -397,6 +397,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: true,
     },
     ErrorSpec {
+        variant: "ForwardCleanupUnconfirmed",
+        wire: "forward_cleanup_unconfirmed",
+        kind: ErrorKind::Unavailable,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "ForwardAlreadyAttached",
         wire: "forward_already_attached",
         kind: ErrorKind::Conflict,

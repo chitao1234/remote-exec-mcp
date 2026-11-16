@@ -12,6 +12,7 @@ fn all() -> PortForwardFilter {
 fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
     let id = ForwardId::new(name);
     let finished = matches!(state, RuntimeState::Finished { .. });
+    store.records.fetch_add(1, Ordering::Relaxed);
     store.state.write().unwrap().insert(
         id.clone(),
         Arc::new(Mutex::new(RuntimeData {
@@ -35,6 +36,7 @@ fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
             cancel: CancellationToken::new(),
             completion: watch::channel(finished).0,
             active_tcp_streams: 0,
+            record: Arc::new(ForwardRecordPermit(store.records.clone())),
         })),
     );
     id
@@ -93,7 +95,7 @@ async fn batch_cancellation_and_start_transfer_ownership_once() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].forward_id, started);
     assert_eq!(entries[0].phase, ForwardPortPhase::Closing);
-    store.finished(&started);
+    store.finished(&started, None);
     assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closed);
 }
 
@@ -162,7 +164,7 @@ async fn closing_observation_does_not_start_finished_retention_or_expire_live_wo
         "closing",
         RuntimeState::Closing {
             reason: FinishReason::RequestedClose,
-            cleanup_error: None,
+            deadline: tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT,
         },
     );
     let closing = store.list(&all()).await;
@@ -172,7 +174,7 @@ async fn closing_observation_does_not_start_finished_retention_or_expire_live_wo
         Instant::now() + Duration::from_secs(600),
     );
     assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
-    store.finished(&id);
+    store.finished(&id, None);
     assert_eq!(expiry(&store, &id), None);
     // An accepted old Closing snapshot cannot retroactively observe Finished.
     store.handoff(&closing).accept();
@@ -201,11 +203,7 @@ async fn first_terminal_reason_survives_cleanup_and_repeated_close() {
         };
         store.begin_close(&id, first);
         store.begin_close(&id, second);
-        store.cleanup_error(
-            &id,
-            DomainError::new(RpcErrorCode::RequestTimeout, "cleanup retry"),
-        );
-        store.finished(&id);
+        store.finished(&id, None);
         let closed = store.close(&[id.clone()]).await.unwrap();
         assert_eq!(
             closed[0].phase,
@@ -235,7 +233,7 @@ async fn close_keeps_its_result_even_after_history_is_removed() {
     let waiting = tokio::spawn(async move { waiting_store.close(&[waiting_id]).await });
     tokio::task::yield_now().await;
     assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
-    store.finished(&id);
+    store.finished(&id, None);
     // No await between finishing and removal: the waiter still owns the same
     // runtime, independent of whether the registry retains its history.
     store.state.write().unwrap().remove(&id);
@@ -332,7 +330,7 @@ async fn shutdown_closes_live_owner_when_expired_finished_history_exists() {
     let owner_id = id.clone();
     let owner = tokio::spawn(async move {
         cancel.cancelled().await;
-        owner_store.finished(&owner_id);
+        owner_store.finished(&owner_id, None);
     });
     close_all(&store).await;
     owner.await.unwrap();
@@ -340,4 +338,71 @@ async fn shutdown_closes_live_owner_when_expired_finished_history_exists() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].forward_id, id);
     assert_eq!(entries[0].phase, ForwardPortPhase::Closed);
+}
+
+#[tokio::test]
+async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
+    for original in [
+        None,
+        Some(
+            DomainError::new(RpcErrorCode::PortReadFailed, "relay failed")
+                .with_details(serde_json::json!({"source":"relay"})),
+        ),
+    ] {
+        let store = PortForwardStore::default();
+        let id = add(&store, "cleanup", RuntimeState::Opening);
+        store.begin_close(
+            &id,
+            original
+                .clone()
+                .map(FinishReason::Failed)
+                .unwrap_or(FinishReason::RequestedClose),
+        );
+        let cleanup = DomainError::new(
+            RpcErrorCode::ForwardCleanupUnconfirmed,
+            "remote removal is unconfirmed",
+        );
+        store.finished(&id, Some(cleanup.clone()));
+        let terminal = store.list(&all()).await;
+        assert_eq!(terminal[0].phase, ForwardPortPhase::Failed);
+        let error = terminal[0].error.as_ref().unwrap();
+        if let Some(original) = original {
+            assert_eq!(error.code, original.code);
+            assert_eq!(error.details["source"], "relay");
+            assert_eq!(
+                error.details["cleanup"]["code"],
+                "forward_cleanup_unconfirmed"
+            );
+        } else {
+            assert_eq!(*error, cleanup);
+        }
+        assert!(!store.has_forward_involving("listen").await);
+        store.finished(&id, None);
+        let repeated = store.close(&[id]).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(repeated).unwrap(),
+            serde_json::to_value(terminal).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn record_capacity_follows_history_and_real_cleanup_ownership() {
+    let store = PortForwardStore::default();
+    let id = add(&store, "record", finished(FinishReason::RequestedClose));
+    let remote_cleanup = runtime_lock(store.state.read().unwrap().get(&id).unwrap())
+        .record
+        .clone();
+    let terminal = store.list(&all()).await;
+    store.handoff(&terminal).accept();
+    let deadline = expiry(&store, &id).unwrap();
+    PortForwardStore::prune(&mut store.state.write().unwrap(), deadline);
+    assert!(store.list(&all()).await.is_empty());
+    assert_eq!(
+        store.records.load(Ordering::Relaxed),
+        1,
+        "history expiry cannot release actual cleanup capacity"
+    );
+    drop(remote_cleanup);
+    assert_eq!(store.records.load(Ordering::Relaxed), 0);
 }

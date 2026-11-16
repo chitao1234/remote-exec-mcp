@@ -1986,23 +1986,36 @@ async fn close_during_connect_side_outage_releases_the_listener() {
             }),
         )
         .await;
-    assert!(closed.is_error, "offline side cannot confirm cleanup yet");
+    if closed.is_error {
+        // The caller budget can expire while the owner commits its terminal result.
+        assert_eq!(
+            closed.structured_content["error"]["code"],
+            "request_timeout"
+        );
+    }
+    let terminal_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let terminal = loop {
+        assert!(
+            std::time::Instant::now() < terminal_deadline,
+            "close owner failed to finish after its remote deadline"
+        );
+        let listed = cluster
+            .broker
+            .call_tool(
+                "forward_ports",
+                serde_json::json!({
+                    "action":"list", "forward_ids":[forward_id],
+                }),
+            )
+            .await;
+        if listed.structured_content["forwards"][0]["phase"] == "failed" {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(
-        closed.structured_content["error"]["code"],
-        "request_timeout"
-    );
-    let closing = cluster
-        .broker
-        .call_tool(
-            "forward_ports",
-            serde_json::json!({
-                "action":"list", "forward_ids":[forward_id],
-            }),
-        )
-        .await;
-    assert_eq!(
-        closing.structured_content["forwards"][0]["phase"],
-        "closing"
+        terminal.structured_content["forwards"][0]["error"]["code"],
+        "forward_cleanup_unconfirmed"
     );
 
     let started = std::time::Instant::now();
@@ -2022,30 +2035,33 @@ async fn close_during_connect_side_outage_releases_the_listener() {
         }
     }
 
-    // The original owner finishes the missing side once the same daemon
-    // reconnects, without another close call or broker restart.
+    // Reconnect recovers normal target operations without reviving or rewriting
+    // the failed forward. Actual cleanup is independently owned by that target.
     cluster.daemon_b.start_proxy().await;
-    let started = std::time::Instant::now();
-    loop {
-        let listed = cluster
-            .broker
-            .call_tool(
-                "forward_ports",
-                serde_json::json!({
-                    "action":"list", "forward_ids":[forward_id],
-                }),
-            )
-            .await;
-        if listed.structured_content["forwards"][0]["phase"] == "closed" {
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "closing forward did not finish cleanup: {}",
-            listed.text_output
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let recovered = cluster.broker.call_tool_when_connected("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"builder-b", "connect_side":"builder-b",
+        "forwards":[{"listen_endpoint":"127.0.0.1:0", "connect_endpoint":echo_addr.to_string(), "protocol":"tcp"}]
+    })).await;
+    let listed = cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({
+                "action":"list", "forward_ids":[forward_id],
+            }),
+        )
+        .await;
+    assert_eq!(
+        listed.structured_content["forwards"],
+        terminal.structured_content["forwards"]
+    );
+    cluster
+        .broker
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[recovered.forward_id()]}),
+        )
+        .await;
 }
 
 #[tokio::test]

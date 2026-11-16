@@ -42,8 +42,8 @@ async fn missing_forward_capability_is_unsupported_on_remote_and_relay_local() {
             listed.structured_content["forwards"]
                 .as_array()
                 .unwrap()
-                .iter()
-                .all(|entry| entry["phase"] == "closed")
+                .is_empty(),
+            "capability rejection never starts a forward or creates history"
         );
     }
 }
@@ -792,4 +792,135 @@ async fn new_open_preserves_published_and_unread_terminal_history_outside_live_q
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_result() {
+    use std::time::Duration;
+    use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
+
+    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version_and_port_forward_limits(
+        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+        "connection_rotate_after_ms = 100\n[port_forward_limits]\nmax_open_forwards_total = 1\nmax_forward_records = 2\n",
+    ).await;
+    let stub = fixture.forward_stub();
+    let barrier = stub.pause_removes().await;
+    let request = serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[{"listen_endpoint":"127.0.0.1:0","connect_endpoint":"127.0.0.1:9","protocol":"tcp"}]
+    });
+    let open = fixture.call_tool("forward_ports", request.clone()).await;
+    let id = open.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap();
+    let endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
+        .as_str()
+        .unwrap();
+    let original_connections = stub.connection_count();
+    let pending = fixture
+        .cancellable_tool_call(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[id]}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), barrier.entered())
+        .await
+        .unwrap();
+    pending
+        .cancel(Some("caller leaves; target still owns cleanup".into()))
+        .await
+        .unwrap();
+    let finished = poll_until_ready(
+        400,
+        Duration::from_millis(10),
+        || async {
+            let listed = fixture
+                .call_tool(
+                    "forward_ports",
+                    serde_json::json!({"action":"list", "forward_ids":[id]}),
+                )
+                .await;
+            listed.structured_content["forwards"][0]["phase"] == "failed"
+        },
+        || false,
+    )
+    .await;
+    assert_eq!(finished, ReadinessWaitOutcome::Ready);
+    let terminal = fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"list", "forward_ids":[id]}),
+        )
+        .await;
+    assert_eq!(
+        terminal.structured_content["forwards"][0]["error"]["code"],
+        "forward_cleanup_unconfirmed"
+    );
+    let listener = tokio::net::TcpListener::bind(endpoint)
+        .await
+        .expect("local listener must actually have stopped");
+    assert_eq!(
+        stub.registration_count().await,
+        1,
+        "remote cleanup remains genuinely unconfirmed"
+    );
+    let rotated = poll_until_ready(
+        400,
+        Duration::from_millis(10),
+        || async { stub.connection_count() > original_connections },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        rotated,
+        ReadinessWaitOutcome::Ready,
+        "unconfirmed remote cleanup must not block connection rotation"
+    );
+    let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let next = loop {
+        let result = fixture
+            .raw_call_tool("forward_ports", request.clone())
+            .await;
+        if !result.is_error {
+            break result;
+        }
+        let message = result.structured_content["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            message.ends_with(" is reconnecting")
+                && tokio::time::Instant::now() < dispatch_deadline,
+            "new open failed: {}",
+            result.text_output
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let next_id = next.structured_content["forwards"][0]["forward_id"].clone();
+    barrier.release();
+    tokio::time::timeout(Duration::from_secs(3), stub.wait_removed(id))
+        .await
+        .expect("cleanup resumes without a second close");
+    fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[next_id]}),
+        )
+        .await;
+    let repeated = fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"close", "forward_ids":[id]}),
+        )
+        .await;
+    assert_eq!(
+        repeated.structured_content["forwards"], terminal.structured_content["forwards"],
+        "late acknowledgement cannot rewrite the terminal result"
+    );
+    let full = fixture.raw_call_tool("forward_ports", request).await;
+    assert!(full.is_error);
+    assert_eq!(
+        full.structured_content["error"]["details"]["resource"], "forward_records",
+        "retained history has a separate explicit capacity error"
+    );
+    drop(listener);
 }

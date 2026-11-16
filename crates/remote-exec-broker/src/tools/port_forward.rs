@@ -86,7 +86,12 @@ async fn open_forwards(
     );
 
     let listen_side = state.port_forward_side(&listen_side_name).await?;
-    let connect_side = state.port_forward_side(&connect_side_name).await?;
+    let connect_side = if listen_side_name == connect_side_name {
+        // One target must use one verified identity snapshot for both roles.
+        listen_side.clone()
+    } else {
+        state.port_forward_side(&connect_side_name).await?
+    };
     let forwards = forwards
         .iter()
         .map(crate::port_forward::normalize_spec)
@@ -213,7 +218,7 @@ fn format_forward_ports_text(result: &ForwardPortsResult) -> String {
     }
 
     if result.action == ForwardPortsAction::Close {
-        return format_entry_section("Closed port forwards", &result.forwards);
+        return format_entry_section("Port forward close results", &result.forwards);
     }
 
     let (ready, not_ready): (Vec<_>, Vec<_>) =

@@ -85,6 +85,12 @@
       "wire": "forward_limit_exceeded"
     },
     {
+      "kind": "unavailable",
+      "retryable": false,
+      "variant": "ForwardCleanupUnconfirmed",
+      "wire": "forward_cleanup_unconfirmed"
+    },
+    {
       "kind": "conflict",
       "retryable": false,
       "variant": "ForwardAlreadyAttached",

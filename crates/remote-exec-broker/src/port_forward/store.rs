@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ enum RuntimeState {
     },
     Closing {
         reason: FinishReason,
-        cleanup_error: Option<DomainError>,
+        deadline: tokio::time::Instant,
     },
     Finished {
         reason: FinishReason,
@@ -64,6 +65,7 @@ struct RuntimeData {
     cancel: CancellationToken,
     completion: watch::Sender<bool>,
     active_tcp_streams: u64,
+    record: Arc<ForwardRecordPermit>,
 }
 
 impl RuntimeData {
@@ -84,13 +86,9 @@ impl RuntimeData {
                     error.clone(),
                 )
             }
-            RuntimeState::Closing {
-                reason,
-                cleanup_error,
-            } => (
-                ForwardPortPhase::Closing,
-                reason.error().cloned().or_else(|| cleanup_error.clone()),
-            ),
+            RuntimeState::Closing { reason, .. } => {
+                (ForwardPortPhase::Closing, reason.error().cloned())
+            }
             RuntimeState::Finished { reason, .. } => (
                 if reason.error().is_some() {
                     ForwardPortPhase::Failed
@@ -120,7 +118,7 @@ impl RuntimeData {
         ) {
             self.state = RuntimeState::Closing {
                 reason,
-                cleanup_error: None,
+                deadline: tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT,
             };
             self.cancel.cancel();
         }
@@ -136,12 +134,37 @@ impl RuntimeData {
     fn occupies_open_slot(&self) -> bool {
         !matches!(self.state, RuntimeState::Finished { .. })
     }
+
+    fn state_deadline(&self) -> Option<tokio::time::Instant> {
+        match self.state {
+            RuntimeState::Closing { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
 }
 
 /// One registry, containing the resource owner's current runtime facts.
 #[derive(Clone, Default)]
 pub struct PortForwardStore {
     state: Arc<RwLock<HashMap<ForwardId, Arc<Mutex<RuntimeData>>>>>,
+    records: Arc<AtomicUsize>,
+}
+
+/// A single admitted forward keeps this permit through history and actual
+/// remote cleanup. Clones share one slot rather than charging each role.
+pub(crate) struct ForwardRecordPermit(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl ForwardRecordPermit {
+    pub(super) fn test_permit() -> Arc<Self> {
+        Arc::new(Self(Arc::new(AtomicUsize::new(1))))
+    }
+}
+
+impl Drop for ForwardRecordPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Owns a reservation before any remote side effect has started.
@@ -155,6 +178,9 @@ pub struct OpenForwardReservation {
 impl OpenForwardReservation {
     pub fn forward_id(&self) -> &ForwardId {
         &self.forward_id
+    }
+    pub(super) fn record_permit(&self) -> Arc<ForwardRecordPermit> {
+        runtime_lock(&self.runtime).record.clone()
     }
     pub(super) fn start(self) -> anyhow::Result<(ForwardId, CancellationToken)> {
         let state = self
@@ -302,10 +328,22 @@ impl PortForwardStore {
                 "broker open forward limit reached",
             ));
         }
+        if self
+            .records
+            .load(Ordering::Relaxed)
+            .saturating_add(specs.len())
+            > limits.max_forward_records
+        {
+            return Err(limit_error(
+                "forward_records",
+                "broker forward record capacity reached; retained results or remote cleanup still occupy records",
+            ));
+        }
         let mut reservations = Vec::with_capacity(specs.len());
         for spec in specs {
             let forward_id = remote_exec_host::ids::new_forward_id();
             let cancel = CancellationToken::new();
+            self.records.fetch_add(1, Ordering::Relaxed);
             let runtime = Arc::new(Mutex::new(RuntimeData {
                 forward_id: forward_id.clone(),
                 listen_side: listen_side.name().to_owned(),
@@ -317,6 +355,7 @@ impl PortForwardStore {
                 cancel: cancel.clone(),
                 completion: watch::channel(false).0,
                 active_tcp_streams: 0,
+                record: Arc::new(ForwardRecordPermit(self.records.clone())),
             }));
             state.insert(forward_id.clone(), runtime.clone());
             reservations.push(OpenForwardReservation {
@@ -342,9 +381,9 @@ impl PortForwardStore {
             return false;
         };
         let mut runtime = runtime_lock(runtime);
-        if matches!(
+        if !matches!(
             runtime.state,
-            RuntimeState::Closing { .. } | RuntimeState::Finished { .. }
+            RuntimeState::Opening | RuntimeState::Active { .. }
         ) {
             return false;
         }
@@ -385,20 +424,18 @@ impl PortForwardStore {
         }
     }
 
-    pub(super) fn cleanup_error(&self, id: &ForwardId, error: DomainError) {
-        if let Some(runtime) = self
+    pub(super) fn close_deadline(&self, id: &ForwardId) -> tokio::time::Instant {
+        let state = self
             .state
             .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|poison| poison.into_inner());
+        state
             .get(id)
-        {
-            if let RuntimeState::Closing { cleanup_error, .. } = &mut runtime_lock(runtime).state {
-                *cleanup_error = Some(error);
-            }
-        }
+            .and_then(|runtime| runtime_lock(runtime).state_deadline())
+            .unwrap_or_else(tokio::time::Instant::now)
     }
 
-    pub(super) fn finished(&self, id: &ForwardId) {
+    pub(super) fn finished(&self, id: &ForwardId, cleanup_error: Option<DomainError>) {
         let state = self
             .state
             .read()
@@ -407,7 +444,19 @@ impl PortForwardStore {
             let mut runtime = runtime_lock(runtime);
             let old = std::mem::replace(&mut runtime.state, RuntimeState::Opening);
             let reason = match old {
-                RuntimeState::Closing { reason, .. } => reason,
+                RuntimeState::Closing { reason, .. } => match (reason, cleanup_error) {
+                    (FinishReason::Failed(mut original), Some(cleanup)) => {
+                        if !original.details.is_object() {
+                            original.details =
+                                serde_json::json!({"original_details": original.details});
+                        }
+                        original.details["cleanup"] =
+                            serde_json::to_value(cleanup).expect("domain error is serializable");
+                        FinishReason::Failed(original)
+                    }
+                    (reason, None) => reason,
+                    (_, Some(cleanup)) => FinishReason::Failed(cleanup),
+                },
                 RuntimeState::Finished { reason, expires_at } => {
                     runtime.state = RuntimeState::Finished { reason, expires_at };
                     return;
@@ -584,7 +633,9 @@ impl PortForwardStore {
                 .filter_map(|id| {
                     let runtime = state.get(id)?;
                     let data = runtime_lock(runtime);
-                    data.snapshot()?;
+                    if matches!(data.state, RuntimeState::Reserved) {
+                        return None;
+                    }
                     Some((runtime.clone(), data.completion.subscribe()))
                 })
                 .collect()

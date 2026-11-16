@@ -304,9 +304,13 @@ already delivered to a destination is not rolled back.
 
 An accepted close continues if its caller cancels. If close times out, list the
 forward: `phase: "closing"` means cleanup is still pending. Keep its ID until it
-reports `closed` or `failed`. Finished records remain briefly after they are
-first returned, so seeing a terminal entry does not mean its resources remain
-open. Check `error` on failed entries; repeated reads do not extend retention.
+reports `closed` or `failed`. `closed` confirms removal. A failed result with
+`forward_cleanup_unconfirmed` means local forwarding ended but remote release
+is unconfirmed; cleanup continues automatically when that endpoint is reachable.
+Inspect the named side and endpoint before relying on that port being free.
+This detail can also appear under an earlier failure's `error.details.cleanup`.
+Finished records remain briefly after they are first returned; repeated reads
+do not extend retention.
 
 ## Use the CLI
 

@@ -178,12 +178,12 @@ impl BrokerState {
     }
 
     pub(crate) async fn shutdown_connections(&self) {
-        let clients: Vec<_> = self
+        let backends: Vec<_> = self
             .targets
             .values()
-            .filter_map(|target| target.backend().remote_client().cloned())
+            .map(|target| target.backend())
             .collect();
-        futures_util::future::join_all(clients.iter().map(|client| client.shutdown())).await;
+        futures_util::future::join_all(backends.iter().map(|backend| backend.shutdown())).await;
         if let Some(reverse) = &self._reverse_transport {
             reverse.shutdown().await;
         }

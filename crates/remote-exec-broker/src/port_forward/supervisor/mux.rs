@@ -80,6 +80,7 @@ pub(super) async fn open_mux_forward(
     let connect_link = connect_side
         .daemon_link()
         .ok_or_else(|| unavailable(&connect_side, "connect link unavailable"))?;
+    let record = reservation.record_permit();
     let (forward_id, cancel) = reservation.start()?;
     let (prepared_tx, prepared_rx) = oneshot::channel();
     let mut registration = MuxForwardRegistration {
@@ -241,21 +242,21 @@ pub(super) async fn open_mux_forward(
                 }
             }
         }
-        // Each cleanup side keeps its own progress; an offline endpoint cannot
-        // hold the reachable side's listener open. Unwinding does not lose receipts.
-        loop {
-            let cleanup =
-                cleanup_forward(&forward_id, &listen_side, &connect_side, &receipts, &store);
-            if AssertUnwindSafe(cleanup).catch_unwind().await.is_ok() {
-                break;
-            }
-            store.cleanup_error(
-                &forward_id,
-                DomainError::new(RpcErrorCode::Internal, "forward cleanup panicked; retrying"),
-            );
-            tokio::time::sleep(RECONNECT_RETRY).await;
-        }
-        store.finished(&forward_id);
+        drop(inbound);
+        drop(inbound_tx);
+        // Release actual local relay resources before giving up the live slot.
+        // Target owners retain remote cleanup beyond this forward's deadline.
+        let cleanup_error = cleanup_forward(
+            &forward_id,
+            &listen_side,
+            &connect_side,
+            &receipts,
+            record,
+            store.close_deadline(&forward_id),
+            &registration,
+        )
+        .await;
+        store.finished(&forward_id, cleanup_error);
     });
     prepared_rx.await.map_err(|_| {
         DomainError::new(
@@ -424,56 +425,127 @@ async fn wait_for_link(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cleanup transfers concrete ownership once"
+)]
 async fn cleanup_forward(
     id: &ForwardId,
     listen: &SideHandle,
     connect: &SideHandle,
     receipts: &RegistrationReceipts,
-    store: &PortForwardStore,
-) {
-    tokio::join!(
-        cleanup_side(id, listen, &receipts.listen, store),
-        cleanup_side(id, connect, &receipts.connect, store)
-    );
+    record: Arc<super::super::store::ForwardRecordPermit>,
+    deadline: tokio::time::Instant,
+    registration: &MuxForwardRegistration,
+) -> Option<DomainError> {
+    let listen_receipt = receipts
+        .listen
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    let connect_receipt = receipts
+        .connect
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    let (listen_result, connect_result) = if listen.same_owner(connect) {
+        // ForwardRemove removes both roles on this daemon. Submit one owner even
+        // if its ACK could arrive between two concurrent submissions.
+        let links = listen_receipt.into_iter().chain(connect_receipt).collect();
+        (
+            cleanup_side(id, listen, links, record, deadline).await,
+            Ok(()),
+        )
+    } else {
+        tokio::join!(
+            cleanup_side(
+                id,
+                listen,
+                listen_receipt.into_iter().collect(),
+                record.clone(),
+                deadline
+            ),
+            cleanup_side(
+                id,
+                connect,
+                connect_receipt.into_iter().collect(),
+                record,
+                deadline
+            )
+        )
+    };
+    let mut unconfirmed = Vec::new();
+    for (side, role, endpoint, result) in [
+        (
+            listen,
+            "listen",
+            &registration.listen_endpoint,
+            listen_result,
+        ),
+        (
+            connect,
+            "connect",
+            &registration.connect_endpoint,
+            connect_result,
+        ),
+    ] {
+        if let Err(error) = result {
+            let roles = if listen.same_owner(connect) {
+                vec!["listen", "connect"]
+            } else {
+                vec![role]
+            };
+            unconfirmed.push(serde_json::json!({
+                "side": side.name(), "roles": roles, "endpoint": endpoint, "error": error,
+                "listen_endpoint": registration.listen_endpoint,
+                "connect_endpoint": registration.connect_endpoint,
+            }));
+        }
+    }
+    (!unconfirmed.is_empty()).then(|| {
+        DomainError::new(
+            RpcErrorCode::ForwardCleanupUnconfirmed,
+            "local forward ended; remote resource release is unconfirmed",
+        )
+        .with_details(serde_json::json!({"unconfirmed": unconfirmed}))
+    })
 }
 
 async fn cleanup_side(
     id: &ForwardId,
     side: &SideHandle,
-    receipt: &Mutex<Option<Arc<crate::daemon_link::DaemonLink>>>,
-    store: &PortForwardStore,
-) {
-    let original = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let Some(original) = original else {
-        return;
-    };
-    original.remove_forward_route(id.as_str()).await;
-    let mut changes = side.watch();
+    originals: Vec<Arc<crate::daemon_link::DaemonLink>>,
+    record: Arc<super::super::store::ForwardRecordPermit>,
+    deadline: tokio::time::Instant,
+) -> Result<(), DomainError> {
+    if originals.is_empty() {
+        return Ok(());
+    }
+    for original in &originals {
+        original.detach_forward(id.as_str()).await;
+    }
+    let work = side.cleanup_work(id.clone(), record);
+    let daemon_id = work.daemon_id.clone();
+    let instance_id = work.daemon_instance_id.clone();
+    let mut completion = side.cleanup_handle().submit(work);
+    drop(originals);
     loop {
-        let link = if !original.is_closed() {
-            Some(original.clone())
-        } else {
-            match side.cleanup_link().await {
-                Err(()) => break,
-                Ok(link) => link,
+        if let Some(result) = completion.borrow_and_update().clone() {
+            return result;
+        }
+        match tokio::time::timeout_at(deadline, completion.changed()).await {
+            Ok(Ok(())) => {}
+            _ => {
+                return Err(DomainError::new(
+                    RpcErrorCode::ForwardCleanupUnconfirmed,
+                    "remote forward removal was not confirmed before the close deadline",
+                )
+                .with_target(side.name())
+                .with_instance_id(instance_id)
+                .with_details(serde_json::json!({"daemon_id": daemon_id})));
             }
-        };
-        if let Some(link) = link.filter(|link| !link.is_closed()) {
-            link.remove_forward_route(id.as_str()).await;
-            match link.remove_forward(id.as_str()).await {
-                Ok(()) => break,
-                Err(error) => {
-                    store.cleanup_error(id, domain_error(&error.into_anyhow()));
-                }
-            }
-            tokio::select! { _ = changes.changed() => {}, _ = tokio::time::sleep(RECONNECT_RETRY) => {} }
-        } else if changes.changed().await.is_err() {
-            // This receiver owns no endpoint. A closed watch means its target
-            // runtime has gone away, and no reconnection can install resources.
-            break;
         }
     }
-    *receipt.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -635,5 +707,92 @@ async fn run_relay(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn same_target_different_instances_remove_the_instance_that_actually_registered() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "default_workdir": temp.path(),
+            "exec_replay": {"dir": temp.path().join("replay")},
+        }))
+        .unwrap();
+        let client = crate::local::backend::LocalDaemonClient::new_with_capabilities(
+            "cleanup-test",
+            &config,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let info = client.target_info().await.unwrap();
+        let link = client.daemon_link();
+        let target = crate::TargetHandle::verified(
+            crate::target::TargetBackend::local(client.clone()),
+            None,
+            None,
+            &info,
+        );
+        let listen = SideHandle::target(
+            "local".into(),
+            target.clone(),
+            info.daemon_id.clone(),
+            "previous-instance".into(),
+        );
+        let connect = SideHandle::target(
+            "local".into(),
+            target,
+            info.daemon_id.clone(),
+            info.daemon_instance_id,
+        );
+        let id = remote_exec_host::ids::new_forward_id();
+        let mut request = ForwardRegister {
+            forward_id: id.as_str().into(),
+            role: ForwardRole::Connect,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: "127.0.0.1:0".into(),
+            connect_endpoint: "127.0.0.1:9".into(),
+        };
+        link.register_forward(&request).await.unwrap();
+        let receipts = RegistrationReceipts::default();
+        *receipts.connect.lock().unwrap() = Some(link.clone());
+        let registration = MuxForwardRegistration {
+            forward_id: id.clone(),
+            public_protocol: PublicForwardPortProtocol::Tcp,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: request.listen_endpoint.clone(),
+            connect_endpoint: request.connect_endpoint.clone(),
+            max_streams: 1,
+        };
+        let cleanup = cleanup_forward(
+            &id,
+            &listen,
+            &connect,
+            &receipts,
+            super::super::super::ForwardRecordPermit::test_permit(),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &registration,
+        )
+        .await;
+        assert!(
+            cleanup.is_none(),
+            "actual registration must be removed: {cleanup:?}"
+        );
+        // Merely confirming that the old listen instance disappeared leaves the
+        // new connect role behind, and this changed registration would conflict.
+        request.connect_endpoint = "127.0.0.1:10".into();
+        link.register_forward(&request)
+            .await
+            .expect("new connect role was leaked by merging different instance owners");
+        link.detach_forward(id.as_str()).await;
+        link.remove_forward_cleanup(id.as_str()).await.unwrap();
+        client.shutdown().await;
     }
 }

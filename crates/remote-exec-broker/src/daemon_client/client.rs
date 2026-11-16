@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
 use crate::config::{LivenessConfig, TargetConfig};
+use crate::port_forward::ForwardCleanupHandle;
 use crate::reverse_transport::ReverseTargetConnection;
 use crate::target::CachedTargetHealthStatus;
 
@@ -19,12 +20,23 @@ struct ConnectionLifetime {
     slot: DaemonLinkSlot,
     _identity: super::TargetIdentityBinding,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    cleanup: ForwardCleanupHandle,
+    cleanup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Drop for ConnectionLifetime {
     fn drop(&mut self) {
         self.cancel.cancel();
         self._identity.cancel_candidate();
         self.slot.unavailable();
+        self.cleanup.close();
+        if let Some(task) = self
+            .cleanup_task
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
     }
 }
 
@@ -91,6 +103,8 @@ impl DaemonClient {
                 identity.clone(),
             )
         };
+        let (cleanup, cleanup_worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let cleanup_task = tokio::spawn(cleanup_worker.run());
         Ok(Self {
             link: slot.clone(),
             reverse,
@@ -101,12 +115,15 @@ impl DaemonClient {
                 slot: slot.clone(),
                 _identity: identity,
                 task: std::sync::Mutex::new(Some(task)),
+                cleanup,
+                cleanup_task: std::sync::Mutex::new(Some(cleanup_task)),
             }),
         })
     }
 
     pub(crate) async fn shutdown(&self) {
         self._lifetime.cancel.cancel();
+        self._lifetime.cleanup.close();
         let link = self.link.close_current();
         let task = self
             ._lifetime
@@ -117,10 +134,23 @@ impl DaemonClient {
         if let Some(task) = task {
             let _ = task.await;
         }
+        let cleanup_task = self
+            ._lifetime
+            .cleanup_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(task) = cleanup_task {
+            let _ = task.await;
+        }
         self._lifetime._identity.join_candidate().await;
         if let Some(link) = link {
             link.wait_closed().await;
         }
+    }
+
+    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
+        self._lifetime.cleanup.clone()
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {

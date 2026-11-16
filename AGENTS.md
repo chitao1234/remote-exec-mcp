@@ -223,6 +223,10 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   result that publishes a terminal snapshot starts a fixed 60-second retention;
   subsequent reads do not extend it. Finished records consume no live quota and
   do not prevent connection rotation.
+- Finish a closing forward only after its local relay resources actually end.
+  Closed confirms remote removal; an unconfirmed remote release is a retained
+  failure with cleanup responsibility owned by the target connection runtime.
+  History expiry and caller cancellation must not discard that responsibility.
 - Forwarding reconnect preserves the forward and future listen-side traffic when
   only broker-daemon transport is lost and the daemon stays alive. Active TCP
   streams and UDP per-peer connector state are not preserved.

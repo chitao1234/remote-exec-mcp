@@ -1225,23 +1225,35 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
     }
 
     let close = fixture.close_forward(forward_id.clone()).await;
-    assert!(close.is_error, "offline side cannot confirm cleanup yet");
-    assert_eq!(close.structured_content["error"]["code"], "request_timeout");
-    let closing = fixture
-        .client
-        .call_tool(
-            "forward_ports",
-            &ForwardPortsInput::List {
-                listen_side: None,
-                connect_side: None,
-                forward_ids: vec![ForwardId::new(forward_id.clone())],
-            },
-        )
-        .await
-        .unwrap();
+    if close.is_error {
+        assert_eq!(close.structured_content["error"]["code"], "request_timeout");
+    }
+    let terminal_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let terminal = loop {
+        assert!(
+            std::time::Instant::now() < terminal_deadline,
+            "close owner did not finish"
+        );
+        let listed = fixture
+            .client
+            .call_tool(
+                "forward_ports",
+                &ForwardPortsInput::List {
+                    listen_side: None,
+                    connect_side: None,
+                    forward_ids: vec![ForwardId::new(forward_id.clone())],
+                },
+            )
+            .await
+            .unwrap();
+        if listed.structured_content["forwards"][0]["phase"] == "failed" {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(
-        closing.structured_content["forwards"][0]["phase"],
-        "closing"
+        terminal.structured_content["forwards"][0]["error"]["code"],
+        "forward_cleanup_unconfirmed"
     );
 
     let started = std::time::Instant::now();
@@ -1261,33 +1273,52 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
         }
     }
 
-    // The retained owner finishes the unavailable side when the same daemon
-    // reconnects; no second close or broker restart is required.
     fixture.start_target_proxy(1).await;
-    let started = std::time::Instant::now();
-    loop {
-        let listed = fixture
-            .client
-            .call_tool(
-                "forward_ports",
-                &ForwardPortsInput::List {
-                    listen_side: None,
-                    connect_side: None,
-                    forward_ids: vec![ForwardId::new(forward_id.clone())],
-                },
+    let recovery_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let recovered = loop {
+        let open = fixture
+            .open_forward(
+                CPP_MUX_TARGET_B,
+                CPP_MUX_TARGET_B,
+                "127.0.0.1:0".into(),
+                echo_addr.to_string(),
+                ForwardPortProtocol::Tcp,
             )
-            .await
-            .unwrap();
-        if listed.structured_content["forwards"][0]["phase"] == "closed" {
-            break;
+            .await;
+        if !open.is_error {
+            break open;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "closing forward did not finish cleanup: {}",
-            listed.text_output
+            std::time::Instant::now() < recovery_deadline,
+            "recovered open failed: {}",
+            open.text_output
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    };
+    let listed = fixture
+        .client
+        .call_tool(
+            "forward_ports",
+            &ForwardPortsInput::List {
+                listen_side: None,
+                connect_side: None,
+                forward_ids: vec![ForwardId::new(forward_id.clone())],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.structured_content["forwards"],
+        terminal.structured_content["forwards"]
+    );
+    fixture
+        .close_forward(
+            recovered.structured_content["forwards"][0]["forward_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .await;
 }
 
 #[tokio::test]

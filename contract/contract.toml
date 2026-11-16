@@ -125,6 +125,11 @@ kind = "resource_exhausted"
 retryable = true
 
 [[error]]
+variant = "ForwardCleanupUnconfirmed"
+wire = "forward_cleanup_unconfirmed"
+kind = "unavailable"
+
+[[error]]
 variant = "ForwardAlreadyAttached"
 wire = "forward_already_attached"
 kind = "conflict"

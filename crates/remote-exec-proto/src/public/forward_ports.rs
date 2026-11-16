@@ -133,7 +133,10 @@ pub enum ForwardPortPhase {
     Opening,
     Ready,
     Reconnecting,
+    /// Local resource owners are still stopping or awaiting remote confirmation.
     Closing,
+    /// Local resources ended and remote removal was confirmed.
     Closed,
+    /// Terminal failure; cleanup-unconfirmed errors mean remote release is unknown.
     Failed,
 }

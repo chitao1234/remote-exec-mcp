@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use crate::TargetHandle;
+use remote_exec_proto::port_forward::ForwardId;
+
+use super::{CleanupWork, ForwardCleanupHandle, ForwardRecordPermit};
 
 #[derive(Clone)]
 pub(super) struct SideOwner {
@@ -38,6 +41,29 @@ impl SideWatch {
 }
 
 impl SideHandle {
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.daemon_id == other.daemon_id
+            && self.daemon_instance_id == other.daemon_instance_id
+    }
+
+    pub(super) fn cleanup_handle(&self) -> ForwardCleanupHandle {
+        self.handle.backend().forward_cleanup_handle()
+    }
+
+    pub(super) fn cleanup_work(
+        &self,
+        forward_id: ForwardId,
+        record: Arc<ForwardRecordPermit>,
+    ) -> CleanupWork {
+        CleanupWork {
+            daemon_id: self.daemon_id.clone(),
+            daemon_instance_id: self.daemon_instance_id.clone(),
+            forward_id,
+            record,
+        }
+    }
+
     pub fn target(
         name: String,
         handle: TargetHandle,
@@ -110,35 +136,6 @@ impl SideHandle {
         .with_target(&self.name)
         .with_instance_id(&self.daemon_instance_id)
         .into())
-    }
-
-    pub(super) async fn cleanup_link(
-        &self,
-    ) -> Result<Option<Arc<crate::daemon_link::DaemonLink>>, ()> {
-        let link = self.daemon_link();
-        let info = match link.as_ref().and_then(|link| link.cached_info()) {
-            Some(info) => Some((info.daemon_id, info.daemon_instance_id)),
-            None => self
-                .handle
-                .cached_daemon_info()
-                .await
-                .map(|info| (info.daemon_id, info.daemon_instance_id)),
-        };
-        match info {
-            Some((principal, instance))
-                if principal == self.daemon_id && instance != self.daemon_instance_id =>
-            {
-                Err(())
-            }
-            Some((principal, instance))
-                if principal == self.daemon_id && instance == self.daemon_instance_id =>
-            {
-                Ok(link)
-            }
-            // Another daemon selected via an alias is not proof that the old
-            // daemon's resources disappeared, and must never receive its Remove.
-            _ => Ok(None),
-        }
     }
 
     pub(super) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {

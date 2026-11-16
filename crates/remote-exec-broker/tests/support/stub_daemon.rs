@@ -366,6 +366,7 @@ async fn serve_mux_connection(
     )
     .await?;
     tokio::io::AsyncWriteExt::shutdown(&mut control).await?;
+    state.forward.connected();
 
     loop {
         tokio::select! {

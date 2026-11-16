@@ -697,6 +697,16 @@ impl DaemonLink {
         self.forward_routes.lock().await.remove(forward_id);
     }
 
+    /// Called after broker relay children stop. Local detachment does not prove
+    /// that the daemon released its resource; the target cleanup owner does that.
+    pub(crate) async fn detach_forward(&self, forward_id: &str) {
+        self.remove_forward_route(forward_id).await;
+        self.active_forwards
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(forward_id);
+    }
+
     pub(crate) async fn register_forward(
         &self,
         registration: &ForwardRegister,
@@ -721,23 +731,40 @@ impl DaemonLink {
         Ok(ack.listen_endpoint)
     }
 
-    pub(crate) async fn remove_forward(&self, forward_id: &str) -> Result<(), DaemonClientError> {
-        let removal = ForwardRemove {
-            forward_id: forward_id.to_string(),
-        };
-        let _: ForwardRemoveAck = self
-            .forward_request(
+    /// A cleanup backlog must not pin a link or defer ordinary idle rotation.
+    /// This attempt has its own abort scope and deadline, without normal activity
+    /// counters. Rotation may interrupt it; its target owner then retries.
+    pub(crate) async fn remove_forward_cleanup(
+        &self,
+        forward_id: &str,
+    ) -> Result<(), DaemonClientError> {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut stream = self
+                .handle
+                .open_stream()
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let abort = stream.abort_guard();
+            let _: ForwardRemoveAck = Self::forward_exchange(
+                &mut stream,
                 MessageKind::ForwardRemove,
-                &removal,
+                &ForwardRemove {
+                    forward_id: forward_id.to_string(),
+                },
                 MessageKind::ForwardRemoveAck,
                 forward_id,
             )
             .await?;
-        self.active_forwards
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(forward_id);
-        Ok(())
+            tokio::io::AsyncWriteExt::shutdown(&mut stream)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            abort.disarm();
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("forward cleanup request timed out"))
+        })?
     }
 
     async fn forward_request<Req, Ack>(
@@ -754,32 +781,9 @@ impl DaemonLink {
         let _in_flight = RpcInFlight::new(&self.in_flight);
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let mut stream = self.open_stream().await?;
-            write_json(&mut stream, kind, request)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            let (kind, body) = read_frame(&mut stream)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            if kind == MessageKind::Error {
-                return Err(remote_wire_error(&body));
-            }
-            if kind != expected {
-                return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                    "unexpected forward acknowledgement {}",
-                    kind.name()
-                )));
-            }
-            let value: serde_json::Value = serde_json::from_slice(&body)
-                .map_err(|error| DaemonClientError::Decode(error.into()))?;
-            if value.get("forward_id").and_then(serde_json::Value::as_str)
-                != Some(expected_forward_id)
-            {
-                return Err(DaemonClientError::Decode(anyhow::anyhow!(
-                    "forward acknowledgement belongs to another forward"
-                )));
-            }
-            let value = serde_json::from_value(value)
-                .map_err(|error| DaemonClientError::Decode(error.into()))?;
+            let value =
+                Self::forward_exchange(&mut stream, kind, request, expected, expected_forward_id)
+                    .await?;
             stream.finish().await?;
             Ok(value)
         })
@@ -789,6 +793,46 @@ impl DaemonLink {
                 "forward management request timed out"
             ))
         })?
+    }
+
+    async fn forward_exchange<Req, Ack, S>(
+        stream: &mut S,
+        kind: MessageKind,
+        request: &Req,
+        expected: MessageKind,
+        expected_forward_id: &str,
+    ) -> Result<Ack, DaemonClientError>
+    where
+        Req: Serialize,
+        Ack: DeserializeOwned,
+        S: FrameRead + FrameWrite + Unpin,
+    {
+        write_json(stream, kind, request)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let (kind, body) = read_frame(stream)
+            .await
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        if kind == MessageKind::Error {
+            return Err(remote_wire_error(&body));
+        }
+        if kind != expected {
+            return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "unexpected forward acknowledgement {}",
+                kind.name()
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|error| DaemonClientError::Decode(error.into()))?;
+        if value.get("forward_id").and_then(serde_json::Value::as_str) != Some(expected_forward_id)
+        {
+            return Err(DaemonClientError::Decode(anyhow::anyhow!(
+                "forward acknowledgement belongs to another forward"
+            )));
+        }
+        let value = serde_json::from_value(value)
+            .map_err(|error| DaemonClientError::Decode(error.into()))?;
+        Ok(value)
     }
 
     pub(crate) fn cached_info(&self) -> Option<remote_exec_proto::rpc::TargetInfoResponse> {
@@ -1869,7 +1913,11 @@ mod tests {
         };
         link.register_forward(&registration).await.unwrap();
         assert!(!link.is_idle());
-        link.remove_forward("fwd-rotation-test").await.unwrap();
+        link.detach_forward("fwd-rotation-test").await;
+        assert!(link.is_idle());
+        link.remove_forward_cleanup("fwd-rotation-test")
+            .await
+            .unwrap();
         assert!(link.is_idle());
 
         let _ = shutdown.send(());
@@ -2095,7 +2143,7 @@ pub(crate) mod health_tests {
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
         let requester = link.clone();
-        let next = tokio::spawn(async move { requester.remove_forward("second").await });
+        let next = tokio::spawn(async move { requester.remove_forward_cleanup("second").await });
         let mut second = inbound.recv().await.unwrap();
         assert_eq!(
             read_frame(&mut second).await.unwrap().0,
@@ -2118,7 +2166,8 @@ pub(crate) mod health_tests {
     async fn wrong_forward_reply_fails_only_that_stream() {
         let (link, _handle, mut inbound, _gate) = peer_link().await;
         let requester = link.clone();
-        let pending = tokio::spawn(async move { requester.remove_forward("expected").await });
+        let pending =
+            tokio::spawn(async move { requester.remove_forward_cleanup("expected").await });
         let mut stream = inbound.recv().await.unwrap();
         read_frame(&mut stream).await.unwrap();
         write_json(

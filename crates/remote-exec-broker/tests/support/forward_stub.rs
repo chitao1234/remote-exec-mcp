@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 pub struct ForwardStub {
     registrations: Mutex<HashSet<(String, bool)>>,
     register_calls: AtomicUsize,
+    connections: AtomicUsize,
     register_barrier: Mutex<Option<(usize, Arc<ForwardBarrier>)>>,
-    remove_barrier: Mutex<Option<Arc<ForwardBarrier>>>,
+    remove_barrier: Mutex<Option<(bool, Arc<ForwardBarrier>)>>,
     removed: Mutex<HashSet<String>>,
     changed: Notify,
     suppress_udp_lane: AtomicBool,
@@ -62,6 +63,14 @@ impl ForwardBarrier {
 }
 
 impl ForwardStub {
+    pub fn connected(&self) {
+        self.connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
     pub fn suppress_udp_lane(&self, suppress: bool) {
         self.suppress_udp_lane.store(suppress, Ordering::Release);
     }
@@ -94,8 +103,16 @@ impl ForwardStub {
     }
 
     pub async fn pause_next_remove(&self) -> Arc<ForwardBarrier> {
+        self.pause_remove(false).await
+    }
+
+    pub async fn pause_removes(&self) -> Arc<ForwardBarrier> {
+        self.pause_remove(true).await
+    }
+
+    async fn pause_remove(&self, repeat: bool) -> Arc<ForwardBarrier> {
         let barrier = ForwardBarrier::new();
-        *self.remove_barrier.lock().await = Some(barrier.clone());
+        *self.remove_barrier.lock().await = Some((repeat, barrier.clone()));
         barrier
     }
 
@@ -203,7 +220,14 @@ impl ForwardStub {
             }
             MessageKind::ForwardRemove => {
                 let request: ForwardRemove = serde_json::from_slice(body)?;
-                let barrier = self.remove_barrier.lock().await.take();
+                let barrier = {
+                    let mut pending = self.remove_barrier.lock().await;
+                    if pending.as_ref().is_some_and(|(repeat, _)| *repeat) {
+                        pending.as_ref().map(|(_, barrier)| barrier.clone())
+                    } else {
+                        pending.take().map(|(_, barrier)| barrier)
+                    }
+                };
                 if let Some(barrier) = barrier {
                     barrier.pause(&request.forward_id).await;
                 }

@@ -572,6 +572,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"ForwardUnavailable", "forward_unavailable", ErrorKind::Unavailable, true},
     {"ForwardUnsupported", "forward_unsupported", ErrorKind::Unsupported, false},
     {"ForwardLimitExceeded", "forward_limit_exceeded", ErrorKind::ResourceExhausted, true},
+    {"ForwardCleanupUnconfirmed", "forward_cleanup_unconfirmed", ErrorKind::Unavailable, false},
     {"ForwardAlreadyAttached", "forward_already_attached", ErrorKind::Conflict, false},
     {"InvalidEndpoint", "invalid_endpoint", ErrorKind::InvalidInput, false},
     {"PortBindFailed", "port_bind_failed", ErrorKind::Unavailable, false},

@@ -67,6 +67,9 @@ disable_structured_content = true
 # the daemon's resource limits normally take effect first.
 #[port_forward_limits]
 #max_open_forwards_total = 1000000
+# Records include live forwards, retained results, and unconfirmed cleanup.
+# A full record store rejects new opens without discarding existing outcomes.
+#max_forward_records = 2000000
 #max_forwards_per_side_pair = 1000000
 #max_active_tcp_streams_per_forward = 1000000
 
