@@ -1,6 +1,9 @@
 #include "mux/mux_service.h"
 
+#include "core/event_loop.h"
 #include "core/logging.h"
+#include "exec/exec_service.h"
+#include "platform/platform.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,9 +26,12 @@ MuxService::MuxService(
     std::shared_ptr<TranscriptStore> transcript_store,
     const MuxRpc* mux_rpc
 )
-    : max_connections_(config.max_connections), session_options_(),
+    : max_connections_(config.max_connections),
+      broker_disconnect_ttl_ms_(
+          static_cast<std::uint64_t>(config.broker_disconnect_ttl_seconds) * 1000U
+      ),
+      exec_(exec), session_options_(),
       ownership_(new MuxOwnership(
-          config.max_sessions_per_broker,
           config.max_forward_streams_per_broker,
           static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
       )),
@@ -44,6 +50,12 @@ MuxService::MuxService(
     session_options_.exec = exec;
     session_options_.transcript_store = transcript_store;
     session_options_.pool = pool;
+    if (exec_) {
+        const auto ownership = ownership_;
+        exec_->set_retired_callback([ownership](const std::string& id) {
+            ownership->release_session(id);
+        });
+    }
 }
 
 MuxService::~MuxService() {
@@ -132,6 +144,12 @@ void MuxService::close_all() {
         active_.clear();
         listener_connections_.clear();
         reverse_closed_.clear();
+        for (const auto& entry : current_) {
+            ownership_->expire_owner(entry.second.owner);
+            if (entry.second.timer && !loops_.empty()) {
+                loops_[0]->cancel_timer(entry.second.timer);
+            }
+        }
         current_.clear();
     }
     for (std::size_t i = 0; i < connections.size(); ++i) {
@@ -142,29 +160,108 @@ void MuxService::close_all() {
     }
 }
 
-void MuxService::on_hello(std::uint64_t id, const std::string& broker_id) {
+std::shared_ptr<MuxBrokerOwner> MuxService::on_hello(
+    std::uint64_t id,
+    const std::string& broker_id
+) {
     std::shared_ptr<MuxConnection> previous;
+    std::shared_ptr<MuxBrokerOwner> expired;
+    std::shared_ptr<MuxBrokerOwner> owner;
     {
         BasicLockGuard lock(mutex_);
-        const std::map<std::string, std::uint64_t>::iterator current = current_.find(broker_id);
-        if (current != current_.end() && current->second != id) {
-            const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
-                active_.find(current->second);
-            if (it != active_.end()) {
-                previous = it->second;
+        auto found = current_.find(broker_id);
+        const auto now = platform::monotonic_ms();
+        if (found != current_.end() && found->second.deadline_ms != 0U
+            && found->second.deadline_ms <= now) {
+            expired = found->second.owner;
+            ownership_->expire_owner(expired);
+            if (found->second.timer && !loops_.empty()) {
+                loops_[0]->cancel_timer(found->second.timer);
+            }
+            current_.erase(found);
+        }
+        auto& current = current_[broker_id];
+        if (!current.owner) {
+            current.owner.reset(new MuxBrokerOwner(broker_id));
+        }
+        if (current.timer && !loops_.empty()) {
+            loops_[0]->cancel_timer(current.timer);
+        }
+        if (current.connection_id != 0U && current.connection_id != id) {
+            const auto old = active_.find(current.connection_id);
+            if (old != active_.end()) {
+                previous = old->second;
             }
         }
-        current_[broker_id] = id;
+        owner = current.owner;
+        current.connection_id = id;
+        current.deadline_ms = 0U;
+        current.timer = 0U;
+    }
+    if (expired) {
+        evict_owner(expired);
     }
     if (previous) {
         log_message(
             LOG_ERROR,
             "mux",
-            "broker id `" + broker_id
-                + "` opened a new connection while its previous connection was active; "
-                  "fencing the previous connection (same-broker-id contention)"
+            "same broker opened a replacement connection; fencing the old connection"
         );
         previous->request_close();
+    }
+    return owner;
+}
+
+void MuxService::expire_owner(
+    const std::string& principal,
+    const std::shared_ptr<MuxBrokerOwner>& owner,
+    std::uint64_t now_ms
+) {
+    {
+        BasicLockGuard lock(mutex_);
+        const auto found = current_.find(principal);
+        if (found == current_.end() || found->second.owner != owner
+            || found->second.connection_id != 0U || found->second.deadline_ms == 0U
+            || now_ms < found->second.deadline_ms) {
+            return;
+        }
+        ownership_->expire_owner(owner);
+        if (found->second.timer && !loops_.empty()) {
+            loops_[0]->cancel_timer(found->second.timer);
+        }
+        current_.erase(found);
+    }
+    evict_owner(owner);
+}
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+void MuxService::expire_owners_for_testing(std::uint64_t now_ms) {
+    std::vector<std::pair<std::string, std::shared_ptr<MuxBrokerOwner>>> candidates;
+    {
+        BasicLockGuard lock(mutex_);
+        for (const auto& entry : current_) {
+            if (entry.second.connection_id == 0U) {
+                candidates.push_back(std::make_pair(entry.first, entry.second.owner));
+            }
+        }
+    }
+    for (const auto& entry : candidates) {
+        expire_owner(entry.first, entry.second, now_ms);
+    }
+}
+#endif
+
+void MuxService::evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
+    log_message(
+        LOG_INFO,
+        "mux",
+        "disconnected broker retention expired; evicting resources for `" + owner->principal + "`"
+    );
+    if (forward_registry_) {
+        forward_registry_->evict_owner(owner->token, std::function<void()>());
+    }
+    if (exec_) {
+        exec_->evict_owner_async(owner, std::function<void()>());
     }
 }
 
@@ -194,12 +291,20 @@ void MuxService::on_closed(std::uint64_t id) {
             reverse_closed = reverse->second;
             reverse_closed_.erase(reverse);
         }
-        std::map<std::string, std::uint64_t>::iterator current = current_.begin();
-        while (current != current_.end()) {
-            if (current->second == id) {
-                current_.erase(current++);
-            } else {
-                ++current;
+        for (auto& entry : current_) {
+            auto& current = entry.second;
+            if (current.connection_id != id) {
+                continue;
+            }
+            current.connection_id = 0U;
+            current.deadline_ms = platform::monotonic_ms() + broker_disconnect_ttl_ms_;
+            if (!loops_.empty()) {
+                const auto principal = entry.first;
+                const auto owner = current.owner;
+                current.timer =
+                    loops_[0]->add_timer(current.deadline_ms, [this, principal, owner]() {
+                        expire_owner(principal, owner, platform::monotonic_ms());
+                    });
             }
         }
     }

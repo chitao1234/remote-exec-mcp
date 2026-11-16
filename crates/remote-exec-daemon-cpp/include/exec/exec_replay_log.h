@@ -1,8 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -42,16 +45,26 @@ public:
     std::uint64_t earliest_offset() const;
     std::uint64_t total_bytes() const;
     bool finished() const;
+    std::uint64_t subscribe(const std::function<void()>& changed);
+    void unsubscribe(std::uint64_t subscription);
+    bool has_subscribers() const;
+    bool discarded() const { return discard_.load(); }
+    void fail(const std::string& message);
+    std::string failure() const;
+    std::uint64_t version() const;
 
     struct Snapshot {
         Snapshot()
-            : earliest_offset(0U), total_bytes(0U), finished(false), exit_code(0), signaled(false),
-              wall_time_ms(0U), gaps() {}
+            : discarded(false), earliest_offset(0U), total_bytes(0U), finished(false), exit_code(0),
+              signaled(false), wall_time_ms(0U), gaps() {}
 
+        std::string failure;
+        bool discarded;
         std::uint64_t earliest_offset;
         std::uint64_t total_bytes;
         bool finished;
         int exit_code;
+        int signal;
         bool signaled;
         std::uint64_t wall_time_ms;
         std::vector<ExecReplayGap> gaps;
@@ -68,8 +81,10 @@ public:
 
     const std::string& session_dir() const { return session_dir_; }
     void mark_discard();
+    void discard_files();
 
 private:
+    void changed_locked();
     bool open_file();
     void close_file();
     bool trim_to_locked(std::uint64_t through_offset, bool record_overflow);
@@ -81,6 +96,11 @@ private:
     void remove_session_dir();
 
     mutable BasicMutex mutex_;
+    mutable BasicMutex subscribers_mutex_;
+    std::map<std::uint64_t, std::function<void()>> subscribers_;
+    std::atomic<std::uint64_t> version_{0U};
+    std::uint64_t next_subscription_ = 1U;
+    std::string failure_;
     std::string session_dir_;
     std::string output_path_;
     std::string exit_path_;
@@ -96,5 +116,5 @@ private:
     std::vector<ExecReplayGap> gaps_;
     bool retention_active_;
     std::uint64_t retention_floor_;
-    bool discard_;
+    std::atomic<bool> discard_;
 };

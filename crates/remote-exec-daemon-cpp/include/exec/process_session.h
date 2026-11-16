@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,9 @@ public:
     // and termination mechanics. Callers own daemon session identity and
     // output-drain policy; backends should not mutate the session map.
     virtual void write_stdin(const std::string& chars) = 0;
+    // Nonblocking input used by the POSIX session loop. Zero means WouldBlock.
+    virtual std::size_t write_stdin_some(const char*, std::size_t) { return 0U; }
+    virtual int input_fd() const { return -1; }
     virtual void resize_pty(unsigned short rows, unsigned short cols) = 0;
     virtual std::string read_output(bool block, bool* eof, std::string* carry) = 0;
     virtual std::string flush_carry(std::string* carry) = 0;

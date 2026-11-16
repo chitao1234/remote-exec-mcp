@@ -317,6 +317,10 @@ Mode Connection::mode() const {
     return mode_;
 }
 
+bool Connection::has_stream(std::uint32_t id) const {
+    return find_stream(id) != nullptr;
+}
+
 std::size_t Connection::stream_count() const {
     return streams_.size();
 }

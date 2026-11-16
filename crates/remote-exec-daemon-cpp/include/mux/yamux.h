@@ -123,6 +123,7 @@ public:
 
     Mode mode() const;
     std::size_t stream_count() const;
+    bool has_stream(std::uint32_t id) const;
     std::uint32_t send_window(std::uint32_t stream_id) const;
     std::uint32_t recv_window(std::uint32_t stream_id) const;
 

@@ -310,6 +310,8 @@ HOST_PATH_AUTHORITY_SRCS = \
 
 HOST_EXEC_REPLAY_SRCS = \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
+	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
+	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
@@ -320,6 +322,8 @@ HOST_EXEC_REPLAY_SRCS = \
 
 WINDOWS_EXEC_REPLAY_TEST_SRCS = \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
+	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
+	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_policy.cpp \

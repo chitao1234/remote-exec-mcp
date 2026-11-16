@@ -82,6 +82,7 @@ bool ExecReplayLog::append(const std::string& text) {
         return false;
     }
     total_bytes_ += static_cast<std::uint64_t>(written);
+    changed_locked();
     const std::uint64_t window_floor =
         total_bytes_ > window_bytes_ ? total_bytes_ - window_bytes_ : 0U;
     if (window_floor > earliest_offset_) {
@@ -118,6 +119,7 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset, bool record_ove
         record_gap(old_earliest, aligned);
     }
     earliest_offset_ = aligned;
+    changed_locked();
     return true;
 }
 
@@ -128,6 +130,7 @@ bool ExecReplayLog::finish(int exit_code, int signal, std::uint64_t wall_time_ms
     signal_ = signal;
     exit_code_ = exit_code;
     wall_time_ms_ = wall_time_ms;
+    changed_locked();
     return write_exit_record();
 }
 
@@ -183,10 +186,13 @@ bool ExecReplayLog::finished() const {
 ExecReplayLog::Snapshot ExecReplayLog::snapshot() const {
     BasicLockGuard lock(mutex_);
     Snapshot result;
+    result.discarded = discard_;
+    result.failure = failure();
     result.earliest_offset = earliest_offset_;
     result.total_bytes = total_bytes_;
     result.finished = finished_;
     result.exit_code = exit_code_;
+    result.signal = signal_;
     result.signaled = signaled_;
     result.wall_time_ms = wall_time_ms_;
     result.gaps = gaps_;
@@ -319,4 +325,49 @@ void ExecReplayLog::remove_session_dir() {
 void ExecReplayLog::mark_discard() {
     BasicLockGuard lock(mutex_);
     discard_ = true;
+    changed_locked();
+}
+
+void ExecReplayLog::discard_files() {
+    BasicLockGuard lock(mutex_);
+    remove_session_dir();
+}
+
+void ExecReplayLog::changed_locked() {
+    ++version_;
+    // Subscribers only post to their owner loop; no replay I/O/reentry here.
+    BasicLockGuard lock(subscribers_mutex_);
+    for (const auto& subscriber : subscribers_)
+        subscriber.second();
+}
+std::uint64_t ExecReplayLog::subscribe(const std::function<void()>& changed) {
+    BasicLockGuard lock(subscribers_mutex_);
+    const auto id = next_subscription_++;
+    subscribers_[id] = changed;
+    return id;
+}
+void ExecReplayLog::unsubscribe(std::uint64_t id) {
+    BasicLockGuard lock(subscribers_mutex_);
+    subscribers_.erase(id);
+}
+bool ExecReplayLog::has_subscribers() const {
+    BasicLockGuard lock(subscribers_mutex_);
+    return !subscribers_.empty();
+}
+std::uint64_t ExecReplayLog::version() const {
+    return version_.load();
+}
+
+void ExecReplayLog::fail(const std::string& message) {
+    BasicLockGuard lock(subscribers_mutex_);
+    if (!failure_.empty())
+        return;
+    failure_ = message;
+    ++version_;
+    for (const auto& subscriber : subscribers_)
+        subscriber.second();
+}
+std::string ExecReplayLog::failure() const {
+    BasicLockGuard lock(subscribers_mutex_);
+    return failure_;
 }

@@ -39,7 +39,11 @@ public:
 
     // Session-facing output. Queues bytes and optionally FIN; flushes as much as
     // the peer window and socket allow.
-    bool send_stream(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
+    MuxSendResult send_stream(
+        std::uint32_t stream_id,
+        const std::vector<std::uint8_t>& bytes,
+        bool finish
+    );
     void reset_stream(std::uint32_t stream_id);
 
     // Allocates a locally initiated stream and flushes its SYN.
@@ -67,6 +71,9 @@ private:
     void append_core_output();
     void dispatch_events();
     void update_interest();
+    void schedule_liveness(bool waiting_for_pong);
+    void probe_liveness();
+    void notify_writable(std::uint32_t stream_id);
 
     std::uint64_t id_;
     std::size_t shard_index_;
@@ -83,4 +90,8 @@ private:
     bool started_;
     bool closed_;
     std::uint64_t hello_timer_;
+    std::uint64_t liveness_timer_;
+    std::uint32_t ping_sequence_;
+    std::uint32_t pending_ping_;
+    unsigned long missed_pongs_;
 };

@@ -200,7 +200,9 @@ bool TranscriptStore::open_session(
         persist(it->second);
     } else {
         it->second.last_touched_ms = platform::monotonic_ms();
-        it->second.status = status;
+        if (it->second.status == "running" || status != "running") {
+            it->second.status = status;
+        }
         persist(it->second);
     }
     if (result != nullptr) {
@@ -272,6 +274,39 @@ bool TranscriptStore::append(
     return true;
 }
 
+bool TranscriptStore::record_gap(
+    const std::string& id,
+    std::uint64_t from_offset,
+    std::uint64_t to_offset,
+    const std::string& reason,
+    std::string* error
+) {
+    BasicLockGuard lock(mutex_);
+    const auto found = entries_.find(id);
+    if (found == entries_.end() || from_offset > to_offset
+        || from_offset > found->second.total_bytes) {
+        if (error != nullptr) {
+            *error = "invalid transcript gap";
+        }
+        return false;
+    }
+    Entry& entry = found->second;
+    if (to_offset <= entry.total_bytes) {
+        return true;
+    }
+    const auto start = entry.total_bytes;
+    if (!entry.gaps.empty() && entry.gaps.back().to_offset == start
+        && entry.gaps.back().reason == reason) {
+        entry.gaps.back().to_offset = to_offset;
+    } else {
+        entry.gaps.push_back(TranscriptGap(start, to_offset, reason));
+    }
+    entry.total_bytes = to_offset;
+    entry.last_touched_ms = platform::monotonic_ms();
+    persist(entry);
+    return true;
+}
+
 bool TranscriptStore::rotate_for_quota(
     const std::string& id,
     std::uint64_t max_free,
@@ -286,7 +321,8 @@ bool TranscriptStore::rotate_for_quota(
     if (it == entries_.end()) {
         return true;
     }
-    const std::uint64_t target = it->second.earliest_offset + max_free;
+    const std::uint64_t target =
+        logical_offset(it->second, std::min(max_free, retained_bytes(it->second)));
     if (!rotate_to(&it->second, target, freed_bytes, error)) {
         return false;
     }
@@ -304,10 +340,11 @@ bool TranscriptStore::read(
     std::uint64_t* from,
     std::uint64_t* total_bytes,
     std::uint64_t* earliest_offset,
-    std::string* error
+    std::string* error,
+    std::uint64_t* file_offset
 ) {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, Entry>::const_iterator it = entries_.find(id);
+    const auto it = entries_.find(id);
     if (it == entries_.end()) {
         if (error != nullptr) {
             *error = "unknown transcript";
@@ -315,19 +352,22 @@ bool TranscriptStore::read(
         return false;
     }
     const Entry& entry = it->second;
-    const std::uint64_t start =
-        std::min(std::max(from_offset, entry.earliest_offset), entry.total_bytes);
-    const std::uint64_t available =
-        std::min<std::uint64_t>(entry.total_bytes - start, static_cast<std::uint64_t>(max_bytes));
+    auto start = std::min(std::max(from_offset, entry.earliest_offset), entry.total_bytes);
+    auto end = entry.total_bytes;
+    for (const auto& gap : entry.gaps) {
+        if (start >= gap.from_offset && start < gap.to_offset) {
+            start = gap.to_offset;
+        } else if (gap.from_offset > start) {
+            end = gap.from_offset;
+            break;
+        }
+    }
+    const auto physical = physical_offset(entry, start);
+    const auto available = std::min<std::uint64_t>(end - start, max_bytes);
     if (bytes != nullptr) {
         bytes->clear();
         if (available > 0U
-            && !read_range(
-                entry.path,
-                start - entry.earliest_offset,
-                static_cast<std::size_t>(available),
-                bytes
-            )) {
+            && !read_range(entry.path, physical, static_cast<std::size_t>(available), bytes)) {
             if (error != nullptr) {
                 *error = "failed to read transcript";
             }
@@ -336,6 +376,9 @@ bool TranscriptStore::read(
     }
     if (from != nullptr) {
         *from = start;
+    }
+    if (file_offset != nullptr) {
+        *file_offset = physical;
     }
     if (total_bytes != nullptr) {
         *total_bytes = entry.total_bytes;
@@ -442,8 +485,8 @@ void TranscriptStore::load_existing() {
             continue;
         }
         file_size = file_metadata.size;
-        if (entry.earliest_offset > entry.total_bytes
-            || file_size != entry.total_bytes - entry.earliest_offset) {
+        if (entry.earliest_offset > entry.total_bytes || file_size != retained_bytes(entry)) {
+            entry.gaps.clear();
             entry.total_bytes = entry.earliest_offset + file_size;
         }
         if (entry.earliest_offset > entry.total_bytes) {
@@ -520,7 +563,7 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
         }
         const std::uint64_t over = total - config_.total_bytes;
         const std::uint64_t needed = std::min(over, retained);
-        const std::uint64_t target = oldest->second.earliest_offset + needed;
+        const std::uint64_t target = logical_offset(oldest->second, needed);
         std::uint64_t freed = 0U;
         std::string error;
         if (!rotate_to(&oldest->second, target, &freed, &error)) {
@@ -558,6 +601,30 @@ void TranscriptStore::enforce_total_cap(std::vector<TranscriptRotation>* rotatio
         path_utils::remove_path(metadata_path(config_, victim->first));
         entries_.erase(victim);
     }
+}
+
+std::uint64_t TranscriptStore::physical_offset(const Entry& entry, std::uint64_t logical) const {
+    const auto end = std::min(std::max(logical, entry.earliest_offset), entry.total_bytes);
+    auto result = end - entry.earliest_offset;
+    for (const auto& gap : entry.gaps) {
+        const auto start = std::max(gap.from_offset, entry.earliest_offset);
+        const auto stop = std::min(gap.to_offset, end);
+        if (stop > start) {
+            result -= stop - start;
+        }
+    }
+    return result;
+}
+
+std::uint64_t TranscriptStore::logical_offset(const Entry& entry, std::uint64_t physical) const {
+    auto result = entry.earliest_offset + std::min(physical, retained_bytes(entry));
+    for (const auto& gap : entry.gaps) {
+        const auto start = std::max(gap.from_offset, entry.earliest_offset);
+        if (gap.to_offset > start && start <= result) {
+            result += gap.to_offset - start;
+        }
+    }
+    return std::min(result, entry.total_bytes);
 }
 
 std::uint64_t TranscriptStore::retained_bytes(const Entry& entry) const {
@@ -628,7 +695,7 @@ bool TranscriptStore::enforce_session_cap(
             return true;
         }
         const std::uint64_t needed = retained - config_.per_session_bytes;
-        const std::uint64_t target = entry->earliest_offset + needed;
+        const std::uint64_t target = logical_offset(*entry, needed);
         std::uint64_t freed = 0U;
         if (!rotate_to(entry, target, &freed, error)) {
             return false;
@@ -643,9 +710,9 @@ bool TranscriptStore::enforce_session_cap(
 }
 
 bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error) {
-    const std::uint64_t file_offset = from_offset - entry->earliest_offset;
+    const std::uint64_t file_offset = physical_offset(*entry, from_offset);
     std::string suffix;
-    const std::uint64_t remaining = entry->total_bytes - from_offset;
+    const std::uint64_t remaining = retained_bytes(*entry) - file_offset;
     if (remaining > 0U
         && !read_range(entry->path, file_offset, static_cast<std::size_t>(remaining), &suffix)) {
         if (error != nullptr) {
@@ -687,7 +754,10 @@ std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t 
     if (offset <= entry.earliest_offset) {
         return entry.earliest_offset;
     }
-    return floor_utf8_boundary(entry.path, offset, entry.earliest_offset);
+    return logical_offset(
+        entry,
+        floor_utf8_boundary(entry.path, physical_offset(entry, offset), 0U)
+    );
 }
 
 void TranscriptStore::persist(const Entry& entry) const {

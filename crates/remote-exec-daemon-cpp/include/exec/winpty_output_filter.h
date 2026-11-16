@@ -18,6 +18,7 @@ public:
     std::string flush_due();
     std::string flush_due_at(std::uint64_t now_ms);
     std::string drain_pending();
+    std::uint64_t next_deadline_ms() const;
 
 private:
     struct Cell {

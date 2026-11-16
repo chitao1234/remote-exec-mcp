@@ -586,8 +586,8 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
       mux_rpc_(), mux_(), listener_(), connections_mutex_(), shard_connections_(), next_shard_(0U),
       next_connection_id_(1U), bound_port_(0U), listener_paused_(false), finalized_(false),
-      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false),
-      reverse_mux_next_attempt_ms_(0U), next_reverse_id_(1U) {
+      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), reverse_retry_timer_(0U),
+      next_reverse_id_(1U) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -635,7 +635,8 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         loops_[0].get(),
         pool_.get(),
         config_.exec_replay,
-        config_.daemon_id.empty() ? config_.target : config_.daemon_id
+        config_.daemon_id.empty() ? config_.target : config_.daemon_id,
+        config_.max_sessions_per_broker
     ));
     mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
     std::vector<EventLoop*> mux_loops;
@@ -723,7 +724,7 @@ bool ReactorServer::start(std::string* error) {
         }
     }
     if (config_.connection_mode == ConnectionMode::Reverse) {
-        schedule_exec_tick();
+        schedule_reverse_connect();
         return true;
     }
 
@@ -745,7 +746,6 @@ bool ReactorServer::start(std::string* error) {
     }
 
     bound_port_ = socket_bound_port_or_zero(listener_.get());
-    schedule_exec_tick();
     return true;
 }
 
@@ -783,31 +783,19 @@ void ReactorServer::request_stop() {
     }
 }
 
-void ReactorServer::schedule_exec_tick() {
-    if (shutting_down_.load() || loops_.empty()) {
+void ReactorServer::schedule_reverse_connect() {
+    if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()
+        || reverse_mux_active_ || reverse_mux_connect_in_progress_ || reverse_retry_timer_ != 0U) {
         return;
     }
-    loops_[0]->add_timer(platform::monotonic_ms() + 20U, [this]() { exec_tick(); });
-}
-
-void ReactorServer::exec_tick() {
-    if (exec_) {
-        exec_->tick();
-    }
-    reverse_tick();
-    schedule_exec_tick();
-}
-
-void ReactorServer::reverse_tick() {
-    if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()) {
-        return;
-    }
-    const std::uint64_t now = platform::monotonic_ms();
-    if (reverse_mux_active_ || reverse_mux_connect_in_progress_
-        || now < reverse_mux_next_attempt_ms_) {
-        return;
-    }
-    start_reverse_connect();
+    reverse_retry_timer_ =
+        loops_[0]->add_timer(platform::monotonic_ms() + config_.reverse_reconnect_ms, [this]() {
+            reverse_retry_timer_ = 0U;
+            if (!shutting_down_.load() && !reverse_mux_active_
+                && !reverse_mux_connect_in_progress_) {
+                start_reverse_connect();
+            }
+        });
 }
 
 void ReactorServer::start_reverse_connect() {
@@ -841,12 +829,9 @@ void ReactorServer::start_reverse_connect() {
 
 void ReactorServer::reverse_attempt_finished(bool success) {
     reverse_mux_connect_in_progress_ = false;
-    if (success) {
-        reverse_mux_active_ = true;
-        reverse_mux_next_attempt_ms_ = 0U;
-    } else {
-        reverse_mux_next_attempt_ms_ =
-            platform::monotonic_ms() + static_cast<std::uint64_t>(config_.reverse_reconnect_ms);
+    reverse_mux_active_ = success;
+    if (!success) {
+        schedule_reverse_connect();
     }
 }
 

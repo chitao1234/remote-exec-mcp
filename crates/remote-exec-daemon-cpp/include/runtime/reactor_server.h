@@ -49,9 +49,7 @@ private:
     void on_mux_conn_closed(std::size_t shard);
     void stop_loops();
     void finalize();
-    void schedule_exec_tick();
-    void exec_tick();
-    void reverse_tick();
+    void schedule_reverse_connect();
     void start_reverse_connect();
     void reverse_attempt_finished(bool success);
     bool assign_shard(std::size_t* shard);
@@ -83,7 +81,7 @@ private:
     bool finalized_;
     bool reverse_mux_active_;
     bool reverse_mux_connect_in_progress_;
-    std::uint64_t reverse_mux_next_attempt_ms_;
+    std::uint64_t reverse_retry_timer_;
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
 };

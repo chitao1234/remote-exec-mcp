@@ -1907,17 +1907,6 @@ void test_exec_rpc_over_mux() {
     std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
 
-    std::atomic<bool> ticking(true);
-    std::function<void()> tick_fn;
-    tick_fn = [&loop, &exec, &ticking, &tick_fn]() {
-        if (!ticking.load()) {
-            return;
-        }
-        exec.tick();
-        loop.add_timer(platform::monotonic_ms() + 10U, tick_fn);
-    };
-    loop.post([&tick_fn]() { tick_fn(); });
-
     std::thread loop_thread([&loop]() { loop.run(); });
     const int client_fd = fds[1];
 
@@ -2070,6 +2059,45 @@ void test_exec_rpc_over_mux() {
     const CollectedExec quick_output = collect_exec(client, client_fd, quick.daemon_session_id);
     TEST_ASSERT(quick_output.exit_code == 7);
     TEST_ASSERT(quick_output.output.find("mux-exec-ok") != std::string::npos);
+
+    // Terminal ACK must cover the source's actual logical end. An incomplete
+    // ACK resets only this attachment and cannot retire its replay/capacity.
+    remote_exec::wire::ExecStartRequest terminal_request;
+    terminal_request.cmd = "printf END";
+    terminal_request.tty = false;
+    const auto terminal_session =
+        exec_control(client, client_fd, MessageKind::ExecStartRequest, terminal_request);
+    const auto terminal_stream = started_exec_streams.at(terminal_session.daemon_session_id);
+    started_exec_streams.erase(terminal_session.daemon_session_id);
+    MessageKind terminal_kind = MessageKind::Error;
+    std::vector<std::uint8_t> terminal_body;
+    do {
+        TEST_ASSERT(read_one(client, client_fd, terminal_stream, &terminal_kind, &terminal_body));
+    } while (terminal_kind != MessageKind::ExecExit);
+    remote_exec::wire::ExecAck incomplete;
+    incomplete.through_offset = 2U;
+    incomplete.terminal = true;
+    incomplete.caller_fetch = true;
+    send_json(
+        client,
+        client_fd,
+        terminal_stream,
+        MessageKind::ExecAck,
+        remote_exec::wire::encode(incomplete).dump()
+    );
+    Event incomplete_reset;
+    TEST_ASSERT(wait_event(
+        client,
+        client_fd,
+        EventType::StreamReset,
+        terminal_stream,
+        3000U,
+        &incomplete_reset
+    ));
+    TEST_ASSERT(exec.find_output(terminal_session.daemon_session_id));
+    const auto terminal_recovered =
+        collect_exec(client, client_fd, terminal_session.daemon_session_id);
+    TEST_ASSERT(terminal_recovered.output == "END");
 
     // The gate opens only after both control acknowledgements arrive. A daemon
     // that waits for process output in either RPC cannot pass this sequence.
@@ -2233,7 +2261,6 @@ void test_exec_rpc_over_mux() {
     // Termination acknowledgement preserves replay until the stream terminal ACK.
     collect_exec(client, client_fd, terminate.daemon_session_id);
 
-    ticking.store(false);
     loop.post([&service, &loop]() {
         service.close_all();
         loop.stop();
@@ -2851,21 +2878,17 @@ int run_mux_client(
 #endif
 
 static void test_ownership_quotas() {
-    MuxOwnership ownership(1UL, 1UL, 8U);
+    MuxOwnership ownership(1UL, 8U);
     std::string error;
-    TEST_ASSERT(ownership.reserve_session("broker-a", &error));
-    ownership.record_session("broker-a", "daemon-1");
-    TEST_ASSERT(ownership.check_session("broker-a", "daemon-1"));
-    TEST_ASSERT(!ownership.check_session("broker-b", "daemon-1"));
-
-    TEST_ASSERT(!ownership.reserve_session("broker-a", &error));
-    TEST_ASSERT(ownership.reserve_session("broker-b", &error));
-    ownership.record_session("broker-b", "daemon-2");
-    TEST_ASSERT(ownership.check_session("broker-b", "daemon-2"));
-
+    const auto owner_a = std::make_shared<MuxBrokerOwner>("broker-a");
+    const auto owner_b = std::make_shared<MuxBrokerOwner>("broker-b");
+    TEST_ASSERT(ownership.record_session(owner_a, "daemon-1"));
+    TEST_ASSERT(ownership.check_session(owner_a, "daemon-1"));
+    TEST_ASSERT(!ownership.check_session(owner_b, "daemon-1"));
     ownership.release_session("daemon-1");
-    TEST_ASSERT(!ownership.check_session("broker-a", "daemon-1"));
-    TEST_ASSERT(ownership.reserve_session("broker-a", &error));
+    TEST_ASSERT(!ownership.session_registered("daemon-1"));
+    owner_a->expired.store(true);
+    TEST_ASSERT(!ownership.record_session(owner_a, "late"));
 
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
     TEST_ASSERT(!ownership.reserve_forward("broker-a", &error));
@@ -2873,14 +2896,18 @@ static void test_ownership_quotas() {
     ownership.release_forward("broker-a");
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
 
-    TEST_ASSERT(ownership.claim_transcript("broker-a", "sess_a", &error));
-    TEST_ASSERT(!ownership.claim_transcript("broker-b", "sess_a", &error));
-    TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
-    TEST_ASSERT(!ownership.add_transcript_bytes("broker-a", "sess_a", 1U, &error));
-    ownership.release_transcript("sess_a");
-    TEST_ASSERT(ownership.add_transcript_bytes("broker-a", "sess_a", 8U, &error));
+    const auto transcript_owner = std::make_shared<MuxBrokerOwner>("broker-a");
+    TEST_ASSERT(ownership.claim_transcript(transcript_owner, "sess_a", &error));
+    TEST_ASSERT(!ownership.claim_transcript(owner_b, "sess_a", &error));
+    TEST_ASSERT(ownership.add_transcript_bytes(transcript_owner, "sess_a", 8U, &error));
+    TEST_ASSERT(!ownership.add_transcript_bytes(transcript_owner, "sess_a", 1U, &error));
+    ownership.expire_owner(transcript_owner);
+    TEST_ASSERT(!ownership.claim_transcript(transcript_owner, "late", &error));
+    TEST_ASSERT(!ownership.add_transcript_bytes(transcript_owner, "sess_a", 1U, &error));
+    const auto reconnected = std::make_shared<MuxBrokerOwner>("broker-a");
+    TEST_ASSERT(ownership.add_transcript_bytes(reconnected, "sess_a", 8U, &error));
 
-    std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL, 1UL, 8U));
+    std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL, 8U));
     std::shared_ptr<MuxForwardRegistry> registry(
         new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
     );
@@ -2911,7 +2938,7 @@ static void test_ownership_quotas() {
 }
 
 void test_forward_registry_sweep_expiry() {
-    std::shared_ptr<MuxOwnership> ownership(new MuxOwnership(1UL, 1UL, 8U));
+    std::shared_ptr<MuxOwnership> ownership(new MuxOwnership(1UL, 8U));
     EventLoop loop;
     TEST_ASSERT(loop.valid());
     std::shared_ptr<MuxForwardRegistry> registry(new MuxForwardRegistry(ownership, &loop, 50U));
@@ -2948,7 +2975,7 @@ void test_forward_registry_sweep_expiry() {
 void test_forward_role_retirement_across_loops() {
     EventLoop first_loop, second_loop;
     BlockingPool pool(1U, 8U);
-    auto ownership = std::make_shared<MuxOwnership>(1UL, 1UL, 8U);
+    auto ownership = std::make_shared<MuxOwnership>(1UL, 8U);
     auto registry = std::make_shared<MuxForwardRegistry>(ownership, &first_loop, 10000U);
     registry->set_self(registry);
     MuxForwardManager::Options first_options;
@@ -3061,6 +3088,93 @@ void test_forward_role_retirement_across_loops() {
     second_thread.join();
 }
 
+void test_broker_liveness_and_disconnected_owner_deadlines() {
+    DaemonConfig config;
+    config.target = "liveness-test";
+    config.default_workdir = ".";
+    config.liveness_interval_ms = 20UL;
+    config.liveness_timeout_ms = 20UL;
+    config.liveness_missed_pongs = 2UL;
+    config.broker_disconnect_ttl_seconds = 1UL;
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "liveness-instance";
+    metadata.capabilities = DaemonCapabilities();
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    std::vector<EventLoop*> loops{&loop};
+    MuxService service(config, metadata, nullptr, &pool, loops, [](std::size_t) {});
+    std::thread worker([&]() { loop.run(); });
+    auto connect = [&](std::uint64_t id, const std::string& principal, Connection& client) {
+        int pair[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        TEST_ASSERT(socket_set_nonblocking(pair[0], true));
+        on_loop(loop, [&]() {
+            TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(pair[0])), ""));
+        });
+        reset_pending_events();
+        std::uint32_t control = 0U;
+        TEST_ASSERT(client.open_stream(&control));
+        send_json(client, pair[1], control, MessageKind::Hello, hello_body(principal));
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, pair[1], control, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::Welcome);
+        return pair[1];
+    };
+    Connection blackhole(Mode::Client);
+    const auto silent_fd = connect(1U, "blackhole", blackhole);
+    std::shared_ptr<MuxBrokerOwner> silent_owner;
+    on_loop(loop, [&]() { silent_owner = service.on_hello(1U, "blackhole"); });
+    // Stop servicing the transport while it stays open: daemon probes must
+    // produce a real close and only then begin the independent TTL.
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    while (!silent_owner->expired.load() && platform::monotonic_ms() < deadline)
+        platform::sleep_ms(2U);
+    TEST_ASSERT(silent_owner->expired.load());
+    ::close(silent_fd);
+    Connection responsive(Mode::Client);
+    const auto responsive_fd = connect(2U, "responsive", responsive);
+    std::shared_ptr<MuxBrokerOwner> responsive_owner;
+    on_loop(loop, [&]() { responsive_owner = service.on_hello(2U, "responsive"); });
+    // Client processing answers native Ping even with no business output.
+    const auto pong_until = platform::monotonic_ms() + 1100U;
+    while (platform::monotonic_ms() < pong_until) {
+        native_ping(responsive, responsive_fd, 123U);
+        platform::sleep_ms(5U);
+    }
+    TEST_ASSERT(!responsive_owner->expired.load());
+    on_loop(loop, [&]() {
+        service.close_all();
+        loop.stop();
+    });
+    worker.join();
+    ::close(responsive_fd);
+
+    // Synthetic monotonic deadlines exercise the full default hour, plus
+    // connection replacement fencing, without sleeping for that duration.
+    EventLoop clock_loop;
+    config.broker_disconnect_ttl_seconds = 3600UL;
+    std::vector<EventLoop*> clock_loops{&clock_loop};
+    MuxService clock(config, metadata, nullptr, &pool, clock_loops, [](std::size_t) {});
+    const auto old = clock.on_hello(10U, "owner");
+    clock.on_closed(10U);
+    const auto after = platform::monotonic_ms();
+    clock.expire_owners_for_testing(after + 3599000U);
+    TEST_ASSERT(!old->expired.load());
+    TEST_ASSERT(clock.on_hello(11U, "owner") == old);
+    clock.on_closed(10U); // Late closure of replaced connection has no authority.
+    clock.expire_owners_for_testing(after + 3600001U);
+    TEST_ASSERT(!old->expired.load());
+    clock.on_closed(11U);
+    clock.expire_owners_for_testing(platform::monotonic_ms() + 3600001U);
+    TEST_ASSERT(old->expired.load());
+    const auto replacement = clock.on_hello(12U, "owner");
+    TEST_ASSERT(replacement != old && !replacement->expired.load());
+    clock.on_closed(11U);
+    TEST_ASSERT(!replacement->expired.load());
+    clock.close_all();
+}
+
 void test_exec_global_cap_reports_daemon_details() {
     const test_fs::path root = test_fs::unique_test_root("cpp-exec-cap-details");
     test_fs::create_directory_if_missing(root.string());
@@ -3070,6 +3184,7 @@ void test_exec_global_cap_reports_daemon_details() {
     config.daemon_id = "cpp-exec-cap-daemon";
     config.default_workdir = root.string();
     config.max_open_sessions = 1UL;
+    config.stdin_write_timeout_ms = 100UL;
     config.allow_exec = true;
     config.exec_replay.dir = (root / "exec-replay").string();
 
@@ -3104,39 +3219,88 @@ void test_exec_global_cap_reports_daemon_details() {
     );
 
     std::thread loop_thread([&loop]() { loop.run(); });
-    std::atomic<bool> ticking(true);
-    std::function<void()> tick_fn;
-    tick_fn = [&loop, &exec, &ticking, &tick_fn]() {
-        if (!ticking.load()) {
-            return;
-        }
-        exec.tick();
-        loop.add_timer(platform::monotonic_ms() + 10U, tick_fn);
-    };
-    loop.post([&tick_fn]() { tick_fn(); });
 
-    auto start = [&exec](const std::string& command) {
-        std::shared_ptr<std::promise<ExecRpcOutcome>> promise(new std::promise<ExecRpcOutcome>());
-        std::future<ExecRpcOutcome> future = promise->get_future();
+    const auto owner_a = std::make_shared<MuxBrokerOwner>("owner-a");
+    const auto owner_b = std::make_shared<MuxBrokerOwner>("owner-b");
+    auto start = [&exec](const std::string& command, const ExecOwner& owner, bool tty = false) {
+        const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
+        auto future = promise->get_future();
         remote_exec::wire::ExecStartRequest request;
         request.cmd = command;
-        request.tty = false;
-        exec.start_async(request, [promise](const ExecRpcOutcome& outcome) {
+        request.tty = tty;
+        exec.start_async(request, owner, [promise](const ExecRpcOutcome& outcome) {
             promise->set_value(outcome);
         });
-        return future.get();
+        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto result = future.get();
+        if (!result.has_error)
+            TEST_ASSERT(exec.adopt_session(result.response.daemon_session_id, owner));
+        return result;
     };
-
-    const ExecRpcOutcome first = start("sleep 30");
+    const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
-    const ExecRpcOutcome second = start("sleep 30");
-    TEST_ASSERT(second.has_error);
-    TEST_ASSERT(second.error.code == "exec_session_limit_exceeded");
-    TEST_ASSERT(second.error.details.value("limit", std::string()) == "daemon");
-    TEST_ASSERT(second.error.details.value("resource", std::string()) == "sessions");
+    const auto other = start("sleep 30", owner_b);
+    TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
+    TEST_ASSERT(other.error.details.value("limit", std::string()) == "daemon");
+    // Mapping loss on a connected owner can no longer strand its own daemon
+    // capacity: daemon admission retires the unattached LRU source itself.
+    const auto replacement = start("sleep 30", owner_a);
+    TEST_ASSERT(!replacement.has_error);
+    TEST_ASSERT(!exec.find_output(first.response.daemon_session_id));
+    owner_a->expired.store(true);
+    const auto evicted = std::make_shared<std::promise<void>>();
+    auto evicted_ready = evicted->get_future();
+    exec.evict_owner_async(owner_a, [evicted]() { evicted->set_value(); });
+    TEST_ASSERT(evicted_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(!exec.find_output(replacement.response.daemon_session_id));
+    const auto recovered = start("true", owner_b);
+    TEST_ASSERT(!recovered.has_error);
+    const auto completed_replay = exec.find_output(recovered.response.daemon_session_id);
+    const auto completed_deadline = platform::monotonic_ms() + 3000U;
+    while (!completed_replay->finished() && platform::monotonic_ms() < completed_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(completed_replay->finished());
+    // A blocked PTY write and a second control waiter never occupy shared
+    // workers. The backend deadline kills the group and HUP ends the write.
+    const auto ready_file = root / "stdin-ready";
+    const auto tty = start("stty raw -echo; touch stdin-ready; exec sleep 30", owner_b, true);
+    TEST_ASSERT(!tty.has_error);
+    const auto ready_deadline = platform::monotonic_ms() + 3000U;
+    while (!test_fs::exists(ready_file) && platform::monotonic_ms() < ready_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(test_fs::exists(ready_file));
+    remote_exec::wire::ExecWriteRequest write;
+    write.daemon_session_id = tty.response.daemon_session_id;
+    write.chars = std::string(1024U * 1024U, 'x');
+    const auto written = std::make_shared<std::promise<ExecRpcOutcome>>();
+    auto written_ready = written->get_future();
+    exec.write_async(write, [written](const ExecRpcOutcome& outcome) {
+        written->set_value(outcome);
+    });
+    write.chars.clear();
+    const auto queued = std::make_shared<std::promise<ExecRpcOutcome>>();
+    auto queued_ready = queued->get_future();
+    exec.write_async(write, [queued](const ExecRpcOutcome& outcome) {
+        queued->set_value(outcome);
+    });
+    const auto unrelated = std::make_shared<std::promise<void>>();
+    auto unrelated_ready = unrelated->get_future();
+    TEST_ASSERT(pool.post([unrelated]() { unrelated->set_value(); }));
+    TEST_ASSERT(unrelated_ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    TEST_ASSERT(written_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    TEST_ASSERT(written_ready.get().has_error);
+    TEST_ASSERT(queued_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto old_owner = owner_b;
+    old_owner->expired.store(true);
+    const auto ttl_done = std::make_shared<std::promise<void>>();
+    auto ttl_ready = ttl_done->get_future();
+    exec.evict_owner_async(old_owner, [ttl_done]() { ttl_done->set_value(); });
+    TEST_ASSERT(ttl_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(!exec.find_output(tty.response.daemon_session_id));
+    const auto new_owner = std::make_shared<MuxBrokerOwner>("owner-b");
+    TEST_ASSERT(!start("true", new_owner).has_error);
 
-    loop.post([&loop, &exec, &ticking]() {
-        ticking.store(false);
+    loop.post([&loop, &exec]() {
         exec.cancel_all();
         loop.stop();
     });
@@ -3388,6 +3552,7 @@ int main(int argc, char** argv) {
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
+    test_broker_liveness_and_disconnected_owner_deadlines();
     test_exec_global_cap_reports_daemon_details();
     test_forward_quota_details_over_mux();
     test_transcript_quota_details_over_mux();

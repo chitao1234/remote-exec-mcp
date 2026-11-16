@@ -72,6 +72,13 @@ public:
         std::vector<TranscriptRotation>* rotations,
         std::string* error
     );
+    bool record_gap(
+        const std::string& id,
+        std::uint64_t from_offset,
+        std::uint64_t to_offset,
+        const std::string& reason,
+        std::string* error
+    );
     bool read(
         const std::string& id,
         std::uint64_t from_offset,
@@ -80,7 +87,8 @@ public:
         std::uint64_t* from,
         std::uint64_t* total_bytes,
         std::uint64_t* earliest_offset,
-        std::string* error
+        std::string* error,
+        std::uint64_t* file_offset = nullptr
     );
     bool rotate_for_quota(
         const std::string& id,
@@ -119,6 +127,8 @@ private:
     bool rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error);
     std::uint64_t aligned_offset(const Entry& entry, std::uint64_t offset) const;
     std::uint64_t retained_bytes(const Entry& entry) const;
+    std::uint64_t physical_offset(const Entry& entry, std::uint64_t logical) const;
+    std::uint64_t logical_offset(const Entry& entry, std::uint64_t physical) const;
     bool rotate_to(
         Entry* entry,
         std::uint64_t target,

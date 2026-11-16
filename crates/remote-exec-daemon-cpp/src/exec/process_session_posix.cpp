@@ -325,48 +325,51 @@ void record_exit_status(int status, int* exit_code, int* signal) {
 
 class PosixProcessSession : public ProcessSession {
 public:
-    PosixProcessSession(pid_t pid, bool tty, UniqueFd input_write, UniqueFd output_read)
+    PosixProcessSession(
+        pid_t pid,
+        bool tty,
+        UniqueFd input_write,
+        UniqueFd output_read,
+        unsigned long timeout_ms
+    )
         : pid_(pid), tty_(tty), input_write_(std::move(input_write)),
-          output_read_(std::move(output_read)), reaped_(false), exit_code_(0), signal_(0) {
+          output_read_(std::move(output_read)), stdin_timeout_ms_(timeout_ms), reaped_(false),
+          exit_code_(0), signal_(0) {
         register_posix_child(pid_);
     }
 
     ~PosixProcessSession() override { terminate(); }
 
+    int input_fd() const override { return input_write_.get(); }
+    std::size_t write_stdin_some(const char* data, std::size_t size) override {
+        if (!input_write_.valid())
+            throw ProcessStdinClosedError("stdin is closed");
+        struct pollfd fd = {input_write_.get(), POLLOUT, 0};
+        if (::poll(&fd, 1U, 0) > 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+            throw ProcessStdinClosedError("stdin is closed");
+        const auto written = posix_fd::write_retry(input_write_.get(), data, size);
+        if (written > 0)
+            return static_cast<std::size_t>(written);
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return 0U;
+        throw ProcessStdinClosedError("stdin is closed");
+    }
     void write_stdin(const std::string& chars) override {
-        if (!input_write_.valid()) {
-            throw std::runtime_error(
-                "stdin is closed for this session; rerun exec_command with "
-                "tty=true to keep stdin open"
-            );
-        }
-
-        const char* data = chars.data();
-        std::size_t remaining = chars.size();
-        while (remaining > 0) {
-            const ssize_t written = posix_fd::write_retry(input_write_.get(), data, remaining);
-            if (written < 0) {
-                if (errno == EPIPE || errno == EIO) {
-                    throw ProcessStdinClosedError(
-                        "stdin is closed for this session; rerun "
-                        "exec_command with tty=true to keep stdin open"
-                    );
-                }
-                if (tty_ && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    if (posix_fd::wait_until_writable_or_hangup(input_write_.get()) != 0) {
-                        throw std::runtime_error(
-                            errno_error::operation_failed("poll(stdin)", errno)
-                        );
-                    }
-                    continue;
-                }
-                throw std::runtime_error(errno_error::operation_failed("write(stdin)", errno));
+        platform::MonotonicDeadline deadline(stdin_timeout_ms_);
+        std::size_t offset = 0U;
+        while (offset < chars.size()) {
+            offset += write_stdin_some(chars.data() + offset, chars.size() - offset);
+            if (offset == chars.size())
+                return;
+            if (deadline.expired()) {
+                terminate();
+                throw ProcessStdinWriteTimeoutError("stdin write timed out");
             }
-            if (written == 0) {
-                throw std::runtime_error("write(stdin) failed");
-            }
-            data += written;
-            remaining -= static_cast<std::size_t>(written);
+            struct pollfd fd = {input_write_.get(), POLLOUT, 0};
+            if (posix_eintr::poll_for_ms(&fd, 1U, deadline.remaining_ms()) < 0)
+                throw ProcessStdinClosedError("stdin poll failed");
+            if (fd.revents & (POLLHUP | POLLERR | POLLNVAL))
+                throw ProcessStdinClosedError("stdin is closed");
         }
     }
 
@@ -438,7 +441,8 @@ public:
             }
             return false;
         };
-        while (block || drain_pty_after_exit || readable_now(read_fd)) {
+        while (raw.size() < 256U * 1024U
+               && (block || drain_pty_after_exit || readable_now(read_fd))) {
             const ssize_t read_count = posix_fd::read_retry(read_fd, buffer, sizeof(buffer));
             if (read_count > 0) {
                 raw.append(buffer, static_cast<std::size_t>(read_count));
@@ -509,21 +513,13 @@ public:
     }
 
     void terminate() override {
-        {
-            BasicLockGuard lock(exit_status_mutex_);
-            if (pid_ <= 0 || reaped_) {
-                return;
-            }
-        }
+        if (pid_ <= 0 || group_terminated_.exchange(true))
+            return;
         kill_process_group(pid_);
     }
-
     bool terminate_descendants() override {
-        if (pid_ > 0) {
-            kill_process_group(pid_);
-            return true;
-        }
-        return false;
+        terminate();
+        return pid_ > 0;
     }
 
     int output_fd() const override {
@@ -582,6 +578,7 @@ private:
         return true;
     }
 
+    std::atomic<bool> group_terminated_{false};
     pid_t pid_;
     bool tty_;
     UniqueFd input_write_;
@@ -590,6 +587,7 @@ private:
     CanonicalTextFilter canonical_filter_;
     ControlSequenceFilter terminal_filter_;
     std::string pending_terminal_response_;
+    unsigned long stdin_timeout_ms_;
     bool reaped_;
     int exit_code_;
     int signal_;
@@ -624,7 +622,6 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     bool tty,
     unsigned long stdin_write_timeout_ms
 ) {
-    (void)stdin_write_timeout_ms;
     const std::vector<std::string> argv = platform::shell_argv(shell, login, command);
     ExecEnvironment exec_environment = build_exec_environment_values(shell, windows_posix_root);
     exec_environment.refresh_pointers();
@@ -666,9 +663,13 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
             exec_shell_child(exec_argv, executable_path, exec_environment, workdir);
         }
 
-        return std::unique_ptr<ProcessSession>(
-            new PosixProcessSession(pid, true, std::move(pty.master), UniqueFd())
-        );
+        return std::unique_ptr<ProcessSession>(new PosixProcessSession(
+            pid,
+            true,
+            std::move(pty.master),
+            UniqueFd(),
+            stdin_write_timeout_ms
+        ));
     }
 
     PosixPipePair stdout_pipe = create_posix_pipe("pipe(stdout)");
@@ -699,9 +700,13 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     stdin_null.reset();
     stdout_pipe.write_end.reset();
 
-    return std::unique_ptr<ProcessSession>(
-        new PosixProcessSession(pid, false, UniqueFd(), std::move(stdout_pipe.read_end))
-    );
+    return std::unique_ptr<ProcessSession>(new PosixProcessSession(
+        pid,
+        false,
+        UniqueFd(),
+        std::move(stdout_pipe.read_end),
+        stdin_write_timeout_ms
+    ));
 }
 
 #ifdef REMOTE_EXEC_CPP_TESTING

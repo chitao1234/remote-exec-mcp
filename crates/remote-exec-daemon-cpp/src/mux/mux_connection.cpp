@@ -35,7 +35,8 @@ MuxConnection::MuxConnection(
       stream_(stream), loop_(loop), service_(service),
       core_(remote_exec::mux::Mode::Server, remote_exec::mux::Config()),
       session_options_(session_options), session_(), output_(), output_offset_(0U), pending_(),
-      started_(false), closed_(false), hello_timer_(0U) {
+      started_(false), closed_(false), hello_timer_(0U), liveness_timer_(0U), ping_sequence_(0U),
+      pending_ping_(0U), missed_pongs_(0UL) {
 }
 
 MuxConnection::~MuxConnection() {
@@ -67,8 +68,9 @@ void MuxConnection::start(const std::string& initial_input) {
         [weak](std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish) {
             std::shared_ptr<MuxConnection> self = weak.lock();
             if (self) {
-                self->send_stream(stream_id, bytes, finish);
+                return self->send_stream(stream_id, bytes, finish);
             }
+            return MuxSendResult::Closed;
         };
     options.reset = [weak](std::uint32_t stream_id) {
         std::shared_ptr<MuxConnection> self = weak.lock();
@@ -84,15 +86,18 @@ void MuxConnection::start(const std::string& initial_input) {
         std::shared_ptr<MuxConnection> self = weak.lock();
         return self ? self->queued_stream_bytes(stream_id) : static_cast<std::size_t>(0U);
     };
-    options.hello = [weak](const std::string& broker_id) {
-        std::shared_ptr<MuxConnection> self = weak.lock();
-        if (self && self->service_ != nullptr) {
-            if (self->hello_timer_ != 0U) {
-                self->loop_->cancel_timer(self->hello_timer_);
-                self->hello_timer_ = 0U;
-            }
-            self->service_->on_hello(self->id_, broker_id);
+    options.hello = [weak](const std::string& broker_id) -> std::shared_ptr<MuxBrokerOwner> {
+        const auto self = weak.lock();
+        if (!self || self->service_ == nullptr) {
+            return {};
         }
+        if (self->hello_timer_ != 0U) {
+            self->loop_->cancel_timer(self->hello_timer_);
+            self->hello_timer_ = 0U;
+        }
+        const auto owner = self->service_->on_hello(self->id_, broker_id);
+        self->schedule_liveness(false);
+        return owner;
     };
     options.close = [weak]() {
         std::shared_ptr<MuxConnection> self = weak.lock();
@@ -138,6 +143,10 @@ void MuxConnection::close() {
     }
     std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
+    if (liveness_timer_ != 0U && loop_ != nullptr) {
+        loop_->cancel_timer(liveness_timer_);
+        liveness_timer_ = 0U;
+    }
     if (hello_timer_ != 0U && loop_ != nullptr) {
         loop_->cancel_timer(hello_timer_);
         hello_timer_ = 0U;
@@ -270,6 +279,7 @@ void MuxConnection::flush() {
                 }
                 if (take > 0U) {
                     outbound.offset += take;
+                    notify_writable(stream_id);
                     progress = true;
                 }
             }
@@ -378,9 +388,16 @@ void MuxConnection::dispatch_events() {
             }
             break;
         case remote_exec::mux::EventType::StreamWritable:
+            notify_writable(event.stream_id);
             break;
         case remote_exec::mux::EventType::Ping:
+            break;
         case remote_exec::mux::EventType::PingAck:
+            if (pending_ping_ != 0U && event.ping_value == pending_ping_) {
+                pending_ping_ = 0U;
+                missed_pongs_ = 0UL;
+                schedule_liveness(false);
+            }
             break;
         case remote_exec::mux::EventType::ConnectionClosed:
             close();
@@ -394,6 +411,51 @@ void MuxConnection::dispatch_events() {
             return;
         }
     }
+}
+
+void MuxConnection::schedule_liveness(bool waiting_for_pong) {
+    if (closed_ || loop_ == nullptr || session_options_.config == nullptr) {
+        return;
+    }
+    if (liveness_timer_ != 0U) {
+        loop_->cancel_timer(liveness_timer_);
+    }
+    const auto delay = waiting_for_pong ? session_options_.config->liveness_timeout_ms
+                                        : session_options_.config->liveness_interval_ms;
+    const std::weak_ptr<MuxConnection> weak = shared_from_this();
+    liveness_timer_ = loop_->add_timer(platform::monotonic_ms() + delay, [weak]() {
+        const auto self = weak.lock();
+        if (self) {
+            self->liveness_timer_ = 0U;
+            self->probe_liveness();
+        }
+    });
+}
+
+void MuxConnection::probe_liveness() {
+    if (closed_ || session_options_.config == nullptr) {
+        return;
+    }
+    if (pending_ping_ != 0U) {
+        pending_ping_ = 0U;
+        ++missed_pongs_;
+        if (missed_pongs_ >= session_options_.config->liveness_missed_pongs) {
+            log_message(LOG_WARN, "mux", "broker native yamux liveness timed out");
+            close();
+            return;
+        }
+    }
+    ++ping_sequence_;
+    if (ping_sequence_ == 0U) {
+        ++ping_sequence_;
+    }
+    pending_ping_ = ping_sequence_;
+    if (!core_.ping(pending_ping_)) {
+        close();
+        return;
+    }
+    schedule_liveness(true);
+    flush();
 }
 
 void MuxConnection::update_interest() {
@@ -418,16 +480,16 @@ void MuxConnection::update_interest() {
     loop_->set_interest(fd_, wanted != 0 ? wanted : fallback);
 }
 
-bool MuxConnection::send_stream(
+MuxSendResult MuxConnection::send_stream(
     std::uint32_t stream_id,
     const std::vector<std::uint8_t>& bytes,
     bool finish
 ) {
-    if (closed_) {
-        return false;
+    if (closed_ || !core_.has_stream(stream_id)) {
+        return MuxSendResult::Closed;
     }
     if (bytes.empty() && !finish) {
-        return true;
+        return MuxSendResult::Accepted;
     }
 
     Outbound& outbound = pending_[stream_id];
@@ -441,15 +503,23 @@ bool MuxConnection::send_stream(
 
     const std::size_t queued = outbound.data.size();
     if (queued > MAX_STREAM_QUEUED_BYTES || bytes.size() > MAX_STREAM_QUEUED_BYTES - queued) {
-        reset_stream(stream_id);
-        return false;
+        return MuxSendResult::Backpressured;
     }
     outbound.data.insert(outbound.data.end(), bytes.begin(), bytes.end());
     if (finish) {
         outbound.finish = true;
     }
     flush();
-    return !closed_;
+    return closed_ ? MuxSendResult::Closed : MuxSendResult::Accepted;
+}
+
+void MuxConnection::notify_writable(std::uint32_t stream_id) {
+    const std::weak_ptr<MuxConnection> weak = shared_from_this();
+    loop_->post([weak, stream_id]() {
+        if (const auto self = weak.lock())
+            if (!self->closed_ && self->session_)
+                self->session_->on_stream_writable(stream_id);
+    });
 }
 
 void MuxConnection::reset_stream(std::uint32_t stream_id) {
@@ -458,6 +528,8 @@ void MuxConnection::reset_stream(std::uint32_t stream_id) {
     }
     pending_.erase(stream_id);
     core_.reset_stream(stream_id);
+    if (session_)
+        session_->on_stream_reset(stream_id);
     flush();
 }
 

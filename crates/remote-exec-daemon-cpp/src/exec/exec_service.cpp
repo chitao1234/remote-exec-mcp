@@ -1,8 +1,11 @@
 #include "exec/exec_service.h"
 
+#include "mux/mux_ownership.h"
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <exception>
+#include <future>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -21,9 +24,7 @@
 namespace {
 
 const unsigned long EXIT_DRAIN_IDLE_MS = 250UL;
-const unsigned long EXIT_DRAIN_MAX_MS = 2000UL;
-const unsigned long WARNING_THRESHOLD_HEADROOM = 4UL;
-const unsigned long CONTROL_SLOT_WAIT_SLICE_MS = 1000UL;
+const std::size_t CONTROL_QUEUE_LIMIT = 32U;
 
 std::atomic<unsigned long> g_next_session_id(1UL);
 std::atomic<std::uint64_t> g_next_touch_order(1ULL);
@@ -36,18 +37,6 @@ std::string make_session_id() {
 
 std::uint64_t make_touch_order() {
     return g_next_touch_order.fetch_add(1ULL);
-}
-
-unsigned long warning_threshold(unsigned long max_open_sessions) {
-    return max_open_sessions > WARNING_THRESHOLD_HEADROOM
-               ? max_open_sessions - WARNING_THRESHOLD_HEADROOM
-               : 0UL;
-}
-
-bool crosses_warning_threshold(std::size_t open_sessions, unsigned long max_open_sessions) {
-    const unsigned long threshold = warning_threshold(max_open_sessions);
-    const std::size_t next_open_sessions = open_sessions + 1U;
-    return open_sessions < threshold && next_open_sessions >= threshold;
 }
 
 ExecRpcOutcome error_outcome(
@@ -102,299 +91,306 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 
 } // namespace
 
+struct ExecControlWork {
+    remote_exec::wire::ExecWriteRequest request;
+    std::shared_ptr<ExecWriteRequestSpec> prepared;
+    ExecCallback done;
+    std::shared_ptr<ExecRequestInterest> interest;
+    std::size_t offset = 0U;
+    bool started = false;
+    EventLoop::TimerId timer = 0U;
+};
+struct ExecStartWork {
+    remote_exec::wire::ExecStartRequest request;
+    ExecOwner owner;
+    std::shared_ptr<ExecStartRequestSpec> prepared;
+    ExecCallback done;
+    std::shared_ptr<ExecRequestInterest> interest;
+    bool running = false;
+    std::weak_ptr<ExecSession> victim;
+};
 struct ExecSession {
-    ExecSession()
-        : started_at_ms(0U), last_touched(0U), output_fd(-1), output_registered(false), output(),
-          output_finished(false), exited(false), exit_code(0), exit_signal(0), exited_at_ms(0U),
-          eof(false), descendant_cleanup_requested(false), completed(false), retired(false),
-          stdin_open(false), control_active(false), waiter_started(false) {}
-
     std::string id;
+    ExecOwner owner;
+    BasicMutex handoff_mutex;
+    std::shared_ptr<ExecRequestInterest> creation;
+    bool provisional() {
+        BasicLockGuard lock(handoff_mutex);
+        return creation != nullptr;
+    }
     std::unique_ptr<ProcessSession> process;
-    std::uint64_t started_at_ms;
-    std::atomic<std::uint64_t> last_touched;
-    int output_fd;
-    bool output_registered;
     std::shared_ptr<ExecReplayLog> output;
-    bool output_finished;
+    std::atomic<std::uint64_t> last_touched{0U};
+    std::uint64_t started_at_ms = 0U;
+    bool stdin_open = false;
+    bool exited = false;
+    bool eof = false;
+    bool completed = false;
+    bool finalizing = false;
+    bool finish_waiting = false;
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> discard{false};
+    bool control_busy = false;
+    bool pool_waiting = false;
+    bool capture_busy = false;
+    bool capture_waiting = false;
+    bool capture_eof = false;
+    std::string capture;
+    std::function<void()> capture_accepted;
+    std::atomic<bool> retired{false};
+    std::atomic<bool> reader_stop{false};
+    int exit_code = 0;
+    int exit_signal = 0;
+    int output_fd = -1;
+    bool output_registered = false;
+    EventLoop::TimerId drain_timer = 0U;
     std::string decode_carry;
-    std::atomic<bool> exited;
-    int exit_code;
-    int exit_signal;
-    std::uint64_t exited_at_ms;
-    bool eof;
-    bool descendant_cleanup_requested;
-    std::atomic<bool> completed;
-    std::atomic<bool> retired;
-    bool stdin_open;
-    std::atomic<bool> control_active;
-    std::atomic<bool> waiter_started;
     std::thread exit_waiter;
-    std::function<void()> abandoned;
-    BasicMutex control_mutex;
-    BasicCondVar control_cond;
-};
-
-struct ExecTerminationWaiter {
-    std::shared_ptr<ExecSession> session;
-    EventLoop::TimerId timer;
-    ExecTerminateCallback done;
-};
-
-struct ExecService::StartReservation {
-    explicit StartReservation(ExecService* service) : service_(service), active_(true) {}
-
-    ~StartReservation() { release(); }
-
-    void release_locked() {
-        if (!active_) {
-            return;
-        }
-        if (service_->pending_starts_ > 0UL) {
-            --service_->pending_starts_;
-        }
-        active_ = false;
-    }
-
-    void release() {
-        if (!active_) {
-            return;
-        }
-        BasicLockGuard lock(service_->mutex_);
-        release_locked();
-    }
-
-    ExecService* service_;
-    bool active_;
+    std::thread output_reader;
+    std::thread stopper;
+    bool stop_running = false;
+    bool process_cleanup_done = false;
+    std::deque<std::shared_ptr<ExecControlWork>> controls;
+    std::vector<ExecTerminateCallback> terminations;
+    std::vector<std::function<void()>> abandoned;
+    std::vector<std::function<void(bool)>> retirement_done;
 };
 
 ExecService::ExecService(
-    const ExecRequestContext& request_context,
+    const ExecRequestContext& request,
     const std::string& target,
-    const std::string& daemon_instance_id,
-    unsigned long stdin_write_timeout_ms,
-    unsigned long max_open_sessions,
-    bool allow_exec,
-    EventLoop* session_loop,
+    const std::string& instance,
+    unsigned long stdin_timeout,
+    unsigned long max_sessions,
+    bool enabled,
+    EventLoop* loop,
     BlockingPool* pool,
-    const ExecReplayConfig& exec_replay,
-    const std::string& replay_daemon_id
+    const ExecReplayConfig& replay,
+    const std::string& replay_id,
+    unsigned long max_owner_sessions
 )
-    : request_(request_context), target_(target), daemon_instance_id_(daemon_instance_id),
-      stdin_write_timeout_ms_(stdin_write_timeout_ms), max_open_sessions_(max_open_sessions),
-      allow_exec_(allow_exec), session_loop_(session_loop), pool_(pool),
-      replay_root_(exec_replay, replay_daemon_id, daemon_instance_id), pending_starts_(0UL),
-      next_termination_id_(1U), cancelled_(false) {
+    : request_(request), target_(target), daemon_instance_id_(instance),
+      stdin_write_timeout_ms_(stdin_timeout), max_open_sessions_(max_sessions),
+      allow_exec_(enabled), session_loop_(loop), pool_(pool),
+      replay_root_(replay, replay_id, instance),
+      owner_capacity_(max_owner_sessions ? max_owner_sessions : max_sessions), cancelled_(false) {
 }
-
 ExecService::~ExecService() {
     cancel_all();
 }
-
 bool ExecService::supports_pty() const {
     return process_session_supports_pty();
 }
-
-std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) const {
+void ExecService::set_owner_capacity(unsigned long limit) {
+    owner_capacity_ = limit;
+}
+void ExecService::set_retired_callback(const std::function<void(const std::string&)>& callback) {
+    retired_callback_ = callback;
+}
+std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
-        sessions_.find(id);
-    if (it == sessions_.end()) {
-        return std::shared_ptr<ExecReplayLog>();
-    }
-    return it->second->output;
+    const auto it = sessions_.find(id);
+    return it == sessions_.end() ? std::shared_ptr<ExecSession>() : it->second;
 }
-
-void ExecService::retire_finished(const std::string& id) {
-    retire_session(id, false);
+std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) const {
+    const auto session = find_session(id);
+    return session ? session->output : std::shared_ptr<ExecReplayLog>();
 }
-
-void ExecService::retire_session(const std::string& id, bool abandoned) {
-    std::shared_ptr<ExecSession> session;
-    {
-        BasicLockGuard lock(mutex_);
-        const std::map<std::string, std::shared_ptr<ExecSession>>::iterator it = sessions_.find(id);
-        if (it == sessions_.end()) {
-            return;
-        }
-        session = it->second;
-        if (!abandoned && (!session->output || !session->output->finished())) {
-            return;
-        }
-        sessions_.erase(it);
-    }
-    session->retired.store(true);
-    if (session->output) {
-        session->output->mark_discard();
-    }
-    join_exit_waiter(session);
-    release_control_slot(session);
-    if (session_loop_ != nullptr) {
-        std::shared_ptr<ExecSession> captured = session;
-        session_loop_->post([this, captured]() {
-            detach_output(captured);
-            complete_terminations(captured);
-        });
-    }
+bool ExecService::adopt_session(const std::string& id, const ExecOwner& owner) {
+    const auto session = find_session(id);
+    if (!session)
+        return false;
+    BasicLockGuard lock(session->handoff_mutex);
+    if (session->owner != owner || session->discard.load() || session->retired.load()
+        || !session->creation || session->creation->cancelled.load()
+        || (owner && owner->expired.load()))
+        return false;
+    session->creation.reset();
+    return true;
 }
-
+void ExecService::touch_session(const std::string& id) {
+    if (const auto session = find_session(id))
+        session->last_touched.store(make_touch_order());
+}
 void ExecService::start_async(
     const remote_exec::wire::ExecStartRequest& request,
     const ExecCallback& done
 ) {
-    if (!allow_exec_) {
-        done(disabled_response());
-        return;
-    }
-    if (cancelled_.load()) {
-        done(busy_response());
-        return;
-    }
-    const bool posted = pool_->post([this, request, done]() {
-        if (cancelled_.load()) {
-            done(busy_response());
-            return;
-        }
-        try {
-            const ExecStartRequestSpec spec = prepare_exec_start_request(request_, request);
-            start_prologue(spec, done);
-        } catch (...) {
-            done(outcome_from_exception("exec/start", std::current_exception()));
-        }
-    });
-    if (!posted) {
-        done(busy_response());
-    }
+    start_async(request, ExecOwner(), done);
 }
-
-void ExecService::write_async(
-    const remote_exec::wire::ExecWriteRequest& request,
+std::shared_ptr<ExecRequestInterest> ExecService::start_async(
+    const remote_exec::wire::ExecStartRequest& request,
+    const ExecOwner& owner,
     const ExecCallback& done
 ) {
-    if (!allow_exec_) {
-        done(disabled_response());
-        return;
-    }
-    if (cancelled_.load()) {
-        done(busy_response());
-        return;
-    }
-    const bool posted = pool_->post([this, request, done]() {
-        if (cancelled_.load()) {
-            done(busy_response());
+    const auto work = std::make_shared<ExecStartWork>();
+    work->request = request;
+    work->owner = owner;
+    work->done = done;
+    work->interest = std::make_shared<ExecRequestInterest>();
+    work->interest->wake = [this]() { session_loop_->post([this]() { admit_starts(); }); };
+    session_loop_->post([this, work]() {
+        if (!allow_exec_) {
+            work->done(disabled_response());
             return;
         }
-        try {
-            const ExecWriteRequestSpec spec = prepare_exec_write_request(request);
-            write_prologue(spec, done);
-        } catch (...) {
-            done(outcome_from_exception("exec/write", std::current_exception()));
+        if (starts_.size() >= CONTROL_QUEUE_LIMIT) {
+            work->done(busy_response());
+            return;
         }
+        starts_.push_back(work);
+        admit_starts();
+    });
+    return work->interest;
+}
+void ExecService::admit_starts() {
+    for (std::size_t index = 0U; index < starts_.size();) {
+        const auto work = starts_[index];
+        if (work->running) {
+            ++index;
+            continue;
+        }
+        if (cancelled_.load() || work->interest->cancelled.load()
+            || (work->owner && work->owner->expired.load())) {
+            starts_.erase(starts_.begin() + index);
+            work->done(catalog_error("request_timeout", "exec creation was cancelled"));
+            continue;
+        }
+        if (!work->prepared) {
+            work->running = true;
+            launch_start(work);
+            ++index;
+            continue;
+        }
+        std::vector<std::shared_ptr<ExecSession>> sessions;
+        {
+            BasicLockGuard lock(mutex_);
+            for (const auto& entry : sessions_)
+                sessions.push_back(entry.second);
+        }
+        std::size_t pending = 0U, same_pending = 0U, same = 0U;
+        for (const auto& start : starts_)
+            if (start->running && start->prepared) {
+                ++pending;
+                if (start->owner == work->owner)
+                    ++same_pending;
+            }
+        for (const auto& session : sessions)
+            if (session->owner == work->owner)
+                ++same;
+        const bool global_full = sessions.size() + pending >= max_open_sessions_;
+        const bool owner_full = same + same_pending >= owner_capacity_;
+        if (global_full || owner_full) {
+            if (const auto victim = work->victim.lock()) {
+                if (find_session(victim->id)) {
+                    ++index;
+                    continue;
+                }
+                work->victim.reset();
+            }
+            std::shared_ptr<ExecSession> victim;
+            for (const auto& session : sessions) {
+                if (session->owner != work->owner || (session->stopping && !session->completed)
+                    || session->retired || session->provisional())
+                    continue;
+                if (!victim || (session->completed && !victim->completed)
+                    || (session->completed == victim->completed
+                        && session->last_touched.load() < victim->last_touched.load()))
+                    victim = session;
+            }
+            if (victim) {
+                work->victim = victim;
+                const bool detached = !victim->output->has_subscribers();
+                if (victim->completed && detached)
+                    retire_session(victim->id, true);
+                else
+                    stop_session(victim, detached);
+                // Stop/ACK completion wakes admission; do not claim another victim for this
+                // request.
+                if (find_session(victim->id)) {
+                    ++index;
+                    continue;
+                }
+                continue;
+            }
+            bool cleaning = false;
+            for (const auto& session : sessions)
+                if (session->owner == work->owner && session->stopping)
+                    cleaning = true;
+            if (cleaning || same_pending) {
+                ++index;
+                continue;
+            }
+            starts_.erase(starts_.begin() + index);
+            auto error =
+                catalog_error("exec_session_limit_exceeded", "too many open exec sessions");
+            error.error.details =
+                Json{{"limit", owner_full ? "broker" : "daemon"}, {"resource", "sessions"}};
+            work->done(error);
+            continue;
+        }
+        work->running = true;
+        launch_start(work);
+        ++index;
+    }
+    check_owner_evictions();
+}
+void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
+    const bool preparing = !work->prepared;
+    const bool posted = pool_->post([this, work, preparing]() {
+        std::shared_ptr<ExecSession> session;
+        std::shared_ptr<ExecStartRequestSpec> prepared;
+        ExecRpcOutcome error;
+        try {
+            if (preparing)
+                prepared = std::make_shared<ExecStartRequestSpec>(
+                    prepare_exec_start_request(request_, work->request)
+                );
+            else
+                session = spawn_session(*work->prepared);
+        } catch (...) {
+            error = outcome_from_exception("exec/start", std::current_exception());
+        }
+        if (preparing && prepared) {
+            session_loop_->post([this, work, prepared]() {
+                work->running = false;
+                work->prepared = prepared;
+                admit_starts();
+            });
+            return;
+        }
+        session_loop_->post([this, work, session, error]() {
+            const auto found = std::find(starts_.begin(), starts_.end(), work);
+            if (found != starts_.end())
+                starts_.erase(found);
+            if (!session)
+                work->done(error);
+            else {
+                session->owner = work->owner;
+                session->creation = work->interest;
+                {
+                    BasicLockGuard lock(mutex_);
+                    sessions_[session->id] = session;
+                }
+                start_exit_waiter(session);
+                attach_output(session);
+                if (cancelled_.load() || work->interest->cancelled.load()
+                    || (work->owner && work->owner->expired.load())) {
+                    stop_session(session, true);
+                    work->done(catalog_error("request_timeout", "exec creation was cancelled"));
+                } else
+                    work->done(acknowledgement(session));
+            }
+            admit_starts();
+        });
     });
     if (!posted) {
-        done(busy_response());
+        work->running = false;
+        pool_->when_available([this]() { session_loop_->post([this]() { admit_starts(); }); });
     }
 }
-
-void ExecService::terminate_async(
-    const std::string& session_id,
-    const ExecTerminateCallback& done
-) {
-    if (!allow_exec_) {
-        done(false, "command execution is disabled by daemon config");
-        return;
-    }
-    if (cancelled_.load()) {
-        done(false, "exec service is shutting down");
-        return;
-    }
-    std::shared_ptr<ExecSession> session = find_session(session_id);
-    if (!session) {
-        done(false, "Unknown daemon session");
-        return;
-    }
-    if (session_loop_ == nullptr) {
-        done(false, "exec session loop is unavailable");
-        return;
-    }
-    std::weak_ptr<ExecSession> weak_session = session;
-    session_loop_->post([this, weak_session, done]() {
-        std::shared_ptr<ExecSession> session = weak_session.lock();
-        if (!session || session->retired.load()) {
-            done(false, "Unknown daemon session");
-            return;
-        }
-        try {
-            if (session->process) {
-                session->process->terminate();
-            }
-            drain_session(session);
-        } catch (const std::exception& error) {
-            done(false, error.what());
-            return;
-        } catch (...) {
-            done(false, "failed to terminate exec process");
-            return;
-        }
-        if (session->completed.load()) {
-            done(true, std::string());
-            return;
-        }
-        const std::uint64_t id = next_termination_id_++;
-        std::shared_ptr<ExecTerminationWaiter> waiter(new ExecTerminationWaiter());
-        waiter->session = session;
-        waiter->done = done;
-        waiter->timer = session_loop_->add_timer(platform::monotonic_ms() + 5000U, [this, id]() {
-            const auto it = terminations_.find(id);
-            if (it == terminations_.end()) {
-                return;
-            }
-            const auto due = it->second;
-            terminations_.erase(it);
-            due->done(false, "timed out waiting for terminated exec output to drain");
-        });
-        terminations_[id] = waiter;
-    });
-}
-
-void ExecService::abandon_async(const std::string& session_id, const std::function<void()>& done) {
-    session_loop_->post([this, session_id, done]() {
-        const std::shared_ptr<ExecSession> session = find_session(session_id);
-        if (!session || session->retired.load()) {
-            done();
-            return;
-        }
-        const std::function<void()> previous = session->abandoned;
-        session->abandoned = previous ? std::function<void()>([previous, done]() {
-            previous();
-            done();
-        })
-                                      : done;
-        if (session->process) {
-            session->process->terminate();
-        }
-        drain_session(session);
-    });
-}
-
-std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
-    BasicLockGuard lock(mutex_);
-    std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it = sessions_.find(id);
-    if (it == sessions_.end()) {
-        return std::shared_ptr<ExecSession>();
-    }
-    return it->second;
-}
-
-void ExecService::touch_session(const std::string& session_id) {
-    std::shared_ptr<ExecSession> session = find_session(session_id);
-    if (session) {
-        session->last_touched.store(make_touch_order());
-    }
-}
-
 std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSpec& spec) {
-    std::shared_ptr<ExecSession> session(new ExecSession());
+    const auto session = std::make_shared<ExecSession>();
     session->id = make_session_id();
     session->process = ProcessSession::launch(
         spec.cmd,
@@ -410,369 +406,542 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
     session->output_fd = session->process->output_fd();
     session->stdin_open = spec.tty_requested;
     session->last_touched.store(make_touch_order());
-    session->control_active.store(true);
     return session;
 }
-
-bool ExecService::reserve_start_slot() {
-    BasicLockGuard lock(mutex_);
-    if (sessions_.size() + pending_starts_ >= max_open_sessions_) {
-        return false;
-    }
-    ++pending_starts_;
-    return true;
-}
-
-void ExecService::start_prologue(const ExecStartRequestSpec& spec, const ExecCallback& done) {
-    if (!reserve_start_slot()) {
-        throw SessionLimitError("too many open exec sessions");
-    }
-    StartReservation reservation(this);
-
-    std::shared_ptr<ExecSession> session = spawn_session(spec);
-
-    std::vector<ExecSessionWarning> warnings;
-    {
-        BasicLockGuard lock(mutex_);
-        const std::size_t open_before = sessions_.size();
-        reservation.release_locked();
-        session->last_touched.store(make_touch_order());
-        sessions_[session->id] = session;
-        start_exit_waiter(session);
-        if (crosses_warning_threshold(open_before, max_open_sessions_)) {
-            ExecSessionWarning warning(
-                "exec_session_limit_approaching",
-                "Target `" + target_ + "` now has " + std::to_string(open_before + 1U)
-                    + " open exec sessions."
-            );
-            warnings.push_back(warning);
+std::shared_ptr<ExecRequestInterest> ExecService::write_async(
+    const remote_exec::wire::ExecWriteRequest& request,
+    const ExecCallback& done,
+    unsigned long timeout_ms
+) {
+    const auto work = std::make_shared<ExecControlWork>();
+    work->request = request;
+    work->done = done;
+    work->interest = std::make_shared<ExecRequestInterest>();
+    work->interest->wake = [this, request]() {
+        session_loop_->post([this, request]() {
+            if (const auto session = find_session(request.daemon_session_id))
+                pump_controls(session);
+        });
+    };
+    session_loop_->post([this, work, timeout_ms]() {
+        const auto session = find_session(work->request.daemon_session_id);
+        if (!session || session->stopping) {
+            work->done(catalog_error("unknown_session", "Unknown daemon session"));
+            return;
         }
-    }
-
-    LogMessageBuilder message("start_command");
-    message.quoted_field("cmd_preview", preview_text(spec.cmd, LOG_PREVIEW_LIMIT))
-        .quoted_field("workdir", spec.workdir)
-        .quoted_field("shell", spec.shell)
-        .bool_field("login", spec.login_requested)
-        .bool_field("tty", spec.tty_requested)
-        .quoted_field("daemon_session_id", session->id);
-    log_message(LOG_INFO, "exec_service", message.str());
-
-    session_loop_->post([this, session, warnings, done]() {
-        attach_output(session);
-        release_control_slot(session);
-        done(acknowledgement(session, warnings));
-    });
-}
-
-void ExecService::write_prologue(const ExecWriteRequestSpec& spec, const ExecCallback& done) {
-    std::shared_ptr<ExecSession> session = find_session(spec.daemon_session_id);
-    if (!session) {
-        throw UnknownSessionError("Unknown daemon session");
-    }
-    session->last_touched.store(make_touch_order());
-    if (!acquire_control_slot(session)) {
-        throw UnknownSessionError("Unknown daemon session");
-    }
-
-    bool slot_released = false;
-    struct SlotGuard {
-        SlotGuard(
-            ExecService* service_value,
-            const std::shared_ptr<ExecSession>& session_value,
-            bool* released_value
-        )
-            : service(service_value), session(session_value), released(released_value) {}
-
-        ~SlotGuard() {
-            if (released != nullptr && !*released) {
-                service->release_control_slot(session);
-            }
+        if (session->controls.size() >= CONTROL_QUEUE_LIMIT) {
+            work->done(busy_response());
+            return;
         }
-
-        ExecService* service;
-        std::shared_ptr<ExecSession> session;
-        bool* released;
-    } guard(this, session, &slot_released);
-
-    if (spec.pty_size.present) {
-        if (spec.pty_size.rows == 0U || spec.pty_size.cols == 0U) {
-            throw ProcessPtyResizeUnsupportedError("PTY rows and cols must be greater than zero");
-        }
-    }
-    if (!spec.chars.empty() && !session->stdin_open) {
-        throw StdinClosedError(
-            "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open"
-        );
-    }
-
-    if (spec.pty_size.present) {
-        session->process->resize_pty(spec.pty_size.rows, spec.pty_size.cols);
-    }
-
-    if (!spec.chars.empty()) {
         try {
-            session->process->write_stdin(spec.chars);
-        } catch (const ProcessStdinWriteTimeoutError& ex) {
-            session->stdin_open = false;
-            throw StdinWriteTimeoutError(ex.what());
-        } catch (const ProcessStdinClosedError& ex) {
-            session->stdin_open = false;
-            throw StdinClosedError(ex.what());
+            work->prepared =
+                std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(work->request));
+        } catch (...) {
+            work->done(outcome_from_exception("exec/write", std::current_exception()));
+            return;
         }
-    }
-
-    LogMessageBuilder message("write_stdin");
-    message.quoted_field("daemon_session_id", spec.daemon_session_id)
-        .field("chars_len", spec.chars.size());
-    log_message(LOG_INFO, "exec_service", message.str());
-
-    session_loop_->post([this, session, done]() {
-        release_control_slot(session);
-        done(acknowledgement(session));
-    });
-    slot_released = true;
-}
-
-bool ExecService::acquire_control_slot(const std::shared_ptr<ExecSession>& session) {
-    BasicLockGuard lock(session->control_mutex);
-    while (session->control_active.load() && !session->retired.load() && !cancelled_.load()) {
-        (
-            void
-        )session->control_cond.timed_wait_ms(session->control_mutex, CONTROL_SLOT_WAIT_SLICE_MS);
-    }
-    if (session->retired.load() || cancelled_.load()) {
-        return false;
-    }
-    session->control_active.store(true);
-    return true;
-}
-
-void ExecService::release_control_slot(const std::shared_ptr<ExecSession>& session) {
-    BasicLockGuard lock(session->control_mutex);
-    session->control_active.store(false);
-    session->control_cond.broadcast();
-}
-
-void ExecService::tick() {
-    drain_all();
-}
-
-void ExecService::complete_terminations(const std::shared_ptr<ExecSession>& session) {
-    for (auto it = terminations_.begin(); it != terminations_.end();) {
-        if (it->second->session != session) {
-            ++it;
-            continue;
-        }
-        const auto due = it->second;
-        it = terminations_.erase(it);
-        session_loop_->cancel_timer(due->timer);
-        due->done(
-            session->completed.load(),
-            session->completed.load() ? std::string() : "exec session was retired"
+        session->last_touched.store(make_touch_order());
+        const std::weak_ptr<ExecSession> weak = session;
+        work->timer = session_loop_->add_timer(
+            platform::monotonic_ms() + std::min(timeout_ms, stdin_write_timeout_ms_),
+            [this, weak, work]() {
+                work->interest->cancelled.store(true);
+                if (const auto held = weak.lock()) {
+                    if (!held->controls.empty() && held->controls.front() == work && work->started)
+                        stop_session(held, false);
+                    pump_controls(held);
+                }
+            }
         );
-    }
+        session->controls.push_back(work);
+        pump_controls(session);
+    });
+    return work->interest;
 }
-
-void ExecService::drain_all() {
-    std::vector<std::shared_ptr<ExecSession>> sessions;
-    {
-        BasicLockGuard lock(mutex_);
-        sessions.reserve(sessions_.size());
-        for (std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
-                 sessions_.begin();
-             it != sessions_.end();
-             ++it) {
-            sessions.push_back(it->second);
-        }
-    }
-    for (std::size_t i = 0; i < sessions.size(); ++i) {
-        drain_session(sessions[i]);
-    }
+void ExecService::finish_control(
+    const std::shared_ptr<ExecSession>& session,
+    const ExecRpcOutcome& result
+) {
+    if (session->controls.empty())
+        return;
+    const auto work = session->controls.front();
+    session->controls.pop_front();
+    session_loop_->cancel_timer(work->timer);
+    session->control_busy = false;
+    work->done(result);
+    pump_controls(session);
+    maybe_complete(session);
 }
-
-void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
-    if (session->retired.load()) {
+void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
+    if (session->retired || session->controls.empty())
+        return;
+    if (session->control_busy) {
+        if (session->controls.front()->interest->cancelled.load() && !session->stopping.load())
+            stop_session(session, false);
         return;
     }
-
-    const std::uint64_t now = platform::monotonic_ms();
-    if (!session->exited.load() && !session->waiter_started.load()) {
-        int exit_code = 0;
-        int exit_signal = 0;
-        if (session->process->has_exited(&exit_code, &exit_signal)) {
-            session->exit_code = exit_code;
-            session->exit_signal = exit_signal;
-            session->exited_at_ms = now;
-            session->exited.store(true);
-        }
-    }
-
-    if (!session->eof) {
-        bool eof = false;
-        const std::string chunk =
-            session->process->read_output(false, &eof, &session->decode_carry);
-        if (!chunk.empty() && session->output) {
-            session->output->append(chunk);
-        }
-        if (eof) {
-            const std::string flushed = session->process->flush_carry(&session->decode_carry);
-            if (!flushed.empty() && session->output) {
-                session->output->append(flushed);
-            }
-            session->eof = true;
-            detach_output(session);
-        }
-    }
-
-    if (session->exited.load() && !session->eof) {
-        if (!session->descendant_cleanup_requested
-            && now - session->exited_at_ms >= static_cast<std::uint64_t>(EXIT_DRAIN_IDLE_MS)) {
-            session->descendant_cleanup_requested = true;
-            std::shared_ptr<ExecSession> captured = session;
-            if (pool_ != nullptr) {
-                (void)pool_->post([captured]() {
-                    if (captured->process) {
-                        captured->process->terminate_descendants();
-                    }
-                });
-            }
-        }
-        if (now - session->exited_at_ms >= static_cast<std::uint64_t>(EXIT_DRAIN_MAX_MS)) {
-            session->completed.store(true);
-            detach_output(session);
-        }
-    }
-
-    if (session->exited.load() && session->eof) {
-        session->completed.store(true);
-    }
-
-    if (session->completed.load() && !session->output_finished && session->output) {
-        session->output
-            ->finish(session->exit_code, session->exit_signal, now - session->started_at_ms);
-        session->output_finished = true;
-    }
-    if (session->completed.load() || session->retired.load()) {
-        complete_terminations(session);
-    }
-    if (session->completed.load() && session->abandoned) {
-        const std::function<void()> done = session->abandoned;
-        session->abandoned = std::function<void()>();
-        // Unpublished output is deliberately abandoned. A failed replay/exit
-        // file write must not leave the stopped session occupying capacity.
-        retire_session(session->id, true);
-        done();
-    }
-}
-
-void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
-    if (session_loop_ == nullptr || session->output_registered || session->output_fd < 0) {
-        return;
-    }
-    std::weak_ptr<ExecSession> weak = session;
-    if (session_loop_->add(session->output_fd, IO_READ, [this, weak](int) {
-            std::shared_ptr<ExecSession> session = weak.lock();
-            if (session) {
-                drain_session(session);
-            }
-        })) {
-        session->output_registered = true;
-    }
-}
-
-void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    if (!session || !session->process || session_loop_ == nullptr) {
+    const auto work = session->controls.front();
+    if (work->interest->cancelled.load() || session->stopping) {
+        const bool partial = work->offset != 0U;
+        if (partial)
+            session->stopping = true;
+        finish_control(
+            session,
+            catalog_error("stdin_write_timeout", "stdin control was cancelled or timed out")
+        );
+        if (partial)
+            stop_session(session, false);
         return;
     }
     try {
-        session->waiter_started.store(true);
-        session->exit_waiter = std::thread([this, session]() {
-            int exit_code = 1;
-            int exit_signal = 0;
+        work->started = true;
+        const auto& spec = *work->prepared;
+        if (!spec.chars.empty() && !session->stdin_open)
+            throw StdinClosedError("stdin is closed");
+        if (spec.pty_size.present && !work->offset)
+            session->process->resize_pty(spec.pty_size.rows, spec.pty_size.cols);
+#ifndef _WIN32
+        for (unsigned batch = 0U; batch < 4U && work->offset < spec.chars.size(); ++batch) {
+            const auto count = session->process->write_stdin_some(
+                spec.chars.data() + work->offset,
+                std::min<std::size_t>(65536U, spec.chars.size() - work->offset)
+            );
+            work->offset += count;
+            if (!count)
+                break;
+        }
+        if (work->offset < spec.chars.size()) {
+            update_output_interest(session);
+            return;
+        }
+        finish_control(session, acknowledgement(session));
+        update_output_interest(session);
+#else
+        if (spec.chars.empty()) {
+            finish_control(session, acknowledgement(session));
+            return;
+        }
+        session->control_busy = true;
+        const bool posted = pool_->post([this, session, work, spec]() {
+            ExecRpcOutcome result;
             try {
-                session->process->wait_for_exit(&exit_code, &exit_signal);
-            } catch (const std::exception& error) {
-                log_message(
-                    LOG_ERROR,
-                    "exec_service",
-                    std::string("exec exit waiter failed: ") + error.what()
-                );
+                session->process->write_stdin(spec.chars);
+                result = acknowledgement(session);
             } catch (...) {
-                log_message(LOG_ERROR, "exec_service", "exec exit waiter failed");
+                result = outcome_from_exception("exec/write", std::current_exception());
             }
-            session_loop_->post([this, session, exit_code, exit_signal]() {
-                if (session->retired.load()) {
-                    return;
-                }
-                session->exit_code = exit_code;
-                session->exit_signal = exit_signal;
-                session->exited_at_ms = platform::monotonic_ms();
-                session->exited.store(true);
-                drain_session(session);
+            session_loop_->post([this, session, result]() {
+                if (result.has_error && result.error.code == "stdin_write_timeout")
+                    stop_session(session, false);
+                finish_control(session, result);
             });
         });
-    } catch (const std::exception& error) {
-        session->waiter_started.store(false);
-        log_message(
-            LOG_ERROR,
-            "exec_service",
-            std::string("failed to start exec exit waiter: ") + error.what()
-        );
+        if (!posted) {
+            session->control_busy = false;
+            if (!session->pool_waiting) {
+                session->pool_waiting = true;
+                pool_->when_available([this, session]() {
+                    session_loop_->post([this, session]() {
+                        session->pool_waiting = false;
+                        pump_controls(session);
+                    });
+                });
+            }
+        }
+#endif
+    } catch (...) {
+        finish_control(session, outcome_from_exception("exec/write", std::current_exception()));
     }
 }
-
-void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    if (session && session->exit_waiter.joinable()
-        && session->exit_waiter.get_id() != std::this_thread::get_id()) {
-        session->exit_waiter.join();
-    }
+void ExecService::terminate_async(const std::string& id, const ExecTerminateCallback& done) {
+    session_loop_->post([this, id, done]() {
+        const auto session = find_session(id);
+        if (!session) {
+            done(false, "Unknown daemon session");
+            return;
+        }
+        session->terminations.push_back(done);
+        stop_session(session, false);
+    });
 }
-
-void ExecService::detach_output(const std::shared_ptr<ExecSession>& session) {
-    if (!session->output_registered || session_loop_ == nullptr) {
+void ExecService::abandon_async(const std::string& id, const std::function<void()>& done) {
+    session_loop_->post([this, id, done]() {
+        const auto session = find_session(id);
+        if (!session) {
+            done();
+            return;
+        }
+        session->abandoned.push_back(done);
+        stop_session(session, true);
+    });
+}
+void ExecService::stop_session(const std::shared_ptr<ExecSession>& session, bool discard) {
+    if (discard)
+        session->discard.store(true);
+    session->stopping = true;
+    session->stdin_open = false;
+    pump_controls(session);
+    if (!session->stop_running && !session->process_cleanup_done) {
+        session->stop_running = true;
+        session->stopper = std::thread([this, session]() {
+            session->process->terminate_descendants();
+            session->process->terminate();
+            session_loop_->post([this, session]() {
+                if (session->stopper.joinable())
+                    session->stopper.join();
+                session->stop_running = false;
+                session->process_cleanup_done = true;
+                drain_session(session);
+                maybe_complete(session);
+            });
+        });
+    }
+    maybe_complete(session);
+}
+void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
+#ifndef _WIN32
+    update_output_interest(session);
+#else
+    session->output_reader = std::thread([this, session]() {
+        for (;;) {
+            bool eof = false;
+            std::string text;
+            try {
+                text = session->process->read_output(true, &eof, &session->decode_carry);
+            } catch (...) {
+                session->output->fail("failed to read exec output");
+                eof = true;
+            }
+            if (eof)
+                text += session->process->flush_carry(&session->decode_carry);
+            // One bounded batch waits for capture acceptance before another read.
+            const auto accepted = std::make_shared<std::promise<void>>();
+            auto ready = accepted->get_future();
+            session_loop_->post([this, session, text, eof, accepted]() {
+                if (session->retired) {
+                    accepted->set_value();
+                    return;
+                }
+                session->capture = text;
+                session->capture_eof = eof;
+                session->capture_accepted = [accepted]() { accepted->set_value(); };
+                capture_output(session);
+            });
+            while (ready.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready
+                   && !session->reader_stop.load()) {
+            }
+            if (eof || session->reader_stop.load())
+                break;
+        }
+    });
+#endif
+}
+void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& session) {
+#ifdef _WIN32
+    (void)session;
+#else
+    if (session->output_fd < 0 || session->retired)
+        return;
+    int events = (session->eof || session->capture_busy || session->capture_waiting) ? 0 : IO_READ;
+    if (!session->controls.empty() && !session->stopping)
+        events |= IO_WRITE;
+    if (session->output_registered)
+        session_loop_->set_interest(session->output_fd, events);
+    else {
+        const std::weak_ptr<ExecSession> weak = session;
+        session->output_registered =
+            session_loop_->add(session->output_fd, events, [this, weak](int bits) {
+                if (const auto held = weak.lock()) {
+                    if (bits & IO_READ)
+                        drain_session(held);
+                    if (bits & IO_WRITE)
+                        pump_controls(held);
+                }
+            });
+        if (!session->output_registered)
+            stop_session(session, true);
+    }
+#endif
+}
+void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
+    if (session->capture_busy || session->capture_waiting)
+        return;
+    if (session->capture.empty() && !session->capture_eof) {
+        if (session->capture_accepted) {
+            const auto done = session->capture_accepted;
+            session->capture_accepted = {};
+            done();
+        }
+        update_output_interest(session);
         return;
     }
-    session_loop_->remove(session->output_fd);
-    session->output_registered = false;
+    session->capture_busy = true;
+    const bool posted = pool_->post([this, session]() {
+        const bool ok = session->capture.empty() || session->output->append(session->capture);
+        session_loop_->post([this, session, ok]() {
+            session->capture_busy = false;
+            session->capture.clear();
+            if (session->capture_eof) {
+                session->eof = true;
+                session->capture_eof = false;
+            }
+            if (session->capture_accepted) {
+                const auto done = session->capture_accepted;
+                session->capture_accepted = {};
+                done();
+            }
+            if (!ok) {
+                session->output->fail("failed to capture exec output");
+                stop_session(session, false);
+            }
+            update_output_interest(session);
+            maybe_complete(session);
+        });
+    });
+    if (!posted) {
+        session->capture_busy = false;
+        session->capture_waiting = true;
+        pool_->when_available([this, session]() {
+            session_loop_->post([this, session]() {
+                session->capture_waiting = false;
+                capture_output(session);
+            });
+        });
+    }
+    update_output_interest(session);
 }
-
+void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
+    if (session->retired)
+        return;
+#ifndef _WIN32
+    if (!session->eof && !session->capture_busy && !session->capture_waiting) {
+        bool eof = false;
+        try {
+            session->capture = session->process->read_output(false, &eof, &session->decode_carry);
+            if (eof)
+                session->capture += session->process->flush_carry(&session->decode_carry);
+            session->capture_eof = eof;
+            capture_output(session);
+        } catch (...) {
+            session->output->fail("failed to read exec output");
+            session->eof = true;
+            stop_session(session, false);
+        }
+    }
+    update_output_interest(session);
+#endif
+    maybe_complete(session);
+}
+void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    session->exit_waiter = std::thread([this, session]() {
+        int code = 1, signal = 0;
+        session->process->wait_for_exit(&code, &signal);
+        session_loop_->post([this, session, code, signal]() {
+            if (session->retired)
+                return;
+            session->exited = true;
+            session->exit_code = code;
+            session->exit_signal = signal;
+            if (!session->eof)
+                session->drain_timer = session_loop_->add_timer(
+                    platform::monotonic_ms() + EXIT_DRAIN_IDLE_MS,
+                    [this, session]() {
+                        session->drain_timer = 0U;
+                        // Cleanup is an owned job, not a best-effort ordinary pool post.
+                        stop_session(session, session->discard);
+                    }
+                );
+            if (session->eof)
+                stop_session(session, session->discard);
+            drain_session(session);
+        });
+    });
+}
+void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
+    if (session->retired)
+        return;
+    if (session->exited && session->eof && !session->process_cleanup_done
+        && !session->stop_running) {
+        stop_session(session, session->discard);
+        return;
+    }
+    if (session->exited && session->eof && !session->control_busy && !session->stop_running
+        && !session->capture_busy && !session->capture_waiting) {
+        if (!session->completed) {
+            if (session->finalizing || session->finish_waiting)
+                return;
+            session->finalizing = true;
+            const bool posted = pool_->post([this, session]() {
+                session->output->finish(
+                    session->exit_code,
+                    session->exit_signal,
+                    platform::monotonic_ms() - session->started_at_ms
+                );
+                session_loop_->post([this, session]() {
+                    session->finalizing = false;
+                    session->completed = true;
+                    detach_output(session);
+                    complete_terminations(session);
+                    maybe_complete(session);
+                });
+            });
+            if (!posted) {
+                session->finalizing = false;
+                session->finish_waiting = true;
+                pool_->when_available([this, session]() {
+                    session_loop_->post([this, session]() {
+                        session->finish_waiting = false;
+                        maybe_complete(session);
+                    });
+                });
+            }
+            return;
+        }
+        if (session->discard)
+            retire_session(session->id, true);
+    }
+}
+void ExecService::complete_terminations(const std::shared_ptr<ExecSession>& session) {
+    const auto callbacks = session->terminations;
+    session->terminations.clear();
+    for (const auto& done : callbacks)
+        done(true, "");
+}
+void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (session->exit_waiter.joinable())
+        session->exit_waiter.join();
+}
+void ExecService::detach_output(const std::shared_ptr<ExecSession>& session) {
+    if (session->output_registered) {
+        session_loop_->remove(session->output_fd);
+        session->output_registered = false;
+    }
+}
+void ExecService::retire_finished(const std::string& id) {
+    session_loop_->post([this, id]() { retire_session(id, false); });
+}
+void ExecService::retire_finished_async(
+    const std::string& id,
+    const std::function<void(bool)>& done
+) {
+    session_loop_->post([this, id, done]() {
+        const auto session = find_session(id);
+        if (!session) {
+            done(true);
+            return;
+        }
+        if (!session->completed) {
+            done(false);
+            return;
+        }
+        session->retirement_done.push_back(done);
+        retire_session(id, false);
+    });
+}
+void ExecService::retire_session(const std::string& id, bool abandoned) {
+    const auto session = find_session(id);
+    if (!session || session->retired || !session->completed || session->control_busy
+        || session->stop_running)
+        return;
+    session->retired = true;
+    detach_output(session);
+    if (session->drain_timer)
+        session_loop_->cancel_timer(session->drain_timer);
+    session->output->mark_discard();
+    join_exit_waiter(session);
+    if (session->output_reader.joinable())
+        session->output_reader.join();
+    (void)abandoned;
+    finish_retirement(session);
+}
+void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session) {
+    const bool posted = pool_->post([this, session]() {
+        session->output->discard_files();
+        session_loop_->post([this, session]() {
+            {
+                BasicLockGuard lock(mutex_);
+                sessions_.erase(session->id);
+            }
+            if (retired_callback_)
+                retired_callback_(session->id);
+            for (const auto& done : session->abandoned)
+                done();
+            session->abandoned.clear();
+            for (const auto& done : session->retirement_done)
+                done(true);
+            session->retirement_done.clear();
+            admit_starts();
+            check_owner_evictions();
+        });
+    });
+    if (!posted)
+        pool_->when_available([this, session]() {
+            session_loop_->post([this, session]() { finish_retirement(session); });
+        });
+}
+void ExecService::evict_owner_async(const ExecOwner& owner, const std::function<void()>& done) {
+    session_loop_->post([this, owner, done]() {
+        owner_evictions_.push_back({owner, done});
+        for (const auto& work : starts_)
+            if (work->owner == owner)
+                work->interest->cancelled.store(true);
+        std::vector<std::shared_ptr<ExecSession>> sessions;
+        {
+            BasicLockGuard lock(mutex_);
+            for (const auto& entry : sessions_)
+                if (entry.second->owner == owner)
+                    sessions.push_back(entry.second);
+        }
+        for (const auto& session : sessions)
+            stop_session(session, true);
+        admit_starts();
+        check_owner_evictions();
+    });
+}
+void ExecService::check_owner_evictions() {
+    for (auto it = owner_evictions_.begin(); it != owner_evictions_.end();) {
+        bool alive = false;
+        for (const auto& work : starts_)
+            if (work->owner == it->first)
+                alive = true;
+        {
+            BasicLockGuard lock(mutex_);
+            for (const auto& entry : sessions_)
+                if (entry.second->owner == it->first)
+                    alive = true;
+        }
+        if (alive)
+            ++it;
+        else {
+            const auto done = it->second;
+            it = owner_evictions_.erase(it);
+            if (done)
+                done();
+        }
+    }
+}
 void ExecService::cancel_all() {
-    cancelled_.store(true);
+    if (cancelled_.exchange(true))
+        return;
     std::vector<std::shared_ptr<ExecSession>> sessions;
     {
         BasicLockGuard lock(mutex_);
-        sessions.reserve(sessions_.size());
-        for (std::map<std::string, std::shared_ptr<ExecSession>>::const_iterator it =
-                 sessions_.begin();
-             it != sessions_.end();
-             ++it) {
-            sessions.push_back(it->second);
-        }
+        for (const auto& entry : sessions_)
+            sessions.push_back(entry.second);
         sessions_.clear();
-        pending_starts_ = 0UL;
     }
-    for (const auto& entry : terminations_) {
-        session_loop_->cancel_timer(entry.second->timer);
-    }
-    terminations_.clear();
-
-    for (std::size_t i = 0; i < sessions.size(); ++i) {
-        sessions[i]->retired.store(true);
-        sessions[i]->completed.store(true);
-        if (sessions[i]->output) {
-            sessions[i]->output->mark_discard();
-        }
-        release_control_slot(sessions[i]);
-        detach_output(sessions[i]);
-        if (sessions[i]->process) {
-            sessions[i]->process->terminate();
-        }
-        join_exit_waiter(sessions[i]);
-        if (sessions[i]->abandoned) {
-            sessions[i]->abandoned();
-            sessions[i]->abandoned = std::function<void()>();
-        }
+    for (const auto& session : sessions) {
+        session->reader_stop.store(true);
+        session->process->terminate();
+        join_exit_waiter(session);
+        if (session->output_reader.joinable())
+            session->output_reader.join();
+        if (session->stopper.joinable())
+            session->stopper.join();
+        // Production stops loop threads before final teardown; pending reader
+        // handoffs are released while the loop is still alive in normal stop.
+        detach_output(session);
+        session->output->mark_discard();
     }
 }
 

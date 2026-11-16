@@ -7,6 +7,8 @@
 #include "core/event_loop.h"
 #include "platform/socket.h"
 
+enum class MuxSendResult { Accepted, Backpressured, Closed };
+
 enum class IoStatus {
     Ok,
     Eof,

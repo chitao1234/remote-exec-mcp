@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -26,14 +27,11 @@
 struct ExecStartup {
     ExecStartup(
         ExecService* value,
-        const std::shared_ptr<MuxOwnership>& quota,
-        const std::string& principal,
-        bool reserved
+        const std::shared_ptr<MuxOwnership>& auth,
+        const ExecOwner& identity
     )
-        : service(value), ownership(quota), broker(principal), session_id(), reservation(reserved),
-          phase(Phase::Pending) {}
+        : service(value), ownership(auth), owner(identity), phase(Phase::Pending) {}
     ~ExecStartup() { abandon(); }
-
     void created(const std::string& id) {
         {
             BasicLockGuard lock(mutex);
@@ -41,19 +39,15 @@ struct ExecStartup {
         }
         cleanup_if_abandoned();
     }
-    void failed() {
-        BasicLockGuard lock(mutex);
-        if (reservation && ownership)
-            ownership->release_reservation(broker);
-        reservation = false;
-    }
+    void failed() {}
     bool adopt() {
         BasicLockGuard lock(mutex);
-        if (phase != Phase::Pending || session_id.empty())
+        if (phase != Phase::Pending || session_id.empty() || (owner && owner->expired.load()))
             return false;
-        if (ownership)
-            ownership->record_session(broker, session_id);
-        reservation = false;
+        if (!service->adopt_session(session_id, owner))
+            return false;
+        if (ownership && !ownership->record_session(owner, session_id))
+            return false;
         phase = Phase::Adopted;
         return true;
     }
@@ -68,52 +62,48 @@ struct ExecStartup {
     }
     void cleanup_if_abandoned() {
         std::string id;
-        std::shared_ptr<MuxOwnership> quota;
-        std::string principal;
-        bool release = false;
         {
             BasicLockGuard lock(mutex);
             if (phase != Phase::Abandoned || session_id.empty())
                 return;
             id.swap(session_id);
-            quota = ownership;
-            principal = broker;
-            release = reservation;
-            reservation = false;
         }
-        service->abandon_async(id, [quota, principal, release]() {
-            if (release && quota)
-                quota->release_reservation(principal);
-        });
+        service->abandon_async(id, []() {});
     }
     BasicMutex mutex;
     ExecService* service;
     std::shared_ptr<MuxOwnership> ownership;
-    std::string broker;
+    ExecOwner owner;
     std::string session_id;
-    bool reservation;
     enum class Phase { Pending, Abandoned, Adopted };
     Phase phase;
 };
 
-struct ExecAttachState {
-    ExecAttachState()
-        : stream_id(0U), daemon_session_id(), output(), next_offset(0U), seq(0U), timer(0U),
-          timer_armed(false), input_busy(false), pump_busy(false), terminal_sent(false),
-          peer_fin_received(false), input() {}
-
-    std::uint32_t stream_id;
-    std::string daemon_session_id;
-    std::shared_ptr<ExecReplayLog> output;
+struct ExecPendingFrame {
+    std::vector<std::uint8_t> bytes;
     std::uint64_t next_offset;
     std::uint64_t seq;
-    EventLoop::TimerId timer;
-    bool timer_armed;
-    bool input_busy;
-    bool pump_busy;
-    bool terminal_sent;
-    bool peer_fin_received;
+    remote_exec::contract::MessageKind kind;
+};
+struct ExecAttachState {
+    std::uint32_t stream_id = 0U;
+    std::string daemon_session_id;
+    std::shared_ptr<ExecReplayLog> output;
+    std::uint64_t next_offset = 0U;
+    std::uint64_t seq = 0U;
+    std::uint64_t subscription = 0U;
+    std::uint64_t observed_version = 0U;
+    std::atomic<bool> wake_posted{false};
+    bool input_busy = false;
+    bool pump_busy = false;
+    bool terminal_sent = false;
+    bool replay_sent = false;
+    std::uint64_t known_total = 0U;
+    bool known_finished = false;
+    bool peer_fin_received = false;
+    bool pool_waiting = false;
     std::vector<std::uint8_t> input;
+    std::deque<ExecPendingFrame> pending;
     std::shared_ptr<ExecStartup> startup;
 };
 
@@ -122,6 +112,7 @@ struct ExecPumpResult {
         : has_gap(false), gap(), has_chunk(false), chunk(), finished(false), exit(),
           next_offset(0U), seq(0U) {}
 
+    ExecReplayLog::Snapshot snapshot;
     bool has_gap;
     remote_exec::wire::GapInfo gap;
     bool has_chunk;
@@ -137,6 +128,9 @@ ExecPumpResult compute_exec_pump(const std::shared_ptr<ExecAttachState>& state) 
     result.next_offset = state->next_offset;
     result.seq = state->seq;
     const ExecReplayLog::Snapshot snapshot = state->output->snapshot();
+    result.snapshot = snapshot;
+    if (!snapshot.failure.empty())
+        return result;
     if (result.next_offset < snapshot.earliest_offset) {
         result.has_gap = true;
         result.gap.from_offset = result.next_offset;
@@ -146,6 +140,8 @@ ExecPumpResult compute_exec_pump(const std::shared_ptr<ExecAttachState>& state) 
     }
     if (result.next_offset < snapshot.total_bytes) {
         const ExecReplayLog::ReadResult read = state->output->read(result.next_offset, 64U * 1024U);
+        if (read.bytes.empty())
+            throw std::runtime_error("exec replay read made no progress");
         if (!read.bytes.empty()) {
             result.has_chunk = true;
             result.chunk.seq = result.seq++;
@@ -159,7 +155,7 @@ ExecPumpResult compute_exec_pump(const std::shared_ptr<ExecAttachState>& state) 
         result.exit.code = snapshot.exit_code;
         if (snapshot.signaled) {
             result.exit.signal.has = true;
-            result.exit.signal.value = snapshot.exit_code;
+            result.exit.signal.value = snapshot.signal;
         }
         result.exit.wall_time_ms = snapshot.wall_time_ms;
     }
@@ -555,6 +551,9 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     }
     cancel_rpc_timer(stream_id);
     cancel_forward_request(stream_id);
+    const auto request = streams_.find(stream_id);
+    if (request != streams_.end() && request->second.interest)
+        request->second.interest->cancel();
     if (stream_id == handshake_stream_id_) {
         if (!hello_complete_)
             request_close();
@@ -602,6 +601,9 @@ void MuxSession::on_connection_closed() {
         drop_transfer(transfer_imports_.begin()->first);
     }
     transcript_sinks_.clear();
+    for (const auto& request : streams_)
+        if (request.second.interest)
+            request.second.interest->cancel();
     streams_.clear();
     handshake_input_.clear();
     if (forward_) {
@@ -725,13 +727,13 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
     }
 
     broker_id_ = hello.broker_id;
-    if (forward_) {
-        forward_->set_owner(broker_id_, options_.ownership);
-    }
+    if (options_.hello)
+        options_.broker_owner = options_.hello(broker_id_);
+    if (!options_.broker_owner)
+        options_.broker_owner = std::make_shared<MuxBrokerOwner>(broker_id_);
+    if (forward_)
+        forward_->set_owner(options_.broker_owner->token, options_.ownership);
     hello_complete_ = true;
-    if (options_.hello) {
-        options_.hello(broker_id_);
-    }
 
     const std::string welcome = welcome_body();
     send_stream(
@@ -1152,6 +1154,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id) {
         return;
     }
     cancel_forward_request(stream_id);
+    if (streams_[stream_id].interest)
+        streams_[stream_id].interest->cancel();
     send_error(
         stream_id,
         remote_exec::contract::ErrorKind::Timeout,
@@ -1208,7 +1212,8 @@ void MuxSession::dispatch_transcript_open(
     const std::string session_id = open.public_session_id;
     if (options_.ownership) {
         std::string ownership_error;
-        if (!options_.ownership->claim_transcript(broker_id_, session_id, &ownership_error)) {
+        if (!options_.ownership
+                 ->claim_transcript(options_.broker_owner, session_id, &ownership_error)) {
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::PermissionDenied,
@@ -1274,10 +1279,14 @@ void MuxSession::dispatch_transcript_open(
     std::weak_ptr<MuxSession> weak = shared_from_this();
     std::shared_ptr<MuxSession> keep_alive = shared_from_this();
     const std::uint32_t captured_stream = stream_id;
-    const bool posted =
-        options_.pool->post([store, session_id, result, weak, captured_stream, keep_alive]() {
-            result->ok =
-                store->open_session(session_id, "running", &result->opened, &result->error);
+    const auto sink_owner = options_.broker_owner;
+    const bool posted = options_.pool->post(
+        [store, session_id, result, weak, captured_stream, keep_alive, sink_owner]() {
+            if (sink_owner->expired.load()) {
+                result->error = "transcript owner expired";
+            } else
+                result->ok =
+                    store->open_session(session_id, "running", &result->opened, &result->error);
             std::shared_ptr<MuxSession> self = weak.lock();
             if (!self) {
                 return;
@@ -1313,7 +1322,13 @@ void MuxSession::dispatch_transcript_open(
                 wire_result.received_offset = result->opened.received_offset;
                 wire_result.total_bytes = result->opened.total_bytes;
                 wire_result.earliest_offset = result->opened.earliest_offset;
-                wire_result.status = remote_exec::wire::TranscriptStatus::Running;
+                wire_result.status = result->opened.status == "exited"
+                                         ? remote_exec::wire::TranscriptStatus::Exited
+                                     : result->opened.status == "capacity_evicted"
+                                         ? remote_exec::wire::TranscriptStatus::Lost
+                                     : result->opened.status == "lost"
+                                         ? remote_exec::wire::TranscriptStatus::Lost
+                                         : remote_exec::wire::TranscriptStatus::Running;
                 owner->send_stream(
                     remote_exec::contract::MessageKind::TranscriptOpenResult,
                     captured_stream,
@@ -1326,7 +1341,8 @@ void MuxSession::dispatch_transcript_open(
                     owner->on_stream_closed(captured_stream);
                 }
             });
-        });
+        }
+    );
     if (!posted) {
         send_error(
             stream_id,
@@ -1410,7 +1426,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
     batch.swap(state->input);
     std::shared_ptr<TranscriptStore> store = options_.transcript_store;
     std::shared_ptr<MuxOwnership> ownership = options_.ownership;
-    const std::string owning_broker = broker_id_;
+    const auto owning_broker = options_.broker_owner;
     std::shared_ptr<BatchResult> result(new BatchResult());
     std::weak_ptr<MuxSession> weak = shared_from_this();
     std::shared_ptr<MuxSession> keep_alive = shared_from_this();
@@ -1426,6 +1442,14 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                                              keep_alive]() {
         std::vector<std::uint8_t> input = batch;
         for (;;) {
+            if (owning_broker->expired.load()) {
+                result->has_error = true;
+                result->error_kind = remote_exec::contract::ErrorKind::Unavailable;
+                result->code = "unavailable";
+                result->message = "transcript owner expired";
+                result->reset_stream = true;
+                break;
+            }
             remote_exec::contract::MessageKind kind = remote_exec::contract::MessageKind::Error;
             std::vector<std::uint8_t> body;
             std::size_t consumed = 0U;
@@ -1507,8 +1531,11 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                         &error
                     )) {
                     if (ownership) {
-                        ownership
-                            ->subtract_transcript_bytes(owning_broker, state->session_id, delta);
+                        ownership->subtract_transcript_bytes(
+                            owning_broker->token,
+                            state->session_id,
+                            delta
+                        );
                     }
                     result->has_error = true;
                     result->error_kind = remote_exec::contract::ErrorKind::Internal;
@@ -1567,6 +1594,37 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 state->pending_length = header.length;
                 continue;
             }
+            if (kind == remote_exec::contract::MessageKind::ExecGap) {
+                remote_exec::wire::GapInfo gap;
+                std::string error;
+                if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &gap, &decode_error)
+                    || !store->record_gap(
+                        state->session_id,
+                        gap.from_offset,
+                        gap.to_offset,
+                        "replay_overflow",
+                        &error
+                    )) {
+                    result->has_error = true;
+                    result->error_kind = remote_exec::contract::ErrorKind::InvalidInput;
+                    result->code = "bad_request";
+                    result->message = error.empty() ? "invalid transcript gap" : error;
+                    break;
+                }
+                (void)store->offsets(
+                    state->session_id,
+                    &state->earliest_offset,
+                    &state->total_bytes,
+                    nullptr
+                );
+                remote_exec::wire::TranscriptAck ack;
+                ack.through_offset = state->total_bytes;
+                result->frames.push_back(
+                    {remote_exec::contract::MessageKind::TranscriptAck,
+                     string_to_bytes(remote_exec::wire::encode(ack).dump())}
+                );
+                continue;
+            }
             if (kind == remote_exec::contract::MessageKind::TranscriptRead) {
                 remote_exec::wire::TranscriptRead read;
                 if (parsed.is_discarded()
@@ -1581,6 +1639,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 std::uint64_t actual_from = 0U;
                 std::uint64_t total = 0U;
                 std::uint64_t earliest = 0U;
+                std::uint64_t file_offset = 0U;
                 std::string error;
                 if (!store->read(
                         state->session_id,
@@ -1590,7 +1649,8 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                         &actual_from,
                         &total,
                         &earliest,
-                        &error
+                        &error,
+                        &file_offset
                     )) {
                     result->has_error = true;
                     result->error_kind = remote_exec::contract::ErrorKind::Internal;
@@ -1600,7 +1660,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 }
                 remote_exec::wire::TranscriptReadResult read_result;
                 read_result.from_offset = actual_from;
-                read_result.file_offset = actual_from - earliest;
+                read_result.file_offset = file_offset;
                 read_result.length = static_cast<std::uint64_t>(bytes.size());
                 read_result.total_bytes = total;
                 OutputFrame result_frame;
@@ -1767,7 +1827,7 @@ void MuxSession::dispatch_exec_attach(
             streams_.erase(stream_id);
             return;
         }
-        if (!options_.ownership->check_session(broker_id_, attach.daemon_session_id)) {
+        if (!options_.ownership->check_session(options_.broker_owner, attach.daemon_session_id)) {
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::PermissionDenied,
@@ -1806,125 +1866,192 @@ void MuxSession::dispatch_exec_attach(
 }
 
 void MuxSession::begin_exec_output(const std::shared_ptr<ExecAttachState>& state) {
-    const ExecReplayLog::Snapshot snapshot = state->output->snapshot();
-    remote_exec::wire::ReplayInfo replay;
-    replay.earliest_offset = snapshot.earliest_offset;
-    replay.total_bytes = snapshot.total_bytes;
-    for (std::size_t i = 0U; i < snapshot.gaps.size(); ++i) {
-        remote_exec::wire::GapInfo gap;
-        gap.from_offset = snapshot.gaps[i].from_offset;
-        gap.to_offset = snapshot.gaps[i].to_offset;
-        gap.reason = remote_exec::wire::GapReason::ReplayOverflow;
-        replay.gaps.push_back(gap);
-    }
-    send_stream(
-        remote_exec::contract::MessageKind::ReplayInfo,
-        state->stream_id,
-        string_to_bytes(remote_exec::wire::encode(replay).dump()),
-        false
-    );
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    const std::weak_ptr<ExecAttachState> weak_state = state;
+    EventLoop* loop = options_.loop;
+    state->subscription = state->output->subscribe([weak, weak_state, loop]() {
+        const auto held = weak_state.lock();
+        if (!held || held->wake_posted.exchange(true))
+            return;
+        loop->post([weak, weak_state]() {
+            const auto self = weak.lock();
+            const auto held = weak_state.lock();
+            if (!self || !held)
+                return;
+            held->wake_posted.store(false);
+            const auto found = self->exec_attaches_.find(held->stream_id);
+            if (found == self->exec_attaches_.end() || found->second != held)
+                return;
+            if (held->output->discarded()) {
+                self->drop_exec_attach(held->stream_id);
+                if (self->options_.reset)
+                    self->options_.reset(held->stream_id);
+                return;
+            }
+            self->pump_exec_attach(held->stream_id);
+        });
+    });
     pump_exec_attach(state->stream_id);
 }
-
-void MuxSession::schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state) {
-    if (options_.loop == nullptr || !state) {
-        return;
-    }
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    const std::uint32_t stream_id = state->stream_id;
-    EventLoop* loop = options_.loop;
-    state->timer = loop->add_timer(platform::monotonic_ms() + 10U, [weak, stream_id]() {
-        std::shared_ptr<MuxSession> self = weak.lock();
-        if (self) {
-            self->pump_exec_attach(stream_id);
-        }
-    });
-    state->timer_armed = true;
+void MuxSession::on_stream_writable(std::uint32_t stream_id) {
+    const auto it = exec_attaches_.find(stream_id);
+    if (it != exec_attaches_.end())
+        flush_exec_output(it->second);
 }
-
-void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
-    const std::map<std::uint32_t, std::shared_ptr<ExecAttachState>>::iterator it =
-        exec_attaches_.find(stream_id);
-    if (it == exec_attaches_.end()) {
-        return;
-    }
-    const std::shared_ptr<ExecAttachState> state = it->second;
-    state->timer_armed = false;
-    if (state->pump_busy) {
-        return;
-    }
-    if (options_.pool == nullptr || options_.loop == nullptr) {
-        drop_exec_attach(stream_id);
-        if (options_.reset) {
-            options_.reset(stream_id);
-        }
-        return;
-    }
-
-    state->pump_busy = true;
-    std::shared_ptr<ExecPumpResult> result(new ExecPumpResult());
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    std::shared_ptr<MuxSession> keep_alive = shared_from_this();
-    const std::uint32_t captured_stream = stream_id;
-    const bool posted = options_.pool->post([state, result, weak, captured_stream, keep_alive]() {
-        *result = compute_exec_pump(state);
-        std::shared_ptr<MuxSession> self = weak.lock();
-        if (!self) {
+void MuxSession::flush_exec_output(const std::shared_ptr<ExecAttachState>& state) {
+    while (!state->pending.empty()) {
+        const auto& frame = state->pending.front();
+        const auto result = options_.send(state->stream_id, frame.bytes, false);
+        if (result == MuxSendResult::Backpressured)
+            return;
+        if (result == MuxSendResult::Closed) {
+            drop_exec_attach(state->stream_id);
             return;
         }
-        EventLoop* loop = self->options_.loop;
-        loop->post([weak, captured_stream, result]() {
-            std::shared_ptr<MuxSession> owner = weak.lock();
-            if (!owner) {
+        state->next_offset = frame.next_offset;
+        state->seq = frame.seq;
+        const auto kind = frame.kind;
+        state->pending.pop_front();
+        if (kind == remote_exec::contract::MessageKind::ExecExit)
+            state->terminal_sent = true;
+        if (kind == remote_exec::contract::MessageKind::Error) {
+            drop_exec_attach(state->stream_id);
+            return;
+        }
+    }
+    if (!state->terminal_sent)
+        pump_exec_attach(state->stream_id);
+}
+void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
+    const auto found = exec_attaches_.find(stream_id);
+    if (found == exec_attaches_.end())
+        return;
+    const auto state = found->second;
+    if (state->startup || state->pump_busy || state->pool_waiting || !state->pending.empty()
+        || state->terminal_sent)
+        return;
+    const auto version = state->output->version();
+    if (state->output->discarded()) {
+        drop_exec_attach(stream_id);
+        if (options_.reset)
+            options_.reset(stream_id);
+        return;
+    }
+    if (state->replay_sent && state->observed_version == version
+        && state->next_offset >= state->known_total && !state->known_finished)
+        return;
+    state->pump_busy = true;
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    const bool posted = options_.pool->post([weak, state, stream_id, loop, version]() {
+        const auto result = std::make_shared<ExecPumpResult>();
+        try {
+            *result = compute_exec_pump(state);
+        } catch (...) {
+            result->snapshot.failure = "failed to read exec replay output";
+        }
+        loop->post([weak, state, stream_id, result, version]() {
+            const auto self = weak.lock();
+            if (!self)
+                return;
+            const auto found = self->exec_attaches_.find(stream_id);
+            if (found == self->exec_attaches_.end() || found->second != state)
+                return;
+            state->pump_busy = false;
+            state->observed_version = version;
+            auto queue = [&](remote_exec::contract::MessageKind kind,
+                             const Json& body,
+                             std::uint64_t offset,
+                             std::uint64_t seq,
+                             bool terminal) {
+                state->pending.push_back(
+                    {remote_exec::mux::encode_envelope(kind, string_to_bytes(body.dump())),
+                     offset,
+                     seq,
+                     kind}
+                );
+                (void)terminal;
+            };
+            if (!result->snapshot.failure.empty()) {
+                remote_exec::wire::Error error;
+                error.kind = "internal";
+                error.code = "internal_error";
+                error.message = result->snapshot.failure;
+                error.retryable = false;
+                queue(
+                    remote_exec::contract::MessageKind::Error,
+                    remote_exec::wire::encode(error),
+                    state->next_offset,
+                    state->seq,
+                    false
+                );
+                self->flush_exec_output(state);
                 return;
             }
-            const std::map<std::uint32_t, std::shared_ptr<ExecAttachState>>::iterator state_it =
-                owner->exec_attaches_.find(captured_stream);
-            if (state_it == owner->exec_attaches_.end()) {
-                return;
+            state->known_total = result->snapshot.total_bytes;
+            state->known_finished = result->snapshot.finished;
+            if (!state->replay_sent) {
+                remote_exec::wire::ReplayInfo replay;
+                replay.earliest_offset = result->snapshot.earliest_offset;
+                replay.total_bytes = result->snapshot.total_bytes;
+                for (const auto& gap : result->snapshot.gaps) {
+                    remote_exec::wire::GapInfo info;
+                    info.from_offset = gap.from_offset;
+                    info.to_offset = gap.to_offset;
+                    info.reason = remote_exec::wire::GapReason::ReplayOverflow;
+                    replay.gaps.push_back(info);
+                }
+                queue(
+                    remote_exec::contract::MessageKind::ReplayInfo,
+                    remote_exec::wire::encode(replay),
+                    state->next_offset,
+                    state->seq,
+                    false
+                );
+                state->replay_sent = true;
             }
-            std::shared_ptr<ExecAttachState> held = state_it->second;
-            held->pump_busy = false;
-            if (result->has_gap) {
-                owner->send_stream(
+            if (result->has_gap)
+                queue(
                     remote_exec::contract::MessageKind::ExecGap,
-                    captured_stream,
-                    string_to_bytes(remote_exec::wire::encode(result->gap).dump()),
+                    remote_exec::wire::encode(result->gap),
+                    result->gap.to_offset,
+                    state->seq,
                     false
                 );
-            }
-            if (result->has_chunk) {
-                owner->send_stream(
+            if (result->has_chunk)
+                queue(
                     remote_exec::contract::MessageKind::ExecOutputChunk,
-                    captured_stream,
-                    string_to_bytes(remote_exec::wire::encode(result->chunk).dump()),
+                    remote_exec::wire::encode(result->chunk),
+                    result->next_offset,
+                    result->seq,
                     false
                 );
-            }
-            held->next_offset = result->next_offset;
-            held->seq = result->seq;
-            if (result->finished) {
-                owner->send_stream(
+            if (result->finished)
+                queue(
                     remote_exec::contract::MessageKind::ExecExit,
-                    captured_stream,
-                    string_to_bytes(remote_exec::wire::encode(result->exit).dump()),
-                    false
+                    remote_exec::wire::encode(result->exit),
+                    result->next_offset,
+                    result->seq,
+                    true
                 );
-                held->terminal_sent = true;
-                return;
-            }
-            if (!held->input.empty()) {
-                owner->process_exec_attach_input(captured_stream);
-            }
-            owner->schedule_exec_attach(held);
+            self->flush_exec_output(state);
         });
     });
     if (!posted) {
         state->pump_busy = false;
-        drop_exec_attach(stream_id);
-        if (options_.reset) {
-            options_.reset(stream_id);
-        }
+        state->pool_waiting = true;
+        options_.pool->when_available([weak, state, stream_id, loop]() {
+            loop->post([weak, state, stream_id]() {
+                const auto self = weak.lock();
+                if (!self)
+                    return;
+                const auto found = self->exec_attaches_.find(stream_id);
+                if (found == self->exec_attaches_.end() || found->second != state)
+                    return;
+                state->pool_waiting = false;
+                self->pump_exec_attach(stream_id);
+            });
+        });
     }
 }
 
@@ -1999,12 +2126,15 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
     }
 
     struct BatchResult {
-        BatchResult() : leftover(), invalid(false), terminal_ack(false), caller_fetch(false) {}
+        BatchResult()
+            : leftover(), invalid(false), terminal_ack(false), caller_fetch(false),
+              terminal_offset(0U) {}
 
         std::vector<std::uint8_t> leftover;
         bool invalid;
         bool terminal_ack;
         bool caller_fetch;
+        std::uint64_t terminal_offset;
     };
 
     state->input_busy = true;
@@ -2038,12 +2168,21 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     std::string decode_error;
                     if (!parsed.is_discarded()
                         && remote_exec::wire::decode(parsed, &ack, &decode_error)) {
+                        const auto snapshot = state->output->snapshot();
+                        if (ack.through_offset > snapshot.total_bytes
+                            || (ack.terminal
+                                && (!snapshot.finished
+                                    || ack.through_offset != snapshot.total_bytes))) {
+                            result->invalid = true;
+                            break;
+                        }
                         state->output->trim_to(ack.through_offset, false);
                         if (ack.caller_fetch) {
                             result->caller_fetch = true;
                         }
                         if (ack.terminal) {
                             result->terminal_ack = true;
+                            result->terminal_offset = ack.through_offset;
                         }
                     } else {
                         result->invalid = true;
@@ -2089,24 +2228,43 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     }
                     return;
                 }
-                if (result->terminal_ack && held->terminal_sent && held->output->finished()) {
+                if (result->terminal_ack && !held->terminal_sent) {
+                    owner->drop_exec_attach(captured_stream);
+                    if (owner->options_.reset)
+                        owner->options_.reset(captured_stream);
+                    return;
+                }
+                if (result->terminal_ack && held->terminal_sent && held->output->finished()
+                    && result->terminal_offset == held->output->total_bytes()) {
                     const std::string session_id = held->daemon_session_id;
                     remote_exec::wire::ExecAck retired;
                     retired.through_offset = held->output->snapshot().total_bytes;
                     retired.terminal = true;
                     retired.caller_fetch = false;
                     owner->drop_exec_attach(captured_stream);
-                    if (owner->options_.exec != nullptr) {
-                        owner->options_.exec->retire_finished(session_id);
-                    }
-                    if (owner->options_.ownership) {
-                        owner->options_.ownership->release_session(session_id);
-                    }
-                    owner->send_stream(
-                        remote_exec::contract::MessageKind::ExecAck,
-                        captured_stream,
-                        string_to_bytes(remote_exec::wire::encode(retired).dump()),
-                        true
+                    const auto loop = owner->options_.loop;
+                    owner->options_.exec->retire_finished_async(
+                        session_id,
+                        [weak, loop, session_id, retired, captured_stream](bool complete) {
+                            loop->post([weak, session_id, retired, captured_stream, complete]() {
+                                const auto self = weak.lock();
+                                if (!self)
+                                    return;
+                                if (!complete) {
+                                    if (self->options_.reset)
+                                        self->options_.reset(captured_stream);
+                                    return;
+                                }
+                                if (self->options_.ownership)
+                                    self->options_.ownership->release_session(session_id);
+                                self->send_stream(
+                                    remote_exec::contract::MessageKind::ExecAck,
+                                    captured_stream,
+                                    string_to_bytes(remote_exec::wire::encode(retired).dump()),
+                                    true
+                                );
+                            });
+                        }
                     );
                     return;
                 }
@@ -2122,10 +2280,18 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
         });
     if (!posted) {
         state->input_busy = false;
-        drop_exec_attach(stream_id);
-        if (options_.reset) {
-            options_.reset(stream_id);
-        }
+        state->input.insert(state->input.begin(), batch.begin(), batch.end());
+        EventLoop* loop = options_.loop;
+        options_.pool->when_available([weak, state, stream_id, loop]() {
+            loop->post([weak, state, stream_id]() {
+                const auto self = weak.lock();
+                if (!self)
+                    return;
+                const auto found = self->exec_attaches_.find(stream_id);
+                if (found != self->exec_attaches_.end() && found->second == state)
+                    self->process_exec_attach_input(stream_id);
+            });
+        });
     }
 }
 
@@ -2138,9 +2304,8 @@ void MuxSession::drop_exec_attach(std::uint32_t stream_id) {
     const std::shared_ptr<ExecAttachState> state = it->second;
     if (state->startup)
         cancel_rpc_timer(stream_id);
-    if (state->timer_armed && options_.loop != nullptr) {
-        options_.loop->cancel_timer(state->timer);
-    }
+    if (state->subscription)
+        state->output->unsubscribe(state->subscription);
     exec_attaches_.erase(it);
 }
 
@@ -2192,28 +2357,7 @@ void MuxSession::dispatch_exec(
         return;
     }
 
-    bool reserved_slot = false;
-    if (start_request) {
-        if (options_.ownership) {
-            std::string ownership_error;
-            if (!options_.ownership->reserve_session(broker_id_, &ownership_error)) {
-                Json details{{"limit", "broker"}, {"resource", "sessions"}};
-                details["same_owner_sessions"] =
-                    options_.ownership->registered_session_count(broker_id_);
-                send_error_with_details(
-                    stream_id,
-                    remote_exec::contract::ErrorKind::ResourceExhausted,
-                    "exec_session_limit_exceeded",
-                    ownership_error,
-                    false,
-                    details
-                );
-                streams_.erase(stream_id);
-                return;
-            }
-            reserved_slot = true;
-        }
-    } else if (options_.ownership) {
+    if (!start_request && options_.ownership) {
         if (!options_.ownership->session_registered(write.daemon_session_id)) {
             send_error(
                 stream_id,
@@ -2225,7 +2369,7 @@ void MuxSession::dispatch_exec(
             streams_.erase(stream_id);
             return;
         }
-        if (!options_.ownership->check_session(broker_id_, write.daemon_session_id)) {
+        if (!options_.ownership->check_session(options_.broker_owner, write.daemon_session_id)) {
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::PermissionDenied,
@@ -2254,12 +2398,11 @@ void MuxSession::dispatch_exec(
         });
     rpc_timers_[stream_id] = timer;
     const std::shared_ptr<MuxOwnership> ownership = options_.ownership;
-    const std::string owning_broker = broker_id_;
+    const auto owning_broker = options_.broker_owner;
     const std::shared_ptr<ExecStartup> startup =
-        start_request ? std::shared_ptr<ExecStartup>(
-                            new ExecStartup(options_.exec, ownership, owning_broker, reserved_slot)
-                        )
-                      : std::shared_ptr<ExecStartup>();
+        start_request
+            ? std::shared_ptr<ExecStartup>(new ExecStartup(options_.exec, ownership, owning_broker))
+            : std::shared_ptr<ExecStartup>();
     if (startup)
         streams_[stream_id].startup = startup;
     ExecCallback done = [weak, loop, stream_id, response_kind, startup, ownership, owning_broker](
@@ -2271,13 +2414,6 @@ void MuxSession::dispatch_exec(
                 startup->failed();
             else
                 startup->created(held.response.daemon_session_id);
-        }
-        if (held.has_error && startup && ownership
-            && held.error.code == "exec_session_limit_exceeded") {
-            if (!held.error.details.is_object())
-                held.error.details = Json::object();
-            held.error.details["same_owner_sessions"] =
-                ownership->registered_session_count(owning_broker);
         }
         loop->post([weak, stream_id, response_kind, startup, held]() {
             const std::shared_ptr<MuxSession> self = weak.lock();
@@ -2336,9 +2472,10 @@ void MuxSession::dispatch_exec(
     };
 
     if (start_request) {
-        options_.exec->start_async(start, done);
+        streams_[stream_id].interest =
+            options_.exec->start_async(start, options_.broker_owner, done);
     } else {
-        options_.exec->write_async(write, done);
+        streams_[stream_id].interest = options_.exec->write_async(write, done, timeout_ms);
     }
 }
 
@@ -2384,7 +2521,7 @@ void MuxSession::dispatch_exec_terminate(
             streams_.erase(stream_id);
             return;
         }
-        if (!options_.ownership->check_session(broker_id_, request.daemon_session_id)) {
+        if (!options_.ownership->check_session(options_.broker_owner, request.daemon_session_id)) {
             send_error(
                 stream_id,
                 remote_exec::contract::ErrorKind::PermissionDenied,

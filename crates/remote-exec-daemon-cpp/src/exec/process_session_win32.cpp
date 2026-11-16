@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -380,7 +381,8 @@ void run_pipe_write(const std::shared_ptr<PipeWriteState>& state) {
 void write_stdin_to_pipe_with_timeout(
     const UniqueHandle& stdin_write,
     const std::string& chars,
-    unsigned long timeout_ms
+    unsigned long timeout_ms,
+    const std::function<void()>& terminate
 ) {
     if (!stdin_write.valid()) {
         throw ProcessStdinClosedError(
@@ -405,7 +407,8 @@ void write_stdin_to_pipe_with_timeout(
     }
 
     if (!completed) {
-        writer.detach();
+        terminate();
+        writer.join();
         std::ostringstream message;
         message << "stdin write exceeded configured timeout of " << timeout_ms << " ms";
         throw ProcessStdinWriteTimeoutError(message.str());
@@ -470,7 +473,19 @@ public:
     ~Win32ProcessSession() override { terminate(); }
 
     void write_stdin(const std::string& chars) override {
-        write_stdin_to_pipe_with_timeout(stdin_write_, chars, stdin_write_timeout_ms_);
+        UniqueHandle input;
+        {
+            BasicLockGuard lock(stop_mutex_);
+            if (!stdin_write_.valid())
+                throw ProcessStdinClosedError("stdin is closed");
+            input = duplicate_non_inheritable_handle(
+                stdin_write_.get(),
+                "DuplicateHandle(stdin write)"
+            );
+        }
+        write_stdin_to_pipe_with_timeout(input, chars, stdin_write_timeout_ms_, [this]() {
+            terminate();
+        });
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
@@ -480,7 +495,8 @@ public:
     }
 
     std::string read_output(bool block, bool* eof, std::string* carry) override {
-        std::string output = read_console_output(stdout_read_.get(), false, eof, carry);
+        std::string output =
+            read_console_output(stdout_read_.get(), block && !needs_pipe_eof_fallback_, eof, carry);
 #ifdef REMOTE_EXEC_CPP_TESTING
         if (simulate_missing_pipe_eof_) {
             *eof = false;
@@ -533,6 +549,7 @@ public:
     }
 
     void terminate() override {
+        BasicLockGuard lock(stop_mutex_);
         stdin_write_.reset();
         if (!process_handle_.valid()) {
             process_id_ = 0U;
@@ -573,6 +590,7 @@ public:
     }
 
     bool terminate_descendants() override {
+        BasicLockGuard lock(stop_mutex_);
         stdin_write_.reset();
         const bool supported =
             process_id_ != 0U && win32_process_tree::process_tree_snapshot_supported();
@@ -590,6 +608,7 @@ public:
 
 private:
     CanonicalTextFilter canonical_filter_;
+    BasicMutex stop_mutex_;
     UniqueHandle process_handle_;
     DWORD process_id_;
     UniqueHandle stdin_write_;
@@ -609,7 +628,6 @@ const unsigned short DEFAULT_PTY_COLS = 120U;
 const DWORD WINPTY_OPEN_TIMEOUT_MS = 10UL * 1000UL;
 const unsigned long WINPTY_OUTPUT_DEBOUNCE_MS = 150UL;
 const unsigned long WINPTY_OUTPUT_MAX_HOLD_MS = 500UL;
-const unsigned long WINPTY_READ_POLL_MS = 25UL;
 
 bool is_wine_runtime() {
     const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -770,7 +788,7 @@ UniqueHandle open_winpty_pipe(LPCWSTR name, DWORD desired_access) {
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | (desired_access == GENERIC_READ ? FILE_FLAG_OVERLAPPED : 0U),
         nullptr
     );
     if (handle == INVALID_HANDLE_VALUE) {
@@ -863,10 +881,23 @@ public:
     ~WinptyProcessSession() override { terminate(); }
 
     void write_stdin(const std::string& chars) override {
-        write_stdin_to_pipe_with_timeout(stdin_write_, chars, stdin_write_timeout_ms_);
+        UniqueHandle input;
+        {
+            BasicLockGuard lock(stop_mutex_);
+            if (!stdin_write_.valid())
+                throw ProcessStdinClosedError("stdin is closed");
+            input = duplicate_non_inheritable_handle(
+                stdin_write_.get(),
+                "DuplicateHandle(stdin write)"
+            );
+        }
+        write_stdin_to_pipe_with_timeout(input, chars, stdin_write_timeout_ms_, [this]() {
+            terminate();
+        });
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
+        BasicLockGuard lock(stop_mutex_);
         if (rows == 0U || cols == 0U) {
             throw ProcessPtyResizeUnsupportedError("PTY rows and cols must be greater than zero");
         }
@@ -884,30 +915,80 @@ public:
 
     std::string read_output(bool block, bool* eof, std::string* carry) override {
         *eof = false;
-        std::string output = flush_due_output();
-        if (!output.empty() || !block) {
-            if (!output.empty()) {
-                return output;
-            }
-            return read_and_filter_available(eof, carry);
-        }
-
         for (;;) {
-            const std::string raw = read_winpty_available_raw(stdout_read_.get(), eof);
-            if (!raw.empty() || *eof) {
-                if (*eof) {
-                    output += flush_carry(carry);
-                    return output;
-                }
-                return output + filter_raw(raw, carry);
-            }
-
-            output = flush_due_output();
-            if (!output.empty()) {
+            std::string output = flush_due_output();
+            if (!output.empty())
                 return output;
+            if (!read_event_.valid()) {
+                read_event_.reset(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+                ZeroMemory(&read_overlapped_, sizeof(read_overlapped_));
+                read_overlapped_.hEvent = read_event_.get();
             }
-
-            platform::sleep_ms(WINPTY_READ_POLL_MS);
+            if (!read_pending_) {
+                ResetEvent(read_event_.get());
+                DWORD received = 0U;
+                const BOOL ok = ReadFile(
+                    stdout_read_.get(),
+                    read_buffer_,
+                    sizeof(read_buffer_),
+                    &received,
+                    &read_overlapped_
+                );
+                if (ok) {
+                    if (!received) {
+                        *eof = true;
+                        return flush_carry(carry);
+                    }
+                    output = filter_raw(std::string(read_buffer_, received), carry);
+                    if (!output.empty())
+                        return output;
+                    continue;
+                }
+                const auto error = GetLastError();
+                if (error != ERROR_IO_PENDING) {
+                    if (is_win32_pipe_closed_error(error)) {
+                        *eof = true;
+                        return flush_carry(carry);
+                    }
+                    throw std::runtime_error(last_error_message("ReadFile(winpty)"));
+                }
+                read_pending_ = true;
+            }
+            DWORD wait = block ? INFINITE : 0U;
+            const auto deadline = output_filter_.next_deadline_ms();
+            if (block && deadline) {
+                const auto now = platform::monotonic_ms();
+                wait = static_cast<DWORD>(
+                    deadline <= now ? 0U : std::min<std::uint64_t>(deadline - now, 0xfffffffeU)
+                );
+            }
+            const auto ready = WaitForSingleObject(read_event_.get(), wait);
+            if (ready == WAIT_TIMEOUT) {
+                if (!block)
+                    return flush_due_output();
+                continue;
+            }
+            DWORD received = 0U;
+            if (ready != WAIT_OBJECT_0
+                || !GetOverlappedResult(stdout_read_.get(), &read_overlapped_, &received, FALSE)) {
+                const auto error = GetLastError();
+                read_pending_ = false;
+                if (is_win32_pipe_closed_error(error) || error == ERROR_OPERATION_ABORTED) {
+                    *eof = true;
+                    return flush_carry(carry);
+                }
+                throw std::runtime_error(last_error_message("GetOverlappedResult(winpty)"));
+            }
+            read_pending_ = false;
+            if (!received) {
+                *eof = true;
+                return flush_carry(carry);
+            }
+            output = filter_raw(std::string(read_buffer_, received), carry);
+            if (!output.empty())
+                return output;
+            if (!block)
+                return output;
         }
     }
 
@@ -937,12 +1018,14 @@ public:
     }
 
     void terminate() override {
+        BasicLockGuard lock(stop_mutex_);
         close_console();
         (void)attempt_process_tree_termination();
         ensure_process_terminated();
     }
 
     bool terminate_descendants() override {
+        BasicLockGuard lock(stop_mutex_);
         close_console();
         return attempt_process_tree_termination();
     }
@@ -984,6 +1067,11 @@ private:
         TerminateProcess(process_handle_.get(), 1);
     }
 
+    UniqueHandle read_event_;
+    OVERLAPPED read_overlapped_{};
+    char read_buffer_[16384];
+    bool read_pending_ = false;
+    BasicMutex stop_mutex_;
     UniqueWinpty winpty_;
     UniqueHandle process_handle_;
     DWORD process_id_;

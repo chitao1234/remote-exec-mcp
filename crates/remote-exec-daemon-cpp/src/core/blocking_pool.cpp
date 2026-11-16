@@ -47,6 +47,17 @@ bool BlockingPool::post(const std::function<void()>& task) {
     return true;
 }
 
+void BlockingPool::when_available(const std::function<void()>& notify) {
+    {
+        BasicLockGuard lock(mutex_);
+        if (!stopping_ && tasks_.size() >= max_queue_) {
+            available_.push_back(notify);
+            return;
+        }
+    }
+    notify();
+}
+
 void BlockingPool::stop() {
     {
         BasicLockGuard lock(mutex_);
@@ -67,6 +78,7 @@ void BlockingPool::stop() {
 void BlockingPool::worker_loop() {
     for (;;) {
         std::function<void()> task;
+        std::vector<std::function<void()>> available;
         {
             BasicLockGuard lock(mutex_);
             while (!stopping_ && tasks_.empty()) {
@@ -77,8 +89,11 @@ void BlockingPool::worker_loop() {
             }
             task = tasks_.front();
             tasks_.pop_front();
+            available.swap(available_);
         }
 
+        for (const auto& notify : available)
+            notify();
         try {
             task();
         } catch (const std::exception& ex) {

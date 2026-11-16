@@ -129,6 +129,10 @@ struct DaemonConfig {
     unsigned long reverse_reconnect_ms = DEFAULT_REVERSE_RECONNECT_MS;
     unsigned long stdin_write_timeout_ms = DEFAULT_STDIN_WRITE_TIMEOUT_MS;
     unsigned long request_timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS;
+    unsigned long liveness_interval_ms = 10000UL;
+    unsigned long liveness_timeout_ms = 10000UL;
+    unsigned long liveness_missed_pongs = 3UL;
+    unsigned long broker_disconnect_ttl_seconds = 3600UL;
     TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
     std::vector<std::string> allowed_brokers;

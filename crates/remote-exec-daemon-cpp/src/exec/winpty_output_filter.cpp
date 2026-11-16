@@ -706,3 +706,16 @@ std::string drain_winpty_output_for_test(WinptyOutputFilter* filter) {
 }
 
 #endif
+
+std::uint64_t WinptyOutputFilter::next_deadline_ms() const {
+    std::uint64_t deadline = 0U;
+    for (const auto& row : pending_rows_) {
+        const auto due = std::min(
+            row.second.last_changed_at_ms + debounce_ms_,
+            row.second.first_pending_at_ms + max_hold_ms_
+        );
+        if (!deadline || due < deadline)
+            deadline = due;
+    }
+    return deadline;
+}

@@ -22,6 +22,19 @@ struct ExecSession;
 struct ExecTerminationWaiter;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
+struct MuxBrokerOwner;
+using ExecOwner = std::shared_ptr<MuxBrokerOwner>;
+struct ExecControlWork;
+struct ExecStartWork;
+struct ExecRequestInterest {
+    std::atomic<bool> cancelled{false};
+    std::function<void()> wake;
+    void cancel() {
+        cancelled.store(true);
+        if (wake)
+            wake();
+    }
+};
 
 struct ExecRpcOutcome {
     ExecRpcOutcome() : has_error(false), response(), error() {}
@@ -49,20 +62,33 @@ public:
         EventLoop* session_loop,
         BlockingPool* pool,
         const ExecReplayConfig& exec_replay,
-        const std::string& replay_daemon_id
+        const std::string& replay_daemon_id,
+        unsigned long max_sessions_per_owner = 0UL
     );
     ~ExecService();
 
     // Completion runs on the session loop.
     void start_async(const remote_exec::wire::ExecStartRequest& request, const ExecCallback& done);
-    void write_async(const remote_exec::wire::ExecWriteRequest& request, const ExecCallback& done);
+    std::shared_ptr<ExecRequestInterest> start_async(
+        const remote_exec::wire::ExecStartRequest& request,
+        const ExecOwner& owner,
+        const ExecCallback& done
+    );
+    void evict_owner_async(const ExecOwner& owner, const std::function<void()>& done);
+    void set_retired_callback(const std::function<void(const std::string&)>& callback);
+    void set_owner_capacity(unsigned long limit);
+    std::shared_ptr<ExecRequestInterest> write_async(
+        const remote_exec::wire::ExecWriteRequest& request,
+        const ExecCallback& done,
+        unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS
+    );
     void terminate_async(const std::string& session_id, const ExecTerminateCallback& done);
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
     void abandon_async(const std::string& session_id, const std::function<void()>& done);
     void touch_session(const std::string& session_id);
+    bool adopt_session(const std::string& session_id, const ExecOwner& owner);
 
-    void tick();
     void cancel_all();
     bool supports_pty() const;
 
@@ -70,31 +96,34 @@ public:
     // from a connection loop.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
     void retire_finished(const std::string& id);
+    void retire_finished_async(const std::string& id, const std::function<void(bool)>& done);
 
     ExecService(const ExecService&) = delete;
     ExecService& operator=(const ExecService&) = delete;
 
 private:
-    struct StartReservation;
-
-    void start_prologue(const ExecStartRequestSpec& spec, const ExecCallback& done);
-    void write_prologue(const ExecWriteRequestSpec& spec, const ExecCallback& done);
-    std::shared_ptr<ExecSession> find_session(const std::string& id) const;
+    void admit_starts();
+    void launch_start(const std::shared_ptr<ExecStartWork>& work);
+    void pump_controls(const std::shared_ptr<ExecSession>& session);
+    void finish_control(const std::shared_ptr<ExecSession>& session, const ExecRpcOutcome& result);
+    void update_output_interest(const std::shared_ptr<ExecSession>& session);
+    void stop_session(const std::shared_ptr<ExecSession>& session, bool discard);
+    void maybe_complete(const std::shared_ptr<ExecSession>& session);
     void retire_session(const std::string& id, bool abandoned);
+    void finish_retirement(const std::shared_ptr<ExecSession>& session);
+    std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
-    bool reserve_start_slot();
-    bool acquire_control_slot(const std::shared_ptr<ExecSession>& session);
-    void release_control_slot(const std::shared_ptr<ExecSession>& session);
-    void drain_all();
     void drain_session(const std::shared_ptr<ExecSession>& session);
+    void capture_output(const std::shared_ptr<ExecSession>& session);
     void complete_terminations(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
+    void check_owner_evictions();
     ExecRpcOutcome acknowledgement(
         const std::shared_ptr<ExecSession>& session,
-        const std::vector<ExecSessionWarning>& warnings = std::vector<ExecSessionWarning>()
+        const std::vector<ExecSessionWarning>& warnings = {}
     ) const;
     ExecRpcOutcome disabled_response() const;
     ExecRpcOutcome busy_response() const;
@@ -111,10 +140,10 @@ private:
 
     mutable BasicMutex mutex_;
     std::map<std::string, std::shared_ptr<ExecSession>> sessions_;
-    unsigned long pending_starts_;
+    std::vector<std::shared_ptr<ExecStartWork>> starts_;
+    unsigned long owner_capacity_;
+    std::function<void(const std::string&)> retired_callback_;
+    std::vector<std::pair<ExecOwner, std::function<void()>>> owner_evictions_;
 
-    // Session-loop-only state.
-    std::map<std::uint64_t, std::shared_ptr<ExecTerminationWaiter>> terminations_;
-    std::uint64_t next_termination_id_;
     std::atomic<bool> cancelled_;
 };

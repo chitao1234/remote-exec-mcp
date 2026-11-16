@@ -52,8 +52,11 @@ public:
     void close_all();
 
     // Connection callbacks.
-    void on_hello(std::uint64_t id, const std::string& broker_id);
+    std::shared_ptr<MuxBrokerOwner> on_hello(std::uint64_t id, const std::string& broker_id);
     void on_closed(std::uint64_t id);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    void expire_owners_for_testing(std::uint64_t now_ms);
+#endif
 
     MuxService(const MuxService&) = delete;
     MuxService& operator=(const MuxService&) = delete;
@@ -68,6 +71,8 @@ private:
     );
 
     const std::size_t max_connections_;
+    const std::uint64_t broker_disconnect_ttl_ms_;
+    ExecService* exec_;
     MuxSession::Options session_options_;
     std::shared_ptr<MuxOwnership> ownership_;
     std::shared_ptr<MuxForwardRegistry> forward_registry_;
@@ -77,5 +82,18 @@ private:
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;
     std::map<std::uint64_t, std::function<void(bool)>> reverse_closed_;
-    std::map<std::string, std::uint64_t> current_;
+    struct OwnerConnection {
+        OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U), timer(0U) {}
+        std::shared_ptr<MuxBrokerOwner> owner;
+        std::uint64_t connection_id;
+        std::uint64_t deadline_ms;
+        std::uint64_t timer;
+    };
+    void expire_owner(
+        const std::string& principal,
+        const std::shared_ptr<MuxBrokerOwner>& owner,
+        std::uint64_t now_ms
+    );
+    void evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner);
+    std::map<std::string, OwnerConnection> current_;
 };

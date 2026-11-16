@@ -43,13 +43,16 @@ pub struct TranscriptOpenResult {
 /// Header for an append frame. The payload follows the header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptAppendHeader {
-    /// Logical offset of the first payload byte.
+    /// Logical source offset of the first payload byte; preceding ExecGap ranges
+    /// remain holes in that coordinate and occupy no file bytes.
     pub from_offset: u64,
     /// Payload length in bytes.
     pub length: u64,
 }
 
-/// Acknowledge durably appended bytes.
+/// Acknowledge the durable logical cursor after an append or ExecGap.
+/// Transcript streams accept ExecGap/GapInfo without a payload; the gap
+/// advances this source coordinate and consumes no physical transcript bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptAck {
     /// Durable logical offset.
@@ -70,7 +73,7 @@ pub struct TranscriptRead {
 pub struct TranscriptReadResult {
     /// First logical offset in the payload.
     pub from_offset: u64,
-    /// File offset of the payload.
+    /// Physical file offset of the payload, excluding retained logical gaps.
     pub file_offset: u64,
     /// Payload length in bytes.
     pub length: u64,

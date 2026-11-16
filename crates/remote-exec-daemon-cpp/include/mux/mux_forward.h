@@ -52,6 +52,7 @@ public:
         const std::string& forward_id,
         const std::function<void()>& done
     );
+    void evict_owner(const std::string& owner_token, const std::function<void()>& done);
 
     void shutdown();
 

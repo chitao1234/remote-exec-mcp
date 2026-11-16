@@ -697,6 +697,22 @@ DaemonConfig load_config(const std::string& path) {
     }
     config.max_sessions_per_broker =
         read_optional_unsigned_long(values, "max_sessions_per_broker", DEFAULT_MAX_OPEN_SESSIONS);
+    config.liveness_interval_ms =
+        read_optional_unsigned_long(values, "liveness_interval_ms", 10000UL);
+    config.liveness_timeout_ms =
+        read_optional_unsigned_long(values, "liveness_timeout_ms", 10000UL);
+    config.liveness_missed_pongs =
+        read_optional_unsigned_long(values, "liveness_missed_pongs", 3UL);
+    config.broker_disconnect_ttl_seconds =
+        read_optional_unsigned_long(values, "broker_disconnect_ttl_seconds", 3600UL);
+    if (config.liveness_interval_ms == 0UL || config.liveness_timeout_ms == 0UL
+        || config.liveness_missed_pongs == 0UL || config.broker_disconnect_ttl_seconds == 0UL
+        || static_cast<std::uint64_t>(config.broker_disconnect_ttl_seconds)
+               > std::numeric_limits<std::uint64_t>::max() / 1000U) {
+        throw std::runtime_error(
+            "liveness settings and broker_disconnect_ttl_seconds must be positive"
+        );
+    }
     config.max_forward_streams_per_broker =
         read_optional_unsigned_long(values, "max_forward_streams_per_broker", 256UL);
     config.max_transcript_bytes_per_broker =

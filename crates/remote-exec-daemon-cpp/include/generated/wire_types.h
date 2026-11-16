@@ -512,13 +512,16 @@ struct TranscriptOpenResult {
 
 // Header for an append frame. The payload follows the header.
 struct TranscriptAppendHeader {
-    // Logical offset of the first payload byte.
+    // Logical source offset of the first payload byte; preceding ExecGap ranges
+    // remain holes in that coordinate and occupy no file bytes.
     std::uint64_t from_offset{};
     // Payload length in bytes.
     std::uint64_t length{};
 };
 
-// Acknowledge durably appended bytes.
+// Acknowledge the durable logical cursor after an append or ExecGap.
+// Transcript streams accept ExecGap/GapInfo without a payload; the gap
+// advances this source coordinate and consumes no physical transcript bytes.
 struct TranscriptAck {
     // Durable logical offset.
     std::uint64_t through_offset{};
@@ -536,7 +539,7 @@ struct TranscriptRead {
 struct TranscriptReadResult {
     // First logical offset in the payload.
     std::uint64_t from_offset{};
-    // File offset of the payload.
+    // Physical file offset of the payload, excluding retained logical gaps.
     std::uint64_t file_offset{};
     // Payload length in bytes.
     std::uint64_t length{};

@@ -7,6 +7,7 @@
 #include "core/config.h"
 #include "exec/exec_replay_log.h"
 #include "exec/exec_replay_root.h"
+#include "exec/transcript_store.h"
 #include "test_filesystem.h"
 
 namespace {
@@ -163,9 +164,66 @@ void test_replay_root_cleans_other_instances() {
     );
 }
 
+void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status() {
+    const auto root = make_root("cpp-transcript-source-gaps");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    std::string error;
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session("prefix", "running", &opened, &error));
+        TEST_ASSERT(store.append("prefix", 0U, "pre", nullptr, &error));
+        TEST_ASSERT(store.record_gap("prefix", 3U, 100U, "replay_overflow", &error));
+        TEST_ASSERT(store.append("prefix", 100U, "END", nullptr, &error));
+        TEST_ASSERT(store.record_gap("prefix", 0U, 100U, "replay_overflow", &error));
+        std::string bytes;
+        std::uint64_t from, total, earliest, file;
+        TEST_ASSERT(
+            store.read("prefix", 0U, 100U, &bytes, &from, &total, &earliest, &error, &file)
+        );
+        TEST_ASSERT(bytes == "pre" && from == 0U && file == 0U && total == 103U);
+        TEST_ASSERT(
+            store.read("prefix", 3U, 100U, &bytes, &from, &total, &earliest, &error, &file)
+        );
+        TEST_ASSERT(bytes == "END" && from == 100U && file == 3U && total == 103U);
+        TEST_ASSERT(store.close("prefix", "exited", &error));
+        TEST_ASSERT(store.open_session("tail", "running", &opened, &error));
+        TEST_ASSERT(store.record_gap("tail", 0U, 100U, "replay_overflow", &error));
+        TEST_ASSERT(store.append("tail", 100U, "END", nullptr, &error));
+    }
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session("prefix", "running", &opened, &error));
+        TEST_ASSERT(opened.status == "exited" && opened.received_offset == 103U);
+        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
+        TEST_ASSERT(store.open_session("tail", "running", &opened, &error));
+        TEST_ASSERT(opened.received_offset == 103U);
+        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "END");
+    }
+}
+
+void test_replay_changes_notify_only_on_real_progress() {
+    const auto root = make_root("cpp-replay-notifications");
+    ExecReplayLog log((root / "session").string(), 1024U);
+    unsigned changed = 0U;
+    const auto subscription = log.subscribe([&changed]() { ++changed; });
+    TEST_ASSERT(log.version() == 0U && changed == 0U);
+    TEST_ASSERT(log.append("data"));
+    TEST_ASSERT(changed == 1U);
+    TEST_ASSERT(log.finish(0, 0, 1U));
+    TEST_ASSERT(changed == 2U);
+    log.unsubscribe(subscription);
+    log.mark_discard();
+    TEST_ASSERT(changed == 2U);
+}
+
 } // namespace
 
 int main() {
+    test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
+    test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();
     test_ack_trim_moves_the_earliest_offset_without_a_gap();
     test_utf8_trim_never_splits_a_character();

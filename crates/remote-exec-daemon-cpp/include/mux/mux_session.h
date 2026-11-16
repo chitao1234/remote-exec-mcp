@@ -12,6 +12,7 @@
 #include "core/config.h"
 #include "core/event_loop.h"
 #include "core/json_value.h"
+#include "core/stream.h"
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
@@ -31,6 +32,7 @@ class MuxRpc;
 // continues as the first output stream after the broker's initial ExecAck.
 struct ExecAttachState;
 struct ExecStartup;
+struct ExecRequestInterest;
 struct TranscriptSinkState;
 struct TransferExportState;
 struct TransferImportState;
@@ -52,11 +54,12 @@ public:
         BlockingPool* pool;
         EventLoop* loop;
         std::uint64_t connection_id;
-        std::function<void(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
+        std::function<MuxSendResult(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
         std::function<void(std::uint32_t)> reset;
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
-        std::function<void(const std::string&)> hello;
+        std::shared_ptr<MuxBrokerOwner> broker_owner;
+        std::function<std::shared_ptr<MuxBrokerOwner>(const std::string&)> hello;
         std::function<void()> close;
     };
 
@@ -68,6 +71,7 @@ public:
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
+    void on_stream_writable(std::uint32_t stream_id);
     bool closed() const;
     bool hello_complete() const;
 
@@ -83,6 +87,7 @@ private:
         std::vector<std::uint8_t> input;
         bool handled;
         std::shared_ptr<ExecStartup> startup;
+        std::shared_ptr<ExecRequestInterest> interest;
         std::string registering_forward;
         remote_exec::wire::ForwardRole registering_role;
     };
@@ -120,7 +125,7 @@ private:
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);
     void process_exec_attach_input(std::uint32_t stream_id);
-    void schedule_exec_attach(const std::shared_ptr<ExecAttachState>& state);
+    void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void drop_exec_attach(std::uint32_t stream_id);
     void dispatch_exec(

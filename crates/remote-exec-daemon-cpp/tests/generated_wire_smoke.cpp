@@ -238,6 +238,9 @@ int main(int argc, char** argv) {
     ok = check<ForwardRegister>(wire + "/forward_register.json") && ok;
     ok = check<ForwardRegister>(wire + "/forward_register_udp.json") && ok;
     ok = check<TranscriptClose>(wire + "/transcript_close.json") && ok;
+    ok = check<remote_exec::wire::GapInfo>(wire + "/transcript_gap.json") && ok;
+    ok = check<remote_exec::wire::TranscriptAck>(wire + "/transcript_gap_ack.json") && ok;
+    ok = check<remote_exec::wire::TranscriptReadResult>(wire + "/transcript_gap_read.json") && ok;
     ok = check<ImportOpen>(wire + "/import_open.json") && ok;
     ok = check<EntryStart>(wire + "/entry_start.json") && ok;
     ok = check<EntryStart>(wire + "/entry_start_symlink.json") && ok;

@@ -1,7 +1,7 @@
 use remote_exec_proto::wire_contract::{
-    EntryEnd, EntryStart, Error, ExecExit, ExecOutputChunk, FetchResponse, ForwardRegister, Hello,
-    ImportOpen, InstanceId, ObjectId, ReplayInfo, TargetId, TranscriptClose, TranscriptOpenResult,
-    TransferAccept, Warning, Welcome,
+    EntryEnd, EntryStart, Error, ExecExit, ExecOutputChunk, FetchResponse, ForwardRegister,
+    GapInfo, Hello, ImportOpen, InstanceId, ObjectId, ReplayInfo, TargetId, TranscriptAck,
+    TranscriptClose, TranscriptOpenResult, TranscriptReadResult, TransferAccept, Warning, Welcome,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -28,6 +28,9 @@ fn pilot_messages_round_trip() {
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register.json"));
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register_udp.json"));
     roundtrip::<TranscriptClose>(include_str!("fixtures/wire/transcript_close.json"));
+    roundtrip::<GapInfo>(include_str!("fixtures/wire/transcript_gap.json"));
+    roundtrip::<TranscriptAck>(include_str!("fixtures/wire/transcript_gap_ack.json"));
+    roundtrip::<TranscriptReadResult>(include_str!("fixtures/wire/transcript_gap_read.json"));
     roundtrip::<ImportOpen>(include_str!("fixtures/wire/import_open.json"));
     roundtrip::<EntryStart>(include_str!("fixtures/wire/entry_start.json"));
     roundtrip::<EntryStart>(include_str!("fixtures/wire/entry_start_symlink.json"));

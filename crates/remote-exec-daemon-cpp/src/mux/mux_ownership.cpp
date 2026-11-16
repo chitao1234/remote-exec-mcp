@@ -1,96 +1,44 @@
 #include "mux/mux_ownership.h"
 
 MuxOwnership::MuxOwnership(
-    unsigned long max_sessions_per_broker,
     unsigned long max_forward_streams_per_broker,
     std::uint64_t max_transcript_bytes_per_broker
 )
-    : max_sessions_per_broker_(max_sessions_per_broker),
-      max_forward_streams_per_broker_(max_forward_streams_per_broker),
+    : max_forward_streams_per_broker_(max_forward_streams_per_broker),
       max_transcript_bytes_per_broker_(max_transcript_bytes_per_broker) {
 }
 
-bool MuxOwnership::reserve_session(const std::string& broker_id, std::string* error) {
-    BasicLockGuard lock(mutex_);
-    unsigned long& count = session_counts_[broker_id];
-    if (count >= max_sessions_per_broker_) {
-        *error = "broker session quota is exhausted";
-        return false;
-    }
-    ++count;
-    return true;
-}
-
-void MuxOwnership::release_reservation(const std::string& broker_id) {
-    BasicLockGuard lock(mutex_);
-    const std::map<std::string, unsigned long>::iterator count = session_counts_.find(broker_id);
-    if (count == session_counts_.end()) {
-        return;
-    }
-    if (count->second > 0UL) {
-        --count->second;
-    }
-    if (count->second == 0UL) {
-        session_counts_.erase(count);
-    }
-}
-
-void MuxOwnership::record_session(
-    const std::string& broker_id,
+bool MuxOwnership::record_session(
+    const std::shared_ptr<MuxBrokerOwner>& owner,
     const std::string& daemon_session_id
 ) {
     BasicLockGuard lock(mutex_);
-    if (!daemon_session_id.empty()) {
-        session_owners_[daemon_session_id] = broker_id;
+    if (!owner || owner->expired.load() || daemon_session_id.empty()) {
+        return false;
     }
+    session_owners_[daemon_session_id] = owner;
+    return true;
 }
 
 void MuxOwnership::release_session(const std::string& daemon_session_id) {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::string>::iterator owner =
-        session_owners_.find(daemon_session_id);
-    if (owner == session_owners_.end()) {
-        return;
-    }
-    const std::string broker_id = owner->second;
-    session_owners_.erase(owner);
-    const std::map<std::string, unsigned long>::iterator count = session_counts_.find(broker_id);
-    if (count != session_counts_.end()) {
-        if (count->second > 0UL) {
-            --count->second;
-        }
-        if (count->second == 0UL) {
-            session_counts_.erase(count);
-        }
-    }
+    session_owners_.erase(daemon_session_id);
 }
 
 bool MuxOwnership::session_registered(const std::string& daemon_session_id) {
     BasicLockGuard lock(mutex_);
-    return session_owners_.find(daemon_session_id) != session_owners_.end();
+    const auto found = session_owners_.find(daemon_session_id);
+    return found != session_owners_.end() && !found->second->expired.load();
 }
 
 bool MuxOwnership::check_session(
-    const std::string& broker_id,
+    const std::shared_ptr<MuxBrokerOwner>& owner,
     const std::string& daemon_session_id
 ) {
     BasicLockGuard lock(mutex_);
-    const std::map<std::string, std::string>::const_iterator owner =
-        session_owners_.find(daemon_session_id);
-    return owner != session_owners_.end() && owner->second == broker_id;
-}
-
-unsigned long MuxOwnership::registered_session_count(const std::string& broker_id) {
-    BasicLockGuard lock(mutex_);
-    unsigned long count = 0UL;
-    for (std::map<std::string, std::string>::const_iterator it = session_owners_.begin();
-         it != session_owners_.end();
-         ++it) {
-        if (it->second == broker_id) {
-            ++count;
-        }
-    }
-    return count;
+    const auto found = session_owners_.find(daemon_session_id);
+    return owner && !owner->expired.load() && found != session_owners_.end()
+           && found->second == owner;
 }
 
 bool MuxOwnership::reserve_forward(const std::string& broker_id, std::string* error) {
@@ -119,11 +67,16 @@ void MuxOwnership::release_forward(const std::string& broker_id) {
 }
 
 bool MuxOwnership::claim_transcript(
-    const std::string& broker_id,
+    const std::shared_ptr<MuxBrokerOwner>& resource_owner,
     const std::string& public_session_id,
     std::string* error
 ) {
     BasicLockGuard lock(mutex_);
+    if (!resource_owner || resource_owner->expired.load()) {
+        *error = "broker resource owner has expired";
+        return false;
+    }
+    const auto& broker_id = resource_owner->token;
     const std::map<std::string, std::string>::iterator owner =
         transcript_owners_.find(public_session_id);
     if (owner != transcript_owners_.end() && owner->second != broker_id) {
@@ -135,12 +88,17 @@ bool MuxOwnership::claim_transcript(
 }
 
 bool MuxOwnership::add_transcript_bytes(
-    const std::string& broker_id,
+    const std::shared_ptr<MuxBrokerOwner>& resource_owner,
     const std::string& public_session_id,
     std::uint64_t delta,
     std::string* error
 ) {
     BasicLockGuard lock(mutex_);
+    if (!resource_owner || resource_owner->expired.load()) {
+        *error = "broker resource owner has expired";
+        return false;
+    }
+    const auto& broker_id = resource_owner->token;
     std::uint64_t& current = transcript_bytes_[broker_id];
     if (delta > max_transcript_bytes_per_broker_
         || current > max_transcript_bytes_per_broker_ - delta) {
@@ -235,4 +193,19 @@ void MuxOwnership::release_transcript(const std::string& public_session_id) {
             transcript_bytes_.erase(current);
         }
     }
+}
+
+void MuxOwnership::expire_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
+    BasicLockGuard lock(mutex_);
+    owner->expired.store(true);
+    const auto& owner_token = owner->token;
+    for (auto it = transcript_owners_.begin(); it != transcript_owners_.end();) {
+        if (it->second == owner_token) {
+            session_transcript_bytes_.erase(it->first);
+            it = transcript_owners_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    transcript_bytes_.erase(owner_token);
 }

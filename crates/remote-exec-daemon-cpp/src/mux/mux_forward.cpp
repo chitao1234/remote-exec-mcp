@@ -317,6 +317,37 @@ void MuxForwardRegistry::remove(
                 done();
         });
 }
+void MuxForwardRegistry::evict_owner(
+    const std::string& owner_token,
+    const std::function<void()>& done
+) {
+    std::vector<std::string> ids;
+    {
+        BasicLockGuard lock(mutex_);
+        for (const auto& entry : entries_) {
+            if (entry.second->broker_id == owner_token) {
+                ids.push_back(entry.second->forward_id);
+            }
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.empty()) {
+        if (done) {
+            done();
+        }
+        return;
+    }
+    const auto remaining = std::make_shared<std::atomic<std::size_t>>(ids.size());
+    for (const auto& id : ids) {
+        remove(owner_token, id, [remaining, done]() {
+            if (remaining->fetch_sub(1U) == 1U && done) {
+                done();
+            }
+        });
+    }
+}
+
 void MuxForwardRegistry::shutdown() {
     BasicLockGuard lock(mutex_);
     stopping_ = true;
