@@ -101,9 +101,6 @@ private:
     void on_preface_timeout(std::uint32_t stream_id);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
-    bool is_raw_stream(std::uint32_t stream_id) const;
-    void mark_raw_stream(std::uint32_t stream_id);
-    void forget_raw_stream(std::uint32_t stream_id);
     void send_raw(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
     void dispatch_request(
         std::uint32_t stream_id,
@@ -176,7 +173,6 @@ private:
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
     std::map<std::uint32_t, EventLoop::TimerId> rpc_timers_;
-    std::set<std::uint32_t> raw_streams_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
     std::map<std::uint32_t, std::shared_ptr<TransferExportState>> transfer_exports_;

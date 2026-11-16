@@ -23,66 +23,49 @@ class EventLoop;
 // and UDP sockets, dials the connect side on demand, and relays TCP streams or
 // UDP datagram envelopes over raw mux streams.
 
-// Retains listener sockets briefly across connection loss so a reconnecting
-// broker can re-register without rebinding or losing the public port.
+struct MuxForwardRole;
+
+// One authority for each (broker, forward ID, role), including preparation,
+// attachment, retirement and detached listener retention. Connection maps are
+// indexes into these owners, never separate resource records.
 class MuxForwardRegistry {
 public:
-    struct Retained {
-        Retained() : protocol(), connect_endpoint(), bound_endpoint(), broker_id() {}
-
-        std::string protocol;
-        std::string connect_endpoint;
-        std::string bound_endpoint;
-        UniqueSocket socket;
-        UniqueSocket udp_socket;
-        std::string broker_id;
-    };
-
     MuxForwardRegistry(
         const std::shared_ptr<MuxOwnership>& ownership,
         EventLoop* loop,
         std::uint64_t grace_ms
     );
     ~MuxForwardRegistry();
-
     void set_self(const std::weak_ptr<MuxForwardRegistry>& self);
+    std::shared_ptr<MuxForwardRole> acquire(
+        const std::string& broker_id,
+        const remote_exec::wire::ForwardRegister& registration,
+        std::string* error,
+        bool* quota_exhausted,
+        const std::function<
+            void(const std::shared_ptr<MuxForwardRole>&, const std::function<void()>&)>& remove = {}
+    );
+    void detached(const std::shared_ptr<MuxForwardRole>& role);
+    void erase(const std::shared_ptr<MuxForwardRole>& role);
+    void remove(
+        const std::string& broker_id,
+        const std::string& forward_id,
+        const std::function<void()>& done
+    );
 
-    bool take(
-        const std::string& broker_id,
-        const std::string& forward_id,
-        bool is_connect,
-        const std::string& protocol,
-        const std::string& connect_endpoint,
-        Retained* out
-    );
-    void retain(
-        const std::string& broker_id,
-        const std::string& forward_id,
-        bool is_connect,
-        Retained&& value
-    );
-    void remove(const std::string& broker_id, const std::string& forward_id, bool is_connect);
     void shutdown();
 
 private:
     typedef std::tuple<std::string, std::string, bool> Key;
-    struct Entry {
-        Entry() : retained(), detached_at_ms(0U) {}
-        Retained retained;
-        std::uint64_t detached_at_ms;
-    };
-
     void schedule_sweep();
     void sweep_expired();
-    void close_entry(Entry& entry);
-
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;
     std::uint64_t grace_ms_;
     std::uint64_t sweep_interval_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;
-    std::map<Key, Entry> entries_;
+    std::map<Key, std::shared_ptr<MuxForwardRole>> entries_;
     std::uint64_t sweep_timer_;
     bool stopping_;
 };
@@ -99,8 +82,6 @@ public:
         std::function<void(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
         std::function<void(std::uint32_t)> reset;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
-        std::function<void(std::uint32_t)> mark_raw;
-        std::function<void(std::uint32_t)> forget_raw;
         std::shared_ptr<MuxForwardRegistry> registry;
     };
 
@@ -124,6 +105,7 @@ public:
     void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
+    bool owns_stream(std::uint32_t stream_id) const;
     void close();
 
     MuxForwardManager(const MuxForwardManager&) = delete;

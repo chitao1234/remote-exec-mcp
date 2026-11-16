@@ -312,8 +312,7 @@ MuxSession::Options::Options()
 
 MuxSession::MuxSession(const Options& options)
     : options_(options), closed_(false), handshake_stream_seen_(false), hello_complete_(false),
-      handshake_stream_id_(0U), handshake_input_(), broker_id_(), streams_(), raw_streams_(),
-      forward_() {
+      handshake_stream_id_(0U), handshake_input_(), broker_id_(), streams_(), forward_() {
     MuxForwardManager::Options forward_options;
     forward_options.limits =
         options_.config != nullptr ? &options_.config->port_forward_limits : nullptr;
@@ -331,8 +330,6 @@ MuxSession::MuxSession(const Options& options)
             options_.reset(stream_id);
         }
     };
-    forward_options.mark_raw = [this](std::uint32_t stream_id) { mark_raw_stream(stream_id); };
-    forward_options.forget_raw = [this](std::uint32_t stream_id) { forget_raw_stream(stream_id); };
     forward_.reset(new MuxForwardManager(forward_options));
 }
 
@@ -398,7 +395,7 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, const std::vector<std::
         return;
     }
 
-    if (is_raw_stream(stream_id)) {
+    if ((forward_ && forward_->owns_stream(stream_id))) {
         if (forward_) {
             forward_->on_stream_data(stream_id, data);
         }
@@ -468,8 +465,7 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         streams_.erase(starting);
         return;
     }
-    if (is_raw_stream(stream_id)) {
-        raw_streams_.erase(stream_id);
+    if ((forward_ && forward_->owns_stream(stream_id))) {
         if (forward_) {
             forward_->on_stream_closed(stream_id);
         }
@@ -564,8 +560,7 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
             request_close();
         return;
     }
-    if (is_raw_stream(stream_id)) {
-        raw_streams_.erase(stream_id);
+    if ((forward_ && forward_->owns_stream(stream_id))) {
         if (forward_) {
             forward_->on_stream_reset(stream_id);
         }
@@ -608,7 +603,6 @@ void MuxSession::on_connection_closed() {
     }
     transcript_sinks_.clear();
     streams_.clear();
-    raw_streams_.clear();
     handshake_input_.clear();
     if (forward_) {
         forward_->close();
@@ -897,7 +891,6 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
             return;
         }
 
-        mark_raw_stream(stream_id);
         forward_->on_dial(stream_id, dial);
         if (!leftover.empty()) {
             forward_->on_stream_data(stream_id, leftover);
@@ -923,18 +916,6 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
             || transcript_sinks_.count(stream_id) != 0U || exec_attaches_.count(stream_id) != 0U)) {
         on_stream_data(stream_id, leftover);
     }
-}
-
-bool MuxSession::is_raw_stream(std::uint32_t stream_id) const {
-    return raw_streams_.find(stream_id) != raw_streams_.end();
-}
-
-void MuxSession::mark_raw_stream(std::uint32_t stream_id) {
-    raw_streams_.insert(stream_id);
-}
-
-void MuxSession::forget_raw_stream(std::uint32_t stream_id) {
-    raw_streams_.erase(stream_id);
 }
 
 void MuxSession::send_raw(

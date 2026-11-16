@@ -37,6 +37,7 @@
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
+#include "port_forward/port_forward_socket_ops.h"
 #include "rpc/mux_rpc.h"
 #include "rpc/rpc_failures.h"
 #include "runtime/app_state.h"
@@ -458,6 +459,118 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(error.value("kind", std::string()) == "invalid_input");
     TEST_ASSERT(error.value("code", std::string()) == "bad_request");
 
+    // The role owns its TCP children through half-close, cancellation and
+    // removal. One live-slot makes a leaked FIN->RST child observable without
+    // inspecting implementation maps or relying on fd-count sampling.
+    on_loop(loop, [&config]() { config.port_forward_limits.max_active_tcp_streams = 1U; });
+    UniqueSocket destination(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    const auto destination_endpoint = socket_local_endpoint(destination.get());
+    auto register_tcp = [&]() {
+        std::uint32_t request = 0U;
+        TEST_ASSERT(client.open_stream(&request));
+        send_json(
+            client,
+            client_fd,
+            request,
+            MessageKind::ForwardRegister,
+            Json{
+                {"forward_id", "owned-tcp"},
+                {"role", "connect"},
+                {"protocol", "tcp"},
+                {"listen_endpoint", "127.0.0.1:0"},
+                {"connect_endpoint", destination_endpoint}
+            }.dump()
+        );
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, request, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::ForwardRegisterAck);
+        TEST_ASSERT(Json::parse(bytes_string(body))["error"].is_null());
+    };
+    auto dial_tcp = [&]() {
+        std::uint32_t stream = 0U;
+        TEST_ASSERT(client.open_stream(&stream));
+        send_json(
+            client,
+            client_fd,
+            stream,
+            MessageKind::ForwardDial,
+            Json{{"forward_id", "owned-tcp"}, {"stream_seq", stream}, {"peer", "127.0.0.1:1"}}
+                .dump()
+        );
+        return stream;
+    };
+    auto accept_tcp = [&]() {
+        TEST_ASSERT(wait_socket_readable(destination.get(), 3000U) > 0);
+        const SOCKET peer = ::accept(destination.get(), nullptr, nullptr);
+        TEST_ASSERT(peer != INVALID_SOCKET);
+        return UniqueSocket(peer);
+    };
+    auto remove_tcp = [&]() {
+        std::uint32_t request = 0U;
+        TEST_ASSERT(client.open_stream(&request));
+        send_json(
+            client,
+            client_fd,
+            request,
+            MessageKind::ForwardRemove,
+            "{\"forward_id\":\"owned-tcp\"}"
+        );
+        return request;
+    };
+    register_tcp();
+    const auto half_closed = dial_tcp();
+    auto first_peer = accept_tcp();
+    TEST_ASSERT(client.finish_stream(half_closed));
+    pump(client, client_fd);
+    TEST_ASSERT(wait_socket_readable(first_peer.get(), 3000U) > 0);
+    char tcp_byte;
+    TEST_ASSERT(::recv(first_peer.get(), &tcp_byte, 1U, 0) == 0);
+    TEST_ASSERT(client.reset_stream(half_closed));
+    pump(client, client_fd);
+    native_ping(client, client_fd, 10U);
+    const auto active_tcp = dial_tcp();
+    auto second_peer = accept_tcp();
+    const auto removing_tcp = remove_tcp();
+    MessageKind removed_kind = MessageKind::Error;
+    std::vector<std::uint8_t> removed_body;
+    TEST_ASSERT(read_one(client, client_fd, removing_tcp, &removed_kind, &removed_body));
+    TEST_ASSERT(removed_kind == MessageKind::ForwardRemoveAck);
+    Event stopped_tcp;
+    TEST_ASSERT(
+        wait_event(client, client_fd, EventType::StreamReset, active_tcp, 3000U, &stopped_tcp)
+    );
+    TEST_ASSERT(wait_socket_readable(second_peer.get(), 3000U) > 0);
+    TEST_ASSERT(::recv(second_peer.get(), &tcp_byte, 1U, 0) == 0);
+
+    // A queued connect stays owned after removal. Its late socket must be
+    // released before ACK; no fresh watcher may be installed by its callback.
+    register_tcp();
+    {
+        PoolGate blocked(pool, 4U);
+        const auto queued = dial_tcp();
+        native_ping(client, client_fd, 11U);
+        const auto removing = remove_tcp();
+        native_ping(client, client_fd, 12U);
+        Event premature_ack;
+        TEST_ASSERT(
+            !wait_event(client, client_fd, EventType::StreamData, removing, 20U, &premature_ack)
+        );
+        blocked.release();
+        TEST_ASSERT(read_one(client, client_fd, removing, &removed_kind, &removed_body));
+        TEST_ASSERT(removed_kind == MessageKind::ForwardRemoveAck);
+        TEST_ASSERT(
+            wait_event(client, client_fd, EventType::StreamReset, queued, 3000U, &stopped_tcp)
+        );
+        auto late_peer = accept_tcp();
+        TEST_ASSERT(wait_socket_readable(late_peer.get(), 3000U) > 0);
+        TEST_ASSERT(::recv(late_peer.get(), &tcp_byte, 1U, 0) == 0);
+    }
+    register_tcp();
+    const auto final_remove = remove_tcp();
+    TEST_ASSERT(read_one(client, client_fd, final_remove, &removed_kind, &removed_body));
+    TEST_ASSERT(removed_kind == MessageKind::ForwardRemoveAck);
+
     const int udp_socket = ::socket(AF_INET, SOCK_DGRAM, 0);
     TEST_ASSERT(udp_socket >= 0);
     sockaddr_in udp_address;
@@ -472,6 +585,7 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(
         ::getsockname(udp_socket, reinterpret_cast<sockaddr*>(&udp_address), &udp_address_len) == 0
     );
+    on_loop(loop, [&config]() { config.port_forward_limits.max_udp_binds = 1U; });
     remote_exec::wire::ForwardRegister udp_registration;
     udp_registration.forward_id = "fragmented-udp";
     udp_registration.role = remote_exec::wire::ForwardRole::Connect;
@@ -559,8 +673,31 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
     char datagram_byte;
     TEST_ASSERT(::recv(udp_socket, &datagram_byte, 1U, 0) == 0);
-    TEST_ASSERT(client.reset_stream(valid_udp));
+    // A new source peer replaces the oldest idle peer at the local cap.
+    send_json(
+        client,
+        client_fd,
+        valid_udp,
+        MessageKind::DatagramHeader,
+        "{\"peer\":\"127.0.0.1:12346\",\"length\":1}"
+    );
+    const auto next_datagram = request_frame(MessageKind::RawData, "z");
+    TEST_ASSERT(client.write_stream(valid_udp, next_datagram.data(), next_datagram.size()));
     pump(client, client_fd);
+    TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+    TEST_ASSERT(::recv(udp_socket, &datagram_byte, 1U, 0) == 1 && datagram_byte == 'z');
+    std::uint32_t remove_udp = 0U;
+    TEST_ASSERT(client.open_stream(&remove_udp));
+    send_json(
+        client,
+        client_fd,
+        remove_udp,
+        MessageKind::ForwardRemove,
+        "{\"forward_id\":\"fragmented-udp\"}"
+    );
+    TEST_ASSERT(read_one(client, client_fd, remove_udp, &udp_kind, &udp_body));
+    TEST_ASSERT(udp_kind == MessageKind::ForwardRemoveAck);
+    TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, valid_udp, 3000U, &reset));
     ::close(udp_socket);
 
     // Every truncated request prefix must fail without dispatching the write,
@@ -2728,36 +2865,29 @@ static void test_ownership_quotas() {
         new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
     );
     registry->set_self(std::weak_ptr<MuxForwardRegistry>(registry));
-    int sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    MuxForwardRegistry::Retained retained;
-    retained.protocol = "tcp";
-    retained.connect_endpoint = "127.0.0.1:9";
-    retained.bound_endpoint = "127.0.0.1:40000";
-    retained.broker_id = "broker-a";
-    retained.socket.reset(sockets[0]);
-    registry->retain("broker-a", "fwd-registry", false, std::move(retained));
-    MuxForwardRegistry::Retained taken;
-    TEST_ASSERT(registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
-    TEST_ASSERT(taken.socket.valid());
-    TEST_ASSERT(!registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
-
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = "fwd-registry";
+    registration.role = remote_exec::wire::ForwardRole::Listen;
+    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    registration.listen_endpoint = "127.0.0.1:0";
+    registration.connect_endpoint = "127.0.0.1:9";
+    bool quota = false;
+    const auto role = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(role);
+    TEST_ASSERT(!registry->acquire("broker-a", registration, &error, &quota));
+    registry->detached(role);
+    TEST_ASSERT(registry->acquire("broker-a", registration, &error, &quota) == role);
+    TEST_ASSERT(!registry_ownership->reserve_forward("broker-a", &error));
+    registry->erase(role);
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    int remove_sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, remove_sockets) == 0);
-    MuxForwardRegistry::Retained to_remove;
-    to_remove.protocol = "tcp";
-    to_remove.connect_endpoint = "127.0.0.1:9";
-    to_remove.bound_endpoint = "127.0.0.1:40001";
-    to_remove.broker_id = "broker-a";
-    to_remove.socket.reset(remove_sockets[0]);
-    registry->retain("broker-a", "fwd-remove", true, std::move(to_remove));
-    registry->remove("broker-a", "fwd-remove", true);
+    registry_ownership->release_forward("broker-a");
+    const auto removed = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(removed);
+    registry->detached(removed);
+    registry->remove("broker-a", registration.forward_id, []() {});
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    ::close(remove_sockets[1]);
-
+    registry_ownership->release_forward("broker-a");
     registry->shutdown();
-    ::close(sockets[1]);
 }
 
 void test_forward_registry_sweep_expiry() {
@@ -2769,17 +2899,16 @@ void test_forward_registry_sweep_expiry() {
     std::thread loop_thread([&loop]() { loop.run(); });
 
     std::string error;
-    TEST_ASSERT(ownership->reserve_forward("broker-a", &error));
-    int sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    MuxForwardRegistry::Retained retained;
-    retained.protocol = "tcp";
-    retained.connect_endpoint = "127.0.0.1:9";
-    retained.bound_endpoint = "127.0.0.1:40002";
-    retained.broker_id = "broker-a";
-    retained.socket.reset(sockets[0]);
-    registry->retain("broker-a", "fwd-sweep", false, std::move(retained));
-
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = "fwd-sweep";
+    registration.role = remote_exec::wire::ForwardRole::Listen;
+    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    registration.listen_endpoint = "127.0.0.1:0";
+    registration.connect_endpoint = "127.0.0.1:9";
+    bool quota = false;
+    const auto role = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(role);
+    registry->detached(role);
     bool expired = false;
     const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
     while (platform::monotonic_ms() < deadline) {
@@ -2794,7 +2923,105 @@ void test_forward_registry_sweep_expiry() {
     registry->shutdown();
     loop.post([&loop]() { loop.stop(); });
     loop_thread.join();
-    ::close(sockets[1]);
+}
+
+void test_forward_role_retirement_across_loops() {
+    EventLoop first_loop, second_loop;
+    BlockingPool pool(1U, 8U);
+    auto ownership = std::make_shared<MuxOwnership>(1UL, 1UL, 8U);
+    auto registry = std::make_shared<MuxForwardRegistry>(ownership, &first_loop, 10000U);
+    registry->set_self(registry);
+    MuxForwardManager::Options first_options;
+    first_options.loop = &first_loop;
+    first_options.pool = &pool;
+    first_options.registry = registry;
+    auto second_options = first_options;
+    second_options.loop = &second_loop;
+    auto first = std::make_shared<MuxForwardManager>(first_options);
+    auto second = std::make_shared<MuxForwardManager>(second_options);
+    first->set_owner("same-broker", ownership);
+    second->set_owner("same-broker", ownership);
+    std::thread first_thread([&]() { first_loop.run(); });
+    std::thread second_thread([&]() { second_loop.run(); });
+    remote_exec::wire::ForwardRegister request;
+    request.forward_id = "moving-listener";
+    request.role = remote_exec::wire::ForwardRole::Listen;
+    request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    request.listen_endpoint = "127.0.0.1:0";
+    request.connect_endpoint = "127.0.0.1:9";
+    const auto abandoned = std::make_shared<std::promise<void>>();
+    auto abandoned_ready = abandoned->get_future();
+    {
+        PoolGate blocked(pool, 1U);
+        on_loop(first_loop, [&]() {
+            first->register_forward_async(
+                request,
+                [abandoned](const remote_exec::wire::ForwardRegisterAck& ack) {
+                    TEST_ASSERT(ack.error.has);
+                    abandoned->set_value();
+                }
+            );
+            first->close();
+        });
+        const auto removed = std::make_shared<std::promise<void>>();
+        auto removed_ready = removed->get_future();
+        on_loop(second_loop, [&]() {
+            second->remove_forward_async(request.forward_id, [removed]() { removed->set_value(); });
+        });
+        TEST_ASSERT(
+            removed_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
+        );
+        blocked.release();
+        TEST_ASSERT(abandoned_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(removed_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    }
+    // A fully attached listener moves as the same role/quota resource to the
+    // new loop, retaining its exact ephemeral port after the old watcher ends.
+    auto attached = std::make_shared<MuxForwardManager>(first_options);
+    attached->set_owner("same-broker", ownership);
+    const auto bound = std::make_shared<std::promise<std::string>>();
+    auto bound_ready = bound->get_future();
+    on_loop(first_loop, [&]() {
+        attached->register_forward_async(
+            request,
+            [bound](const remote_exec::wire::ForwardRegisterAck& ack) {
+                TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
+                bound->set_value(ack.listen_endpoint.value);
+            }
+        );
+    });
+    TEST_ASSERT(bound_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto endpoint = bound_ready.get();
+    on_loop(first_loop, [&]() { attached->close(); });
+    const auto rebound = std::make_shared<std::promise<std::string>>();
+    auto rebound_ready = rebound->get_future();
+    on_loop(second_loop, [&]() {
+        second->register_forward_async(
+            request,
+            [rebound](const remote_exec::wire::ForwardRegisterAck& ack) {
+                TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
+                rebound->set_value(ack.listen_endpoint.value);
+            }
+        );
+    });
+    TEST_ASSERT(rebound_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(rebound_ready.get() == endpoint);
+    const auto removed = std::make_shared<std::promise<void>>();
+    auto removed_ready = removed->get_future();
+    on_loop(first_loop, [&]() {
+        first->remove_forward_async(request.forward_id, [removed]() { removed->set_value(); });
+    });
+    TEST_ASSERT(removed_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    UniqueSocket replacement(bind_port_forward_socket(endpoint, "tcp"));
+    std::string error;
+    TEST_ASSERT(ownership->reserve_forward("same-broker", &error));
+    ownership->release_forward("same-broker");
+    on_loop(second_loop, [&]() { second->close(); });
+    registry->shutdown();
+    first_loop.stop();
+    second_loop.stop();
+    first_thread.join();
+    second_thread.join();
 }
 
 void test_exec_global_cap_reports_daemon_details() {
@@ -3116,6 +3343,7 @@ int main(int argc, char** argv) {
     }
     test_ownership_quotas();
     test_forward_registry_sweep_expiry();
+    test_forward_role_retirement_across_loops();
 #ifndef _WIN32
     test_handshake_control_and_target_info();
     test_transcript_sink_over_mux();
