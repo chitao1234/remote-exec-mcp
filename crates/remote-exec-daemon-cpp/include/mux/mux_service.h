@@ -50,6 +50,7 @@ public:
         const std::function<void(bool)>& on_closed
     );
     void close_all();
+    void close_shard(std::size_t shard);
 
     // Connection callbacks.
     std::shared_ptr<MuxConnectionLease> observe(const std::string& principal);

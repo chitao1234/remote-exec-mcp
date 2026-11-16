@@ -28,7 +28,7 @@ class MuxForwardRegistry;
 class MuxRpc;
 
 // One listener-side yamux session. The first inbound stream carries the
-// Hello/Welcome handshake; management requests have separate streams. ExecOpen
+// Hello/Welcome/Activate/Activated handshake; management requests use separate streams. ExecOpen
 // starts/resumes output; a new source waits for explicit broker takeover.
 struct ExecAttachState;
 struct ExecStartup;
@@ -65,6 +65,7 @@ public:
         std::function<void()> close;
 #ifdef REMOTE_EXEC_CPP_TESTING
         std::function<void()> dispatched_for_testing;
+        std::function<void()> destroyed_for_testing;
 #endif
     };
 
@@ -112,7 +113,6 @@ private:
     void on_preface_timeout(std::uint32_t stream_id);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
-    void send_raw(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
     void dispatch_request(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -124,6 +124,22 @@ private:
         const std::vector<std::uint8_t>& data
     );
     void process_transcript_sink(std::uint32_t stream_id);
+    void submit_transcript(
+        std::uint32_t stream_id,
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& body
+    );
+    void fail_transcript(
+        std::uint32_t stream_id,
+        const std::string& code,
+        const std::string& message,
+        remote_exec::contract::ErrorKind kind,
+        bool retryable
+    );
+    void close_transcript_input(std::uint32_t stream_id);
+    void writable_transcript(std::uint32_t stream_id);
+    void close_transfer_input(std::uint32_t stream_id);
+    void writable_transfer(std::uint32_t stream_id);
     void process_transfer_import_input(std::uint32_t stream_id);
     void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
@@ -154,7 +170,7 @@ private:
         bool export_role
     );
     void pump_export(std::uint32_t stream_id);
-    void schedule_export(std::uint32_t stream_id);
+    void pump_import(std::uint32_t stream_id);
     void drop_transfer(std::uint32_t stream_id);
     void send_error(
         std::uint32_t stream_id,

@@ -1,0 +1,104 @@
+#pragma once
+
+// Included by the mux integration test after its shared wire/pool helpers.
+void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
+    const auto root = test_fs::unique_test_root("cpp-session-thread-owner");
+    test_fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    config.target = "session-owner";
+    config.daemon_id = "session-owner";
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "session-instance";
+    AppSandboxState sandbox;
+    MuxRpc rpc(config, metadata, sandbox);
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    const auto destroyed = std::make_shared<std::promise<std::thread::id>>();
+    auto destruction = destroyed->get_future();
+    std::shared_ptr<MuxSession> session;
+    std::thread owner([&]() { loop.run(); });
+    {
+        PoolGate gate(pool, 1U);
+        on_loop(loop, [&]() {
+            MuxSession::Options options;
+            options.config = &config;
+            options.metadata = &metadata;
+            options.mux_rpc = &rpc;
+            options.pool = &pool;
+            options.loop = &loop;
+            options.destroyed_for_testing = [destroyed]() {
+                destroyed->set_value(std::this_thread::get_id());
+            };
+            std::string candidate;
+            options.send =
+                [&candidate](std::uint32_t, const std::vector<std::uint8_t>& bytes, bool) {
+                    MessageKind kind;
+                    std::vector<std::uint8_t> body;
+                    std::size_t consumed;
+                    TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
+                    if (kind == MessageKind::Welcome)
+                        candidate =
+                            Json::parse(bytes_string(body))["connection_id"].get<std::string>();
+                    return MuxSendResult::Accepted;
+                };
+            session = std::make_shared<MuxSession>(options);
+            session->on_stream_opened(1U);
+            session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));
+            session->on_stream_data(
+                1U,
+                request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
+            );
+            session->on_stream_opened(3U);
+            session->on_stream_data(
+                3U,
+                request_frame(
+                    MessageKind::FileWriteRequest,
+                    Json{{"path", "cancelled"}, {"content", "obsolete"}, {"create_parents", false}}
+                        .dump()
+                )
+            );
+            session->on_connection_closed();
+            session.reset();
+        });
+        TEST_ASSERT(destruction.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(destruction.get() == owner.get_id());
+        // The session must already be gone before the queued job gets a turn.
+    }
+    pool.stop();
+    on_loop(loop, [&]() { loop.stop(); });
+    owner.join();
+    TEST_ASSERT(!test_fs::exists(root / "cancelled"));
+    test_fs::remove_all(root);
+}
+
+void test_pool_preserves_admitted_cleanup_when_full_and_stopping() {
+    BlockingPool pool(1U, 1U);
+    PoolGate gate(pool, 1U);
+    TEST_ASSERT(pool.post([]() {}));
+    const auto released = std::make_shared<std::promise<void>>();
+    auto release = released->get_future();
+    const auto queued = std::make_shared<std::promise<void>>();
+    auto queued_cleanup = queued->get_future();
+    std::atomic<unsigned> notifications(0U);
+    pool.when_available([&]() {
+        ++notifications;
+        TEST_ASSERT(!pool.accepting());
+        TEST_ASSERT(pool.post_cleanup([released]() { released->set_value(); }));
+        queued->set_value();
+    });
+    const auto stopped = std::make_shared<std::promise<void>>();
+    auto stop = stopped->get_future();
+    std::thread shutdown([&]() {
+        pool.stop();
+        stopped->set_value();
+    });
+    // Notification is delivered by stop itself, while the worker remains gated.
+    TEST_ASSERT(queued_cleanup.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    gate.release();
+    TEST_ASSERT(release.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(stop.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    shutdown.join();
+    TEST_ASSERT(notifications.load() == 1U);
+    TEST_ASSERT(!pool.post_cleanup([]() {}));
+}

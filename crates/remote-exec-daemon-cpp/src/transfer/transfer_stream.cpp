@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "core/stdio_retry.h"
+#include "platform/basic_mutex.h"
 #include "platform/path_utils.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
@@ -18,6 +19,26 @@
 #include "transfer_glob.h"
 
 namespace transfer_stream {
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+namespace {
+BasicMutex lifecycle_mutex;
+std::function<void(bool)> lifecycle_observer;
+void observed_release(bool importing) {
+    std::function<void(bool)> observer;
+    {
+        BasicLockGuard lock(lifecycle_mutex);
+        observer = lifecycle_observer;
+    }
+    if (observer)
+        observer(importing);
+}
+} // namespace
+void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observer) {
+    BasicLockGuard lock(lifecycle_mutex);
+    lifecycle_observer = observer;
+}
+#endif
 
 static bool native_separator(PathPolicy policy, char value) {
     return value == '/' || (policy.style == PATH_STYLE_WINDOWS && value == '\\');
@@ -611,6 +632,9 @@ ExportStream::~ExportStream() {
         std::fclose(file_);
         file_ = nullptr;
     }
+#ifdef REMOTE_EXEC_CPP_TESTING
+    observed_release(false);
+#endif
 }
 
 bool ExportStream::begin_next_root(ExportStep* step) {
@@ -1062,6 +1086,9 @@ ImportWriter::ImportWriter(const PreparedImport& plan)
 
 ImportWriter::~ImportWriter() {
     close_current();
+#ifdef REMOTE_EXEC_CPP_TESTING
+    observed_release(true);
+#endif
 }
 
 void ImportWriter::close_current(bool checked) {

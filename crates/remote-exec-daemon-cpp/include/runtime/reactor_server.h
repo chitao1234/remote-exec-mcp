@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -40,6 +41,12 @@ public:
     const DaemonConfig& config() const;
     const AppMetadata& metadata() const;
     std::size_t shard_count() const;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    EventLoop* loop_for_testing(std::size_t shard) { return loops_.at(shard).get(); }
+    void shard_closed_for_testing(const std::function<void(std::size_t)>& callback) {
+        shard_closed_for_testing_ = callback;
+    }
+#endif
 
     ReactorServer(const ReactorServer&) = delete;
     ReactorServer& operator=(const ReactorServer&) = delete;
@@ -48,6 +55,7 @@ private:
     void accept_ready();
     void on_mux_conn_closed(std::size_t shard);
     void stop_loops();
+    void stop_shard(std::size_t shard);
     void finalize();
     void schedule_reverse_connect();
     void start_reverse_connect();
@@ -84,4 +92,7 @@ private:
     std::uint64_t reverse_retry_timer_;
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    std::function<void(std::size_t)> shard_closed_for_testing_;
+#endif
 };

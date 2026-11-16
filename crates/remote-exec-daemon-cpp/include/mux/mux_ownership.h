@@ -53,6 +53,13 @@ public:
     bool reserve_forward(const std::string& broker_id, std::string* error);
     void release_forward(const std::string& broker_id);
 
+    bool check_transcript(
+        const std::shared_ptr<MuxBrokerOwner>& owner,
+        const std::string& public_session_id,
+        std::string* error
+    );
+    // Production transcript claims belong inside TranscriptStore::perform;
+    // this ledger mutex never acquires the store mutex in the other direction.
     bool claim_transcript(
         const std::shared_ptr<MuxBrokerOwner>& owner,
         const std::string& public_session_id,
@@ -71,11 +78,21 @@ public:
     );
     void subtract_transcript_bytes_for_session(
         const std::string& public_session_id,
+        std::uint64_t delta,
+        const std::string& expected_token
+    );
+    void subtract_transcript_bytes_for_session(
+        const std::string& public_session_id,
         std::uint64_t delta
     );
+    std::string transcript_token(const std::string& public_session_id) const;
     std::uint64_t transcript_bytes_for_session(const std::string& public_session_id) const;
     std::uint64_t max_transcript_bytes_per_broker() const;
     void release_transcript(const std::string& public_session_id);
+    void release_transcript(
+        const std::string& public_session_id,
+        const std::string& expected_token
+    );
     void expire_owner(const std::shared_ptr<MuxBrokerOwner>& owner);
 
     MuxOwnership(const MuxOwnership&) = delete;

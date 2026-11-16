@@ -454,6 +454,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         if (finished) {
             return;
         }
+        if (server->shutting_down_.load()) {
+            cancel();
+            return;
+        }
         cancel_timer();
         server->loops_[0]->remove(stream->native_fd());
         const std::shared_ptr<Stream> handed = stream;
@@ -757,6 +761,10 @@ void ReactorServer::run() {
         loop_threads_.push_back(std::thread([this, i]() { loops_[i]->run(); }));
     }
     loops_[0]->run();
+    shutting_down_.store(true);
+    // A backend failure may return without the ordinary stop callback.
+    if (mux_)
+        mux_->close_shard(0U);
     stop_loops();
     for (std::size_t i = 0; i < loop_threads_.size(); ++i) {
         if (loop_threads_[i].joinable()) {
@@ -779,7 +787,7 @@ void ReactorServer::request_stop() {
         }
     });
     for (std::size_t i = 0; i < loops_.size(); ++i) {
-        loops_[i]->post([this, i]() { loops_[i]->stop(); });
+        loops_[i]->post([this, i]() { stop_shard(i); });
     }
 }
 
@@ -836,9 +844,21 @@ void ReactorServer::reverse_attempt_finished(bool success) {
 }
 
 void ReactorServer::stop_loops() {
-    for (std::size_t i = 0; i < loops_.size(); ++i) {
-        loops_[i]->stop();
+    // A coordinator must not set another shard's stop flag before its queued
+    // owner cleanup runs. Each shard closes its connections before exiting.
+    for (std::size_t i = 1; i < loops_.size(); ++i) {
+        loops_[i]->post([this, i]() { stop_shard(i); });
     }
+}
+
+void ReactorServer::stop_shard(std::size_t shard) {
+    if (mux_)
+        mux_->close_shard(shard);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    if (shard_closed_for_testing_)
+        shard_closed_for_testing_(shard);
+#endif
+    loops_[shard]->stop();
 }
 
 unsigned short ReactorServer::bound_port() const {
@@ -854,11 +874,13 @@ const AppMetadata& ReactorServer::metadata() const {
 }
 
 void ReactorServer::accept_ready() {
-    if (!listener_.valid()) {
+    if (shutting_down_.load() || !listener_.valid()) {
         return;
     }
 
     for (int i = 0; i < MAX_ACCEPTS_PER_EVENT; ++i) {
+        if (shutting_down_.load())
+            return;
         std::size_t shard = 0U;
         if (!assign_shard(&shard)) {
             loops_[0]->set_interest(listener_.get(), 0);
@@ -913,7 +935,8 @@ void ReactorServer::accept_ready() {
         }
         std::shared_ptr<Stream> connection_stream = stream;
         auto adopt = [this, id, shard, connection_stream]() {
-            if (mux_ != nullptr && mux_->adopt(id, shard, connection_stream, std::string())) {
+            if (!shutting_down_.load() && mux_ != nullptr
+                && mux_->adopt(id, shard, connection_stream, std::string())) {
                 return;
             }
             if (connection_stream) {

@@ -184,6 +184,7 @@ void MuxConnection::close() {
     }
     if (session_) {
         session_->on_connection_closed();
+        session_.reset();
     }
     pending_.clear();
     output_.clear();
@@ -221,7 +222,9 @@ bool MuxConnection::closed() const {
 }
 
 bool MuxConnection::hello_complete() const {
-    return session_ && session_->hello_complete();
+    // The committed lease outlives loop-owned session teardown, including the
+    // reverse-lane close callback which classifies this transport's outcome.
+    return static_cast<bool>(lease_);
 }
 
 std::uint64_t MuxConnection::id() const {
@@ -457,27 +460,29 @@ void MuxConnection::dispatch_events() {
     std::vector<remote_exec::mux::Event> events = core_.take_events();
     for (std::size_t i = 0; i < events.size(); ++i) {
         const remote_exec::mux::Event& event = events[i];
+        const auto session =
+            session_; // Keep a method's loop-owned receiver through reentrant close.
         switch (event.type) {
         case remote_exec::mux::EventType::StreamOpened:
-            if (session_) {
-                session_->on_stream_opened(event.stream_id);
+            if (session) {
+                session->on_stream_opened(event.stream_id);
             }
             break;
         case remote_exec::mux::EventType::StreamData:
-            if (session_) {
-                session_->on_stream_data(event.stream_id, event.data);
+            if (session) {
+                session->on_stream_data(event.stream_id, event.data);
             }
             core_.consume_stream(event.stream_id, event.data.size());
             break;
         case remote_exec::mux::EventType::StreamClosed:
-            if (session_) {
-                session_->on_stream_closed(event.stream_id);
+            if (session) {
+                session->on_stream_closed(event.stream_id);
             }
             break;
         case remote_exec::mux::EventType::StreamReset:
             discard_pending(event.stream_id);
-            if (session_) {
-                session_->on_stream_reset(event.stream_id);
+            if (session) {
+                session->on_stream_reset(event.stream_id);
             }
             break;
         case remote_exec::mux::EventType::StreamWritable:

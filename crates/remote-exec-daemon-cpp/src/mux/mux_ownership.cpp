@@ -66,6 +66,27 @@ void MuxOwnership::release_forward(const std::string& broker_id) {
     }
 }
 
+bool MuxOwnership::check_transcript(
+    const std::shared_ptr<MuxBrokerOwner>& resource_owner,
+    const std::string& public_session_id,
+    std::string* error
+) {
+    BasicLockGuard lock(mutex_);
+    if (!resource_owner || resource_owner->expired.load()) {
+        *error = "broker resource owner has expired";
+        return false;
+    }
+    const auto& broker_id = resource_owner->token;
+    const auto owner = transcript_owners_.find(public_session_id);
+    if (owner != transcript_owners_.end()
+        && (owner->second.principal != resource_owner->principal
+            || (!owner->second.token.empty() && owner->second.token != broker_id))) {
+        *error = "transcript belongs to another broker";
+        return false;
+    }
+    return true;
+}
+
 bool MuxOwnership::claim_transcript(
     const std::shared_ptr<MuxBrokerOwner>& resource_owner,
     const std::string& public_session_id,
@@ -142,11 +163,12 @@ void MuxOwnership::subtract_transcript_bytes(
 
 void MuxOwnership::subtract_transcript_bytes_for_session(
     const std::string& public_session_id,
-    std::uint64_t delta
+    std::uint64_t delta,
+    const std::string& expected_token
 ) {
     BasicLockGuard lock(mutex_);
     const auto owner = transcript_owners_.find(public_session_id);
-    if (owner == transcript_owners_.end()) {
+    if (owner == transcript_owners_.end() || owner->second.token != expected_token) {
         return;
     }
     const std::map<std::string, std::uint64_t>::iterator current =
@@ -177,10 +199,13 @@ std::uint64_t MuxOwnership::max_transcript_bytes_per_broker() const {
     return max_transcript_bytes_per_broker_;
 }
 
-void MuxOwnership::release_transcript(const std::string& public_session_id) {
+void MuxOwnership::release_transcript(
+    const std::string& public_session_id,
+    const std::string& expected_token
+) {
     BasicLockGuard lock(mutex_);
     const auto owner = transcript_owners_.find(public_session_id);
-    if (owner == transcript_owners_.end()) {
+    if (owner == transcript_owners_.end() || owner->second.token != expected_token) {
         return;
     }
     const std::string broker_id = owner->second.token;
@@ -215,4 +240,20 @@ void MuxOwnership::expire_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
         }
     }
     transcript_bytes_.erase(owner_token);
+}
+
+std::string MuxOwnership::transcript_token(const std::string& id) const {
+    BasicLockGuard lock(mutex_);
+    const auto found = transcript_owners_.find(id);
+    return found == transcript_owners_.end() ? std::string() : found->second.token;
+}
+
+void MuxOwnership::subtract_transcript_bytes_for_session(
+    const std::string& id,
+    std::uint64_t delta
+) {
+    subtract_transcript_bytes_for_session(id, delta, transcript_token(id));
+}
+void MuxOwnership::release_transcript(const std::string& id) {
+    release_transcript(id, transcript_token(id));
 }

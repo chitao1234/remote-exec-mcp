@@ -130,6 +130,18 @@ void MuxService::adopt_reverse(
     }
 }
 
+void MuxService::close_shard(std::size_t shard) {
+    std::vector<std::shared_ptr<MuxConnection>> connections;
+    {
+        BasicLockGuard lock(mutex_);
+        for (const auto& entry : active_)
+            if (entry.second->shard_index() == shard)
+                connections.push_back(entry.second);
+    }
+    for (const auto& connection : connections)
+        connection->close();
+}
+
 void MuxService::close_all() {
     std::vector<std::shared_ptr<MuxConnection>> connections;
     {

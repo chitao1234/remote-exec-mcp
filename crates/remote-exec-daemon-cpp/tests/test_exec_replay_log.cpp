@@ -314,9 +314,12 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
     TEST_ASSERT(!store.seal("blocked", test_exec::seal(0U), &error));
+    // Opening also persists the refreshed metadata, so the same real I/O
+    // failure must stay visible until its cause is removed.
+    TEST_ASSERT(!store.open_session("blocked", &opened, &error));
+    test_fs::remove_all(temporary);
     TEST_ASSERT(store.open_session("blocked", &opened, &error));
     TEST_ASSERT(!opened.seal);
-    test_fs::remove_all(temporary);
     TEST_ASSERT(store.seal("blocked", test_exec::seal(0U), &error));
 #ifndef _WIN32
     if (test_fs::exists(test_fs::path("/dev/full"))) {
@@ -324,9 +327,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
         const auto temporary = root / "session-close-failure.json.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
         TEST_ASSERT(!store.seal("close-failure", test_exec::seal(0U), &error));
+        test_fs::remove_all(temporary);
         TEST_ASSERT(store.open_session("close-failure", &opened, &error));
         TEST_ASSERT(!opened.seal);
-        test_fs::remove_all(temporary);
         TEST_ASSERT(store.seal("close-failure", test_exec::seal(0U), &error));
     }
 #endif

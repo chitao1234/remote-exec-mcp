@@ -150,6 +150,8 @@ MUX_SRCS = \
 	$(SOURCE_PREFIX)src/mux/mux_connection.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_forward.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_session.cpp \
+	$(SOURCE_PREFIX)src/mux/mux_transcript.cpp \
+	$(SOURCE_PREFIX)src/mux/mux_transfer.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_service.cpp
 
 BASE64_SRCS = $(SOURCE_PREFIX)src/codec/base64_codec.cpp

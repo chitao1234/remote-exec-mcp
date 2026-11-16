@@ -229,6 +229,10 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - Keep Rust and C++ daemon behavior aligned for MCP behavior and the
   broker-daemon protocol. Report capability differences through target metadata
   or documented errors.
+- Keep C++ mux protocol state and descriptor teardown on the owning event loop.
+  Blocking jobs must not retain or lock `MuxSession`; post value results back to
+  its loop before locking the weak session. Transfer backends own their actual
+  file cleanup through worker completion, including cancellation and a full pool.
 - Keep disconnected broker resource retention separate from connection liveness.
   The daemon retains the same broker owner's resources for one hour by default,
   then evicts what remains through the actual resource owners. Reconnection

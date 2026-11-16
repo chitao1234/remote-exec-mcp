@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -18,15 +19,22 @@ class Matcher;
 
 namespace transfer_stream {
 
+#ifdef REMOTE_EXEC_CPP_TESTING
+// Observes real backend destruction, after file close, for thread ownership tests.
+void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observer);
+#endif
+
 struct ExportDirectoryFrame;
 struct DestinationNames;
 
 // Shared with queued/running workers, independently of the stream's map entry.
 struct StopSignal {
-    StopSignal() : requested(false) {}
+    explicit StopSignal(const std::function<bool()>& invalidated = {})
+        : requested(false), invalid(invalidated) {}
     void cancel() { requested.store(true); }
-    bool stopped() const { return requested.load(); }
+    bool stopped() const { return requested.load() || (invalid && invalid()); }
     std::atomic<bool> requested;
+    const std::function<bool()> invalid;
 };
 
 struct ExportRoot {

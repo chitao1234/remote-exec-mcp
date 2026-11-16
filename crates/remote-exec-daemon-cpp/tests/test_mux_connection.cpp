@@ -4293,6 +4293,12 @@ void test_transcript_quota_details_over_mux() {
     test_fs::remove_all(root);
 }
 
+#ifndef _WIN32
+#include "test_mux_session_lifecycle.h"
+#include "test_mux_transcript_lifecycle.h"
+#include "test_transfer_lifecycle.h"
+#endif
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     if ((argc == 4 || argc == 6) && std::string(argv[1]) == "--client") {
@@ -4315,6 +4321,10 @@ int main(int argc, char** argv) {
     test_tls_bidirectional_backpressure();
 #endif
     test_known_fatal_stops_business_dispatch_in_the_same_batch();
+    test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued();
+    test_pool_preserves_admitted_cleanup_when_full_and_stopping();
+    test_mux_transcript_lifecycle();
+    run_transfer_lifecycle_tests();
     test_consumed_source_chunks_release_real_storage();
     test_driver_retry_budget_and_fair_pump();
     test_candidate_commit_fences_queued_rpc_without_renewing_owner();

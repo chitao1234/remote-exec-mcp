@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -125,6 +126,49 @@ void test_json_depth_limit() {
 }
 
 #ifndef _WIN32
+void test_shutdown_waits_for_each_shards_owner_cleanup() {
+    DaemonConfig config;
+    config.target = "shutdown-shards";
+    config.default_workdir = ".";
+    config.io_threads = 2U;
+    ReactorServer server(config);
+    const auto entered = std::make_shared<std::promise<std::thread::id>>();
+    auto blocked = entered->get_future();
+    std::promise<void> release;
+    const auto resume = release.get_future().share();
+    const auto main_closed = std::make_shared<std::promise<void>>();
+    auto main_done = main_closed->get_future();
+    const auto child_closed = std::make_shared<std::promise<std::thread::id>>();
+    auto child_done = child_closed->get_future();
+    const auto main_once = std::make_shared<std::atomic<bool>>(false);
+    const auto child_once = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool> returned(false);
+    server.shard_closed_for_testing([=](std::size_t shard) {
+        if (shard == 0U && !main_once->exchange(true))
+            main_closed->set_value();
+        else if (shard == 1U && !child_once->exchange(true))
+            child_closed->set_value(std::this_thread::get_id());
+    });
+    server.loop_for_testing(1U)->post([entered, resume]() {
+        entered->set_value(std::this_thread::get_id());
+        resume.wait();
+    });
+    std::thread running([&]() {
+        server.run();
+        returned.store(true);
+    });
+    TEST_ASSERT(blocked.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto child_owner = blocked.get();
+    server.request_stop();
+    TEST_ASSERT(main_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(!returned.load());
+    release.set_value();
+    TEST_ASSERT(child_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(child_done.get() == child_owner);
+    running.join();
+    TEST_ASSERT(returned.load());
+}
+
 void test_event_loop() {
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -197,6 +241,7 @@ int main() {
     test_json_depth_limit();
 #ifndef _WIN32
     test_event_loop();
+    test_shutdown_waits_for_each_shards_owner_cleanup();
 #endif
     return 0;
 }
