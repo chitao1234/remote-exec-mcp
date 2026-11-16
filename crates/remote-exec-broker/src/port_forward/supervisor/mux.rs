@@ -737,7 +737,6 @@ mod cleanup_tests {
         let target = crate::TargetHandle::verified(
             crate::target::TargetBackend::local(client.clone()),
             None,
-            None,
             &info,
         );
         let listen = SideHandle::target(

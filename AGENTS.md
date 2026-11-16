@@ -254,6 +254,9 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - Reconcile a restored exec archive with its broker record before publishing a
   view. Distinguish removed endpoints from endpoints whose identities are still
   unverified; an empty identity cache does not prove that a source disappeared.
+- Own and join broker exec runtimes and transcript managers together. Closing
+  the broker stops those observers while retaining resumable daemon sources;
+  closing a work group must also stop admission of derived work under its lock.
 - Keep exec output completion separate from source release. Output streams end
   after their terminal event; an accepted release remains owned until actual
   resource cleanup and source registry removal. Transport FIN, caller fetch,

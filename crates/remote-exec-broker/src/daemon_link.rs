@@ -616,6 +616,8 @@ impl DaemonLink {
         if !self.supports_transcript_sink() {
             return Ok(None);
         }
+        // A transcript manager keeps this stream while idle. It is reconstructible
+        // from its saved cursor, so its lifetime must not defer idle rotation.
         let mut stream = self
             .handle
             .open_stream()

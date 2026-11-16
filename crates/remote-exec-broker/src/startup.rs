@@ -171,7 +171,6 @@ async fn insert_local_target(
         local::TARGET_NAME.to_string(),
         TargetHandle::verified(
             TargetBackend::local(client),
-            Some(local::TARGET_NAME.to_string()),
             Some(info.daemon_id.clone()),
             &info,
         ),
@@ -245,8 +244,7 @@ async fn build_remote_target_handle(
     .await?;
     Ok(TargetHandle::unavailable(
         TargetBackend::remote(client),
-        None,
-        None,
+        target_config.expected_daemon_id.clone(),
     ))
 }
 

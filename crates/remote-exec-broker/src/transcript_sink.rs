@@ -58,17 +58,23 @@ enum SinkRequest {
 }
 
 impl RemoteTranscriptSink {
-    pub(crate) fn spawn(backend: TargetBackend, public_session_id: String) -> Self {
+    /// The exec owner runs and joins the returned manager future.
+    pub(crate) fn start(
+        backend: TargetBackend,
+        public_session_id: String,
+    ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (requests, receiver) = mpsc::channel(SINK_QUEUE);
         let request_timeout = backend.remote_client().map_or_else(
             || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
             crate::daemon_client::DaemonClient::request_timeout,
         );
-        tokio::spawn(run(receiver, backend, public_session_id));
-        Self {
-            requests,
-            request_timeout,
-        }
+        (
+            Self {
+                requests,
+                request_timeout,
+            },
+            run(receiver, backend, public_session_id),
+        )
     }
 
     // One deadline covers queue admission, stream setup, retries and the full

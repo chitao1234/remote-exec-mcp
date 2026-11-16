@@ -49,7 +49,6 @@ impl TargetHandle {
     }
     pub(crate) fn verified(
         backend: TargetBackend,
-        _expected_name: Option<String>,
         expected_daemon_id: Option<String>,
         info: &TargetInfoResponse,
     ) -> Self {
@@ -59,11 +58,7 @@ impl TargetHandle {
             expected_daemon_id,
         }
     }
-    pub(crate) fn unavailable(
-        backend: TargetBackend,
-        _expected_name: Option<String>,
-        expected_daemon_id: Option<String>,
-    ) -> Self {
+    pub(crate) fn unavailable(backend: TargetBackend, expected_daemon_id: Option<String>) -> Self {
         Self {
             backend,
             local_info: None,

@@ -690,22 +690,44 @@ pub(crate) struct ExecTranscripts {
 
 struct Inner {
     store: Arc<TranscriptStore>,
-    views: Mutex<HashMap<String, ExecRuntimeEntry>>,
+    views: Mutex<HashMap<String, watch::Receiver<RuntimePublication>>>,
+    work: StdMutex<tokio::task::JoinSet<()>>,
+    shutdown: CancellationToken,
 }
 
-struct ExecRuntimeEntry {
-    ready: watch::Receiver<Option<Result<Arc<ExecView>, DomainError>>>,
-    task: tokio::task::JoinHandle<()>,
+type RuntimePublication = Option<Result<Arc<ExecView>, DomainError>>;
+
+impl Inner {
+    fn spawn_work(&self, work: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
+        let mut tasks = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "exec observer task failed");
+            }
+        }
+        let shutdown = self.shutdown.clone();
+        tasks.spawn(async move {
+            tokio::select! { biased; _ = shutdown.cancelled() => {}, _ = work => {} }
+        });
+        true
+    }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.shutdown.cancel();
         for (_, entry) in self.views.get_mut().drain() {
-            if let Some(Ok(view)) = entry.ready.borrow().as_ref() {
+            if let Some(Ok(view)) = entry.borrow().as_ref() {
                 view.cancel();
             }
-            entry.task.abort();
         }
+        self.work
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_all();
     }
 }
 
@@ -777,12 +799,43 @@ impl ExecTranscripts {
             inner: Arc::new(Inner {
                 store,
                 views: Mutex::new(HashMap::new()),
+                work: StdMutex::new(tokio::task::JoinSet::new()),
+                shutdown: CancellationToken::new(),
             }),
         })
     }
 
     pub(crate) fn local_store(&self) -> Arc<TranscriptStore> {
         self.inner.store.clone()
+    }
+
+    pub(crate) fn remote_sink(
+        &self,
+        backend: TargetBackend,
+        session_id: String,
+    ) -> Result<RemoteTranscriptSink, DomainError> {
+        let (sink, manager) = RemoteTranscriptSink::start(backend, session_id);
+        if !self.inner.spawn_work(manager) {
+            return Err(DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "exec observers are shutting down",
+            ));
+        }
+        Ok(sink)
+    }
+
+    /// End broker observers without abandoning retained daemon sessions. Their
+    /// source owners continue to support reconnect and broker restart.
+    pub(crate) async fn shutdown(&self) {
+        self.inner.shutdown.cancel();
+        self.inner.views.lock().await.clear();
+        let mut work =
+            std::mem::take(&mut *self.inner.work.lock().unwrap_or_else(|p| p.into_inner()));
+        while let Some(result) = work.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(%error, "joining exec observer during shutdown");
+            }
+        }
     }
 
     pub(crate) async fn open_view(
@@ -889,7 +942,7 @@ impl ExecTranscripts {
             }),
             capture_lock: Mutex::new(()),
             fetch_gate: Arc::new(Mutex::new(())),
-            cancel: CancellationToken::new(),
+            cancel: self.inner.shutdown.child_token(),
         });
         Ok(view)
     }
@@ -901,7 +954,7 @@ impl ExecTranscripts {
             .lock()
             .await
             .get(public_session_id)
-            .map(|entry| entry.ready.clone())
+            .cloned()
         else {
             return true;
         };
@@ -923,14 +976,20 @@ impl ExecTranscripts {
             + 'static,
     {
         let mut entries = self.inner.views.lock().await;
+        if self.inner.shutdown.is_cancelled() {
+            return Err(DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "exec observers are shutting down",
+            ));
+        }
         let ready = if let Some(entry) = entries.get(public_session_id) {
-            entry.ready.clone()
+            entry.clone()
         } else {
             let (publish, ready) = watch::channel(None);
             let identity = ready.clone();
             let inner = Arc::downgrade(&self.inner);
             let session_id = public_session_id.to_string();
-            let task = tokio::spawn(async move {
+            if !self.inner.spawn_work(async move {
                 let initialized = std::panic::AssertUnwindSafe(initialize)
                     .catch_unwind()
                     .await;
@@ -983,19 +1042,18 @@ impl ExecTranscripts {
                     let mut entries = inner.views.lock().await;
                     if entries
                         .get(&session_id)
-                        .is_some_and(|entry| entry.ready.same_channel(&identity))
+                        .is_some_and(|entry| entry.same_channel(&identity))
                     {
                         entries.remove(&session_id);
                     }
                 }
-            });
-            entries.insert(
-                public_session_id.to_string(),
-                ExecRuntimeEntry {
-                    ready: ready.clone(),
-                    task,
-                },
-            );
+            }) {
+                return Err(DomainError::new(
+                    RpcErrorCode::DaemonUnavailable,
+                    "exec observers are shutting down",
+                ));
+            }
+            entries.insert(public_session_id.to_string(), ready.clone());
             ready
         };
         drop(entries);
@@ -1004,7 +1062,7 @@ impl ExecTranscripts {
 }
 
 async fn wait_for_runtime(
-    mut ready: watch::Receiver<Option<Result<Arc<ExecView>, DomainError>>>,
+    mut ready: watch::Receiver<RuntimePublication>,
 ) -> Result<Arc<ExecView>, DomainError> {
     loop {
         if let Some(view) = ready.borrow().clone() {

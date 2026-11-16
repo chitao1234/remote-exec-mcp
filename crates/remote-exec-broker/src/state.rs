@@ -55,14 +55,16 @@ pub struct BrokerState {
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
     pub(crate) sessions: SessionStore,
     exec_admission: Arc<tokio::sync::Mutex<()>>,
-    owned_work: Arc<StdMutex<tokio::task::JoinSet<()>>>,
-    owner_work: std::sync::Weak<StdMutex<tokio::task::JoinSet<()>>>,
+    owned_work: Arc<OwnedWork>,
+    owner_work: std::sync::Weak<OwnedWork>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     non_resumable_operations: Arc<AtomicUsize>,
     targets: BTreeMap<String, TargetHandle>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
+
+type OwnedWork = StdMutex<Option<tokio::task::JoinSet<()>>>;
 
 pub(crate) struct OperationGuard {
     counter: Arc<AtomicUsize>,
@@ -114,7 +116,7 @@ impl ExecMappingReservation {
 
 impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
-        let owned_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
+        let owned_work = Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new())));
         let state = Self {
             enable_transfer_compression: init.enable_transfer_compression,
             exec_transcripts: init.exec_transcripts,
@@ -143,27 +145,25 @@ impl BrokerState {
             return;
         }
         let state = self.owned_worker_state();
-        self.owned_work
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .spawn(async move {
-                futures_util::future::join_all(
-                    state
-                        .sessions
-                        .evicting_records()
-                        .await
-                        .into_iter()
-                        .map(|record| state.retire_exec_mapping(record)),
-                )
-                .await;
-            });
+        self.spawn_owned_work(async move {
+            futures_util::future::join_all(
+                state
+                    .sessions
+                    .evicting_records()
+                    .await
+                    .into_iter()
+                    .map(|record| state.retire_exec_mapping(record)),
+            )
+            .await;
+        })
+        .expect("initial broker owner accepts recovery work");
     }
 
     /// A task is owned by the caller's work group; its working state must not
     /// own that same group, otherwise a pending recovery keeps itself alive.
     pub(crate) fn owned_worker_state(&self) -> Self {
         let mut state = self.clone();
-        state.owned_work = Arc::new(StdMutex::new(tokio::task::JoinSet::new()));
+        state.owned_work = Arc::new(StdMutex::new(None));
         state
     }
 
@@ -172,6 +172,20 @@ impl BrokerState {
     }
 
     pub(crate) async fn shutdown_connections(&self) {
+        // Stop request continuations before closing their observer group. This
+        // detaches broker streams; it does not stop resumable daemon commands.
+        let work = self
+            .owned_work
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(mut work) = work {
+            work.abort_all();
+            while work.join_next().await.is_some() {}
+        }
+        if let Some(transcripts) = &self.exec_transcripts {
+            transcripts.shutdown().await;
+        }
         let backends: Vec<_> = self
             .targets
             .values()
@@ -203,10 +217,6 @@ impl BrokerState {
                     evicted_session_ids: evicted,
                 });
             }
-            let owners = self
-                .owner_work
-                .upgrade()
-                .context("exec operation owner is shutting down")?;
             let Some(victim) = self.sessions.claim_eviction(cancel).await? else {
                 drop(admission);
                 tokio::select! {
@@ -222,13 +232,10 @@ impl BrokerState {
             // The claim and its owner are committed together. The task keeps
             // retrying unavailable endpoints; abandoning the request only stops
             // its wait and cannot strand an evicting record without an owner.
-            owners
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .spawn(async move {
-                    state.retire_exec_mapping(victim).await;
-                    let _ = done.send(());
-                });
+            self.spawn_owned_work(async move {
+                state.retire_exec_mapping(victim).await;
+                let _ = done.send(());
+            })?;
             drop(admission);
             tokio::select! {
                 biased;
@@ -244,7 +251,11 @@ impl BrokerState {
     async fn retire_exec_mapping(&self, victim: SessionRecord) {
         let mut backoff = Duration::from_millis(100);
         loop {
-            let mut session_changes = self.sessions.subscribe();
+            // Captured output from unrelated sessions is not a recovery event.
+            let capacity = self.sessions.capacity_changes();
+            let capacity_changed = capacity.notified();
+            tokio::pin!(capacity_changed);
+            capacity_changed.as_mut().enable();
             let mut connections = self
                 .targets
                 .values()
@@ -287,7 +298,7 @@ impl BrokerState {
                 }
             };
             tokio::select! {
-                _ = session_changes.changed() => {},
+                _ = &mut capacity_changed => {},
                 _ = connection_changed => {},
                 _ = tokio::time::sleep(backoff) => {},
             }
@@ -427,21 +438,17 @@ impl BrokerState {
                 let backend = target.backend();
                 let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
                 let id = record.daemon_session_id.clone();
-                self.owned_work
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .spawn(async move {
-                        if let Ok(link) =
-                            crate::exec_transcripts::bound_exec_link(&backend, &identity)
-                        {
-                            let _ = link
-                                .exec_activity(
-                                    &id,
-                                    crate::exec_transcripts::exec_request_timeout(&backend),
-                                )
-                                .await;
-                        }
-                    });
+                self.spawn_owned_work(async move {
+                    if let Ok(link) = crate::exec_transcripts::bound_exec_link(&backend, &identity)
+                    {
+                        let _ = link
+                            .exec_activity(
+                                &id,
+                                crate::exec_transcripts::exec_request_timeout(&backend),
+                            )
+                            .await;
+                    }
+                })?;
             }
         }
         Ok(())
@@ -497,10 +504,7 @@ impl BrokerState {
                     .context("transcript endpoint daemon is not configured")?;
                 let local = self.verified_target(&name).await?;
                 Ok(crate::exec_transcripts::ViewTranscript::Remote(
-                    crate::transcript_sink::RemoteTranscriptSink::spawn(
-                        local.backend(),
-                        record.session_id.clone(),
-                    ),
+                    transcripts.remote_sink(local.backend(), record.session_id.clone())?,
                 ))
             }
             TranscriptEndpoint::EmbeddedLocal => Ok(
@@ -594,23 +598,36 @@ impl BrokerState {
         }
     }
 
+    fn spawn_owned_work(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let owner = self
+            .owner_work
+            .upgrade()
+            .context("exec operation owner has ended")?;
+        let mut group = owner.lock().unwrap_or_else(|p| p.into_inner());
+        let tasks = group
+            .as_mut()
+            .context("exec operation owner is shutting down")?;
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "operation owner stopped unexpectedly");
+            }
+        }
+        tasks.spawn(work);
+        Ok(())
+    }
+
     pub(crate) async fn run_owned_work<T, F>(&self, work: F) -> anyhow::Result<T>
     where
         T: Send + 'static,
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     {
         let (send, result) = tokio::sync::oneshot::channel();
-        {
-            let mut tasks = self.owned_work.lock().unwrap_or_else(|p| p.into_inner());
-            while let Some(result) = tasks.try_join_next() {
-                if let Err(error) = result {
-                    tracing::error!(%error, "operation owner stopped unexpectedly");
-                }
-            }
-            tasks.spawn(async move {
-                let _ = send.send(work.await);
-            });
-        }
+        self.spawn_owned_work(async move {
+            let _ = send.send(work.await);
+        })?;
         result
             .await
             .context("operation owner stopped before returning its result")?
@@ -851,12 +868,12 @@ impl BrokerState {
                 }
                 Some(self.targets[&name].backend())
             }
-            ExecEndpoint::AwaitingIdentity if record.completion.is_none() => {
+            ExecEndpoint::AwaitingIdentity => {
                 return Err(unavailable(
                     "execution endpoint identity is not verified yet; recovery remains pending",
                 ));
             }
-            ExecEndpoint::AwaitingIdentity | ExecEndpoint::Removed => None,
+            ExecEndpoint::Removed => None,
         };
         let transcript = self.view_transcript_for(&record).await.map_err(|error| {
             unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
@@ -1179,6 +1196,122 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn shutdown_joins_sink_manager_and_pending_initialization_with_handles_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")},
+        })).unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        // Cancellation can drop a producer which tries to hand work back to
+        // the root. Shutdown must already have closed that same admission lock.
+        struct SpawnOnDrop {
+            state: super::BrokerState,
+            rejected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                self.rejected.store(
+                    self.state.spawn_owned_work(std::future::pending()).is_err(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+        let rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_submit = SpawnOnDrop {
+            state: state.owned_worker_state(),
+            rejected: rejected.clone(),
+        };
+        let producer_entered = tokio_util::sync::CancellationToken::new();
+        let producer = producer_entered.clone();
+        state
+            .spawn_owned_work(async move {
+                let _late_submit = late_submit;
+                producer.cancel();
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        producer_entered.cancelled().await;
+        let transcripts = state.exec_transcripts.as_ref().unwrap().clone();
+        let sink = transcripts
+            .remote_sink(state.targets["local"].backend(), "idle-archive".into())
+            .unwrap();
+        assert!(
+            sink.open()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("does not support transcript sinks")
+        );
+        let entered = tokio_util::sync::CancellationToken::new();
+        let initialization = entered.clone();
+        let pending_owner = transcripts.clone();
+        let waiter = tokio::spawn(async move {
+            pending_owner
+                .get_or_start("pending-initialization", async move {
+                    initialization.cancel();
+                    std::future::pending().await
+                })
+                .await
+        });
+        entered.cancelled().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.shutdown_connections(),
+        )
+        .await
+        .expect("shutdown must join even when callers retain sink and runtime handles");
+        assert!(
+            rejected.load(std::sync::atomic::Ordering::SeqCst),
+            "a retiring producer must not create an unjoined shutdown task"
+        );
+        assert!(state.run_owned_work(async { Ok(()) }).await.is_err());
+        assert!(waiter.await.unwrap().is_err());
+        assert!(
+            sink.open()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("sink is closed"),
+            "retained sink handle cannot keep its manager alive"
+        );
+        let resumed = transcripts
+            .get_or_start("new-work", async {
+                panic!("shutdown cannot accept another initializer")
+            })
+            .await;
+        assert!(resumed.is_err());
+    }
+
+    #[tokio::test]
+    async fn unverified_optional_identity_is_pending_and_never_proof_of_endpoint_removal() {
+        for expected in [None, Some("another-daemon")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config: serde_json::Value = serde_json::json!({
+                "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+                "exec_output":{"dir":dir.path().join("transcripts")},
+                "targets":{"unverified":{"base_url":"http://127.0.0.1:1", "allow_insecure_http":true}},
+            });
+            if let Some(expected) = expected {
+                config["targets"]["unverified"]["expected_daemon_id"] = expected.into();
+            }
+            let config: BrokerConfig = serde_json::from_value(config).unwrap();
+            let state = crate::build_state(config.into_validated().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    state.exec_endpoint("missing-daemon").await,
+                    super::ExecEndpoint::AwaitingIdentity
+                ) == expected.is_none()
+            );
+            state.shutdown_connections().await;
+        }
+    }
+
+    #[tokio::test]
     async fn removed_source_retirement_reclaims_its_mapping_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let config: BrokerConfig = serde_json::from_value(serde_json::json!({
@@ -1402,7 +1535,8 @@ mod recovery_tests {
         cancel.cancel();
         assert!(waiter.await.unwrap().is_err());
         {
-            let mut tasks = state.owned_work.lock().unwrap();
+            let mut group = state.owned_work.lock().unwrap();
+            let tasks = group.as_mut().unwrap();
             assert_eq!(
                 tasks.len(),
                 1,
@@ -1417,7 +1551,14 @@ mod recovery_tests {
         // has retired; its existing owner must now complete successfully.
         state.sessions.remove(&record.session_id).await.unwrap();
         let result = loop {
-            if let Some(result) = state.owned_work.lock().unwrap().try_join_next() {
+            if let Some(result) = state
+                .owned_work
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .try_join_next()
+            {
                 break result;
             }
             assert!(
