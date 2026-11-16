@@ -55,7 +55,6 @@ private:
     void start_reverse_connect();
     void reverse_attempt_finished(bool success);
     bool assign_shard(std::size_t* shard);
-    std::size_t shard_capacity(std::size_t shard) const;
     void resume_listener();
 
     DaemonConfig config_;

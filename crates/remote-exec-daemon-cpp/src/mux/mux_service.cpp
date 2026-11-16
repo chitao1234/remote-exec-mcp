@@ -23,11 +23,12 @@ MuxService::MuxService(
     std::shared_ptr<TranscriptStore> transcript_store,
     const MuxRpc* mux_rpc
 )
-    : session_options_(), ownership_(new MuxOwnership(
-                              config.max_sessions_per_broker,
-                              config.max_forward_streams_per_broker,
-                              static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
-                          )),
+    : max_connections_(config.max_connections), session_options_(),
+      ownership_(new MuxOwnership(
+          config.max_sessions_per_broker,
+          config.max_forward_streams_per_broker,
+          static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
+      )),
       forward_registry_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
       active_(), listener_connections_(), reverse_closed_(), current_() {
     forward_registry_.reset(
@@ -80,6 +81,8 @@ bool MuxService::adopt_internal(
             active_.find(id);
         if (it != active_.end()) {
             previous = it->second;
+        } else if (active_.size() >= max_connections_) {
+            return false;
         }
         active_[id] = connection;
         if (listener_connection) {
@@ -111,7 +114,7 @@ void MuxService::adopt_reverse(
     }
     if (!adopt_internal(id, 0U, stream, std::string(), false)) {
         stream->close();
-        on_closed(id);
+        this->on_closed(id);
     }
 }
 

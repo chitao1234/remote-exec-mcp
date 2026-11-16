@@ -30,6 +30,8 @@ public:
 
     // Socket count this backend can watch, excluding the loop's own wakeup.
     static std::size_t max_watched_sockets();
+    // Cross-thread snapshot; descriptor state remains owned by the loop.
+    std::size_t watched_socket_count() const;
 
     bool add(SOCKET fd, int interest, const std::function<void(int)>& on_events);
     bool set_interest(SOCKET fd, int interest);

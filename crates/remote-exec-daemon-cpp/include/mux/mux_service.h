@@ -67,6 +67,7 @@ private:
         bool listener_connection
     );
 
+    const std::size_t max_connections_;
     MuxSession::Options session_options_;
     std::shared_ptr<MuxOwnership> ownership_;
     std::shared_ptr<MuxForwardRegistry> forward_registry_;

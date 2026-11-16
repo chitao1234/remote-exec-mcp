@@ -3,6 +3,7 @@
 #include "core/event_loop.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <deque>
 #include <map>
@@ -45,6 +46,7 @@ struct EventLoop::Impl {
           capacity(MAX_WATCHED_SOCKETS) {}
 
     std::map<SOCKET, Entry> fds;
+    std::atomic<std::size_t> watched{0U};
     std::deque<std::function<void()>> posted;
     std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>> timers;
     std::set<TimerId> cancelled_timers;
@@ -60,6 +62,7 @@ struct EventLoop::Impl {
         // objects may call remove() or cancel_timer() from their destructors.
         std::map<SOCKET, Entry> detached_fds;
         detached_fds.swap(fds);
+        watched.store(0U);
         std::deque<std::function<void()>> detached_posted;
         detached_posted.swap(posted);
         std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>> detached_timers;
@@ -109,6 +112,10 @@ std::size_t EventLoop::max_watched_sockets() {
     return MAX_WATCHED_SOCKETS;
 }
 
+std::size_t EventLoop::watched_socket_count() const {
+    return impl_->watched.load();
+}
+
 bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_events) {
     if (!valid() || fd < 0) {
         return false;
@@ -116,6 +123,8 @@ bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_
     if (impl_->fds.find(fd) == impl_->fds.end() && impl_->fds.size() >= impl_->capacity) {
         return false;
     }
+    if (impl_->fds.find(fd) == impl_->fds.end())
+        impl_->watched.fetch_add(1U);
     Impl::Entry& entry = impl_->fds[fd];
     entry.interest = interest;
     entry.on_events = on_events;
@@ -132,7 +141,8 @@ bool EventLoop::set_interest(SOCKET fd, int interest) {
 }
 
 void EventLoop::remove(SOCKET fd) {
-    impl_->fds.erase(fd);
+    if (impl_->fds.erase(fd) != 0U)
+        impl_->watched.fetch_sub(1U);
 }
 
 void EventLoop::post(const std::function<void()>& fn) {

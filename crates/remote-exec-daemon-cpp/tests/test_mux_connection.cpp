@@ -269,6 +269,7 @@ void test_handshake_control_and_target_info() {
     config.target = "cpp-mux-test";
     config.daemon_id = "cpp-mux-daemon";
     config.max_open_sessions = 8UL;
+    config.max_connections = 1U;
     config.allow_exec = false;
     config.allow_apply_patch = false;
     config.yield_time.exec_command = YieldTimeOperationConfig(1234UL, 7000UL, 100UL);
@@ -305,6 +306,17 @@ void test_handshake_control_and_target_info() {
 
     std::shared_ptr<Stream> server_stream = fragmented_stream(fds[0]);
     service.adopt(1U, 0U, server_stream, std::string());
+    int refused_fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, refused_fds) == 0);
+    const auto refused = make_socket_stream(UniqueSocket(refused_fds[0]));
+    TEST_ASSERT(!service.adopt(2U, 0U, refused, std::string()));
+    bool reverse_refused = false;
+    service.adopt_reverse(3U, refused, [&reverse_refused](bool hello) {
+        TEST_ASSERT(!hello);
+        reverse_refused = true;
+    });
+    TEST_ASSERT(reverse_refused);
+    ::close(refused_fds[1]);
 
     std::thread loop_thread([&loop]() { loop.run(); });
     const int client_fd = fds[1];
@@ -2716,36 +2728,29 @@ static void test_ownership_quotas() {
         new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
     );
     registry->set_self(std::weak_ptr<MuxForwardRegistry>(registry));
-    int sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    MuxForwardRegistry::Retained retained;
-    retained.protocol = "tcp";
-    retained.connect_endpoint = "127.0.0.1:9";
-    retained.bound_endpoint = "127.0.0.1:40000";
-    retained.broker_id = "broker-a";
-    retained.socket.reset(sockets[0]);
-    registry->retain("broker-a", "fwd-registry", false, std::move(retained));
-    MuxForwardRegistry::Retained taken;
-    TEST_ASSERT(registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
-    TEST_ASSERT(taken.socket.valid());
-    TEST_ASSERT(!registry->take("broker-a", "fwd-registry", false, "tcp", "127.0.0.1:9", &taken));
-
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = "fwd-registry";
+    registration.role = remote_exec::wire::ForwardRole::Listen;
+    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    registration.listen_endpoint = "127.0.0.1:0";
+    registration.connect_endpoint = "127.0.0.1:9";
+    bool quota = false;
+    const auto role = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(role);
+    TEST_ASSERT(!registry->acquire("broker-a", registration, &error, &quota));
+    registry->detached(role);
+    TEST_ASSERT(registry->acquire("broker-a", registration, &error, &quota) == role);
+    TEST_ASSERT(!registry_ownership->reserve_forward("broker-a", &error));
+    registry->erase(role);
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    int remove_sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, remove_sockets) == 0);
-    MuxForwardRegistry::Retained to_remove;
-    to_remove.protocol = "tcp";
-    to_remove.connect_endpoint = "127.0.0.1:9";
-    to_remove.bound_endpoint = "127.0.0.1:40001";
-    to_remove.broker_id = "broker-a";
-    to_remove.socket.reset(remove_sockets[0]);
-    registry->retain("broker-a", "fwd-remove", true, std::move(to_remove));
-    registry->remove("broker-a", "fwd-remove", true);
+    registry_ownership->release_forward("broker-a");
+    const auto removed = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(removed);
+    registry->detached(removed);
+    registry->remove_detached("broker-a", registration.forward_id);
     TEST_ASSERT(registry_ownership->reserve_forward("broker-a", &error));
-    ::close(remove_sockets[1]);
-
+    registry_ownership->release_forward("broker-a");
     registry->shutdown();
-    ::close(sockets[1]);
 }
 
 void test_forward_registry_sweep_expiry() {
@@ -2757,17 +2762,16 @@ void test_forward_registry_sweep_expiry() {
     std::thread loop_thread([&loop]() { loop.run(); });
 
     std::string error;
-    TEST_ASSERT(ownership->reserve_forward("broker-a", &error));
-    int sockets[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    MuxForwardRegistry::Retained retained;
-    retained.protocol = "tcp";
-    retained.connect_endpoint = "127.0.0.1:9";
-    retained.bound_endpoint = "127.0.0.1:40002";
-    retained.broker_id = "broker-a";
-    retained.socket.reset(sockets[0]);
-    registry->retain("broker-a", "fwd-sweep", false, std::move(retained));
-
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = "fwd-sweep";
+    registration.role = remote_exec::wire::ForwardRole::Listen;
+    registration.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    registration.listen_endpoint = "127.0.0.1:0";
+    registration.connect_endpoint = "127.0.0.1:9";
+    bool quota = false;
+    const auto role = registry->acquire("broker-a", registration, &error, &quota);
+    TEST_ASSERT(role);
+    registry->detached(role);
     bool expired = false;
     const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
     while (platform::monotonic_ms() < deadline) {
@@ -2782,7 +2786,6 @@ void test_forward_registry_sweep_expiry() {
     registry->shutdown();
     loop.post([&loop]() { loop.stop(); });
     loop_thread.join();
-    ::close(sockets[1]);
 }
 
 void test_exec_global_cap_reports_daemon_details() {

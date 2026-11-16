@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -15,8 +16,58 @@
 #include "core/event_loop.h"
 #include "core/json_value.h"
 #include "platform/platform.h"
+#include "platform/socket.h"
+#include "port_forward/port_forward_socket_ops.h"
+#include "runtime/reactor_server.h"
 
 namespace {
+
+void test_socket_capacity_and_thread_configuration() {
+    NetworkSession network;
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    std::vector<UniqueSocket> sockets;
+    std::atomic<bool> readable(false);
+    // One loop must own sockets beyond a single Windows fd_set. Its local
+    // watcher budget is independent of the number of broker transports.
+    for (std::size_t i = 0U; i < 80U; ++i) {
+        UniqueSocket socket(bind_port_forward_socket("127.0.0.1:0", "udp"));
+        TEST_ASSERT(loop.add(socket.get(), IO_READ, [&readable](int) { readable.store(true); }));
+        sockets.push_back(std::move(socket));
+    }
+    const auto destination = parse_port_forward_peer(socket_local_endpoint(sockets.back().get()));
+    const char byte = 'x';
+    TEST_ASSERT(
+        send_port_forward_datagram(
+            sockets[0].get(),
+            &byte,
+            1U,
+            destination.sockaddr_ptr(),
+            destination.address_len
+        )
+        == 1
+    );
+    std::thread worker([&loop]() { loop.run(); });
+    TEST_ASSERT(test_assert::wait_until_true(readable, 3000U));
+    loop.stop();
+    worker.join();
+    for (const auto& socket : sockets)
+        loop.remove(socket.get());
+
+    EventLoop bounded(1U);
+    TEST_ASSERT(bounded.add(sockets[0].get(), IO_READ, [](int) {}));
+    TEST_ASSERT(!bounded.add(sockets[1].get(), IO_READ, [](int) {}));
+    bounded.remove(sockets[0].get());
+    TEST_ASSERT(bounded.add(sockets[1].get(), IO_READ, [](int) {}));
+
+    DaemonConfig config;
+    config.target = "capacity-test";
+    config.default_workdir = ".";
+    config.max_connections = 10000U;
+    config.io_threads = 2U;
+    ReactorServer server(config);
+    TEST_ASSERT(server.shard_count() == 2U);
+}
 
 void test_byte_buffer() {
     ByteBuffer buffer(4U);
@@ -141,6 +192,7 @@ void test_event_loop() {
 } // namespace
 
 int main() {
+    test_socket_capacity_and_thread_configuration();
     test_byte_buffer();
     test_json_depth_limit();
 #ifndef _WIN32

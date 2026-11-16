@@ -149,22 +149,6 @@ SOCKET create_listener_socket(const DaemonConfig& config) {
     return listener;
 }
 
-std::size_t required_shards(const DaemonConfig& config) {
-    const std::size_t per_shard = EventLoop::max_watched_sockets();
-    const std::size_t configured = config.io_threads == 0UL ? 1U : config.io_threads;
-    if (per_shard <= 1U) {
-        return configured;
-    }
-    const std::size_t first_capacity = per_shard - 1U;
-    if (config.max_connections <= first_capacity) {
-        return configured;
-    }
-    const std::size_t remaining = config.max_connections - first_capacity;
-    const std::size_t extra = (remaining + per_shard - 1U) / per_shard;
-    const std::size_t required = 1U + extra;
-    return required > configured ? required : configured;
-}
-
 } // namespace
 
 struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
@@ -612,7 +596,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         tls_client_context_ = make_tls_client_context(config_);
     }
 
-    const std::size_t shards = required_shards(config_);
+    const std::size_t shards = config_.io_threads;
     loops_.reserve(shards);
     shard_connections_.reserve(shards);
     for (std::size_t i = 0; i < shards; ++i) {
@@ -688,30 +672,32 @@ std::size_t ReactorServer::shard_count() const {
     return loops_.size();
 }
 
-std::size_t ReactorServer::shard_capacity(std::size_t shard) const {
-    const std::size_t per_shard = EventLoop::max_watched_sockets();
-    if (per_shard <= 1U) {
-        return 0U;
-    }
-    return shard == 0U ? per_shard - 1U : per_shard;
-}
-
 bool ReactorServer::assign_shard(std::size_t* shard) {
     BasicLockGuard lock(connections_mutex_);
     const std::size_t count = loops_.size();
     if (count == 0U) {
         return false;
     }
-    for (std::size_t i = 0; i < count; ++i) {
+    std::size_t active = 0U;
+    for (std::size_t i = 0; i < count; ++i)
+        active += shard_connections_[i];
+    if (active >= config_.max_connections) {
+        listener_paused_ = true;
+        return false;
+    }
+    std::size_t selected = next_shard_;
+    std::size_t load = loops_[selected]->watched_socket_count();
+    for (std::size_t i = 1U; i < count; ++i) {
         const std::size_t candidate = (next_shard_ + i) % count;
-        if (shard_connections_[candidate] < shard_capacity(candidate)) {
-            *shard = candidate;
-            next_shard_ = (candidate + 1U) % count;
-            return true;
+        const std::size_t candidate_load = loops_[candidate]->watched_socket_count();
+        if (candidate_load < load) {
+            selected = candidate;
+            load = candidate_load;
         }
     }
-    listener_paused_ = true;
-    return false;
+    *shard = selected;
+    next_shard_ = (selected + 1U) % count;
+    return true;
 }
 
 void ReactorServer::resume_listener() {
@@ -736,21 +722,9 @@ bool ReactorServer::start(std::string* error) {
             return false;
         }
     }
-    std::size_t capacity = 0U;
-    for (std::size_t i = 0; i < loops_.size(); ++i) {
-        capacity += shard_capacity(i);
-    }
-
     if (config_.connection_mode == ConnectionMode::Reverse) {
         schedule_exec_tick();
         return true;
-    }
-
-    if (config_.max_connections > capacity) {
-        if (error != nullptr) {
-            *error = "max_connections exceeds the event loop shard capacity";
-        }
-        return false;
     }
 
     try {
