@@ -89,6 +89,14 @@ struct OpenForward {
     detached_at: Option<std::time::Instant>,
 }
 
+impl OpenForward {
+    fn is_attached_to(&self, connection_id: &str) -> bool {
+        self.connection_id == connection_id
+            && self.detached_at.is_none()
+            && !self.cancel.is_cancelled()
+    }
+}
+
 /// One role keeps its listener and every current/retiring worker until they
 /// have actually stopped. Awaiting a worker never removes its join ownership.
 struct ForwardResources {
@@ -370,6 +378,9 @@ impl ForwardManager {
                 };
                 drop(entries);
                 if let Some(resources) = resources {
+                    // Adoption takes workers before registry/state. Keep this
+                    // worker ownership through retirement, but release the
+                    // registry/state locks before waiting for those workers.
                     let mut workers = tokio::select! {
                         _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
                         workers = resources.workers.lock() => workers,
@@ -386,9 +397,7 @@ impl ForwardManager {
                                     .get(&key)
                                     .is_some_and(|current| Arc::ptr_eq(current, &entry)) =>
                             {
-                                if open.connection_id == self.connection_id
-                                    && open.detached_at.is_none()
-                                    && !open.cancel.is_cancelled()
+                                if open.is_attached_to(&self.connection_id)
                                     && !workers.listener_stopped()
                                 {
                                     return Ok(resources.bound_endpoint.clone());
@@ -401,6 +410,9 @@ impl ForwardManager {
                     };
                     if retire {
                         workers.retire().await;
+                        // Remove/sweep can enter Closing while retirement waits.
+                        // Revalidate the exact registry entry and Open state
+                        // before installing a new attachment under both locks.
                         let entries = self.registry.entries.lock().await;
                         if self.shutdown.is_cancelled() {
                             return Err(cancelled_registration());
@@ -693,11 +705,7 @@ impl ForwardManager {
         let ForwardState::Open(open) = &*state else {
             return;
         };
-        if open.detached_at.is_some()
-            || open.connection_id != self.connection_id
-            || open.cancel.is_cancelled()
-            || self.shutdown.is_cancelled()
-        {
+        if !open.is_attached_to(&self.connection_id) || self.shutdown.is_cancelled() {
             return;
         }
         workers.reap_children();
