@@ -605,7 +605,7 @@ impl SessionOutput {
     }
 
     async fn finish(&self, exit: SessionExit) -> std::io::Result<()> {
-        let replay = self.inner.replay.lock().await;
+        let mut replay = self.inner.replay.lock().await;
         let record = ReplayExit {
             exit_code: exit.code(),
             signal: match exit {

@@ -208,6 +208,10 @@ mod tests {
         })
         .await
         .unwrap();
+        // total_bytes includes a write accepted by Tokio's file buffer. Read
+        // through that same handle to finish its pending OS write before
+        // truncating; otherwise a late write could undo the injected fault.
+        assert_eq!(output.read(0, 64).await.unwrap(), b"persisted");
         std::fs::OpenOptions::new()
             .write(true)
             .open(output.session_dir().join("output.log"))

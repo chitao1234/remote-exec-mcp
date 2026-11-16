@@ -158,7 +158,10 @@ impl ReplayLog {
         Ok(buffer)
     }
 
-    pub async fn write_exit(&self, exit_json: &[u8]) -> std::io::Result<()> {
+    pub async fn write_exit(&mut self, exit_json: &[u8]) -> std::io::Result<()> {
+        // A successful write_all can still own a pending Tokio blocking write.
+        // Its actual outcome must precede the successful capture terminal fact.
+        self.file_mut()?.flush().await?;
         let path = self.path.with_file_name("exit.json");
         tokio::fs::write(path, exit_json).await
     }
@@ -291,6 +294,24 @@ pub fn cleanup_other_instances_blocking(
 #[cfg(test)]
 mod tests {
     use super::{ReplayGapReason, ReplayLog, cleanup_other_instances};
+
+    #[tokio::test]
+    async fn exit_record_waits_for_the_actual_output_write_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 1024)
+            .await
+            .unwrap();
+        let output_path = log.session_dir().join("output.log");
+        // Tokio accepts this small write into its buffer, but the actual OS
+        // write must fail on this real read-only descriptor.
+        log.file = Some(tokio::fs::File::from_std(
+            std::fs::File::open(&output_path).unwrap(),
+        ));
+        log.append("not written").await.unwrap();
+        assert!(log.write_exit(br#"{"exit_code":0}"#).await.is_err());
+        assert_eq!(std::fs::metadata(&output_path).unwrap().len(), 0);
+        assert!(!log.session_dir().join("exit.json").exists());
+    }
 
     #[tokio::test]
     async fn appends_and_reads_at_absolute_offsets() {
