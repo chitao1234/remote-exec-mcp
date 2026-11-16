@@ -272,16 +272,47 @@ impl SessionStore {
             .await
     }
 
-    /// Remove a finished session and hand its capture back for cleanup.
+    /// Remove a finished session only after its capture and OS waiters ended.
     pub async fn retire_if_finished(&self, session_id: &str) -> Option<SessionOutput> {
+        let output = self.output(session_id).await?;
+        if !output.state().finished() {
+            return None;
+        }
+        output.join_capture().await;
         let mut sessions = self.inner.write().await;
-        let finished = sessions
+        if !sessions
             .get(session_id)
-            .is_some_and(|entry| entry.output.state().finished());
-        if !finished {
+            .is_some_and(|entry| entry.output.same_capture(&output))
+        {
             return None;
         }
         sessions.remove(session_id).map(|entry| entry.output)
+    }
+
+    pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
+        self.inner
+            .read()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// An owner expiry abandons recovery/output rights. Its existing work owner
+    /// waits for actual capture/readers/attachments before releasing the slot.
+    pub async fn evict(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(mut session) = self.lock(session_id).await else {
+            return Ok(true);
+        };
+        session.terminate().await?;
+        let output = session.output_handle();
+        output.cancel_capture();
+        output.join_capture().await;
+        output.wait_detached().await;
+        output.cleanup().await;
+        session.retire().await;
+        Ok(true)
     }
 
     pub async fn remove(&self, session_id: &str) {

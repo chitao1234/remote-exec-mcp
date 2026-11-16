@@ -162,12 +162,38 @@ impl HostRuntimeState {
         self.sessions.retire_if_finished(session_id).await
     }
 
-    /// Discard an unaccepted start. No caller owns its output or process yet.
+    pub async fn exec_session_ids_for_owner(&self, owner: &str) -> Vec<String> {
+        self.sessions.ids_for_owner(owner).await
+    }
+
+    /// Accept source-session eviction independently of the requesting waiter.
+    /// No offline ACK is required: this owner has abandoned replay rights.
+    pub async fn evict_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        let sessions = self.sessions.clone();
+        let id = session_id.to_string();
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.background_tasks
+            .spawn("exec-source-retirement", async move {
+                let result = sessions.evict(&id).await;
+                let _ = done.send(result);
+                Ok(())
+            })
+            .await;
+        result
+            .await
+            .map_err(|_| anyhow::anyhow!("exec retirement owner ended"))?
+    }
+
+    /// Discard an unaccepted start after its physical process/capture has ended.
     pub async fn abandon_exec_session(&self, session_id: &str) {
-        let output = self.sessions.output(session_id).await;
-        self.sessions.remove(session_id).await;
-        if let Some(output) = output {
-            output.cleanup().await;
+        loop {
+            match self.evict_exec_session(session_id).await {
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::error!(%error, session_id, "failed to retire abandoned source session; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
         }
     }
 

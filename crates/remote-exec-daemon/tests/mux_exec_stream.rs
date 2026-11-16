@@ -340,3 +340,105 @@ async fn output_remains_readable_after_the_attach_input_is_half_closed() {
     assert_eq!(pump_to_exit(&mut resumed).await.0, text);
     assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closed_output_waits_for_the_actual_process_exit_status() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-eof-before-exit").await;
+    let release = fixture.workdir.join("release-exit");
+    let command = format!(
+        "exec 1>&- 2>&-; while [ ! -f '{}' ]; do sleep 0.02; done; exit 23",
+        release.display()
+    );
+    let id = start_detached(&mux, &command).await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    // Cross the removed 500ms EOF fallback while the process is held at an
+    // explicit barrier. No terminal state may be inferred from capture EOF.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), read_frame(&mut output))
+            .await
+            .is_err()
+    );
+    std::fs::write(release, b"exit now").unwrap();
+    let (_, exit) = tokio::time::timeout(Duration::from_secs(5), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    assert_eq!(exit.code, 23);
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: 0,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_stop_retires_descendants_after_the_process_leader_exits() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-stop-after-leader").await;
+    let id = start_detached(&mux, "sleep 30 & printf 'leader-exiting'; exit 23").await;
+    let mut output = attach(&mux, &id, 0).await;
+    read_replay_info(&mut output).await;
+    let (kind, body) = read_frame(&mut output).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    assert_eq!(chunk.text, "leader-exiting");
+    // The leader has no more work after publishing this output. Native exit
+    // observation proceeds independently of a slow inherited output handle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut stop = mux
+        .write_request(
+            remote_exec_mux::RpcOperation::ExecTerminate,
+            &ExecTerminateRequest {
+                daemon_session_id: id,
+            },
+        )
+        .await;
+    let response: ExecTerminateResponse = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_response_json(&mut stop, remote_exec_mux::RpcOperation::ExecTerminate),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.terminated);
+    let (remaining, exit) = tokio::time::timeout(Duration::from_secs(3), pump_to_exit(&mut output))
+        .await
+        .unwrap();
+    assert_eq!(exit.code, 23);
+    write_json(
+        &mut output,
+        MessageKind::ExecAck,
+        &ExecAck {
+            through_offset: (chunk.text.len() + remaining.len()) as u64,
+            terminal: true,
+            caller_fetch: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecAck
+    );
+    let next = start_detached(&mux, "printf reused").await;
+    let mut next = attach(&mux, &next, 0).await;
+    read_replay_info(&mut next).await;
+    assert_eq!(pump_to_exit(&mut next).await.0, "reused");
+}

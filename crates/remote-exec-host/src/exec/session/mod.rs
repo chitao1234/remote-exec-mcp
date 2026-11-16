@@ -2,7 +2,7 @@ mod capability;
 mod child;
 mod environment;
 mod live;
-mod output_pump;
+pub(crate) mod output_pump;
 mod pty_filter;
 mod session_tail;
 mod spawn;
@@ -41,7 +41,7 @@ mod tests {
     use std::process::Stdio;
     use std::time::Duration;
 
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::mpsc::channel;
 
     use crate::config::PtyMode;
 
@@ -83,9 +83,7 @@ mod tests {
         assert!(validate_pty_mode(PtyMode::Winpty).is_err());
     }
 
-    async fn finished_pipe_session(
-        receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
-    ) -> LiveSession {
+    async fn finished_pipe_session(receiver: tokio::sync::mpsc::Receiver<String>) -> LiveSession {
         let mut command = Command::new(TEST_SHELL);
         #[cfg(unix)]
         command.args(["-c", "exit 0"]);
@@ -174,17 +172,19 @@ mod tests {
 
     #[tokio::test]
     async fn capture_keeps_delayed_pipe_output_after_exit() {
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let mut session = finished_pipe_session(receiver).await;
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
             sender
                 .send("delayed ".to_string())
+                .await
                 .expect("first delayed chunk");
             tokio::time::sleep(Duration::from_millis(50)).await;
             sender
                 .send("tail".to_string())
+                .await
                 .expect("second delayed chunk");
         });
 

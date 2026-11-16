@@ -30,11 +30,16 @@ pub struct SessionTail {
     events: mpsc::Receiver<SessionEvent>,
     _attachment: SessionAttachment,
     task: tokio::task::JoinHandle<()>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl SessionTail {
     pub async fn recv(&mut self) -> Option<SessionEvent> {
-        self.events.recv().await
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            event = self.events.recv() => event,
+        }
     }
 }
 
@@ -56,6 +61,7 @@ impl SessionOutput {
             events,
             _attachment: attachment,
             task,
+            cancel: self.cancellation(),
         }
     }
 }
@@ -130,6 +136,7 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             return;
         }
         tokio::select! {
+            _ = output.cancelled() => return,
             changed = changes.changed() => {
                 if changed.is_err() {
                     return;
@@ -153,7 +160,7 @@ async fn send_gap(sender: &mpsc::Sender<SessionEvent>, from_offset: u64, to_offs
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::mpsc::channel;
 
     use crate::exec::canonical::TextSanitizer;
     use crate::exec::replay_log::ReplayLog;
@@ -166,7 +173,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let log =
             ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 1024).unwrap();
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -175,7 +182,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello".to_string()).unwrap();
+        sender.send("hello".to_string()).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
         drop(sender);
 
@@ -207,7 +214,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let log =
             ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 4).unwrap();
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -216,7 +223,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("abcdefgh".to_string()).unwrap();
+        sender.send("abcdefgh".to_string()).await.unwrap();
         let attachment = output.attach().expect("attach");
         let mut tail = output.tail(attachment, 0);
         assert!(matches!(

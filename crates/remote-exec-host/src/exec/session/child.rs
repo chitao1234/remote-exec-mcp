@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(not(unix))]
 pub(super) enum ChildStatus {
@@ -31,36 +31,10 @@ fn terminate_unix_group(pid: u32) {
 }
 
 #[cfg(unix)]
-fn child_reaped_or_exited(child: &mut std::process::Child) -> bool {
-    match child.try_wait() {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        // The waiter thread owns the reap; ECHILD means it already did.
-        Err(_) => true,
-    }
-}
-
-#[cfg(unix)]
 fn terminate_unix_process_group(child: &mut std::process::Child) -> anyhow::Result<()> {
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::Pid;
-
-    if child_reaped_or_exited(child) {
-        return Ok(());
-    }
-
-    let pgid = Pid::from_raw(child.id() as i32);
-    let _ = killpg(pgid, Signal::SIGTERM);
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while Instant::now() < deadline {
-        if child_reaped_or_exited(child) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let _ = killpg(pgid, Signal::SIGKILL);
-    let _ = child.wait();
+    // The exit waiter may have reaped the leader already. The group remains
+    // ours while descendants keep the session's output handles open.
+    terminate_unix_group(child.id());
     Ok(())
 }
 

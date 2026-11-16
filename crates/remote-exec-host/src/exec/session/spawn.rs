@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Sender, channel};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::ERROR_INVALID_FLAGS;
 #[cfg(windows)]
@@ -28,7 +28,9 @@ use super::capability::default_pty_size;
 use super::capability::supports_pty;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
-use super::output_pump::SessionWriter;
+use super::output_pump::{
+    CAPTURE_QUEUE_CHUNKS, CaptureWorker, SessionWriter, spawn_capture_worker,
+};
 
 const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
 
@@ -249,10 +251,10 @@ pub(super) fn spawn_pty(
     let writer = pty.master.take_writer()?;
     let reader = pty.master.try_clone_reader()?;
     let writer = SessionWriter::Pty(Arc::new(StdMutex::new(writer)));
-    let (sender, receiver) = unbounded_channel();
-    spawn_output_reader(reader, sender);
+    let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
+    let reader = spawn_output_reader(reader, sender)?;
 
-    Ok(new_live_session(
+    let session = new_live_session(
         true,
         SessionChild::Pty(PtySession {
             child,
@@ -261,7 +263,9 @@ pub(super) fn spawn_pty(
         writer,
         receiver,
         replay,
-    ))
+    );
+    session.output_handle().add_worker(reader);
+    Ok(session)
 }
 
 fn spawn_pipe(
@@ -305,7 +309,7 @@ fn spawn_pipe(
         });
     }
     let child = command.spawn()?;
-    let (sender, receiver) = unbounded_channel();
+    let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
     let session = new_live_session(
         false,
         SessionChild::Pipe(Box::new(child)),
@@ -314,23 +318,25 @@ fn spawn_pipe(
         replay,
     );
 
-    spawn_output_reader(reader, sender);
+    session
+        .output_handle()
+        .add_worker(spawn_output_reader(reader, sender)?);
 
     Ok(session)
 }
 
-fn spawn_output_reader<R>(mut reader: R, sender: UnboundedSender<String>)
+fn spawn_output_reader<R>(mut reader: R, sender: Sender<String>) -> std::io::Result<CaptureWorker>
 where
     R: Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    spawn_capture_worker("remote-exec-output-reader", move || {
         let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
         let mut decoder = PipeDecoder::new();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => {
                     if let Some(chunk) = decoder.finish() {
-                        let _ = sender.send(chunk);
+                        let _ = sender.blocking_send(chunk);
                     }
                     break;
                 }
@@ -338,19 +344,19 @@ where
                     let Some(chunk) = decoder.push(&buffer[..read]) else {
                         continue;
                     };
-                    if sender.send(chunk).is_err() {
+                    if sender.blocking_send(chunk).is_err() {
                         break;
                     }
                 }
                 Err(_) => {
                     if let Some(chunk) = decoder.finish() {
-                        let _ = sender.send(chunk);
+                        let _ = sender.blocking_send(chunk);
                     }
                     break;
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(not(windows))]

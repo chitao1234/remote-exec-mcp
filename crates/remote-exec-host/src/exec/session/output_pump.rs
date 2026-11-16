@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{Mutex, mpsc::UnboundedReceiver, watch};
+use tokio::sync::{Mutex, mpsc::Receiver, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::exec::canonical::TextSanitizer;
 use crate::exec::replay_log::{ReplayGap, ReplayLog};
@@ -19,7 +20,7 @@ use crate::exec::replay_log::{ReplayGap, ReplayLog};
 use super::pty_filter::TerminalOutputState;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-const EXIT_CODE_SETTLE: Duration = Duration::from_millis(500);
+pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 64;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
 
 pub(crate) const STDIN_CLOSED_MESSAGE: &str =
@@ -124,11 +125,39 @@ struct Inner {
     started_at: Instant,
     attachments: AtomicUsize,
     discard_requested: AtomicBool,
+    cancel: CancellationToken,
+    pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    workers: Mutex<Vec<CaptureWorker>>,
 }
 
 /// Keeps a session's replay log alive while a consumer tails it.
 pub struct SessionAttachment {
     inner: Arc<Inner>,
+}
+
+/// A process reader/exit waiter stays with the session until its actual thread
+/// ends. The completion signal makes cleanup event driven and cancel safe.
+pub(crate) struct CaptureWorker {
+    thread: Option<std::thread::JoinHandle<()>>,
+    done: CancellationToken,
+}
+
+pub(crate) fn spawn_capture_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<CaptureWorker> {
+    let done = CancellationToken::new();
+    let complete = done.clone().drop_guard();
+    let thread = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _complete = complete;
+            work();
+        })?;
+    Ok(CaptureWorker {
+        thread: Some(thread),
+        done,
+    })
 }
 
 impl SessionOutput {
@@ -141,13 +170,18 @@ impl SessionOutput {
         let session_dir = replay.session_dir().to_path_buf();
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
+        let mut workers = Vec::new();
         #[cfg(unix)]
         if let Some(pid) = pid {
-            spawn_exit_waiter(pid, exit.clone());
+            if let Some(worker) = spawn_exit_waiter(pid, exit.clone()) {
+                workers.push(worker);
+            }
         }
         #[cfg(windows)]
         if let Some(pid) = pid {
-            spawn_windows_exit_waiter(pid, exit.clone());
+            if let Some(worker) = spawn_windows_exit_waiter(pid, exit.clone()) {
+                workers.push(worker);
+            }
         }
         #[cfg(not(any(unix, windows)))]
         let _ = pid;
@@ -160,8 +194,66 @@ impl SessionOutput {
                 started_at: Instant::now(),
                 attachments: AtomicUsize::new(0),
                 discard_requested: AtomicBool::new(false),
+                cancel: CancellationToken::new(),
+                pump: Mutex::new(None),
+                workers: Mutex::new(workers),
             }),
         }
+    }
+
+    pub(crate) fn add_worker(&self, worker: CaptureWorker) {
+        // Installed immediately after spawn, before the session is published.
+        self.inner
+            .workers
+            .try_lock()
+            .expect("unpublished capture workers")
+            .push(worker);
+    }
+
+    pub fn cancel_capture(&self) {
+        self.inner.discard_requested.store(true, Ordering::SeqCst);
+        self.inner.cancel.cancel();
+        self.inner.state.send_modify(|_| {});
+    }
+
+    pub async fn cancelled(&self) {
+        self.inner.cancel.cancelled().await;
+    }
+
+    pub(super) fn cancellation(&self) -> CancellationToken {
+        self.inner.cancel.clone()
+    }
+
+    /// Preserve join handles in the session while waiting, so cancelling a
+    /// cleanup waiter never detaches the physical reader or exit waiter.
+    pub async fn join_capture(&self) {
+        let mut pump = self.inner.pump.lock().await;
+        if let Some(task) = pump.as_mut() {
+            let _ = task.await;
+        }
+        pump.take();
+        drop(pump);
+        let mut workers = self.inner.workers.lock().await;
+        for worker in workers.iter_mut() {
+            worker.done.cancelled().await;
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        workers.clear();
+    }
+
+    pub async fn wait_detached(&self) {
+        let mut changes = self.subscribe();
+        while self.attachment_count() != 0 {
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn state(&self) -> OutputState {
@@ -300,32 +392,6 @@ impl SessionOutput {
         });
     }
 
-    /// Record an exit status learned after the pump already stopped.
-    #[cfg_attr(unix, allow(dead_code))]
-    pub async fn record_exit(&self, exit: SessionExit) {
-        {
-            let replay = self.inner.replay.lock().await;
-            let record = ReplayExit {
-                exit_code: exit.code(),
-                signal: match exit {
-                    SessionExit::Signaled(signal) => Some(signal),
-                    SessionExit::Exited(_) | SessionExit::Unknown => None,
-                },
-                wall_time_ms: self.wall_time_ms(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&record) {
-                if let Err(error) = replay.write_exit(&bytes).await {
-                    tracing::warn!(%error, "failed to update exec replay exit record");
-                }
-            }
-        }
-        let current = *self.inner.state.borrow();
-        let _ = self.inner.state.send_replace(OutputState {
-            exit: Some(exit),
-            ..current
-        });
-    }
-
     /// Stop capturing and remove the session's replay directory.
     ///
     /// Removal is deferred while a consumer is attached so an in-flight tail
@@ -365,7 +431,7 @@ async fn remove_capture(inner: &Inner) {
 }
 
 pub(super) fn start_output_pump(
-    receiver: UnboundedReceiver<String>,
+    receiver: Receiver<String>,
     writer: SessionWriter,
     terminal: Option<TerminalOutputState>,
     sanitizer: Option<TextSanitizer>,
@@ -373,22 +439,25 @@ pub(super) fn start_output_pump(
     pid: Option<u32>,
 ) -> SessionOutput {
     let output = SessionOutput::open(replay, pid);
-    tokio::spawn(run_pump(
+    let task = tokio::spawn(run_pump(
         receiver,
         writer,
         terminal,
         sanitizer,
         output.clone(),
+        pid.is_some(),
     ));
+    *output.inner.pump.try_lock().expect("new output pump") = Some(task);
     output
 }
 
 async fn run_pump(
-    mut receiver: UnboundedReceiver<String>,
+    mut receiver: Receiver<String>,
     writer: SessionWriter,
     mut terminal: Option<TerminalOutputState>,
     mut sanitizer: Option<TextSanitizer>,
     output: SessionOutput,
+    has_process: bool,
 ) {
     let mut exit_rx = output.subscribe_exit();
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
@@ -396,6 +465,8 @@ async fn run_pump(
 
     loop {
         tokio::select! {
+            biased;
+            _ = output.inner.cancel.cancelled() => return,
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &chunk);
@@ -425,8 +496,13 @@ async fn run_pump(
         let text = sanitizer.finish();
         output.append(&text).await;
     }
-    if exit_rx.borrow().is_none() {
-        let _ = tokio::time::timeout(EXIT_CODE_SETTLE, exit_rx.changed()).await;
+    // EOF is a capture fact. A real process may keep running after closing its
+    // output handles; wait for its OS exit instead of inventing a terminal code.
+    while has_process && exit_rx.borrow().is_none() {
+        tokio::select! {
+            _ = output.inner.cancel.cancelled() => return,
+            changed = exit_rx.changed() => if changed.is_err() { return; },
+        }
     }
     let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
     output.finish(exit).await;
@@ -452,65 +528,77 @@ fn filter_chunk(
 }
 
 #[cfg(unix)]
-fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) {
-    let spawned = std::thread::Builder::new()
-        .name("remote-exec-exit-waiter".to_string())
-        .spawn(move || {
-            use nix::sys::wait::{WaitStatus, waitpid};
-            use nix::unistd::Pid;
+fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) -> Option<CaptureWorker> {
+    let failed_exit = exit.clone();
+    let spawned = spawn_capture_worker("remote-exec-exit-waiter", move || {
+        use nix::sys::wait::{WaitStatus, waitpid};
+        use nix::unistd::Pid;
 
-            let status = loop {
-                match waitpid(Pid::from_raw(pid as i32), None) {
-                    Ok(WaitStatus::Exited(_, code)) => break SessionExit::Exited(code),
-                    Ok(WaitStatus::Signaled(_, signal, _)) => {
-                        break SessionExit::Signaled(signal as i32);
-                    }
-                    Ok(_) => break SessionExit::Unknown,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(_) => break SessionExit::Unknown,
+        let status = loop {
+            match waitpid(Pid::from_raw(pid as i32), None) {
+                Ok(WaitStatus::Exited(_, code)) => break SessionExit::Exited(code),
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    break SessionExit::Signaled(signal as i32);
                 }
-            };
-            let _ = exit.send_replace(Some(status));
-        });
-    if let Err(error) = spawned {
-        tracing::error!(%error, pid, "failed to start exec exit waiter thread");
+                Ok(_) => break SessionExit::Unknown,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break SessionExit::Unknown,
+            }
+        };
+        let _ = exit.send_replace(Some(status));
+    });
+    match spawned {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            tracing::error!(%error, pid, "failed to start exec exit waiter thread");
+            failed_exit.send_replace(Some(SessionExit::Unknown));
+            None
+        }
     }
 }
 
 #[cfg(windows)]
-fn spawn_windows_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) {
+fn spawn_windows_exit_waiter(
+    pid: u32,
+    exit: watch::Sender<Option<SessionExit>>,
+) -> Option<CaptureWorker> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
         WaitForSingleObject,
     };
 
-    let spawned = std::thread::Builder::new()
-        .name("remote-exec-exit-waiter".to_string())
-        .spawn(move || {
-            let process =
-                unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-            if process.is_null() {
-                tracing::error!(pid, "failed to open process for exit waiter");
-                return;
-            }
-            let status = unsafe { WaitForSingleObject(process, INFINITE) };
-            let mut exit_code = 0;
-            let result = if status == WAIT_OBJECT_0
-                && unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0
-            {
-                SessionExit::Exited(exit_code as i32)
-            } else {
-                tracing::error!(pid, status, "failed while waiting for exec process exit");
-                SessionExit::Unknown
-            };
-            unsafe {
-                CloseHandle(process);
-            }
-            let _ = exit.send_replace(Some(result));
-        });
-    if let Err(error) = spawned {
-        tracing::error!(%error, pid, "failed to start exec exit waiter thread");
+    let failed_exit = exit.clone();
+    let spawned = spawn_capture_worker("remote-exec-exit-waiter", move || {
+        let process =
+            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        if process.is_null() {
+            tracing::error!(pid, "failed to open process for exit waiter");
+            exit.send_replace(Some(SessionExit::Unknown));
+            return;
+        }
+        let status = unsafe { WaitForSingleObject(process, INFINITE) };
+        let mut exit_code = 0;
+        let result = if status == WAIT_OBJECT_0
+            && unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0
+        {
+            SessionExit::Exited(exit_code as i32)
+        } else {
+            tracing::error!(pid, status, "failed while waiting for exec process exit");
+            SessionExit::Unknown
+        };
+        unsafe {
+            CloseHandle(process);
+        }
+        let _ = exit.send_replace(Some(result));
+    });
+    match spawned {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            tracing::error!(%error, pid, "failed to start exec exit waiter thread");
+            failed_exit.send_replace(Some(SessionExit::Unknown));
+            None
+        }
     }
 }
 
@@ -518,7 +606,7 @@ fn spawn_windows_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>)
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::mpsc::channel;
 
     use crate::exec::canonical::TextSanitizer;
     use crate::exec::replay_log::ReplayLog;
@@ -545,7 +633,7 @@ mod tests {
     async fn captures_output_without_a_reader_and_writes_exit_record() {
         let root = tempfile::tempdir().unwrap();
         let log = replay(root.path(), 1024);
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -554,7 +642,10 @@ mod tests {
             log,
             None,
         );
-        sender.send("\u{1b}[31mred\u{1b}[0m\n".to_string()).unwrap();
+        sender
+            .send("\u{1b}[31mred\u{1b}[0m\n".to_string())
+            .await
+            .unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -575,7 +666,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -611,7 +702,7 @@ mod tests {
     async fn replay_window_trims_and_reports_the_earliest_offset() {
         let root = tempfile::tempdir().unwrap();
         let log = replay(root.path(), 8);
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -620,8 +711,8 @@ mod tests {
             log,
             None,
         );
-        sender.send("abcdefgh".to_string()).unwrap();
-        sender.send("ijklmnop".to_string()).unwrap();
+        sender.send("abcdefgh".to_string()).await.unwrap();
+        sender.send("ijklmnop".to_string()).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -635,7 +726,7 @@ mod tests {
     async fn attach_defers_capture_cleanup_until_detach() {
         let root = tempfile::tempdir().unwrap();
         let log = replay(root.path(), 1024);
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -644,7 +735,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello".to_string()).unwrap();
+        sender.send("hello".to_string()).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -669,7 +760,7 @@ mod tests {
     async fn acknowledge_advances_the_earliest_offset() {
         let root = tempfile::tempdir().unwrap();
         let log = replay(root.path(), 1024);
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
             SessionWriter::Closed,
@@ -678,7 +769,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello world".to_string()).unwrap();
+        sender.send("hello world".to_string()).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -686,5 +777,43 @@ mod tests {
         let state = output.state();
         assert_eq!(state.earliest_offset, 6);
         assert_eq!(output.replay_snapshot().await.gaps, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn slow_capture_backpressures_and_cancellation_releases_a_blocked_sender() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(super::CAPTURE_QUEUE_CHUNKS);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+        );
+        let storage = output.inner.replay.lock().await;
+        sender.send("first".into()).await.unwrap();
+        // Wait until the pump has accepted the first chunk and is waiting for
+        // storage; all later data must stay within the fixed handoff capacity.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.capacity() != super::CAPTURE_QUEUE_CHUNKS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..super::CAPTURE_QUEUE_CHUNKS {
+            sender.try_send("bounded".into()).unwrap();
+        }
+        assert!(matches!(
+            sender.try_send("overflow".into()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+        let blocked = tokio::spawn(async move { sender.send("waiting".into()).await });
+        output.cancel_capture();
+        drop(storage);
+        output.join_capture().await;
+        assert!(blocked.await.unwrap().is_err());
+        output.cleanup().await;
     }
 }

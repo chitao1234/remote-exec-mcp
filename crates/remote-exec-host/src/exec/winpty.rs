@@ -4,8 +4,9 @@ use std::process::Command as ProcessCommand;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use super::session::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker, spawn_capture_worker};
 use anyhow::Context;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, channel};
 use winptyrs::{AgentBuilder, AgentFlags, Child, EnvBlock, MouseMode, Pty, PtySize, SpawnConfig};
 
 use crate::exec::session::SpawnCommand;
@@ -96,7 +97,7 @@ pub(crate) fn spawn_winpty(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: EnvBlock,
-) -> anyhow::Result<(Arc<WinptySession>, UnboundedReceiver<String>)> {
+) -> anyhow::Result<(Arc<WinptySession>, Receiver<String>, CaptureWorker)> {
     let mut pty = winpty_builder().open().map_err(anyhow::Error::new)?;
     let spawn = SpawnConfig::new(resolve_executable_for_winpty(&cmd.program))
         .cwd(cwd.as_os_str().to_os_string());
@@ -113,9 +114,9 @@ pub(crate) fn spawn_winpty(
     let reader: Arc<Mutex<Pty>> = Arc::clone(&pty);
     let child: Arc<Mutex<Child>> = Arc::new(Mutex::new(child));
     let reader_child = Arc::clone(&child);
-    let (sender, receiver) = unbounded_channel();
+    let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
 
-    std::thread::spawn(move || {
+    let worker = spawn_capture_worker("remote-exec-winpty-reader", move || {
         let mut exit_deadline = None;
 
         loop {
@@ -126,7 +127,7 @@ pub(crate) fn spawn_winpty(
             match read_result {
                 Ok(chunk) if !chunk.is_empty() => {
                     exit_deadline = None;
-                    if sender.send(chunk).is_err() {
+                    if sender.blocking_send(chunk).is_err() {
                         break;
                     }
                 }
@@ -152,9 +153,13 @@ pub(crate) fn spawn_winpty(
                 Err(_) => break,
             }
         }
-    });
+    })?;
 
-    Ok((Arc::new(WinptySession { child, pid, pty }), receiver))
+    Ok((
+        Arc::new(WinptySession { child, pid, pty }),
+        receiver,
+        worker,
+    ))
 }
 
 impl WinptySession {

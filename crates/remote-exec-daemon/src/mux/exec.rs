@@ -196,6 +196,7 @@ async fn serve_output(
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = output.cancelled() => break,
             frame = read_frame(&mut reader), if !input_closed => {
                 let body = match frame {
                     Ok((MessageKind::ExecAck, body)) => body,
@@ -220,6 +221,12 @@ async fn serve_output(
             }
             event = tail.recv(), if pending.is_none() && !exit_sent => {
                 let Some(event) = event else { break; };
+                if matches!(event, SessionEvent::Exit { exit: SessionExit::Unknown, .. }) {
+                    let error = DomainError::new(RpcErrorCode::Internal,
+                        "the host could not determine the process exit status");
+                    let _ = write_error(&mut writer, &error).await;
+                    break;
+                }
                 let (kind, body) = match encode_event(event) {
                     Ok(frame) => frame,
                     Err(_) => break,

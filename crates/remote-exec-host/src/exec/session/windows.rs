@@ -92,15 +92,17 @@ fn spawn_compiled_winpty_session(
     let replay = replay_root
         .open(session_id)
         .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
-    let (session, receiver) =
+    let (session, receiver, reader) =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
-    Ok(new_winpty_live_session(
+    let session = new_winpty_live_session(
         true,
         SessionChild::Winpty(session.clone()),
         SessionWriter::Winpty(session),
         receiver,
         replay,
-    ))
+    );
+    session.output_handle().add_worker(reader);
+    Ok(session)
 }
 
 #[cfg(not(feature = "winpty"))]

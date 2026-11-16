@@ -367,3 +367,32 @@ async fn capacity_victims_never_cross_broker_ownership() {
         "session-a"
     );
 }
+
+#[tokio::test]
+async fn source_owner_eviction_stops_capture_and_unacked_attachments_before_releasing_capacity() {
+    let store = SessionStore::new(1);
+    let reservation = store.reserve_slot("owner-record").await.unwrap();
+    store
+        .insert_reserved(
+            "expired".into(),
+            spawn_pipe_session(&sleep_script(30)),
+            reservation,
+        )
+        .await
+        .unwrap();
+    let output = store.output("expired").await.unwrap();
+    let replay = output.session_dir().to_path_buf();
+    let mut tail = output.tail(output.attach().unwrap(), 0);
+    let attached = tokio::spawn(async move { while tail.recv().await.is_some() {} });
+    assert_eq!(store.ids_for_owner("owner-record").await, vec!["expired"]);
+    tokio::time::timeout(Duration::from_secs(5), store.evict("expired"))
+        .await
+        .unwrap()
+        .unwrap();
+    attached.await.unwrap();
+    assert!(store.is_empty().await);
+    assert!(!replay.exists());
+    assert_eq!(output.attachment_count(), 0);
+    assert!(output.attach().is_none());
+    assert!(store.reserve_slot("replacement-owner").await.is_ok());
+}

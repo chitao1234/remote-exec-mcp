@@ -1,16 +1,16 @@
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::Duration;
 use std::time::Instant;
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use super::super::canonical::TextSanitizer;
 #[cfg(not(unix))]
 use super::child::ChildStatus;
 use super::child::SessionChild;
-#[cfg(not(unix))]
-use super::output_pump::SessionExit;
-use super::output_pump::{READ_CHUNK_BYTES, SessionOutput, SessionWriter, start_output_pump};
+use super::output_pump::{
+    READ_CHUNK_BYTES, SessionExit, SessionOutput, SessionWriter, start_output_pump,
+};
 use crate::exec::replay_log::ReplayLog;
 
 pub struct LiveSession {
@@ -23,7 +23,7 @@ pub struct LiveSession {
     pub(super) exit_code: Option<i32>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) enum OutputWait {
     Chunk(String),
     Closed,
@@ -34,7 +34,7 @@ pub(super) fn new_live_session(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: UnboundedReceiver<String>,
+    receiver: Receiver<String>,
     replay: ReplayLog,
 ) -> LiveSession {
     new_live_session_with_terminal_output_state(
@@ -52,7 +52,7 @@ pub(super) fn new_winpty_live_session(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: UnboundedReceiver<String>,
+    receiver: Receiver<String>,
     replay: ReplayLog,
 ) -> LiveSession {
     new_live_session_with_terminal_output_state(
@@ -69,7 +69,7 @@ fn new_live_session_with_terminal_output_state(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: UnboundedReceiver<String>,
+    receiver: Receiver<String>,
     replay: ReplayLog,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> LiveSession {
@@ -125,7 +125,7 @@ impl LiveSession {
         Ok(output)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn wait_for_output(
         &mut self,
         timeout: Duration,
@@ -168,6 +168,9 @@ impl LiveSession {
         #[cfg(unix)]
         {
             if let Some(exit) = self.output.exit_status() {
+                if exit == SessionExit::Unknown {
+                    return Ok(false);
+                }
                 self.exit_code = exit.code();
                 return Ok(true);
             }
@@ -183,17 +186,17 @@ impl LiveSession {
                 };
                 self.exit_code = exit.code();
                 self.output.report_exit(exit);
-                self.output.record_exit(exit).await;
                 Ok(true)
             }
         }
     }
 
     pub async fn terminate(&mut self) -> anyhow::Result<()> {
-        if self.has_exited().await? {
+        if self.has_exited().await? && self.output.state().finished() {
             return Ok(());
         }
-
+        // The leader can already be reaped while its descendants still own the
+        // output pipe. Explicit stop still owns and must signal that group.
         self.child.terminate()
     }
 
@@ -235,9 +238,14 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        let finished = self.output.state().finished() || self.output.exit_status().is_some();
+        let finished = self.output.state().finished()
+            && self
+                .output
+                .exit_status()
+                .is_some_and(|exit| exit != SessionExit::Unknown);
         if self.exit_code.is_none() && !finished {
             let _ = self.child.terminate();
         }
+        self.output.cancel_capture();
     }
 }
