@@ -519,6 +519,26 @@ void test_handshake_control_and_target_info() {
         return request;
     };
     register_tcp();
+    // A connector's identity is its destination; the listener's allocated port
+    // may change from :0 to the actual bound endpoint on pair recovery.
+    std::uint32_t repeated_connect = 0U;
+    TEST_ASSERT(client.open_stream(&repeated_connect));
+    send_json(
+        client,
+        client_fd,
+        repeated_connect,
+        MessageKind::ForwardRegister,
+        Json{
+            {"forward_id", "owned-tcp"},
+            {"role", "connect"},
+            {"protocol", "tcp"},
+            {"listen_endpoint", "127.0.0.1:43210"},
+            {"connect_endpoint", destination_endpoint}
+        }.dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, repeated_connect, &target_kind, &target_body));
+    TEST_ASSERT(target_kind == MessageKind::ForwardRegisterAck);
+    TEST_ASSERT(Json::parse(bytes_string(target_body))["error"].is_null());
     const auto half_closed = dial_tcp();
     auto first_peer = accept_tcp();
     TEST_ASSERT(client.finish_stream(half_closed));
@@ -2992,6 +3012,23 @@ void test_forward_role_retirement_across_loops() {
     });
     TEST_ASSERT(bound_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     const auto endpoint = bound_ready.get();
+    // An unaffected listen role is registered again after only the opposite
+    // endpoint reconnects. The broker now sends the bound port, not :0.
+    auto bound_request = request;
+    bound_request.listen_endpoint = endpoint;
+    const auto same_listener = std::make_shared<std::promise<std::string>>();
+    auto same_listener_ready = same_listener->get_future();
+    on_loop(first_loop, [&]() {
+        attached->register_forward_async(
+            bound_request,
+            [same_listener](const remote_exec::wire::ForwardRegisterAck& ack) {
+                TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
+                same_listener->set_value(ack.listen_endpoint.value);
+            }
+        );
+    });
+    TEST_ASSERT(same_listener_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(same_listener_ready.get() == endpoint);
     on_loop(first_loop, [&]() { attached->close(); });
     const auto rebound = std::make_shared<std::promise<std::string>>();
     auto rebound_ready = rebound->get_future();

@@ -109,6 +109,16 @@ struct MuxForwardRole {
     std::map<std::uint32_t, std::shared_ptr<ForwardUdpRelay>> udp;
     std::vector<std::function<void()>> retired;
     std::function<void(const std::function<void()>&)> remove;
+
+    bool matches(const ForwardRegister& registration) const {
+        // The broker replaces an ephemeral listen request with our bound
+        // endpoint after ACK. Both identify this same listener on recovery.
+        // The connect role owns no listener, so that field is only metadata.
+        return protocol == registration.protocol
+               && connect_endpoint == registration.connect_endpoint
+               && (role == ForwardRole::Connect || listen_endpoint == registration.listen_endpoint
+                   || (!bound_endpoint.empty() && bound_endpoint == registration.listen_endpoint));
+    }
 };
 
 struct ForwardStreamOwner {
@@ -202,8 +212,7 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
             *error = "forward role is still attached or retiring";
             return {};
         }
-        if (role->protocol != registration.protocol
-            || role->connect_endpoint != registration.connect_endpoint) {
+        if (!role->matches(registration)) {
             *error = "forward role is already registered with different settings";
             return {};
         }
@@ -683,9 +692,7 @@ void MuxForwardManager::Impl::register_forward_async(
     const auto existing = forwards_.find(key);
     if (existing != forwards_.end()) {
         const auto role = existing->second;
-        if (role->protocol == registration.protocol
-            && role->connect_endpoint == registration.connect_endpoint
-            && role->listen_endpoint == registration.listen_endpoint) {
+        if (role->matches(registration)) {
             if (role->phase == ForwardEntry::Phase::Preparing && role->preparation) {
                 role->preparation->callbacks.push_back(done);
                 return;
