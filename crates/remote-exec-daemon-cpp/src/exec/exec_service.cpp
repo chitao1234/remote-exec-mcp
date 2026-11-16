@@ -24,6 +24,7 @@
 namespace {
 
 const unsigned long EXIT_DRAIN_IDLE_MS = 250UL;
+const unsigned long RETIREMENT_RETRY_MS = 250UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
 
 std::atomic<unsigned long> g_next_session_id(1UL);
@@ -144,6 +145,7 @@ struct ExecSession {
     int output_fd = -1;
     bool output_registered = false;
     EventLoop::TimerId drain_timer = 0U;
+    EventLoop::TimerId retirement_timer = 0U;
     std::string decode_carry;
     std::thread exit_waiter;
     std::thread output_reader;
@@ -856,8 +858,18 @@ void ExecService::retire_session(const std::string& id, bool abandoned) {
 }
 void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session) {
     const bool posted = pool_->post([this, session]() {
-        session->output->discard_files();
-        session_loop_->post([this, session]() {
+        const bool removed = session->output->discard_files();
+        session_loop_->post([this, session, removed]() {
+            if (!removed) {
+                session->retirement_timer = session_loop_->add_timer(
+                    platform::monotonic_ms() + RETIREMENT_RETRY_MS,
+                    [this, session]() {
+                        session->retirement_timer = 0U;
+                        finish_retirement(session);
+                    }
+                );
+                return;
+            }
             {
                 BasicLockGuard lock(mutex_);
                 sessions_.erase(session->id);
@@ -931,6 +943,8 @@ void ExecService::cancel_all() {
         sessions_.clear();
     }
     for (const auto& session : sessions) {
+        if (session->retirement_timer)
+            session_loop_->cancel_timer(session->retirement_timer);
         session->reader_stop.store(true);
         session->process->terminate();
         join_exit_waiter(session);

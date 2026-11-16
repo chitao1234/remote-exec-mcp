@@ -81,7 +81,7 @@ public:
 
     const std::string& session_dir() const { return session_dir_; }
     void mark_discard();
-    void discard_files();
+    bool discard_files();
 
 private:
     void changed_locked();
@@ -93,7 +93,7 @@ private:
     bool rewrite_suffix(std::uint64_t aligned);
     bool write_exit_record();
     void record_gap(std::uint64_t from_offset, std::uint64_t to_offset);
-    void remove_session_dir();
+    bool remove_session_dir();
 
     mutable BasicMutex mutex_;
     mutable BasicMutex subscribers_mutex_;

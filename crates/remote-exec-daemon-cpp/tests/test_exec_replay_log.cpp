@@ -219,9 +219,28 @@ void test_replay_changes_notify_only_on_real_progress() {
     TEST_ASSERT(changed == 2U);
 }
 
+void test_discard_requires_actual_file_removal_and_can_retry() {
+    const auto root = make_root("cpp-replay-cleanup-retry");
+    const auto session = root / "session";
+    ExecReplayLog log(session.string(), 1024U);
+    TEST_ASSERT(log.append("data"));
+    TEST_ASSERT(log.finish(0, 0, 1U));
+    test_fs::remove_all(session / "exit.json");
+    test_fs::create_directories(session / "exit.json");
+    test_fs::write_file_bytes(session / "exit.json" / "blocker", "keep");
+    log.mark_discard();
+    TEST_ASSERT(!log.discard_files());
+    TEST_ASSERT(test_fs::exists(session / "exit.json" / "blocker"));
+    test_fs::remove_all(session / "exit.json");
+    TEST_ASSERT(log.discard_files());
+    TEST_ASSERT(!test_fs::exists(session));
+    TEST_ASSERT(log.discard_files());
+}
+
 } // namespace
 
 int main() {
+    test_discard_requires_actual_file_removal_and_can_retry();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
     test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();

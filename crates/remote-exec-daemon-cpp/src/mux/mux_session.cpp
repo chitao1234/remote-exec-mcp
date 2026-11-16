@@ -1949,6 +1949,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
             *result = compute_exec_pump(state);
         } catch (...) {
             result->snapshot.failure = "failed to read exec replay output";
+            state->output->fail(result->snapshot.failure);
         }
         loop->post([weak, state, stream_id, result, version]() {
             const auto self = weak.lock();
@@ -1978,12 +1979,14 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                 error.code = "internal_error";
                 error.message = result->snapshot.failure;
                 error.retryable = false;
+                error.operation.has = true;
+                error.operation.value = "exec_capture";
                 queue(
                     remote_exec::contract::MessageKind::Error,
                     remote_exec::wire::encode(error),
                     state->next_offset,
                     state->seq,
-                    false
+                    true
                 );
                 self->flush_exec_output(state);
                 return;
@@ -2306,6 +2309,8 @@ void MuxSession::drop_exec_attach(std::uint32_t stream_id) {
         cancel_rpc_timer(stream_id);
     if (state->subscription)
         state->output->unsubscribe(state->subscription);
+    if (!state->output->failure().empty() && options_.exec)
+        options_.exec->abandon_async(state->daemon_session_id, []() {});
     exec_attaches_.erase(it);
 }
 

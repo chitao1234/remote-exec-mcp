@@ -1,6 +1,7 @@
 #include "exec/exec_replay_log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -315,11 +316,18 @@ void ExecReplayLog::record_gap(std::uint64_t from_offset, std::uint64_t to_offse
     }
 }
 
-void ExecReplayLog::remove_session_dir() {
-    (void)file_.close();
-    (void)path_utils::remove_path(output_path_);
-    (void)path_utils::remove_path(exit_path_);
-    (void)path_utils::remove_directory(session_dir_);
+bool ExecReplayLog::remove_session_dir() {
+    bool removed = file_.close() == 0;
+    // A previous attempt can already have removed a subset of these paths.
+    // Missing is success; ordinary permission/type/nonempty failures retain
+    // the service's cleanup ownership for a later bounded retry.
+    if (!path_utils::remove_path(output_path_) && errno != ENOENT)
+        removed = false;
+    if (!path_utils::remove_path(exit_path_) && errno != ENOENT)
+        removed = false;
+    if (!path_utils::remove_directory(session_dir_) && errno != ENOENT)
+        removed = false;
+    return removed;
 }
 
 void ExecReplayLog::mark_discard() {
@@ -328,9 +336,9 @@ void ExecReplayLog::mark_discard() {
     changed_locked();
 }
 
-void ExecReplayLog::discard_files() {
+bool ExecReplayLog::discard_files() {
     BasicLockGuard lock(mutex_);
-    remove_session_dir();
+    return remove_session_dir();
 }
 
 void ExecReplayLog::changed_locked() {

@@ -2261,6 +2261,58 @@ void test_exec_rpc_over_mux() {
     // Termination acknowledgement preserves replay until the stream terminal ACK.
     collect_exec(client, client_fd, terminate.daemon_session_id);
 
+    // Capture failure has its own final error, never a fabricated successful
+    // Exit. It must not resubmit the failed pump on each writable notification.
+    remote_exec::wire::ExecStartRequest capture_request;
+    capture_request.cmd = "sleep 30";
+    capture_request.tty = false;
+    const auto capture_session =
+        exec_control(client, client_fd, MessageKind::ExecStartRequest, capture_request);
+    const auto capture_stream = started_exec_streams.at(capture_session.daemon_session_id);
+    started_exec_streams.erase(capture_session.daemon_session_id);
+    TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ReplayInfo);
+    const auto capture_output = exec.find_output(capture_session.daemon_session_id);
+    TEST_ASSERT(capture_output);
+    capture_output->fail("injected capture storage failure");
+    TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    remote_exec::wire::Error capture_error;
+    TEST_ASSERT(
+        remote_exec::wire::decode(Json::parse(bytes_string(body)), &capture_error, &decode_error)
+    );
+    TEST_ASSERT(capture_error.operation.has && capture_error.operation.value == "exec_capture");
+    TEST_ASSERT(!capture_error.retryable);
+    TEST_ASSERT(capture_error.message == "injected capture storage failure");
+    native_ping(client, client_fd, 401U);
+    std::uint32_t sibling = 0U;
+    TEST_ASSERT(client.open_stream(&sibling));
+    send_json(client, client_fd, sibling, MessageKind::TargetInfoRequest, "null");
+    TEST_ASSERT(read_one(client, client_fd, sibling, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TargetInfoResponse);
+    TEST_ASSERT(pending_frames[capture_stream].empty());
+    Event repeated_capture_error;
+    TEST_ASSERT(!wait_event(
+        client,
+        client_fd,
+        EventType::StreamData,
+        capture_stream,
+        100U,
+        &repeated_capture_error
+    ));
+    // Capture failure ends replay rights through the actual source owner;
+    // callers must not need a successful-output ACK to reclaim this capacity.
+    const auto capture_cleanup_deadline = platform::monotonic_ms() + 3000U;
+    while (exec.find_output(capture_session.daemon_session_id)
+           && platform::monotonic_ms() < capture_cleanup_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(!exec.find_output(capture_session.daemon_session_id));
+    const auto after_capture_error =
+        exec_control(client, client_fd, MessageKind::ExecStartRequest, color_start);
+    TEST_ASSERT(
+        collect_exec(client, client_fd, after_capture_error.daemon_session_id).exit_code == 0
+    );
+
     loop.post([&service, &loop]() {
         service.close_all();
         loop.stop();
@@ -3314,7 +3366,41 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(ttl_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     TEST_ASSERT(!exec.find_output(tty.response.daemon_session_id));
     const auto new_owner = std::make_shared<MuxBrokerOwner>("owner-b");
-    TEST_ASSERT(!start("true", new_owner).has_error);
+    const auto cleanup_source = start("true", new_owner);
+    TEST_ASSERT(!cleanup_source.has_error);
+    const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
+    const auto cleanup_deadline = platform::monotonic_ms() + 3000U;
+    while (!cleanup_replay->finished() && platform::monotonic_ms() < cleanup_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(cleanup_replay->finished());
+    const test_fs::path replay_path(cleanup_replay->session_dir());
+    test_fs::remove_all(replay_path / "exit.json");
+    test_fs::create_directories(replay_path / "exit.json");
+    test_fs::write_file_bytes(replay_path / "exit.json" / "blocker", "keep");
+    const auto retirement = std::make_shared<std::promise<bool>>();
+    auto retirement_ready = retirement->get_future();
+    exec.retire_finished_async(
+        cleanup_source.response.daemon_session_id,
+        [retirement](bool retired) { retirement->set_value(retired); }
+    );
+    const auto attempt_deadline = platform::monotonic_ms() + 3000U;
+    while (test_fs::exists(replay_path / "output.log")
+           && platform::monotonic_ms() < attempt_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(!test_fs::exists(replay_path / "output.log"));
+    TEST_ASSERT(
+        retirement_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
+    );
+    TEST_ASSERT(exec.find_output(cleanup_source.response.daemon_session_id));
+    const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
+    const auto still_full = start("true", unrelated_owner);
+    TEST_ASSERT(still_full.has_error && still_full.error.code == "exec_session_limit_exceeded");
+    test_fs::remove_all(replay_path / "exit.json");
+    TEST_ASSERT(retirement_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(retirement_ready.get());
+    TEST_ASSERT(!test_fs::exists(replay_path));
+    TEST_ASSERT(!exec.find_output(cleanup_source.response.daemon_session_id));
+    TEST_ASSERT(!start("true", unrelated_owner).has_error);
 
     loop.post([&loop, &exec]() {
         exec.cancel_all();
