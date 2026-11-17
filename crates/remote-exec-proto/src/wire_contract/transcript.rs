@@ -101,6 +101,4 @@ pub struct ReplayInfo {
     pub earliest_offset: u64,
     /// Total bytes produced.
     pub total_bytes: u64,
-    /// Known gaps.
-    pub gaps: Vec<GapInfo>,
 }

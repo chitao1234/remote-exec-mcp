@@ -17,7 +17,7 @@ use crate::{
     session_store::{
         SessionDelivery, SessionRecord, SessionReservation, SessionStore, TranscriptEndpoint,
     },
-    target::{CachedDaemonInfo, TargetHandle},
+    target::{TargetHandle, VerifiedTarget},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub(crate) struct TargetStatusSnapshot {
     pub(crate) name: String,
     pub(crate) healthy: bool,
     pub(crate) health_status: Option<crate::target::CachedTargetHealthStatus>,
-    pub(crate) daemon_info: Option<CachedDaemonInfo>,
+    pub(crate) daemon_info: Option<Arc<remote_exec_proto::rpc::TargetInfoResponse>>,
 }
 
 pub(crate) struct StartedExecStream {
@@ -381,10 +381,8 @@ impl BrokerState {
             .with_context(|| format!("unknown target `{name}`"))
     }
 
-    async fn verified_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
-        let handle = self.configured_target(name)?;
-        handle.ensure_daemon_info_cached(name).await?;
-        Ok(handle)
+    fn verified_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+        self.configured_target(name)?.resolve()
     }
 
     fn normalize_target_result<T>(
@@ -470,8 +468,8 @@ impl BrokerState {
         name: &str,
         req: &PatchApplyRequest,
     ) -> anyhow::Result<PatchApplyResponse> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
+        let target = self.verified_target(name)?;
+        let info = target.info();
         if !info.capabilities.supports_apply_patch {
             return Err(Error::new(
                 RpcErrorCode::PatchDisabled,
@@ -487,8 +485,8 @@ impl BrokerState {
         name: &str,
         req: &ImageReadRequest,
     ) -> anyhow::Result<ImageReadResponse> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
+        let target = self.verified_target(name)?;
+        let info = target.info();
         if !info.supports_image_read {
             return Err(Error::new(
                 RpcErrorCode::ImageDisabled,
@@ -513,7 +511,7 @@ impl BrokerState {
                     .target_for_daemon_id(daemon_id)
                     .await
                     .context("transcript endpoint daemon is not configured")?;
-                let local = self.verified_target(&name).await?;
+                let local = self.verified_target(&name)?;
                 Ok(crate::exec_transcripts::ViewTranscript::Remote(
                     transcripts.remote_sink(local.backend(), record.session_id.clone())?,
                 ))
@@ -560,8 +558,8 @@ impl BrokerState {
         &self,
         name: &str,
     ) -> anyhow::Result<(String, String)> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
+        let target = self.verified_target(name)?;
+        let info = target.info();
         Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
     }
 
@@ -602,7 +600,8 @@ impl BrokerState {
                     .cached_daemon_info()
                     .await
                     .context("local endpoint metadata is unavailable")?
-                    .daemon_id;
+                    .daemon_id
+                    .clone();
                 Ok(TranscriptEndpoint::Daemon { daemon_id })
             }
             LocalEndpoint::None | LocalEndpoint::Embedded => Ok(TranscriptEndpoint::EmbeddedLocal),
@@ -670,10 +669,8 @@ impl BrokerState {
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
         );
-        let target = self.verified_target(&target_name).await?;
-        let info = target
-            .cached_daemon_info_after_verification(&target_name)
-            .await?;
+        let target = self.verified_target(&target_name)?;
+        let info = target.info();
         let yield_policy = info.exec_yield_policy;
         if !info.capabilities.supports_exec {
             return Err(Error::new(
@@ -691,7 +688,7 @@ impl BrokerState {
             target: target_name.clone(),
             daemon_id: info.daemon_id.clone(),
             daemon_session_id: String::new(),
-            daemon_instance_id: info.daemon_instance_id,
+            daemon_instance_id: info.daemon_instance_id.clone(),
             session_command: request.cmd.clone(),
             captured_through: 0,
             completion: None,
@@ -719,7 +716,7 @@ impl BrokerState {
         let starting = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = backend.start_exec(&request) => result,
+            result = target.start_exec(&request) => result,
         };
         let pending = starting.map_err(DaemonClientError::into_anyhow)?;
         let acknowledged_at = tokio::time::Instant::now();
@@ -953,10 +950,8 @@ impl BrokerState {
             );
         }
 
-        let target = self.verified_target(&target_name).await?;
-        let info = target
-            .cached_daemon_info_after_verification(&target_name)
-            .await?;
+        let target = self.verified_target(&target_name)?;
+        let info = target.info();
         if !info.capabilities.supports_exec {
             return Err(Error::new(
                 RpcErrorCode::ExecDisabled,
@@ -973,14 +968,20 @@ impl BrokerState {
             pty_size,
         };
         let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
-        let link = crate::exec_transcripts::bound_exec_link(&target.backend(), &identity)
-            .map_err(DaemonClientError::into_anyhow)?;
-        let response = link
-            .exec_write(
-                &request,
-                crate::exec_transcripts::exec_request_timeout(&target.backend()),
+        let link = target.link();
+        let current = target.info();
+        anyhow::ensure!(
+            current.daemon_id == identity.0,
+            "execution endpoint selects another daemon principal"
+        );
+        if current.daemon_instance_id != identity.1 {
+            return Err(Error::new(
+                RpcErrorCode::UnknownSession,
+                "execution daemon instance changed",
             )
-            .await;
+            .into());
+        }
+        let response = link.exec_write(&request, target.request_timeout()).await;
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
@@ -999,9 +1000,9 @@ impl BrokerState {
         Ok(ExecSessionWrite { response })
     }
 
-    async fn file_tool_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
-        let target = self.verified_target(name).await?;
-        let info = target.cached_daemon_info_after_verification(name).await?;
+    fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+        let target = self.verified_target(name)?;
+        let info = target.info();
         if !info.capabilities.supports_file_tools {
             return Err(Error::new(
                 RpcErrorCode::FileToolsDisabled,
@@ -1017,7 +1018,7 @@ impl BrokerState {
         name: &str,
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
-        let target = self.file_tool_target(name).await?;
+        let target = self.file_tool_target(name)?;
         self.normalize_target_result(name, target.file_read(req).await)
     }
 
@@ -1026,7 +1027,7 @@ impl BrokerState {
         name: &str,
         req: &FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
-        let target = self.file_tool_target(name).await?;
+        let target = self.file_tool_target(name)?;
         self.normalize_target_result(name, target.file_write(req).await)
     }
 
@@ -1035,7 +1036,7 @@ impl BrokerState {
         name: &str,
         req: &FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
-        let target = self.file_tool_target(name).await?;
+        let target = self.file_tool_target(name)?;
         self.normalize_target_result(name, target.file_edit(req).await)
     }
 
@@ -1067,15 +1068,9 @@ impl BrokerState {
         &self,
         name: &str,
     ) -> anyhow::Result<(Arc<crate::daemon_link::DaemonLink>, Duration)> {
-        let target = self.verified_target(name).await?;
-        let backend = target.backend();
-        let timeout = backend.remote_client().map_or_else(
-            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
-            crate::daemon_client::DaemonClient::request_timeout,
-        );
-        let link = target.daemon_link().with_context(|| {
-            format!("target `{name}` does not expose a mux connection for transfer")
-        })?;
+        let target = self.verified_target(name)?;
+        let timeout = target.request_timeout();
+        let link = target.link();
         Ok((link, timeout))
     }
 
@@ -1083,8 +1078,8 @@ impl BrokerState {
         &self,
         name: &str,
     ) -> anyhow::Result<port_forward::SideHandle> {
-        let handle = self.verified_target(name).await?;
-        let info = handle.cached_daemon_info_after_verification(name).await?;
+        let handle = self.verified_target(name)?;
+        let info = handle.info();
         if !info.capabilities.supports_compatible_port_forward() {
             return Err(Error::new(
                 RpcErrorCode::ForwardUnsupported,
@@ -1094,9 +1089,9 @@ impl BrokerState {
         }
         Ok(port_forward::SideHandle::target(
             name.to_string(),
-            handle.clone(),
-            info.daemon_id,
-            info.daemon_instance_id,
+            handle.handle().clone(),
+            info.daemon_id.clone(),
+            info.daemon_instance_id.clone(),
         ))
     }
 }

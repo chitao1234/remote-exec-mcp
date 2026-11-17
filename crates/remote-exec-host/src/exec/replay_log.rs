@@ -8,18 +8,6 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplayGap {
-    pub from_offset: u64,
-    pub to_offset: u64,
-    pub reason: ReplayGapReason,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayGapReason {
-    ReplayOverflow,
-}
-
 #[derive(Debug)]
 pub struct ReplayLog {
     path: PathBuf,
@@ -28,7 +16,6 @@ pub struct ReplayLog {
     total_bytes: u64,
     window_bytes: u64,
     capacity: u64,
-    gaps: Vec<ReplayGap>,
 }
 
 impl ReplayLog {
@@ -63,7 +50,6 @@ impl ReplayLog {
             total_bytes: 0,
             window_bytes,
             capacity,
-            gaps: Vec::new(),
         })
     }
 
@@ -101,7 +87,6 @@ impl ReplayLog {
             total_bytes: 0,
             window_bytes,
             capacity,
-            gaps: Vec::new(),
         })
     }
 
@@ -111,10 +96,6 @@ impl ReplayLog {
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
-    }
-
-    pub fn gaps(&self) -> &[ReplayGap] {
-        &self.gaps
     }
 
     pub async fn append(&mut self, text: &str) -> std::io::Result<()> {
@@ -161,21 +142,13 @@ impl ReplayLog {
         self.total_bytes = end;
         let window_floor = self.total_bytes.saturating_sub(self.window_bytes);
         if window_floor > self.earliest_offset {
-            self.trim_to_offset(window_floor, Some(ReplayGapReason::ReplayOverflow))
-                .await?;
+            self.trim_to_offset(window_floor).await?;
         }
         Ok(())
     }
 
     /// Drop the prefix through `offset`.
-    ///
-    /// A reason records the removal as a gap; `None` is an acknowledged trim
-    /// where the consumer already holds the bytes.
-    pub async fn trim_to_offset(
-        &mut self,
-        offset: u64,
-        reason: Option<ReplayGapReason>,
-    ) -> std::io::Result<()> {
+    pub async fn trim_to_offset(&mut self, offset: u64) -> std::io::Result<()> {
         let target = offset.min(self.total_bytes);
         if target <= self.earliest_offset {
             return Ok(());
@@ -183,27 +156,6 @@ impl ReplayLog {
         let aligned = self.utf8_boundary_at_or_before(target).await?;
         if aligned <= self.earliest_offset {
             return Ok(());
-        }
-        if let Some(reason) = reason {
-            // Only the most recent overflow range can border the retained
-            // window. Older disjoint ranges have been superseded by an ACK;
-            // earliest_offset already tells an attaching reader what is gone.
-            if let Some(gap) = self
-                .gaps
-                .last_mut()
-                .filter(|gap| gap.to_offset == self.earliest_offset && gap.reason == reason)
-            {
-                gap.to_offset = aligned;
-            } else {
-                self.gaps.clear();
-                self.gaps.push(ReplayGap {
-                    from_offset: self.earliest_offset,
-                    to_offset: aligned,
-                    reason,
-                });
-            }
-        } else {
-            self.gaps.clear();
         }
         self.earliest_offset = aligned;
         Ok(())
@@ -329,7 +281,7 @@ pub fn cleanup_other_instances_blocking(
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplayGapReason, ReplayLog, cleanup_other_instances};
+    use super::{ReplayLog, cleanup_other_instances};
 
     #[tokio::test]
     async fn exit_record_waits_for_the_actual_output_write_result() {
@@ -362,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn window_overflow_advances_earliest_offset_and_records_gap() {
+    async fn window_overflow_advances_earliest_offset() {
         let root = tempfile::tempdir().unwrap();
         let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 5)
             .await
@@ -371,7 +323,6 @@ mod tests {
         log.append("defgh").await.unwrap();
         assert!(log.earliest_offset() > 0);
         assert!(log.total_bytes() - log.earliest_offset() <= 5);
-        assert_eq!(log.gaps()[0].reason, ReplayGapReason::ReplayOverflow);
         assert_eq!(log.read(0, 64).await.unwrap(), b"defgh");
     }
 
@@ -382,9 +333,7 @@ mod tests {
             .await
             .unwrap();
         log.append("aé").await.unwrap();
-        log.trim_to_offset(2, Some(ReplayGapReason::ReplayOverflow))
-            .await
-            .unwrap();
+        log.trim_to_offset(2).await.unwrap();
         assert_eq!(log.earliest_offset(), 1);
         assert_eq!(log.read(0, 16).await.unwrap(), "é".as_bytes());
     }
@@ -427,7 +376,6 @@ mod tests {
                 produced.as_bytes()[start..]
             );
             assert!(log.total_bytes() - log.earliest_offset() <= 20);
-            assert_eq!(log.gaps().len(), usize::from(start > 0));
         }
         let path = log.session_dir().join("output.log");
         let before = tokio::fs::read(&path).await.unwrap();
@@ -437,8 +385,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             tokio::fs::metadata(&path).await.unwrap().ino()
         };
-        log.trim_to_offset(log.total_bytes(), None).await.unwrap();
-        assert!(log.gaps().is_empty());
+        log.trim_to_offset(log.total_bytes()).await.unwrap();
         assert!(log.read(0, 100).await.unwrap().is_empty());
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
         #[cfg(unix)]
@@ -477,7 +424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_large_append_writes_only_the_retained_tail_and_gap_history_does_not_accumulate() {
+    async fn a_large_append_writes_only_the_retained_tail() {
         let root = tempfile::tempdir().unwrap();
         let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 8)
             .await
@@ -485,9 +432,7 @@ mod tests {
         for _ in 0..100 {
             log.append(&"x".repeat(65_536)).await.unwrap();
             assert_eq!(log.read(0, 100).await.unwrap(), b"xxxxxxxx");
-            assert_eq!(log.gaps().len(), 1);
-            log.trim_to_offset(log.total_bytes(), None).await.unwrap();
-            assert!(log.gaps().is_empty());
+            log.trim_to_offset(log.total_bytes()).await.unwrap();
         }
         assert!(
             tokio::fs::metadata(log.session_dir().join("output.log"))

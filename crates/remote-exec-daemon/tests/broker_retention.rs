@@ -215,7 +215,7 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
     )
     .await;
     let first = support::mux_client::connect(fixture.addr, "retained-owner").await;
-    let daemon_id = first.target_info().await.daemon_id;
+    let daemon_id = first.welcome.metadata.daemon_id.clone();
     let mut output = create(&first, "printf retained").await;
     let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
         .await

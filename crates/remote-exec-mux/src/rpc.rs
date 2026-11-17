@@ -14,8 +14,6 @@ use crate::mux::MuxStream;
 /// Operations that use one request and one response stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcOperation {
-    /// Fetch daemon identity and capabilities.
-    TargetInfo,
     /// Start or poll an exec session.
     ExecOpen,
     /// Write stdin or poll an exec session.
@@ -39,7 +37,6 @@ impl RpcOperation {
     /// Request message kind.
     pub fn request_kind(self) -> MessageKind {
         match self {
-            Self::TargetInfo => MessageKind::TargetInfoRequest,
             Self::ExecOpen => MessageKind::ExecOpen,
             Self::ExecWrite => MessageKind::ExecWriteRequest,
             Self::ExecStop => MessageKind::ExecStop,
@@ -55,7 +52,6 @@ impl RpcOperation {
     /// Expected response message kind.
     pub fn response_kind(self) -> MessageKind {
         match self {
-            Self::TargetInfo => MessageKind::TargetInfoResponse,
             Self::ExecOpen => MessageKind::ExecOpened,
             Self::ExecWrite => MessageKind::ExecWriteResponse,
             Self::ExecStop => MessageKind::ExecStopped,
@@ -71,7 +67,6 @@ impl RpcOperation {
     /// Operations that can be encoded as a request.
     pub fn from_request_kind(kind: MessageKind) -> Option<Self> {
         match kind {
-            MessageKind::TargetInfoRequest => Some(Self::TargetInfo),
             MessageKind::ExecOpen => Some(Self::ExecOpen),
             MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
             MessageKind::ExecStop => Some(Self::ExecStop),

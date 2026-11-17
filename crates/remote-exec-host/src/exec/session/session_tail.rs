@@ -318,4 +318,43 @@ mod tests {
             })
         );
     }
+
+    #[tokio::test]
+    async fn reattachment_reports_only_the_range_missing_from_its_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let log =
+            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 4).unwrap();
+        let (sender, receiver) = channel(64);
+        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        sender.send("abcdefgh".into()).await.unwrap();
+        output.report_exit(crate::exec::session::SessionExit::Exited(0));
+        drop(sender);
+        output.join_capture().await;
+
+        for (cursor, expected) in [(2, "efgh"), (6, "gh")] {
+            let mut tail = output.tail(output.attach().unwrap(), cursor);
+            let Some(SessionEvent::ReplayInfo(snapshot)) = tail.recv().await else {
+                panic!("replay window metadata expected");
+            };
+            assert_eq!((snapshot.earliest_offset, snapshot.total_bytes), (4, 8));
+            if cursor < snapshot.earliest_offset {
+                assert_eq!(
+                    tail.recv().await,
+                    Some(SessionEvent::Gap {
+                        from_offset: cursor,
+                        to_offset: 4,
+                    })
+                );
+            }
+            assert_eq!(
+                tail.recv().await,
+                Some(SessionEvent::Output {
+                    from_offset: cursor.max(4),
+                    text: expected.into(),
+                })
+            );
+            assert!(matches!(tail.recv().await, Some(SessionEvent::Terminal(_))));
+            assert!(tail.recv().await.is_none());
+        }
+    }
 }

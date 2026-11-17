@@ -1,8 +1,6 @@
 use remote_exec_mux::{MuxState, RpcOperation, read_response_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWriteRequest, TargetInfoResponse,
-};
+use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWriteRequest};
 
 mod support;
 
@@ -10,7 +8,7 @@ use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
-async fn mux_target_info_and_exec_round_trip() {
+async fn mux_welcome_metadata_and_exec_round_trip() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
     assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
@@ -19,11 +17,7 @@ async fn mux_target_info_and_exec_round_trip() {
         remote_exec_proto::generated::contract::PROTOCOL_VERSION
     );
 
-    let mut stream = mux.write_request(RpcOperation::TargetInfo, &()).await;
-    let info: TargetInfoResponse = read_response_json(&mut stream, RpcOperation::TargetInfo)
-        .await
-        .unwrap();
-    assert_eq!(info.target, DEFAULT_TEST_TARGET);
+    assert_eq!(mux.welcome.metadata.target, DEFAULT_TEST_TARGET);
 
     let mut stream = mux
         .write_request(
@@ -269,7 +263,7 @@ async fn partial_management_frame_does_not_block_native_ping_or_other_streams() 
             .ping(std::time::Duration::from_secs(1))
             .await
             .unwrap();
-        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+        mux.assert_alive().await;
         support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
         assert_eq!(
             remote_exec_mux::read_frame(&mut stream).await.unwrap().0,
@@ -298,7 +292,7 @@ async fn incomplete_rpc_request_cannot_execute_its_mutation() {
         let bytes = support::mux_client::frame_bytes(MessageKind::FileWriteRequest, &request);
         let mut stream = mux.client.open_stream().await.unwrap();
         stream.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
-        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+        mux.assert_alive().await;
         assert!(!path.exists(), "an incomplete request must not execute");
         if complete {
             stream.write_all(&bytes[bytes.len() - 1..]).await.unwrap();
@@ -318,7 +312,7 @@ async fn incomplete_rpc_request_cannot_execute_its_mutation() {
             assert!(!path.exists());
         }
     }
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 #[tokio::test]
@@ -344,5 +338,5 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
     .unwrap();
     assert!(response.created);
     assert_eq!(std::fs::read_to_string(path).unwrap(), request.content);
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }

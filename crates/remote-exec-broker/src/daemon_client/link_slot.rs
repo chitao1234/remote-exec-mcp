@@ -8,7 +8,7 @@ use crate::target::CachedTargetHealthStatus;
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionSnapshot {
     pub(crate) link: Option<Arc<DaemonLink>>,
-    pub(crate) last_info: Option<remote_exec_proto::rpc::TargetInfoResponse>,
+    pub(crate) last_info: Option<Arc<remote_exec_proto::rpc::TargetInfoResponse>>,
     pub(crate) health: Option<CachedTargetHealthStatus>,
 }
 
@@ -42,9 +42,18 @@ impl DaemonLinkSlot {
         snapshot
     }
 
+    pub(crate) fn current_link(&self) -> Option<Arc<DaemonLink>> {
+        self.state
+            .borrow()
+            .link
+            .as_ref()
+            .filter(|link| !link.is_closed())
+            .cloned()
+    }
+
     pub(crate) fn install(&self, link: Arc<DaemonLink>) {
         let previous = self.state.send_replace(ConnectionSnapshot {
-            last_info: link.cached_info(),
+            last_info: Some(link.cached_info()),
             link: Some(link.clone()),
             health: Some(CachedTargetHealthStatus::Healthy),
         });

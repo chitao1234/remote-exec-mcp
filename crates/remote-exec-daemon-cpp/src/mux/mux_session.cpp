@@ -140,13 +140,6 @@ ExecPumpResult compute_exec_pump(
         remote_exec::wire::ReplayInfo replay;
         replay.earliest_offset = result.snapshot.earliest_offset;
         replay.total_bytes = result.snapshot.total_bytes;
-        for (const auto& gap : result.snapshot.gaps) {
-            remote_exec::wire::GapInfo info;
-            info.from_offset = gap.from_offset;
-            info.to_offset = gap.to_offset;
-            info.reason = remote_exec::wire::GapReason::ReplayOverflow;
-            replay.gaps.push_back(info);
-        }
         frame(
             remote_exec::contract::MessageKind::ReplayInfo,
             remote_exec::wire::encode(replay),
@@ -844,7 +837,6 @@ namespace {
 bool is_typed_mux_request(remote_exec::contract::MessageKind kind) {
     using remote_exec::contract::MessageKind;
     switch (kind) {
-    case MessageKind::TargetInfoRequest:
     case MessageKind::FileReadRequest:
     case MessageKind::FileWriteRequest:
     case MessageKind::FileEditRequest:
@@ -861,8 +853,6 @@ remote_exec::contract::MessageKind typed_mux_response_kind(
 ) {
     using remote_exec::contract::MessageKind;
     switch (kind) {
-    case MessageKind::TargetInfoRequest:
-        return MessageKind::TargetInfoResponse;
     case MessageKind::FileReadRequest:
         return MessageKind::FileReadResponse;
     case MessageKind::FileWriteRequest:
@@ -1418,7 +1408,7 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
     // One coalesced trim per attachment bounds source I/O work even when many
     // progress frames arrive while the disk worker is waiting for capacity.
     state->output->enqueue_io([weak, state, work, through, loop]() {
-        if (!state->output->discarded() && !state->output->trim_to(through, false))
+        if (!state->output->discarded() && !state->output->trim_to(through))
             log_message(LOG_WARN, "exec_replay", "failed to trim acknowledged exec output");
         loop->post([weak, state, work, through]() {
             const auto self = weak.lock();
@@ -1825,43 +1815,13 @@ std::string MuxSession::welcome_body() const {
     const DaemonConfig& config = *options_.config;
     const AppMetadata& metadata = *options_.metadata;
 
-    std::vector<std::string> capabilities;
-    capabilities.push_back("mux");
-    capabilities.push_back("file");
-    capabilities.push_back("forward");
-    if (config.allow_exec) {
-        capabilities.push_back("exec");
-        capabilities.push_back("exec_stream");
-    }
-    if (config.allow_apply_patch) {
-        capabilities.push_back("apply_patch");
-    }
-    if (metadata.capabilities.supports_pty) {
-        capabilities.push_back("pty");
-    }
-    if (config.allow_exec) {
-        capabilities.push_back("image");
-    }
-    if (options_.transcript_store) {
-        capabilities.push_back("transcript_sink");
-    }
-    capabilities.push_back("transfer");
-
     const std::string daemon_id = config.daemon_id.empty() ? config.target : config.daemon_id;
     remote_exec::wire::Welcome welcome;
     welcome.protocol_version = remote_exec::contract::kProtocolVersion;
     welcome.daemon_id = daemon_id;
     welcome.instance_id = instance_id_from_string(metadata.daemon_instance_id);
     welcome.connection_id = candidate_id_;
-    if (options_.mux_rpc) {
-        const auto info = options_.mux_rpc->dispatch(
-            remote_exec::contract::MessageKind::TargetInfoRequest,
-            Json()
-        );
-        std::string error;
-        if (!info.ok || !remote_exec::wire::decode(info.body, &welcome.metadata, &error))
-            throw std::runtime_error("failed to prepare candidate metadata");
-    }
-    welcome.capabilities = capabilities;
+    if (options_.mux_rpc)
+        welcome.metadata = options_.mux_rpc->target_info(options_.transcript_store != nullptr);
     return remote_exec::wire::encode(welcome).dump();
 }

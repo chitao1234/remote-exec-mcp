@@ -88,6 +88,18 @@ impl DaemonFixture {
         super::mux_client::connect_io(io, &self.broker_id).await
     }
 
+    pub async fn metadata(&self) -> remote_exec_proto::rpc::TargetInfoResponse {
+        self.metadata_result().await.unwrap()
+    }
+
+    pub async fn metadata_result(
+        &self,
+    ) -> anyhow::Result<remote_exec_proto::rpc::TargetInfoResponse> {
+        let io = connect_io(self.addr, self.tls.as_ref()).await?;
+        let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
+        Ok(mux.welcome.metadata)
+    }
+
     pub async fn connect_candidate_as(
         &self,
         broker_id: &str,
@@ -191,7 +203,6 @@ fn unique_broker_id() -> String {
 
 fn operation_for_path(path: &str) -> remote_exec_mux::RpcOperation {
     match path {
-        "/v1/target-info" => remote_exec_mux::RpcOperation::TargetInfo,
         "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecOpen,
         "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
         "/v1/patch/apply" => remote_exec_mux::RpcOperation::PatchApply,

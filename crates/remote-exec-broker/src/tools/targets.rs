@@ -2,7 +2,7 @@ use remote_exec_proto::public::{
     ListTargetDaemonInfo, ListTargetEntry, ListTargetsInput, ListTargetsResult, TargetHealthStatus,
 };
 
-use crate::{CachedDaemonInfo, mcp_server::ToolCallOutput, target::CachedTargetHealthStatus};
+use crate::{mcp_server::ToolCallOutput, target::CachedTargetHealthStatus};
 
 pub async fn list_targets(
     state: &crate::BrokerState,
@@ -38,9 +38,11 @@ pub async fn list_targets(
     ))
 }
 
-fn public_daemon_info(info: CachedDaemonInfo) -> ListTargetDaemonInfo {
+fn public_daemon_info(
+    info: std::sync::Arc<remote_exec_proto::rpc::TargetInfoResponse>,
+) -> ListTargetDaemonInfo {
     ListTargetDaemonInfo::from_identity_and_capabilities(
-        info.identity,
+        info.identity.clone(),
         &info.capabilities,
         info.supports_image_read,
     )

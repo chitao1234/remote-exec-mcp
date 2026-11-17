@@ -3,7 +3,6 @@ mod support;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use remote_exec_daemon::config::{DaemonConfig, ProcessEnvironment, PtyMode};
-use remote_exec_proto::rpc::TargetInfoResponse;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 fn startup_validation_config() -> DaemonConfig {
@@ -21,12 +20,10 @@ fn startup_validation_config() -> DaemonConfig {
 }
 
 #[tokio::test]
-async fn target_info_is_available_over_the_mux_connection() {
+async fn welcome_metadata_advertises_daemon_capabilities() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
-    let info = fixture
-        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
-        .await;
+    let info = fixture.metadata().await;
 
     assert_eq!(info.target, DEFAULT_TEST_TARGET);
     assert_eq!(
@@ -42,24 +39,25 @@ async fn target_info_is_available_over_the_mux_connection() {
     assert!(info.capabilities.supports_exec);
     assert!(info.capabilities.supports_apply_patch);
     assert!(info.supports_image_read);
+    assert!(info.supports_transcript_sink);
     assert!(info.supports_transfer_compression);
     assert!(info.capabilities.supports_file_tools);
 }
 
 #[tokio::test]
-async fn target_info_reports_disabled_exec_and_apply_patch_capabilities() {
+async fn welcome_metadata_reports_disabled_exec_and_apply_patch_capabilities() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "allow_exec = false\nallow_apply_patch = false\n",
     )
     .await;
 
-    let info = fixture
-        .rpc::<serde_json::Value, TargetInfoResponse>("/v1/target-info", &serde_json::json!({}))
-        .await;
+    let info = fixture.metadata().await;
 
     assert!(!info.capabilities.supports_exec);
     assert!(!info.capabilities.supports_apply_patch);
+    assert!(info.supports_image_read);
+    assert!(info.supports_transcript_sink);
 }
 
 #[tokio::test]

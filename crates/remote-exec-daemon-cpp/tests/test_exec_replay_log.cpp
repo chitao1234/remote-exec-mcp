@@ -36,9 +36,6 @@ void test_window_trims_and_reads_absolute_offsets() {
     TEST_ASSERT(snapshot.earliest_offset == 4U);
     TEST_ASSERT(snapshot.total_bytes == 12U);
     TEST_ASSERT(!snapshot.terminal);
-    TEST_ASSERT(snapshot.gaps.size() == 1U);
-    TEST_ASSERT(snapshot.gaps[0].from_offset == 0U);
-    TEST_ASSERT(snapshot.gaps[0].to_offset == 4U);
 
     const ExecReplayLog::ReadResult all = log.read(0U, 64U);
     TEST_ASSERT(all.from_offset == 4U);
@@ -65,13 +62,11 @@ void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
             log.read(0U, produced.size()).bytes == produced.substr(snapshot.earliest_offset)
         );
         TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= 20U);
-        TEST_ASSERT(snapshot.gaps.size() == (snapshot.earliest_offset ? 1U : 0U));
     }
     const auto path = root / "session" / "output.log";
     const auto before = test_fs::read_file_bytes(path);
     TEST_ASSERT(before.size() <= 20U);
-    TEST_ASSERT(log.trim_to(log.total_bytes(), false));
-    TEST_ASSERT(log.snapshot().gaps.empty());
+    TEST_ASSERT(log.trim_to(log.total_bytes()));
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
     TEST_ASSERT(test_fs::read_file_bytes(path) == before);
     TEST_ASSERT(!test_fs::exists(root / "session" / "output.log.tmp"));
@@ -94,29 +89,26 @@ void test_tiny_replay_windows_keep_complete_unicode_characters() {
     }
 }
 
-void test_large_appends_keep_a_small_private_file_and_no_obsolete_gap_history() {
+void test_large_appends_keep_a_small_private_file() {
     const auto root = make_root("cpp-replay-large-append");
     ExecReplayLog log((root / "session").string(), 8U);
     for (unsigned i = 0U; i < 100U; ++i) {
         TEST_ASSERT(log.append(std::string(65536U, 'x')));
         TEST_ASSERT(log.read(0U, 100U).bytes == "xxxxxxxx");
-        TEST_ASSERT(log.snapshot().gaps.size() == 1U);
-        TEST_ASSERT(log.trim_to(log.total_bytes(), false));
-        TEST_ASSERT(log.snapshot().gaps.empty());
+        TEST_ASSERT(log.trim_to(log.total_bytes()));
     }
     TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log").size() <= 11U);
 }
 
-void test_ack_trim_moves_the_earliest_offset_without_a_gap() {
+void test_ack_trim_moves_the_earliest_offset() {
     const test_fs::path root = make_root("cpp-replay-ack");
     ExecReplayLog log((root / "session").string(), 1024U);
     TEST_ASSERT(log.append("hello world"));
-    TEST_ASSERT(log.trim_to(6U, false));
+    TEST_ASSERT(log.trim_to(6U));
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.earliest_offset == 6U);
     TEST_ASSERT(snapshot.total_bytes == 11U);
-    TEST_ASSERT(snapshot.gaps.empty());
 
     const ExecReplayLog::ReadResult rest = log.read(0U, 64U);
     TEST_ASSERT(rest.from_offset == 6U);
@@ -182,12 +174,12 @@ void test_retention_floor_blocks_ack_trim() {
     ExecReplayLog log((root / "session").string(), 1024U);
     TEST_ASSERT(log.append("abcdefgh"));
     log.set_retention_floor(0U);
-    TEST_ASSERT(log.trim_to(4U, false));
+    TEST_ASSERT(log.trim_to(4U));
     TEST_ASSERT(log.earliest_offset() == 0U);
     TEST_ASSERT(log.read(0U, 64U).bytes == "abcdefgh");
 
     log.clear_retention_floor();
-    TEST_ASSERT(log.trim_to(4U, false));
+    TEST_ASSERT(log.trim_to(4U));
     TEST_ASSERT(log.earliest_offset() == 4U);
     TEST_ASSERT(log.read(0U, 64U).bytes == "efgh");
 }
@@ -201,7 +193,6 @@ void test_retention_floor_does_not_block_overflow() {
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.earliest_offset == 4U);
     TEST_ASSERT(snapshot.total_bytes == 8U);
-    TEST_ASSERT(snapshot.gaps.size() == 1U);
 }
 
 void test_discard_removes_the_session_directory() {
@@ -477,9 +468,9 @@ int main() {
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
     test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();
-    test_ack_trim_moves_the_earliest_offset_without_a_gap();
+    test_ack_trim_moves_the_earliest_offset();
     test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting();
-    test_large_appends_keep_a_small_private_file_and_no_obsolete_gap_history();
+    test_large_appends_keep_a_small_private_file();
     test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
     test_finish_records_terminal_state_and_exit_json();

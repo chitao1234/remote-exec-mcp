@@ -487,35 +487,8 @@ fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>)
             state.daemon_instance_id(),
         )),
         connection_id: connection_id.to_string(),
-        capabilities: capabilities(state),
         metadata,
     }
-}
-
-fn capabilities(state: &AppState) -> Vec<String> {
-    let config = state.config();
-    let mut capabilities = vec!["mux".to_string(), "file".to_string(), "forward".to_string()];
-    if config.allow_exec {
-        capabilities.push("exec".to_string());
-        capabilities.push("exec_stream".to_string());
-    }
-    if config.allow_apply_patch {
-        capabilities.push("apply_patch".to_string());
-    }
-    if state.supports_pty() {
-        capabilities.push("pty".to_string());
-    }
-    if config.allow_exec {
-        capabilities.push("image".to_string());
-    }
-    if state.has_transcript_config() {
-        capabilities.push("transcript_sink".to_string());
-    }
-    capabilities.push("transfer".to_string());
-    if config.enable_transfer_compression {
-        capabilities.push("transfer_zstd".to_string());
-    }
-    capabilities
 }
 
 fn parse_instance_id(value: &str) -> [u8; 16] {

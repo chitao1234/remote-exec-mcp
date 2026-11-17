@@ -436,7 +436,6 @@ impl DaemonFixture {
             &remote_exec_proto::wire_contract::Hello {
                 protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
                 broker_id: "daemon-test".to_string(),
-                capabilities: Vec::new(),
             },
         )
         .await

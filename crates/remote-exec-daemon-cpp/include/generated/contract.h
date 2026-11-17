@@ -55,8 +55,6 @@ enum class MessageKind {
     EntryEnd,
     TransferComplete,
     RawData,
-    TargetInfoRequest,
-    TargetInfoResponse,
     ExecOpen,
     ExecOpened,
     ExecWriteRequest,
@@ -143,10 +141,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 30;
     case MessageKind::RawData:
         return 31;
-    case MessageKind::TargetInfoRequest:
-        return 32;
-    case MessageKind::TargetInfoResponse:
-        return 33;
     case MessageKind::ExecOpen:
         return 34;
     case MessageKind::ExecOpened:
@@ -261,10 +255,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "TransferComplete";
     case MessageKind::RawData:
         return "RawData";
-    case MessageKind::TargetInfoRequest:
-        return "TargetInfoRequest";
-    case MessageKind::TargetInfoResponse:
-        return "TargetInfoResponse";
     case MessageKind::ExecOpen:
         return "ExecOpen";
     case MessageKind::ExecOpened:
@@ -406,12 +396,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 31:
         *out = MessageKind::RawData;
-        return true;
-    case 32:
-        *out = MessageKind::TargetInfoRequest;
-        return true;
-    case 33:
-        *out = MessageKind::TargetInfoResponse;
         return true;
     case 34:
         *out = MessageKind::ExecOpen;

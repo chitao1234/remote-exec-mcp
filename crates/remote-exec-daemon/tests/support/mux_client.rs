@@ -51,7 +51,6 @@ pub async fn try_candidate_io(
         &Hello {
             protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
             broker_id: broker_id.to_string(),
-            capabilities: vec!["rpc".to_string(), "forward".to_string()],
         },
     )
     .await?;
@@ -130,21 +129,20 @@ pub async fn write_fragmented_bytes(stream: &mut MuxStream, frame: &[u8]) {
 }
 
 impl TestMux {
-    /// An unrelated request proves that a partial business stream did not poison
-    /// the connection or prevent the connection loop from accepting new work.
-    pub async fn target_info(&self) -> remote_exec_proto::rpc::TargetInfoResponse {
-        let mut stream = self
-            .write_request(remote_exec_mux::RpcOperation::TargetInfo, &())
-            .await;
-        tokio::time::timeout(
+    /// A typed rejection on an unrelated RPC proves that a partial business
+    /// stream did not block request dispatch. This performs no filesystem I/O.
+    pub async fn assert_alive(&self) {
+        let operation = remote_exec_mux::RpcOperation::FileRead;
+        let mut stream = self.write_request(operation, &()).await;
+        let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            remote_exec_mux::read_response_json(
-                &mut stream,
-                remote_exec_mux::RpcOperation::TargetInfo,
-            ),
+            remote_exec_mux::read_response_json::<serde_json::Value>(&mut stream, operation),
         )
         .await
         .unwrap()
-        .unwrap()
+        .expect_err("a file request without a path must be rejected");
+        assert!(
+            matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "bad_request")
+        );
     }
 }

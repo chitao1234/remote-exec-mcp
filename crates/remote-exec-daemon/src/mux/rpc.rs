@@ -117,7 +117,6 @@ async fn dispatch(
         ));
     }
     match operation {
-        RpcOperation::TargetInfo => to_value(crate::target_info_response(state)),
         RpcOperation::ExecOpen | RpcOperation::ExecRelease => Err(DomainError::new(
             RpcErrorCode::BadRequest,
             "exec output/release requires its dedicated stream owner",

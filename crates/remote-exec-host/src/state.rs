@@ -330,6 +330,7 @@ pub fn target_info_response(state: &HostRuntimeState, daemon_version: &str) -> T
             supports_file_tools: true,
         },
         supports_image_read: true,
+        supports_transcript_sink: state.has_transcript_config(),
         supports_transfer_compression: state.supports_transfer_compression,
     }
 }

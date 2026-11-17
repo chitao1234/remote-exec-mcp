@@ -30,6 +30,7 @@ public:
     MuxRpc(const DaemonConfig& config, const AppMetadata& metadata, const AppSandboxState& sandbox);
 
     Result dispatch(remote_exec::contract::MessageKind request_kind, const Json& body) const;
+    remote_exec::wire::TargetInfoResponse target_info(bool supports_transcript_sink) const;
 
     const PathResolutionContext& paths() const { return paths_; }
 
@@ -37,7 +38,6 @@ public:
     MuxRpc& operator=(const MuxRpc&) = delete;
 
 private:
-    Result target_info() const;
     Result file_read(const remote_exec::wire::FileReadRequest& request) const;
     Result file_write(const remote_exec::wire::FileWriteRequest& request) const;
     Result file_edit(const remote_exec::wire::FileEditRequest& request) const;

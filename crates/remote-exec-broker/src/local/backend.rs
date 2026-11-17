@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use remote_exec_mux::BoxedIo;
 use remote_exec_proto::rpc::{
-    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
-    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, TargetInfoResponse,
+    FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
+    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
+    TargetInfoResponse,
 };
 
 use crate::daemon_client::DaemonClientError;
@@ -162,21 +162,6 @@ impl LocalDaemonClient {
 
     pub fn daemon_link(&self) -> Arc<crate::daemon_link::DaemonLink> {
         self.loopback.link.clone()
-    }
-
-    pub(crate) async fn start_exec(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
-        self.loopback
-            .link
-            .start_exec(
-                req,
-                std::time::Duration::from_millis(
-                    remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
-                ),
-            )
-            .await
     }
 
     pub async fn patch_apply(

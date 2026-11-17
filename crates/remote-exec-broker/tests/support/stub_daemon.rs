@@ -291,6 +291,7 @@ async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
             supports_file_tools: state.target_supports_file_tools,
         },
         supports_image_read: true,
+        supports_transcript_sink: true,
         supports_transfer_compression: state.target_supports_transfer_compression,
     }
 }
@@ -394,21 +395,6 @@ async fn serve_mux_connection(
 
 async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contract::Welcome {
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
-    let mut capabilities = vec!["mux".to_string(), "rpc".to_string()];
-    if state.target_supports_file_tools {
-        capabilities.push("file".to_string());
-    }
-    if state.target_supports_port_forward {
-        capabilities.push("forward".to_string());
-    }
-    capabilities.push("exec".to_string());
-    capabilities.push("exec_stream".to_string());
-    capabilities.push("transcript_sink".to_string());
-    capabilities.push("apply_patch".to_string());
-    capabilities.push("image".to_string());
-    if state.target_supports_pty {
-        capabilities.push("pty".to_string());
-    }
     remote_exec_proto::wire_contract::Welcome {
         protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
         daemon_id: state.welcome_daemon_id.lock().await.clone(),
@@ -416,7 +402,6 @@ async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contra
             &daemon_instance_id,
         )),
         connection_id: format!("stub-{}", daemon_instance_id),
-        capabilities,
         metadata: target_info(state.clone()).await,
     }
 }
@@ -472,10 +457,6 @@ async fn handle_stub_stream(
     };
     let response_kind = operation.response_kind();
     match operation {
-        remote_exec_mux::RpcOperation::TargetInfo => {
-            let response = target_info(state).await;
-            remote_exec_mux::write_json(stream, response_kind, &response).await?;
-        }
         remote_exec_mux::RpcOperation::ExecOpen
         | remote_exec_mux::RpcOperation::ExecStop
         | remote_exec_mux::RpcOperation::ExecRelease => {

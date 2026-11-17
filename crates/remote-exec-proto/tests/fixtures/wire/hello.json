@@ -1,5 +1,4 @@
 {
-  "protocol_version": 6,
-  "broker_id": "broker-a",
-  "capabilities": ["exec", "forward"]
+  "protocol_version": 7,
+  "broker_id": "broker-a"
 }

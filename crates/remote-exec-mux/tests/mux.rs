@@ -74,7 +74,6 @@ async fn handshake_and_rpc_round_trip() {
         &Hello {
             protocol_version: PROTOCOL_VERSION,
             broker_id: "broker-a".to_string(),
-            capabilities: vec!["rpc".to_string()],
         },
     )
     .await
@@ -94,7 +93,6 @@ async fn handshake_and_rpc_round_trip() {
             ))
             .unwrap()
             .metadata,
-            capabilities: vec!["rpc".to_string()],
         },
     )
     .await
@@ -105,7 +103,7 @@ async fn handshake_and_rpc_round_trip() {
     let mut request = client.open_stream().await.unwrap();
     write_request(
         &mut request,
-        RpcOperation::TargetInfo,
+        RpcOperation::FileRead,
         &serde_json::json!({"probe": true}),
     )
     .await
@@ -114,7 +112,7 @@ async fn handshake_and_rpc_round_trip() {
 
     let mut server_request = server_inbound.recv().await.unwrap();
     let (operation, body) = read_request(&mut server_request).await.unwrap();
-    assert_eq!(operation, RpcOperation::TargetInfo);
+    assert_eq!(operation, RpcOperation::FileRead);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"probe": true})

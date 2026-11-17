@@ -166,8 +166,6 @@ pub struct Hello {
     pub protocol_version: u32,
     /// Stable broker identifier.
     pub broker_id: String,
-    /// Capability names the broker supports.
-    pub capabilities: Vec<String>,
 }
 
 /// Daemon response to `Hello`.
@@ -181,8 +179,6 @@ pub struct Welcome {
     pub instance_id: InstanceId,
     /// Opaque identifier for this broker-daemon connection.
     pub connection_id: String,
-    /// Capability names the daemon supports.
-    pub capabilities: Vec<String>,
     /// Candidate metadata, validated before Activate grants business access.
     pub metadata: crate::rpc::TargetInfoResponse,
 }

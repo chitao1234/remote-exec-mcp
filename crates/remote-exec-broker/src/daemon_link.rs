@@ -20,7 +20,7 @@ use remote_exec_proto::wire_contract::{
     ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen, ForwardAccept,
     ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello,
     ImportOpen, ReplayInfo, Roots, SourceTerminal, TranscriptOpen, TranscriptOpenResult,
-    TransferAccept, Welcome,
+    TransferAccept,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,6 +28,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use yamux::Config;
+
+#[cfg(test)]
+use remote_exec_proto::wire_contract::Welcome;
 
 use crate::config::TargetConfig;
 use crate::daemon_client::DaemonClientError;
@@ -174,8 +177,8 @@ impl FrameWrite for TrackedMuxStream {
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
     activation: Option<(MuxStream, tokio::time::Instant)>,
-    welcome: Welcome,
-    cached_info: std::sync::RwLock<Option<remote_exec_proto::rpc::TargetInfoResponse>>,
+    connection_id: String,
+    info: Arc<remote_exec_proto::rpc::TargetInfoResponse>,
     forward_routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
     connected_at: std::time::Instant,
     in_flight: AtomicU64,
@@ -273,15 +276,15 @@ impl DaemonLink {
         let io = connect_transport(config, address).await?;
         let mut link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity)).await?;
         if let Some(expected_daemon_id) = &config.expected_daemon_id {
-            if &link.welcome.daemon_id != expected_daemon_id {
+            if &link.info.daemon_id != expected_daemon_id {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
                     "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
-                    link.welcome.daemon_id
+                    link.info.daemon_id
                 )));
             }
         }
         link.initialize(target_name, config).await?;
-        let claim = identity.claim(&link.welcome.daemon_id)?;
+        let claim = identity.claim(&link.info.daemon_id)?;
         link.activate().await?;
         claim.commit();
         identity.activate_candidate();
@@ -309,52 +312,15 @@ impl DaemonLink {
         expected_name: Option<&str>,
         expected_id: Option<&str>,
     ) -> Result<(), DaemonClientError> {
-        let info = self.welcome.metadata.clone();
-        if info.daemon_id.is_empty() || info.daemon_instance_id.is_empty() {
-            return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                "daemon advertised an empty identity"
-            )));
-        }
-        for bucket in [
-            info.exec_yield_policy.exec_command,
-            info.exec_yield_policy.write_stdin_poll,
-            info.exec_yield_policy.write_stdin_input,
-        ] {
-            if bucket.min_ms > bucket.max_ms
-                || !(bucket.min_ms..=bucket.max_ms).contains(&bucket.default_ms)
-            {
-                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                    "daemon advertised an invalid exec yield policy"
-                )));
-            }
-        }
-        let checked =
-            crate::target::ensure_expected_daemon_name(target_name, expected_name, &info.target)
-                .and_then(|()| {
-                    crate::target::ensure_expected_daemon_id(
-                        target_name,
-                        expected_id,
-                        &info.daemon_id,
-                    )
-                })
-                .and_then(|()| {
-                    anyhow::ensure!(
-                        info.daemon_id == self.welcome.daemon_id,
-                        "daemon metadata identity differs from Welcome"
-                    );
-                    anyhow::ensure!(
-                        metadata_instance_id(&info.daemon_instance_id)
-                            == self.welcome.instance_id.0,
-                        "daemon metadata instance differs from Welcome"
-                    );
-                    Ok(())
-                });
-        checked.map_err(DaemonClientError::ConnectionRejected)?;
-        *self
-            .cached_info
-            .write()
-            .expect("daemon metadata lock poisoned") = Some(info);
-        Ok(())
+        crate::target::ensure_expected_daemon_name(target_name, expected_name, &self.info.target)
+            .and_then(|()| {
+                crate::target::ensure_expected_daemon_id(
+                    target_name,
+                    expected_id,
+                    &self.info.daemon_id,
+                )
+            })
+            .map_err(DaemonClientError::ConnectionRejected)
     }
 
     pub(crate) async fn connect_io(
@@ -405,7 +371,6 @@ impl DaemonLink {
                 &Hello {
                     protocol_version: PROTOCOL_VERSION,
                     broker_id: broker_id.to_string(),
-                    capabilities: capabilities(),
                 },
             )
             .await?;
@@ -434,12 +399,40 @@ impl DaemonLink {
                 welcome.protocol_version
             )));
         }
+        let info = &welcome.metadata;
+        let checked = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !info.daemon_id.is_empty() && !info.daemon_instance_id.is_empty(),
+                "daemon advertised an empty identity"
+            );
+            anyhow::ensure!(
+                info.daemon_id == welcome.daemon_id,
+                "daemon metadata identity differs from Welcome"
+            );
+            anyhow::ensure!(
+                metadata_instance_id(&info.daemon_instance_id) == welcome.instance_id.0,
+                "daemon metadata instance differs from Welcome"
+            );
+            for bucket in [
+                info.exec_yield_policy.exec_command,
+                info.exec_yield_policy.write_stdin_poll,
+                info.exec_yield_policy.write_stdin_input,
+            ] {
+                anyhow::ensure!(
+                    bucket.min_ms <= bucket.max_ms
+                        && (bucket.min_ms..=bucket.max_ms).contains(&bucket.default_ms),
+                    "daemon advertised an invalid exec yield policy"
+                );
+            }
+            Ok(())
+        })();
+        checked.map_err(DaemonClientError::ConnectionRejected)?;
         close_on_cancel.0 = None;
         Ok(Self {
             handle,
             activation: Some((control, deadline)),
-            welcome,
-            cached_info: std::sync::RwLock::new(None),
+            info: Arc::new(welcome.metadata),
+            connection_id: welcome.connection_id,
             forward_routes,
             connected_at: std::time::Instant::now(),
             in_flight: AtomicU64::new(0),
@@ -461,7 +454,7 @@ impl DaemonLink {
                 &mut control,
                 MessageKind::Activate,
                 &Activate {
-                    connection_id: self.welcome.connection_id.clone(),
+                    connection_id: self.connection_id.clone(),
                 },
             )
             .await
@@ -480,7 +473,7 @@ impl DaemonLink {
             }
             let accepted: Activated = serde_json::from_slice(&body)
                 .map_err(|error| DaemonClientError::ConnectionRejected(error.into()))?;
-            if accepted.connection_id != self.welcome.connection_id {
+            if accepted.connection_id != self.connection_id {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
                     "daemon activated another candidate connection"
                 )));
@@ -498,8 +491,8 @@ impl DaemonLink {
         Ok(())
     }
 
-    pub(crate) fn welcome(&self) -> &Welcome {
-        &self.welcome
+    pub(crate) fn daemon_id(&self) -> &str {
+        &self.info.daemon_id
     }
 
     pub(crate) fn age(&self) -> Duration {
@@ -526,23 +519,10 @@ impl DaemonLink {
     }
 
     pub(crate) fn supports_transcript_sink(&self) -> bool {
-        self.welcome
-            .capabilities
-            .iter()
-            .any(|capability| capability == "transcript_sink")
+        self.info.supports_transcript_sink
     }
-    pub(crate) fn supports_transfer(&self) -> bool {
-        self.welcome
-            .capabilities
-            .iter()
-            .any(|capability| capability == "transfer")
-    }
-
     pub(crate) fn supports_transfer_compression(&self) -> bool {
-        self.welcome
-            .capabilities
-            .iter()
-            .any(|capability| capability == "transfer_zstd")
+        self.info.supports_transfer_compression
     }
 
     pub(crate) async fn open_transfer_export(
@@ -837,11 +817,12 @@ impl DaemonLink {
         Ok(value)
     }
 
-    pub(crate) fn cached_info(&self) -> Option<remote_exec_proto::rpc::TargetInfoResponse> {
-        self.cached_info
-            .read()
-            .expect("daemon metadata lock poisoned")
-            .clone()
+    pub(crate) fn info(&self) -> &remote_exec_proto::rpc::TargetInfoResponse {
+        &self.info
+    }
+
+    pub(crate) fn cached_info(&self) -> Arc<remote_exec_proto::rpc::TargetInfoResponse> {
+        self.info.clone()
     }
 
     #[cfg(test)]
@@ -857,21 +838,6 @@ impl DaemonLink {
             .ping(timeout)
             .await
             .map_err(|error| transport_error("daemon", error.into()))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn target_info(
-        &self,
-        timeout: Duration,
-    ) -> Result<remote_exec_proto::rpc::TargetInfoResponse, DaemonClientError> {
-        let info: remote_exec_proto::rpc::TargetInfoResponse = self
-            .rpc_with_timeout(RpcOperation::TargetInfo, &(), timeout)
-            .await?;
-        *self
-            .cached_info
-            .write()
-            .expect("daemon metadata lock poisoned") = Some(info.clone());
-        Ok(info)
     }
 
     pub(crate) async fn attach_exec(
@@ -1320,10 +1286,6 @@ fn mux_config() -> Config {
     Config::default()
 }
 
-fn capabilities() -> Vec<String> {
-    vec!["mux".to_string(), "rpc".to_string(), "forward".to_string()]
-}
-
 fn metadata_instance_id(value: &str) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     if let Some(raw) = value.strip_prefix("inst_") {
@@ -1371,6 +1333,7 @@ pub(crate) fn test_metadata(
         },
         supports_image_read: true,
         supports_transfer_compression: false,
+        supports_transcript_sink: true,
     }
 }
 
@@ -1532,7 +1495,6 @@ mod tests {
                 daemon_id: "slow-daemon".to_string(),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
                 connection_id: "slow-connection".to_string(),
-                capabilities: vec!["rpc".to_string()],
                 metadata: test_metadata("slow-daemon", &format!("inst_{}", hex_id(&[7; 16]))),
             };
             let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
@@ -1673,7 +1635,7 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.welcome().daemon_id, "daemon-a");
+        assert_eq!(link.daemon_id(), "daemon-a");
         drop(link);
 
         // Without an expected identity the primary is valid, and remains first.
@@ -1681,7 +1643,7 @@ mod tests {
         let primary = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(primary.welcome().daemon_id, "wrong-daemon");
+        assert_eq!(primary.daemon_id(), "wrong-daemon");
 
         let _ = wrong_shutdown.send(());
         let _ = right_shutdown.send(());
@@ -1728,7 +1690,7 @@ mod tests {
                 .await
                 .unwrap();
         rebound.ping().await.unwrap();
-        assert_eq!(rebound.welcome.daemon_id, "daemon-b");
+        assert_eq!(rebound.daemon_id(), "daemon-b");
         drop(rebound);
         let _ = first_shutdown.send(());
         let _ = second_shutdown.send(());
@@ -1856,7 +1818,7 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.welcome().daemon_id, "daemon-a");
+        assert_eq!(link.daemon_id(), "daemon-a");
 
         let _ = shutdown_tx.send(());
         let _ = server.await;
@@ -1917,13 +1879,10 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &target_config(addr), "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.welcome().daemon_id, "daemon-a");
+        assert_eq!(link.daemon_id(), "daemon-a");
 
         link.ping().await.unwrap();
-        let info = link
-            .target_info(std::time::Duration::from_secs(10))
-            .await
-            .unwrap();
+        let info = link.cached_info();
         assert_eq!(info.target, "builder-a");
         assert!(!info.identity.daemon_version.is_empty());
 
@@ -1953,7 +1912,7 @@ mod tests {
 
         link.ping().await.unwrap();
         assert_eq!(
-            link.cached_info().unwrap().daemon_instance_id,
+            link.cached_info().daemon_instance_id,
             info.daemon_instance_id
         );
 
@@ -2071,7 +2030,6 @@ pub(crate) mod health_tests {
                 daemon_id: "test".into(),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
                 connection_id: "test".into(),
-                capabilities: vec!["rpc".into()],
                 metadata: test_metadata("test", &format!("inst_{}", hex_id(&[1; 16]))),
             },
         )

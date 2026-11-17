@@ -188,7 +188,6 @@ std::string hello_body(const std::string& broker) {
     remote_exec::wire::Hello hello;
     hello.protocol_version = remote_exec::contract::kProtocolVersion;
     hello.broker_id = broker;
-    hello.capabilities.push_back("mux");
     return remote_exec::wire::encode(hello).dump();
 }
 
@@ -461,7 +460,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
     activate_candidate(client, sockets[1], control, welcome);
     std::uint32_t request;
     TEST_ASSERT(client.open_stream(&request));
-    const auto frame = request_frame(MessageKind::TargetInfoRequest, "null");
+    const auto frame = request_frame(MessageKind::FileReadRequest, "null");
     TEST_ASSERT(client.write_stream(request, frame.data(), frame.size()));
     auto batch = client.take_output();
     remote_exec::mux::FrameHeader fatal;
@@ -826,7 +825,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     test_fs::remove_all(root);
 }
 
-void test_handshake_control_and_target_info() {
+void test_handshake_control_and_metadata() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-file-rpc");
     test_fs::create_directories(root);
     DaemonConfig config;
@@ -842,7 +841,7 @@ void test_handshake_control_and_target_info() {
     AppMetadata metadata;
     metadata.daemon_instance_id = "cpp-mux-instance";
     metadata.hostname = "cpp-mux-host";
-    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities = detect_daemon_capabilities(config);
     metadata.capabilities.supports_pty = false;
 
     AppSandboxState sandbox;
@@ -899,7 +898,7 @@ void test_handshake_control_and_target_info() {
     pump(client, client_fd);
 
     const std::vector<std::uint8_t> target_request =
-        request_frame(MessageKind::TargetInfoRequest, "null");
+        request_frame(MessageKind::FileReadRequest, "null");
     std::uint32_t premature = 0U;
     TEST_ASSERT(client.open_stream(&premature));
     TEST_ASSERT(client.write_stream(premature, target_request.data(), target_request.size()));
@@ -937,6 +936,10 @@ void test_handshake_control_and_target_info() {
     TEST_ASSERT(welcome.value("daemon_id", std::string()) == "cpp-mux-daemon");
     TEST_ASSERT(welcome.value("instance_id", std::string()).size() == 32U);
     TEST_ASSERT(welcome.value("connection_id", std::string()).size() > 0U);
+    TEST_ASSERT(welcome.find("capabilities") == welcome.end());
+    TEST_ASSERT(!welcome["metadata"].value("supports_exec", true));
+    TEST_ASSERT(!welcome["metadata"].value("supports_apply_patch", true));
+    TEST_ASSERT(!welcome["metadata"].value("supports_transcript_sink", true));
 
     TEST_ASSERT(
         wait_event(client, client_fd, EventType::StreamReset, rejected, 3000UL, &premature_reset)
@@ -953,8 +956,8 @@ void test_handshake_control_and_target_info() {
     MessageKind target_kind = MessageKind::Error;
     std::vector<std::uint8_t> target_body;
     TEST_ASSERT(read_one(client, client_fd, target_stream, &target_kind, &target_body));
-    TEST_ASSERT(target_kind == MessageKind::TargetInfoResponse);
-    Json target = Json::parse(bytes_string(target_body), nullptr, false);
+    TEST_ASSERT(target_kind == MessageKind::Error);
+    const Json target = welcome["metadata"];
     TEST_ASSERT(!target.is_discarded());
     TEST_ASSERT(target.value("target", std::string()) == "cpp-mux-test");
     TEST_ASSERT(target.value("daemon_instance_id", std::string()) == "cpp-mux-instance");
@@ -1235,9 +1238,9 @@ void test_handshake_control_and_target_info() {
     native_ping(client, client_fd, 8U);
     std::uint32_t independent = 0U;
     TEST_ASSERT(client.open_stream(&independent));
-    send_json(client, client_fd, independent, MessageKind::TargetInfoRequest, "null");
+    send_json(client, client_fd, independent, MessageKind::FileReadRequest, "null");
     TEST_ASSERT(read_one(client, client_fd, independent, &target_kind, &target_body));
-    TEST_ASSERT(target_kind == MessageKind::TargetInfoResponse);
+    TEST_ASSERT(target_kind == MessageKind::Error);
     TEST_ASSERT(
         wait_event(client, client_fd, EventType::StreamReset, empty_preface, 11000UL, &reset)
     );
@@ -1482,17 +1485,7 @@ void test_transcript_sink_over_mux() {
     activate_candidate(client, client_fd, control, welcome_body);
     const Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
     TEST_ASSERT(!welcome.is_discarded());
-    bool has_sink = false;
-    const Json& capabilities = welcome["capabilities"];
-    if (capabilities.is_array()) {
-        for (std::size_t i = 0U; i < capabilities.size(); ++i) {
-            if (capabilities[i].is_string()
-                && capabilities[i].get<std::string>() == "transcript_sink") {
-                has_sink = true;
-            }
-        }
-    }
-    TEST_ASSERT(has_sink);
+    TEST_ASSERT(welcome["metadata"].value("supports_transcript_sink", false));
 
     std::uint32_t sink = 0U;
     TEST_ASSERT(client.open_stream(&sink));
@@ -2869,9 +2862,9 @@ void test_exec_rpc_over_mux() {
     native_ping(client, client_fd, 401U);
     std::uint32_t sibling = 0U;
     TEST_ASSERT(client.open_stream(&sibling));
-    send_json(client, client_fd, sibling, MessageKind::TargetInfoRequest, "null");
+    send_json(client, client_fd, sibling, MessageKind::FileReadRequest, "null");
     TEST_ASSERT(read_one(client, client_fd, sibling, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TargetInfoResponse);
+    TEST_ASSERT(kind == MessageKind::Error);
     TEST_ASSERT(pending_frames[capture_stream].empty());
     // Release is source-owned once accepted. Its waiter can reset while file
     // removal retries; retrying the business request joins the same work.
@@ -3516,7 +3509,6 @@ int run_mux_client(
     remote_exec::wire::Hello hello;
     hello.protocol_version = remote_exec::contract::kProtocolVersion;
     hello.broker_id = "cpp-mux-interop-client";
-    hello.capabilities.push_back("mux");
     send_json(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
 
     MessageKind kind = MessageKind::Error;
@@ -3538,21 +3530,7 @@ int run_mux_client(
 
     native_ping(client, fd, 7U);
 
-    std::uint32_t target_stream = 0U;
-    TEST_ASSERT(client.open_stream(&target_stream));
-    pump(client, fd);
-    send_json(client, fd, target_stream, MessageKind::TargetInfoRequest, "null");
-    TEST_ASSERT(read_one(client, fd, target_stream, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TargetInfoResponse);
-    remote_exec::wire::TargetInfoResponse target;
-    TEST_ASSERT(
-        remote_exec::wire::decode(
-            Json::parse(bytes_string(body), nullptr, false),
-            &target,
-            &decode_error
-        )
-    );
-    TEST_ASSERT(target.target == expected_target);
+    TEST_ASSERT(welcome.metadata.target == expected_target);
 
     remote_exec::wire::ExecStartRequest start;
     start.cmd = "printf cpp-mux-interop";
@@ -4369,7 +4347,7 @@ int main(int argc, char** argv) {
     test_consumed_source_chunks_release_real_storage();
     test_driver_retry_budget_and_fair_pump();
     test_candidate_commit_fences_queued_rpc_without_renewing_owner();
-    test_handshake_control_and_target_info();
+    test_handshake_control_and_metadata();
     test_transcript_sink_over_mux();
     test_transcript_rotation_releases_quota_over_mux();
     test_transfer_writer_terminal_ownership();

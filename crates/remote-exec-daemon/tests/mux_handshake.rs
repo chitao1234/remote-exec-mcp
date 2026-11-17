@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use remote_exec_mux::{RpcOperation, read_response_json, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::TargetInfoResponse;
 use remote_exec_proto::wire_contract::Activate;
 
 mod support;
@@ -16,17 +15,22 @@ async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business(
         candidate.welcome.metadata.daemon_id,
         candidate.welcome.daemon_id
     );
-    let mut premature = candidate.write_request(RpcOperation::TargetInfo, &()).await;
+    let mut premature = candidate
+        .write_request(
+            RpcOperation::FileRead,
+            &serde_json::json!({"path": "missing"}),
+        )
+        .await;
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            read_response_json::<TargetInfoResponse>(&mut premature, RpcOperation::TargetInfo),
+            read_response_json::<serde_json::Value>(&mut premature, RpcOperation::FileRead),
         )
         .await
         .is_err(),
         "candidate dispatched a business request before Activate"
     );
-    assert_eq!(incumbent.target_info().await.target, "candidate-host");
+    incumbent.assert_alive().await;
     write_json(
         &mut candidate.control,
         MessageKind::Activate,
@@ -39,12 +43,12 @@ async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business(
     tokio::time::timeout(Duration::from_secs(2), candidate.client.wait_closed())
         .await
         .unwrap();
-    assert_eq!(incumbent.target_info().await.target, "candidate-host");
+    incumbent.assert_alive().await;
 
     let cancelled = fixture.connect_candidate_as("owner").await.unwrap();
     cancelled.client.close();
     cancelled.client.wait_closed().await;
-    assert_eq!(incumbent.target_info().await.target, "candidate-host");
+    incumbent.assert_alive().await;
 }
 
 #[tokio::test]
@@ -58,10 +62,10 @@ async fn only_one_candidate_can_replace_the_connection_they_both_observed() {
         .await
         .unwrap();
     stale.activate().await.unwrap_err();
-    assert_eq!(first.target_info().await.target, "candidate-host");
+    first.assert_alive().await;
     // A fresh candidate observes the new incumbent and can recover immediately.
     let replacement = fixture.connect_mux_as("owner").await.unwrap();
-    assert_eq!(replacement.target_info().await.target, "candidate-host");
+    replacement.assert_alive().await;
 }
 
 #[tokio::test]
@@ -86,7 +90,7 @@ async fn a_committed_candidate_does_not_revive_the_incumbent_if_its_ack_is_aband
     candidate.client.close();
     candidate.client.wait_closed().await;
     let fresh = fixture.connect_mux_as("owner").await.unwrap();
-    assert_eq!(fresh.target_info().await.target, "candidate-host");
+    fresh.assert_alive().await;
     assert!(incumbent.client.is_closed());
 }
 
@@ -110,7 +114,7 @@ async fn active_transports_hold_their_admission_slot_until_the_driver_closes() {
         fixture.connect_candidate_as("owner").await.is_err(),
         "an active transport failed to consume max_connections"
     );
-    assert_eq!(first.target_info().await.target, "one-connection");
+    first.assert_alive().await;
     first.client.close();
     first.client.wait_closed().await;
     let next = tokio::time::timeout(Duration::from_secs(2), async {
@@ -123,7 +127,7 @@ async fn active_transports_hold_their_admission_slot_until_the_driver_closes() {
     })
     .await
     .unwrap();
-    assert_eq!(next.target_info().await.target, "one-connection");
+    next.assert_alive().await;
 }
 
 #[cfg(feature = "tls")]

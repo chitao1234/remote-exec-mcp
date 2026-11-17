@@ -1316,11 +1316,7 @@ pub(crate) fn bound_exec_link(
     let link = backend.daemon_link().ok_or_else(|| {
         DaemonClientError::Transport(anyhow::anyhow!("execution endpoint is reconnecting"))
     })?;
-    let info = link.cached_info().ok_or_else(|| {
-        DaemonClientError::Transport(anyhow::anyhow!(
-            "execution endpoint identity is unavailable"
-        ))
-    })?;
+    let info = link.cached_info();
     if info.daemon_id != identity.0 {
         return Err(DaemonClientError::Transport(anyhow::anyhow!(
             "execution endpoint selects another daemon principal"
@@ -1382,7 +1378,7 @@ async fn release_source(
                 // gone. An RPC/auth UnknownSession never substitutes for ExecReleased.
                 if backend
                     .daemon_link()
-                    .and_then(|link| link.cached_info())
+                    .map(|link| link.cached_info())
                     .is_some_and(|info| {
                         info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
                     })
@@ -1446,7 +1442,7 @@ async fn relay_loop(
             Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
                 let reason = if backend
                     .daemon_link()
-                    .and_then(|link| link.cached_info())
+                    .map(|link| link.cached_info())
                     .is_some_and(|info| {
                         info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
                     }) {

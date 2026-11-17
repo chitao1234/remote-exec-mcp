@@ -55,9 +55,6 @@ MuxRpc::Result MuxRpc::dispatch(
     remote_exec::contract::MessageKind request_kind,
     const Json& body
 ) const {
-    if (request_kind == remote_exec::contract::MessageKind::TargetInfoRequest) {
-        return target_info();
-    }
     if (request_kind == remote_exec::contract::MessageKind::FileReadRequest) {
         remote_exec::wire::FileReadRequest request;
         std::string error;
@@ -101,7 +98,7 @@ MuxRpc::Result MuxRpc::dispatch(
     return make_error("bad_request", "unexpected mux request kind");
 }
 
-MuxRpc::Result MuxRpc::target_info() const {
+remote_exec::wire::TargetInfoResponse MuxRpc::target_info(bool supports_transcript_sink) const {
     remote_exec::wire::TargetInfoResponse info;
     info.target = target_;
     info.daemon_id = daemon_id_;
@@ -116,6 +113,7 @@ MuxRpc::Result MuxRpc::target_info() const {
     info.capabilities.supports_port_forward = capabilities_.supports_port_forward;
     info.capabilities.supports_file_tools = capabilities_.supports_file_tools;
     info.supports_image_read = capabilities_.supports_image_read;
+    info.supports_transcript_sink = supports_transcript_sink;
     info.supports_transfer_compression = capabilities_.supports_transfer_compression;
     const auto bucket = [](const YieldTimeOperationConfig& config) {
         remote_exec::wire::ExecYieldTime value;
@@ -127,10 +125,7 @@ MuxRpc::Result MuxRpc::target_info() const {
     info.exec_yield_policy.exec_command = bucket(yield_time_.exec_command);
     info.exec_yield_policy.write_stdin_poll = bucket(yield_time_.write_stdin_poll);
     info.exec_yield_policy.write_stdin_input = bucket(yield_time_.write_stdin_input);
-    Result result;
-    result.ok = true;
-    result.body = remote_exec::wire::encode(info);
-    return result;
+    return info;
 }
 
 MuxRpc::Result MuxRpc::file_read(const remote_exec::wire::FileReadRequest& request) const {

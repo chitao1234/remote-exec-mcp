@@ -136,7 +136,7 @@ async fn json_response_validation_aborts_bad_bodies_but_preserves_typed_errors()
         } else {
             write_frame(
                 &mut response,
-                RpcOperation::TargetInfo.response_kind(),
+                RpcOperation::FileRead.response_kind(),
                 b"invalid-json",
             )
             .await
@@ -144,7 +144,7 @@ async fn json_response_validation_aborts_bad_bodies_but_preserves_typed_errors()
         }
         response.shutdown().await.unwrap();
         let result =
-            read_response_json::<serde_json::Value>(&mut request, RpcOperation::TargetInfo).await;
+            read_response_json::<serde_json::Value>(&mut request, RpcOperation::FileRead).await;
         if remote_error {
             assert!(matches!(result, Err(RpcError::Remote(_))));
             assert!(
@@ -461,7 +461,7 @@ async fn cancelling_the_shared_rpc_response_wait_after_request_fin_aborts_the_st
     let (client, _incoming, _) = start_client(Box::new(left), Config::default());
     let (server, mut incoming, _) = start_server(Box::new(right), Config::default());
     let mut request = client.open_stream().await.unwrap();
-    remote_exec_mux::write_request(&mut request, remote_exec_mux::RpcOperation::TargetInfo, &())
+    remote_exec_mux::write_request(&mut request, remote_exec_mux::RpcOperation::FileRead, &())
         .await
         .unwrap();
     request.shutdown().await.unwrap();
@@ -470,8 +470,7 @@ async fn cancelling_the_shared_rpc_response_wait_after_request_fin_aborts_the_st
     let mut fin = [0; 1];
     assert_eq!(peer.read(&mut fin).await.unwrap(), 0);
     let waiting = tokio::spawn(async move {
-        remote_exec_mux::read_response(&mut request, remote_exec_mux::RpcOperation::TargetInfo)
-            .await
+        remote_exec_mux::read_response(&mut request, remote_exec_mux::RpcOperation::FileRead).await
     });
     client.ping(Duration::from_secs(2)).await.unwrap();
     waiting.abort();

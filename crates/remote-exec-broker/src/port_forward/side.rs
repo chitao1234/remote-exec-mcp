@@ -123,9 +123,9 @@ impl SideHandle {
         &self,
         link: &crate::daemon_link::DaemonLink,
     ) -> anyhow::Result<()> {
-        let matches = link.cached_info().is_some_and(|info| {
-            info.daemon_id == self.daemon_id && info.daemon_instance_id == self.daemon_instance_id
-        });
+        let info = link.cached_info();
+        let matches =
+            info.daemon_id == self.daemon_id && info.daemon_instance_id == self.daemon_instance_id;
         if matches {
             return Ok(());
         }

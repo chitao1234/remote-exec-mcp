@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use remote_exec_proto::rpc::{
-    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
-    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, TargetInfoResponse,
+    FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
+    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -19,13 +18,6 @@ pub(crate) struct TargetBackend {
 trait TargetBackendClient: Send + Sync {
     fn forward_cleanup_handle(&self) -> ForwardCleanupHandle;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
-
-    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>>;
-
-    fn start_exec<'a>(
-        &'a self,
-        req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>>;
 
     fn open_transcript_sink<'a>(
         &'a self,
@@ -87,12 +79,6 @@ impl TargetBackend {
         self.client.shutdown().await;
     }
 
-    pub(crate) async fn start_exec(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
-        self.client.start_exec(req).await
-    }
     pub(crate) fn remote(client: DaemonClient) -> Self {
         Self::new(client)
     }
@@ -105,10 +91,6 @@ impl TargetBackend {
         Self {
             client: Arc::new(client),
         }
-    }
-
-    pub(crate) async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        self.client.target_info().await
     }
 
     pub(crate) async fn open_transcript_sink(
@@ -183,16 +165,6 @@ impl TargetBackendClient for DaemonClient {
         Box::pin(DaemonClient::shutdown(self))
     }
 
-    fn start_exec<'a>(
-        &'a self,
-        req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>> {
-        Box::pin(DaemonClient::start_exec(self, req))
-    }
-    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::target_info(self))
-    }
-
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
@@ -260,16 +232,6 @@ impl TargetBackendClient for LocalDaemonClient {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(LocalDaemonClient::shutdown(self))
-    }
-
-    fn start_exec<'a>(
-        &'a self,
-        req: &'a ExecStartRequest,
-    ) -> BoxFuture<'a, Result<crate::daemon_link::PendingExecStart, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::start_exec(self, req))
-    }
-    fn target_info(&self) -> BoxFuture<'_, Result<TargetInfoResponse, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::target_info(self))
     }
 
     fn patch_apply<'a>(

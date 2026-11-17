@@ -87,8 +87,7 @@ async fn exec_policy_is_advertised_without_delaying_control_acknowledgements() {
         "[yield_time.exec_command]\ndefault_ms = 3000\nmax_ms = 3000\nmin_ms = 3000\n",
     )
     .await;
-    let info: remote_exec_proto::rpc::TargetInfoResponse =
-        fixture.rpc("/v1/target-info", &()).await;
+    let info = fixture.metadata().await;
     assert_eq!(info.exec_yield_policy.exec_command.default_ms, 3000);
     assert_eq!(info.exec_yield_policy.exec_command.min_ms, 3000);
     assert_eq!(info.exec_yield_policy.exec_command.max_ms, 3000);

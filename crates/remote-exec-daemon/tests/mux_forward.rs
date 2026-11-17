@@ -773,7 +773,7 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
         .await
         .is_err()
     );
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
     stream
         .write_all(&payload[payload.len() - 1..])
         .await
@@ -844,7 +844,7 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
             .unwrap()
             .unwrap();
     assert_eq!(length, 0);
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 #[tokio::test]
@@ -888,7 +888,7 @@ async fn remove_ack_closes_an_active_tcp_connector_lane() {
         Ok(0) | Err(_) => {}
         Ok(length) => panic!("removed TCP lane still delivered {length} bytes"),
     }
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 #[tokio::test]
@@ -924,7 +924,7 @@ async fn remove_ack_drops_udp_connector_peer_sockets_and_resets_the_lane() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 #[tokio::test]

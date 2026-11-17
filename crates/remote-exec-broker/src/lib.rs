@@ -25,7 +25,7 @@ pub use config::{BrokerConfig, ValidatedBrokerConfig};
 pub use logging::init_logging;
 pub use startup::{build_state, run};
 pub use state::BrokerState;
-pub use target::{CachedDaemonInfo, TargetHandle};
+pub use target::TargetHandle;
 
 pub fn install_crypto_provider() -> anyhow::Result<()> {
     broker_tls::install_crypto_provider()

@@ -1,11 +1,4 @@
 {
   "earliest_offset": 4,
-  "total_bytes": 20,
-  "gaps": [
-    {
-      "from_offset": 4,
-      "to_offset": 8,
-      "reason": "transcript_trim"
-    }
-  ]
+  "total_bytes": 20
 }

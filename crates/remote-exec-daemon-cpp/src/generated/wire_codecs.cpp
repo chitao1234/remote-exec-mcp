@@ -2365,23 +2365,6 @@ bool decode(const Json& value, Hello* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("capabilities");
-        if (it == value.end()) {
-            return fail("Hello.capabilities is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("Hello.capabilities must be an array", error);
-        }
-        out->capabilities.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "Hello.capabilities", error)) {
-                return false;
-            }
-            out->capabilities.push_back(std::move(element));
-        }
-    }
     return true;
 }
 
@@ -2389,10 +2372,6 @@ Json encode(const Hello& value) {
     Json out = Json::object();
     out["protocol_version"] = value.protocol_version;
     out["broker_id"] = value.broker_id;
-    out["capabilities"] = Json::array();
-    for (const auto& item : value.capabilities) {
-        out["capabilities"].push_back(item);
-    }
     return out;
 }
 
@@ -2881,23 +2860,6 @@ bool decode(const Json& value, ReplayInfo* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("gaps");
-        if (it == value.end()) {
-            return fail("ReplayInfo.gaps is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("ReplayInfo.gaps must be an array", error);
-        }
-        out->gaps.clear();
-        for (const auto& item : (*it)) {
-            GapInfo element{};
-            if (!decode(item, &element, error)) {
-                return false;
-            }
-            out->gaps.push_back(std::move(element));
-        }
-    }
     return true;
 }
 
@@ -2905,10 +2867,6 @@ Json encode(const ReplayInfo& value) {
     Json out = Json::object();
     out["earliest_offset"] = value.earliest_offset;
     out["total_bytes"] = value.total_bytes;
-    out["gaps"] = Json::array();
-    for (const auto& item : value.gaps) {
-        out["gaps"].push_back(encode(item));
-    }
     return out;
 }
 
@@ -3153,6 +3111,20 @@ bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
         }
     }
     {
+        const auto it = value.find("supports_transcript_sink");
+        if (it == value.end()) {
+            return fail("TargetInfoResponse.supports_transcript_sink is required", error);
+        }
+        if (!decode_bool(
+                *it,
+                &out->supports_transcript_sink,
+                "TargetInfoResponse.supports_transcript_sink",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
         const auto it = value.find("supports_transfer_compression");
         if (it != value.end()) {
             if (!decode_bool(
@@ -3189,6 +3161,7 @@ Json encode(const TargetInfoResponse& value) {
         }
     }
     out["supports_image_read"] = value.supports_image_read;
+    out["supports_transcript_sink"] = value.supports_transcript_sink;
     out["supports_transfer_compression"] = value.supports_transfer_compression;
     return out;
 }
@@ -3780,23 +3753,6 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("capabilities");
-        if (it == value.end()) {
-            return fail("Welcome.capabilities is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("Welcome.capabilities must be an array", error);
-        }
-        out->capabilities.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "Welcome.capabilities", error)) {
-                return false;
-            }
-            out->capabilities.push_back(std::move(element));
-        }
-    }
-    {
         const auto it = value.find("metadata");
         if (it == value.end()) {
             return fail("Welcome.metadata is required", error);
@@ -3814,10 +3770,6 @@ Json encode(const Welcome& value) {
     out["daemon_id"] = value.daemon_id;
     out["instance_id"] = encode(value.instance_id);
     out["connection_id"] = value.connection_id;
-    out["capabilities"] = Json::array();
-    for (const auto& item : value.capabilities) {
-        out["capabilities"].push_back(item);
-    }
     out["metadata"] = encode(value.metadata);
     return out;
 }

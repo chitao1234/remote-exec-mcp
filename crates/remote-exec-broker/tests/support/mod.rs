@@ -181,7 +181,6 @@ pub async fn wait_until_ready_mux(
                             protocol_version:
                                 remote_exec_proto::generated::contract::PROTOCOL_VERSION,
                             broker_id: "readiness-probe".to_string(),
-                            capabilities: vec!["mux".to_string()],
                         },
                     )
                     .await?;

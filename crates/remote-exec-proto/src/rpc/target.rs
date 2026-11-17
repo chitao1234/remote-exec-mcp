@@ -38,6 +38,7 @@ pub struct TargetInfoResponse {
     #[serde(flatten)]
     pub capabilities: TargetCapabilities,
     pub supports_image_read: bool,
+    pub supports_transcript_sink: bool,
     #[serde(default)]
     pub supports_transfer_compression: bool,
 }

@@ -9,7 +9,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "generated/wire_types.h"
 #include "platform/basic_mutex.h"
@@ -17,14 +16,6 @@
 class BlockingPool;
 class EventLoop;
 #include "platform/scoped_file.h"
-
-struct ExecReplayGap {
-    ExecReplayGap() : from_offset(0U), to_offset(0U) {}
-    ExecReplayGap(std::uint64_t from, std::uint64_t to) : from_offset(from), to_offset(to) {}
-
-    std::uint64_t from_offset;
-    std::uint64_t to_offset;
-};
 
 // Bounded, offset-addressable replay log for one exec session. Output is
 // stored in a private circular file under the session directory; attach streams
@@ -39,7 +30,7 @@ public:
     ExecReplayLog& operator=(const ExecReplayLog&) = delete;
 
     bool append(const std::string& text);
-    bool trim_to(std::uint64_t through_offset, bool record_gap);
+    bool trim_to(std::uint64_t through_offset);
     // Runtime I/O for a source shares one serial queue, including attachment
     // reads and trimming. The active work remains owned while pool admission
     // waits; availability notification is its only retry path.
@@ -65,13 +56,12 @@ public:
     std::uint64_t version() const;
 
     struct Snapshot {
-        Snapshot() : discarded(false), earliest_offset(0U), total_bytes(0U), terminal(), gaps() {}
+        Snapshot() : discarded(false), earliest_offset(0U), total_bytes(0U), terminal() {}
 
         bool discarded;
         std::uint64_t earliest_offset;
         std::uint64_t total_bytes;
         std::shared_ptr<const remote_exec::wire::SourceTerminal> terminal;
-        std::vector<ExecReplayGap> gaps;
     };
     Snapshot snapshot() const;
 
@@ -91,13 +81,12 @@ private:
     void changed_locked();
     bool open_file();
     void close_file();
-    bool trim_to_locked(std::uint64_t through_offset, bool record_overflow);
+    bool trim_to_locked(std::uint64_t through_offset);
     bool seek_to(std::uint64_t offset);
     bool utf8_boundary_at_or_before(std::uint64_t target, std::uint64_t* aligned);
     bool read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
     struct IoWork;
     void dispatch_io(const std::shared_ptr<IoWork>& work);
-    void record_gap(std::uint64_t from_offset, std::uint64_t to_offset);
     bool remove_session_dir();
 
     mutable BasicMutex mutex_;
@@ -118,7 +107,6 @@ private:
     std::uint64_t earliest_offset_;
     std::atomic<std::uint64_t> total_bytes_;
     std::shared_ptr<const remote_exec::wire::SourceTerminal> terminal_;
-    std::vector<ExecReplayGap> gaps_;
     bool retention_active_;
     std::uint64_t retention_floor_;
     std::atomic<bool> discard_;

@@ -51,8 +51,7 @@ async fn exec_policy_is_advertised_without_delaying_control_acknowledgements() {
         "[yield_time.exec_command]\ndefault_ms = 3000\nmax_ms = 3000\nmin_ms = 3000\n",
     )
     .await;
-    let info: remote_exec_proto::rpc::TargetInfoResponse =
-        fixture.rpc("/v1/target-info", &()).await;
+    let info = fixture.metadata().await;
     assert_eq!(info.exec_yield_policy.exec_command.default_ms, 3000);
     assert_eq!(info.exec_yield_policy.exec_command.min_ms, 3000);
     assert_eq!(info.exec_yield_policy.exec_command.max_ms, 3000);
@@ -1066,7 +1065,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     // WinPTY may accept this entire input into its console queue even while the
     // child does not read it. Exercise its real writer and then explicit stop;
     // do not infer a blocked WriteFile from the command's lack of stdin reads.
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
     let mut stop = mux
         .write_request(
             RpcOperation::ExecStop,

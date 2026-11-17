@@ -3,7 +3,8 @@ mod handle;
 
 pub(crate) use dispatch::TargetBackend;
 pub(crate) use handle::CachedTargetHealthStatus;
-pub use handle::{CachedDaemonInfo, TargetHandle};
+pub use handle::TargetHandle;
+pub(crate) use handle::VerifiedTarget;
 
 pub(crate) fn ensure_expected_daemon_id(
     target_name: &str,

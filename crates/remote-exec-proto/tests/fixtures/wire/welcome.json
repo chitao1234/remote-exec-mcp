@@ -1,12 +1,8 @@
 {
-  "protocol_version": 6,
+  "protocol_version": 7,
   "daemon_id": "daemon-a",
   "instance_id": "00112233445566778899aabbccddeeff",
   "connection_id": "conn-a",
-  "capabilities": [
-    "exec",
-    "pty"
-  ],
   "metadata": {
     "exec_yield_policy": {
       "exec_command": {
@@ -38,6 +34,7 @@
     "supports_port_forward": true,
     "supports_file_tools": false,
     "supports_image_read": true,
-    "supports_transfer_compression": false
+    "supports_transfer_compression": false,
+    "supports_transcript_sink": false
   }
 }

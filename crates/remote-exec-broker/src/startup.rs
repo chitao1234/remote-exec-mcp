@@ -302,7 +302,7 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
                     if let Some(old) = previous.as_ref() {
                         if old != &info.daemon_instance_id { state.retire_previous_instance(&name, old).await; }
                     }
-                    previous = Some(info.daemon_instance_id);
+                    previous = Some(info.daemon_instance_id.clone());
                 }
                 tokio::select! { _ = cancel.cancelled() => return, changed = changes.changed() => if changed.is_err() { return; } }
             }

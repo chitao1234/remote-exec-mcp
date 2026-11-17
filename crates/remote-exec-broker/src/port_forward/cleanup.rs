@@ -196,11 +196,11 @@ impl CleanupSource {
             }
             Self::Local { link, .. } => {
                 let link = link.upgrade();
-                (link.as_ref().and_then(|link| link.cached_info()), link)
+                (link.as_ref().map(|link| link.cached_info()), link)
             }
         };
         (
-            info.map(|info| (info.daemon_id, info.daemon_instance_id)),
+            info.map(|info| (info.daemon_id.clone(), info.daemon_instance_id.clone())),
             link.filter(|link| !link.is_closed()),
         )
     }

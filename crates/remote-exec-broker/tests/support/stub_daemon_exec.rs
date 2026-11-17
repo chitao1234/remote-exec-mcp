@@ -302,7 +302,6 @@ async fn output(
                 &ReplayInfo {
                     earliest_offset: 0,
                     total_bytes: 4,
-                    gaps: Vec::new(),
                 },
             )
             .await?;
@@ -343,7 +342,6 @@ async fn output(
             &ReplayInfo {
                 earliest_offset: 100,
                 total_bytes: 103,
-                gaps: Vec::new(),
             },
         )
         .await?;
@@ -392,7 +390,6 @@ async fn output(
             &ReplayInfo {
                 earliest_offset: 0,
                 total_bytes: if initial { 16 } else { 5 },
-                gaps: Vec::new(),
             },
         )
         .await?;

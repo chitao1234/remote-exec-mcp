@@ -470,14 +470,6 @@ name = "RawData"
 id = 31
 
 [[message]]
-name = "TargetInfoRequest"
-id = 32
-
-[[message]]
-name = "TargetInfoResponse"
-id = 33
-
-[[message]]
 name = "ExecOpen"
 id = 34
 

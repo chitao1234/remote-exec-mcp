@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, mpsc::Receiver, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::canonical::TextSanitizer;
-use crate::exec::replay_log::{ReplayGap, ReplayLog};
+use crate::exec::replay_log::ReplayLog;
 
 use super::pty_filter::TerminalOutputState;
 
@@ -215,7 +215,6 @@ impl OutputState {
 pub struct ReplaySnapshot {
     pub earliest_offset: u64,
     pub total_bytes: u64,
-    pub gaps: Vec<ReplayGap>,
 }
 
 /// Session output capture shared by the pump, sessions, and consumers.
@@ -633,14 +632,13 @@ impl SessionOutput {
         ReplaySnapshot {
             earliest_offset: replay.earliest_offset(),
             total_bytes: replay.total_bytes(),
-            gaps: replay.gaps().to_vec(),
         }
     }
 
     /// Trim the replay log through an acknowledged offset.
     pub async fn acknowledge(&self, through_offset: u64) {
         let mut replay = self.inner.replay.lock().await;
-        if let Err(error) = replay.trim_to_offset(through_offset, None).await {
+        if let Err(error) = replay.trim_to_offset(through_offset).await {
             tracing::warn!(%error, "failed to trim acknowledged exec replay output");
             return;
         }
@@ -1219,7 +1217,7 @@ mod tests {
         output.acknowledge(6).await;
         let state = output.state();
         assert_eq!(state.earliest_offset, 6);
-        assert_eq!(output.replay_snapshot().await.gaps, Vec::new());
+        assert_eq!(output.read(0, 64).await.unwrap(), b"world");
     }
 
     #[tokio::test]

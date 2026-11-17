@@ -32,7 +32,7 @@ ExecReplayLog::ExecReplayLog(const std::string& session_dir, std::uint64_t windo
       output_path_(path_utils::join_path(session_dir, "output.log")),
       exit_path_(path_utils::join_path(session_dir, "exit.json")), file_(),
       window_bytes_(window_bytes), capacity_(window_bytes + 3U), earliest_offset_(0U),
-      total_bytes_(0U), terminal_(), gaps_(), retention_active_(false), retention_floor_(0U),
+      total_bytes_(0U), terminal_(), retention_active_(false), retention_floor_(0U),
       discard_(false) {
     if (window_bytes_ == 0U || capacity_ < window_bytes_
         || capacity_ > static_cast<std::uint64_t>(std::numeric_limits<long>::max()))
@@ -105,7 +105,7 @@ bool ExecReplayLog::append(const std::string& text) {
     const std::uint64_t window_floor =
         total_bytes_.load() > window_bytes_ ? total_bytes_.load() - window_bytes_ : 0U;
     if (window_floor > earliest_offset_) {
-        if (!trim_to_locked(window_floor, true)) {
+        if (!trim_to_locked(window_floor)) {
             log_message(LOG_WARN, "exec_replay", "failed to trim the exec replay window");
             close_file();
             return false;
@@ -114,16 +114,15 @@ bool ExecReplayLog::append(const std::string& text) {
     return true;
 }
 
-bool ExecReplayLog::trim_to(std::uint64_t through_offset, bool record_gap) {
+bool ExecReplayLog::trim_to(std::uint64_t through_offset) {
     BasicLockGuard lock(mutex_);
-    return trim_to_locked(through_offset, record_gap);
+    if (retention_active_)
+        through_offset = std::min(through_offset, retention_floor_);
+    return trim_to_locked(through_offset);
 }
 
-bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset, bool record_overflow) {
-    std::uint64_t target = std::min(through_offset, total_bytes_.load());
-    if (!record_overflow && retention_active_) {
-        target = std::min(target, retention_floor_);
-    }
+bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
+    const std::uint64_t target = std::min(through_offset, total_bytes_.load());
     if (target <= earliest_offset_) {
         return true;
     }
@@ -132,12 +131,6 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset, bool record_ove
         return false;
     if (aligned <= earliest_offset_) {
         return true;
-    }
-    const std::uint64_t old_earliest = earliest_offset_;
-    if (record_overflow) {
-        record_gap(old_earliest, aligned);
-    } else {
-        gaps_.clear();
     }
     earliest_offset_ = aligned;
     changed_locked();
@@ -274,7 +267,6 @@ ExecReplayLog::Snapshot ExecReplayLog::snapshot() const {
     result.earliest_offset = earliest_offset_;
     result.total_bytes = total_bytes_.load();
     result.terminal = terminal_;
-    result.gaps = gaps_;
     return result;
 }
 
@@ -339,20 +331,6 @@ bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
         size -= count;
     }
     return true;
-}
-
-void ExecReplayLog::record_gap(std::uint64_t from_offset, std::uint64_t to_offset) {
-    if (from_offset >= to_offset) {
-        return;
-    }
-    if (!gaps_.empty() && gaps_.back().to_offset == from_offset) {
-        gaps_.back().to_offset = to_offset;
-    } else {
-        // An earlier disjoint gap was separated by acknowledged data. Its
-        // history no longer describes the retained window's current prefix.
-        gaps_.clear();
-        gaps_.push_back(ExecReplayGap(from_offset, to_offset));
-    }
 }
 
 bool ExecReplayLog::remove_session_dir() {

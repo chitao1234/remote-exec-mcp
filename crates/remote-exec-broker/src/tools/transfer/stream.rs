@@ -385,13 +385,6 @@ fn unconfirmed(mut error: DomainError, cleanup_error: Option<DomainError>) -> Do
 
 async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
     let (link, timeout) = state.transfer_endpoint(target).await?;
-    if !link.supports_transfer() {
-        return Err(DomainError::new(
-            RpcErrorCode::UnknownEndpoint,
-            "target does not support streamed transfer",
-        )
-        .into());
-    }
     Ok(Endpoint { link, timeout })
 }
 

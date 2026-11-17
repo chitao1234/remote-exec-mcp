@@ -327,7 +327,6 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
             serde_json::to_vec(&ReplayInfo {
                 earliest_offset: snapshot.earliest_offset,
                 total_bytes: snapshot.total_bytes,
-                gaps: snapshot.gaps.into_iter().map(map_gap).collect(),
             })?,
         )),
         SessionEvent::Output { from_offset, text } => Ok((
@@ -351,13 +350,5 @@ fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_jso
         SessionEvent::ReadFailure(failure) => {
             Ok((MessageKind::ExecReadFailure, serde_json::to_vec(&failure)?))
         }
-    }
-}
-
-fn map_gap(gap: remote_exec_host::exec::replay_log::ReplayGap) -> GapInfo {
-    GapInfo {
-        from_offset: gap.from_offset,
-        to_offset: gap.to_offset,
-        reason: GapReason::ReplayOverflow,
     }
 }

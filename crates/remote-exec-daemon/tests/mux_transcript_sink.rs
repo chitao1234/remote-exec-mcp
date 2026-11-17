@@ -57,14 +57,7 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
 async fn transcript_sink_appends_reads_and_closes_idempotently() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
-    assert!(
-        mux.welcome
-            .capabilities
-            .iter()
-            .any(|capability| capability == "transcript_sink"),
-        "daemon should advertise transcript_sink: {:?}",
-        mux.welcome.capabilities
-    );
+    assert!(mux.welcome.metadata.supports_transcript_sink);
     let session_id = "sess_transcript_sink";
     let (mut stream, opened) = open_sink(&mux, session_id).await;
     assert_eq!(opened.received_offset, 0);
@@ -325,7 +318,7 @@ async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
     assert_eq!(opened.received_offset, 5);
     assert_eq!(append(&mut resumed, 5, b"second").await, 11);
     assert_eq!(std::fs::read(opened.path).unwrap(), b"firstsecond");
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 #[tokio::test]

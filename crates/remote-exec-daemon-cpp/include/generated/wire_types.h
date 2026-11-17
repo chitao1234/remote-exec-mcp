@@ -554,8 +554,6 @@ struct Hello {
     std::uint32_t protocol_version{};
     // Stable broker identifier.
     std::string broker_id{};
-    // Capability names the broker supports.
-    std::vector<std::string> capabilities{};
 };
 
 struct ImageReadRequest {
@@ -659,8 +657,6 @@ struct ReplayInfo {
     std::uint64_t earliest_offset{};
     // Total bytes produced.
     std::uint64_t total_bytes{};
-    // Known gaps.
-    std::vector<GapInfo> gaps{};
 };
 
 // Start a source root.
@@ -703,6 +699,7 @@ struct TargetInfoResponse {
     DaemonIdentity identity{};
     TargetCapabilities capabilities{};
     bool supports_image_read{};
+    bool supports_transcript_sink{};
     bool supports_transfer_compression{};
 };
 
@@ -830,8 +827,6 @@ struct Welcome {
     InstanceId instance_id{};
     // Opaque identifier for this broker-daemon connection.
     std::string connection_id{};
-    // Capability names the daemon supports.
-    std::vector<std::string> capabilities{};
     // Candidate metadata, validated before Activate grants business access.
     TargetInfoResponse metadata{};
 };

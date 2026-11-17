@@ -280,7 +280,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         .write_all(&payload[..payload.len() - 1])
         .await
         .unwrap();
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
     import.shutdown().await.unwrap();
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(
@@ -301,7 +301,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
             "a partial frame is not a complete write operation"
         );
     }
-    assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+    mux.assert_alive().await;
 }
 
 async fn open_single_root_import(
@@ -367,7 +367,7 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
         assert_eq!(error.code, "bad_request");
         assert_eq!(error.details["partial"]["destination_state"], "unchanged");
         assert!(!destination.exists());
-        assert_eq!(mux.target_info().await.target, DEFAULT_TEST_TARGET);
+        mux.assert_alive().await;
     }
 }
 

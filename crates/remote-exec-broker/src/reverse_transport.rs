@@ -416,15 +416,15 @@ async fn accept_reverse_io(
     .await?;
     if let Some(expected) = &target.config.expected_daemon_id {
         anyhow::ensure!(
-            &link.welcome().daemon_id == expected,
+            link.daemon_id() == expected,
             "reverse daemon `{}` welcomed as `{}` instead of expected `{expected}`",
             registration.target,
-            link.welcome().daemon_id
+            link.daemon_id()
         );
     }
     link.initialize(&registration.target, &target.config)
         .await?;
-    let claim = target.identity.claim(&link.welcome().daemon_id)?;
+    let claim = target.identity.claim(link.daemon_id())?;
     link.activate().await?;
     claim.commit();
     target.mux_link.install(Arc::new(link));
@@ -561,7 +561,6 @@ mod tests {
                 daemon_id: "daemon".into(),
                 instance_id: InstanceId([1; 16]),
                 connection_id: "permit-test".into(),
-                capabilities: Vec::new(),
                 metadata: crate::daemon_link::test_metadata(
                     "daemon",
                     "inst_01010101010101010101010101010101",

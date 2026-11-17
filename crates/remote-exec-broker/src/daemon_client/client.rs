@@ -3,9 +3,8 @@ use std::time::Duration;
 
 use remote_exec_mux::RpcOperation;
 use remote_exec_proto::rpc::{
-    ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
-    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, TargetInfoResponse,
+    FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
+    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -164,9 +163,11 @@ impl DaemonClient {
         self.link.subscribe()
     }
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
-        self.link.snapshot().link
+        self.link.current_link()
     }
-    fn rpc_link(&self) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {
+    pub(crate) fn rpc_link(
+        &self,
+    ) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {
         self.daemon_link().ok_or_else(|| {
             DaemonClientError::Transport(anyhow::anyhow!(
                 "daemon mux connection to `{}` is reconnecting",
@@ -204,18 +205,6 @@ impl DaemonClient {
         link.request_rotation();
         true
     }
-    pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        self.rpc_link()?.cached_info().ok_or_else(|| {
-            DaemonClientError::Transport(anyhow::anyhow!("daemon metadata is not initialized"))
-        })
-    }
-    pub(crate) async fn start_exec(
-        &self,
-        req: &ExecStartRequest,
-    ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
-        self.rpc_link()?.start_exec(req, self.request_timeout).await
-    }
-
     pub async fn patch_apply(
         &self,
         req: &PatchApplyRequest,
@@ -418,6 +407,69 @@ fn jittered(backoff: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slot_shares_metadata_and_retains_it_when_the_connection_closes() {
+        let (link, _handle, _inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+        let info = link.cached_info();
+        let slot = DaemonLinkSlot::default();
+        slot.install(link.clone());
+        let snapshot = slot.snapshot();
+        assert!(Arc::ptr_eq(snapshot.last_info.as_ref().unwrap(), &info));
+        assert!(Arc::ptr_eq(&slot.current_link().unwrap(), &link));
+        slot.clear(&link);
+        let offline = slot.snapshot();
+        assert!(offline.link.is_none());
+        assert!(slot.current_link().is_none());
+        assert!(Arc::ptr_eq(offline.last_info.as_ref().unwrap(), &info));
+    }
+
+    #[tokio::test]
+    async fn resolved_operation_does_not_follow_a_replaced_connection() {
+        let (old, _old_handle, _old_inbound, _old_gate) =
+            crate::daemon_link::health_tests::peer_link().await;
+        let (new, _new_handle, mut new_inbound, _new_gate) =
+            crate::daemon_link::health_tests::peer_link().await;
+        let slot = DaemonLinkSlot::default();
+        slot.install(old.clone());
+        let cancel = CancellationToken::new();
+        let (cleanup, _worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let client = DaemonClient {
+            link: slot.clone(),
+            reverse: true,
+            target_name: "test".into(),
+            request_timeout: Duration::from_secs(1),
+            _lifetime: Arc::new(ConnectionLifetime {
+                cancel,
+                slot: slot.clone(),
+                _identity: super::super::DaemonIdentityDirectory::default().target("test"),
+                task: std::sync::Mutex::new(None),
+                cleanup,
+                cleanup_task: std::sync::Mutex::new(None),
+            }),
+        };
+        let target =
+            crate::TargetHandle::unavailable(crate::target::TargetBackend::remote(client), None);
+        let resolved = target.resolve().unwrap();
+        assert!(Arc::ptr_eq(&resolved.link(), &old));
+        assert!(std::ptr::eq(resolved.info(), old.cached_info().as_ref()));
+        slot.install(new.clone());
+        assert!(old.is_closed());
+        let request = remote_exec_proto::rpc::FileReadRequest {
+            path: "unused".into(),
+            offset: None,
+            limit: 1,
+            max_bytes: 1024,
+        };
+        assert!(resolved.file_read(&request).await.is_err());
+        assert!(Arc::ptr_eq(&target.resolve().unwrap().link(), &new));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), new_inbound.recv())
+                .await
+                .is_err(),
+            "the old operation must not open an RPC stream on the replacement"
+        );
+    }
 
     #[tokio::test]
     async fn supervision_of_an_already_replaced_snapshot_returns_without_another_notification() {

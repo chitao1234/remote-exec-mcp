@@ -21,10 +21,7 @@ pub async fn open_forward(
         .daemon_link()
         .with_context(|| format!("`{}` has no mux link for forwarding", connect_side.name()))?;
     let supports_forward = |link: &crate::daemon_link::DaemonLink| {
-        link.welcome()
-            .capabilities
-            .iter()
-            .any(|capability| capability == "forward")
+        link.cached_info().capabilities.supports_port_forward
     };
     for (side, link) in [(&listen_side, &listen_link), (&connect_side, &connect_link)] {
         if !supports_forward(link) {
