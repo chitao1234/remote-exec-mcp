@@ -11,9 +11,7 @@ POSIX_CONFIG_SCRIPT := $(MAKEFILE_DIR)scripts/write_posix_config_header.sh
 POSIX_FEATURE_CPPFLAGS_SCRIPT := $(MAKEFILE_DIR)scripts/print_posix_feature_cppflags.sh
 POSIX_SOCKET_LDLIBS_SCRIPT := $(MAKEFILE_DIR)scripts/print_posix_socket_ldlibs.sh
 POSIX_OPENSSL_PROBE_SCRIPT := $(MAKEFILE_DIR)scripts/probe_openssl.sh
-POSIX_LINK_CONFIG_SCRIPT := $(MAKEFILE_DIR)scripts/write_link_config.sh
-# Record literal link inputs, including shell metacharacters in custom flags.
-posix_link_quote = '$(subst ','"'"',$(1))'
+POSIX_LINK_CONFIG_SCRIPT := $(LINK_CONFIG_SCRIPT)
 
 # POSIX builds use pthread APIs. Use the compiler-driver flag, not -lpthread, so
 # both compilation and linking get the platform's thread-aware settings.
@@ -99,7 +97,7 @@ $(foreach test,$(HOST_POSIX_TESTS),$(eval DEP_FILES += $(patsubst %.o,%.d,$(HOST
 # Rechecking the same inputs preserves its timestamp and avoids another link.
 define link_host_test
 $1.link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $$< $$@ $$(call posix_link_quote,$1) $$(call posix_link_quote,$$(HOST_CXX)) $$(call posix_link_quote,$$(HOST_TEST_CXXFLAGS)) $$(call posix_link_quote,$$(HOST_TEST_LDFLAGS)) $$(call posix_link_quote,$$(HOST_TEST_LDLIBS)) $$(call posix_link_quote,$2)
+	sh $$< $$@ $$(call link_config_quote,$1) $$(call link_config_quote,$$(HOST_CXX)) $$(call link_config_quote,$$(HOST_TEST_CXXFLAGS)) $$(call link_config_quote,$$(HOST_TEST_LDFLAGS)) $$(call link_config_quote,$$(HOST_TEST_LDLIBS)) $$(call link_config_quote,$2)
 $1: $2 $1.link-config
 	mkdir -p $$(dir $$@)
 	$$(HOST_CXX) $$(HOST_TEST_CXXFLAGS) $$(HOST_TEST_LDFLAGS) -o $$@ $2 $$(HOST_TEST_LDLIBS)
@@ -115,10 +113,10 @@ all-posix: $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET)
 apply-patch-posix: $(POSIX_APPLY_PATCH_TARGET)
 
 $(POSIX_TARGET).link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $< $@ $(call posix_link_quote,$(POSIX_TARGET)) $(call posix_link_quote,$(HOST_CXX)) $(call posix_link_quote,$(HOST_PROD_CXXFLAGS)) $(call posix_link_quote,$(HOST_PROD_LDFLAGS)) $(call posix_link_quote,$(HOST_PROD_LDLIBS)) $(call posix_link_quote,$(POSIX_OBJS))
+	sh $< $@ $(call link_config_quote,$(POSIX_TARGET)) $(call link_config_quote,$(HOST_CXX)) $(call link_config_quote,$(HOST_PROD_CXXFLAGS)) $(call link_config_quote,$(HOST_PROD_LDFLAGS)) $(call link_config_quote,$(HOST_PROD_LDLIBS)) $(call link_config_quote,$(POSIX_OBJS))
 
 $(POSIX_APPLY_PATCH_TARGET).link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $< $@ $(call posix_link_quote,$(POSIX_APPLY_PATCH_TARGET)) $(call posix_link_quote,$(HOST_CXX)) $(call posix_link_quote,$(HOST_PROD_CXXFLAGS)) $(call posix_link_quote,$(HOST_PROD_LDFLAGS)) $(call posix_link_quote,$(HOST_PROD_LDLIBS)) $(call posix_link_quote,$(POSIX_APPLY_PATCH_OBJS))
+	sh $< $@ $(call link_config_quote,$(POSIX_APPLY_PATCH_TARGET)) $(call link_config_quote,$(HOST_CXX)) $(call link_config_quote,$(HOST_PROD_CXXFLAGS)) $(call link_config_quote,$(HOST_PROD_LDFLAGS)) $(call link_config_quote,$(HOST_PROD_LDLIBS)) $(call link_config_quote,$(POSIX_APPLY_PATCH_OBJS))
 
 $(POSIX_TARGET): $(POSIX_OBJS) $(POSIX_TARGET).link-config
 	mkdir -p $(dir $@)

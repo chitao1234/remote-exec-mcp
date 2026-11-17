@@ -4,6 +4,9 @@ OBJ_DIR := $(BUILD_DIR)/obj
 COMMON_CPPFLAGS := -I$(BUILD_DIR)/generated -I$(MAKEFILE_DIR)include -I$(MAKEFILE_DIR)third_party
 BUILD_VERSION_HEADER := $(BUILD_DIR)/generated/remote_exec_cpp_build_version.h
 BUILD_VERSION_SCRIPT := $(MAKEFILE_DIR)scripts/write_build_version_header.sh
+LINK_CONFIG_SCRIPT := $(MAKEFILE_DIR)scripts/write_link_config.sh
+# Record literal inputs, including shell metacharacters in custom flags.
+link_config_quote = '$(subst ','"'"',$(1))'
 
 $(BUILD_VERSION_HEADER): $(BUILD_VERSION_SCRIPT) force-build-version
 	sh $< $@

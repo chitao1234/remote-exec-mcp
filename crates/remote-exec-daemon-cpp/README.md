@@ -462,7 +462,7 @@ Useful additional checks are:
 ```sh
 make check-windows-xp
 make check-windows-x64
-make test-host-server-streaming
+make test-host-mux-connection
 bmake check-posix
 ```
 

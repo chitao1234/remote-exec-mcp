@@ -84,7 +84,7 @@ MBEDTLS_CANDIDATE_LDLIBS =
 .if !empty(MBEDTLS_ROOT)
 MBEDTLS_CANDIDATE_LDLIBS += -L${MBEDTLS_ROOT}/lib
 .endif
-.if exists(${MBEDTLS_ROOT}/lib/libtfpsacrypto.a) || exists(${MBEDTLS_ROOT}/lib/libtfpsacrypto.so)
+.if exists(${MBEDTLS_ROOT}/lib/libtfpsacrypto.a) || exists(${MBEDTLS_ROOT}/lib/libtfpsacrypto.so) || exists(${MBEDTLS_ROOT}/lib/libtfpsacrypto.dylib)
 MBEDTLS_CANDIDATE_LDLIBS += -lmbedtls -lmbedx509 -ltfpsacrypto
 .else
 MBEDTLS_CANDIDATE_LDLIBS += -lmbedtls -lmbedx509 -lmbedcrypto
@@ -97,7 +97,9 @@ POLARSSL_CANDIDATE_LDLIBS =
 .if !empty(POLARSSL_ROOT)
 POLARSSL_CANDIDATE_LDLIBS += -L${POLARSSL_ROOT}/lib
 .endif
-.if exists(${POLARSSL_ROOT}/lib/libmbedtls.a) && !exists(${POLARSSL_ROOT}/lib/libpolarssl.a)
+.if exists(${POLARSSL_ROOT}/lib/libpolarssl.a) || exists(${POLARSSL_ROOT}/lib/libpolarssl.so) || exists(${POLARSSL_ROOT}/lib/libpolarssl.dylib)
+POLARSSL_CANDIDATE_LDLIBS += -lpolarssl
+.elif exists(${POLARSSL_ROOT}/lib/libmbedtls.a) || exists(${POLARSSL_ROOT}/lib/libmbedtls.so) || exists(${POLARSSL_ROOT}/lib/libmbedtls.dylib)
 POLARSSL_CANDIDATE_LDLIBS += -lmbedtls
 .else
 POLARSSL_CANDIDATE_LDLIBS += -lpolarssl
@@ -254,8 +256,6 @@ stress-posix:
 		i=$$((i + 1)); \
 	done
 
-test-server-streaming: ${HOST_SERVER_STREAMING_TEST_TARGET}
-
 test-host-apply-patch-cli: ${POSIX_APPLY_PATCH_TARGET} ${POSIX_APPLY_PATCH_TEST_SCRIPT}
 	sh ${POSIX_APPLY_PATCH_TEST_SCRIPT} ${POSIX_APPLY_PATCH_TARGET}
 
@@ -340,5 +340,5 @@ ${BUILD_VERSION_HEADER}: ${BUILD_VERSION_SCRIPT} force-build-version
 clean:
 	rm -rf ${BUILD_DIR}
 
-.PHONY: force-posix-link-config all all-posix apply-patch-posix check check-posix clean force-posix-config force-build-version stress-posix test-bundle-posix test-host-apply-patch-cli test-server-streaming \
+.PHONY: force-posix-link-config all all-posix apply-patch-posix check check-posix clean force-posix-config force-build-version stress-posix test-bundle-posix test-host-apply-patch-cli \
 	test-host-build-version ${HOST_TEST_PHONY_TARGETS}

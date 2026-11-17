@@ -397,7 +397,7 @@ Focused Rust commands:
 Focused C++ commands:
 
 - `make -C crates/remote-exec-daemon-cpp check-posix`
-- `make -C crates/remote-exec-daemon-cpp test-host-server-streaming`
+- `make -C crates/remote-exec-daemon-cpp test-host-mux-connection`
 - `make -C crates/remote-exec-daemon-cpp prepare-openssl-xp OPENSSL_DEPS_DIR="$PWD/crates/remote-exec-daemon-cpp/build/deps-mingw-xp"`
 - `make -C crates/remote-exec-daemon-cpp check-windows-xp OPENSSL_ROOT="$PWD/crates/remote-exec-daemon-cpp/build/deps-mingw-xp/openssl-1.1.1w"`
 - `make -C crates/remote-exec-daemon-cpp prepare-openssl-xp-1.0.x OPENSSL_DEPS_DIR="$PWD/crates/remote-exec-daemon-cpp/build/deps-mingw-xp"` when an OpenSSL 1.0.x compatibility build is required

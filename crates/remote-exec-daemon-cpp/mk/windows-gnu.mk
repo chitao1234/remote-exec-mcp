@@ -239,8 +239,11 @@ WINDOWS_VARIANT_BINARY_TAG := $(WINDOWS_VARIANT_BINARY_TAG)$(WINDOWS_TLS_BUILD_T
 
 WINDOWS_LDFLAGS ?= $(WINDOWS_TOOLCHAIN_LDFLAGS_DEFAULT)
 WINDOWS_TEST_ENV := REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $(WINDOWS_TEST_RUNNER)
-WINDOWS_VARIANT_PROD_OBJ_DIR := $(OBJ_DIR)/$(WINDOWS_VARIANT_BUILD_TAG)-prod
-WINDOWS_VARIANT_TEST_OBJ_DIR := $(OBJ_DIR)/$(WINDOWS_VARIANT_BUILD_TAG)-test
+# Both selections get explicit identities: the old untagged directory may
+# contain either feature state from builds made before this separation.
+WINDOWS_TEXT_ENCODING_OBJ_TAG := $(if $(filter on,$(TEXT_ENCODING_RESOLVED)),$(TEXT_ENCODING_BUILD_TAG),-textenc-off)
+WINDOWS_VARIANT_PROD_OBJ_DIR := $(OBJ_DIR)/$(WINDOWS_VARIANT_BUILD_TAG)$(WINDOWS_TEXT_ENCODING_OBJ_TAG)-prod
+WINDOWS_VARIANT_TEST_OBJ_DIR := $(OBJ_DIR)/$(WINDOWS_VARIANT_BUILD_TAG)$(WINDOWS_TEXT_ENCODING_OBJ_TAG)-test
 WINDOWS_VARIANT_TARGET := $(BUILD_DIR)/remote-exec-daemon-cpp-$(WINDOWS_VARIANT_BINARY_TAG).exe
 WINDOWS_VARIANT_APPLY_PATCH_TARGET := $(BUILD_DIR)/apply_patch-$(WINDOWS_VARIANT_BINARY_TAG).exe
 WINDOWS_VARIANT_PROD_CPPFLAGS := $(WINDOWS_COMMON_CPPFLAGS) $(WINDOWS_CHAR_API_CPPFLAGS) $(WINDOWS_VARIANT_VERSION_CPPFLAGS) $(WINDOWS_VARIANT_EXTRA_CPPFLAGS)
@@ -317,7 +320,10 @@ DEP_FILES += $$(WINDOWS_TEST_CASE_$1_OBJS:.o=.d)
 $(call windows_test_case_phony,$1): $$(WINDOWS_TEST_CASE_$1_BIN) $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS)
 	$$(WINDOWS_TEST_ENV) $$(WINDOWS_TEST_CASE_$1_BIN)
 
-$$(WINDOWS_TEST_CASE_$1_BIN): $$(WINDOWS_TEST_CASE_$1_OBJS) $(WINDOWS_VARIANT_BUILD_ARTIFACTS) $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS)
+$$(WINDOWS_TEST_CASE_$1_BIN).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $$< $$@ $$(call link_config_quote,$$(WINDOWS_TEST_CASE_$1_BIN)) $$(call link_config_quote,$$(WINDOWS_CXX)) $$(call link_config_quote,$$(WINDOWS_TEST_CXXFLAGS)) $$(call link_config_quote,$$(WINDOWS_LDFLAGS)) $$(call link_config_quote,$$(WINDOWS_VARIANT_LDLIBS)) $$(call link_config_quote,$$(WINDOWS_TEST_CASE_$1_OBJS)) $$(call link_config_quote,$$(WINDOWS_VARIANT_BUILD_ARTIFACTS)) $$(call link_config_quote,$$(WINDOWS_VARIANT_RUNTIME_ARTIFACTS))
+
+$$(WINDOWS_TEST_CASE_$1_BIN): $$(WINDOWS_TEST_CASE_$1_OBJS) $(WINDOWS_VARIANT_BUILD_ARTIFACTS) $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS) $$(WINDOWS_TEST_CASE_$1_BIN).link-config
 	mkdir -p $$(dir $$@)
 	$$(WINDOWS_CXX) $$(WINDOWS_TEST_CXXFLAGS) $$(WINDOWS_LDFLAGS) -o $$@ $$(WINDOWS_TEST_CASE_$1_OBJS) $$(WINDOWS_VARIANT_LDLIBS)
 endef
@@ -342,15 +348,27 @@ all-windows: $(WINDOWS_VARIANT_TARGET) $(WINDOWS_VARIANT_APPLY_PATCH_TARGET)
 
 apply-patch-windows: $(WINDOWS_VARIANT_APPLY_PATCH_TARGET)
 
-$(WINDOWS_VARIANT_TARGET): $(WINDOWS_VARIANT_OBJS) $(WINDOWS_VARIANT_BUILD_ARTIFACTS) $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS)
+$(WINDOWS_VARIANT_TARGET).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $< $@ $(call link_config_quote,$(WINDOWS_VARIANT_TARGET)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_PROD_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS)) $(call link_config_quote,$(WINDOWS_VARIANT_LDLIBS)) $(call link_config_quote,$(WINDOWS_VARIANT_OBJS)) $(call link_config_quote,$(WINDOWS_VARIANT_BUILD_ARTIFACTS)) $(call link_config_quote,$(WINDOWS_VARIANT_RUNTIME_ARTIFACTS))
+
+$(WINDOWS_VARIANT_APPLY_PATCH_TARGET).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $< $@ $(call link_config_quote,$(WINDOWS_VARIANT_APPLY_PATCH_TARGET)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_PROD_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS)) $(call link_config_quote,$(WINDOWS_VARIANT_APPLY_PATCH_LDLIBS)) $(call link_config_quote,$(WINDOWS_VARIANT_APPLY_PATCH_OBJS))
+
+$(WINDOWS_TEST_BUNDLE_RUNNER).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $< $@ $(call link_config_quote,$(WINDOWS_TEST_BUNDLE_RUNNER)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_VARIANT_TEST_CPPFLAGS)) $(call link_config_quote,$(WINDOWS_TEST_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS)) $(call link_config_quote,$(WINDOWS_TEST_BUNDLE_RUNNER_SRC))
+
+$(WINPTY_AGENT_EXE).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $< $@ $(call link_config_quote,$(WINPTY_AGENT_EXE)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_PROD_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS)) $(call link_config_quote,$(WINPTY_AGENT_OBJECTS)) '-ladvapi32 -lshell32 -luser32'
+
+$(WINDOWS_VARIANT_TARGET): $(WINDOWS_VARIANT_OBJS) $(WINDOWS_VARIANT_BUILD_ARTIFACTS) $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS) $(WINDOWS_VARIANT_TARGET).link-config
 	mkdir -p $(dir $@)
 	$(WINDOWS_CXX) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $(WINDOWS_VARIANT_OBJS) $(WINDOWS_VARIANT_LDLIBS)
 
-$(WINDOWS_VARIANT_APPLY_PATCH_TARGET): $(WINDOWS_VARIANT_APPLY_PATCH_OBJS)
+$(WINDOWS_VARIANT_APPLY_PATCH_TARGET): $(WINDOWS_VARIANT_APPLY_PATCH_OBJS) $(WINDOWS_VARIANT_APPLY_PATCH_TARGET).link-config
 	mkdir -p $(dir $@)
 	$(WINDOWS_CXX) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $(WINDOWS_VARIANT_APPLY_PATCH_OBJS) $(WINDOWS_VARIANT_APPLY_PATCH_LDLIBS)
 
-$(WINDOWS_TEST_BUNDLE_RUNNER): $(WINDOWS_TEST_BUNDLE_RUNNER_SRC)
+$(WINDOWS_TEST_BUNDLE_RUNNER): $(WINDOWS_TEST_BUNDLE_RUNNER_SRC) $(WINDOWS_TEST_BUNDLE_RUNNER).link-config
 	mkdir -p $(dir $@)
 	$(WINDOWS_CXX) $(WINDOWS_VARIANT_TEST_CPPFLAGS) $(WINDOWS_TEST_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $<
 
@@ -372,9 +390,9 @@ $(WINPTY_STATIC_LIB): $(WINPTY_LIB_OBJECTS)
 	mkdir -p $(dir $@)
 	$(WINDOWS_AR) rcs $@ $^
 
-$(WINPTY_AGENT_EXE): $(WINPTY_AGENT_OBJECTS)
+$(WINPTY_AGENT_EXE): $(WINPTY_AGENT_OBJECTS) $(WINPTY_AGENT_EXE).link-config
 	mkdir -p $(dir $@)
-	$(WINDOWS_CXX) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $^ -ladvapi32 -lshell32 -luser32
+	$(WINDOWS_CXX) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $(WINPTY_AGENT_OBJECTS) -ladvapi32 -lshell32 -luser32
 
 $(WINDOWS_VARIANT_PROD_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp | $(BUILD_VERSION_HEADER) $(WINDOWS_TLS_PROBE_TARGET)
 	mkdir -p $(dir $@)
@@ -403,6 +421,8 @@ test-windows: $(WINDOWS_VARIANT_TEST_BINS)
 
 check-windows: all-windows test-windows test-bundle-windows
 	$(WINDOWS_TEST_ENV) "$(WINDOWS_TEST_BUNDLE_RUNNER)" --list >/dev/null
+
+force-windows-link-config:
 
 windows_variant_make_args = \
 	WINDOWS_TOOLCHAIN=$1 \
@@ -507,6 +527,7 @@ WINDOWS_VARIANT_ALIAS_PHONIES := \
 	$(call windows_variant_alias_phonies,$(WINDOWS_9X_WS2_ANSI_ALIAS_NAMES))
 
 .PHONY: \
+	force-windows-link-config \
 	all-windows \
 	apply-patch-windows \
 	test-bundle-windows \
