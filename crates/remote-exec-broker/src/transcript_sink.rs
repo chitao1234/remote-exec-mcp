@@ -1,9 +1,12 @@
 //! Broker client for the local endpoint's transcript sink.
 
+use std::collections::VecDeque;
 use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
-use remote_exec_mux::{MuxStream, read_frame, write_frame, write_json};
+use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, read_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead,
@@ -13,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::target::TargetBackend;
 
-const SINK_QUEUE: usize = 32;
+pub(crate) const SINK_QUEUE: usize = 32;
 
 type SinkReadResult = anyhow::Result<(u64, u64, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
@@ -31,6 +34,25 @@ pub(crate) struct TranscriptLocation {
 pub(crate) struct RemoteTranscriptSink {
     requests: mpsc::Sender<SinkRequest>,
     request_timeout: Duration,
+}
+
+pub(crate) struct PendingTranscriptAppend {
+    response: oneshot::Receiver<anyhow::Result<TranscriptLocation>>,
+    deadline: tokio::time::Instant,
+}
+
+impl PendingTranscriptAppend {
+    pub(crate) async fn wait(&mut self) -> anyhow::Result<TranscriptLocation> {
+        tokio::time::timeout_at(self.deadline, &mut self.response)
+            .await
+            .map_err(|_| {
+                remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
+                    "transcript sink append timed out",
+                )
+            })?
+            .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?
+    }
 }
 
 enum SinkRequest {
@@ -112,12 +134,28 @@ impl RemoteTranscriptSink {
         from_offset: u64,
         bytes: &[u8],
     ) -> anyhow::Result<TranscriptLocation> {
-        self.request(|reply| SinkRequest::Append {
-            from_offset,
-            bytes: bytes.to_vec(),
-            reply,
-        })
+        self.queue_append(from_offset, bytes).await?.wait().await
+    }
+
+    pub(crate) async fn queue_append(
+        &self,
+        from_offset: u64,
+        bytes: &[u8],
+    ) -> anyhow::Result<PendingTranscriptAppend> {
+        let (reply, response) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        tokio::time::timeout_at(
+            deadline,
+            self.requests.send(SinkRequest::Append {
+                from_offset,
+                bytes: bytes.to_vec(),
+                reply,
+            }),
+        )
         .await
+        .map_err(|_| anyhow::anyhow!("transcript sink queue timed out"))?
+        .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?;
+        Ok(PendingTranscriptAppend { response, deadline })
     }
 
     pub(crate) async fn record_gap(&self, gap: GapInfo) -> anyhow::Result<TranscriptLocation> {
@@ -159,20 +197,18 @@ async fn run(
         abort: None,
         location: None,
     };
-    while let Some(request) = requests.recv().await {
+    let mut deferred = None;
+    while let Some(request) = match deferred.take() {
+        Some(request) => Some(request),
+        None => requests.recv().await,
+    } {
         match request {
             SinkRequest::Open { mut reply } => {
                 let result = serve_request(&mut reply, ensure_open(&mut manager)).await;
                 manager.complete(reply, result);
             }
-            SinkRequest::Append {
-                from_offset,
-                bytes,
-                mut reply,
-            } => {
-                let result =
-                    serve_request(&mut reply, append(&mut manager, from_offset, &bytes)).await;
-                manager.complete(reply, result);
+            request @ SinkRequest::Append { .. } => {
+                deferred = append_pipeline(&mut manager, &mut requests, request).await;
             }
             SinkRequest::Gap { gap, mut reply } => {
                 let result = serve_request(&mut reply, record_gap(&mut manager, &gap)).await;
@@ -341,69 +377,181 @@ async fn ensure_open(manager: &mut Manager) -> anyhow::Result<TranscriptLocation
     Ok(location)
 }
 
-async fn append(
+struct AppendReply {
+    through: u64,
+    reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
+}
+
+// One stream owner polls reads and writes together. Appends already accepted by
+// the relay can be sent while earlier writes await their cumulative receipt;
+// no reader task, batching timer or per-append task is needed.
+async fn append_pipeline(
     manager: &mut Manager,
-    from_offset: u64,
-    bytes: &[u8],
-) -> anyhow::Result<TranscriptLocation> {
-    let mut last_error = anyhow::anyhow!("transcript sink request failed");
-    for attempt in 0..2 {
-        ensure_open(manager).await?;
-        let stream = manager
-            .stream
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
-        match append_once(stream, from_offset, bytes).await {
-            Ok(through_offset) => {
-                let location = manager
-                    .location
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("transcript location is missing"))?;
-                location.received_offset = through_offset;
-                location.total_bytes = location.total_bytes.max(through_offset);
-                return Ok(location.clone());
+    requests: &mut mpsc::Receiver<SinkRequest>,
+    first: SinkRequest,
+) -> Option<SinkRequest> {
+    let mut replies = VecDeque::<AppendReply>::new();
+    let mut next_request = Some(first);
+    let mut barrier = None;
+    let mut sending: Option<(Vec<u8>, bool)> = None;
+    let result: anyhow::Result<()> = async {
+        let Some(SinkRequest::Append { reply, .. }) = next_request.as_mut() else {
+            unreachable!()
+        };
+        let opened = tokio::select! {
+            biased;
+            _ = reply.closed() => anyhow::bail!("transcript append waiter was cancelled"),
+            opened = ensure_open(manager) => opened?,
+        };
+        let mut next = opened.received_offset;
+        loop {
+            if let Some(SinkRequest::Append {
+                from_offset,
+                bytes,
+                reply,
+            }) = next_request.take()
+            {
+                if reply.is_closed() {
+                    anyhow::bail!("transcript append waiter was cancelled");
+                }
+                anyhow::ensure!(
+                    from_offset <= next,
+                    "transcript append starts beyond sent output"
+                );
+                let skip = next.saturating_sub(from_offset).min(bytes.len() as u64) as usize;
+                if skip == bytes.len() {
+                    let through = from_offset + bytes.len() as u64;
+                    let location = manager.location.as_ref().unwrap();
+                    if through <= location.received_offset {
+                        let _ = reply.send(Ok(location.clone()));
+                    } else {
+                        replies.push_back(AppendReply { through, reply });
+                    }
+                } else {
+                    let bytes = if skip == 0 {
+                        bytes
+                    } else {
+                        bytes[skip..].to_vec()
+                    };
+                    let header = serde_json::to_vec(&TranscriptAppendHeader {
+                        from_offset: next,
+                        length: bytes.len() as u64,
+                    })?;
+                    next += bytes.len() as u64;
+                    replies.push_back(AppendReply {
+                        through: next,
+                        reply,
+                    });
+                    manager
+                        .stream
+                        .as_mut()
+                        .unwrap()
+                        .enqueue_frame(MessageKind::TranscriptAppendHeader, &header)?;
+                    sending = Some((bytes, false));
+                }
             }
-            Err(error) => {
-                last_error = error;
-                manager.abort = None;
-                manager.stream = None;
-                manager.location = None;
-                if attempt == 1 {
-                    break;
+            if sending.is_none() && replies.is_empty() {
+                return Ok(());
+            }
+            enum Event {
+                Frame(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
+                Flushed(Result<(), remote_exec_mux::FrameError>),
+                Request(Option<SinkRequest>),
+                Cancelled,
+            }
+            let event = std::future::poll_fn(|cx| {
+                for pending in &mut replies {
+                    if pending.reply.poll_closed(cx).is_ready() {
+                        return Poll::Ready(Event::Cancelled);
+                    }
+                }
+                let stream = manager.stream.as_mut().unwrap();
+                if let Poll::Ready(frame) = Pin::new(&mut *stream).poll_frame(cx) {
+                    return Poll::Ready(Event::Frame(frame));
+                }
+                if sending.is_some() {
+                    if let Poll::Ready(result) = Pin::new(&mut *stream).poll_flush_frame(cx) {
+                        return Poll::Ready(Event::Flushed(result));
+                    }
+                } else if barrier.is_none() && replies.len() < SINK_QUEUE {
+                    if let Poll::Ready(request) = requests.poll_recv(cx) {
+                        return Poll::Ready(Event::Request(request));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            match event {
+                Event::Cancelled => anyhow::bail!("transcript append waiter was cancelled"),
+                Event::Flushed(result) => {
+                    result?;
+                    let (bytes, payload) = sending.take().unwrap();
+                    if !payload {
+                        manager
+                            .stream
+                            .as_mut()
+                            .unwrap()
+                            .enqueue_frame(MessageKind::RawData, &bytes)?;
+                        sending = Some((bytes, true));
+                    }
+                }
+                Event::Request(Some(request @ SinkRequest::Append { .. })) => {
+                    next_request = Some(request)
+                }
+                Event::Request(Some(request)) => barrier = Some(request),
+                Event::Request(None) => anyhow::bail!("transcript sink is closed"),
+                Event::Frame(frame) => {
+                    let (kind, body) = frame?;
+                    if kind == MessageKind::Error {
+                        let error: remote_exec_proto::wire_contract::Error =
+                            serde_json::from_slice(&body)?;
+                        return Err(remote_exec_mux::wire_to_domain(&error).into());
+                    }
+                    anyhow::ensure!(
+                        kind == MessageKind::TranscriptAck,
+                        "unexpected transcript append response"
+                    );
+                    let through = serde_json::from_slice::<TranscriptAck>(&body)?.through_offset;
+                    let location = manager.location.as_mut().unwrap();
+                    anyhow::ensure!(
+                        through >= location.received_offset && through <= next,
+                        "transcript acknowledgement is outside submitted output"
+                    );
+                    location.received_offset = through;
+                    location.total_bytes = location.total_bytes.max(through);
+                    for _ in 0..replies.len() {
+                        let pending = replies.pop_front().unwrap();
+                        if pending.through <= through {
+                            let _ = pending.reply.send(Ok(location.clone()));
+                        } else {
+                            replies.push_back(pending);
+                        }
+                    }
                 }
             }
         }
     }
-    Err(last_error)
-}
-
-async fn append_once(
-    stream: &mut MuxStream,
-    from_offset: u64,
-    bytes: &[u8],
-) -> anyhow::Result<u64> {
-    write_json(
-        stream,
-        MessageKind::TranscriptAppendHeader,
-        &TranscriptAppendHeader {
-            from_offset,
-            length: bytes.len() as u64,
-        },
-    )
-    .await?;
-    write_frame(stream, MessageKind::RawData, bytes).await?;
-    let (kind, body) = read_frame(stream).await?;
-    match kind {
-        MessageKind::TranscriptAck => {
-            let ack: TranscriptAck = serde_json::from_slice(&body)?;
-            Ok(ack.through_offset)
+    .await;
+    if let Err(error) = result {
+        // All accepted work on this stream shares its outcome. Reopen obtains
+        // the actual archive cursor before the source retries any missing tail.
+        for pending in replies {
+            let failure = error
+                .downcast_ref::<remote_exec_proto::error::Error>()
+                .map_or_else(
+                    || anyhow::anyhow!(error.to_string()),
+                    |error| error.clone().into(),
+                );
+            let _ = pending.reply.send(Err(failure));
         }
-        MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)?;
-            Err(remote_exec_mux::wire_to_domain(&error).into())
+        if let Some(SinkRequest::Append { reply, .. }) = next_request {
+            let _ = reply.send(Err(error));
         }
-        other => anyhow::bail!("unexpected transcript sink frame {}", other.name()),
+        manager.abort = None;
+        manager.stream = None;
+        manager.location = None;
     }
+    barrier
 }
 
 fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
@@ -413,5 +561,176 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
         total_bytes: result.total_bytes,
         earliest_offset: result.earliest_offset,
         seal: result.seal.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn later_appends_are_sent_before_the_first_receipt_and_a_read_is_a_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local: crate::config::LocalTargetConfig =
+            toml::from_str("default_workdir = \".\"").unwrap();
+        local.exec_replay.dir = root.path().join("replay");
+        let backend = TargetBackend::local(
+            crate::local::backend::LocalDaemonClient::new("pipeline-test", &local, None, false)
+                .await
+                .unwrap(),
+        );
+        let (left, right) = tokio::io::duplex(128);
+        let (client, _client_inbound, _) =
+            remote_exec_mux::start_client(Box::new(left), yamux::Config::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(right), yamux::Config::default());
+        let stream = client.open_stream().await.unwrap();
+        let (requests, mut receiver) = mpsc::channel(SINK_QUEUE);
+        let (first_reply, mut first) = oneshot::channel();
+        let (second_reply, mut second) = oneshot::channel();
+        let (duplicate_reply, mut duplicate) =
+            oneshot::channel::<anyhow::Result<TranscriptLocation>>();
+        let (read_reply, _read) = oneshot::channel();
+        let (cancel_reply, cancel_waiter) = oneshot::channel();
+        requests
+            .send(SinkRequest::Append {
+                from_offset: 3,
+                bytes: b"def".to_vec(),
+                reply: second_reply,
+            })
+            .await
+            .unwrap();
+        requests
+            .send(SinkRequest::Append {
+                from_offset: 0,
+                bytes: b"abc".to_vec(),
+                reply: duplicate_reply,
+            })
+            .await
+            .unwrap();
+        requests
+            .send(SinkRequest::Read {
+                from_offset: 0,
+                max_bytes: 6,
+                reply: read_reply,
+            })
+            .await
+            .unwrap();
+        let runner = tokio::spawn(async move {
+            let mut manager = Manager {
+                backend,
+                public_session_id: "pipeline".into(),
+                abort: Some(stream.abort_guard()),
+                stream: Some(stream),
+                location: Some(TranscriptLocation {
+                    path: "output.log".into(),
+                    received_offset: 0,
+                    total_bytes: 0,
+                    earliest_offset: 0,
+                    seal: None,
+                }),
+            };
+            let barrier = append_pipeline(
+                &mut manager,
+                &mut receiver,
+                SinkRequest::Append {
+                    from_offset: 0,
+                    bytes: b"abc".to_vec(),
+                    reply: first_reply,
+                },
+            )
+            .await;
+            assert!(matches!(barrier, Some(SinkRequest::Read { .. })));
+            assert_eq!(manager.location.as_ref().unwrap().received_offset, 6);
+            assert!(
+                append_pipeline(
+                    &mut manager,
+                    &mut receiver,
+                    SinkRequest::Append {
+                        from_offset: 6,
+                        bytes: b"ghi".to_vec(),
+                        reply: cancel_reply,
+                    }
+                )
+                .await
+                .is_none()
+            );
+            assert!(
+                manager.stream.is_none(),
+                "cancelling an unconfirmed append resets its stream"
+            );
+            manager.backend.shutdown().await;
+        });
+        // A small transport exercises partial writes while responses are read
+        // by the same owner. The peer deliberately sends no first-block ACK.
+        let mut peer = inbound.recv().await.unwrap();
+        for (from, expected) in [(0, b"abc"), (3, b"def")] {
+            let (kind, body) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut peer))
+                .await
+                .expect("append must not wait for the preceding receipt")
+                .unwrap();
+            assert_eq!(kind, MessageKind::TranscriptAppendHeader);
+            assert_eq!(
+                serde_json::from_slice::<TranscriptAppendHeader>(&body)
+                    .unwrap()
+                    .from_offset,
+                from
+            );
+            let (kind, bytes) = read_frame(&mut peer).await.unwrap();
+            assert_eq!(kind, MessageKind::RawData);
+            assert_eq!(bytes, expected);
+        }
+        assert!(matches!(
+            first.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while requests.capacity() != SINK_QUEUE {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            duplicate.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        write_json(
+            &mut peer,
+            MessageKind::TranscriptAck,
+            &TranscriptAck { through_offset: 3 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.await.unwrap().unwrap().received_offset, 3);
+        assert_eq!(duplicate.await.unwrap().unwrap().received_offset, 3);
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        write_json(
+            &mut peer,
+            MessageKind::TranscriptAck,
+            &TranscriptAck { through_offset: 6 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.await.unwrap().unwrap().received_offset, 6);
+        assert_eq!(
+            read_frame(&mut peer).await.unwrap().0,
+            MessageKind::TranscriptAppendHeader
+        );
+        assert_eq!(read_frame(&mut peer).await.unwrap().1, b"ghi");
+        drop(cancel_waiter);
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close();
+        server.close();
     }
 }

@@ -215,6 +215,11 @@ impl ExecView {
         saved.map_err(|error| {
             archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
         })?;
+        self.publish_append(through, text);
+        Ok(())
+    }
+
+    fn publish_append(&self, through: u64, text: &str) {
         let end = through + text.len() as u64;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -222,7 +227,6 @@ impl ExecView {
             cache.total = cache.total.max(end);
         }
         self.sessions.capture(&self.public_session_id, end);
-        Ok(())
     }
     async fn record_gap(&self, gap: GapInfo) -> anyhow::Result<()> {
         let _capture = self.capture_lock.lock().await;
@@ -1210,12 +1214,14 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         finish_removed_endpoint(&view, &daemon_identity.0, &sessions).await;
     }
     if let Some(backend) = &backend {
+        let abandon_capture = CancellationToken::new();
         let capture = relay_loop(
             backend.clone(),
             view.clone(),
             daemon_identity.clone(),
             daemon_session_id.clone(),
             stream.take(),
+            abandon_capture.clone(),
         );
         tokio::pin!(capture);
         let stop = async {
@@ -1231,6 +1237,10 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                     return;
                 }
             };
+            if cause == ExecCloseCause::Abandoned {
+                abandon_capture.cancel();
+                return;
+            }
             loop {
                 let result = bound_exec_link(backend, &daemon_identity);
                 if let Ok(link) = result {
@@ -1254,9 +1264,14 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         let abandoned = async {
             if let Some(cancel) = startup_cancel {
                 cancel.cancelled().await;
-                let _ = sessions
+                while let Err(error) = sessions
                     .set_intent(&view.public_session_id, ExecCloseCause::Abandoned)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%error, "preserving abandoned exec intent");
+                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                }
+                abandon_capture.cancel();
             } else {
                 std::future::pending::<()>().await;
             }
@@ -1265,10 +1280,19 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
             .snapshot(&view.public_session_id)
             .is_some_and(|record| record.completion.is_none())
         {
-            tokio::select! {_=&mut capture=>{},_ = stop=>capture.await,_=abandoned=>{
-             let completion=BrokerCompletion::SourceLost(ExecSourceLost{reason:ExecLossReason::SourceGone,error:Some(remote_exec_mux::domain_to_wire(&DomainError::new(RpcErrorCode::UnknownSession,"exec creation was abandoned before its first result"))),known_terminal:None});
-             while let Err(error)=commit_owned_completion(&view,completion.clone()).await{tracing::warn!(%error,"preserving abandoned exec result");tokio::time::sleep(RELAY_MIN_BACKOFF).await;}
-            },_ = view.cancel.cancelled()=>return}
+            tokio::pin!(stop);
+            tokio::select! {
+                _ = &mut capture => {},
+                _ = &mut stop => capture.await,
+                _ = abandoned => {
+                    // Drain only already accepted archive writes. Waiting for
+                    // source EOF here could strand an escaped descendant;
+                    // the independent Abandon release owns physical cleanup.
+                    abandon_capture.cancel();
+                    capture.await;
+                },
+                _ = view.cancel.cancelled() => return,
+            }
         }
         let Some(record) = sessions.snapshot(&view.public_session_id) else {
             return;
@@ -1358,10 +1382,16 @@ async fn release_source(
     cancel: &CancellationToken,
 ) -> bool {
     let mut backoff = RELAY_MIN_BACKOFF;
+    let mut connections = backend
+        .remote_client()
+        .map(|client| client.subscribe_connection());
     loop {
         if cancel.is_cancelled() {
             return false;
         }
+        let previous = connections
+            .as_mut()
+            .and_then(|changes| changes.borrow_and_update().link.clone());
         let result = match bound_exec_link(backend, identity) {
             Ok(link) => {
                 link.exec_release(
@@ -1392,19 +1422,56 @@ async fn release_source(
             return true;
         }
         tracing::debug!(daemon_session_id=id,error=%result.unwrap_err(),"exec release remains owned; retrying");
-        tokio::select! {_=cancel.cancelled()=>return false,_=tokio::time::sleep(backoff)=>{}}
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = exec_connection_changed(&mut connections, &previous) => {},
+            _ = tokio::time::sleep(backoff) => {},
+        }
         backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
     }
 }
+
+async fn exec_connection_changed(
+    changes: &mut Option<tokio::sync::watch::Receiver<crate::daemon_client::ConnectionSnapshot>>,
+    previous: &Option<Arc<crate::daemon_link::DaemonLink>>,
+) {
+    let Some(changes) = changes else {
+        return std::future::pending().await;
+    };
+    loop {
+        let current = changes.borrow_and_update().link.clone();
+        let same = match (&current, previous) {
+            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 async fn relay_loop(
     backend: TargetBackend,
     view: Arc<ExecView>,
     identity: (String, String),
     id: String,
     mut stream: Option<ExecStream>,
+    abandon: CancellationToken,
 ) {
     let mut backoff = RELAY_MIN_BACKOFF;
+    let mut connections = backend
+        .remote_client()
+        .map(|client| client.subscribe_connection());
     loop {
+        // Subscribe before trying the link, so readiness during the attempt
+        // cannot be missed. Health changes on the same link retain backoff.
+        let previous = connections
+            .as_mut()
+            .and_then(|changes| changes.borrow_and_update().link.clone());
         if view
             .sessions
             .snapshot(&view.public_session_id)
@@ -1413,8 +1480,12 @@ async fn relay_loop(
             return;
         }
         if let Some(attached) = stream.take() {
-            match relay_stream(&view, attached).await {
-                Ok(()) => return,
+            match relay_stream(&view, attached, &abandon).await {
+                Ok(false) => return,
+                Ok(true) => {
+                    finish_abandoned_capture(&view).await;
+                    return;
+                }
                 Err(error) => {
                     if let Some(failed) = error.downcast_ref::<ArchiveFailure>() {
                         preserve_archive_failure(&view.sessions, &view.public_session_id, failed)
@@ -1425,15 +1496,19 @@ async fn relay_loop(
                 }
             }
         }
-        let opened = bound_exec_attach(
-            &backend,
-            &identity,
-            &ExecResume {
-                daemon_session_id: id.clone(),
-                from_offset: view.received(),
-            },
-        )
-        .await;
+        if abandon.is_cancelled() {
+            finish_abandoned_capture(&view).await;
+            return;
+        }
+        let resume = ExecResume {
+            daemon_session_id: id.clone(),
+            from_offset: view.received(),
+        };
+        let attaching = bound_exec_attach(&backend, &identity, &resume);
+        let opened = tokio::select! {
+            _ = abandon.cancelled() => { finish_abandoned_capture(&view).await; return; },
+            opened = attaching => opened,
+        };
         match opened {
             Ok(next) => {
                 stream = Some(next);
@@ -1463,23 +1538,126 @@ async fn relay_loop(
             }
             Err(error) => {
                 tracing::debug!(%error,"exec open remains recoverable");
-                tokio::select! {_=view.cancel.cancelled()=>return,_=tokio::time::sleep(backoff)=>{}}
+                tokio::select! {
+                    _ = view.cancel.cancelled() => return,
+                    _ = abandon.cancelled() => {},
+                    _ = exec_connection_changed(&mut connections, &previous) => {},
+                    _ = tokio::time::sleep(backoff) => {},
+                }
                 backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
             }
         }
     }
 }
-async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> anyhow::Result<()> {
-    while let Some(event) = stream.recv().await {
+async fn finish_abandoned_capture(view: &ExecView) {
+    let completion = BrokerCompletion::SourceLost(ExecSourceLost {
+        reason: ExecLossReason::SourceGone,
+        error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
+            RpcErrorCode::UnknownSession,
+            "exec creation was abandoned before its first result",
+        ))),
+        known_terminal: None,
+    });
+    while let Err(error) = commit_owned_completion(view, completion.clone()).await {
+        tracing::warn!(%error, "preserving abandoned exec result");
+        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+    }
+}
+
+async fn relay_stream(
+    view: &ExecView,
+    mut stream: ExecStream,
+    abandon: &CancellationToken,
+) -> anyhow::Result<bool> {
+    struct PendingSave {
+        from: u64,
+        text: String,
+        receipt: crate::transcript_sink::PendingTranscriptAppend,
+    }
+    let mut pending = std::collections::VecDeque::<PendingSave>::new();
+    let mut submitted = view.received();
+    let mut barrier = None;
+    let mut draining = false;
+    loop {
+        if draining && pending.is_empty() {
+            return Ok(true);
+        }
+        let event = if barrier.is_some() && pending.is_empty() {
+            barrier.take()
+        } else {
+            tokio::select! {
+                biased;
+                saved = async { pending.front_mut().unwrap().receipt.wait().await }, if !pending.is_empty() => {
+                    saved.map_err(|error| archive_operation_error(
+                        &view.transcript, error, None, RpcErrorCode::FileWriteFailed,
+                    ))?;
+                    let saved = pending.pop_front().unwrap();
+                    {
+                        let _capture = view.capture_lock.lock().await;
+                        view.publish_append(saved.from, &saved.text);
+                    }
+                    stream.saved(view.received());
+                    continue;
+                }
+                _ = abandon.cancelled(), if !draining => { draining = true; continue; },
+                event = stream.recv(), if !draining && barrier.is_none() && pending.len() < crate::transcript_sink::SINK_QUEUE => event,
+            }
+        };
+        let Some(event) = event else {
+            anyhow::bail!("exec output stream ended before a captured terminal");
+        };
+        // Gap, terminal and read failure are ordered after the actual payload
+        // receipts. They cannot seal or advance the source past pending writes.
+        if !pending.is_empty() && !matches!(event, ExecEvent::Output { .. } | ExecEvent::Replay(_))
+        {
+            barrier = Some(event);
+            continue;
+        }
         match event {
             ExecEvent::Replay(info) => view.observe_replay(&info).await,
             ExecEvent::Output { from_offset, text } => {
-                view.append(from_offset, &text).await?;
-                stream.saved(view.received());
+                if let ViewTranscript::Remote(sink) = &view.transcript {
+                    anyhow::ensure!(
+                        from_offset <= submitted,
+                        "exec output is missing an explicit gap"
+                    );
+                    let skip = (submitted - from_offset).min(text.len() as u64) as usize;
+                    if skip == text.len() {
+                        continue;
+                    }
+                    let text = if skip == 0 {
+                        text
+                    } else {
+                        text[skip..].to_string()
+                    };
+                    let receipt = sink
+                        .queue_append(submitted, text.as_bytes())
+                        .await
+                        .map_err(|error| {
+                            archive_operation_error(
+                                &view.transcript,
+                                error,
+                                None,
+                                RpcErrorCode::FileWriteFailed,
+                            )
+                        })?;
+                    let from = submitted;
+                    submitted += text.len() as u64;
+                    pending.push_back(PendingSave {
+                        from,
+                        text,
+                        receipt,
+                    });
+                } else {
+                    view.append(from_offset, &text).await?;
+                    submitted = view.received();
+                    stream.saved(submitted);
+                }
             }
             ExecEvent::Gap(gap) => {
                 view.record_gap(gap).await?;
-                stream.saved(view.received());
+                submitted = view.received();
+                stream.saved(submitted);
             }
             ExecEvent::Terminal(terminal) => {
                 if matches!(terminal.outcome, SourceOutcome::Exited(_)) {
@@ -1492,7 +1670,7 @@ async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> anyhow::Result
                     terminal.final_offset.max(view.received());
                 view.commit_completion(BrokerCompletion::Captured(terminal))
                     .await?;
-                return Ok(());
+                return Ok(false);
             }
             ExecEvent::ReadFailure(failure) => {
                 view.commit_completion(BrokerCompletion::SourceLost(ExecSourceLost {
@@ -1501,11 +1679,10 @@ async fn relay_stream(view: &ExecView, mut stream: ExecStream) -> anyhow::Result
                     known_terminal: failure.known_terminal,
                 }))
                 .await?;
-                return Ok(());
+                return Ok(false);
             }
         }
     }
-    anyhow::bail!("exec output stream ended before a captured terminal")
 }
 
 #[cfg(test)]

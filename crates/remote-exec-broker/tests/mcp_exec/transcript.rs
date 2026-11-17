@@ -137,11 +137,19 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
     let retried = support::test_helpers::poll_until_ready(
         100,
         Duration::from_millis(10),
-        || async { fixture.transcript_open_count() >= 2 && fixture.transcript_append_count() >= 2 },
+        // Reopening can prove the first write committed even though its ACK
+        // was lost. That range need not be sent or written a second time.
+        || async { fixture.transcript_open_count() >= 2 && fixture.transcript_append_count() >= 1 },
         || false,
     )
     .await;
-    assert_eq!(retried, support::test_helpers::ReadinessWaitOutcome::Ready);
+    assert_eq!(
+        retried,
+        support::test_helpers::ReadinessWaitOutcome::Ready,
+        "opens={}, appends={}",
+        fixture.transcript_open_count(),
+        fixture.transcript_append_count()
+    );
     fixture.block_transcript(None);
     let output = fixture
         .call_tool(
@@ -149,7 +157,14 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
             serde_json::json!({"session_id": session_id, "yield_time_ms": 1000}),
         )
         .await;
-    assert_eq!(output.structured_content["output"], "ready");
+    assert_eq!(
+        format!(
+            "{}{}",
+            started.structured_content["output"].as_str().unwrap(),
+            output.structured_content["output"].as_str().unwrap()
+        ),
+        "ready"
+    );
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
     fixture.finish_exec_session();

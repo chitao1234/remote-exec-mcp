@@ -194,11 +194,11 @@ pub(crate) async fn serve(
                     let _ = guard.reject_ref(&mut stream, &error).await;
                     break;
                 }
-                let rotations = match store
+                let appended = match store
                     .append(&session_id, header.from_offset, &payload)
                     .await
                 {
-                    Ok(rotations) => rotations,
+                    Ok(appended) => appended,
                     Err(error) => {
                         ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
                         reject(
@@ -211,7 +211,7 @@ pub(crate) async fn serve(
                         break;
                     }
                 };
-                for rotation in rotations {
+                for rotation in appended.rotations {
                     if rotation.removed {
                         ownership.release_transcript(&rotation.session_id);
                     } else {
@@ -221,24 +221,11 @@ pub(crate) async fn serve(
                         );
                     }
                 }
-                let total = match store.offsets(&session_id).await {
-                    Ok((_, total)) => total,
-                    Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            RpcErrorCode::Internal,
-                            &format!("failed to read transcript offsets: {error}"),
-                        )
-                        .await;
-                        break;
-                    }
-                };
                 if write_json(
                     &mut stream,
                     MessageKind::TranscriptAck,
                     &TranscriptAck {
-                        through_offset: total,
+                        through_offset: appended.through_offset,
                     },
                 )
                 .await

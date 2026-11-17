@@ -1353,24 +1353,31 @@ async fn exec_stream_survives_connection_rotation() {
         .expect("transcript path")
         .to_string();
 
-    let mut polled = started;
-    for _ in 0..60 {
-        polled = cluster
-            .broker
-            .call_tool(
-                "write_stdin",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "target": DEFAULT_TEST_TARGET,
-                    "chars": "",
-                    "yield_time_ms": 500
-                }),
-            )
-            .await;
-        if polled.structured_content["exit_code"].as_i64() == Some(0) {
-            break;
+    let polled = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut polled = started;
+        for _ in 0..60 {
+            polled = cluster
+                .broker
+                .call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "target": DEFAULT_TEST_TARGET,
+                        "chars": "",
+                        "yield_time_ms": 500
+                    }),
+                )
+                .await;
+            if polled.structured_content["exit_code"].as_i64() == Some(0) {
+                break;
+            }
         }
-    }
+        polled
+    })
+    .await
+    .expect(
+        "a ready replacement connection must wake exec recovery without waiting for a retry phase",
+    );
 
     assert_eq!(
         polled.structured_content["exit_code"], 0,

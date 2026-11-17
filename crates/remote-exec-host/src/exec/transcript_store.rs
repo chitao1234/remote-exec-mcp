@@ -99,6 +99,12 @@ pub struct TranscriptRotation {
     pub removed: bool,
 }
 
+#[derive(Debug)]
+pub struct TranscriptAppendResult {
+    pub through_offset: u64,
+    pub rotations: Vec<TranscriptRotation>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     id: String,
@@ -341,9 +347,10 @@ impl TranscriptStore {
         id: &str,
         from_offset: u64,
         bytes: &[u8],
-    ) -> std::io::Result<Vec<TranscriptRotation>> {
+    ) -> std::io::Result<TranscriptAppendResult> {
         let archive = self.archive(id).await;
         let mut rotations = Vec::new();
+        let through_offset;
         {
             let entry = archive.operation.clone().lock_owned().await;
             let mut entry = self.ensure_open(archive.clone(), entry).await?;
@@ -393,6 +400,7 @@ impl TranscriptStore {
                 });
             }
             archive.publish(&entry);
+            through_offset = entry.total_bytes;
         }
         use std::sync::atomic::Ordering::Relaxed;
         let now = now_ms();
@@ -407,7 +415,10 @@ impl TranscriptStore {
         {
             rotations.extend(self.maintain().await?);
         }
-        Ok(rotations)
+        Ok(TranscriptAppendResult {
+            through_offset,
+            rotations,
+        })
     }
 
     /// Quota pressure, not a delivery acknowledgement. Physical data remains a
@@ -1230,7 +1241,11 @@ mod tests {
         assert!(store.open_session("failed").await.unwrap().seal.is_none());
         assert!(store.append("failed", 8, b"still-failed").await.is_err());
         let healthy = store.open_session("healthy").await.unwrap();
-        let rotations = store.append("healthy", 0, b"new-data").await.unwrap();
+        let rotations = store
+            .append("healthy", 0, b"new-data")
+            .await
+            .unwrap()
+            .rotations;
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
@@ -1263,6 +1278,7 @@ mod tests {
                 .append("healthy", 0, b"new-data")
                 .await
                 .unwrap()
+                .rotations
                 .is_empty(),
             "unrelated history cleanup cannot fail a committed append"
         );
@@ -1275,7 +1291,11 @@ mod tests {
             "failure remains sticky while retained"
         );
         std::fs::remove_dir(&failed.path).unwrap();
-        let rotations = store.append("healthy", 0, b"new-data").await.unwrap();
+        let rotations = store
+            .append("healthy", 0, b"new-data")
+            .await
+            .unwrap()
+            .rotations;
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
@@ -1532,7 +1552,11 @@ mod tests {
             .record_gap("rotate-gap", 1, 100, TranscriptGapReason::ReplayOverflow)
             .await
             .unwrap();
-        let rotations = store.append("rotate-gap", 100, b"BCDE").await.unwrap();
+        let rotations = store
+            .append("rotate-gap", 100, b"BCDE")
+            .await
+            .unwrap()
+            .rotations;
         assert_eq!(rotations[0].freed_bytes, 2);
         assert_eq!(store.offsets("rotate-gap").await.unwrap(), (101, 104));
         assert_eq!(std::fs::read(opened.path).unwrap(), b"CDE");
@@ -1572,7 +1596,8 @@ mod tests {
         let rotations = store
             .append("s1", 0, "aé".repeat(20).as_bytes())
             .await
-            .unwrap();
+            .unwrap()
+            .rotations;
         assert_eq!(rotations.len(), 1);
         assert!(rotations[0].freed_bytes > 0);
         let entries = store.entries().await;
@@ -1643,7 +1668,7 @@ mod tests {
         // max_entries protects active writers. With all three still active,
         // reclaim enough of the oldest payload to leave room for more output.
         store.open_session("latest").await.unwrap();
-        let rotations = store.append("latest", 0, b"c").await.unwrap();
+        let rotations = store.append("latest", 0, b"c").await.unwrap().rotations;
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
@@ -1659,6 +1684,7 @@ mod tests {
                 .append("latest", 1, b"1234567")
                 .await
                 .unwrap()
+                .rotations
                 .is_empty()
         );
         assert_eq!(std::fs::read(metadata).unwrap(), checkpoint);
@@ -1691,6 +1717,7 @@ mod tests {
                     .append("append-only", from, bytes)
                     .await
                     .unwrap()
+                    .rotations
                     .is_empty()
             );
         }
@@ -1712,7 +1739,7 @@ mod tests {
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
         let opened = store.open_session("bulk").await.unwrap();
         store.append("bulk", 0, &[b'a'; 32]).await.unwrap();
-        let rotated = store.append("bulk", 32, b"B").await.unwrap();
+        let rotated = store.append("bulk", 32, b"B").await.unwrap().rotations;
         assert_eq!(rotated[0].freed_bytes, 9);
         assert_eq!(store.offsets("bulk").await.unwrap(), (9, 33));
         let checkpoint = std::fs::read(super::metadata_path(root.path(), "bulk")).unwrap();
@@ -1721,6 +1748,7 @@ mod tests {
                 .append("bulk", 33, b"12345678")
                 .await
                 .unwrap()
+                .rotations
                 .is_empty()
         );
         assert_eq!(
