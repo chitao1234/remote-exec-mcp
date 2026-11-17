@@ -265,6 +265,86 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     }
 }
 
+void test_transcript_control_characters_survive_metadata_reopen() {
+    const auto root = make_root("cpp-transcript-json-controls");
+    TranscriptStore::Config config;
+#ifndef _WIN32
+    // POSIX permits these real directory bytes; JSON requires them escaped.
+    config.dir = (root / "output-\a\f").string();
+#else
+    config.dir = root.string();
+#endif
+    const std::string id = "source\t\r\a\f\\\"";
+    const std::string reason = "missing\b\f\x01";
+    const auto seal = test_exec::seal(11U, 7);
+    std::string path;
+    std::string error;
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session(id, &opened, &error));
+        path = opened.path;
+        TEST_ASSERT(store.append(id, 0U, "pre", nullptr, &error));
+        TEST_ASSERT(store.record_gap(id, 3U, 8U, reason, &error));
+        TEST_ASSERT(store.append(id, 8U, "END", nullptr, &error));
+        TEST_ASSERT(store.seal(id, seal, &error));
+    }
+    const auto metadata = Json::parse(
+        test_fs::read_file_bytes(test_fs::path(path.substr(0U, path.size() - 4U) + ".json"))
+    );
+    TEST_ASSERT(metadata["id"] == id && metadata["path"] == path);
+    TEST_ASSERT(metadata["gaps"][0]["reason"] == reason);
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session(id, &opened, &error));
+        TEST_ASSERT(opened.path == path && opened.received_offset == 11U);
+        TEST_ASSERT(
+            opened.seal
+            && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(seal)
+        );
+        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(path)) == "preEND");
+        std::string bytes;
+        std::uint64_t from, total, earliest;
+        TEST_ASSERT(store.read(id, 3U, 64U, &bytes, &from, &total, &earliest, &error));
+        TEST_ASSERT(bytes == "END" && from == 8U && total == 11U);
+    }
+}
+
+void test_transcript_invalid_utf8_does_not_publish_a_seal() {
+    const auto root = make_root("cpp-transcript-invalid-json-text");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.open_session("source", &opened, &error));
+    auto invalid = test_exec::seal(0U);
+    remote_exec::wire::ExecSourceLost lost;
+    lost.error.has = true;
+    lost.error.value.kind = "internal";
+    lost.error.value.code = "internal_error";
+    lost.error.value.message = "invalid UTF-8: \xff";
+    invalid.completion = remote_exec::wire::BrokerCompletion::source_lost(lost);
+    TEST_ASSERT(!store.seal("source", invalid, &error));
+    TEST_ASSERT(!error.empty());
+    TEST_ASSERT(store.open_session("source", &opened, &error));
+    TEST_ASSERT(!opened.seal);
+    const auto valid = test_exec::seal(0U);
+    TEST_ASSERT(store.seal("source", valid, &error));
+    TranscriptStore reopened(config);
+    TEST_ASSERT(reopened.open_session("source", &opened, &error));
+    TEST_ASSERT(
+        opened.seal && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(valid)
+    );
+#ifndef _WIN32
+    config.dir = (root / "invalid-\xff").string();
+    TranscriptStore invalid_path(config);
+    TEST_ASSERT(!invalid_path.open_session("source", &opened, &error));
+    TEST_ASSERT(!test_fs::exists(test_fs::path(config.dir) / "session-source.json"));
+#endif
+}
+
 void test_replay_changes_notify_only_on_real_progress() {
     const auto root = make_root("cpp-replay-notifications");
     ExecReplayLog log((root / "session").string(), 1024U);
@@ -466,6 +546,8 @@ int main() {
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
+    test_transcript_control_characters_survive_metadata_reopen();
+    test_transcript_invalid_utf8_does_not_publish_a_seal();
     test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();
     test_ack_trim_moves_the_earliest_offset();

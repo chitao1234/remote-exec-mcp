@@ -62,35 +62,6 @@ std::string metadata_path(const TranscriptStore::Config& config, const std::stri
     return path_utils::join_path(config.dir, "session-" + sanitize_component(id) + METADATA_SUFFIX);
 }
 
-std::string json_escape(const std::string& value) {
-    std::string output;
-    output.reserve(value.size() + 8U);
-    for (std::size_t i = 0U; i < value.size(); ++i) {
-        const char ch = value[i];
-        switch (ch) {
-        case '\\':
-            output += "\\\\";
-            break;
-        case '"':
-            output += "\\\"";
-            break;
-        case '\n':
-            output += "\\n";
-            break;
-        case '\r':
-            output += "\\r";
-            break;
-        case '\t':
-            output += "\\t";
-            break;
-        default:
-            output.push_back(ch);
-            break;
-        }
-    }
-    return output;
-}
-
 bool read_file_size(const std::string& path, std::uint64_t* size) {
     path_utils::PathMetadata metadata;
     if (!path_utils::path_metadata(path, &metadata)) {
@@ -817,25 +788,36 @@ bool TranscriptStore::rotate_to(
 
 bool TranscriptStore::persist(Entry& entry) const {
     entry.checkpoint_pending = true;
-    std::ostringstream out;
-    out << "{\"id\":\"" << json_escape(entry.id) << "\""
-        << ",\"path\":\"" << json_escape(entry.path) << "\""
-        << ",\"total_bytes\":" << entry.total_bytes
-        << ",\"earliest_offset\":" << entry.earliest_offset
-        << (entry.seal ? ",\"seal\":" + remote_exec::wire::encode(*entry.seal).dump()
-                       : std::string())
-        << ",\"created_at_ms\":" << entry.created_at_ms
-        << ",\"last_touched_ms\":" << entry.last_touched_ms << ",\"gaps\":[";
-    for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
-        if (i > 0U) {
-            out << ",";
+    std::string text;
+    try {
+        std::ostringstream out;
+        out << "{\"id\":" << Json(entry.id).dump() << ",\"path\":" << Json(entry.path).dump()
+            << ",\"total_bytes\":" << entry.total_bytes
+            << ",\"earliest_offset\":" << entry.earliest_offset
+            << (entry.seal ? ",\"seal\":" + remote_exec::wire::encode(*entry.seal).dump()
+                           : std::string())
+            << ",\"created_at_ms\":" << entry.created_at_ms
+            << ",\"last_touched_ms\":" << entry.last_touched_ms << ",\"gaps\":[";
+        for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
+            if (i > 0U) {
+                out << ",";
+            }
+            out << "{\"from_offset\":" << entry.gaps[i].from_offset
+                << ",\"to_offset\":" << entry.gaps[i].to_offset
+                << ",\"reason\":" << Json(entry.gaps[i].reason).dump() << "}";
         }
-        out << "{\"from_offset\":" << entry.gaps[i].from_offset
-            << ",\"to_offset\":" << entry.gaps[i].to_offset << ",\"reason\":\""
-            << json_escape(entry.gaps[i].reason) << "\"}";
+        out << "]}";
+        text = out.str();
+    } catch (const Json::exception& error) {
+        // Serialization failure follows the same commit/rollback boundary as
+        // a failed metadata write; invalid UTF-8 is never silently replaced.
+        log_message(
+            LOG_WARN,
+            "transcript",
+            std::string("failed to encode metadata: ") + error.what()
+        );
+        return false;
     }
-    out << "]}";
-    const std::string text = out.str();
     const std::string path = metadata_path(config_, entry.id);
     const std::string temp = path + ".tmp";
     std::ofstream metadata(temp.c_str(), std::ios::binary | std::ios::trunc);

@@ -79,18 +79,6 @@ bool connect_in_progress_error(int error) {
 #endif
 }
 
-std::string json_escape(const std::string& value) {
-    std::string result;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const char ch = value[i];
-        if (ch == '\\' || ch == '"') {
-            result.push_back('\\');
-        }
-        result.push_back(ch);
-    }
-    return result;
-}
-
 std::string make_instance_id() {
     std::ostringstream out;
     out << platform::monotonic_ms();
@@ -858,10 +846,14 @@ void ReactorServer::schedule_reverse_connect() {
 void ReactorServer::start_reverse_connect() {
     reverse_mux_connect_in_progress_ = true;
     std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
-    const std::string payload = "{\"protocol_version\":1,\"target\":\""
-                                + json_escape(config_.target) + "\",\"daemon_instance_id\":\""
-                                + json_escape(metadata_.daemon_instance_id)
-                                + "\",\"protocol\":\"mux\"}";
+    const std::string payload =
+        Json{
+            {"protocol_version", 1},
+            {"target", config_.target},
+            {"daemon_instance_id", metadata_.daemon_instance_id},
+            {"protocol", "mux"}
+        }
+            .dump();
     const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
     conn->registration.assign(REVERSE_MAGIC, 8U);
     conn->registration.push_back(static_cast<char>((payload_size >> 24U) & 0xffU));

@@ -115,6 +115,36 @@ async fn assert_exec_command_smoke(fixture: &CppDaemonBrokerFixture) {
 
 #[cfg(not(windows))]
 #[tokio::test]
+async fn reverse_registration_preserves_control_characters_in_the_target() {
+    let target = "builder\twith\rcarriage\u{7}\u{c}controls\\and\"quotes";
+    let Some(fixture) =
+        support::cpp_daemon::CppReverseBrokerFixture::spawn_with_target(target).await
+    else {
+        return;
+    };
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": target,
+                "cmd": "printf reverse-json-ok",
+                "yield_time_ms": 5000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(
+        &result,
+        "exec through a reverse target containing JSON controls",
+    );
+    assert_eq!(result.structured_content["target"], target);
+    assert_eq!(result.structured_content["output"], "reverse-json-ok");
+    assert_eq!(result.structured_content["exit_code"], 0);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
 async fn exec_drains_late_output_before_reporting_exit() {
     let Some(fixture) =
         CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await

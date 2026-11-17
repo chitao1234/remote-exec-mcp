@@ -837,26 +837,37 @@ pub struct CppReverseBrokerFixture {
 
 impl CppReverseBrokerFixture {
     pub async fn spawn() -> Option<Self> {
-        Self::spawn_with_transport(None).await
+        Self::spawn_with_target(CPP_TARGET).await
+    }
+
+    pub async fn spawn_with_target(target: &str) -> Option<Self> {
+        Self::spawn_with_transport(target, None).await
     }
 
     #[cfg(feature = "broker-tls")]
     pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
-        Self::spawn_with_transport(Some((
-            server_name,
-            require_broker_id,
-            remote_exec_test_support::certs::write_test_certs_for_spec,
-        )))
+        Self::spawn_with_transport(
+            CPP_TARGET,
+            Some((
+                server_name,
+                require_broker_id,
+                remote_exec_test_support::certs::write_test_certs_for_spec,
+            )),
+        )
         .await
     }
 
     #[cfg(feature = "broker-tls")]
     pub async fn spawn_rsa_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
-        Self::spawn_with_transport(Some((server_name, require_broker_id, write_rsa_test_certs)))
-            .await
+        Self::spawn_with_transport(
+            CPP_TARGET,
+            Some((server_name, require_broker_id, write_rsa_test_certs)),
+        )
+        .await
     }
 
     async fn spawn_with_transport(
+        target: &str,
         #[cfg(feature = "broker-tls")] tls: Option<(&str, bool, TestCertWriter)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
     ) -> Option<Self> {
@@ -895,7 +906,7 @@ impl CppReverseBrokerFixture {
                     broker_common_name: server_name.into(),
                     daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
                         daemon_id: Some(daemon_id.into()),
-                        ..remote_exec_pki::DaemonCertSpec::localhost(CPP_TARGET)
+                        ..remote_exec_pki::DaemonCertSpec::localhost(target)
                     }],
                 },
             );
@@ -932,14 +943,15 @@ impl CppReverseBrokerFixture {
         let broker_state_dir = super::test_helpers::toml_string(
             &tempdir.path().join("broker-state").display().to_string(),
         );
+        let quoted_target = super::test_helpers::toml_string(target);
         write_broker_config(
             &broker_config,
             format!(
                 r#"{broker_identity}state_dir = {broker_state_dir}
 
-[targets.{CPP_TARGET}]
+[targets.{quoted_target}]
 base_url = "reverse://"
-expected_daemon_name = "{CPP_TARGET}"
+expected_daemon_name = {quoted_target}
 {target_identity}
 [reverse]
 listen = "{reverse_addr}"
@@ -952,7 +964,7 @@ listen = "{reverse_addr}"
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
         let daemon_body = format!(
-            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\n{daemon_transport}reverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+            "target = {target}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\n{daemon_transport}reverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),
@@ -977,11 +989,11 @@ listen = "{reverse_addr}"
             client,
             daemon,
         };
-        fixture.wait_until_ready().await;
+        fixture.wait_until_ready(target).await;
         Some(fixture)
     }
 
-    async fn wait_until_ready(&self) {
+    async fn wait_until_ready(&self, target_name: &str) {
         let started = std::time::Instant::now();
         loop {
             if let Ok(result) = self
@@ -991,10 +1003,9 @@ listen = "{reverse_addr}"
             {
                 if !result.is_error {
                     if let Some(targets) = result.structured_content["targets"].as_array() {
-                        if targets
-                            .iter()
-                            .any(|target| target["name"] == CPP_TARGET && target["healthy"] == true)
-                        {
+                        if targets.iter().any(|target| {
+                            target["name"] == target_name && target["healthy"] == true
+                        }) {
                             return;
                         }
                     }
