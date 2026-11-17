@@ -158,67 +158,6 @@ pub struct TlsConfig {
     pub pinned_client_cert_pem: Option<PathBuf>,
 }
 
-impl From<HostRuntimeConfig> for DaemonConfig {
-    fn from(value: HostRuntimeConfig) -> Self {
-        let HostRuntimeConfig {
-            target,
-            daemon_id,
-            default_workdir,
-            windows_posix_root,
-            sandbox,
-            enable_transfer_compression,
-            transfer_limits,
-            max_open_sessions,
-            allow_login_shell,
-            allow_exec,
-            allow_apply_patch,
-            pty,
-            default_shell,
-            yield_time,
-            exec_replay,
-            port_forward_limits,
-            experimental_apply_patch_target_encoding_autodetect,
-            process_environment,
-        } = value;
-        Self {
-            target,
-            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
-            daemon_id: Some(daemon_id),
-            state_dir: None,
-            connection_mode: DaemonConnectionMode::Listen,
-            reverse: None,
-            default_workdir,
-            windows_posix_root,
-            transport: DaemonTransport::Http,
-            sandbox,
-            enable_transfer_compression,
-            transfer_limits,
-            max_open_sessions,
-            allow_login_shell,
-            allow_exec,
-            allow_apply_patch,
-            pty,
-            default_shell,
-            yield_time,
-            exec_replay,
-            exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig::default(),
-            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
-            liveness: Default::default(),
-            broker_disconnect_ttl_seconds: default_broker_disconnect_ttl_seconds(),
-            max_connections: default_max_connections(),
-            port_forward_limits,
-            experimental_apply_patch_target_encoding_autodetect,
-            process_environment,
-            tls: None,
-            allowed_brokers: None,
-            expected_broker_id: None,
-            max_sessions_per_broker: default_max_sessions_per_broker(),
-            max_forward_streams_per_broker: default_max_forward_streams_per_broker(),
-            max_transcript_bytes_per_broker: default_max_transcript_bytes_per_broker(),
-        }
-    }
-}
-
 impl DaemonConfig {
     fn host_runtime_config_source(&self) -> HostRuntimeConfigSource<'_> {
         HostRuntimeConfigSource {
@@ -265,15 +204,15 @@ impl DaemonConfig {
     }
 
     pub fn normalize_paths(&mut self) {
-        let mut host_config = HostRuntimeConfig::from_source(self.host_runtime_config_source());
-        host_config.normalize_paths();
-        self.default_workdir = host_config.default_workdir;
+        self.default_workdir = remote_exec_host::config::normalize_configured_workdir(
+            &self.default_workdir,
+            self.windows_posix_root.as_deref(),
+        );
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        HostRuntimeConfig::from(self)
-            .into_normalized_validated()
-            .map(|_| ())?;
+        self.host_runtime_config_source()
+            .validate_with(Default::default())?;
         self.exec_output.validate()?;
         self.liveness.validate()?;
         anyhow::ensure!(

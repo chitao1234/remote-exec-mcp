@@ -237,12 +237,27 @@ impl HostRuntimeConfigSource<'_> {
         }
     }
 
-    pub fn into_normalized_validated_config(
-        self,
-        validation: HostRuntimeConfigValidation,
-    ) -> anyhow::Result<HostRuntimeConfig> {
-        self.into_config()
-            .into_normalized_validated_with(validation)
+    pub fn validate_with(self, validation: HostRuntimeConfigValidation) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if let Some(root) = self.windows_posix_root {
+            anyhow::ensure!(
+                root.is_absolute(),
+                "windows_posix_root must be an absolute path"
+            );
+        }
+        validate_existing_directory(
+            &normalize_configured_workdir(self.default_workdir, self.windows_posix_root),
+            validation.default_workdir_field,
+        )?;
+        self.yield_time.validate()?;
+        self.transfer_limits.validate()?;
+        anyhow::ensure!(
+            self.max_open_sessions > 0,
+            "max_open_sessions must be greater than zero"
+        );
+        self.exec_replay.validate(self.max_open_sessions)?;
+        self.port_forward_limits.validate()?;
+        Ok(())
     }
 }
 
@@ -329,24 +344,33 @@ impl HostRuntimeConfig {
         source.into_config()
     }
 
-    fn normalized_default_workdir(&self) -> PathBuf {
-        normalize_configured_workdir(&self.default_workdir, self.windows_posix_root.as_deref())
-    }
-
-    fn validate_windows_posix_root(&self) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        if let Some(root) = &self.windows_posix_root {
-            anyhow::ensure!(
-                root.is_absolute(),
-                "windows_posix_root must be an absolute path"
-            );
+    fn as_source(&self) -> HostRuntimeConfigSource<'_> {
+        HostRuntimeConfigSource {
+            target: &self.target,
+            daemon_id: &self.daemon_id,
+            default_workdir: &self.default_workdir,
+            windows_posix_root: self.windows_posix_root.as_deref(),
+            sandbox: self.sandbox.as_ref(),
+            enable_transfer_compression: self.enable_transfer_compression,
+            transfer_limits: self.transfer_limits,
+            max_open_sessions: self.max_open_sessions,
+            allow_login_shell: self.allow_login_shell,
+            allow_exec: self.allow_exec,
+            allow_apply_patch: self.allow_apply_patch,
+            pty: self.pty,
+            default_shell: self.default_shell.as_deref(),
+            yield_time: self.yield_time,
+            exec_replay: &self.exec_replay,
+            port_forward_limits: self.port_forward_limits,
+            experimental_apply_patch_target_encoding_autodetect: self
+                .experimental_apply_patch_target_encoding_autodetect,
+            process_environment: &self.process_environment,
         }
-
-        Ok(())
     }
 
     pub fn normalize_paths(&mut self) {
-        self.default_workdir = self.normalized_default_workdir();
+        self.default_workdir =
+            normalize_configured_workdir(&self.default_workdir, self.windows_posix_root.as_deref());
     }
 
     pub fn into_normalized_validated(self) -> anyhow::Result<Self> {
@@ -367,20 +391,7 @@ impl HostRuntimeConfig {
     }
 
     pub fn validate_with(&self, validation: HostRuntimeConfigValidation) -> anyhow::Result<()> {
-        self.validate_windows_posix_root()?;
-        validate_existing_directory(
-            &self.normalized_default_workdir(),
-            validation.default_workdir_field,
-        )?;
-        self.yield_time.validate()?;
-        self.transfer_limits.validate()?;
-        anyhow::ensure!(
-            self.max_open_sessions > 0,
-            "max_open_sessions must be greater than zero"
-        );
-        self.exec_replay.validate(self.max_open_sessions)?;
-        self.port_forward_limits.validate()?;
-        Ok(())
+        self.as_source().validate_with(validation)
     }
 }
 

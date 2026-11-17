@@ -525,7 +525,7 @@ impl LocalTargetConfig {
         broker_id: &str,
         sandbox: Option<&FilesystemSandbox>,
         enable_transfer_compression: bool,
-    ) -> anyhow::Result<HostRuntimeConfig> {
+    ) -> anyhow::Result<()> {
         let process_environment = ProcessEnvironment::capture_current();
         self.host_runtime_config_source(
             broker_id,
@@ -533,7 +533,7 @@ impl LocalTargetConfig {
             enable_transfer_compression,
             &process_environment,
         )
-        .into_normalized_validated_config(HostRuntimeConfigValidation::new("local.default_workdir"))
+        .validate_with(HostRuntimeConfigValidation::new("local.default_workdir"))
     }
 }
 
@@ -566,15 +566,10 @@ impl BrokerConfig {
 
     pub(crate) fn normalize_paths(&mut self) {
         if let Some(LocalConfig::Embedded(local)) = &mut self.local {
-            let process_environment = ProcessEnvironment::capture_current();
-            let mut host_config = HostRuntimeConfig::from_source(local.host_runtime_config_source(
-                &self.broker_id,
-                None,
-                self.enable_transfer_compression,
-                &process_environment,
-            ));
-            host_config.normalize_paths();
-            local.default_workdir = host_config.default_workdir;
+            local.default_workdir = remote_exec_host::config::normalize_configured_workdir(
+                &local.default_workdir,
+                local.windows_posix_root.as_deref(),
+            );
         }
     }
 
@@ -639,13 +634,11 @@ impl BrokerConfig {
         if let Some(local) = &self.local {
             match local {
                 LocalConfig::Embedded(local) => {
-                    local
-                        .validate_host_runtime_config(
-                            &self.broker_id,
-                            self.host_sandbox.as_ref(),
-                            self.enable_transfer_compression,
-                        )
-                        .map(|_| ())?;
+                    local.validate_host_runtime_config(
+                        &self.broker_id,
+                        self.host_sandbox.as_ref(),
+                        self.enable_transfer_compression,
+                    )?;
                 }
                 LocalConfig::Remote(target) => {
                     anyhow::ensure!(!target.is_empty(), "local relay target must not be empty");
