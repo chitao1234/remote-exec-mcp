@@ -160,21 +160,18 @@ pub(crate) struct ExecView {
 }
 impl ExecView {
     pub(crate) fn received(&self) -> u64 {
-        self.sessions.snapshot(&self.public_session_id).map_or_else(
-            || {
+        self.sessions
+            .captured_through(&self.public_session_id)
+            .unwrap_or_else(|| {
                 self.cache
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .delta
                     .end_offset()
-            },
-            |record| record.captured_through,
-        )
+            })
     }
     pub(crate) fn delivered(&self) -> u64 {
-        self.sessions
-            .snapshot(&self.public_session_id)
-            .map_or(0, |record| record.delivery.through_offset())
+        self.sessions.delivered_through(&self.public_session_id)
     }
     pub(crate) fn status(&self) -> ExecViewStatus {
         projection(

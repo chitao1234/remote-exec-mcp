@@ -195,6 +195,9 @@ impl BrokerState {
         if let Some(reverse) = &self._reverse_transport {
             reverse.shutdown().await;
         }
+        if let Err(error) = self.sessions.shutdown().await {
+            tracing::warn!(%error, "failed to save final exec session updates");
+        }
     }
 
     pub(crate) async fn reserve_exec_mapping(

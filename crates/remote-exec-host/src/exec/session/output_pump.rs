@@ -26,6 +26,7 @@ use super::pty_filter::TerminalOutputState;
 
 pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 64;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
+const CAPTURE_BATCH_BYTES: usize = 256 * 1024;
 
 pub(crate) const STDIN_CLOSED_MESSAGE: &str =
     "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open";
@@ -769,6 +770,10 @@ async fn run_pump(
             Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
+                    // Drain only data already available. Interactive output never
+                    // waits for a timer or for the batch to fill. One last reader
+                    // chunk can cross the target; the queue itself stays bounded.
+                    let chunk = ready_capture_batch(chunk, &mut receiver);
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, &chunk).await;
                     if !output.capture_text(&text).await { return; }
                 }
@@ -846,6 +851,16 @@ async fn run_pump(
                 .await
         }
     }
+}
+
+fn ready_capture_batch(mut first: String, receiver: &mut Receiver<String>) -> String {
+    while first.len() < CAPTURE_BATCH_BYTES {
+        match receiver.try_recv() {
+            Ok(next) => first.push_str(&next),
+            Err(_) => break,
+        }
+    }
+    first
 }
 
 async fn filter_chunk(

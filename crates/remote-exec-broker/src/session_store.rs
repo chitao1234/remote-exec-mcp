@@ -94,6 +94,7 @@ pub struct SessionStore {
 struct DeliveryUpdates {
     notify: Arc<Notify>,
     task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 impl Drop for DeliveryUpdates {
     fn drop(&mut self) {
@@ -222,6 +223,22 @@ impl SessionStore {
     }
     pub async fn get(&self, id: &str) -> Option<SessionRecord> {
         self.snapshot(id)
+    }
+    pub(crate) fn captured_through(&self, id: &str) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .map(|record| record.captured_through)
+    }
+    pub(crate) fn delivered_through(&self, id: &str) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .map_or(0, |record| record.delivery.through_offset())
     }
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -362,17 +379,32 @@ impl SessionStore {
     }
     fn schedule_persist(&self) {
         let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
+        if self.delivery.cancel.is_cancelled() {
+            return;
+        }
         if task.is_none() {
             let delivery = Arc::downgrade(&self.delivery);
             let inner = self.inner.clone();
             let path = self.path.clone();
             let persistence = self.persistence.clone();
             let notify = self.delivery.notify.clone();
+            let cancel = self.delivery.cancel.clone();
             *task = Some(tokio::spawn(async move {
                 loop {
-                    notify.notified().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = notify.notified() => {},
+                    }
                     if delivery.upgrade().is_none() {
                         return;
+                    }
+                    // Recoverable cursors are checkpointed together. This wait
+                    // never delays transcript writes, output delivery or ACKs.
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
                     }
                     loop {
                         let _writer = persistence.lock().await;
@@ -386,12 +418,31 @@ impl SessionStore {
                         }
                         drop(_writer);
                         tracing::warn!("failed to persist exec session updates; retrying");
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+                        }
                     }
                 }
             }));
         }
         self.delivery.notify.notify_one();
+    }
+
+    pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
+        let task = {
+            let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
+            self.delivery.cancel.cancel();
+            task.take()
+        };
+        if let Some(task) = task {
+            task.await?;
+        }
+        let _writer = self.persistence.lock().await;
+        let candidate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || persist_file(&path, &candidate)).await??;
+        Ok(())
     }
     pub async fn record_use(&self, id: &str) -> anyhow::Result<()> {
         self.update(|file| {
@@ -589,6 +640,21 @@ mod tests {
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.delivery, SessionDelivery::TerminalDelivered(0));
         assert_eq!(restored.completion, Some(completion()));
+    }
+    #[tokio::test]
+    async fn shutdown_saves_coalesced_progress_without_waiting_for_the_checkpoint_timer() {
+        let (dir, store, record) = store().await;
+        for through in 1..=1000 {
+            store.capture(&record.session_id, through);
+            store.publish_delivered(&record.session_id, through / 2, false);
+        }
+        store.shutdown().await.unwrap();
+        let loaded = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
+            .await
+            .unwrap();
+        let restored = loaded.snapshot(&record.session_id).unwrap();
+        assert_eq!(restored.captured_through, 1000);
+        assert_eq!(restored.delivery, SessionDelivery::Pending(500));
     }
     #[tokio::test]
     async fn one_immutable_result_survives_intent_and_conflicting_commit() {
