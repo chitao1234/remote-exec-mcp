@@ -1,8 +1,8 @@
 use remote_exec_proto::wire_contract::{
     EntryEnd, EntryStart, Error, ExecOpen, ExecOutputChunk, ExecReadFailure, ExecRelease,
-    ForwardRegister, GapInfo, Hello, ImportOpen, InstanceId, ObjectId, ReplayInfo, SourceTerminal,
-    TargetId, TranscriptAck, TranscriptOpenResult, TranscriptReadResult, TranscriptSeal,
-    TransferAccept, Warning, Welcome,
+    ForwardRegister, GapInfo, Hello, ImportOpen, InstanceId, ReplayInfo, SourceTerminal,
+    TranscriptAck, TranscriptOpenResult, TranscriptReadResult, TranscriptSeal, TransferAccept,
+    Welcome,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -34,8 +34,6 @@ fn pilot_messages_round_trip() {
     roundtrip::<ExecRelease>(include_str!("fixtures/wire/exec_release_committed.json"));
     roundtrip::<ExecRelease>(include_str!("fixtures/wire/exec_release_abandon.json"));
     roundtrip::<ExecReadFailure>(include_str!("fixtures/wire/exec_read_failure.json"));
-    roundtrip::<Warning>(include_str!("fixtures/wire/warning.json"));
-    roundtrip::<Warning>(include_str!("fixtures/wire/warning_detail.json"));
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register.json"));
     roundtrip::<ForwardRegister>(include_str!("fixtures/wire/forward_register_udp.json"));
     roundtrip::<TranscriptSeal>(include_str!("fixtures/wire/transcript_seal.json"));
@@ -53,16 +51,16 @@ fn pilot_messages_round_trip() {
 }
 
 #[test]
-fn ids_use_lowercase_hex() {
-    let text = "\"00112233445566778899aabbccddeeff\"";
-    let target: TargetId = serde_json::from_str(text).unwrap();
-    let instance: InstanceId = serde_json::from_str(text).unwrap();
-    let object: ObjectId = serde_json::from_str(text).unwrap();
-    assert_eq!(serde_json::to_string(&target).unwrap(), text);
-    assert_eq!(serde_json::to_string(&instance).unwrap(), text);
-    assert_eq!(serde_json::to_string(&object).unwrap(), text);
-    assert_eq!(target.0[0], 0x00);
-    assert_eq!(target.0[15], 0xff);
-    assert!(serde_json::from_str::<TargetId>("\"0011\"").is_err());
-    assert!(serde_json::from_str::<TargetId>("\"00112233445566778899AABBCCDDEEFF\"").is_err());
+fn instance_id_matches_shared_codec_vectors() {
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/wire/instance_id_cases.json")).unwrap();
+    for case in cases["valid"].as_array().unwrap() {
+        let instance: InstanceId = serde_json::from_value(case["wire"].clone()).unwrap();
+        let bytes: [u8; 16] = serde_json::from_value(case["bytes"].clone()).unwrap();
+        assert_eq!(instance.0, bytes);
+        assert_eq!(serde_json::to_value(instance).unwrap(), case["wire"]);
+    }
+    for value in cases["invalid"].as_array().unwrap() {
+        assert!(serde_json::from_value::<InstanceId>(value.clone()).is_err());
+    }
 }

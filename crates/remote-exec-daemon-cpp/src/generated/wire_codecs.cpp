@@ -2715,17 +2715,6 @@ Json encode(const InstanceId& value) {
     return encode_hex(value.value);
 }
 
-bool decode(const Json& value, ObjectId* out, std::string* error) {
-    if (!decode_hex<16>(value, &out->value, "ObjectId", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const ObjectId& value) {
-    return encode_hex(value.value);
-}
-
 bool decode(const Json& value, PatchApplyRequest* out, std::string* error) {
     if (!value.is_object()) {
         return fail("PatchApplyRequest must be an object", error);
@@ -3031,17 +3020,6 @@ Json encode(const TargetCapabilities& value) {
     out["supports_port_forward"] = value.supports_port_forward;
     out["supports_file_tools"] = value.supports_file_tools;
     return out;
-}
-
-bool decode(const Json& value, TargetId* out, std::string* error) {
-    if (!decode_hex<16>(value, &out->value, "TargetId", error)) {
-        return false;
-    }
-    return true;
-}
-
-Json encode(const TargetId& value) {
-    return encode_hex(value.value);
 }
 
 bool decode(const Json& value, TargetInfoResponse* out, std::string* error) {
@@ -3664,50 +3642,6 @@ Json encode(const TransferComplete& value) {
         for (const auto& item : value.warnings) {
             out["warnings"].push_back(encode(item));
         }
-    }
-    return out;
-}
-
-bool decode(const Json& value, Warning* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("Warning must be an object", error);
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("Warning.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "Warning.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("Warning.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "Warning.message", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("detail");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->detail.value, "Warning.detail", error)) {
-                return false;
-            }
-            out->detail.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const Warning& value) {
-    Json out = Json::object();
-    out["code"] = value.code;
-    out["message"] = value.message;
-    if (value.detail.has) {
-        out["detail"] = value.detail.value;
     }
     return out;
 }

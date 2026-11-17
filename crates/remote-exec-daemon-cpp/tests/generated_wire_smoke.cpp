@@ -17,12 +17,12 @@ using remote_exec::wire::ExecOutputChunk;
 using remote_exec::wire::ForwardRegister;
 using remote_exec::wire::Hello;
 using remote_exec::wire::ImportOpen;
+using remote_exec::wire::InstanceId;
 using remote_exec::wire::ReplayInfo;
 using remote_exec::wire::SourceTerminal;
 using remote_exec::wire::TranscriptOpenResult;
 using remote_exec::wire::TranscriptSeal;
 using remote_exec::wire::TransferAccept;
-using remote_exec::wire::Warning;
 using remote_exec::wire::Welcome;
 
 namespace {
@@ -91,53 +91,36 @@ template <typename T> bool check(const std::string& path) {
     return true;
 }
 
-bool check_id(const Json& fixture, const char* key, std::size_t expected_bytes) {
-    if (!fixture.contains(key) || !fixture[key].is_string()) {
-        std::fprintf(stderr, "id fixture is missing %s\n", key);
+bool check_instance_id_vectors(const std::string& path) {
+    const Json cases = read_json(path);
+    if (!cases.is_object() || !cases.contains("valid") || !cases["valid"].is_array()
+        || !cases.contains("invalid") || !cases["invalid"].is_array()) {
         return false;
     }
-    const std::string value = fixture[key].get<std::string>();
-    if (value.size() != expected_bytes * 2U) {
-        std::fprintf(stderr, "id fixture %s has the wrong length\n", key);
-        return false;
-    }
-    for (std::size_t index = 0U; index < value.size(); index += 2U) {
-        std::uint8_t high = 0U;
-        std::uint8_t low = 0U;
-        if (!hex_digit(value[index], &high) || !hex_digit(value[index + 1U], &low)) {
-            std::fprintf(stderr, "id fixture %s is not lowercase hex\n", key);
+    for (const auto& test : cases["valid"]) {
+        InstanceId decoded;
+        std::string error;
+        if (!remote_exec::wire::decode(test.at("wire"), &decoded, &error)
+            || remote_exec::wire::encode(decoded) != test.at("wire")) {
+            std::fprintf(stderr, "instance id did not round-trip: %s\n", error.c_str());
             return false;
         }
-        const std::uint8_t byte = static_cast<std::uint8_t>((high << 4U) | low);
-        if (byte != static_cast<std::uint8_t>((index / 2U) % 256U)) {
-            std::fprintf(stderr, "id fixture %s does not match the shared vector\n", key);
+        const auto& bytes = test.at("bytes");
+        if (!bytes.is_array() || bytes.size() != decoded.value.size())
+            return false;
+        for (std::size_t index = 0U; index < decoded.value.size(); ++index)
+            if (bytes[index].get<unsigned>() != decoded.value[index])
+                return false;
+    }
+    for (const auto& value : cases["invalid"]) {
+        InstanceId decoded;
+        std::string error;
+        if (remote_exec::wire::decode(value, &decoded, &error)) {
+            std::fprintf(stderr, "invalid instance id was accepted: %s\n", value.dump().c_str());
             return false;
         }
     }
     return true;
-}
-
-bool check_ids(const std::string& path) {
-    const Json fixture = read_json(path);
-    if (fixture.is_null()) {
-        return false;
-    }
-    const char* sizes[] = {"target_id_bytes", "instance_id_bytes", "object_id_bytes"};
-    const std::size_t expected_sizes[] = {
-        remote_exec::contract::kTargetIdBytes,
-        remote_exec::contract::kInstanceIdBytes,
-        remote_exec::contract::kObjectIdBytes,
-    };
-    for (std::size_t index = 0U; index < 3U; ++index) {
-        const Json& value = fixture[sizes[index]];
-        if (!value.is_number_unsigned() || value.get<std::size_t>() != expected_sizes[index]) {
-            std::fprintf(stderr, "id fixture %s does not match the generated size\n", sizes[index]);
-            return false;
-        }
-    }
-    return check_id(fixture, "target_id", remote_exec::contract::kTargetIdBytes)
-           && check_id(fixture, "instance_id", remote_exec::contract::kInstanceIdBytes)
-           && check_id(fixture, "object_id", remote_exec::contract::kObjectIdBytes);
 }
 
 bool check_errors(const std::string& path) {
@@ -306,8 +289,6 @@ int main(int argc, char** argv) {
     ok = check<remote_exec::wire::ExecRelease>(wire + "/exec_release_abandon.json") && ok;
     ok = check<remote_exec::wire::ExecReadFailure>(wire + "/exec_read_failure.json") && ok;
     ok = check<TranscriptSeal>(wire + "/transcript_seal_lost.json") && ok;
-    ok = check<Warning>(wire + "/warning.json") && ok;
-    ok = check<Warning>(wire + "/warning_detail.json") && ok;
     ok = check<ForwardRegister>(wire + "/forward_register.json") && ok;
     ok = check<ForwardRegister>(wire + "/forward_register_udp.json") && ok;
     ok = check<TranscriptSeal>(wire + "/transcript_seal.json") && ok;
@@ -321,7 +302,7 @@ int main(int argc, char** argv) {
     ok = check<TranscriptOpenResult>(wire + "/transcript_open_result.json") && ok;
     ok = check<ReplayInfo>(wire + "/replay_info.json") && ok;
     ok = check<TransferAccept>(wire + "/transfer_accept.json") && ok;
-    ok = check_ids(dir + "/contract/ids.json") && ok;
+    ok = check_instance_id_vectors(wire + "/instance_id_cases.json") && ok;
     ok = check_errors(dir + "/contract/errors.json") && ok;
     ok = check_frame_vectors(dir + "/frame/vectors.json") && ok;
     return ok ? 0 : 1;

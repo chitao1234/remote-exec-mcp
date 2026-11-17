@@ -634,11 +634,6 @@ struct InstanceId {
     std::array<std::uint8_t, 16> value{};
 };
 
-// An opaque session or forward identifier.
-struct ObjectId {
-    std::array<std::uint8_t, 16> value{};
-};
-
 struct PatchApplyRequest {
     std::string patch{};
     Optional<std::string> workdir{};
@@ -683,11 +678,6 @@ struct TargetCapabilities {
     bool supports_pty{};
     bool supports_port_forward{};
     bool supports_file_tools{};
-};
-
-// A target identifier.
-struct TargetId {
-    std::array<std::uint8_t, 16> value{};
 };
 
 struct TargetInfoResponse {
@@ -805,16 +795,6 @@ struct TransferComplete {
     std::vector<std::string> committed_roots{};
     // Non-fatal warnings raised while streaming.
     std::vector<TransferWarning> warnings{};
-};
-
-// Non-fatal warning attached to a response.
-struct Warning {
-    // Stable warning code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-    // Optional detail.
-    Optional<std::string> detail{};
 };
 
 // Daemon response to `Hello`.

@@ -77,23 +77,6 @@ mod hex_id {
     }
 }
 
-/// A target identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
-#[schemars(with = "String")]
-pub struct TargetId(pub [u8; 16]);
-
-impl Serialize for TargetId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        hex_id::serialize(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for TargetId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        hex_id::deserialize(deserializer).map(Self)
-    }
-}
-
 /// A per-process daemon instance identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
 #[schemars(with = "String")]
@@ -106,23 +89,6 @@ impl Serialize for InstanceId {
 }
 
 impl<'de> Deserialize<'de> for InstanceId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        hex_id::deserialize(deserializer).map(Self)
-    }
-}
-
-/// An opaque session or forward identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, JsonSchema)]
-#[schemars(with = "String")]
-pub struct ObjectId(pub [u8; 16]);
-
-impl Serialize for ObjectId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        hex_id::serialize(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ObjectId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         hex_id::deserialize(deserializer).map(Self)
     }
@@ -200,16 +166,4 @@ pub struct Activated {
 pub struct ExecOutputChunk {
     pub from_offset: u64,
     pub text: String,
-}
-
-/// Non-fatal warning attached to a response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Warning {
-    /// Stable warning code.
-    pub code: String,
-    /// Human-readable message.
-    pub message: String,
-    /// Optional detail.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
 }

@@ -199,9 +199,6 @@ Json encode(const ImportOpen& value);
 bool decode(const Json& value, InstanceId* out, std::string* error);
 Json encode(const InstanceId& value);
 
-bool decode(const Json& value, ObjectId* out, std::string* error);
-Json encode(const ObjectId& value);
-
 bool decode(const Json& value, PatchApplyRequest* out, std::string* error);
 Json encode(const PatchApplyRequest& value);
 
@@ -219,9 +216,6 @@ Json encode(const Roots& value);
 
 bool decode(const Json& value, TargetCapabilities* out, std::string* error);
 Json encode(const TargetCapabilities& value);
-
-bool decode(const Json& value, TargetId* out, std::string* error);
-Json encode(const TargetId& value);
 
 bool decode(const Json& value, TargetInfoResponse* out, std::string* error);
 Json encode(const TargetInfoResponse& value);
@@ -258,9 +252,6 @@ Json encode(const TransferWarning& value);
 
 bool decode(const Json& value, TransferComplete* out, std::string* error);
 Json encode(const TransferComplete& value);
-
-bool decode(const Json& value, Warning* out, std::string* error);
-Json encode(const Warning& value);
 
 bool decode(const Json& value, Welcome* out, std::string* error);
 Json encode(const Welcome& value);

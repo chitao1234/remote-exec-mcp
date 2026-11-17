@@ -11,19 +11,9 @@ namespace remote_exec {
 namespace contract {
 
 constexpr std::uint32_t kProtocolVersion = 7;
-constexpr std::size_t kTargetIdBytes = 16;
-constexpr std::size_t kInstanceIdBytes = 16;
-constexpr std::size_t kObjectIdBytes = 16;
-
 namespace limits {
 constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
-constexpr std::uint64_t kMaxFrameDataBytes = 262144ULL;
-constexpr std::uint64_t kMaxFrameMetaBytes = 16384ULL;
 constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;
-constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
-constexpr std::uint64_t kReplayWindowBytes = 16777216ULL;
-constexpr std::uint64_t kStoreTotalBytes = 1073741824ULL;
-constexpr std::uint64_t kTranscriptPerSessionBytes = 16777216ULL;
 } // namespace limits
 
 enum class MessageKind {

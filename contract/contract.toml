@@ -6,19 +6,8 @@
 [protocol]
 version = 7
 
-[ids]
-target_id_bytes = 16
-instance_id_bytes = 16
-object_id_bytes = 16
-
 [limits]
-max_frame_meta_bytes = 16384
-max_frame_data_bytes = 262144
-max_reverse_registration_bytes = 16384
 max_preview_tokens = 250000
-replay_window_bytes = 16777216
-transcript_per_session_bytes = 16777216
-store_total_bytes = 1073741824
 max_envelope_bytes = 8388608
 
 [[error_kind]]
