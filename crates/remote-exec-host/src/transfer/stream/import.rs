@@ -33,7 +33,6 @@ pub struct ImportPlan {
     accept: TransferAccept,
     root_paths: Vec<PathBuf>,
     overwrite: TransferOverwrite,
-    create_parent: bool,
     destination_existed: bool,
     compression: TransferCompression,
     limits: TransferLimits,
@@ -282,21 +281,25 @@ fn prepare_plan(
         request.mode,
         &request.roots,
     )?;
-    let locations = root_paths
-        .iter()
-        .map(|path| root_location(path, false))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(destination_path_error)?;
+    let mut locations = Vec::with_capacity(root_paths.len());
+    for path in &root_paths {
+        check_cancel(stop)?;
+        locations.push(root_location(path, false).map_err(destination_path_error)?);
+    }
     for (index, path) in locations.iter().enumerate() {
-        if locations[..index].iter().any(|other| overlap(path, other)) {
-            return Err(TransferError::destination_exists(
-                "transfer destination roots overlap",
-            ));
+        for other in &locations[..index] {
+            check_cancel(stop)?;
+            if overlap(path, other) {
+                return Err(TransferError::destination_exists(
+                    "transfer destination roots overlap",
+                ));
+            }
         }
     }
     if request.source_endpoint_id == format!("{}/{}", context.daemon_id, context.daemon_instance_id)
     {
         for root in &request.roots {
+            check_cancel(stop)?;
             let source = root.source_path.as_ref().ok_or_else(|| {
                 TransferError::invalid_sequence(
                     "same-instance transfer requires a source root location",
@@ -308,23 +311,17 @@ fn prepare_plan(
                     "source root location must be absolute",
                 ));
             }
-            if locations
-                .iter()
-                .any(|destination| overlap(source, destination))
-            {
-                return Err(TransferError::destination_exists(
-                    "transfer source and destination roots overlap",
-                ));
+            for destination in &locations {
+                check_cancel(stop)?;
+                if overlap(source, destination) {
+                    return Err(TransferError::destination_exists(
+                        "transfer source and destination roots overlap",
+                    ));
+                }
             }
         }
     }
-    prepare_destination(
-        &destination,
-        destination_mode,
-        destination_existed,
-        request.create_parent,
-        stop,
-    )?;
+    prepare_destination(&destination, request.create_parent, stop)?;
 
     let root_paths = locations;
     let root_plan = root_plan(&root_paths);
@@ -343,7 +340,6 @@ fn prepare_plan(
         accept: accept.clone(),
         root_paths,
         overwrite: request.overwrite,
-        create_parent: request.create_parent,
         destination_existed,
         compression: request.compression,
         limits: context.limits,
@@ -400,15 +396,12 @@ fn resolve_destination(
 
 fn prepare_destination(
     destination: &Path,
-    mode: TransferMode,
-    destination_existed: bool,
     create_parent: bool,
     stop: &CancellationToken,
 ) -> Result<(), TransferError> {
     let parent = destination.parent().ok_or_else(|| {
         TransferError::invalid_sequence("transfer destination has no parent directory")
     })?;
-    let _ = (mode, destination_existed);
     if !parent.as_os_str().is_empty() && !parent.exists() {
         if !create_parent {
             return Err(TransferError::parent_missing(format!(
@@ -471,7 +464,9 @@ struct Writer {
     plan: ImportPlan,
     current: Option<CurrentEntry>,
     written: Vec<BTreeSet<String>>,
-    roots_started: Vec<bool>,
+    // Root locations are refreshed at their own start, then retained for later
+    // overlap checks. External changes to earlier roots are not re-resolved.
+    started_locations: Vec<Option<PathBuf>>,
     entries: u64,
     files: u64,
     directories: u64,
@@ -507,7 +502,7 @@ impl Writer {
             plan,
             current: None,
             written: vec![BTreeSet::new(); root_count],
-            roots_started: vec![false; root_count],
+            started_locations: vec![None; root_count],
             entries: 0,
             files: 0,
             directories: 0,
@@ -579,7 +574,7 @@ impl Writer {
                 "transfer referenced an unknown root",
             ));
         }
-        if self.roots_started[index] {
+        if self.started_locations[index].is_some() {
             return Err(TransferError::invalid_sequence(
                 "transfer root started twice",
             ));
@@ -597,14 +592,9 @@ impl Writer {
         check_cancel(&self.stop)?;
         let location =
             root_location(&self.plan.root_paths[index], false).map_err(destination_path_error)?;
-        for (other, started) in self.roots_started.iter().enumerate() {
-            if *started
-                && overlap(
-                    &location,
-                    &root_location(&self.plan.root_paths[other], false)
-                        .map_err(destination_path_error)?,
-                )
-            {
+        for earlier in self.started_locations.iter().flatten() {
+            check_cancel(&self.stop)?;
+            if overlap(&location, earlier) {
                 return Err(TransferError::destination_exists(
                     "transfer destination roots alias an earlier root",
                 ));
@@ -613,7 +603,7 @@ impl Writer {
         if self.plan.overwrite != TransferOverwrite::Replace {
             self.commit_current_root()?;
         }
-        self.roots_started[index] = true;
+        self.started_locations[index] = Some(location);
         self.current_root = Some(index);
         Ok(())
     }
@@ -876,7 +866,7 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
-        if self.roots_started.iter().any(|started| !started) {
+        if self.started_locations.iter().any(Option::is_none) {
             return Err(TransferError::invalid_sequence(
                 "transfer ended without all negotiated roots",
             ));
@@ -965,7 +955,6 @@ impl Writer {
         if parent.as_os_str().is_empty() || parent.exists() {
             return Ok(());
         }
-        let _ = self.plan.create_parent;
         check_cancel(&self.stop)?;
         self.plan.changed = true;
         fs::create_dir_all(parent).map_err(|err| {

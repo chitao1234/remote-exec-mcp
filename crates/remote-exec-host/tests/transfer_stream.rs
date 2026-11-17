@@ -139,6 +139,129 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
 }
 
 #[tokio::test]
+async fn create_parent_false_keeps_placement_and_result_semantics() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("missing/target");
+    let mut missing = request(&destination, 1);
+    missing.create_parent = false;
+    let error = match prepare_import(&context(), missing).await {
+        Ok(_) => panic!("missing outer parent must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code.as_str(), "transfer_parent_missing");
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert!(!destination.parent().unwrap().exists());
+
+    for (mode, existed, expected_mode) in [
+        (TransferMode::Exact, false, TransferMode::Exact),
+        (
+            TransferMode::IntoDirectory,
+            false,
+            TransferMode::IntoDirectory,
+        ),
+        (TransferMode::Auto, false, TransferMode::Exact),
+        (TransferMode::Auto, true, TransferMode::IntoDirectory),
+    ] {
+        let case = tempfile::tempdir().unwrap();
+        let destination = case.path().join("destination");
+        if existed {
+            std::fs::create_dir(&destination).unwrap();
+        }
+        let mut open = request(&destination, 1);
+        open.mode = mode;
+        open.create_parent = false;
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        assert_eq!(accept.destination_mode, expected_mode);
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let mut directory = file(0);
+        directory.kind = EntryKind::Directory;
+        writer.begin_entry(directory).await.unwrap();
+        writer.end_entry().await.unwrap();
+        let mut child = file(4);
+        child.rel_path = "nested/child".into();
+        writer.begin_entry(child).await.unwrap();
+        writer.write_data(b"done".to_vec()).await.unwrap();
+        writer.end_entry().await.unwrap();
+        let complete = writer.finish().await.unwrap();
+        assert_eq!(
+            complete.destination_state,
+            if existed {
+                remote_exec_proto::wire_contract::DestinationState::Merged
+            } else {
+                remote_exec_proto::wire_contract::DestinationState::Created
+            }
+        );
+        let root = if expected_mode == TransferMode::IntoDirectory {
+            destination.join("root-0")
+        } else {
+            destination
+        };
+        assert_eq!(std::fs::read(root.join("nested/child")).unwrap(), b"done");
+        assert_eq!(complete.committed_roots, vec![root.display().to_string()]);
+    }
+}
+
+#[tokio::test]
+async fn root_start_remains_unique_when_no_entry_has_been_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_alias_created_after_prepare_is_rejected_before_overwriting_an_earlier_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 2))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let first = destination.join("root-0");
+    let second = destination.join("root-1");
+    std::fs::hard_link(&first, &second).unwrap();
+    let error = writer
+        .begin_root(1, accept.root_plan[1].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert_eq!(error.details["partial"]["bytes"], 4);
+    assert_eq!(error.details["partial"]["files"], 1);
+    assert_eq!(error.details["partial"]["destination_state"], "partial");
+    assert_eq!(
+        error.details["partial"]["committed_roots"],
+        serde_json::json!([])
+    );
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(first).unwrap(), b"done");
+    assert_eq!(std::fs::read(second).unwrap(), b"done");
+}
+
+#[tokio::test]
 async fn foreign_endpoint_root_locations_are_not_interpreted_on_the_destination() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("destination");
