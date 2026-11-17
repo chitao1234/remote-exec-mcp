@@ -25,13 +25,20 @@
 #error OpenSSL EC support is required for TLS 1.2 interoperability
 #endif
 
+// LibreSSL's automatic library initialization (2.7) predates its internal
+// crypto locking (2.9). Earlier supported releases still need the callback.
+#if !defined(OPENSSL_IS_BORINGSSL)                                                                 \
+    && ((defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2090000fL)                \
+        || (!defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER < 0x10100000L))
+#define REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
+#endif
+
 namespace {
 
 BasicMutex initialization_mutex;
 bool initialized = false;
 
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                            \
-    && OPENSSL_VERSION_NUMBER < 0x10100000L
+#ifdef REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
 BasicMutex* legacy_locks = nullptr;
 int legacy_lock_count = 0;
 
@@ -78,12 +85,14 @@ void initialize() {
     SSL_library_init();
     SSL_load_error_strings();
     OpenSSL_add_all_algorithms();
-    initialize_legacy_locks();
 #else
     if (OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS | OPENSSL_INIT_LOAD_CRYPTO_STRINGS, nullptr)
         != 1) {
         throw std::runtime_error("OpenSSL initialization failed");
     }
+#endif
+#ifdef REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
+    initialize_legacy_locks();
 #endif
     initialized = true;
 #endif
@@ -95,9 +104,11 @@ void cleanup() {
     if (!initialized) {
         return;
     }
+#ifdef REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
+    cleanup_legacy_locks();
+#endif
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                            \
     && OPENSSL_VERSION_NUMBER < 0x10100000L
-    cleanup_legacy_locks();
     EVP_cleanup();
     ERR_free_strings();
 #endif
