@@ -38,8 +38,8 @@ case "$provider" in
     *) echo "unsupported TLS dependency '$provider'" >&2; exit 1 ;;
 esac
 
-# Modern hashes are published in the upstream release notes. Legacy hashes
-# match the historical FreeBSD security/polarssl13 distinfo release archives.
+# Modern hashes are published in the upstream release notes. Legacy snapshots
+# are pinned to complete upstream 1.3 tags; their original download site is gone.
 case "$provider/$version" in
     mbedtls/3.6.8)
         default_sha256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
@@ -54,12 +54,14 @@ case "$provider/$version" in
         archive_name=mbedtls-4.3.0.tar.bz2
         ;;
     polarssl/1.3.9)
-        default_sha256=d3605afc28ed4b7d1d9e3142d72e42855e4a23c07c951bbb0299556b02d36755
-        archive_name=polarssl-1.3.9-gpl.tgz
+        default_sha256=cdff95a7163da4b1952f998222c282e419c683a06c59b42eb8a79e43cbec7ff7
+        archive_name=polarssl-1.3.9-source.tar.gz
+        default_url=https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/polarssl-1.3.9
         ;;
     polarssl/1.3.22)
-        default_sha256=ded041aa4acf9a3e4d0c85bf334b0860135da996e75afdcc3abf22f403d14457
-        archive_name=mbedtls-1.3.22-gpl.tgz
+        default_sha256=c8f63edd72f9e7a16ac88949a893a57150e7a3242f46b7fec5417ba012bcb2dd
+        archive_name=mbedtls-1.3.22-source.tar.gz
+        default_url=https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/mbedtls-1.3.22
         ;;
     *)
         if [ -z "$sha256" ] || [ -z "$url" ]; then
@@ -74,7 +76,7 @@ sha256=${sha256:-$default_sha256}
 if [ -z "$url" ]; then
     case "$provider" in
         mbedtls) url=https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$version/$archive_name ;;
-        polarssl) url=https://tls.mbed.org/download/$archive_name ;;
+        polarssl) url=${default_url:-https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/polarssl-$version} ;;
     esac
 fi
 case "$profile" in
@@ -190,6 +192,9 @@ case "$profile" in
 #ifndef REMOTE_EXEC_TLS_THREADING_ALT_H
 #define REMOTE_EXEC_TLS_THREADING_ALT_H
 #define REMOTE_EXEC_CPP_TLS_THREADING_ALT_WIN32 1
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 typedef struct {
     CRITICAL_SECTION mutex;
@@ -209,10 +214,13 @@ set -- -S "$source_dir" -B "$build_dir" \
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
     -DUSE_SHARED_POLARSSL_LIBRARY=OFF -DUSE_STATIC_POLARSSL_LIBRARY=ON
 if [ "$profile" = windows-xp ]; then
+    # These upstream families use MSVCRT's I64 printf formats. Modern MinGW
+    # defaults to GNU printf annotations, which reject those formats under the
+    # dependency's -Werror build; select its matching native stdio interface.
     set -- "$@" -DCMAKE_SYSTEM_NAME=Windows \
         "-DCMAKE_C_COMPILER=${cross_compile}gcc" \
         "-DCMAKE_CXX_COMPILER=${cross_compile}g++" \
-        '-DCMAKE_C_FLAGS=-DWINVER=0x0501 -D_WIN32_WINNT=0x0501'
+        '-DCMAKE_C_FLAGS=-DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -D__USE_MINGW_ANSI_STDIO=0'
 fi
 # CMAKE_OPTIONS intentionally follows the conventional space-separated compiler
 # flag interface used by the existing OpenSSL preparation target.

@@ -361,10 +361,10 @@ other custom configurations; use an explicit tag on NMAKE, whose default is
 The prepare targets require CMake and a C compiler. They verify pinned archive
 checksums and enable threading in the upstream default crypto configuration.
 For another version, supply its `*_SHA256` and `*_URL`. An existing `*_ARCHIVE`
-or `*_SOURCE_CACHE_DIR` supports offline preparation. Legacy 1.3 archives use
-the historical GPL distribution; dependency license files are retained under
-the installation's `share/licenses` directory. Use the complete official
-Mbed TLS 4 release bundle, which includes TF-PSA-Crypto and generated files;
+or `*_SOURCE_CACHE_DIR` supports offline preparation. Legacy 1.3 preparation
+uses pinned upstream tag snapshots carrying the GPL-2.0 license; dependency
+license files are retained under the installation's `share/licenses` directory.
+Use the complete official Mbed TLS 4 release bundle, which includes TF-PSA-Crypto and generated files;
 GitHub's automatically generated source snapshots are incomplete.
 
 GNU make also provides XP cross-preparation profiles for Mbed TLS 2.28 and the
