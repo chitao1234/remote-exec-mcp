@@ -53,6 +53,11 @@ case "$provider/$version" in
         default_sha256=1c87cba094cb40f097ebe0eba440a74939b71dab4e1d0d566bc90749ff381d18
         archive_name=mbedtls-4.3.0.tar.bz2
         ;;
+    polarssl/1.3.6)
+        default_sha256=e63d3bdd0745eed2a581f65d5f06d06adbf5681703fa7432dfd2bf6753599709
+        archive_name=polarssl-1.3.6-source.tar.gz
+        default_url=https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/polarssl-1.3.6
+        ;;
     polarssl/1.3.9)
         default_sha256=cdff95a7163da4b1952f998222c282e419c683a06c59b42eb8a79e43cbec7ff7
         archive_name=polarssl-1.3.9-source.tar.gz
@@ -231,6 +236,18 @@ if [ "$profile" = windows-xp ] && [ "$provider" = mbedtls ]; then
         "$platform_source" > "$platform_source.tmp"
     mv "$platform_source.tmp" "$platform_source"
 fi
+
+# The first supported 1.3 releases always enter tests/, whose host-side setup
+# uses the target OS to choose symlink commands. Honor our disabled-test build
+# on those releases too, including when cross-compiling on a POSIX host.
+case "$provider/$version" in
+    polarssl/1.3.6|polarssl/1.3.7)
+        cmake_source=$source_dir/CMakeLists.txt
+        sed 's/^[[:space:]]*add_subdirectory(tests)[[:space:]]*$/# Tests disabled for dependency preparation./' \
+            "$cmake_source" > "$cmake_source.tmp"
+        mv "$cmake_source.tmp" "$cmake_source"
+        ;;
+esac
 
 # Build statically and install both the headers and native libraries. CMake
 # selects TF-PSA-Crypto transitively for the complete 4.x release bundle.

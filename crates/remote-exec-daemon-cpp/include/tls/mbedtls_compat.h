@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/config.h"
+#include "core/logging.h"
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
 #include "tls/features.h"
@@ -24,7 +25,9 @@
 #include <polarssl/oid.h>
 #include <polarssl/pk.h>
 #include <polarssl/ssl.h>
+#if defined(POLARSSL_THREADING_C)
 #include <polarssl/threading.h>
+#endif
 #include <polarssl/version.h>
 #include <polarssl/x509_crt.h>
 #define REMOTE_TLS_NATIVE(name) name
@@ -211,7 +214,7 @@ public:
         );
 #endif
         if (result != 0) {
-            REMOTE_TLS_NATIVE(ctr_drbg_free)(&random_);
+            free_random();
             REMOTE_TLS_NATIVE(entropy_free)(&entropy_);
             check(result, "seeding TLS RNG");
         }
@@ -219,7 +222,7 @@ public:
     }
     ~Random() {
 #if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) || MBEDTLS_VERSION_NUMBER < 0x04000000
-        REMOTE_TLS_NATIVE(ctr_drbg_free)(&random_);
+        free_random();
         REMOTE_TLS_NATIVE(entropy_free)(&entropy_);
 #endif
     }
@@ -240,6 +243,17 @@ public:
 
 private:
 #if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) || MBEDTLS_VERSION_NUMBER < 0x04000000
+    void free_random() {
+#if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && POLARSSL_VERSION_NUMBER < 0x01030800
+        // 1.3.6/1.3.7 have no ctr_drbg_free. Their DRBG and embedded AES state
+        // own no heap allocations or mutexes; wipe the value as 1.3.8's free does.
+        volatile unsigned char* bytes = reinterpret_cast<volatile unsigned char*>(&random_);
+        for (std::size_t i = 0U; i < sizeof(random_); ++i)
+            bytes[i] = 0U;
+#else
+        REMOTE_TLS_NATIVE(ctr_drbg_free)(&random_);
+#endif
+    }
     REMOTE_TLS_NATIVE(entropy_context) entropy_;
     REMOTE_TLS_NATIVE(ctr_drbg_context) random_;
 #endif
@@ -311,8 +325,22 @@ public:
         Random random;
         PrivateKey key;
         key.parse(key_pem, random);
+#if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && POLARSSL_VERSION_NUMBER < 0x01031400                  \
+    && !defined(REMOTE_EXEC_CPP_POLARSSL_SIGALG_PAIRS)
+        static const bool warned = []() {
+            log_message(
+                LOG_WARN,
+                "tls",
+                "This unpatched PolarSSL version can select an unsupported TLS signature/hash "
+                "pair with ECDSA certificates. Use RSA identities at both endpoints, apply the "
+                "signature-pair compatibility fix, or use PolarSSL 1.3.20 or newer."
+            );
+            return true;
+        }();
+        (void)warned;
+#endif
 #if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && POLARSSL_VERSION_NUMBER < 0x01030A00
-        // 1.3.9 predates pk_check_pair. Prove possession using the same public
+        // Releases before 1.3.10 have no pk_check_pair. Use the same public
         // sign/verify interfaces as TLS rather than comparing private structs.
         unsigned char challenge[32];
         unsigned char signature[2U * POLARSSL_MPI_MAX_SIZE + 16U];

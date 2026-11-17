@@ -328,7 +328,7 @@ The additional selectors separate the modern and legacy Mbed TLS API families:
 | Selector | Header/API family | Pinned dependency preparation versions |
 | --- | --- | --- |
 | `mbedtls` | `mbedtls/`, version 2.28 or newer | 3.6.8 by default; 2.28.10 and 4.3.0 also have pinned archives |
-| `polarssl` | `polarssl/`, version 1.3.9 or newer in the 1.3 family | PolarSSL 1.3.9 by default; Mbed TLS 1.3.22 also has a pinned archive |
+| `polarssl` | `polarssl/`, version 1.3.6 or newer in the 1.3 family | PolarSSL 1.3.9 by default; 1.3.6 and Mbed TLS 1.3.22 also have pinned archives |
 
 The product rename in 1.3.10 did not change the legacy API family. Use
 `TLS=polarssl` for Mbed TLS 1.3.22 as well. These are source/API families;
@@ -336,14 +336,22 @@ platform support also depends on how the native dependency was built. The
 Linux build and mTLS interoperability checks cover Mbed TLS 2.28.10, 3.6.8,
 4.3.0, PolarSSL 1.3.9, and Mbed TLS 1.3.22, as well as system Mbed TLS 2.28.8.
 They include both listen and reverse connections to the Rust broker with the
-project's generated certificates and private keys.
+project's generated certificates and private keys. Additional RSA identity
+checks cover both directions with unpatched PolarSSL 1.3.6 and 1.3.9.
 
 The prepared PolarSSL 1.3.9 includes a small TLS 1.2 signature/hash-pair fix:
 it chooses a hash offered for the actual signature type instead of mixing RSA
-and ECDSA offers. An external 1.3.9 installation must apply
-[`polarssl-1.3.9-signature-pairs.patch`](patches/polarssl-1.3.9-signature-pairs.patch)
-and rebuild the library; the capability probe rejects an unpatched installation.
-The later 1.3.22 implementation already handles these pairs.
+and ECDSA offers. External unpatched libraries are accepted. Releases before
+1.3.20 can fail to negotiate ECDSA identities with modern peers; use RSA
+identity certificates for both the broker and daemon as a workaround. The
+daemon logs this compatibility warning once at TLS initialization. For 1.3.9,
+applying [`polarssl-1.3.9-signature-pairs.patch`](patches/polarssl-1.3.9-signature-pairs.patch)
+and rebuilding the library also supports the project's default ECDSA keys.
+The upstream fix is present from 1.3.20 onward.
+
+The supported floor is 1.3.6 because it provides native certificate key-usage
+and extended-key-usage validation. Earlier 1.3 releases lack those checks;
+1.2 also predates the PK/ECDHE/ECDSA APIs used by this backend.
 The legacy 1.3 backend uses ECDHE ECDSA/RSA with AES-128-GCM and SHA-256;
 its client-certificate request supports a single transcript hash, so this
 profile keeps P-256 client authentication compatible with modern peers.
@@ -400,6 +408,8 @@ for Mbed TLS 2.28.10, PolarSSL 1.3.9, and Mbed TLS 1.3.22 have passed MinGW
 cross-builds, the Windows test suite under Wine, and mTLS interoperability with
 the Rust broker. Validate on the intended Windows release; Wine does not
 establish compatibility with a real XP, NT 3.x, or Windows 9x installation.
+Unpatched PolarSSL 1.3.6 has also passed the XP build/Wine checks and both
+connection directions with RSA identities.
 
 GNU and BSD make accept the same explicit provider flags. NMAKE accepts the
 same selectors and roots with MSVC-built libraries, for example:

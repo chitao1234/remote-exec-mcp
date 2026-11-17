@@ -56,15 +56,14 @@
 #include <polarssl/error.h>
 #include <polarssl/pk.h>
 #include <polarssl/ssl.h>
+#if defined(POLARSSL_THREADING_C)
 #include <polarssl/threading.h>
+#endif
 #include <polarssl/version.h>
 #include <polarssl/x509_crt.h>
 
-#if POLARSSL_VERSION_NUMBER < 0x01030900 || POLARSSL_VERSION_NUMBER >= 0x02000000
-#error PolarSSL 1.3.9 or newer in the 1.3 API family is required
-#endif
-#if POLARSSL_VERSION_NUMBER < 0x01030A00 && !defined(REMOTE_EXEC_CPP_POLARSSL_SIGALG_PAIRS)
-#error PolarSSL 1.3.9 requires the prepared signature-algorithm pair compatibility patch
+#if POLARSSL_VERSION_NUMBER < 0x01030600 || POLARSSL_VERSION_NUMBER >= 0x02000000
+#error PolarSSL 1.3.6 or newer in the 1.3 API family is required for native certificate usage checks
 #endif
 #if !defined(POLARSSL_SSL_PROTO_TLS1_2) || !defined(POLARSSL_SSL_CLI_C)                            \
     || !defined(POLARSSL_SSL_SRV_C)
@@ -73,6 +72,9 @@
 #if !defined(POLARSSL_X509_CRT_PARSE_C) || !defined(POLARSSL_PEM_PARSE_C)                          \
     || !defined(POLARSSL_PK_PARSE_C)
 #error PolarSSL X509, PEM and private key parsing support is required
+#endif
+#if !defined(POLARSSL_X509_CHECK_KEY_USAGE) || !defined(POLARSSL_X509_CHECK_EXTENDED_KEY_USAGE)
+#error PolarSSL certificate key-usage and extended-key-usage checks are required
 #endif
 #if !defined(POLARSSL_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED)                                            \
     || !defined(POLARSSL_KEY_EXCHANGE_ECDHE_RSA_ENABLED)
@@ -132,6 +134,8 @@ int main() {
     require_symbol(&ssl_read);
     require_symbol(&ssl_write);
     require_symbol(&x509_crt_parse_file);
+    require_symbol(&x509_crt_check_key_usage);
+    require_symbol(&x509_crt_check_extended_key_usage);
     require_symbol(&pk_parse_keyfile);
 #if POLARSSL_VERSION_NUMBER >= 0x01030A00
     require_symbol(&pk_check_pair);
