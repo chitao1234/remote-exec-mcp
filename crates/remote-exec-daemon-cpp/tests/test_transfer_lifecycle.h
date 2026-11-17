@@ -1,5 +1,7 @@
 #pragma once
 
+#include "transfer/transfer_warnings.h"
+
 // Uses the mux integration target's existing framing, loop rendezvous and pool
 // gates. This fixture owns only the transfer-specific runtime and observations.
 class TransferHarness {
@@ -349,6 +351,17 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
 }
 
 void run_transfer_lifecycle_tests() {
+    {
+        std::vector<remote_exec::wire::TransferWarning> warnings;
+        remote_exec::wire::TransferWarning warning;
+        warning.code = "skipped";
+        warning.message.assign(8192U, '\\');
+        for (unsigned i = 0U; i < 10000U; ++i)
+            append_transfer_warning(warnings, warning);
+        TEST_ASSERT(warnings.size() == 8U);
+        TEST_ASSERT(warnings.back().code == "transfer_warnings_omitted");
+        TEST_ASSERT(warnings.back().message == "Omitted 9993 additional transfer warnings.");
+    }
     test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases();
     test_transfer_idle_cancel_owns_cleanup_under_full_pool();
     test_transfer_queued_work_checks_connection_lease();

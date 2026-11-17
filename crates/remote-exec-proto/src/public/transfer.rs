@@ -71,5 +71,6 @@ pub struct TransferFilesResult {
     pub directories_copied: u64,
     pub replaced: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Diagnostics may include a summary of additional warnings that were omitted.
     pub warnings: Vec<TransferWarning>,
 }

@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire;
 
+mod warnings;
+pub use warnings::WarningAccumulator;
+
 /// Transfer relays preserve the endpoint's classification, including new codes.
 pub fn error_from_wire(wire: &crate::wire_contract::Error) -> crate::error::Error {
     let mut error = crate::error::Error::from_wire(wire);

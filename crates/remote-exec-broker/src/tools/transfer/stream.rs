@@ -252,7 +252,10 @@ async fn relay<
                 }
                 // A terminal result fixes the filesystem outcome even if the
                 // caller cancelled while the result was travelling back.
-                complete.warnings.extend(warnings);
+                let mut diagnostics = remote_exec_proto::transfer::WarningAccumulator::default();
+                diagnostics.extend(complete.warnings);
+                diagnostics.extend(warnings);
+                complete.warnings = diagnostics.finish();
                 if let Err(error) = tokio::io::AsyncWriteExt::shutdown(&mut destination).await {
                     tracing::debug!(%error, "transfer destination FIN failed after its authoritative completion");
                 }

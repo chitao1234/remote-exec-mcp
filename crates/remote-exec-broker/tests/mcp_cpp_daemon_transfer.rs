@@ -98,6 +98,58 @@ fn assert_tool_ok(result: &ToolResponse, tool: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn skipped_entry_diagnostics_do_not_hide_a_completed_transfer() {
+    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
+        return;
+    };
+    // Exercise both Rust host and C++ exporters through the public broker tool.
+    for target in ["local", CPP_TARGET] {
+        let source = fixture.daemon_workdir().join(format!("warnings-{target}"));
+        let destination = fixture
+            .daemon_workdir()
+            .join(format!("warnings-copy-{target}"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("retained.txt"),
+            "copied despite skipped entries",
+        )
+        .unwrap();
+        for i in 0..600 {
+            std::os::unix::fs::symlink("retained.txt", source.join(format!("link-{i}"))).unwrap();
+        }
+        let result = fixture
+            .client
+            .call_tool(
+                "transfer_files",
+                &serde_json::json!({
+                    "source": { "target": target, "path": source },
+                    "destination": { "target": "local", "path": destination },
+                    "symlink_mode": "skip",
+                    "create_parent": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_tool_ok(&result, "transfer_files");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("retained.txt")).unwrap(),
+            "copied despite skipped entries"
+        );
+        let warnings = result.structured_content["warnings"].as_array().unwrap();
+        assert!(warnings.len() < 600);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning["code"] == "transfer_warnings_omitted")
+                .count(),
+            1
+        );
+        assert!(result.text_output.contains("additional transfer warnings"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn transfer_files_preserves_symlinks_over_cpp_mux() {
     let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
         return;

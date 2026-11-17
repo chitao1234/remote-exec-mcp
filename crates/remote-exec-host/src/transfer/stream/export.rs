@@ -181,7 +181,7 @@ pub fn stream_export(
             entries: 0,
             bytes: 0,
             limits: export.limits,
-            warnings: Vec::new(),
+            warnings: remote_exec_proto::transfer::WarningAccumulator::default(),
         };
         let authority = PathAuthority::for_sandbox(export.sandbox.as_ref());
         let mut auth_cache = PathAuthorizationCache::default();
@@ -198,7 +198,7 @@ pub fn stream_export(
             Ok(()) => Ok(ExportEvent::Complete {
                 entries: counters.entries,
                 bytes: counters.bytes,
-                warnings: std::mem::take(&mut counters.warnings),
+                warnings: std::mem::take(&mut counters.warnings).finish(),
             }),
             Err(err) => Err(err),
         };
@@ -545,7 +545,7 @@ struct Counters {
     entries: u64,
     bytes: u64,
     limits: TransferLimits,
-    warnings: Vec<TransferWarning>,
+    warnings: remote_exec_proto::transfer::WarningAccumulator,
 }
 
 impl Counters {

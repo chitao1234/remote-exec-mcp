@@ -15,6 +15,7 @@
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 #include "rpc/transfer_request_utils.h"
+#include "transfer/transfer_warnings.h"
 #include "transfer_filesystem.h"
 #include "transfer_glob.h"
 
@@ -305,7 +306,7 @@ void warn(
         TransferWarning warning;
         warning.code = code;
         warning.message = message;
-        warnings->push_back(warning);
+        append_transfer_warning(*warnings, warning);
     }
 }
 
@@ -1499,7 +1500,7 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
                 remote_exec::wire::TransferWarning warning;
                 warning.code = "transfer_directory_mode_cleanup_failed";
                 warning.message = message;
-                warnings_.push_back(warning);
+                append_transfer_warning(warnings_, warning);
                 pending.pop_back();
                 continue;
             }
