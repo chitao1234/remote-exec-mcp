@@ -868,10 +868,15 @@ impl CppReverseBrokerFixture {
                     "reverse_transport = http\nreverse_allow_insecure_http = true\n".to_string(),
                 )
             });
+        let broker_state_dir = super::test_helpers::toml_string(
+            &tempdir.path().join("broker-state").display().to_string(),
+        );
         write_broker_config(
             &broker_config,
             format!(
-                r#"{broker_identity}[targets.{CPP_TARGET}]
+                r#"{broker_identity}state_dir = {broker_state_dir}
+
+[targets.{CPP_TARGET}]
 base_url = "reverse://"
 expected_daemon_name = "{CPP_TARGET}"
 {target_identity}
