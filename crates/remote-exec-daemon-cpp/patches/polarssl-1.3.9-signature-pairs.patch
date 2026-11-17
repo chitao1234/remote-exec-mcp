@@ -1,0 +1,130 @@
+--- a/include/polarssl/ssl.h
++++ b/include/polarssl/ssl.h
+@@ -26,6 +26,9 @@
+  */
+ #ifndef POLARSSL_SSL_H
+ #define POLARSSL_SSL_H
++
++/* TLS 1.2 signature/hash-pair selection backport for remote-exec. */
++#define REMOTE_EXEC_CPP_POLARSSL_SIGALG_PAIRS 1
+ 
+ #if !defined(POLARSSL_CONFIG_FILE)
+ #include "config.h"
+@@ -590,6 +593,8 @@
+      * Handshake specific crypto variables
+      */
+     int sig_alg;                        /*!<  Hash algorithm for signature   */
++    int sig_alg_rsa;                    /*!<  Offered RSA signature hash     */
++    int sig_alg_ecdsa;                  /*!<  Offered ECDSA signature hash   */
+     int cert_type;                      /*!<  Requested cert type            */
+     int verify_sig_alg;                 /*!<  Signature algorithm for verify */
+ #if defined(POLARSSL_DHM_C)
+--- a/library/ssl_tls.c
++++ b/library/ssl_tls.c
+@@ -3287,6 +3287,8 @@
+ 
+     handshake->update_checksum = ssl_update_checksum_start;
+     handshake->sig_alg = SSL_HASH_SHA1;
++    handshake->sig_alg_rsa = SSL_HASH_SHA1;
++    handshake->sig_alg_ecdsa = SSL_HASH_SHA1;
+ 
+ #if defined(POLARSSL_DHM_C)
+     dhm_init( &handshake->dhm_ctx );
+--- a/library/ssl_srv.c
++++ b/library/ssl_srv.c
+@@ -473,39 +473,33 @@
+     size_t sig_alg_list_size;
+     const unsigned char *p;
+     const unsigned char *end = buf + len;
+-    const int *md_cur;
+-
++    if( len < 2 )
++        return( POLARSSL_ERR_SSL_BAD_HS_CLIENT_HELLO );
+ 
+     sig_alg_list_size = ( ( buf[0] << 8 ) | ( buf[1] ) );
+-    if( sig_alg_list_size + 2 != len ||
++    if( sig_alg_list_size + 2 != len || sig_alg_list_size == 0 ||
+         sig_alg_list_size % 2 != 0 )
+     {
+         SSL_DEBUG_MSG( 1, ( "bad client hello message" ) );
+         return( POLARSSL_ERR_SSL_BAD_HS_CLIENT_HELLO );
+     }
+ 
+-    /*
+-     * For now, ignore the SignatureAlgorithm part and rely on offered
+-     * ciphersuites only for that part. To be fixed later.
+-     *
+-     * So, just look at the HashAlgorithm part.
+-     */
+-    for( md_cur = md_list(); *md_cur != POLARSSL_MD_NONE; md_cur++ ) {
+-        for( p = buf + 2; p < end; p += 2 ) {
+-            if( *md_cur == (int) ssl_md_alg_from_hash( p[0] ) ) {
+-                ssl->handshake->sig_alg = p[0];
+-                goto have_sig_alg;
+-            }
+-        }
+-    }
+-
+-    /* Some key echanges do not need signatures at all */
+-    SSL_DEBUG_MSG( 3, ( "no signature_algorithm in common" ) );
+-    return( 0 );
+-
+-have_sig_alg:
+-    SSL_DEBUG_MSG( 3, ( "client hello v3, signature_algorithm ext: %d",
+-                   ssl->handshake->sig_alg ) );
++    /* Follow client preference, remembering an offered hash for each signature
++     * type. A hash offered for RSA does not authorize ECDSA with that hash.
++     * The selected ciphersuite determines which pair is used below. */
++    ssl->handshake->sig_alg_rsa = SSL_HASH_NONE;
++    ssl->handshake->sig_alg_ecdsa = SSL_HASH_NONE;
++    for( p = buf + 2; p < end; p += 2 )
++    {
++        if( ssl_md_alg_from_hash( p[0] ) == POLARSSL_MD_NONE )
++            continue;
++        if( p[1] == SSL_SIG_RSA &&
++            ssl->handshake->sig_alg_rsa == SSL_HASH_NONE )
++            ssl->handshake->sig_alg_rsa = p[0];
++        if( p[1] == SSL_SIG_ECDSA &&
++            ssl->handshake->sig_alg_ecdsa == SSL_HASH_NONE )
++            ssl->handshake->sig_alg_ecdsa = p[0];
++    }
+ 
+     return( 0 );
+ }
+@@ -864,6 +858,18 @@
+         return( 0 );
+ #endif
+ 
++#if defined(POLARSSL_SSL_PROTO_TLS1_2)
++    if( ssl->minor_ver == SSL_MINOR_VERSION_3 )
++    {
++        pk_type_t sig_type = ssl_get_ciphersuite_sig_pk_alg( suite_info );
++        if( ( sig_type == POLARSSL_PK_RSA &&
++              ssl->handshake->sig_alg_rsa == SSL_HASH_NONE ) ||
++            ( sig_type == POLARSSL_PK_ECDSA &&
++              ssl->handshake->sig_alg_ecdsa == SSL_HASH_NONE ) )
++            return( 0 );
++    }
++#endif
++
+ #if defined(POLARSSL_X509_CRT_PARSE_C)
+     /*
+      * Final check: if ciphersuite requires us to have a
+@@ -874,6 +880,17 @@
+      */
+     if( ssl_pick_cert( ssl, suite_info ) != 0 )
+         return( 0 );
++#endif
++
++#if defined(POLARSSL_SSL_PROTO_TLS1_2)
++    if( ssl->minor_ver == SSL_MINOR_VERSION_3 )
++    {
++        pk_type_t sig_type = ssl_get_ciphersuite_sig_pk_alg( suite_info );
++        if( sig_type == POLARSSL_PK_RSA )
++            ssl->handshake->sig_alg = ssl->handshake->sig_alg_rsa;
++        else if( sig_type == POLARSSL_PK_ECDSA )
++            ssl->handshake->sig_alg = ssl->handshake->sig_alg_ecdsa;
++    }
+ #endif
+ 
+     *ciphersuite_info = suite_info;

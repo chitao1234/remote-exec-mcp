@@ -63,6 +63,9 @@
 #if POLARSSL_VERSION_NUMBER < 0x01030900 || POLARSSL_VERSION_NUMBER >= 0x02000000
 #error PolarSSL 1.3.9 or newer in the 1.3 API family is required
 #endif
+#if POLARSSL_VERSION_NUMBER < 0x01030A00 && !defined(REMOTE_EXEC_CPP_POLARSSL_SIGALG_PAIRS)
+#error PolarSSL 1.3.9 requires the prepared signature-algorithm pair compatibility patch
+#endif
 #if !defined(POLARSSL_SSL_PROTO_TLS1_2) || !defined(POLARSSL_SSL_CLI_C)                            \
     || !defined(POLARSSL_SSL_SRV_C)
 #error PolarSSL TLS 1.2 client and server support is required
@@ -130,10 +133,15 @@ int main() {
     require_symbol(&ssl_write);
     require_symbol(&x509_crt_parse_file);
     require_symbol(&pk_parse_keyfile);
+#if POLARSSL_VERSION_NUMBER >= 0x01030A00
     require_symbol(&pk_check_pair);
+#else
+    require_symbol(&pk_sign);
+    require_symbol(&pk_verify);
+#endif
     require_symbol(&polarssl_strerror);
 #if defined(POLARSSL_THREADING_C)
-    require_symbol(&mutex_lock);
+    require_symbol(&polarssl_mutex_lock);
 #endif
     require_symbol(&entropy_func);
     require_symbol(&ctr_drbg_init);

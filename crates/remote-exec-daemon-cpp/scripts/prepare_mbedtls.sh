@@ -117,16 +117,19 @@ if [ ! -f "$archive" ]; then
     fi
     mv "$archive.tmp" "$archive"
 fi
-if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha256=$(sha256sum "$archive" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then
-    actual_sha256=$(shasum -a 256 "$archive" | awk '{print $1}')
-elif command -v openssl >/dev/null 2>&1; then
-    actual_sha256=$(openssl dgst -sha256 "$archive" | awk '{print $NF}')
-else
-    echo "dependency preparation requires sha256sum, shasum, or openssl" >&2
-    exit 1
-fi
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        echo "dependency preparation requires sha256sum, shasum, or openssl" >&2
+        exit 1
+    fi
+}
+actual_sha256=$(sha256_file "$archive")
 if [ "$actual_sha256" != "$sha256" ]; then
     echo "$provider archive checksum mismatch: expected $sha256, found $actual_sha256" >&2
     exit 1
@@ -141,6 +144,20 @@ if [ ! -f "$source_dir/.remote-exec-source-$sha256" ]; then
     tar -xf "$archive" -C "$source_dir.tmp" --strip-components=1
     mv "$source_dir.tmp" "$source_dir"
     touch "$source_dir/.remote-exec-source-$sha256"
+fi
+
+if [ "$provider/$version" = polarssl/1.3.9 ]; then
+    # 1.3.9 discards the signature part of offered TLS 1.2 signature/hash
+    # pairs, allowing a hash offered for RSA to be selected for ECDSA. Keep
+    # the narrow later-version behavior without changing the daemon's PKI.
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    signature_patch=$script_dir/../patches/polarssl-1.3.9-signature-pairs.patch
+    patch_hash=$(sha256_file "$signature_patch")
+    patch_marker=$source_dir/.remote-exec-signature-pairs-$patch_hash
+    if [ ! -f "$patch_marker" ]; then
+        patch -d "$source_dir" -p1 < "$signature_patch"
+        touch "$patch_marker"
+    fi
 fi
 
 case "$provider/$version" in

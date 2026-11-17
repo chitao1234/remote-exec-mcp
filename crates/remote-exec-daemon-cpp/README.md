@@ -337,6 +337,13 @@ new backend has been exercised locally with system Mbed TLS 2.28.8 on Linux.
 The pinned 2.28.10, 3.6.8, 4.3.0, and legacy 1.3 preparation paths require their
 own build and interoperability checks before deployment.
 
+The prepared PolarSSL 1.3.9 includes a small TLS 1.2 signature/hash-pair fix:
+it chooses a hash offered for the actual signature type instead of mixing RSA
+and ECDSA offers. An external 1.3.9 installation must apply
+[`polarssl-1.3.9-signature-pairs.patch`](patches/polarssl-1.3.9-signature-pairs.patch)
+and rebuild the library; the capability probe rejects an unpatched installation.
+The later 1.3.22 implementation already handles these pairs.
+
 ```sh
 make prepare-mbedtls MBEDTLS_JOBS=4
 make TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-3.6.8"
