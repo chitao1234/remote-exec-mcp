@@ -48,7 +48,63 @@ void test_window_trims_and_reads_absolute_offsets() {
     TEST_ASSERT(tail.from_offset == 8U);
     TEST_ASSERT(tail.bytes == "ijkl");
 
-    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log") == "efghijkl");
+    // The private replay file is circular, not the agent-facing transcript.
+    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log").size() <= 11U);
+}
+
+void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
+    const auto root = make_root("cpp-replay-circular");
+    ExecReplayLog log((root / "session").string(), 17U);
+    std::string produced;
+    for (unsigned i = 0U; i < 100U; ++i) {
+        const std::string text = std::to_string(i) + "\xc3\xa9\xf0\x9f\x99\x82";
+        produced += text;
+        TEST_ASSERT(log.append(text));
+        const auto snapshot = log.snapshot();
+        TEST_ASSERT(
+            log.read(0U, produced.size()).bytes == produced.substr(snapshot.earliest_offset)
+        );
+        TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= 20U);
+        TEST_ASSERT(snapshot.gaps.size() == (snapshot.earliest_offset ? 1U : 0U));
+    }
+    const auto path = root / "session" / "output.log";
+    const auto before = test_fs::read_file_bytes(path);
+    TEST_ASSERT(before.size() <= 20U);
+    TEST_ASSERT(log.trim_to(log.total_bytes(), false));
+    TEST_ASSERT(log.snapshot().gaps.empty());
+    TEST_ASSERT(log.read(0U, 100U).bytes.empty());
+    TEST_ASSERT(test_fs::read_file_bytes(path) == before);
+    TEST_ASSERT(!test_fs::exists(root / "session" / "output.log.tmp"));
+    TEST_ASSERT(log.append("after-ack"));
+    TEST_ASSERT(log.read(produced.size(), 100U).bytes == "after-ack");
+}
+
+void test_tiny_replay_windows_keep_complete_unicode_characters() {
+    const auto root = make_root("cpp-replay-tiny-utf8");
+    std::string text;
+    for (unsigned i = 0U; i < 100U; ++i)
+        text += "a\xc3\xa9\xf0\x9f\x99\x82";
+    for (unsigned window = 1U; window < 16U; ++window) {
+        ExecReplayLog log((root / std::to_string(window)).string(), window);
+        TEST_ASSERT(log.append(text));
+        const auto snapshot = log.snapshot();
+        TEST_ASSERT((static_cast<unsigned char>(text[snapshot.earliest_offset]) & 0xC0U) != 0x80U);
+        TEST_ASSERT(log.read(0U, 100U).bytes == text.substr(snapshot.earliest_offset));
+        TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= window + 3U);
+    }
+}
+
+void test_large_appends_keep_a_small_private_file_and_no_obsolete_gap_history() {
+    const auto root = make_root("cpp-replay-large-append");
+    ExecReplayLog log((root / "session").string(), 8U);
+    for (unsigned i = 0U; i < 100U; ++i) {
+        TEST_ASSERT(log.append(std::string(65536U, 'x')));
+        TEST_ASSERT(log.read(0U, 100U).bytes == "xxxxxxxx");
+        TEST_ASSERT(log.snapshot().gaps.size() == 1U);
+        TEST_ASSERT(log.trim_to(log.total_bytes(), false));
+        TEST_ASSERT(log.snapshot().gaps.empty());
+    }
+    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log").size() <= 11U);
 }
 
 void test_ack_trim_moves_the_earliest_offset_without_a_gap() {
@@ -336,6 +392,21 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 }
 
 #ifndef _WIN32
+void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
+    if (!test_fs::exists(test_fs::path("/dev/full")))
+        return;
+    const auto root = make_root("cpp-replay-write-failure");
+    test_fs::create_directories(root / "session");
+    test_fs::create_symlink(test_fs::path("/dev/full"), root / "session" / "output.log");
+    ExecReplayLog log((root / "session").string(), 8U);
+    TEST_ASSERT(!log.append("unwritten"));
+    TEST_ASSERT(log.total_bytes() == 0U);
+    TEST_ASSERT(log.read(0U, 100U).bytes.empty());
+    TEST_ASSERT(!log.append("later"));
+    log.mark_discard();
+    TEST_ASSERT(log.discard_files());
+}
+
 void test_source_io_waits_for_pool_capacity_and_serializes_work() {
     const auto root = make_root("cpp-replay-io-owner");
     EventLoop loop;
@@ -400,12 +471,16 @@ int main() {
     test_seal_preserves_typed_failure_and_rejects_conflicts();
 #ifndef _WIN32
     test_source_io_waits_for_pool_capacity_and_serializes_work();
+    test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
     test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();
     test_ack_trim_moves_the_earliest_offset_without_a_gap();
+    test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting();
+    test_large_appends_keep_a_small_private_file_and_no_obsolete_gap_history();
+    test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
     test_finish_records_terminal_state_and_exit_json();
     test_finish_records_a_signal();

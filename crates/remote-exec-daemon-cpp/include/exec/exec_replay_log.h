@@ -27,8 +27,8 @@ struct ExecReplayGap {
 };
 
 // Bounded, offset-addressable replay log for one exec session. Output is
-// appended to output.log under the session directory; attach streams read it by
-// absolute offset and acknowledge bytes so the log can trim its prefix. Exit
+// stored in a private circular file under the session directory; attach streams
+// read absolute offsets and acknowledge bytes by advancing the logical head. Exit
 // state is written to exit.json next to the log.
 class ExecReplayLog : public std::enable_shared_from_this<ExecReplayLog> {
 public:
@@ -93,16 +93,14 @@ private:
     void close_file();
     bool trim_to_locked(std::uint64_t through_offset, bool record_overflow);
     bool seek_to(std::uint64_t offset);
-    std::uint64_t utf8_boundary_at_or_before(std::uint64_t target);
-    bool rewrite_suffix(std::uint64_t aligned);
+    bool utf8_boundary_at_or_before(std::uint64_t target, std::uint64_t* aligned);
+    bool read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
     struct IoWork;
     void dispatch_io(const std::shared_ptr<IoWork>& work);
     void record_gap(std::uint64_t from_offset, std::uint64_t to_offset);
     bool remove_session_dir();
 
     mutable BasicMutex mutex_;
-    mutable BasicMutex subscribers_mutex_;
-    mutable BasicMutex terminal_mutex_;
     std::map<std::uint64_t, std::function<void()>> subscribers_;
     std::atomic<std::uint64_t> version_{0U};
     std::uint64_t next_subscription_ = 1U;
@@ -116,6 +114,7 @@ private:
     std::string exit_path_;
     ScopedFile file_;
     std::uint64_t window_bytes_;
+    std::uint64_t capacity_;
     std::uint64_t earliest_offset_;
     std::atomic<std::uint64_t> total_bytes_;
     std::shared_ptr<const remote_exec::wire::SourceTerminal> terminal_;
