@@ -38,6 +38,10 @@ class Stream {
 public:
     virtual ~Stream() {}
     virtual SOCKET native_fd() const = 0;
+    // Establish the transport before starting an application deadline. Plain
+    // streams are ready immediately; TLS returns WouldBlock until peer
+    // verification completes, with wanted_events() selecting the next wakeup.
+    virtual IoStatus handshake() { return IoStatus::Ok; }
     virtual ReadResult read(char* data, std::size_t size) = 0;
     virtual WriteResult write(const char* data, std::size_t size) = 0;
     virtual void close() = 0;

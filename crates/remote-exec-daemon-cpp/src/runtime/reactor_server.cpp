@@ -17,6 +17,7 @@
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
 #include "mux/mux_service.h"
+#include "platform/deadline.h"
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "rpc/mux_rpc.h"
@@ -154,6 +155,7 @@ SOCKET create_listener_socket(const DaemonConfig& config) {
 struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     enum State {
         Connecting,
+        Handshaking,
         WritingRegistration,
         ReadingAck,
         Done,
@@ -320,6 +322,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             on_connected();
             return;
         }
+        if (state == Handshaking) {
+            on_handshake();
+            return;
+        }
         if (state == WritingRegistration) {
             on_write();
             return;
@@ -350,7 +356,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             fail(std::string("reverse TLS peer handshake failed: ") + error.what(), true);
             return;
         }
-        state = WritingRegistration;
+        state = Handshaking;
         std::shared_ptr<ReverseConn> self = shared_from_this();
         if (!server->loops_[0]->add(stream->native_fd(), IO_WRITE, [self](int) {
                 self->on_events();
@@ -358,6 +364,21 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             fail("failed to register reverse stream with event loop", false);
             return;
         }
+        arm_timer();
+        on_handshake();
+    }
+
+    void on_handshake() {
+        const auto result = stream->handshake();
+        if (result == IoStatus::WouldBlock) {
+            update_interest(IO_READ);
+            return;
+        }
+        if (result != IoStatus::Ok) {
+            fail("reverse TLS peer handshake failed", true);
+            return;
+        }
+        state = WritingRegistration;
         arm_timer();
         on_write();
     }
@@ -544,16 +565,21 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     void arm_timer() {
         cancel_timer();
         std::weak_ptr<ReverseConn> weak = shared_from_this();
-        timer = server->loops_[0]->add_timer(
-            platform::monotonic_ms() + REVERSE_REGISTRATION_TIMEOUT_MS,
-            [weak]() {
+        const auto timeout = state == Handshaking ? server->config_.tls_handshake_timeout_ms
+                                                  : REVERSE_REGISTRATION_TIMEOUT_MS;
+        timer =
+            server->loops_[0]->add_timer(platform::monotonic_deadline_after_ms(timeout), [weak]() {
                 std::shared_ptr<ReverseConn> conn = weak.lock();
                 if (conn) {
                     conn->timer_armed = false;
-                    conn->fail("reverse broker connect or registration timed out", false);
+                    conn->fail(
+                        conn->state == Handshaking
+                            ? "reverse TLS handshake timed out"
+                            : "reverse broker connect or registration timed out",
+                        false
+                    );
                 }
-            }
-        );
+            });
         timer_armed = true;
     }
 

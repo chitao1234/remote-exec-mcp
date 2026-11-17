@@ -23,6 +23,7 @@
 #include "platform/socket.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "runtime/reactor_server.h"
+#include "test_tls_handshake_timeout.h"
 
 namespace {
 
@@ -245,6 +246,9 @@ int main() {
 #ifndef _WIN32
     test_event_loop();
     test_shutdown_waits_for_each_shards_owner_cleanup();
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
+    test_tls_handshake_deadlines();
+#endif
 #else
     test_windows_output_reader_cancel();
 #endif

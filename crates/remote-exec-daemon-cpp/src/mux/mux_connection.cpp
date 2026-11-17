@@ -9,6 +9,7 @@
 #include "core/event_loop.h"
 #include "core/logging.h"
 #include "mux/mux_service.h"
+#include "platform/deadline.h"
 #include "platform/platform.h"
 
 namespace {
@@ -48,7 +49,7 @@ MuxConnection::MuxConnection(
       core_(remote_exec::mux::Mode::Server, connection_config()), session_options_(session_options),
       session_(), output_(), network_bytes_(0U), application_bytes_(0U), next_outbound_(0U),
       blocked_senders_(), pump_posted_(false), ready_events_(0), pending_(), started_(false),
-      closed_(false), hello_timer_(0U), liveness_timer_(0U), ping_sequence_(0U), pending_ping_(0U),
+      closed_(false), setup_timer_(0U), liveness_timer_(0U), ping_sequence_(0U), pending_ping_(0U),
       missed_pongs_(0UL) {
 }
 
@@ -69,7 +70,37 @@ void MuxConnection::start(const std::string& initial_input) {
         return;
     }
 
-    std::weak_ptr<MuxConnection> weak = shared_from_this();
+    const auto self = shared_from_this();
+    if (!loop_->add(fd_, IO_READ, [self](int bits) { self->on_events(bits); })) {
+        close();
+        return;
+    }
+    const auto timeout = session_options_.config ? session_options_.config->tls_handshake_timeout_ms
+                                                 : DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS;
+    const std::weak_ptr<MuxConnection> weak = self;
+    setup_timer_ = loop_->add_timer(platform::monotonic_deadline_after_ms(timeout), [weak]() {
+        if (const auto connection = weak.lock()) {
+            connection->setup_timer_ = 0U;
+            log_message(LOG_WARN, "mux", "TLS handshake timed out");
+            connection->close();
+        }
+    });
+    if (!initial_input.empty()) {
+        core_.on_input(
+            reinterpret_cast<const std::uint8_t*>(initial_input.data()),
+            initial_input.size()
+        );
+        if (core_.failed() || core_.closed()) {
+            close();
+            return;
+        }
+    }
+    request_pump();
+}
+
+void MuxConnection::start_session() {
+    loop_->cancel_timer(setup_timer_);
+    const std::weak_ptr<MuxConnection> weak = shared_from_this();
     MuxSession::Options options = session_options_;
     options.loop = loop_;
     options.connection_id = id_;
@@ -116,9 +147,9 @@ void MuxConnection::start(const std::string& initial_input) {
                              );
         if (!self->lease_)
             return {};
-        if (self->hello_timer_) {
-            self->loop_->cancel_timer(self->hello_timer_);
-            self->hello_timer_ = 0U;
+        if (self->setup_timer_) {
+            self->loop_->cancel_timer(self->setup_timer_);
+            self->setup_timer_ = 0U;
         }
         self->schedule_liveness(false);
         return self->lease_;
@@ -132,38 +163,16 @@ void MuxConnection::start(const std::string& initial_input) {
 
     session_ = std::shared_ptr<MuxSession>(new MuxSession(options));
 
-    std::shared_ptr<MuxConnection> self = shared_from_this();
-    if (!loop_->add(fd_, IO_READ, [self](int bits) { self->on_events(bits); })) {
-        close();
-        return;
-    }
-    hello_timer_ = loop_->add_timer(platform::monotonic_ms() + 10000U, [weak]() {
+    setup_timer_ = loop_->add_timer(platform::monotonic_ms() + 10000U, [weak]() {
         std::shared_ptr<MuxConnection> connection = weak.lock();
         if (connection && !connection->hello_complete()) {
-            connection->hello_timer_ = 0U;
+            connection->setup_timer_ = 0U;
             log_message(LOG_WARN, "mux", "mux Hello timed out");
             connection->close();
         }
     });
 
-    if (!initial_input.empty()) {
-        core_.on_input(
-            reinterpret_cast<const std::uint8_t*>(initial_input.data()),
-            initial_input.size()
-        );
-        if (core_.failed() || core_.closed()) {
-            close();
-            return;
-        }
-        dispatch_events();
-        if (closed_) {
-            return;
-        }
-        request_pump();
-    } else {
-        update_interest();
-        request_pump(); // A reverse registration can leave plaintext inside TLS.
-    }
+    dispatch_events();
 }
 
 void MuxConnection::close() {
@@ -178,9 +187,9 @@ void MuxConnection::close() {
         loop_->cancel_timer(liveness_timer_);
         liveness_timer_ = 0U;
     }
-    if (hello_timer_ != 0U && loop_ != nullptr) {
-        loop_->cancel_timer(hello_timer_);
-        hello_timer_ = 0U;
+    if (setup_timer_ != 0U && loop_ != nullptr) {
+        loop_->cancel_timer(setup_timer_);
+        setup_timer_ = 0U;
     }
     if (session_) {
         session_->on_connection_closed();
@@ -275,6 +284,22 @@ void MuxConnection::pump() {
             return;
         }
         bool progress = transport.bytes != 0U;
+        if (!session_) {
+            const auto handshake = stream_->handshake();
+            if (handshake == IoStatus::WouldBlock) {
+                if (progress)
+                    continue;
+                update_interest();
+                return;
+            }
+            if (handshake != IoStatus::Ok) {
+                close();
+                return;
+            }
+            start_session();
+            if (closed_)
+                return;
+        }
         // A write continuation can require READ; restore that write before
         // asking TLS to begin a different operation on the same readiness.
         if (!output_.empty())
@@ -559,7 +584,8 @@ void MuxConnection::probe_liveness() {
 void MuxConnection::update_interest() {
     if (closed_ || !stream_)
         return;
-    int wanted = stream_->read_events() | stream_->transport_events();
+    int wanted =
+        session_ ? stream_->read_events() | stream_->transport_events() : stream_->wanted_events();
     if (!output_.empty())
         wanted |= stream_->write_events();
     loop_->set_interest(fd_, wanted);

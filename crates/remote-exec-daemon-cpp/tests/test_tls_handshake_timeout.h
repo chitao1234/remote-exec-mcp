@@ -1,0 +1,257 @@
+#pragma once
+
+#include "tls/features.h"
+
+#if defined(REMOTE_EXEC_CPP_HAS_TLS) && !defined(_WIN32)
+#include <chrono>
+#include <functional>
+#include <future>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/event_loop.h"
+#include "mux/yamux.h"
+#include "platform/platform.h"
+#include "platform/socket.h"
+#include "port_forward/port_forward_socket_ops.h"
+#include "runtime/reactor_server.h"
+#include "test_assert.h"
+#include "test_tls_shared_context.h"
+#include "tls/tls_connection_transport.h"
+
+namespace tls_timeout_test {
+
+// Use the real listener/reverse runtime. Only its normal owner thread runs in
+// the background; the test's thread waits on readiness and explicit timers.
+class RunningServer {
+public:
+    explicit RunningServer(const DaemonConfig& config) : server(config) {
+        std::string error;
+        TEST_ASSERT(server.start(&error));
+        thread = std::thread([this]() { server.run(); });
+    }
+    ~RunningServer() {
+        server.request_stop();
+        thread.join();
+    }
+    std::string endpoint() const { return "127.0.0.1:" + std::to_string(server.bound_port()); }
+    ReactorServer server;
+
+private:
+    std::thread thread;
+};
+
+inline DaemonConfig configuration() {
+    DaemonConfig config = tls_shared_test::configuration();
+    config.target = "tls-timeout-test";
+    config.daemon_id = "tls-timeout-daemon";
+    config.default_workdir = ".";
+    config.listen_host = "127.0.0.1";
+    config.listen_port = 0;
+    config.io_threads = 1U;
+    config.blocking_workers = 1U;
+    config.max_connections = 1U;
+    config.allow_exec = false;
+    config.tls_handshake_timeout_ms = 500UL;
+    return config;
+}
+
+inline bool wait_closed(SOCKET socket, unsigned long timeout_ms) {
+    const auto deadline = platform::monotonic_ms() + timeout_ms;
+    while (platform::monotonic_ms() < deadline) {
+        const auto now = platform::monotonic_ms();
+        if (now >= deadline
+            || wait_socket_readable(socket, static_cast<unsigned long>(deadline - now)) <= 0)
+            return false;
+        char buffer[4096];
+        const int received = recv_bounded(socket, buffer, sizeof(buffer), 0);
+        if (!received)
+            return true;
+        if (received < 0)
+            return peer_disconnected_send_error(last_socket_error());
+    }
+    return false;
+}
+
+// Each TLS provider selects its own next readiness. In particular a successful
+// handshake can still own an encrypted final flight which must be flushed.
+inline bool stream_operation(
+    const std::shared_ptr<Stream>& stream,
+    const std::function<IoStatus()>& operation
+) {
+    EventLoop loop;
+    bool complete = false;
+    std::function<void(int)> step;
+    step = [&](int events) {
+        const auto transport = stream->progress_transport(events);
+        if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof) {
+            loop.stop();
+            return;
+        }
+        const auto status = operation();
+        if (status != IoStatus::Ok && status != IoStatus::WouldBlock) {
+            loop.stop();
+            return;
+        }
+        const auto flushed = stream->progress_transport(IO_WRITE);
+        if (flushed.status == IoStatus::Error || flushed.status == IoStatus::Eof) {
+            loop.stop();
+            return;
+        }
+        if (status == IoStatus::Ok && !(stream->transport_events() & IO_WRITE)) {
+            complete = true;
+            loop.stop();
+            return;
+        }
+        const auto needed = stream->wanted_events() | stream->transport_events();
+        TEST_ASSERT(loop.set_interest(stream->native_fd(), needed ? needed : IO_READ));
+        if (stream->buffered_read())
+            loop.post([&]() { step(IO_READ | IO_WRITE); });
+    };
+    TEST_ASSERT(loop.add(stream->native_fd(), IO_READ | IO_WRITE, step));
+    loop.add_timer(platform::monotonic_ms() + 3000U, [&]() { loop.stop(); });
+    loop.post([&]() { step(IO_READ | IO_WRITE); });
+    loop.run();
+    loop.remove(stream->native_fd());
+    return complete;
+}
+
+inline bool native_ping(const std::shared_ptr<Stream>& stream) {
+    using namespace remote_exec::mux;
+    Connection client(Mode::Client);
+    TEST_ASSERT(client.ping(771U));
+    const auto output = client.take_output();
+    std::size_t sent = 0U;
+    bool answered = false;
+    return stream_operation(stream, [&]() {
+        if (answered)
+            return IoStatus::Ok;
+        if (sent < output.size()) {
+            const auto result = stream->write(
+                reinterpret_cast<const char*>(output.data()) + sent,
+                output.size() - sent
+            );
+            if (result.status != IoStatus::Ok)
+                return result.status;
+            sent += result.bytes;
+        }
+        char buffer[4096];
+        const auto result = stream->read(buffer, sizeof(buffer));
+        if (result.status != IoStatus::Ok)
+            return result.status;
+        client.on_input(reinterpret_cast<const std::uint8_t*>(buffer), result.bytes);
+        for (const auto& event : client.take_events())
+            if (event.type == EventType::PingAck && event.ping_value == 771U)
+                answered = true;
+        return answered ? IoStatus::Ok : IoStatus::WouldBlock;
+    });
+}
+
+inline void wait_past_handshake_deadline(RunningServer& running) {
+    const auto elapsed = std::make_shared<std::promise<void>>();
+    auto delayed = elapsed->get_future();
+    running.server.loop_for_testing(0U)->add_timer(
+        platform::monotonic_ms() + running.server.config().tls_handshake_timeout_ms * 2U,
+        [elapsed]() { elapsed->set_value(); }
+    );
+    TEST_ASSERT(delayed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+}
+
+inline void listener_timeout_releases_capacity() {
+    auto config = configuration();
+    config.transport = Transport::Tls;
+    RunningServer running(config);
+    UniqueSocket stalled(connect_port_forward_socket(running.endpoint(), "tcp"));
+    const auto connected = platform::monotonic_ms();
+    // Send no ClientHello. This must use the configured TLS deadline, not the
+    // ten-second application Hello deadline, and release the sole live slot.
+    TEST_ASSERT(wait_closed(stalled.get(), 3000UL));
+    TEST_ASSERT(platform::monotonic_ms() - connected >= config.tls_handshake_timeout_ms / 2U);
+    stalled.reset();
+
+    UniqueSocket socket(connect_port_forward_socket(running.endpoint(), "tcp"));
+    TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
+    const auto peer =
+        make_tls_client_stream(std::move(socket), make_tls_client_context(config), "localhost");
+    TEST_ASSERT(stream_operation(peer, [&]() { return peer->handshake(); }));
+
+    // Keep the new TLS transport idle past its old handshake timer while the
+    // separate application Hello deadline is still pending.
+    wait_past_handshake_deadline(running);
+    TEST_ASSERT(native_ping(peer));
+    peer->close();
+}
+
+inline void reverse_handshake_timeout_retries() {
+    UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    const auto port = socket_bound_port_or_zero(listener.get());
+    auto config = configuration();
+    config.connection_mode = ConnectionMode::Reverse;
+    config.reverse_transport = Transport::Tls;
+    config.reverse_broker_host = "127.0.0.1";
+    config.reverse_broker_port = port;
+    config.reverse_tls_server_name = "localhost";
+    config.reverse_reconnect_ms = 25UL;
+    RunningServer running(config);
+
+    TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+    UniqueSocket first(accept_port_forward_peer(listener.get(), nullptr, nullptr));
+    TEST_ASSERT(first.valid());
+    const auto accepted = platform::monotonic_ms();
+    // A TCP accept is not a TLS handshake: leave the ClientHello unanswered.
+    // The configured short deadline must close it and start another attempt.
+    TEST_ASSERT(wait_closed(first.get(), 3000UL));
+    TEST_ASSERT(platform::monotonic_ms() - accepted >= config.tls_handshake_timeout_ms / 2U);
+    TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+    UniqueSocket second(accept_port_forward_peer(listener.get(), nullptr, nullptr));
+    TEST_ASSERT(second.valid());
+    TEST_ASSERT(socket_set_nonblocking(second.get(), true));
+    const auto peer = make_tls_server_stream(std::move(second), make_tls_server_context(config));
+    TEST_ASSERT(stream_operation(peer, [&]() { return peer->handshake(); }));
+    std::string registration;
+    TEST_ASSERT(stream_operation(peer, [&]() {
+        char buffer[4096];
+        const auto read = peer->read(buffer, sizeof(buffer));
+        if (read.status != IoStatus::Ok)
+            return read.status;
+        registration.append(buffer, read.bytes);
+        if (registration.size() < 12U)
+            return IoStatus::WouldBlock;
+        TEST_ASSERT(registration.compare(0U, 8U, "REXREV1\n", 8U) == 0);
+        std::uint32_t length = 0U;
+        for (unsigned i = 8U; i < 12U; ++i)
+            length = (length << 8U) | static_cast<unsigned char>(registration[i]);
+        TEST_ASSERT(length <= 16384U);
+        return registration.size() >= 12U + length ? IoStatus::Ok : IoStatus::WouldBlock;
+    }));
+    // Handshake succeeded, but registration is deliberately still waiting for
+    // its ACK. The old short TLS timer must not close that next phase.
+    wait_past_handshake_deadline(running);
+    const std::string body = "{\"accepted\":true}";
+    std::string ack("REXREV1\n", 8U);
+    for (unsigned shift = 32U; shift; shift -= 8U)
+        ack.push_back(static_cast<char>((body.size() >> (shift - 8U)) & 0xffU));
+    ack += body;
+    std::size_t sent = 0U;
+    TEST_ASSERT(stream_operation(peer, [&]() {
+        if (sent == ack.size())
+            return IoStatus::Ok;
+        const auto result = peer->write(ack.data() + sent, ack.size() - sent);
+        if (result.status != IoStatus::Ok)
+            return result.status;
+        sent += result.bytes;
+        return sent == ack.size() ? IoStatus::Ok : IoStatus::WouldBlock;
+    }));
+    TEST_ASSERT(native_ping(peer));
+    peer->close();
+}
+
+} // namespace tls_timeout_test
+
+inline void test_tls_handshake_deadlines() {
+    tls_timeout_test::listener_timeout_releases_capacity();
+    tls_timeout_test::reverse_handshake_timeout_retries();
+}
+#endif

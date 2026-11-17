@@ -95,6 +95,7 @@ private:
         int wait;
     };
     void on_events(int bits);
+    void start_session();
     void request_pump(bool rescan = true);
     void wake_senders();
     void pump();
@@ -136,7 +137,7 @@ private:
     std::map<std::uint32_t, Outbound> pending_;
     bool started_;
     bool closed_;
-    std::uint64_t hello_timer_;
+    std::uint64_t setup_timer_;
     std::uint64_t liveness_timer_;
     std::uint32_t ping_sequence_;
     std::uint32_t pending_ping_;

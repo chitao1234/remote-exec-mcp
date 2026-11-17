@@ -85,6 +85,11 @@ public:
     }
     ~MbedTlsStream() override { close(); }
     SOCKET native_fd() const override { return socket_.get(); }
+    IoStatus handshake() override {
+        if (progress_transport(IO_READ | IO_WRITE).status == IoStatus::Error)
+            return IoStatus::Error;
+        return ensure_handshake();
+    }
     int wanted_events() const override { return want_ | transport_events(); }
     int read_events() const override {
         return continuation_ == Continuation::Write ? 0 : read_wait_;
