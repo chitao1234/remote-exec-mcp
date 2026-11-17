@@ -273,7 +273,42 @@ fn render_rust(contract: &Contract) -> String {
     }
     out.push_str("];\n\n");
     out.push_str("pub fn error_spec(wire: &str) -> Option<&'static ErrorSpec> {\n");
-    out.push_str("    ERROR_SPECS.iter().find(|spec| spec.wire == wire)\n}\n\n");
+    out.push_str("    RpcErrorCode::from_wire_value(wire).map(RpcErrorCode::spec)\n}\n\n");
+
+    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+    out.push_str("pub enum RpcErrorCode {\n");
+    for error in &contract.error {
+        out.push_str(&format!("    {},\n", error.variant));
+    }
+    out.push_str("}\n\nimpl RpcErrorCode {\n");
+    out.push_str("    pub const ALL: &[Self] = &[\n");
+    for error in &contract.error {
+        out.push_str(&format!("        Self::{},\n", error.variant));
+    }
+    out.push_str("    ];\n\n");
+    out.push_str("    pub fn spec(self) -> &'static ErrorSpec {\n        match self {\n");
+    for (index, error) in contract.error.iter().enumerate() {
+        out.push_str(&format!(
+            "            Self::{} => &ERROR_SPECS[{index}],\n",
+            error.variant
+        ));
+    }
+    out.push_str("        }\n    }\n\n");
+    out.push_str(
+        "    pub fn wire_value(self) -> &'static str {\n        self.spec().wire\n    }\n\n",
+    );
+    out.push_str("    pub fn kind(self) -> ErrorKind {\n        self.spec().kind\n    }\n\n");
+    out.push_str("    pub fn retryable(self) -> bool {\n        self.spec().retryable\n    }\n\n");
+    out.push_str(
+        "    pub fn from_wire_value(value: &str) -> Option<Self> {\n        match value {\n",
+    );
+    for error in &contract.error {
+        out.push_str(&format!(
+            "            \"{}\" => Some(Self::{}),\n",
+            error.wire, error.variant
+        ));
+    }
+    out.push_str("            _ => None,\n        }\n    }\n}\n");
 
     out
 }
