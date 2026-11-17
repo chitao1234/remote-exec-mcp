@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <vector>
 
 #include "core/text_utils.h"
 #include "platform/path_utils.h"
@@ -71,6 +72,33 @@ bool translate_windows_posix_drive_path(const std::string& raw, std::string* out
         raw.substr(raw.size() == prefix.size() + 1 ? prefix.size() + 1 : prefix.size() + 2)
     );
     return true;
+}
+
+std::string join_components(
+    PathPolicy policy,
+    const std::string& prefix,
+    const std::vector<std::string>& parts
+) {
+    const char separator = policy.style == PATH_STYLE_WINDOWS ? '\\' : '/';
+    if (prefix.empty()) {
+        std::string output;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (i != 0) {
+                output.push_back(separator);
+            }
+            output += parts[i];
+        }
+        return output;
+    }
+
+    std::string output = prefix;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (output.empty() || output[output.size() - 1] != separator) {
+            output.push_back(separator);
+        }
+        output += parts[i];
+    }
+    return output;
 }
 
 } // namespace
@@ -221,4 +249,58 @@ bool basename_for_policy(PathPolicy policy, const std::string& raw, std::string*
     const std::size_t slash = rest.find_last_of('\\');
     *basename = slash == std::string::npos ? rest : rest.substr(slash + 1);
     return !basename->empty();
+}
+
+std::string lexical_normalize_for_policy(PathPolicy policy, const std::string& raw) {
+    const std::string normalized = normalize_for_system(policy, raw);
+    std::string prefix;
+    std::size_t start = 0;
+
+    path_utils::AbsolutePathPrefix parsed_prefix;
+    if (path_utils::parse_absolute_path_prefix(policy.style, normalized, &parsed_prefix)) {
+        prefix = parsed_prefix.value;
+        start = parsed_prefix.start;
+    }
+
+    std::vector<std::string> parts;
+    std::string current;
+    for (std::size_t i = start; i < normalized.size(); ++i) {
+        const char ch = normalized[i];
+        if (ch == '/' || (policy.style == PATH_STYLE_WINDOWS && ch == '\\')) {
+            if (current.empty()) {
+                continue;
+            }
+            if (current == ".") {
+                current.clear();
+                continue;
+            }
+            if (current == "..") {
+                if (!parts.empty()) {
+                    parts.pop_back();
+                }
+                current.clear();
+                continue;
+            }
+            parts.push_back(current);
+            current.clear();
+            continue;
+        }
+        current.push_back(ch);
+    }
+
+    if (!current.empty() && current != ".") {
+        if (current == "..") {
+            if (!parts.empty()) {
+                parts.pop_back();
+            }
+        } else {
+            parts.push_back(current);
+        }
+    }
+
+    const std::string output = join_components(policy, prefix, parts);
+    if (output.empty() && !prefix.empty()) {
+        return prefix;
+    }
+    return output;
 }

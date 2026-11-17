@@ -24,6 +24,12 @@
 
 namespace path_utils {
 
+namespace {
+bool path_separator(PathStyle style, char ch) {
+    return ch == '/' || (style == PATH_STYLE_WINDOWS && ch == '\\');
+}
+} // namespace
+
 #ifdef _WIN32
 namespace {
 
@@ -204,24 +210,74 @@ bool parse_absolute_path_prefix(
         prefix->start = 3;
         return true;
     }
-    if (path.rfind("\\\\", 0) == 0 || path.rfind("//", 0) == 0) {
-        prefix->value = "\\\\";
-        prefix->start = 2;
-        return true;
-    }
-    return false;
+    if (path.size() < 2U || !path_separator(style, path[0]) || !path_separator(style, path[1]))
+        return false;
+
+    // A UNC server and share form one root. Lexical '..' must not select a
+    // different share or turn this into a server-only path.
+    std::size_t start = 2U;
+    if (path.size() >= 8U && (path[2] == '?' || path[2] == '.') && path_separator(style, path[3])
+        && (path[4] == 'U' || path[4] == 'u') && (path[5] == 'N' || path[5] == 'n')
+        && (path[6] == 'C' || path[6] == 'c') && path_separator(style, path[7]))
+        start = 8U;
+    const std::size_t server_end = path.find_first_of("\\/", start);
+    if (server_end == std::string::npos || server_end == start)
+        return false;
+    const std::size_t share_start = server_end + 1U;
+    const std::size_t share_end = path.find_first_of("\\/", share_start);
+    const std::size_t root_end = share_end == std::string::npos ? path.size() : share_end;
+    if (root_end == share_start)
+        return false;
+    prefix->value = path.substr(0U, root_end);
+    std::replace(prefix->value.begin(), prefix->value.end(), '/', '\\');
+    prefix->value.push_back('\\');
+    prefix->start = share_end == std::string::npos ? path.size() : share_end + 1U;
+    return true;
+}
+
+bool is_absolute_path(PathStyle style, const std::string& path) {
+    AbsolutePathPrefix prefix;
+    return parse_absolute_path_prefix(style, path, &prefix);
+}
+
+std::string parent_directory(PathStyle style, const std::string& path) {
+    AbsolutePathPrefix prefix;
+    const bool absolute = parse_absolute_path_prefix(style, path, &prefix);
+    std::size_t end = path.size();
+    while (end > prefix.start && path_separator(style, path[end - 1U]))
+        --end;
+    if (absolute && end <= prefix.start)
+        return std::string();
+    std::size_t slash = end;
+    while (slash > prefix.start && !path_separator(style, path[slash - 1U]))
+        --slash;
+    if (absolute && slash <= prefix.start)
+        return prefix.value;
+    if (!slash)
+        return std::string();
+    while (slash > prefix.start && path_separator(style, path[slash - 1U]))
+        --slash;
+    if (absolute && slash <= prefix.start)
+        return prefix.value;
+    return path.substr(0U, slash);
+}
+
+std::string leaf_name(PathStyle style, const std::string& path) {
+    AbsolutePathPrefix prefix;
+    const bool absolute = parse_absolute_path_prefix(style, path, &prefix);
+    std::size_t end = path.size();
+    while (end > prefix.start && path_separator(style, path[end - 1U]))
+        --end;
+    if (absolute && end <= prefix.start)
+        return std::string();
+    std::size_t start = end;
+    while (start > prefix.start && !path_separator(style, path[start - 1U]))
+        --start;
+    return path.substr(start, end - start);
 }
 
 std::string parent_directory(const std::string& path) {
-#ifdef _WIN32
-    const std::size_t slash = path.find_last_of("/\\");
-#else
-    const std::size_t slash = path.find_last_of('/');
-#endif
-    if (slash == std::string::npos) {
-        return "";
-    }
-    return path.substr(0, slash);
+    return parent_directory(host_path_policy().style, path);
 }
 
 std::string join_path(const std::string& base, const std::string& child) {
@@ -269,8 +325,10 @@ void create_parent_directories(const std::string& path) {
         return;
     }
 
-    std::string current;
-    for (std::size_t i = 0; i < parent.size(); ++i) {
+    AbsolutePathPrefix prefix;
+    parse_absolute_path_prefix(host_path_policy().style, parent, &prefix);
+    std::string current = prefix.value;
+    for (std::size_t i = prefix.start; i < parent.size(); ++i) {
         const char ch = parent[i];
         current.push_back(ch);
 #ifdef _WIN32

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 #include "policy/filesystem_sandbox.h"
+#include "policy/path_authority.h"
 #include "policy/path_compare.h"
 #include "policy/path_policy.h"
 #include "rpc/rpc_failures.h"
@@ -82,6 +83,131 @@ void test_concurrent_first_path_comparison() {
     for (std::size_t i = 0; i < workers.size(); ++i) {
         workers[i].join();
     }
+}
+#endif
+
+void test_native_path_roots() {
+    const PathStyle windows = PATH_STYLE_WINDOWS;
+    const PathStyle posix = PATH_STYLE_POSIX;
+    TEST_ASSERT(path_utils::parent_directory(windows, "C:\\file") == "C:\\");
+    TEST_ASSERT(path_utils::parent_directory(windows, "C:/dir/file/") == "C:/dir");
+    TEST_ASSERT(path_utils::parent_directory(windows, "C:\\").empty());
+    TEST_ASSERT(path_utils::leaf_name(windows, "C:\\").empty());
+    TEST_ASSERT(path_utils::leaf_name(windows, "C:\\file") == "file");
+    TEST_ASSERT(!path_utils::is_absolute_path(windows, "C:file"));
+    TEST_ASSERT(!path_utils::is_absolute_path(windows, "\\file"));
+    TEST_ASSERT(!path_utils::is_absolute_path(windows, "/c/file"));
+    TEST_ASSERT(is_absolute_for_policy(windows_path_policy(), "/c/file"));
+    TEST_ASSERT(path_utils::parent_directory(posix, "/file") == "/");
+    TEST_ASSERT(path_utils::parent_directory(posix, "/").empty());
+    TEST_ASSERT(path_utils::leaf_name(posix, "/dir/a\\b") == "a\\b");
+    TEST_ASSERT(path_utils::parent_directory(posix, "/dir/a\\b") == "/dir");
+
+    path_utils::AbsolutePathPrefix prefix;
+    TEST_ASSERT(
+        path_utils::parse_absolute_path_prefix(windows, "//server/share/dir/file", &prefix)
+    );
+    TEST_ASSERT(prefix.value == "\\\\server\\share\\");
+    TEST_ASSERT(prefix.start == std::string("//server/share/").size());
+    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share/file") == prefix.value);
+    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share").empty());
+    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share/").empty());
+    TEST_ASSERT(path_utils::leaf_name(windows, "//server/share").empty());
+    TEST_ASSERT(!path_utils::is_absolute_path(windows, "//server"));
+    TEST_ASSERT(!path_utils::is_absolute_path(windows, "//server/"));
+    TEST_ASSERT(
+        lexical_normalize_for_policy(windows_path_policy(), "//server/share/../file")
+        == "\\\\server\\share\\file"
+    );
+    TEST_ASSERT(
+        lexical_normalize_for_policy(windows_path_policy(), "//server/share/a/../../file")
+        == "\\\\server\\share\\file"
+    );
+    TEST_ASSERT(
+        lexical_normalize_for_policy(windows_path_policy(), "C:/a/../../file") == "C:\\file"
+    );
+    TEST_ASSERT(
+        path_utils::parse_absolute_path_prefix(windows, "\\\\?\\UNC\\server\\share\\dir", &prefix)
+    );
+    TEST_ASSERT(prefix.value == "\\\\?\\UNC\\server\\share\\");
+}
+
+#ifdef _WIN32
+class ScopedCurrentDirectory {
+public:
+    explicit ScopedCurrentDirectory(const std::string& path) {
+        remote_exec_win32::NativeChar saved[32768];
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+        const DWORD size = GetCurrentDirectoryA(32768U, saved);
+#else
+        const DWORD size = GetCurrentDirectoryW(32768U, saved);
+#endif
+        TEST_ASSERT(size > 0U && size < 32768U);
+        saved_.assign(saved, size);
+        const auto native = fs::native_from_utf8(path);
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+        TEST_ASSERT(SetCurrentDirectoryA(native.c_str()));
+#else
+        TEST_ASSERT(SetCurrentDirectoryW(native.c_str()));
+#endif
+    }
+    ~ScopedCurrentDirectory() {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+        (void)SetCurrentDirectoryA(saved_.c_str());
+#else
+        (void)SetCurrentDirectoryW(saved_.c_str());
+#endif
+    }
+
+private:
+    remote_exec_win32::NativeString saved_;
+};
+
+void test_cached_authorization_preserves_drive_root(const fs::path& root) {
+    const fs::path allowed = root / "cached-allowed";
+    fs::create_directories(allowed);
+    const std::string full_allowed = canonicalize_for_sandbox(allowed.string());
+    path_utils::AbsolutePathPrefix prefix;
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix(PATH_STYLE_WINDOWS, full_allowed, &prefix));
+    if (prefix.value.size() != 3U || prefix.value[1] != ':')
+        return; // UNC shares have no drive-relative current-directory state.
+    const std::string leaf =
+        "remote-exec-root-authority-" + std::to_string(GetCurrentProcessId()) + ".tmp";
+    const std::string root_file = path_utils::join_path(prefix.value, leaf);
+    TEST_ASSERT(!fs::exists(root_file));
+    FilesystemSandbox sandbox;
+    sandbox.read.allow.push_back(full_allowed);
+    sandbox.write.allow.push_back(full_allowed);
+    const auto compiled = compile_filesystem_sandbox(sandbox);
+    const std::string empty_root;
+    const PathResolutionContext context(full_allowed, empty_root, &compiled);
+    const PathAuthority authority(context);
+    std::map<std::string, std::string> cache;
+    ScopedCurrentDirectory current(full_allowed);
+    auto rejected = [&](SandboxAccess access) {
+        try {
+            (void)authority.resolve_cached_from(full_allowed, root_file, access, &cache);
+            return false;
+        } catch (const SandboxError&) {
+            return true;
+        }
+    };
+    // Missing leaves exercise the same Win32 drive-relative parent resolution
+    // without requiring permission to create files in the drive root.
+    TEST_ASSERT(rejected(SANDBOX_WRITE));
+    ScopedFile file(path_utils::open_file(root_file, "wb"));
+    if (file.valid()) {
+        TEST_ASSERT(std::fwrite("outside", 1U, 7U, file.get()) == 7U);
+        TEST_ASSERT(file.close() == 0);
+        TEST_ASSERT(rejected(SANDBOX_READ));
+        TEST_ASSERT(path_utils::remove_path(root_file));
+    }
+    // Ordinary children retain the cached-parent fast path.
+    const std::string inside = path_utils::join_path(full_allowed, "new.txt");
+    TEST_ASSERT(
+        authority.resolve_cached_from(full_allowed, inside, SANDBOX_WRITE, &cache) == inside
+    );
+    TEST_ASSERT(!cache.empty());
 }
 #endif
 
@@ -1130,6 +1256,7 @@ void run_transfer_local_limit_cases() {
 } // namespace
 
 int main() {
+    test_native_path_roots();
 #ifdef _WIN32
     test_concurrent_first_path_comparison();
 #endif
@@ -1262,6 +1389,7 @@ int main() {
     }
 
     run_windows_short_alias_sandbox_cases();
+    test_cached_authorization_preserves_drive_root(root);
 #endif
 
     run_transfer_destination_boundary_cases();

@@ -52,10 +52,9 @@ std::string PathAuthority::resolve_cached_from(
     }
 
     const std::string parent = path_utils::parent_directory(resolved);
-    std::string leaf;
-    const bool has_leaf = !parent.empty()
-                          && basename_for_policy(host_path_policy(), resolved, &leaf)
-                          && !leaf.empty();
+    const std::string leaf = path_utils::leaf_name(host_path_policy().style, resolved);
+    const bool has_leaf = path_utils::is_absolute_path(host_path_policy().style, parent)
+                          && !leaf.empty() && leaf != "." && leaf != "..";
     if (!has_leaf) {
         authorize_path(context_.active_sandbox, access, resolved);
         return resolved;

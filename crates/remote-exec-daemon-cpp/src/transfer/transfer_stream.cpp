@@ -86,25 +86,10 @@ struct DestinationNames {
         : directories(), limits(value), metadata_entries(0U) {}
 
     static std::string parent(const std::string& path) {
-        const PathPolicy policy = host_path_policy();
-        path_utils::AbsolutePathPrefix prefix;
-        const bool absolute = path_utils::parse_absolute_path_prefix(policy.style, path, &prefix);
-        std::size_t end = path.size();
-        while (end > prefix.start && native_separator(policy, path[end - 1U]))
-            --end;
-        std::size_t slash = end;
-        while (slash > 0U && !native_separator(policy, path[slash - 1U]))
-            --slash;
-        if (slash == 0U)
-            return std::string();
-        if (absolute && slash <= prefix.start)
-            return prefix.value;
-        return path.substr(0U, slash - 1U);
+        return path_utils::parent_directory(path);
     }
     static std::string leaf(const std::string& path) {
-        std::string name;
-        (void)basename_for_policy(host_path_policy(), path, &name);
-        return name;
+        return path_utils::leaf_name(host_path_policy().style, path);
     }
     void index_name(Directory& directory, const std::string& parent, const std::string& name) {
         const auto previous = directory.by_name.find(name);

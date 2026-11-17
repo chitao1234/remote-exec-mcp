@@ -63,17 +63,6 @@ const CompiledSandboxPathList& compiled_list(
     return sandbox.read;
 }
 
-bool is_separator(PathPolicy policy, char ch) {
-    if (policy.style == PATH_STYLE_WINDOWS) {
-        return ch == '\\' || ch == '/';
-    }
-    return ch == '/';
-}
-
-char policy_separator(PathPolicy policy) {
-    return policy.style == PATH_STYLE_WINDOWS ? '\\' : '/';
-}
-
 std::string unable_to_resolve_ancestor_message(const std::string& path) {
     return "unable to resolve an existing ancestor for `" + path + "`";
 }
@@ -140,87 +129,6 @@ std::string canonicalize_posix_with_parent_components(const std::string& path) {
 }
 #endif
 
-std::string join_components(
-    PathPolicy policy,
-    const std::string& prefix,
-    const std::vector<std::string>& parts
-) {
-    const char separator = policy_separator(policy);
-    if (prefix.empty()) {
-        std::string output;
-        for (std::size_t i = 0; i < parts.size(); ++i) {
-            if (i != 0) {
-                output.push_back(separator);
-            }
-            output += parts[i];
-        }
-        return output;
-    }
-
-    std::string output = prefix;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (output.empty() || output[output.size() - 1] != separator) {
-            output.push_back(separator);
-        }
-        output += parts[i];
-    }
-    return output;
-}
-
-std::string lexical_normalize_for_policy(PathPolicy policy, const std::string& raw) {
-    const std::string normalized = normalize_for_system(policy, raw);
-    std::string prefix;
-    std::size_t start = 0;
-
-    path_utils::AbsolutePathPrefix parsed_prefix;
-    if (path_utils::parse_absolute_path_prefix(policy.style, normalized, &parsed_prefix)) {
-        prefix = parsed_prefix.value;
-        start = parsed_prefix.start;
-    }
-
-    std::vector<std::string> parts;
-    std::string current;
-    for (std::size_t i = start; i < normalized.size(); ++i) {
-        const char ch = normalized[i];
-        if (is_separator(policy, ch)) {
-            if (current.empty()) {
-                continue;
-            }
-            if (current == ".") {
-                current.clear();
-                continue;
-            }
-            if (current == "..") {
-                if (!parts.empty()) {
-                    parts.pop_back();
-                }
-                current.clear();
-                continue;
-            }
-            parts.push_back(current);
-            current.clear();
-            continue;
-        }
-        current.push_back(ch);
-    }
-
-    if (!current.empty() && current != ".") {
-        if (current == "..") {
-            if (!parts.empty()) {
-                parts.pop_back();
-            }
-        } else {
-            parts.push_back(current);
-        }
-    }
-
-    const std::string output = join_components(policy, prefix, parts);
-    if (output.empty() && !prefix.empty()) {
-        return prefix;
-    }
-    return output;
-}
-
 #ifdef _WIN32
 remote_exec_win32::NativeString native_from_utf8_path(const std::string& value) {
     try {
@@ -236,37 +144,6 @@ std::string utf8_from_native_path(const remote_exec_win32::NativeString& value) 
     } catch (const std::exception& ex) {
         throw SandboxError(std::string("unable to convert Win32 path to UTF-8: ") + ex.what());
     }
-}
-
-std::string basename_for_windows_path(std::string path) {
-    while (path.size() > 3 && is_separator(windows_path_policy(), path[path.size() - 1])) {
-        path.erase(path.size() - 1);
-    }
-    const std::size_t slash = path.find_last_of("\\/");
-    if (slash == std::string::npos) {
-        return "";
-    }
-    if (path.size() >= 3 && slash == 2 && path[1] == ':') {
-        return "";
-    }
-    return path.substr(slash + 1);
-}
-
-std::string parent_for_windows_path(std::string path) {
-    while (path.size() > 3 && is_separator(windows_path_policy(), path[path.size() - 1])) {
-        path.erase(path.size() - 1);
-    }
-    const std::size_t slash = path.find_last_of("\\/");
-    if (slash == std::string::npos) {
-        return "";
-    }
-    if (path.size() >= 3 && slash == 2 && path[1] == ':') {
-        return path.substr(0, 3);
-    }
-    if (slash == 0) {
-        return path.substr(0, 1);
-    }
-    return path.substr(0, slash);
 }
 
 std::string full_windows_path_for_existing_path(const std::string& path) {
@@ -320,7 +197,7 @@ std::string long_windows_leaf_for_existing_path(const std::string& path) {
         throw SandboxError("sandbox path `" + path + "` traverses a Windows reparse point");
     }
 
-    const std::string parent = parent_for_windows_path(full);
+    const std::string parent = path_utils::parent_directory(PATH_STYLE_WINDOWS, full);
     const std::string long_name =
         remote_exec_win32::utf8_from_native(data.cFileName, "FindFirstFile");
     if (parent.empty() || long_name.empty()) {
@@ -335,22 +212,18 @@ std::string long_windows_leaf_for_existing_path(const std::string& path) {
 std::string canonicalize_existing_windows_path(const std::string& path) {
     const PathPolicy policy = windows_path_policy();
     const std::string full = full_windows_path_for_existing_path(path);
-    std::string prefix;
-    std::size_t start = 0U;
-
-    if (full.size() >= 3 && full[1] == ':' && is_separator(policy, full[2])) {
-        prefix = full.substr(0, 2);
-        prefix.push_back('\\');
-        start = 3U;
-    } else if (full.rfind("\\\\", 0) == 0) {
-        prefix = "\\\\";
-        start = 2U;
-    }
+    path_utils::AbsolutePathPrefix parsed;
+    if (!path_utils::parse_absolute_path_prefix(policy.style, full, &parsed))
+        throw SandboxError("canonical Windows path has no absolute root");
+    // Drive and UNC-share roots are anchors, not entries to probe with
+    // FindFirstFile. Resolve spelling/reparse status only below this root.
+    const std::string prefix = parsed.value;
+    const std::size_t start = parsed.start;
 
     std::string rebuilt = prefix;
     std::string current;
     for (std::size_t index = start; index <= full.size(); ++index) {
-        if (index != full.size() && !is_separator(policy, full[index])) {
+        if (index != full.size() && full[index] != '\\' && full[index] != '/') {
             current.push_back(full[index]);
             continue;
         }
@@ -402,13 +275,13 @@ std::string canonicalize_windows_for_sandbox(const std::string& path) {
             );
         }
 
-        const std::string name = basename_for_windows_path(probe);
+        const std::string name = path_utils::leaf_name(policy.style, probe);
         if (name.empty()) {
             return normalized;
         }
         missing_components.push_back(name);
 
-        const std::string parent = parent_for_windows_path(probe);
+        const std::string parent = path_utils::parent_directory(policy.style, probe);
         if (parent.empty() || parent == probe) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }
@@ -416,34 +289,6 @@ std::string canonicalize_windows_for_sandbox(const std::string& path) {
     }
 }
 #else
-std::string basename_for_posix_path(std::string path) {
-    while (path.size() > 1 && path[path.size() - 1] == '/') {
-        path.erase(path.size() - 1);
-    }
-    if (path == "/") {
-        return "";
-    }
-    const std::size_t slash = path.find_last_of('/');
-    if (slash == std::string::npos) {
-        return path;
-    }
-    return path.substr(slash + 1);
-}
-
-std::string parent_for_posix_path(std::string path) {
-    while (path.size() > 1 && path[path.size() - 1] == '/') {
-        path.erase(path.size() - 1);
-    }
-    const std::size_t slash = path.find_last_of('/');
-    if (slash == std::string::npos) {
-        return "";
-    }
-    if (slash == 0) {
-        return "/";
-    }
-    return path.substr(0, slash);
-}
-
 std::string canonicalize_posix_for_sandbox(const std::string& path) {
     const PathPolicy policy = posix_path_policy();
     if (has_parent_component(path)) {
@@ -485,13 +330,13 @@ std::string canonicalize_posix_for_sandbox(const std::string& path) {
             );
         }
 
-        const std::string name = basename_for_posix_path(probe);
+        const std::string name = path_utils::leaf_name(policy.style, probe);
         if (name.empty()) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }
         missing_components.push_back(name);
 
-        const std::string parent = parent_for_posix_path(probe);
+        const std::string parent = path_utils::parent_directory(policy.style, probe);
         if (parent.empty() || parent == probe) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }

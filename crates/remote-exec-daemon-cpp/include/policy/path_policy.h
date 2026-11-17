@@ -17,6 +17,9 @@ PathPolicy host_path_policy();
 
 bool is_absolute_for_policy(PathPolicy policy, const std::string& raw);
 std::string normalize_for_system(PathPolicy policy, const std::string& raw);
+// Lexical normalization only; sandbox callers must still resolve filesystem
+// aliases. Absolute roots, including a complete UNC share, cannot be traversed up.
+std::string lexical_normalize_for_policy(PathPolicy policy, const std::string& raw);
 bool syntax_eq_for_policy(PathPolicy policy, const std::string& left, const std::string& right);
 std::string join_for_policy(PathPolicy policy, const std::string& base, const std::string& child);
 bool resolve_absolute_input_path_for_policy(

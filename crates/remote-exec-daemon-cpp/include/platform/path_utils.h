@@ -48,7 +48,8 @@ struct DirectoryEntryInfo {
 
 char native_separator();
 // Detects the absolute prefix of a path: "/" for POSIX roots, "C:\" for
-// Windows drive letters, and "\\" for UNC paths. The path may be raw or
+// Windows drive letters, and a complete server/share root for UNC paths.
+// The path may be raw or
 // normalized; separators are matched per `style`. Returns true and fills
 // `prefix` when an absolute prefix is present, false otherwise.
 bool parse_absolute_path_prefix(
@@ -56,6 +57,11 @@ bool parse_absolute_path_prefix(
     const std::string& path,
     AbsolutePathPrefix* prefix
 );
+bool is_absolute_path(PathStyle style, const std::string& path);
+// Native lexical components, without input aliases, filesystem lookups or
+// dot-component normalization. Roots have neither a parent nor a leaf.
+std::string parent_directory(PathStyle style, const std::string& path);
+std::string leaf_name(PathStyle style, const std::string& path);
 std::string parent_directory(const std::string& path);
 std::string join_path(const std::string& base, const std::string& child);
 void make_directory_if_missing(const std::string& path);
