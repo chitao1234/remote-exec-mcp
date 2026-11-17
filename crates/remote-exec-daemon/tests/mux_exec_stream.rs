@@ -171,6 +171,117 @@ async fn incomplete_takeover_is_reclaimed_at_every_byte_without_restarting() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn provisional_source_uses_physical_owner_without_implicitly_completing_takeover() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let owner = support::mux_client::connect(fixture.addr, "creator").await;
+    let other = support::mux_client::connect(fixture.addr, "other").await;
+    let (creator, response) = provisional(
+        &owner,
+        "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null >/dev/null; printf wrote; sleep 30",
+        true,
+    ).await;
+    let id = response.daemon_session_id.clone();
+    for (operation, request) in [
+        (
+            RpcOperation::ExecOpen,
+            serde_json::to_value(ExecOpen::Resume(ExecResume {
+                daemon_session_id: id.clone(),
+                from_offset: 0,
+            }))
+            .unwrap(),
+        ),
+        (
+            RpcOperation::ExecWrite,
+            serde_json::to_value(ExecWriteRequest {
+                daemon_session_id: id.clone(),
+                chars: "x".into(),
+                pty_size: None,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOperation::ExecStop,
+            serde_json::to_value(ExecStop {
+                daemon_session_id: id.clone(),
+                cause: ExecCloseCause::Stopped,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOperation::ExecRelease,
+            serde_json::to_value(ExecRelease {
+                daemon_session_id: id.clone(),
+                mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+            })
+            .unwrap(),
+        ),
+    ] {
+        let mut stream = other.write_request(operation, &request).await;
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::Error);
+        assert_eq!(
+            serde_json::from_slice::<Error>(&body).unwrap().code,
+            "unauthorized"
+        );
+    }
+    let mut resumed = attach(&owner, &id, 0).await;
+    replay_info(&mut resumed).await;
+    let (kind, body) = read_frame(&mut resumed).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    assert_eq!(
+        serde_json::from_slice::<ExecOutputChunk>(&body)
+            .unwrap()
+            .text,
+        "ready"
+    );
+    let mut input = owner
+        .write_request(
+            RpcOperation::ExecWrite,
+            &ExecWriteRequest {
+                daemon_session_id: id.clone(),
+                chars: "x".into(),
+                pty_size: None,
+            },
+        )
+        .await;
+    let _: ExecControlResponse = read_response_json(&mut input, RpcOperation::ExecWrite)
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut resumed).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    assert_eq!(
+        serde_json::from_slice::<ExecOutputChunk>(&body)
+            .unwrap()
+            .text,
+        "wrote"
+    );
+    // Resume and input do not inherit the original creation cleanup duty.
+    // Losing Start before Takeover must cancel this attached reader as well.
+    drop(creator);
+    gone(&owner, &id).await;
+}
+
+#[tokio::test]
+async fn explicit_abandon_releases_provisional_source_without_waiting_for_takeover() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let owner = support::mux_client::connect(fixture.addr, "creator-abandon").await;
+    let (creator, response) = provisional(&owner, "sleep 30", false).await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        release(
+            &owner,
+            &response.daemon_session_id,
+            ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+        ),
+    )
+    .await
+    .expect("Abandon must wake the creator's provisional attachment");
+    gone(&owner, &response.daemon_session_id).await;
+    drop(creator);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn slow_takeover_cannot_be_selected_by_concurrent_capacity_admission() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,

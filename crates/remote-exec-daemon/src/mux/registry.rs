@@ -279,7 +279,7 @@ impl MuxRegistry {
             futures_util::future::join_all(ids.into_iter().map(|id| async move {
                 loop {
                     match state.evict_exec_session(&id).await {
-                        Ok(_) => { self.ownership.release_session(&id); break; }
+                        Ok(_) => break,
                         Err(error) => {
                             tracing::error!(%error, session_id = %id, "expired broker session cleanup failed; retrying");
                             tokio::time::sleep(Duration::from_millis(100)).await;

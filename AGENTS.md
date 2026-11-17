@@ -250,6 +250,11 @@ C++11, and Windows-compatibility C++11 split actually needs them.
   Output EOF is separate from process exit, and source session capacity is freed
   only after owned process, capture and control work has actually ended. Do not
   restore per-session output scanners or worker threads waiting for control locks.
+- Keep daemon exec ownership and capacity authoritative in the physical source
+  registry: Rust host SessionStore and C++ ExecService. Apply global and per-owner
+  limits there, including pending creation; do not mirror exec owners or live
+  counts in the transport ownership ledger. Creation interests protect startup
+  cleanup and capacity eviction, and ordinary access does not complete Takeover.
 - Keep exec source terminal results immutable and publish them once from the
   source owner. Broker session records own captured results and caller delivery;
   views and archives consume that typed result instead of maintaining parallel

@@ -1327,6 +1327,54 @@ async fn broker_mapping_capacity_evicts_oldest_live_session_and_keeps_transcript
     assert!(unknown.contains("unknown_session"), "{unknown}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_global_and_owner_capacity_preserve_broker_results_when_reclaiming_a_source() {
+    for (global, owner) in [(1, 4), (4, 1)] {
+        let daemon =
+            support::DaemonFixture::spawn_with_session_limits(DEFAULT_TEST_TARGET, global, owner)
+                .await;
+        let other = support::DaemonFixture::spawn("builder-b").await;
+        let broker = support::BrokerFixture::spawn(&daemon, &other).await;
+        let first = broker
+            .call_tool(
+                "exec_command",
+                serde_json::json!({
+                    "target": DEFAULT_TEST_TARGET, "cmd": "printf retained; sleep 300",
+                    "shell": "/bin/sh", "login": false, "yield_time_ms": 250,
+                }),
+            )
+            .await;
+        let id = first.structured_content["session_id"].as_str().unwrap();
+        let path = first.structured_content["output_path"].as_str().unwrap();
+        let next = broker
+            .call_tool(
+                "exec_command",
+                serde_json::json!({
+                    "target": DEFAULT_TEST_TARGET, "cmd": "printf replacement",
+                    "shell": "/bin/sh", "login": false, "yield_time_ms": 1000,
+                }),
+            )
+            .await;
+        assert_eq!(
+            next.structured_content["output"], "replacement",
+            "global={global}, owner={owner}"
+        );
+        assert_eq!(next.structured_content["exit_code"], 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "retained");
+        let history = broker
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({
+                    "session_id": id, "chars": "", "yield_time_ms": 1000,
+                }),
+            )
+            .await;
+        assert_ne!(history.structured_content["status"], "running");
+        assert!(history.structured_content["session_id"].is_null());
+    }
+}
+
 #[tokio::test]
 async fn exec_stream_survives_connection_rotation() {
     let cluster = support::spawn_mux_cluster_with_extra_config(

@@ -351,6 +351,9 @@ impl SessionOutput {
     pub async fn control_cancelled(&self) {
         self.inner.control_cancel.cancelled().await;
     }
+    pub(crate) fn control_is_closed(&self) -> bool {
+        self.inner.control_cancel.is_cancelled()
+    }
 
     pub async fn stop_process(&self) -> anyhow::Result<()> {
         self.request_stop();

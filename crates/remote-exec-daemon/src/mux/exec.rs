@@ -49,17 +49,7 @@ pub(crate) async fn authorize_source(
     broker_id: &str,
     id: &str,
 ) -> Result<Option<remote_exec_host::exec::session::SessionOutput>, DomainError> {
-    let Some(actual_owner) = state.exec_source_owner(id).await else {
-        return Ok(None);
-    };
-    let owner = ownership.owner_token(broker_id)?;
-    if owner != actual_owner {
-        return Err(DomainError::new(
-            RpcErrorCode::Unauthorized,
-            "source belongs to another broker resource owner",
-        ));
-    }
-    Ok(state.session_output(id).await)
+    state.authorized_exec_output(id, &ownership.exec_owner(broker_id)?)
 }
 
 /// Accepted release work is held by the source; cancellation only ends this wait.
@@ -72,28 +62,23 @@ pub(crate) async fn serve_release(
     broker_id: String,
 ) {
     let mut guard = stream.abort_guard();
-    let authorized = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return,
-        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-        result = authorize_source(&state, &ownership, &broker_id, &release.daemon_session_id) => result,
-    };
-    match authorized {
+    let owner = match ownership.exec_owner(&broker_id) {
+        Ok(owner) => owner,
         Err(error) => {
             let _ = guard.reject_ref(&mut stream, &error).await;
             return;
         }
-        Ok(None) => {}
-        Ok(Some(_)) => {}
-    }
+    };
     let offset = match release.mode {
         ExecReleaseMode::Committed(offset) => Some(offset),
         ExecReleaseMode::Abandon(_) => None,
     };
-    let retired_ownership = ownership.clone();
-    let retirement = state.begin_exec_release(&release.daemon_session_id, offset, move |id| {
-        retired_ownership.release_session(id)
-    });
+    let retirement = state.begin_exec_release_for_owner(
+        &release.daemon_session_id,
+        offset,
+        owner,
+        cancel.clone(),
+    );
     let receipt = match tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -102,13 +87,7 @@ pub(crate) async fn serve_release(
     } {
         Ok(receipt) => receipt,
         Err(error) => {
-            reject(
-                &mut guard,
-                &mut stream,
-                RpcErrorCode::BadRequest,
-                &error.to_string(),
-            )
-            .await;
+            let _ = guard.reject_ref(&mut stream, &error).await;
             return;
         }
     };
@@ -142,7 +121,7 @@ async fn serve_start(
 ) {
     let mut guard = stream.abort_guard();
     let deadline = tokio::time::Instant::now() + request_timeout;
-    let creation = super::rpc::start_session(&state, request, &ownership, &broker_id);
+    let creation = super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
     let (response, creation_interest) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -154,13 +133,18 @@ async fn serve_start(
         }
     };
     let session_id = response.daemon_session_id.clone();
+    // Spawn may have begun before expiry or a connection replacement. The
+    // creator still owns its late physical result and must not publish it.
+    if cancel.is_cancelled() || ownership.owner_token(&broker_id).is_err() {
+        state.abandon_exec_session(&session_id).await;
+        return;
+    }
+
     let Some(output) = state.session_output(&session_id).await else {
-        ownership.release_session(&session_id);
         return;
     };
     let Some(attachment) = output.attach() else {
         state.abandon_exec_session(&session_id).await;
-        ownership.release_session(&session_id);
         return;
     };
     let handoff = async {
@@ -172,17 +156,23 @@ async fn serve_start(
             ));
         }
         let _: ExecTakeover = serde_json::from_slice(&body)?;
+        ownership
+            .owner_token(&broker_id)
+            .map_err(|error| MuxError::Protocol(error.to_string()))?;
+        if cancel.is_cancelled() {
+            return Err(MuxError::Protocol("connection lease has ended".into()));
+        }
         Ok::<_, MuxError>(())
     };
     let accepted = tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
+        _ = output.cancelled() => false,
         result = tokio::time::timeout_at(deadline, handoff) => matches!(result, Ok(Ok(()))),
     };
     if !accepted {
         drop(attachment);
         state.abandon_exec_session(&session_id).await;
-        ownership.release_session(&session_id);
         return;
     }
     drop(creation_interest);

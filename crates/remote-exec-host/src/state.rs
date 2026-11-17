@@ -95,14 +95,6 @@ impl HostRuntimeState {
         self.sessions.output(session_id).await
     }
 
-    pub async fn exec_session_capacity(&self) -> (usize, usize, usize) {
-        (
-            self.sessions.len().await,
-            self.sessions.pending_count(),
-            self.sessions.limit(),
-        )
-    }
-
     pub async fn touch_exec_session(&self, session_id: &str) {
         self.sessions.touch(session_id).await;
     }
@@ -150,14 +142,45 @@ impl HostRuntimeState {
         &self,
         session_id: &str,
         committed_offset: Option<u64>,
-        on_retired: impl FnOnce(&str) + Send + 'static,
-    ) -> anyhow::Result<Option<crate::exec::store::ExecSourceRetirement>> {
+    ) -> Result<Option<crate::exec::store::ExecSourceRetirement>, crate::HostRpcError> {
+        self.accept_exec_release(session_id, committed_offset, None)
+            .await
+    }
+
+    pub async fn begin_exec_release_for_owner(
+        &self,
+        session_id: &str,
+        committed_offset: Option<u64>,
+        owner: crate::exec::store::ExecOwner,
+        connection: CancellationToken,
+    ) -> Result<Option<crate::exec::store::ExecSourceRetirement>, crate::HostRpcError> {
+        self.accept_exec_release(session_id, committed_offset, Some((owner, connection)))
+            .await
+    }
+
+    async fn accept_exec_release(
+        &self,
+        session_id: &str,
+        committed_offset: Option<u64>,
+        authorization: Option<(crate::exec::store::ExecOwner, CancellationToken)>,
+    ) -> Result<Option<crate::exec::store::ExecSourceRetirement>, crate::HostRpcError> {
         let sessions = self.sessions.clone();
         let id = session_id.to_string();
         let (publish, result) = tokio::sync::oneshot::channel();
         self.background_tasks
             .spawn("exec-source-release", async move {
-                let claimed = match sessions.claim_release(&id, committed_offset).await {
+                if authorization
+                    .as_ref()
+                    .is_some_and(|(_, connection)| connection.is_cancelled())
+                {
+                    let _ = publish.send(Err(crate::HostRpcError::new(
+                        remote_exec_proto::rpc::RpcErrorCode::DaemonUnavailable,
+                        "connection lease has ended",
+                    )));
+                    return Ok(());
+                }
+                let owner = authorization.as_ref().map(|(owner, _)| owner);
+                let claimed = match sessions.claim_release(&id, committed_offset, owner).await {
                     Ok(claimed) => claimed,
                     Err(error) => {
                         let _ = publish.send(Err(error));
@@ -166,7 +189,6 @@ impl HostRuntimeState {
                 };
                 let Some((receipt, work)) = claimed else {
                     let _ = publish.send(Ok(None));
-                    on_retired(&id);
                     return Ok(());
                 };
                 let _ = publish.send(Ok(Some(receipt.clone())));
@@ -175,50 +197,81 @@ impl HostRuntimeState {
                 } else {
                     receipt.wait().await;
                 }
-                on_retired(&id);
                 Ok(())
             })
             .await;
-        result
-            .await
-            .map_err(|_| anyhow::anyhow!("source release owner ended"))?
+        result.await.map_err(|_| {
+            crate::HostRpcError::new(
+                remote_exec_proto::rpc::RpcErrorCode::Internal,
+                "source release owner ended",
+            )
+        })?
     }
 
-    pub async fn exec_source_owner(&self, session_id: &str) -> Option<String> {
-        self.sessions.owner(session_id).await
-    }
-
-    /// Once a victim is claimed, the existing host work group owns it and its
-    /// completion callback even when the incoming admission drops its receipt.
-    pub async fn begin_exec_capacity_retirement(
+    pub fn authorized_exec_output(
         &self,
-        owner: &str,
-        on_retired: impl FnOnce(&str) + Send + 'static,
-    ) -> Option<crate::exec::store::ExecSourceRetirement> {
-        let sessions = self.sessions.clone();
-        let owner = owner.to_string();
-        let (publish, result) = tokio::sync::oneshot::channel();
-        self.background_tasks
-            .spawn("exec-capacity-retirement", async move {
-                if publish.is_closed() {
-                    return Ok(());
+        session_id: &str,
+        owner: &crate::exec::store::ExecOwner,
+    ) -> Result<Option<crate::exec::session::SessionOutput>, crate::HostRpcError> {
+        self.sessions.authorized_output(session_id, owner)
+    }
+
+    /// Decide admission inside an owned task so accepting retirement and owning
+    /// its cleanup cannot be separated by cancellation of the start waiter.
+    pub(crate) async fn reserve_exec_slot(
+        &self,
+        owner: &crate::exec::store::ExecOwner,
+        connection: &CancellationToken,
+    ) -> Result<crate::exec::store::SessionReservation, crate::HostRpcError> {
+        use crate::exec::store::SessionAdmission;
+        loop {
+            let sessions = self.sessions.clone();
+            let owner = owner.clone();
+            let connection = connection.clone();
+            let (publish, result) = tokio::sync::oneshot::channel();
+            self.background_tasks
+                .spawn("exec-admission", async move {
+                    if publish.is_closed() {
+                        return Ok(());
+                    }
+                    if connection.is_cancelled() {
+                        let _ = publish.send(Err(crate::HostRpcError::new(
+                            remote_exec_proto::rpc::RpcErrorCode::DaemonUnavailable,
+                            "connection lease has ended",
+                        )));
+                        return Ok(());
+                    }
+                    match sessions.admit(&owner) {
+                        Ok(SessionAdmission::Retiring(receipt, work)) => {
+                            let _ = publish.send(Ok(SessionAdmission::Retiring(receipt, None)));
+                            if let Some(work) = work {
+                                sessions.complete_retirement(work).await;
+                            }
+                        }
+                        other => {
+                            let _ = publish.send(other);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+            match result.await.map_err(|_| {
+                crate::HostRpcError::new(
+                    remote_exec_proto::rpc::RpcErrorCode::Internal,
+                    "exec admission owner ended",
+                )
+            })?? {
+                SessionAdmission::Reserved(reservation) => return Ok(reservation),
+                SessionAdmission::Retiring(receipt, _) => {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), receipt.wait())
+                        .await
+                        .map_err(|_| crate::HostRpcError::new(
+                            remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
+                            format!("timed out waiting for exec session `{}` eviction acknowledgement; cleanup continues", receipt.session_id()),
+                        ))?;
                 }
-                let Some((receipt, victim)) = sessions.claim_capacity_retirement(&owner).await
-                else {
-                    let _ = publish.send(None);
-                    return Ok(());
-                };
-                let _ = publish.send(Some(receipt.clone()));
-                if let Some(victim) = victim {
-                    sessions.complete_retirement(victim).await;
-                } else {
-                    receipt.wait().await;
-                }
-                on_retired(receipt.session_id());
-                Ok(())
-            })
-            .await;
-        result.await.ok().flatten()
+            }
+        }
     }
 
     pub async fn exec_session_ids_for_owner(&self, owner: &str) -> Vec<String> {
@@ -228,7 +281,7 @@ impl HostRuntimeState {
     /// Accept source-session eviction independently of the requesting waiter.
     /// No offline ACK is required: this owner has abandoned replay rights.
     pub async fn evict_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        if let Some(receipt) = self.begin_exec_release(session_id, None, |_| {}).await? {
+        if let Some(receipt) = self.begin_exec_release(session_id, None).await? {
             receipt.wait().await;
         }
         Ok(true)
@@ -342,6 +395,88 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::BackgroundTasks;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_stop_before_task_admission_preserves_the_source_and_allows_retry() {
+        use crate::{
+            HostRuntimeConfig,
+            exec::{exec_start_local, exec_stop_local},
+        };
+        use remote_exec_proto::rpc::ExecStartRequest;
+        use std::{sync::Arc, task::Poll};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            super::build_runtime_state(HostRuntimeConfig {
+                target: "stop-admission".into(),
+                daemon_id: "stop-admission".into(),
+                default_workdir: dir.path().to_path_buf(),
+                windows_posix_root: None,
+                sandbox: None,
+                enable_transfer_compression: false,
+                transfer_limits: Default::default(),
+                max_open_sessions: 1,
+                allow_login_shell: false,
+                allow_exec: true,
+                allow_apply_patch: false,
+                pty: crate::PtyMode::None,
+                default_shell: Some("/bin/sh".into()),
+                yield_time: Default::default(),
+                exec_replay: crate::ExecReplayConfig {
+                    dir: dir.path().join("replay"),
+                    ..Default::default()
+                },
+                port_forward_limits: Default::default(),
+                experimental_apply_patch_target_encoding_autodetect: false,
+                process_environment: crate::ProcessEnvironment::capture_current(),
+            })
+            .unwrap(),
+        );
+        let response = exec_start_local(
+            state.clone(),
+            ExecStartRequest {
+                cmd: "sleep 30".into(),
+                workdir: None,
+                shell: None,
+                tty: false,
+                login: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        let output = state
+            .session_output(&response.daemon_session_id)
+            .await
+            .unwrap();
+        let admission = state.background_tasks.tasks.lock().await;
+        {
+            let stop = exec_stop_local(state.clone(), response.daemon_session_id.clone());
+            tokio::pin!(stop);
+            std::future::poll_fn(|cx| {
+                assert!(stop.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Cancellation while waiting for the existing work-group lock
+            // cannot close stdin without an owned task to stop the process.
+        }
+        assert!(!output.control_is_closed());
+        assert!(!output.state().finished());
+        drop(admission);
+
+        // Once admitted, the work group finishes Stop independently of the
+        // caller's wait; no source lock or output consumer drives that work.
+        exec_stop_local(state.clone(), response.daemon_session_id.clone())
+            .await
+            .unwrap();
+        assert!(output.wait_finished(Duration::from_secs(3)).await);
+        state
+            .evict_exec_session(&response.daemon_session_id)
+            .await
+            .unwrap();
+        state.join_background_tasks().await;
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn join_all_does_not_block_spawn_while_waiting_for_tracked_tasks() {

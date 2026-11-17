@@ -123,45 +123,27 @@ async fn dispatch(
         )),
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
-            if state.config().allow_exec {
-                match ownership.session_owner(&request.daemon_session_id) {
-                    None => {
-                        return Err(DomainError::new(
-                            RpcErrorCode::UnknownSession,
-                            "Unknown daemon session",
-                        ));
-                    }
-                    Some(owner) if owner != broker_id => {
-                        return Err(DomainError::new(
-                            RpcErrorCode::Unauthorized,
-                            "session belongs to another broker",
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-            let response = remote_exec_host::exec::exec_write_local(state.clone(), request).await?;
+            let owner = ownership.exec_owner(broker_id)?;
+            let response = remote_exec_host::exec::exec_write_for_owner(
+                state.clone(),
+                request,
+                owner,
+                cancel.clone(),
+            )
+            .await?;
             to_value(response)
         }
         RpcOperation::ExecStop => {
             let request: ExecStop = decode(operation, body)?;
-            if super::exec::authorize_source(
-                state,
-                ownership,
-                broker_id,
-                &request.daemon_session_id,
-            )
-            .await?
-            .is_none()
-            {
-                return Err(DomainError::new(
-                    RpcErrorCode::UnknownSession,
-                    "Unknown daemon session",
-                ));
-            }
+            let owner = ownership.exec_owner(broker_id)?;
             to_value(
-                remote_exec_host::exec::exec_stop_local(state.clone(), request.daemon_session_id)
-                    .await?,
+                remote_exec_host::exec::exec_stop_for_owner(
+                    state.clone(),
+                    request.daemon_session_id,
+                    &owner,
+                    cancel,
+                )
+                .await?,
             )
         }
         RpcOperation::PatchApply => {
@@ -192,6 +174,7 @@ pub(crate) async fn start_session(
     request: ExecStartRequest,
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
+    cancel: &CancellationToken,
 ) -> Result<
     (
         remote_exec_proto::rpc::ExecControlResponse,
@@ -200,82 +183,14 @@ pub(crate) async fn start_session(
     DomainError,
 > {
     let prepared = remote_exec_host::exec::prepare_exec_start(state, &request)?;
-    let owner_token = ownership.owner_token(broker_id)?;
-    let reservation = loop {
-        match ownership.reserve_session(broker_id) {
-            Ok(reservation) => break reservation,
-            Err(error)
-                if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() =>
-            {
-                ensure_session_capacity(state, ownership, broker_id, true).await?;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    ensure_session_capacity(state, ownership, broker_id, false).await?;
-    match remote_exec_host::exec::exec_start_prepared_local_for_owner(
+    let owner = ownership.exec_owner(broker_id)?;
+    remote_exec_host::exec::exec_start_prepared_local_for_owner(
         state.clone(),
         prepared,
-        &owner_token,
+        &owner,
+        cancel,
     )
     .await
-    {
-        Ok((response, creation)) => {
-            if let Err(error) = ownership.record_session(broker_id, &response.daemon_session_id) {
-                // Expiry can win while OS creation is already in progress.
-                // Retire the late result before returning its reservation.
-                state
-                    .abandon_exec_session(&response.daemon_session_id)
-                    .await;
-                return Err(error);
-            }
-            reservation.commit();
-            Ok((response, creation))
-        }
-        Err(mut error) => {
-            if error.code.as_str() == RpcErrorCode::ExecSessionLimitExceeded.wire_value() {
-                let same_owner_sessions = ownership.registered_session_count(broker_id);
-                error.details["same_owner_sessions"] = serde_json::Value::from(same_owner_sessions);
-            }
-            Err(error)
-        }
-    }
-}
-
-async fn ensure_session_capacity(
-    state: &Arc<AppState>,
-    ownership: &crate::ownership::Ownership,
-    broker_id: &str,
-    mut force_owner_eviction: bool,
-) -> Result<(), DomainError> {
-    let owner_token = ownership.owner_token(broker_id)?;
-    loop {
-        ownership.owner_token(broker_id)?;
-        let (session_count, pending_count, limit) = state.exec_session_capacity().await;
-        let global_full = session_count + pending_count >= limit;
-        if !global_full && !force_owner_eviction {
-            return Ok(());
-        }
-        let retired_ownership = ownership.clone();
-        let Some(retirement) = state
-            .begin_exec_capacity_retirement(&owner_token, move |session_id| {
-                // This callback belongs to the accepted retirement owner, not its
-                // incoming request waiter. Source capacity has actually been freed.
-                retired_ownership.release_session(session_id);
-            })
-            .await
-        else {
-            return Err(DomainError::new(
-                RpcErrorCode::ExecSessionLimitExceeded,
-                "exec session capacity is exhausted and this broker has no evictable session",
-            ));
-        };
-        tokio::time::timeout(Duration::from_secs(10), retirement.wait()).await.map_err(|_| {
-            DomainError::new(RpcErrorCode::RequestTimeout,
-                format!("timed out waiting for exec session `{}` eviction acknowledgement; cleanup continues", retirement.session_id()))
-        })?;
-        force_owner_eviction = false;
-    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -304,6 +219,65 @@ mod tests {
     use super::*;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::TranscriptOpen;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ended_connection_cannot_retire_a_source_during_capacity_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "target": "lease-test", "daemon_id": "lease-test",
+            "default_workdir": dir.path(), "max_open_sessions": 1,
+            "exec_replay": { "dir": dir.path().join("replay") },
+        }))
+        .unwrap();
+        let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
+        let ownership = crate::ownership::Ownership::new(Default::default());
+        let request = || ExecStartRequest {
+            cmd: "sleep 30".into(),
+            workdir: None,
+            shell: None,
+            tty: false,
+            login: Some(false),
+        };
+        let active = CancellationToken::new();
+        let (source, creation) = start_session(&state, request(), &ownership, "broker", &active)
+            .await
+            .unwrap();
+        drop(creation);
+        let output = state
+            .session_output(&source.daemon_session_id)
+            .await
+            .unwrap();
+        let stale_connection = CancellationToken::new();
+        stale_connection.cancel();
+        let error =
+            match start_session(&state, request(), &ownership, "broker", &stale_connection).await {
+                Ok(_) => panic!("stale connection started a source"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::DaemonUnavailable.wire_value()
+        );
+        let mut changes = output.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), changes.changed())
+                .await
+                .is_err(),
+            "failed stale admission must not stop or retire the existing source"
+        );
+        assert!(
+            state
+                .session_output(&source.daemon_session_id)
+                .await
+                .is_some()
+        );
+        state
+            .evict_exec_session(&source.daemon_session_id)
+            .await
+            .unwrap();
+        state.join_background_tasks().await;
+    }
 
     #[tokio::test]
     async fn ended_connection_lease_cannot_start_file_or_transcript_work() {

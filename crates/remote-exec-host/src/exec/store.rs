@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as TableMutex, MutexGuard};
 use std::time::Instant;
 
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
+
+use crate::HostRpcError;
+use remote_exec_proto::rpc::RpcErrorCode;
 
 use super::session::{LiveSession, SessionOutput};
 
@@ -65,15 +68,18 @@ pub struct InsertOutcome {
     pub lease: SessionLease,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimitReached;
 
+#[cfg(test)]
 impl std::fmt::Display for SessionLimitReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("exec session limit reached")
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for SessionLimitReached {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,37 +88,92 @@ pub enum SessionLockError {
     TimedOut,
 }
 
+/// Existing resource-owner identity; this value adds no owner registry.
 #[derive(Clone)]
-pub struct SessionStore {
-    inner: Arc<RwLock<HashMap<String, SessionEntry>>>,
+pub struct ExecOwner {
+    token: String,
+    expired: CancellationToken,
     limit: usize,
-    pending: Arc<AtomicUsize>,
-    reservation_lock: Arc<Mutex<()>>,
 }
 
-pub struct SessionReservation {
-    pending: Arc<AtomicUsize>,
-    owner: String,
-    active: bool,
+impl ExecOwner {
+    pub fn new(token: String, expired: CancellationToken, limit: usize) -> Self {
+        assert!(limit > 0);
+        Self {
+            token,
+            expired,
+            limit,
+        }
+    }
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn check_active(&self) -> Result<(), HostRpcError> {
+        if self.expired.is_cancelled() {
+            return Err(HostRpcError::new(
+                RpcErrorCode::DaemonUnavailable,
+                "broker resource owner has expired",
+            ));
+        }
+        Ok(())
+    }
+    pub async fn expired(&self) {
+        self.expired.cancelled().await;
+    }
 }
 
-impl SessionReservation {
-    fn release(&mut self) {
-        if self.active {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-            self.active = false;
+#[derive(Default)]
+struct SessionTable {
+    sessions: HashMap<String, SessionEntry>,
+    pending_by_owner: HashMap<String, usize>,
+}
+
+impl SessionTable {
+    fn pending_count(&self) -> usize {
+        self.pending_by_owner.values().sum()
+    }
+    fn release_pending(&mut self, owner: &str) {
+        let count = self
+            .pending_by_owner
+            .get_mut(owner)
+            .expect("reserved owner slot");
+        *count -= 1;
+        if *count == 0 {
+            self.pending_by_owner.remove(owner);
         }
     }
 }
 
+#[derive(Clone)]
+pub struct SessionStore {
+    inner: Arc<TableMutex<SessionTable>>,
+    limit: usize,
+}
+
+pub struct SessionReservation {
+    inner: Arc<TableMutex<SessionTable>>,
+    owner: String,
+    active: bool,
+}
+
 impl Drop for SessionReservation {
     fn drop(&mut self) {
-        self.release();
+        if self.active {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_pending(&self.owner);
+        }
     }
 }
 
+pub(crate) enum SessionAdmission {
+    Reserved(SessionReservation),
+    Retiring(ExecSourceRetirement, Option<RetirementWork>),
+}
+
 pub struct SessionLease {
-    inner: Arc<RwLock<HashMap<String, SessionEntry>>>,
+    inner: Arc<TableMutex<SessionTable>>,
     session_id: String,
     session: SharedSession,
     guard: OwnedMutexGuard<LiveSession>,
@@ -122,22 +183,21 @@ impl SessionStore {
     pub fn new(limit: usize) -> Self {
         assert!(limit > 0, "session store limit must be greater than zero");
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(TableMutex::new(SessionTable::default())),
             limit,
-            pending: Arc::new(AtomicUsize::new(0)),
-            reservation_lock: Arc::new(Mutex::new(())),
         }
     }
 
+    #[cfg(test)]
     pub async fn insert(
         &self,
         session_id: String,
         session: LiveSession,
     ) -> Result<InsertOutcome, SessionLimitReached> {
-        let replacing = self.inner.read().await.contains_key(&session_id);
+        let replacing = self.table().sessions.contains_key(&session_id);
         let reservation = if replacing {
             SessionReservation {
-                pending: self.pending.clone(),
+                inner: self.inner.clone(),
                 owner: "test".to_string(),
                 active: false,
             }
@@ -151,38 +211,82 @@ impl SessionStore {
                 }
             }
         };
-        self.insert_reserved(session_id, session, reservation).await
+        Ok(self.insert_reserved(session_id, session, reservation))
     }
 
+    fn table(&self) -> MutexGuard<'_, SessionTable> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
     pub async fn reserve_slot(
         &self,
         owner: &str,
     ) -> Result<SessionReservation, SessionLimitReached> {
-        let _gate = self.reservation_lock.lock().await;
-        let sessions = self.inner.read().await;
-        if sessions.len() + self.pending.load(Ordering::Acquire) >= self.limit {
+        let mut table = self.table();
+        if table.sessions.len() + table.pending_count() >= self.limit {
             return Err(SessionLimitReached);
         }
-        self.pending.fetch_add(1, Ordering::AcqRel);
+        *table.pending_by_owner.entry(owner.to_string()).or_default() += 1;
         Ok(SessionReservation {
-            pending: self.pending.clone(),
+            inner: self.inner.clone(),
             owner: owner.to_string(),
             active: true,
         })
     }
 
-    pub async fn insert_reserved(
+    pub(crate) fn admit(&self, owner: &ExecOwner) -> Result<SessionAdmission, HostRpcError> {
+        let mut table = self.table();
+        owner.check_active()?;
+        let owned = table
+            .sessions
+            .values()
+            .filter(|entry| entry.owner == owner.token)
+            .count();
+        let pending = table
+            .pending_by_owner
+            .get(&owner.token)
+            .copied()
+            .unwrap_or(0);
+        let owner_full = owned + pending >= owner.limit;
+        let global_full = table.sessions.len() + table.pending_count() >= self.limit;
+        if !owner_full && !global_full {
+            *table
+                .pending_by_owner
+                .entry(owner.token.clone())
+                .or_default() += 1;
+            return Ok(SessionAdmission::Reserved(SessionReservation {
+                inner: self.inner.clone(),
+                owner: owner.token.clone(),
+                active: true,
+            }));
+        }
+        if let Some((receipt, work)) =
+            Self::claim_capacity_locked(&mut table.sessions, &owner.token)
+        {
+            return Ok(SessionAdmission::Retiring(receipt, work));
+        }
+        Err(HostRpcError::new(RpcErrorCode::ExecSessionLimitExceeded,
+            "exec session capacity is exhausted and this broker has no evictable session")
+            .with_details(serde_json::json!({"limit": if owner_full { "broker" } else { "daemon" }, "resource": "sessions", "same_owner_sessions": owned})))
+    }
+
+    pub fn insert_reserved(
         &self,
         session_id: String,
         session: LiveSession,
         mut reservation: SessionReservation,
-    ) -> Result<InsertOutcome, SessionLimitReached> {
+    ) -> InsertOutcome {
         let warning_threshold = self.warning_threshold();
         let session_id_for_log = session_id.clone();
         let output = session.output_handle();
         let shared_session = Arc::new(Mutex::new(session));
-        let guard = shared_session.clone().lock_owned().await;
-        let mut sessions = self.inner.write().await;
+        let guard = shared_session
+            .clone()
+            .try_lock_owned()
+            .expect("unpublished session lock");
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
         let crossed_warning_threshold =
             sessions.len() < warning_threshold && sessions.len() + 1 >= warning_threshold;
         sessions.insert(
@@ -197,14 +301,17 @@ impl SessionStore {
                 retirement: None,
             },
         );
-        reservation.release();
+        if reservation.active {
+            table.release_pending(&reservation.owner);
+            reservation.active = false;
+        }
         tracing::info!(
             session_id = %session_id_for_log,
-            open_sessions = sessions.len(),
+            open_sessions = table.sessions.len(),
             crossed_warning_threshold,
             "stored exec session"
         );
-        Ok(InsertOutcome {
+        InsertOutcome {
             crossed_warning_threshold,
             warning_threshold,
             lease: SessionLease {
@@ -213,7 +320,7 @@ impl SessionStore {
                 session: shared_session,
                 guard,
             },
-        })
+        }
     }
 
     #[cfg(test)]
@@ -229,44 +336,68 @@ impl SessionStore {
 
     /// Output capture for a stored session, without locking the session itself.
     pub async fn output(&self, session_id: &str) -> Option<SessionOutput> {
-        self.inner
-            .read()
-            .await
+        self.table()
+            .sessions
             .get(session_id)
             .map(|entry| entry.output.clone())
     }
 
-    /// Physical registry identity, independent of the connection auth ledger.
-    pub async fn owner(&self, session_id: &str) -> Option<String> {
-        self.inner
-            .read()
-            .await
-            .get(session_id)
-            .map(|entry| entry.owner.clone())
+    pub fn authorized_output(
+        &self,
+        session_id: &str,
+        owner: &ExecOwner,
+    ) -> Result<Option<SessionOutput>, HostRpcError> {
+        let table = self.table();
+        Ok(Self::authorized_entry(&table.sessions, session_id, owner)?
+            .map(|entry| entry.output.clone()))
+    }
+
+    fn authorized_entry<'a>(
+        sessions: &'a HashMap<String, SessionEntry>,
+        session_id: &str,
+        owner: &ExecOwner,
+    ) -> Result<Option<&'a SessionEntry>, HostRpcError> {
+        owner.check_active()?;
+        let Some(entry) = sessions.get(session_id) else {
+            return Ok(None);
+        };
+        if entry.owner != owner.token {
+            return Err(HostRpcError::new(
+                RpcErrorCode::Unauthorized,
+                "source belongs to another broker resource owner",
+            ));
+        }
+        Ok(Some(entry))
     }
 
     pub(crate) async fn claim_release(
         &self,
         session_id: &str,
         committed_offset: Option<u64>,
-    ) -> anyhow::Result<Option<(ExecSourceRetirement, Option<RetirementWork>)>> {
-        let mut sessions = self.inner.write().await;
+        owner: Option<&ExecOwner>,
+    ) -> Result<Option<(ExecSourceRetirement, Option<RetirementWork>)>, HostRpcError> {
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
+        if let Some(owner) = owner {
+            Self::authorized_entry(sessions, session_id, owner)?;
+        }
         let Some(entry) = sessions.get_mut(session_id) else {
             return Ok(None);
         };
         if let Some(offset) = committed_offset {
             let state = entry.output.state();
-            anyhow::ensure!(
-                state
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|terminal| terminal.final_offset == offset
-                        && matches!(
-                            terminal.outcome,
-                            remote_exec_proto::wire_contract::SourceOutcome::Exited(_)
-                        )),
-                "committed release requires the exact source terminal offset"
-            );
+            if !state.terminal.as_ref().is_some_and(|terminal| {
+                terminal.final_offset == offset
+                    && matches!(
+                        terminal.outcome,
+                        remote_exec_proto::wire_contract::SourceOutcome::Exited(_)
+                    )
+            }) {
+                return Err(HostRpcError::new(
+                    RpcErrorCode::BadRequest,
+                    "committed release requires the exact source terminal offset",
+                ));
+            }
         } else {
             // Abandon relinquishes replay rights even if a capacity retirement
             // already owns the work. Its existing cancellation resource wakes
@@ -302,9 +433,8 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, SessionLockError> {
         let controls = self
-            .inner
-            .read()
-            .await
+            .table()
+            .sessions
             .get(session_id)
             .map(|entry| entry.controls.clone())
             .ok_or(SessionLockError::UnknownSession)?;
@@ -314,31 +444,30 @@ impl SessionStore {
     }
 
     pub async fn touch(&self, session_id: &str) {
-        let mut sessions = self.inner.write().await;
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
         if let Some(entry) = sessions.get_mut(session_id) {
             entry.last_touched_at = Instant::now();
         }
     }
 
     pub async fn len(&self) -> usize {
-        self.inner.read().await.len()
+        self.table().sessions.len()
     }
 
     pub async fn is_empty(&self) -> bool {
-        self.inner.read().await.is_empty()
+        self.table().sessions.is_empty()
     }
 
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-
+    #[cfg(test)]
     pub fn pending_count(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
+        self.table().pending_count()
     }
 
     #[cfg(test)]
     pub async fn eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
-        let sessions = self.inner.read().await;
+        let table = self.table();
+        let sessions = &table.sessions;
         if let Some((id, _)) = sessions
             .iter()
             .filter(|(_, entry)| entry.owner == owner && entry.output.state().finished())
@@ -355,11 +484,18 @@ impl SessionStore {
 
     /// Select and claim under the source table lock. Concurrent requests for
     /// this owner wait on the same accepted retirement before claiming more work.
+    #[cfg(test)]
     pub(crate) async fn claim_capacity_retirement(
         &self,
         owner: &str,
     ) -> Option<(ExecSourceRetirement, Option<RetirementWork>)> {
-        let mut sessions = self.inner.write().await;
+        Self::claim_capacity_locked(&mut self.table().sessions, owner)
+    }
+
+    fn claim_capacity_locked(
+        sessions: &mut HashMap<String, SessionEntry>,
+        owner: &str,
+    ) -> Option<(ExecSourceRetirement, Option<RetirementWork>)> {
         if let Some(receipt) = sessions
             .values()
             .filter(|entry| entry.owner == owner)
@@ -456,7 +592,7 @@ impl SessionStore {
     }
 
     pub async fn lock(&self, session_id: &str) -> Option<SessionLease> {
-        let session = self.inner.read().await.get(session_id)?.session.clone();
+        let session = self.table().sessions.get(session_id)?.session.clone();
         self.lock_if_current(session_id, session).await
     }
 
@@ -466,9 +602,8 @@ impl SessionStore {
         timeout: std::time::Duration,
     ) -> Result<SessionLease, SessionLockError> {
         let session = self
-            .inner
-            .read()
-            .await
+            .table()
+            .sessions
             .get(session_id)
             .map(|entry| entry.session.clone())
             .ok_or(SessionLockError::UnknownSession)?;
@@ -489,7 +624,8 @@ impl SessionStore {
         }
         output.join_capture().await;
         output.cleanup().await?;
-        let mut sessions = self.inner.write().await;
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
         if !sessions
             .get(session_id)
             .is_some_and(|entry| entry.output.same_capture(&output))
@@ -503,9 +639,8 @@ impl SessionStore {
     }
 
     pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
-        self.inner
-            .read()
-            .await
+        self.table()
+            .sessions
             .iter()
             .filter(|(_, entry)| entry.owner == owner)
             .map(|(id, _)| id.clone())
@@ -532,7 +667,8 @@ impl SessionStore {
     }
 
     pub async fn remove(&self, session_id: &str) {
-        let mut sessions = self.inner.write().await;
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
         if let Some(entry) = sessions.remove(session_id) {
             entry.removed.cancel();
             tracing::info!(
@@ -576,9 +712,8 @@ impl SessionStore {
         // removed or replaced while we were waiting on the mutex, so the lease is valid only if
         // the store still points at this exact session instance.
         let is_current = self
-            .inner
-            .read()
-            .await
+            .table()
+            .sessions
             .get(session_id)
             .is_some_and(|current| session_matches(current, &session));
         if is_current {
@@ -595,7 +730,8 @@ impl SessionStore {
     }
 
     async fn touch_if_current(&self, session_id: &str, session: &SharedSession) {
-        let mut sessions = self.inner.write().await;
+        let mut table = self.table();
+        let sessions = &mut table.sessions;
         if let Some(entry) = sessions.get_mut(session_id) {
             if session_matches(entry, session) {
                 entry.last_touched_at = Instant::now();
@@ -616,7 +752,8 @@ impl Default for SessionStore {
 
 impl SessionLease {
     pub async fn retire(self) -> bool {
-        let mut sessions = self.inner.write().await;
+        let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let sessions = &mut table.sessions;
         let is_current = sessions
             .get(&self.session_id)
             .is_some_and(|current| session_matches(current, &self.session));

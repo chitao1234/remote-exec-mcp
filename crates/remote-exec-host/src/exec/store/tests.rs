@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use super::SessionStore;
+use super::{ExecOwner, SessionAdmission, SessionStore};
 use crate::exec::session;
 
 #[cfg(unix)]
@@ -115,8 +115,9 @@ async fn lock_rejects_stale_snapshot_after_session_replacement() {
     .expect("first session");
     store.insert_for_test(session_id.to_string(), first).await;
     let stale = {
-        let sessions = store.inner.read().await;
-        sessions
+        let table = store.table();
+        table
+            .sessions
             .get(session_id)
             .map(|entry| entry.session.clone())
             .expect("session must exist for stale snapshot")
@@ -344,26 +345,86 @@ async fn pending_reservations_prevent_concurrent_capacity_oversubscription() {
 }
 
 #[tokio::test]
+async fn admission_counts_pending_and_physical_sources_under_both_limits() {
+    let store = SessionStore::new(2);
+    let owner_a = ExecOwner::new("a".into(), Default::default(), 1);
+    let owner_b = ExecOwner::new("b".into(), Default::default(), 2);
+    let SessionAdmission::Reserved(first) = store.admit(&owner_a).unwrap() else {
+        panic!("first owner must reserve");
+    };
+    let error = store.admit(&owner_a).err().unwrap();
+    assert_eq!(error.details["limit"], "broker");
+    let SessionAdmission::Reserved(second) = store.admit(&owner_b).unwrap() else {
+        panic!("second owner must reserve");
+    };
+    let error = store.admit(&owner_b).err().unwrap();
+    assert_eq!(error.details["limit"], "daemon");
+    // Commit changes pending into a physical entry, never opening a quota gap.
+    store.insert_reserved("physical-a".into(), spawn_pipe_session("echo done"), first);
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(store.len().await, 1);
+    assert!(
+        store.admit(&owner_b).is_err(),
+        "another owner's source cannot be evicted"
+    );
+    drop(second);
+    assert!(matches!(
+        store.admit(&owner_b).unwrap(),
+        SessionAdmission::Reserved(_)
+    ));
+    let SessionAdmission::Retiring(receipt, Some(work)) = store.admit(&owner_a).unwrap() else {
+        panic!("the same owner may retire its physical source");
+    };
+    assert_eq!(receipt.session_id(), "physical-a");
+    store.complete_retirement(work).await;
+    assert!(matches!(
+        store.admit(&owner_a).unwrap(),
+        SessionAdmission::Reserved(_)
+    ));
+}
+
+#[test]
+fn expired_generation_reservations_cannot_free_a_later_owners_pending_slot() {
+    let store = SessionStore::new(2);
+    let expiry = tokio_util::sync::CancellationToken::new();
+    let old = ExecOwner::new("old-generation".into(), expiry.clone(), 1);
+    let new = ExecOwner::new("new-generation".into(), Default::default(), 1);
+    let SessionAdmission::Reserved(old_pending) = store.admit(&old).unwrap() else {
+        panic!("old generation must reserve");
+    };
+    expiry.cancel();
+    assert_eq!(
+        store.admit(&old).err().unwrap().code.as_str(),
+        remote_exec_proto::rpc::RpcErrorCode::DaemonUnavailable.wire_value()
+    );
+    let SessionAdmission::Reserved(new_pending) = store.admit(&new).unwrap() else {
+        panic!("new generation must reserve independently");
+    };
+    drop(old_pending);
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(store.admit(&new).err().unwrap().details["limit"], "broker");
+    drop(new_pending);
+    assert!(matches!(
+        store.admit(&new).unwrap(),
+        SessionAdmission::Reserved(_)
+    ));
+}
+
+#[tokio::test]
 async fn live_capacity_candidates_are_isolated_by_owner() {
     let store = SessionStore::new(2);
     let first = store.reserve_slot("broker-a").await.unwrap();
-    store
-        .insert_reserved(
-            "session-a".to_string(),
-            spawn_pipe_session(&sleep_script(2)),
-            first,
-        )
-        .await
-        .unwrap();
+    store.insert_reserved(
+        "session-a".to_string(),
+        spawn_pipe_session(&sleep_script(2)),
+        first,
+    );
     let second = store.reserve_slot("broker-b").await.unwrap();
-    store
-        .insert_reserved(
-            "session-b".to_string(),
-            spawn_pipe_session(&sleep_script(2)),
-            second,
-        )
-        .await
-        .unwrap();
+    store.insert_reserved(
+        "session-b".to_string(),
+        spawn_pipe_session(&sleep_script(2)),
+        second,
+    );
 
     assert!(store.eviction_candidate("broker-c").await.is_none());
     assert_eq!(
@@ -376,14 +437,11 @@ async fn live_capacity_candidates_are_isolated_by_owner() {
 async fn terminate_session_waits_until_output_capture_finishes() {
     let store = SessionStore::new(1);
     let reservation = store.reserve_slot("broker-a").await.unwrap();
-    store
-        .insert_reserved(
-            "session-a".to_string(),
-            spawn_pipe_session(&sleep_script(30)),
-            reservation,
-        )
-        .await
-        .unwrap();
+    store.insert_reserved(
+        "session-a".to_string(),
+        spawn_pipe_session(&sleep_script(30)),
+        reservation,
+    );
 
     assert!(store.terminate_session("session-a").await.unwrap());
     assert!(store.output("session-a").await.unwrap().state().finished());
@@ -401,14 +459,11 @@ async fn capacity_victims_never_cross_broker_ownership() {
     let store = SessionStore::new(2);
     for (id, owner) in [("session-a", "broker-a"), ("session-b", "broker-b")] {
         let reservation = store.reserve_slot(owner).await.unwrap();
-        store
-            .insert_reserved(
-                id.to_string(),
-                spawn_pipe_session(&sleep_script(2)),
-                reservation,
-            )
-            .await
-            .unwrap();
+        store.insert_reserved(
+            id.to_string(),
+            spawn_pipe_session(&sleep_script(2)),
+            reservation,
+        );
     }
 
     assert!(store.eviction_candidate("broker-c").await.is_none());
@@ -422,14 +477,11 @@ async fn capacity_victims_never_cross_broker_ownership() {
 async fn source_owner_eviction_stops_capture_and_unacked_attachments_before_releasing_capacity() {
     let store = SessionStore::new(1);
     let reservation = store.reserve_slot("owner-record").await.unwrap();
-    store
-        .insert_reserved(
-            "expired".into(),
-            spawn_pipe_session(&sleep_script(30)),
-            reservation,
-        )
-        .await
-        .unwrap();
+    store.insert_reserved(
+        "expired".into(),
+        spawn_pipe_session(&sleep_script(30)),
+        reservation,
+    );
     let output = store.output("expired").await.unwrap();
     let replay = output.session_dir().to_path_buf();
     let mut tail = output.tail(output.attach().unwrap(), 0);
@@ -512,14 +564,11 @@ async fn concurrent_capacity_requests_share_one_claim_and_retirement_survives_a_
     let store = SessionStore::new(2);
     for id in ["victim", "preserved"] {
         let reservation = store.reserve_slot("same-owner").await.unwrap();
-        store
-            .insert_reserved(
-                id.into(),
-                spawn_pipe_session(&sleep_script(30)),
-                reservation,
-            )
-            .await
-            .unwrap();
+        store.insert_reserved(
+            id.into(),
+            spawn_pipe_session(&sleep_script(30)),
+            reservation,
+        );
     }
     let output = store.output("victim").await.unwrap();
     let attached = output.attach().unwrap();

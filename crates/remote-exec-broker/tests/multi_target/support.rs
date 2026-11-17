@@ -367,6 +367,7 @@ pub struct DaemonFixture {
     mux: bool,
     replay_window_bytes: Option<u64>,
     disconnect_ttl_seconds: Option<u64>,
+    session_limits: Option<(usize, usize)>,
     proxy: TunnelDropProxy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
@@ -383,15 +384,20 @@ impl DaemonFixture {
 
     #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn spawn_mux_with_replay_window(target: &str, window_bytes: u64) -> Self {
-        Self::spawn_with_options(target, true, Some(window_bytes), None).await
+        Self::spawn_with_options(target, true, Some(window_bytes), None, None).await
     }
 
     async fn spawn_with_mux(target: &str, mux: bool) -> Self {
-        Self::spawn_with_options(target, mux, None, None).await
+        Self::spawn_with_options(target, mux, None, None, None).await
     }
 
     pub async fn spawn_with_disconnect_ttl(target: &str, ttl_seconds: u64) -> Self {
-        Self::spawn_with_options(target, true, None, Some(ttl_seconds)).await
+        Self::spawn_with_options(target, true, None, Some(ttl_seconds), None).await
+    }
+
+    #[cfg(unix)]
+    pub async fn spawn_with_session_limits(target: &str, global: usize, owner: usize) -> Self {
+        Self::spawn_with_options(target, true, None, None, Some((global, owner))).await
     }
 
     async fn spawn_with_options(
@@ -399,6 +405,7 @@ impl DaemonFixture {
         mux: bool,
         replay_window_bytes: Option<u64>,
         disconnect_ttl_seconds: Option<u64>,
+        session_limits: Option<(usize, usize)>,
     ) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let backend_listener =
@@ -424,6 +431,7 @@ impl DaemonFixture {
             mux,
             replay_window_bytes,
             disconnect_ttl_seconds,
+            session_limits,
             proxy,
             shutdown: None,
             handle: None,
@@ -522,7 +530,7 @@ expected_daemon_name = {expected_daemon_name}
             source_path: None,
             allowed_brokers: None,
             expected_broker_id: None,
-            max_sessions_per_broker: 64,
+            max_sessions_per_broker: self.session_limits.map_or(64, |(_, owner)| owner),
             max_connections: 256,
             max_forward_streams_per_broker: 256,
             max_transcript_bytes_per_broker: 1024 * 1024 * 1024,
@@ -535,7 +543,10 @@ expected_daemon_name = {expected_daemon_name}
             sandbox: None,
             enable_transfer_compression: true,
             transfer_limits: remote_exec_proto::transfer::TransferLimits::default(),
-            max_open_sessions: remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
+            max_open_sessions: self.session_limits.map_or(
+                remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS,
+                |(global, _)| global,
+            ),
             allow_exec: true,
             allow_apply_patch: true,
             allow_login_shell: true,
@@ -674,6 +685,7 @@ mod tests {
             mux: false,
             replay_window_bytes: None,
             disconnect_ttl_seconds: None,
+            session_limits: None,
             proxy: TunnelDropProxy {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),
