@@ -31,10 +31,10 @@ using namespace mux_session_detail;
 struct ExecStartup {
     ExecStartup(
         ExecService* value,
-        const std::shared_ptr<MuxOwnership>& auth,
-        const ExecOwner& identity
+        const ExecOwner& identity,
+        const std::shared_ptr<MuxConnectionLease>& connection
     )
-        : service(value), ownership(auth), owner(identity), phase(Phase::Pending) {}
+        : service(value), owner(identity), lease(connection), phase(Phase::Pending) {}
     ~ExecStartup() { abandon(); }
     void created(const std::string& id) {
         {
@@ -47,9 +47,7 @@ struct ExecStartup {
         BasicLockGuard lock(mutex);
         if (phase != Phase::Pending || session_id.empty() || (owner && owner->expired.load()))
             return false;
-        if (!service->adopt_session(session_id, owner))
-            return false;
-        if (ownership && !ownership->record_session(owner, session_id))
+        if (!service->adopt_session(session_id, owner, lease))
             return false;
         phase = Phase::Adopted;
         return true;
@@ -75,8 +73,8 @@ struct ExecStartup {
     }
     BasicMutex mutex;
     ExecService* service;
-    std::shared_ptr<MuxOwnership> ownership;
     ExecOwner owner;
+    std::shared_ptr<MuxConnectionLease> lease;
     std::string session_id;
     enum class Phase { Pending, Abandoned, Adopted };
     Phase phase;
@@ -1121,40 +1119,14 @@ void MuxSession::dispatch_exec_attach(
         return;
     }
 
-    if (options_.ownership) {
-        if (!options_.ownership->session_registered(attach.daemon_session_id)) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::NotFound,
-                "unknown_session",
-                "Unknown daemon session",
-                false
-            );
-            streams_.erase(stream_id);
-            return;
-        }
-        if (!options_.ownership->check_session(options_.broker_owner, attach.daemon_session_id)) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::PermissionDenied,
-                "unauthorized",
-                "session belongs to another broker",
-                false
-            );
-            streams_.erase(stream_id);
-            return;
-        }
-    }
-
-    std::shared_ptr<ExecReplayLog> output = options_.exec->find_output(attach.daemon_session_id);
+    remote_exec::wire::Error auth_error;
+    const auto output = options_.exec->authorized_output(
+        attach.daemon_session_id,
+        options_.broker_owner,
+        &auth_error
+    );
     if (!output) {
-        send_error(
-            stream_id,
-            remote_exec::contract::ErrorKind::NotFound,
-            "unknown_session",
-            "Unknown daemon session",
-            false
-        );
+        send_wire_error(stream_id, auth_error);
         streams_.erase(stream_id);
         return;
     }
@@ -1349,6 +1321,10 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
     const auto found = exec_attaches_.find(stream_id);
     if (found == exec_attaches_.end())
         return;
+    if (!options_.connection_lease || !options_.connection_lease->valid.load()) {
+        request_close();
+        return;
+    }
     const auto state = found->second;
     while (!state->input.empty()) {
         remote_exec::contract::MessageKind kind = remote_exec::contract::MessageKind::Error;
@@ -1487,31 +1463,6 @@ void MuxSession::dispatch_exec(
         return;
     }
 
-    if (!start_request && options_.ownership) {
-        if (!options_.ownership->session_registered(write.daemon_session_id)) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::NotFound,
-                "unknown_session",
-                "Unknown daemon session",
-                false
-            );
-            streams_.erase(stream_id);
-            return;
-        }
-        if (!options_.ownership->check_session(options_.broker_owner, write.daemon_session_id)) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::PermissionDenied,
-                "unauthorized",
-                "session belongs to another broker",
-                false
-            );
-            streams_.erase(stream_id);
-            return;
-        }
-    }
-
     const remote_exec::contract::MessageKind response_kind =
         start_request ? remote_exec::contract::MessageKind::ExecOpened
                       : remote_exec::contract::MessageKind::ExecWriteResponse;
@@ -1528,15 +1479,15 @@ void MuxSession::dispatch_exec(
                 }
             });
     }
-    const std::shared_ptr<MuxOwnership> ownership = options_.ownership;
     const auto owning_broker = options_.broker_owner;
     const std::shared_ptr<ExecStartup> startup =
-        start_request
-            ? std::shared_ptr<ExecStartup>(new ExecStartup(options_.exec, ownership, owning_broker))
-            : std::shared_ptr<ExecStartup>();
+        start_request ? std::shared_ptr<ExecStartup>(
+                            new ExecStartup(options_.exec, owning_broker, options_.connection_lease)
+                        )
+                      : std::shared_ptr<ExecStartup>();
     if (startup)
         streams_[stream_id].startup = startup;
-    ExecCallback done = [weak, loop, stream_id, response_kind, startup, ownership, owning_broker](
+    ExecCallback done = [weak, loop, stream_id, response_kind, startup](
                             const ExecRpcOutcome& outcome
                         ) {
         ExecRpcOutcome held = outcome;
@@ -1602,10 +1553,16 @@ void MuxSession::dispatch_exec(
 
     if (start_request) {
         streams_[stream_id].interest =
-            options_.exec->start_async(start, options_.broker_owner, done);
+            options_.exec
+                ->start_async(start, options_.broker_owner, done, options_.connection_lease);
     } else {
-        streams_[stream_id].interest =
-            options_.exec->write_async(write, options_.broker_owner, done, timeout_ms);
+        streams_[stream_id].interest = options_.exec->write_async(
+            write,
+            options_.broker_owner,
+            done,
+            timeout_ms,
+            options_.connection_lease
+        );
     }
 }
 
@@ -1710,10 +1667,21 @@ void MuxSession::dispatch_exec_control(
         });
     };
     if (releasing)
-        options_.exec
-            ->release_async(release.daemon_session_id, options_.broker_owner, release.mode, done);
+        options_.exec->release_async(
+            release.daemon_session_id,
+            options_.broker_owner,
+            release.mode,
+            done,
+            options_.connection_lease
+        );
     else
-        options_.exec->stop_async(stop.daemon_session_id, options_.broker_owner, stop.cause, done);
+        options_.exec->stop_async(
+            stop.daemon_session_id,
+            options_.broker_owner,
+            stop.cause,
+            done,
+            options_.connection_lease
+        );
 }
 
 void MuxSession::send_error(

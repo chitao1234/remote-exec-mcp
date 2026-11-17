@@ -22,6 +22,7 @@ struct ExecSession;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
 struct MuxBrokerOwner;
+struct MuxConnectionLease;
 using ExecOwner = std::shared_ptr<MuxBrokerOwner>;
 struct ExecControlWork;
 struct ExecStartWork;
@@ -66,20 +67,19 @@ public:
     ~ExecService();
 
     // Completion runs on the session loop.
-    void start_async(const remote_exec::wire::ExecStartRequest& request, const ExecCallback& done);
     std::shared_ptr<ExecRequestInterest> start_async(
         const remote_exec::wire::ExecStartRequest& request,
         const ExecOwner& owner,
-        const ExecCallback& done
+        const ExecCallback& done,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
     void evict_owner_async(const ExecOwner& owner, const std::function<void()>& done);
-    void set_retired_callback(const std::function<void(const std::string&)>& callback);
-    void set_owner_capacity(unsigned long limit);
     std::shared_ptr<ExecRequestInterest> write_async(
         const remote_exec::wire::ExecWriteRequest& request,
         const ExecOwner& owner,
         const ExecCallback& done,
-        unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS
+        unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
@@ -88,21 +88,34 @@ public:
         const std::string& id,
         const ExecOwner& owner,
         remote_exec::wire::ExecCloseCause cause,
-        const ExecCallback& done
+        const ExecCallback& done,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
     void release_async(
         const std::string& id,
         const ExecOwner& owner,
         const remote_exec::wire::ExecReleaseMode& mode,
-        const ExecCallback& done
+        const ExecCallback& done,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
-    bool adopt_session(const std::string& session_id, const ExecOwner& owner);
+    bool adopt_session(
+        const std::string& session_id,
+        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
+    );
 
     void cancel_all();
     bool supports_pty() const;
 
-    // Pushed-output access used by mux attach streams. Both are safe to call
-    // from a connection loop.
+    // A single registry lookup authorizes a source and returns its output.
+    // Creation responsibility remains with the Start guard until Takeover;
+    // access by its owner does not implicitly adopt it.
+    std::shared_ptr<ExecReplayLog> authorized_output(
+        const std::string& id,
+        const ExecOwner& owner,
+        remote_exec::wire::Error* error
+    ) const;
+    // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
 
     ExecService(const ExecService&) = delete;
@@ -125,6 +138,12 @@ private:
     void retire_session(const std::string& id);
     void finish_retirement(const std::shared_ptr<ExecSession>& session);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
+    std::shared_ptr<ExecSession> authorized_session(
+        const std::string& id,
+        const ExecOwner& owner,
+        remote_exec::wire::Error* error,
+        const std::shared_ptr<MuxConnectionLease>& lease = {}
+    ) const;
     std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
     void drain_session(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
@@ -154,7 +173,6 @@ private:
     std::map<std::string, std::shared_ptr<ExecSession>> sessions_;
     std::vector<std::shared_ptr<ExecStartWork>> starts_;
     unsigned long owner_capacity_;
-    std::function<void(const std::string&)> retired_callback_;
     std::vector<std::pair<ExecOwner, std::function<void()>>> owner_evictions_;
 
     std::atomic<bool> cancelled_;

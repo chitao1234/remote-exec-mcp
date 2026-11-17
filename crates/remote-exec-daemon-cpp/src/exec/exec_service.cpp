@@ -60,6 +60,17 @@ ExecRpcOutcome catalog_error(const char* wire, const std::string& message) {
     return error_outcome(spec->kind, spec->wire, message, spec->retryable);
 }
 
+ExecRpcOutcome request_availability(
+    const ExecOwner& owner,
+    const std::shared_ptr<MuxConnectionLease>& lease
+) {
+    if (!owner || owner->expired.load())
+        return catalog_error("unavailable", "broker resource owner has expired");
+    if (lease && (!lease->valid.load() || lease->owner != owner))
+        return catalog_error("unavailable", "broker connection was replaced or disconnected");
+    return ExecRpcOutcome();
+}
+
 ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr error) {
     try {
         if (error) {
@@ -97,6 +108,7 @@ struct ExecControlWork {
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
     std::shared_ptr<ExecRequestInterest> interest;
+    std::shared_ptr<MuxConnectionLease> lease;
     std::size_t offset = 0U;
     Phase phase = Phase::Queued;
     EventLoop::TimerId timer = 0U;
@@ -104,6 +116,7 @@ struct ExecControlWork {
 struct ExecStartWork {
     remote_exec::wire::ExecStartRequest request;
     ExecOwner owner;
+    std::shared_ptr<MuxConnectionLease> lease;
     std::shared_ptr<ExecStartRequestSpec> prepared;
     ExecCallback done;
     std::shared_ptr<ExecRequestInterest> interest;
@@ -221,12 +234,6 @@ ExecService::~ExecService() {
 bool ExecService::supports_pty() const {
     return process_session_supports_pty();
 }
-void ExecService::set_owner_capacity(unsigned long limit) {
-    owner_capacity_ = limit;
-}
-void ExecService::set_retired_callback(const std::function<void(const std::string&)>& callback) {
-    retired_callback_ = callback;
-}
 std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
     BasicLockGuard lock(mutex_);
     const auto it = sessions_.find(id);
@@ -236,7 +243,49 @@ std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) c
     const auto session = find_session(id);
     return session ? session->output : std::shared_ptr<ExecReplayLog>();
 }
-bool ExecService::adopt_session(const std::string& id, const ExecOwner& owner) {
+std::shared_ptr<ExecSession> ExecService::authorized_session(
+    const std::string& id,
+    const ExecOwner& owner,
+    remote_exec::wire::Error* error,
+    const std::shared_ptr<MuxConnectionLease>& lease
+) const {
+    const auto available = request_availability(owner, lease);
+    if (available.has_error) {
+        *error = available.error;
+        return {};
+    }
+    const auto session = find_session(id);
+    if (!session) {
+        *error = catalog_error("unknown_session", "Unknown daemon session").error;
+        return {};
+    }
+    if (session->owner != owner) {
+        *error = catalog_error("unauthorized", "session belongs to another broker").error;
+        return {};
+    }
+    return session;
+}
+std::shared_ptr<ExecReplayLog> ExecService::authorized_output(
+    const std::string& id,
+    const ExecOwner& owner,
+    remote_exec::wire::Error* error
+) const {
+    const auto session = authorized_session(id, owner, error);
+    if (!session)
+        return {};
+    if (session->output->discarded()) {
+        *error = catalog_error("unknown_session", "Unknown daemon session").error;
+        return {};
+    }
+    return session->output;
+}
+bool ExecService::adopt_session(
+    const std::string& id,
+    const ExecOwner& owner,
+    const std::shared_ptr<MuxConnectionLease>& lease
+) {
+    if (request_availability(owner, lease).has_error)
+        return false;
     const auto session = find_session(id);
     if (!session)
         return false;
@@ -247,24 +296,25 @@ bool ExecService::adopt_session(const std::string& id, const ExecOwner& owner) {
     session->creation.reset();
     return true;
 }
-void ExecService::start_async(
-    const remote_exec::wire::ExecStartRequest& request,
-    const ExecCallback& done
-) {
-    start_async(request, ExecOwner(), done);
-}
 std::shared_ptr<ExecRequestInterest> ExecService::start_async(
     const remote_exec::wire::ExecStartRequest& request,
     const ExecOwner& owner,
-    const ExecCallback& done
+    const ExecCallback& done,
+    const std::shared_ptr<MuxConnectionLease>& lease
 ) {
     const auto work = std::make_shared<ExecStartWork>();
     work->request = request;
     work->owner = owner;
+    work->lease = lease;
     work->done = done;
     work->interest = std::make_shared<ExecRequestInterest>();
     work->interest->wake = [this]() { session_loop_->post([this]() { admit_starts(); }); };
     session_loop_->post([this, work]() {
+        const auto available = request_availability(work->owner, work->lease);
+        if (available.has_error) {
+            work->done(available);
+            return;
+        }
         if (!allow_exec_) {
             work->done(disabled_response());
             return;
@@ -285,10 +335,14 @@ void ExecService::admit_starts() {
             ++index;
             continue;
         }
-        if (cancelled_.load() || work->interest->cancelled.load()
-            || (work->owner && work->owner->expired.load())) {
+        const auto available = request_availability(work->owner, work->lease);
+        if (cancelled_.load() || work->interest->cancelled.load() || available.has_error) {
             starts_.erase(starts_.begin() + index);
-            work->done(catalog_error("request_timeout", "exec creation was cancelled"));
+            work->done(
+                available.has_error
+                    ? available
+                    : catalog_error("request_timeout", "exec creation was cancelled")
+            );
             continue;
         }
         if (!work->prepared) {
@@ -376,7 +430,7 @@ void ExecService::admit_starts() {
 }
 void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
     if (cancelled_.load() || work->interest->cancelled.load()
-        || (work->owner && work->owner->expired.load())) {
+        || request_availability(work->owner, work->lease).has_error) {
         work->running = false;
         admit_starts();
         return;
@@ -387,12 +441,18 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
         std::shared_ptr<ExecStartRequestSpec> prepared;
         ExecRpcOutcome error;
         try {
-            if (preparing)
-                prepared = std::make_shared<ExecStartRequestSpec>(
-                    prepare_exec_start_request(request_, work->request)
-                );
-            else
-                session = spawn_session(*work->prepared);
+            error = request_availability(work->owner, work->lease);
+            if (!error.has_error && (cancelled_.load() || work->interest->cancelled.load()))
+                error = catalog_error("request_timeout", "exec creation was cancelled");
+            // A queued pool job may outlive the connection which admitted it.
+            if (!error.has_error) {
+                if (preparing)
+                    prepared = std::make_shared<ExecStartRequestSpec>(
+                        prepare_exec_start_request(request_, work->request)
+                    );
+                else
+                    session = spawn_session(*work->prepared);
+            }
         } catch (...) {
             error = outcome_from_exception("exec/start", std::current_exception());
         }
@@ -419,8 +479,8 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                 }
                 start_exit_waiter(session);
                 attach_output(session);
-                if (cancelled_.load() || work->interest->cancelled.load()
-                    || (work->owner && work->owner->expired.load())) {
+                const auto available = request_availability(work->owner, work->lease);
+                if (cancelled_.load() || work->interest->cancelled.load() || available.has_error) {
                     stop_session(
                         session,
                         true,
@@ -428,7 +488,11 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                             ? remote_exec::wire::ExecCloseCause::OwnerExpired
                             : remote_exec::wire::ExecCloseCause::Cancelled
                     );
-                    work->done(catalog_error("request_timeout", "exec creation was cancelled"));
+                    work->done(
+                        available.has_error
+                            ? available
+                            : catalog_error("request_timeout", "exec creation was cancelled")
+                    );
                 } else
                     work->done(acknowledgement(session));
             }
@@ -467,7 +531,8 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
     const remote_exec::wire::ExecWriteRequest& request,
     const ExecOwner& owner,
     const ExecCallback& done,
-    unsigned long timeout_ms
+    unsigned long timeout_ms,
+    const std::shared_ptr<MuxConnectionLease>& lease
 ) {
     const auto interest = std::make_shared<ExecRequestInterest>();
     if (!request.chars.empty() || request.pty_size.has) {
@@ -479,14 +544,17 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
             });
         };
     }
-    session_loop_->post([this, request, owner, done, interest, timeout_ms]() {
-        const auto session = find_session(request.daemon_session_id);
+    session_loop_->post([this, request, owner, done, interest, timeout_ms, lease]() {
+        ExecRpcOutcome result;
+        const auto session =
+            authorized_session(request.daemon_session_id, owner, &result.error, lease);
         if (!session) {
-            done(catalog_error("unknown_session", "Unknown daemon session"));
+            result.has_error = true;
+            done(result);
             return;
         }
-        if (session->owner != owner || (owner && owner->expired.load())) {
-            done(catalog_error("unauthorized", "session belongs to another broker"));
+        if (interest->cancelled.load()) {
+            done(catalog_error("request_timeout", "exec control was cancelled"));
             return;
         }
         if (session->retirement) {
@@ -511,6 +579,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
         const auto work = std::make_shared<ExecControlWork>();
         work->done = done;
         work->interest = interest;
+        work->lease = lease;
         try {
             work->prepared =
                 std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(request));
@@ -554,13 +623,15 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
     if (session->controls.empty())
         return;
     const auto work = session->controls.front();
+    const auto available = request_availability(session->owner, work->lease);
     if (work->phase == ExecControlWork::Phase::Running
         || (work->phase == ExecControlWork::Phase::WaitingPool && !session->close)) {
-        if (work->interest->cancelled.load() && !session->close)
+        if ((work->interest->cancelled.load() || available.has_error) && !session->close)
             stop_session(session, false, remote_exec::wire::ExecCloseCause::Cancelled);
         return;
     }
-    if (work->interest->cancelled.load() || session->close || session->process_exit) {
+    if (work->interest->cancelled.load() || available.has_error || session->close
+        || session->process_exit) {
         const bool partial = work->phase != ExecControlWork::Phase::Queued;
         if (partial && !session->close) {
             session->close = std::make_shared<ExecCloseRequest>();
@@ -569,7 +640,9 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
         }
         finish_control(
             session,
-            catalog_error("stdin_write_timeout", "stdin control was cancelled or timed out")
+            available.has_error
+                ? available
+                : catalog_error("stdin_write_timeout", "stdin control was cancelled or timed out")
         );
         return;
     }
@@ -605,10 +678,14 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
         }
         work->phase = ExecControlWork::Phase::Running;
         const bool posted = pool_->post([this, session, work, spec]() {
-            ExecRpcOutcome result;
+            ExecRpcOutcome result = request_availability(session->owner, work->lease);
             try {
-                session->process->write_stdin(spec.chars);
-                result = acknowledgement(session);
+                if (!result.has_error && work->interest->cancelled.load())
+                    result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
+                if (!result.has_error) {
+                    session->process->write_stdin(spec.chars);
+                    result = acknowledgement(session);
+                }
             } catch (...) {
                 result = outcome_from_exception("exec/write", std::current_exception());
             }
@@ -938,16 +1015,15 @@ void ExecService::stop_async(
     const std::string& id,
     const ExecOwner& owner,
     remote_exec::wire::ExecCloseCause cause,
-    const ExecCallback& done
+    const ExecCallback& done,
+    const std::shared_ptr<MuxConnectionLease>& lease
 ) {
-    session_loop_->post([this, id, owner, cause, done]() {
-        const auto session = find_session(id);
+    session_loop_->post([this, id, owner, cause, done, lease]() {
+        ExecRpcOutcome result;
+        const auto session = authorized_session(id, owner, &result.error, lease);
         if (!session) {
-            done(catalog_error("unknown_session", "Unknown daemon session"));
-            return;
-        }
-        if (session->owner != owner) {
-            done(catalog_error("unauthorized", "session belongs to another broker"));
+            result.has_error = true;
+            done(result);
             return;
         }
         stop_session(session, false, cause);
@@ -958,17 +1034,20 @@ void ExecService::release_async(
     const std::string& id,
     const ExecOwner& owner,
     const remote_exec::wire::ExecReleaseMode& mode,
-    const ExecCallback& done
+    const ExecCallback& done,
+    const std::shared_ptr<MuxConnectionLease>& lease
 ) {
-    session_loop_->post([this, id, owner, mode, done]() {
-        const auto session = find_session(id);
+    session_loop_->post([this, id, owner, mode, done, lease]() {
+        ExecRpcOutcome result;
+        const auto session = authorized_session(id, owner, &result.error, lease);
         // This is the actual source registry, within this verified daemon instance.
         if (!session) {
-            done(ExecRpcOutcome());
-            return;
-        }
-        if (session->owner != owner) {
-            done(catalog_error("unauthorized", "session belongs to another broker"));
+            if (result.error.code == "unknown_session")
+                done(ExecRpcOutcome());
+            else {
+                result.has_error = true;
+                done(result);
+            }
             return;
         }
         if (const auto final_offset = mode.as_committed()) {
@@ -1034,8 +1113,6 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
                 BasicLockGuard lock(mutex_);
                 sessions_.erase(session->id);
             }
-            if (retired_callback_)
-                retired_callback_(session->id);
             const auto callbacks = work->done;
             work->done.clear();
             for (const auto& done : callbacks)

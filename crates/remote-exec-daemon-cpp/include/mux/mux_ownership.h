@@ -39,17 +39,6 @@ public:
         std::uint64_t max_transcript_bytes_per_broker
     );
 
-    bool record_session(
-        const std::shared_ptr<MuxBrokerOwner>& owner,
-        const std::string& daemon_session_id
-    );
-    void release_session(const std::string& daemon_session_id);
-    bool session_registered(const std::string& daemon_session_id);
-    bool check_session(
-        const std::shared_ptr<MuxBrokerOwner>& owner,
-        const std::string& daemon_session_id
-    );
-
     bool reserve_forward(const std::string& broker_id, std::string* error);
     void release_forward(const std::string& broker_id);
 
@@ -102,7 +91,6 @@ private:
     mutable BasicMutex mutex_;
     unsigned long max_forward_streams_per_broker_;
     std::uint64_t max_transcript_bytes_per_broker_;
-    std::map<std::string, std::shared_ptr<MuxBrokerOwner>> session_owners_;
     struct TranscriptOwner {
         std::string principal;
         std::string token;

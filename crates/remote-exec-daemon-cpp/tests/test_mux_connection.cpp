@@ -2559,15 +2559,90 @@ void test_exec_rpc_over_mux() {
         std::string error;
         TEST_ASSERT(remote_exec::wire::decode(Json::parse(bytes_string(body)), &response, &error));
         TEST_ASSERT(exec.find_output(response.daemon_session_id));
+        if (cut == 0U) {
+            // Another stream may reach the owner before Start's Takeover.
+            // Access is authorized by the actual source, without adopting it.
+            remote_exec::wire::ExecWriteRequest touch;
+            touch.daemon_session_id = response.daemon_session_id;
+            TEST_ASSERT(
+                exec_control(client, client_fd, MessageKind::ExecWriteRequest, touch)
+                    .daemon_session_id
+                == response.daemon_session_id
+            );
+            std::uint32_t resumed = 0U;
+            TEST_ASSERT(client.open_stream(&resumed));
+            remote_exec::wire::ExecResume resume;
+            resume.daemon_session_id = response.daemon_session_id;
+            send_json(
+                client,
+                client_fd,
+                resumed,
+                MessageKind::ExecOpen,
+                remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+            );
+            TEST_ASSERT(read_one(client, client_fd, resumed, &kind, &body));
+            TEST_ASSERT(kind == MessageKind::ExecOpened);
+            // Resetting the original Start still owns abandonment, even with
+            // a valid Resume attachment and prior activity on another stream.
+            TEST_ASSERT(client.reset_stream(starting));
+            pump(client, client_fd);
+            Event reset;
+            TEST_ASSERT(
+                wait_event(client, client_fd, EventType::StreamReset, resumed, 3000U, &reset)
+            );
+        }
         if (cut != 0U)
             TEST_ASSERT(client.write_stream(starting, accept_frame.data(), cut));
-        TEST_ASSERT(client.reset_stream(starting));
+        if (cut != 0U)
+            TEST_ASSERT(client.reset_stream(starting));
         pump(client, client_fd);
         native_ping(client, client_fd, static_cast<std::uint32_t>(100U + cut));
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (exec.find_output(response.daemon_session_id) && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
         TEST_ASSERT(!exec.find_output(response.daemon_session_id));
+    }
+    {
+        // Explicit abandonment on another stream must complete even while the
+        // original Start remains open, waiting for its first Takeover.
+        std::uint32_t starting = 0U;
+        TEST_ASSERT(client.open_stream(&starting));
+        send_json(
+            client,
+            client_fd,
+            starting,
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
+        );
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::ExecOpened);
+        remote_exec::wire::ExecControlResponse response;
+        std::string error;
+        TEST_ASSERT(remote_exec::wire::decode(Json::parse(bytes_string(body)), &response, &error));
+        const auto output = exec.find_output(response.daemon_session_id);
+        TEST_ASSERT(output);
+        remote_exec::wire::ExecRelease release;
+        release.daemon_session_id = response.daemon_session_id;
+        release.mode = remote_exec::wire::ExecReleaseMode::abandon(
+            remote_exec::wire::ExecCloseCause::Abandoned
+        );
+        std::uint32_t releasing = 0U;
+        TEST_ASSERT(client.open_stream(&releasing));
+        send_json(
+            client,
+            client_fd,
+            releasing,
+            MessageKind::ExecRelease,
+            remote_exec::wire::encode(release).dump()
+        );
+        TEST_ASSERT(read_one(client, client_fd, releasing, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::ExecReleased);
+        TEST_ASSERT(output->discarded() && !exec.find_output(response.daemon_session_id));
+        send_json(client, client_fd, starting, MessageKind::ExecTakeover, "{}");
+        Event reset;
+        TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, starting, 3000U, &reset));
     }
     // A fast process can exit before the broker accepts its session. The
     // original creation deadline still retires it if the first ACK never arrives.
@@ -3598,15 +3673,7 @@ int run_mux_client(
 static void test_ownership_quotas() {
     MuxOwnership ownership(1UL, 8U);
     std::string error;
-    const auto owner_a = std::make_shared<MuxBrokerOwner>("broker-a");
     const auto owner_b = std::make_shared<MuxBrokerOwner>("broker-b");
-    TEST_ASSERT(ownership.record_session(owner_a, "daemon-1"));
-    TEST_ASSERT(ownership.check_session(owner_a, "daemon-1"));
-    TEST_ASSERT(!ownership.check_session(owner_b, "daemon-1"));
-    ownership.release_session("daemon-1");
-    TEST_ASSERT(!ownership.session_registered("daemon-1"));
-    owner_a->expired.store(true);
-    TEST_ASSERT(!ownership.record_session(owner_a, "late"));
 
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
     TEST_ASSERT(!ownership.reserve_forward("broker-a", &error));
@@ -4086,10 +4153,154 @@ void test_exec_global_cap_reports_daemon_details() {
         TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         return future.get();
     };
+    const auto control_result = [](const std::function<void(const ExecCallback&)>& submit) {
+        const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
+        auto future = promise->get_future();
+        submit([promise](const ExecRpcOutcome& result) { promise->set_value(result); });
+        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        return future.get();
+    };
+    {
+        const auto lease = std::make_shared<MuxConnectionLease>(75U, owner_a);
+        const auto provisional = control_result([&](const ExecCallback& done) {
+            remote_exec::wire::ExecStartRequest request;
+            request.cmd = "sleep 30";
+            exec.start_async(request, owner_a, done, lease);
+        });
+        TEST_ASSERT(!provisional.has_error);
+        remote_exec::wire::Error error;
+        const auto output =
+            exec.authorized_output(provisional.response.daemon_session_id, owner_a, &error);
+        TEST_ASSERT(output);
+        TEST_ASSERT(!touch(provisional.response.daemon_session_id, owner_a).has_error);
+        lease->valid.store(false);
+        TEST_ASSERT(!exec.adopt_session(provisional.response.daemon_session_id, owner_a, lease));
+        const auto abandoned = std::make_shared<std::promise<void>>();
+        auto finished = abandoned->get_future();
+        exec.abandon_async(provisional.response.daemon_session_id, [abandoned]() {
+            abandoned->set_value();
+        });
+        TEST_ASSERT(finished.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            output->discarded() && !exec.find_output(provisional.response.daemon_session_id)
+        );
+    }
+    {
+        PoolGate blocked(pool, 1U);
+        const auto lease = std::make_shared<MuxConnectionLease>(76U, owner_a);
+        const auto reply = std::make_shared<std::promise<ExecRpcOutcome>>();
+        auto outcome = reply->get_future();
+        remote_exec::wire::ExecStartRequest request;
+        request.cmd = "touch replaced-pool-job-started";
+        exec.start_async(
+            request,
+            owner_a,
+            [reply](const ExecRpcOutcome& result) { reply->set_value(result); },
+            lease
+        );
+        on_loop(loop, [&]() { lease->valid.store(false); });
+        blocked.release();
+        TEST_ASSERT(outcome.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto result = outcome.get();
+        TEST_ASSERT(result.has_error && result.error.code == "unavailable");
+        TEST_ASSERT(!test_fs::exists(root / "replaced-pool-job-started"));
+    }
     const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
+    remote_exec::wire::Error auth_error;
+    TEST_ASSERT(exec.authorized_output(first.response.daemon_session_id, owner_a, &auth_error));
+    TEST_ASSERT(!exec.authorized_output(first.response.daemon_session_id, owner_b, &auth_error));
+    TEST_ASSERT(auth_error.code == "unauthorized");
+    const auto other_generation = std::make_shared<MuxBrokerOwner>(owner_a->principal);
+    TEST_ASSERT(
+        !exec.authorized_output(first.response.daemon_session_id, other_generation, &auth_error)
+    );
+    TEST_ASSERT(auth_error.code == "unauthorized");
+    const auto wrong_generation_touch = touch(first.response.daemon_session_id, other_generation);
+    TEST_ASSERT(
+        wrong_generation_touch.has_error && wrong_generation_touch.error.code == "unauthorized"
+    );
+    TEST_ASSERT(!exec.authorized_output("missing", owner_a, &auth_error));
+    TEST_ASSERT(auth_error.code == "unknown_session");
     const auto unauthorized_touch = touch(first.response.daemon_session_id, owner_b);
     TEST_ASSERT(unauthorized_touch.has_error && unauthorized_touch.error.code == "unauthorized");
+    const auto unauthorized_stop = control_result([&](const ExecCallback& done) {
+        exec.stop_async(
+            first.response.daemon_session_id,
+            owner_b,
+            remote_exec::wire::ExecCloseCause::Cancelled,
+            done
+        );
+    });
+    TEST_ASSERT(unauthorized_stop.has_error && unauthorized_stop.error.code == "unauthorized");
+    const auto unauthorized_release = control_result([&](const ExecCallback& done) {
+        exec.release_async(
+            first.response.daemon_session_id,
+            owner_b,
+            remote_exec::wire::ExecReleaseMode::abandon(
+                remote_exec::wire::ExecCloseCause::Abandoned
+            ),
+            done
+        );
+    });
+    TEST_ASSERT(
+        unauthorized_release.has_error && unauthorized_release.error.code == "unauthorized"
+    );
+    {
+        // Each operation is admitted on the connection loop but has not run on
+        // the source loop when replacement invalidates the captured lease.
+        const auto lease = std::make_shared<MuxConnectionLease>(77U, owner_a);
+        std::vector<std::shared_ptr<std::promise<ExecRpcOutcome>>> replies;
+        std::vector<std::future<ExecRpcOutcome>> outcomes;
+        for (unsigned i = 0U; i < 4U; ++i) {
+            replies.push_back(std::make_shared<std::promise<ExecRpcOutcome>>());
+            outcomes.push_back(replies.back()->get_future());
+        }
+        on_loop(loop, [&]() {
+            remote_exec::wire::ExecStartRequest request;
+            request.cmd = "touch replaced-lease-started";
+            exec.start_async(
+                request,
+                owner_a,
+                [replies](const ExecRpcOutcome& result) { replies[0]->set_value(result); },
+                lease
+            );
+            remote_exec::wire::ExecWriteRequest write;
+            write.daemon_session_id = first.response.daemon_session_id;
+            exec.write_async(
+                write,
+                owner_a,
+                [replies](const ExecRpcOutcome& result) { replies[1]->set_value(result); },
+                DEFAULT_REQUEST_TIMEOUT_MS,
+                lease
+            );
+            exec.stop_async(
+                first.response.daemon_session_id,
+                owner_a,
+                remote_exec::wire::ExecCloseCause::Cancelled,
+                [replies](const ExecRpcOutcome& result) { replies[2]->set_value(result); },
+                lease
+            );
+            exec.release_async(
+                first.response.daemon_session_id,
+                owner_a,
+                remote_exec::wire::ExecReleaseMode::abandon(
+                    remote_exec::wire::ExecCloseCause::Abandoned
+                ),
+                [replies](const ExecRpcOutcome& result) { replies[3]->set_value(result); },
+                lease
+            );
+            lease->valid.store(false);
+        });
+        for (auto& outcome : outcomes) {
+            TEST_ASSERT(outcome.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            const auto result = outcome.get();
+            TEST_ASSERT(result.has_error && result.error.code == "unavailable");
+        }
+        TEST_ASSERT(!test_fs::exists(root / "replaced-lease-started"));
+        TEST_ASSERT(!exec.find_output(first.response.daemon_session_id)->terminal());
+        TEST_ASSERT(!touch(first.response.daemon_session_id, owner_a).has_error);
+    }
     const auto other = start("sleep 30", owner_b);
     TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
     TEST_ASSERT(other.error.details.value("limit", std::string()) == "daemon");
@@ -4147,7 +4358,32 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto old_owner = owner_b;
     old_owner->expired.store(true);
     const auto expired_touch = touch(tty.response.daemon_session_id, old_owner);
-    TEST_ASSERT(expired_touch.has_error && expired_touch.error.code == "unauthorized");
+    TEST_ASSERT(expired_touch.has_error && expired_touch.error.code == "unavailable");
+    TEST_ASSERT(!exec.authorized_output(tty.response.daemon_session_id, old_owner, &auth_error));
+    TEST_ASSERT(auth_error.code == "unavailable");
+    const auto expired_stop = control_result([&](const ExecCallback& done) {
+        exec.stop_async(
+            tty.response.daemon_session_id,
+            old_owner,
+            remote_exec::wire::ExecCloseCause::Cancelled,
+            done
+        );
+    });
+    TEST_ASSERT(expired_stop.has_error && expired_stop.error.code == "unavailable");
+    const auto expired_release = control_result([&](const ExecCallback& done) {
+        exec.release_async(
+            tty.response.daemon_session_id,
+            old_owner,
+            remote_exec::wire::ExecReleaseMode::abandon(
+                remote_exec::wire::ExecCloseCause::Abandoned
+            ),
+            done
+        );
+    });
+    TEST_ASSERT(expired_release.has_error && expired_release.error.code == "unavailable");
+    const auto fresh_epoch = std::make_shared<MuxBrokerOwner>(old_owner->principal);
+    const auto old_source_touch = touch(tty.response.daemon_session_id, fresh_epoch);
+    TEST_ASSERT(old_source_touch.has_error && old_source_touch.error.code == "unauthorized");
     const auto ttl_done = std::make_shared<std::promise<void>>();
     auto ttl_ready = ttl_done->get_future();
     exec.evict_owner_async(old_owner, [ttl_done]() { ttl_done->set_value(); });
@@ -4157,7 +4393,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto cleanup_source = start("true", new_owner);
     TEST_ASSERT(!cleanup_source.has_error);
     const auto replaced_touch = touch(cleanup_source.response.daemon_session_id, old_owner);
-    TEST_ASSERT(replaced_touch.has_error && replaced_touch.error.code == "unauthorized");
+    TEST_ASSERT(replaced_touch.has_error && replaced_touch.error.code == "unavailable");
     const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
     const auto cleanup_deadline = platform::monotonic_ms() + 3000U;
     while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
@@ -4169,11 +4405,13 @@ void test_exec_global_cap_reports_daemon_details() {
     test_fs::write_file_bytes(replay_path / "exit.json" / "blocker", "keep");
     const auto retirement = std::make_shared<std::promise<bool>>();
     auto retirement_ready = retirement->get_future();
+    const auto cleanup_lease = std::make_shared<MuxConnectionLease>(78U, new_owner);
     exec.release_async(
         cleanup_source.response.daemon_session_id,
         new_owner,
         remote_exec::wire::ExecReleaseMode::committed(cleanup_replay->terminal()->final_offset),
-        [retirement](const ExecRpcOutcome& result) { retirement->set_value(!result.has_error); }
+        [retirement](const ExecRpcOutcome& result) { retirement->set_value(!result.has_error); },
+        cleanup_lease
     );
     const auto attempt_deadline = platform::monotonic_ms() + 3000U;
     while (test_fs::exists(replay_path / "output.log")
@@ -4184,6 +4422,9 @@ void test_exec_global_cap_reports_daemon_details() {
         retirement_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
     );
     TEST_ASSERT(exec.find_output(cleanup_source.response.daemon_session_id));
+    // Release has been accepted: replacing the caller's connection cannot
+    // revoke cleanup or publish success before actual deletion completes.
+    cleanup_lease->valid.store(false);
     const auto retiring_touch = touch(cleanup_source.response.daemon_session_id, new_owner);
     TEST_ASSERT(retiring_touch.has_error && retiring_touch.error.code == "unknown_session");
     const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
@@ -4194,6 +4435,17 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(retirement_ready.get());
     TEST_ASSERT(!test_fs::exists(replay_path));
     TEST_ASSERT(!exec.find_output(cleanup_source.response.daemon_session_id));
+    const auto missing_release = control_result([&](const ExecCallback& done) {
+        exec.release_async(
+            cleanup_source.response.daemon_session_id,
+            new_owner,
+            remote_exec::wire::ExecReleaseMode::abandon(
+                remote_exec::wire::ExecCloseCause::Abandoned
+            ),
+            done
+        );
+    });
+    TEST_ASSERT(!missing_release.has_error);
     TEST_ASSERT(!start("true", unrelated_owner).has_error);
 
     loop.post([&loop, &exec]() {

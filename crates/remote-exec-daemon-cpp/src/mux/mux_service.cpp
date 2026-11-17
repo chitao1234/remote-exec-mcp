@@ -52,12 +52,6 @@ MuxService::MuxService(
     session_options_.exec = exec;
     session_options_.transcript_store = transcript_store;
     session_options_.pool = pool;
-    if (exec_) {
-        const auto ownership = ownership_;
-        exec_->set_retired_callback([ownership](const std::string& id) {
-            ownership->release_session(id);
-        });
-    }
 }
 
 MuxService::~MuxService() {
