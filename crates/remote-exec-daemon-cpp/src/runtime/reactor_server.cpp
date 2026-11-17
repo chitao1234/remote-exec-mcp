@@ -919,7 +919,7 @@ void ReactorServer::accept_ready() {
                 stream = make_socket_stream(UniqueSocket(accepted));
             }
         } catch (const std::exception& ex) {
-            close_socket(accepted);
+            // The factory owns accepted through UniqueSocket, including failure.
             log_message(
                 LOG_WARN,
                 "server",

@@ -46,6 +46,7 @@
 #include "test_commands.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
+#include "test_tls_peer_policy.h"
 #include "tls/tls_connection_transport.h"
 #include "transfer/transfer_stream.h"
 
@@ -4322,6 +4323,7 @@ int main(int argc, char** argv) {
         );
         return 2;
     }
+    run_tls_peer_policy_tests();
     test_ownership_quotas();
     test_forward_registry_sweep_expiry();
     test_forward_role_retirement_across_loops();

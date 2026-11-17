@@ -126,7 +126,9 @@ PLATFORM_SRCS = $(SOURCE_PREFIX)src/platform/platform.cpp
 
 TLS_SRCS = \
 	$(SOURCE_PREFIX)src/tls/openssl_compat.cpp \
-	$(SOURCE_PREFIX)src/tls/tls_connection_transport.cpp
+	$(SOURCE_PREFIX)src/tls/tls_connection_transport.cpp \
+	$(SOURCE_PREFIX)src/tls/tls_peer_policy.cpp \
+	$(SOURCE_PREFIX)src/tls/tls_openssl.cpp
 
 ROUTE_SRCS = \
 	$(SOURCE_PREFIX)src/rpc/exec_request_utils.cpp \
