@@ -402,19 +402,7 @@ impl TranscriptStore {
             archive.publish(&entry);
             through_offset = entry.total_bytes;
         }
-        use std::sync::atomic::Ordering::Relaxed;
-        let now = now_ms();
-        let due = self.next_maintenance_ms.load(Relaxed);
-        if self.retained.load(Relaxed) > self.config.total_bytes
-            || self.count.load(Relaxed) > self.config.max_entries
-            || (now >= due
-                && self
-                    .next_maintenance_ms
-                    .compare_exchange(due, now.saturating_add(1000), Relaxed, Relaxed)
-                    .is_ok())
-        {
-            rotations.extend(self.maintain().await?);
-        }
+        rotations.extend(self.maintain_if_due().await?);
         Ok(TranscriptAppendResult {
             through_offset,
             rotations,
@@ -673,6 +661,25 @@ impl TranscriptStore {
             }
         }
         Ok(entry.earliest_offset)
+    }
+
+    /// Share the opportunistic scan cadence with periodic callers. Quota
+    /// pressure bypasses the delay; idle history does not need per-append scans.
+    pub async fn maintain_if_due(&self) -> std::io::Result<Vec<TranscriptRotation>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = now_ms();
+        let due = self.next_maintenance_ms.load(Relaxed);
+        if self.retained.load(Relaxed) > self.config.total_bytes
+            || self.count.load(Relaxed) > self.config.max_entries
+            || (now >= due
+                && self
+                    .next_maintenance_ms
+                    .compare_exchange(due, now.saturating_add(1000), Relaxed, Relaxed)
+                    .is_ok())
+        {
+            return self.maintain().await;
+        }
+        Ok(Vec::new())
     }
 
     /// Opportunistic/periodic history maintenance. The caller owns applying
@@ -1227,6 +1234,31 @@ mod tests {
             "the actual deferred write failure must remain observable"
         );
         opened
+    }
+
+    #[tokio::test]
+    async fn quota_maintenance_bypasses_the_shared_scan_deadline() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.max_entries = 1;
+        limits.total_bytes = limits.per_session_bytes;
+        let store = TranscriptStore::open(limits).await.unwrap();
+        let old = store.open_session("old").await.unwrap();
+        store.append("old", 0, b"old").await.unwrap();
+        store.seal("old", &completed_seal(3)).await.unwrap();
+        store.next_maintenance_ms.store(u64::MAX, Relaxed);
+        assert!(store.maintain_if_due().await.unwrap().is_empty());
+        assert!(old.path.exists());
+        store.open_session("active").await.unwrap();
+        let rotations = store.maintain_if_due().await.unwrap();
+        assert!(
+            rotations
+                .iter()
+                .any(|rotation| rotation.session_id == "old" && rotation.removed)
+        );
+        assert!(!old.path.exists());
+        assert!(store.offsets("active").await.is_ok());
     }
 
     #[tokio::test]

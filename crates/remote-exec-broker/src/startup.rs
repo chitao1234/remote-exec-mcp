@@ -312,14 +312,21 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
         .connection_rotate_after
         .map(|age| age.min(Duration::from_secs(1)))
         .unwrap_or(Duration::from_secs(1));
-    let mut timer = tokio::time::interval(period.max(Duration::from_millis(1)));
+    let mut rotation_timer = tokio::time::interval(period.max(Duration::from_millis(1)));
+    rotation_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // History TTL is coarse; append already handles quota pressure immediately.
+    // A short connection-rotation setting must not turn this into a hot scan.
+    let mut history_timer = tokio::time::interval(Duration::from_secs(15));
+    history_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = timer.tick() => {
+            _ = rotation_timer.tick(), if state.connection_rotate_after.is_some() => {
                 state.rotate_connections_if_due().await;
+            },
+            _ = history_timer.tick(), if state.exec_transcripts.is_some() => {
                 if let Some(transcripts) = &state.exec_transcripts {
-                    if let Err(error) = transcripts.local_store().maintain().await {
+                    if let Err(error) = transcripts.local_store().maintain_if_due().await {
                         tracing::warn!(%error, "exec transcript history maintenance failed");
                     }
                 }
