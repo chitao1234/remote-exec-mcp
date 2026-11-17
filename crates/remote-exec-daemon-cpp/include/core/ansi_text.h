@@ -24,8 +24,4 @@ inline bool is_string_control(unsigned char byte) {
     return byte == 'P' || byte == 'X' || byte == '^' || byte == '_';
 }
 
-inline bool ends_string(unsigned char byte) {
-    return byte == '\\' || byte == 0x07U;
-}
-
 } // namespace ansi_text

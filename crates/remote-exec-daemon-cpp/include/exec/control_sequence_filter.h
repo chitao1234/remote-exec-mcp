@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "core/terminal_scanner.h"
+
 // Output of one terminal-filter pass. `response` contains terminal replies
 // such as device-status or cursor-position answers.
 struct ControlSequenceResult {
@@ -23,24 +25,12 @@ public:
     std::string drain_pending();
 
 private:
-    enum class State {
-        Ground,
-        Escape,
-        EscapeIntermediate,
-        Csi,
-        Osc,
-        OscEscape,
-        IgnoreString,
-    };
-
-    void process_byte(unsigned char byte);
     void flush_utf8();
     void emit_control(unsigned char byte);
     void dispatch_csi(char action);
     void pop_last_codepoint();
 
-    State state_;
-    std::string csi_buffer_;
+    TerminalScanner scanner_;
     std::string utf8_pending_;
     std::string output_;
     std::string response_;

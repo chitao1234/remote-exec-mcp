@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "core/ansi_text.h"
 #include "core/utf8_text.h"
 #include "platform/platform.h"
 
@@ -69,12 +68,12 @@ bool line_has_nonspace_char(const std::string& text) {
 } // namespace
 
 WinptyOutputFilter::WinptyOutputFilter()
-    : state_(State::Ground), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
+    : scanner_(), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
       debounce_ms_(0UL), max_hold_ms_(0UL), debounce_enabled_(false) {
 }
 
 WinptyOutputFilter::WinptyOutputFilter(unsigned long debounce_ms, unsigned long max_hold_ms)
-    : state_(State::Ground), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
+    : scanner_(), current_row_(0), current_col_(0), has_open_row_(false), open_row_(0U),
       debounce_ms_(debounce_ms), max_hold_ms_(max_hold_ms), debounce_enabled_(debounce_ms > 0UL) {
 }
 
@@ -88,7 +87,8 @@ std::string WinptyOutputFilter::filter_chunk_at(const std::string& chunk, std::u
 
     for (std::string::const_iterator it = chunk.begin(); it != chunk.end(); ++it) {
         const unsigned char byte = static_cast<unsigned char>(*it);
-        if (state_ == State::Ground && byte != 0x1BU && !ansi_text::is_c0_or_del(byte)) {
+        const TerminalScanner::Token token = scanner_.push(byte);
+        if (token == TerminalScanner::Token::Text) {
             utf8_pending.push_back(static_cast<char>(byte));
             const unsigned char first = static_cast<unsigned char>(utf8_pending[0]);
             const bool complete = (first & 0x80U) == 0U
@@ -106,7 +106,10 @@ std::string WinptyOutputFilter::filter_chunk_at(const std::string& chunk, std::u
             emit_printable_codepoint(utf8_text::decode_codepoint(utf8_pending), utf8_pending);
             utf8_pending.clear();
         }
-        process_byte(byte);
+        if (token == TerminalScanner::Token::Control)
+            emit_control(byte);
+        else if (token == TerminalScanner::Token::Csi)
+            dispatch_csi(static_cast<char>(byte));
     }
 
     if (!utf8_pending.empty()) {
@@ -134,87 +137,11 @@ std::string WinptyOutputFilter::flush_due_at(std::uint64_t now_ms) {
 }
 
 std::string WinptyOutputFilter::drain_pending() {
-    state_ = State::Ground;
-    csi_buffer_.clear();
+    scanner_.reset();
     std::string output = debounce_enabled_ ? emit_all_pending_rows() : emit_touched_rows();
     has_open_row_ = false;
     open_row_text_.clear();
     return output;
-}
-
-void WinptyOutputFilter::process_byte(unsigned char byte) {
-    switch (state_) {
-    case State::Ground:
-        if (byte == 0x1BU) {
-            state_ = State::Escape;
-            return;
-        }
-        if (ansi_text::is_c0_or_del(byte)) {
-            emit_control(byte);
-        }
-        return;
-    case State::Escape:
-        if (byte == '[') {
-            state_ = State::Csi;
-            csi_buffer_.clear();
-            return;
-        }
-        if (byte == ']') {
-            state_ = State::OscString;
-            return;
-        }
-        if (ansi_text::is_string_control(byte)) {
-            state_ = State::IgnoreString;
-            return;
-        }
-        if (ansi_text::is_escape_intermediate(byte)) {
-            state_ = State::EscapeIntermediate;
-            return;
-        }
-        if (byte != 0x1BU) {
-            state_ = State::Ground;
-        }
-        return;
-    case State::EscapeIntermediate:
-        if (byte == 0x1BU) {
-            state_ = State::Escape;
-            return;
-        }
-        if (byte >= 0x30U && byte <= 0x7EU) {
-            state_ = State::Ground;
-        }
-        return;
-    case State::Csi:
-        if (byte == 0x1BU) {
-            state_ = State::Escape;
-            csi_buffer_.clear();
-            return;
-        }
-        if (ansi_text::is_csi_final(byte)) {
-            dispatch_csi(static_cast<char>(byte));
-            state_ = State::Ground;
-            csi_buffer_.clear();
-            return;
-        }
-        if (ansi_text::is_csi_parameter(byte)) {
-            csi_buffer_.push_back(static_cast<char>(byte));
-        }
-        return;
-    case State::OscString:
-        if (byte == 0x07U) {
-            state_ = State::Ground;
-            return;
-        }
-        if (byte == 0x1BU) {
-            state_ = State::IgnoreString;
-        }
-        return;
-    case State::IgnoreString:
-        if (ansi_text::ends_string(byte)) {
-            state_ = State::Ground;
-        }
-        return;
-    }
 }
 
 void WinptyOutputFilter::emit_control(unsigned char byte) {
@@ -311,7 +238,7 @@ void WinptyOutputFilter::write_cell_text(
 }
 
 void WinptyOutputFilter::dispatch_csi(char action) {
-    std::string params = csi_buffer_;
+    std::string params = scanner_.parameters();
     if (!params.empty() && params[0] == '?') {
         params.erase(0, 1);
     }

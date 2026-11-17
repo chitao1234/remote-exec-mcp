@@ -1,4 +1,5 @@
 #include "test_assert.h"
+#include "test_terminal_scanner.h"
 
 #include <stdexcept>
 #include <string>
@@ -528,9 +529,31 @@ void test_winpty_output_filter_erases_only_stored_cells() {
     TEST_ASSERT(filter_winpty_output_for_test(&filter, "\rreplacement") == "replacement");
 }
 
+void test_winpty_string_controls_at_every_split() {
+    const std::string input = "before\x1bPpayload\\hidden\x1b\\after\x1b]title\x07!\r\n";
+    for (std::size_t split = 0U; split <= input.size(); ++split) {
+        WinptyOutputFilter filter(100UL, 500UL);
+        TEST_ASSERT(filter.filter_chunk_at(input.substr(0U, split), 1000U).empty());
+        TEST_ASSERT(filter.filter_chunk_at(input.substr(split), 1000U).empty());
+        TEST_ASSERT(filter.drain_pending() == "beforeafter!\n");
+    }
+}
+
+void test_winpty_overlong_csi_does_not_move_cursor() {
+    WinptyOutputFilter filter(100UL, 500UL);
+    TEST_ASSERT(filter.filter_chunk_at("before\x1b[", 1000U).empty());
+    for (unsigned i = 0U; i < 1024U; ++i)
+        TEST_ASSERT(filter.filter_chunk_at(std::string(97U, '9'), 1000U).empty());
+    TEST_ASSERT(filter.filter_chunk_at("Gafter\r\n", 1000U).empty());
+    TEST_ASSERT(filter.drain_pending() == "beforeafter\n");
+}
+
 } // namespace
 
 int main() {
+    run_terminal_scanner_tests();
+    test_winpty_string_controls_at_every_split();
+    test_winpty_overlong_csi_does_not_move_cursor();
     test_wide_to_utf8();
     test_utf8_to_wide();
     test_invalid_utf8_to_wide();

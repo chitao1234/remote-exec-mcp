@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "core/terminal_scanner.h"
+
 // Screen-model output filter for the Windows winpty path. POSIX and other tty
 // sessions use ControlSequenceFilter in control_sequence_filter.h.
 class WinptyOutputFilter {
@@ -45,16 +47,6 @@ private:
         std::uint64_t last_changed_at_ms;
     };
 
-    enum class State {
-        Ground,
-        Escape,
-        EscapeIntermediate,
-        Csi,
-        OscString,
-        IgnoreString,
-    };
-
-    void process_byte(unsigned char byte);
     void emit_control(unsigned char byte);
     void emit_printable_codepoint(unsigned int codepoint, const std::string& utf8);
     void emit_explicit_space();
@@ -79,8 +71,7 @@ private:
     std::map<std::size_t, PendingRow> pending_rows_;
     std::set<std::size_t> closed_rows_;
 
-    State state_;
-    std::string csi_buffer_;
+    TerminalScanner scanner_;
     int current_row_;
     int current_col_;
     bool has_open_row_;

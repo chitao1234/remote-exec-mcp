@@ -1,4 +1,5 @@
 #include "test_assert.h"
+#include "test_terminal_scanner.h"
 
 #include <string>
 
@@ -57,9 +58,35 @@ void test_split_osc_sequence_is_stripped() {
     );
 }
 
+void test_string_controls_and_queries_at_every_split() {
+    const std::string input = "before\x1bPpayload\\hidden\x1b\\after\x1b]title\x07!\x1b[6n";
+    for (std::size_t split = 0U; split <= input.size(); ++split) {
+        ControlSequenceFilter filter;
+        const auto first = filter.filter_chunk(input.substr(0U, split));
+        const auto second = filter.filter_chunk(input.substr(split));
+        TEST_ASSERT(first.output + second.output == "beforeafter!");
+        TEST_ASSERT(first.response + second.response == "\x1b[1;1R");
+    }
+}
+
+void test_overlong_csi_is_discarded_before_query_dispatch() {
+    ControlSequenceFilter filter;
+    TEST_ASSERT(filter.filter_chunk("before\x1b[").output == "before");
+    for (unsigned i = 0U; i < 1024U; ++i) {
+        const auto result = filter.filter_chunk(std::string(97U, '0'));
+        TEST_ASSERT(result.output.empty() && result.response.empty());
+    }
+    const auto result = filter.filter_chunk("6nafter\x1b[5n");
+    TEST_ASSERT(result.output == "after");
+    TEST_ASSERT(result.response == "\x1b[0n");
+}
+
 } // namespace
 
 int main() {
+    run_terminal_scanner_tests();
+    test_string_controls_and_queries_at_every_split();
+    test_overlong_csi_is_discarded_before_query_dispatch();
     test_strips_sgr_and_osc_sequences();
     test_preserves_common_text_controls();
     test_backspace_removes_one_utf8_codepoint();
