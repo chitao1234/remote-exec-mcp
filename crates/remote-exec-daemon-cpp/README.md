@@ -58,8 +58,8 @@ Exec calls and stdin polls keep waiting within their remaining `yield_time_ms`
 budget when a process has exited but final output has not finished draining.
 They report completion once both process exit and output completion are observed.
 
-OpenSSL- or LibreSSL-backed builds and POSIX BoringSSL-backed builds support
-direct and reverse mutual TLS. An explicit plain transport is available for
+TLS builds support direct and reverse mutual TLS. The TLS backend is selected
+when compiling the daemon; see [TLS builds](#tls-builds) for the available families. An explicit plain transport is available for
 isolated networks; it carries yamux without additional authentication.
 
 ## Text encoding
@@ -284,7 +284,7 @@ bundle can be unpacked anywhere and launched by path from another working
 directory. POSIX bundles use `sh` for the `apply-patch-cli` test. The execution
 machine must match the built OS/architecture compatibility target and provide
 any dynamically linked libraries selected by custom compiler or TLS flags.
-The repository's prepared OpenSSL paths are static by default.
+The repository's prepared TLS dependencies are static by default.
 
 The existing `check-posix`, `check-windows-*`, and `check-msvc-*` targets remain
 the local build-and-test entry points and also validate the corresponding
@@ -300,9 +300,14 @@ source-tree development.
 - Windows XP and newer GNU/MSVC paths resolve `auto` to OpenSSL;
 - older Windows compatibility paths resolve `auto` to TLS off.
 
-Use `TLS=off` when an explicit plain transport is intentional. For OpenSSL-backed TLS builds
-without a system OpenSSL installation, prepare the matching dependency and pass
-its install directory:
+Use `TLS=off` when an explicit plain transport is intentional. Select a backend
+explicitly with `TLS=openssl`, `TLS=mbedtls`, or `TLS=polarssl`. `auto` retains
+the OpenSSL selection above; it does not fall back between backend families.
+All TLS backends require TLS 1.2 or newer and preserve the same certificate,
+identity, and exact leaf-pin configuration.
+
+For an OpenSSL build without a system installation, prepare the dependency and
+pass its install directory:
 
 ```sh
 make prepare-openssl
@@ -313,11 +318,81 @@ make all-windows-xp \
   OPENSSL_ROOT="$PWD/build/deps-mingw-xp/openssl-1.1.1w"
 ```
 
-Use an existing OpenSSL, LibreSSL, or BoringSSL installation instead with
-`OPENSSL_ROOT`, `OPENSSL_CPPFLAGS`, and `OPENSSL_LDLIBS`. The `TLS=openssl` value
-is retained as the compatibility-mode name for any supported library. TLS
-negotiates TLS 1.2 or newer.
-OpenSSL 1.0.x remains available when a legacy compatibility path requires it.
+Use an existing OpenSSL, LibreSSL, or BoringSSL installation with `OPENSSL_ROOT`,
+`OPENSSL_CPPFLAGS`, and `OPENSSL_LDLIBS`. `TLS=openssl` selects any of those
+supported API-compatible libraries. OpenSSL 1.0.x remains available for legacy
+compatibility paths.
+
+The additional selectors separate the modern and legacy Mbed TLS API families:
+
+| Selector | Header/API family | Pinned dependency preparation versions |
+| --- | --- | --- |
+| `mbedtls` | `mbedtls/`, version 2.28 or newer | 3.6.8 by default; 2.28.10 and 4.3.0 also have pinned archives |
+| `polarssl` | `polarssl/`, version 1.3.9 or newer in the 1.3 family | PolarSSL 1.3.9 by default; Mbed TLS 1.3.22 also has a pinned archive |
+
+The product rename in 1.3.10 did not change the legacy API family. Use
+`TLS=polarssl` for Mbed TLS 1.3.22 as well. These are source/API families;
+platform support also depends on how the native dependency was built. The
+new backend has been exercised locally with system Mbed TLS 2.28.8 on Linux.
+The pinned 2.28.10, 3.6.8, 4.3.0, and legacy 1.3 preparation paths require their
+own build and interoperability checks before deployment.
+
+```sh
+make prepare-mbedtls MBEDTLS_JOBS=4
+make TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-3.6.8"
+
+make prepare-mbedtls MBEDTLS_VERSION=2.28.10 MBEDTLS_JOBS=4
+make TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-2.28.10"
+
+make prepare-polarssl POLARSSL_JOBS=4
+make TLS=polarssl POLARSSL_ROOT="$PWD/build/deps/polarssl-1.3.9"
+```
+
+Use `MBEDTLS_ROOT`, `MBEDTLS_CPPFLAGS`, and `MBEDTLS_LDLIBS`, or the corresponding
+`POLARSSL_*` variables, for an existing dependency. The compile/link capability
+probe reports missing modules or libraries for an explicitly selected backend;
+it never executes a cross-compiled program. A custom library search layout or
+Windows entropy backend may need an explicit `*_LDLIBS`, including its system
+libraries. GNU and BSD object directories include the dependency root's final
+path component. Set `MBEDTLS_BUILD_TAG` or `POLARSSL_BUILD_TAG` to distinguish
+other custom configurations; use an explicit tag on NMAKE, whose default is
+`system`.
+
+The prepare targets require CMake and a C compiler. They verify pinned archive
+checksums and enable threading in the upstream default crypto configuration.
+For another version, supply its `*_SHA256` and `*_URL`. An existing `*_ARCHIVE`
+or `*_SOURCE_CACHE_DIR` supports offline preparation. Legacy 1.3 archives use
+the historical GPL distribution; dependency license files are retained under
+the installation's `share/licenses` directory. Use the complete official
+Mbed TLS 4 release bundle, which includes TF-PSA-Crypto and generated files;
+GitHub's automatically generated source snapshots are incomplete.
+
+GNU make also provides XP cross-preparation profiles for Mbed TLS 2.28 and the
+legacy 1.3 API, using alternate Windows threading and the native CryptoAPI
+entropy implementation:
+
+```sh
+make prepare-mbedtls-xp MBEDTLS_DEPS_DIR="$PWD/build/deps-mbedtls-xp"
+make all-windows-xp TLS=mbedtls \
+  MBEDTLS_ROOT="$PWD/build/deps-mbedtls-xp/mbedtls-2.28.10"
+
+make prepare-polarssl-xp POLARSSL_DEPS_DIR="$PWD/build/deps-polarssl-xp"
+make all-windows-xp TLS=polarssl \
+  POLARSSL_ROOT="$PWD/build/deps-polarssl-xp/polarssl-1.3.9"
+```
+
+A legacy Windows daemon build does not make a newer TLS dependency compatible
+with that OS. The XP preparation profile rejects newer API families whose
+native entropy implementation requires newer Windows APIs. These alternate
+Windows dependency profiles still need validation on the intended OS; do not
+infer NT 3.x or Windows 9x compatibility from a successful cross-build.
+
+GNU and BSD make accept the same explicit provider flags. NMAKE accepts the
+same selectors and roots with MSVC-built libraries, for example:
+
+```bat
+nmake /f NMakefile check-msvc-xp TLS=mbedtls MBEDTLS_ROOT=C:\deps\mbedtls-2.28.10 MBEDTLS_BUILD_TAG=mbedtls-2.28.10
+```
 
 ## Runtime notes
 

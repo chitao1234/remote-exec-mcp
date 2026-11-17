@@ -128,8 +128,8 @@ The architecture is intentionally split:
   image reads, streamed transfer, and sandbox checks.
 - `remote-exec-daemon-cpp`: C++11 daemon. It implements the broker-daemon
   yamux protocol and supports optional OpenSSL or LibreSSL mTLS, POSIX
-  BoringSSL mTLS, an explicit plain transport, and native POSIX and Windows
-  builds.
+  BoringSSL mTLS, mbedTLS and PolarSSL providers, an explicit plain transport,
+  and native POSIX and Windows builds.
 - `remote-exec-proto`: shared MCP tool schemas, broker-daemon RPC payloads,
   sandbox configuration types, and port-forward protocol types.
 - `remote-exec-admin`: operator CLI for certificate/bootstrap workflows.

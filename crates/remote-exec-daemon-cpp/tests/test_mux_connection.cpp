@@ -47,6 +47,8 @@
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
 #include "test_tls_peer_policy.h"
+#include "test_tls_shared_context.h"
+#include "tls/features.h"
 #include "tls/tls_connection_transport.h"
 #include "transfer/transfer_stream.h"
 
@@ -331,7 +333,7 @@ public:
     std::string original;
 };
 
-#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
 void test_tls_bidirectional_backpressure() {
     int sockets[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -4328,8 +4330,9 @@ int main(int argc, char** argv) {
     test_forward_registry_sweep_expiry();
     test_forward_role_retirement_across_loops();
 #ifndef _WIN32
-#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_bidirectional_backpressure();
+    test_tls_context_shared_across_connection_threads();
 #endif
     test_known_fatal_stops_business_dispatch_in_the_same_batch();
     test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued();

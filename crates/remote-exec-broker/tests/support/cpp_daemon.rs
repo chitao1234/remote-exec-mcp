@@ -787,6 +787,18 @@ pub struct CppReverseBrokerFixture {
 
 impl CppReverseBrokerFixture {
     pub async fn spawn() -> Option<Self> {
+        Self::spawn_with_transport(None).await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
+        Self::spawn_with_transport(Some((server_name, require_broker_id))).await
+    }
+
+    async fn spawn_with_transport(
+        #[cfg(feature = "broker-tls")] tls: Option<(&str, bool)>,
+        #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
+    ) -> Option<Self> {
         let daemon_binary = match cpp_daemon_binary() {
             Some(path) => path,
             None => {
@@ -808,17 +820,64 @@ impl CppReverseBrokerFixture {
         let daemon_config = tempdir.path().join("daemon-cpp.ini");
         let daemon_workdir = tempdir.path().join("daemon-workdir");
         std::fs::create_dir_all(&daemon_workdir).unwrap();
+        #[cfg(not(feature = "broker-tls"))]
+        let tls_settings: Option<(String, String, String, String)> = None;
+        #[cfg(feature = "broker-tls")]
+        let tls_settings = tls.map(|(server_name, require_broker_id)| {
+            let broker_id = "00000000-0000-4000-8000-0000000000a1";
+            let daemon_id = "00000000-0000-4000-8000-0000000000b2";
+            let certs = remote_exec_test_support::certs::write_test_certs_for_spec(
+                tempdir.path(),
+                &remote_exec_pki::DevInitSpec {
+                    broker_id: Some(broker_id.into()),
+                    ca_common_name: "reverse-tls-test-ca".into(),
+                    broker_common_name: server_name.into(),
+                    daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
+                        daemon_id: Some(daemon_id.into()),
+                        ..remote_exec_pki::DaemonCertSpec::localhost(CPP_TARGET)
+                    }],
+                },
+            );
+            let broker_identity = format!("broker_id = \"{broker_id}\"\n");
+            let target_identity = format!("expected_daemon_id = \"{daemon_id}\"\n");
+            let broker_transport = format!(
+                "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
+                super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
+                super::test_helpers::toml_string(&certs.client_key.display().to_string()),
+                super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
+            );
+            let daemon_transport = format!(
+                "daemon_id = {daemon_id}\nreverse_transport = tls\nreverse_tls_cert_pem = {}\nreverse_tls_key_pem = {}\nreverse_tls_ca_pem = {}\nreverse_tls_server_name = {server_name}\n{}",
+                cpp_config_path(&certs.daemon_cert),
+                cpp_config_path(&certs.daemon_key),
+                cpp_config_path(&certs.ca_cert),
+                if require_broker_id {
+                    format!("expected_broker_id = {broker_id}\n")
+                } else {
+                    String::new()
+                },
+            );
+            (broker_identity, target_identity, broker_transport, daemon_transport)
+        });
+        let (broker_identity, target_identity, broker_transport, daemon_transport) = tls_settings
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    String::new(),
+                    "transport = \"http\"\nallow_insecure_http = true\n".to_string(),
+                    "reverse_transport = http\nreverse_allow_insecure_http = true\n".to_string(),
+                )
+            });
         write_broker_config(
             &broker_config,
             format!(
-                r#"[targets.{CPP_TARGET}]
+                r#"{broker_identity}[targets.{CPP_TARGET}]
 base_url = "reverse://"
 expected_daemon_name = "{CPP_TARGET}"
-
+{target_identity}
 [reverse]
 listen = "{reverse_addr}"
-transport = "http"
-allow_insecure_http = true
+{broker_transport}
 "#
             ),
         )
@@ -827,7 +886,7 @@ allow_insecure_http = true
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
         let daemon_body = format!(
-            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\nreverse_transport = http\nreverse_allow_insecure_http = true\nreverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+            "target = {CPP_TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\n{daemon_transport}reverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),

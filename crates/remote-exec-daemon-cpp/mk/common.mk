@@ -14,8 +14,9 @@ force-build-version:
 
 TLS ?= auto
 include $(MAKEFILE_DIR)mk/openssl.mk
-ifeq ($(filter $(TLS),auto off openssl),)
-$(error unsupported TLS '$(TLS)'; use auto, off, or openssl)
+include $(MAKEFILE_DIR)mk/mbedtls.mk
+ifeq ($(filter $(TLS),auto off openssl mbedtls polarssl),)
+$(error unsupported TLS '$(TLS)'; use auto, off, openssl, mbedtls, or polarssl)
 endif
 # Legacy text encoding autodetection and conversion. When on, the daemon links
 # the vendored Mozilla charset detector and the generated WHATWG conversion
@@ -34,6 +35,20 @@ TEXT_ENCODING_BUILD_TAG := $(if $(filter on,$(TEXT_ENCODING_RESOLVED)),-textenc,
 OPENSSL_CANDIDATE_CPPFLAGS := $(if $(OPENSSL_ROOT),-I$(OPENSSL_ROOT)/include) $(OPENSSL_CPPFLAGS)
 OPENSSL_CANDIDATE_LDLIBS := $(if $(OPENSSL_LDLIBS),$(OPENSSL_LDLIBS),$(if $(OPENSSL_ROOT),-L$(OPENSSL_ROOT)/lib) -lssl -lcrypto)
 OPENSSL_BUILD_TAG ?= $(if $(OPENSSL_ROOT),$(notdir $(patsubst %/,%,$(OPENSSL_ROOT))),system)
+MBEDTLS_ROOT ?=
+MBEDTLS_CPPFLAGS ?=
+MBEDTLS_LDLIBS ?=
+MBEDTLS_CANDIDATE_CPPFLAGS := $(if $(MBEDTLS_ROOT),-I$(MBEDTLS_ROOT)/include) $(MBEDTLS_CPPFLAGS)
+MBEDTLS_CRYPTO_LDLIB := $(if $(wildcard $(MBEDTLS_ROOT)/lib/libtfpsacrypto.*),-ltfpsacrypto,-lmbedcrypto)
+MBEDTLS_CANDIDATE_LDLIBS := $(if $(MBEDTLS_LDLIBS),$(MBEDTLS_LDLIBS),$(if $(MBEDTLS_ROOT),-L$(MBEDTLS_ROOT)/lib) -lmbedtls -lmbedx509 $(MBEDTLS_CRYPTO_LDLIB))
+MBEDTLS_BUILD_TAG ?= $(if $(MBEDTLS_ROOT),$(notdir $(patsubst %/,%,$(MBEDTLS_ROOT))),system)
+POLARSSL_ROOT ?=
+POLARSSL_CPPFLAGS ?=
+POLARSSL_LDLIBS ?=
+POLARSSL_CANDIDATE_CPPFLAGS := $(if $(POLARSSL_ROOT),-I$(POLARSSL_ROOT)/include) $(POLARSSL_CPPFLAGS)
+POLARSSL_CRYPTO_LDLIB := $(if $(wildcard $(POLARSSL_ROOT)/lib/libpolarssl.*),-lpolarssl,$(if $(wildcard $(POLARSSL_ROOT)/lib/libmbedtls.*),-lmbedtls,-lpolarssl))
+POLARSSL_CANDIDATE_LDLIBS := $(if $(POLARSSL_LDLIBS),$(POLARSSL_LDLIBS),$(if $(POLARSSL_ROOT),-L$(POLARSSL_ROOT)/lib) $(POLARSSL_CRYPTO_LDLIB))
+POLARSSL_BUILD_TAG ?= $(if $(POLARSSL_ROOT),$(notdir $(patsubst %/,%,$(POLARSSL_ROOT))),system)
 DEBUG ?= 0
 ifeq ($(filter 1 yes true on,$(DEBUG)),)
 MODE_CXXFLAGS := -O2

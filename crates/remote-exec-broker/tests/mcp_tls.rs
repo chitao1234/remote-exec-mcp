@@ -8,6 +8,39 @@ use remote_exec_proto::public::ExecCommandInput;
 
 #[cfg(all(feature = "broker-tls", not(windows)))]
 #[tokio::test]
+async fn cpp_reverse_mtls_uses_production_keys_names_and_optional_broker_identity() {
+    use std::sync::atomic::Ordering;
+    for (server_name, require_broker_id) in [("localhost", true), ("127.0.0.1", false)] {
+        let Some(fixture) =
+            support::cpp_daemon::CppReverseBrokerFixture::spawn_tls(server_name, require_broker_id)
+                .await
+        else {
+            return;
+        };
+        let result = fixture
+            .client
+            .call_tool(
+                "exec_command",
+                &serde_json::json!({
+                    "target": support::cpp_daemon::CPP_TARGET,
+                    "cmd": "echo reverse-mtls-ok",
+                    "login": false,
+                    "yield_time_ms": 1000,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.text_output);
+        assert!(result.text_output.contains("reverse-mtls-ok"));
+        assert!(
+            fixture.rejecting_peer.attempts.load(Ordering::SeqCst) > 0,
+            "TLS failure on the first address must recover on the next candidate"
+        );
+    }
+}
+
+#[cfg(all(feature = "broker-tls", not(windows)))]
+#[tokio::test]
 async fn rustls_broker_executes_command_through_cpp_openssl_tls_daemon() {
     let Some(fixture) = support::cpp_daemon::CppDaemonBrokerFixture::spawn_tls().await else {
         return;

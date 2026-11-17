@@ -1,0 +1,133 @@
+#pragma once
+
+#include "tls/features.h"
+
+#if defined(REMOTE_EXEC_CPP_HAS_TLS) && !defined(_WIN32)
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sys/socket.h>
+
+#include "platform/platform.h"
+#include "platform/socket.h"
+#include "test_assert.h"
+#include "tls/tls_connection_transport.h"
+
+namespace tls_shared_test {
+
+inline DaemonConfig configuration() {
+    DaemonConfig config;
+    config.tls_cert_pem = "tests/fixtures/tls/server.pem";
+    config.tls_key_pem = "tests/fixtures/tls/server.key";
+    config.tls_ca_pem = "tests/fixtures/tls/ca.pem";
+    config.reverse_tls_cert_pem = "tests/fixtures/tls/client.pem";
+    config.reverse_tls_key_pem = "tests/fixtures/tls/client.key";
+    config.reverse_tls_ca_pem = "tests/fixtures/tls/ca.pem";
+    return config;
+}
+
+inline bool exchange(const std::shared_ptr<Stream>& stream, char sent, char expected) {
+    const std::string payload(32U * 1024U, sent);
+    std::size_t written = 0U;
+    std::size_t received = 0U;
+    std::size_t attempt = 4096U;
+    const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
+    char buffer[4096];
+    while ((written < payload.size() || received < payload.size())
+           && platform::monotonic_ms() < deadline) {
+        if (written < payload.size() && stream->write_events()) {
+            const WriteResult result = stream->write(payload.data() + written, attempt);
+            if (result.status != IoStatus::Ok && result.status != IoStatus::WouldBlock)
+                return false;
+            if (result.status == IoStatus::Ok) {
+                written += result.bytes;
+                attempt = std::min<std::size_t>(4096U, payload.size() - written);
+            }
+        }
+        const WriteResult transport = stream->progress_transport(IO_READ | IO_WRITE);
+        if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof)
+            return false;
+        if (stream->read_events() || stream->buffered_read()) {
+            const ReadResult result = stream->read(buffer, sizeof(buffer));
+            if (result.status != IoStatus::Ok && result.status != IoStatus::WouldBlock)
+                return false;
+            for (std::size_t i = 0U; i < result.bytes; ++i)
+                if (buffer[i] != expected)
+                    return false;
+            received += result.bytes;
+        }
+        std::this_thread::yield();
+    }
+    return written == payload.size() && received == payload.size();
+}
+
+} // namespace tls_shared_test
+
+inline void test_tls_context_shared_across_connection_threads() {
+    using namespace tls_shared_test;
+    const DaemonConfig config = configuration();
+    // The listener creates all sessions from the same immutable material. Each
+    // session then moves to its own connection thread before any handshake I/O.
+    std::shared_ptr<TlsContext> server_context = make_tls_server_context(config);
+    std::shared_ptr<TlsContext> client_context = make_tls_client_context(config);
+    std::vector<std::shared_ptr<Stream>> servers;
+    std::vector<std::shared_ptr<Stream>> clients;
+    for (unsigned i = 0U; i < 8U; ++i) {
+        int sockets[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        for (unsigned side = 0U; side < 2U; ++side) {
+            TEST_ASSERT(socket_set_nonblocking(sockets[side], true));
+            const int small = 4096;
+            TEST_ASSERT(
+                setsockopt(sockets[side], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0
+            );
+        }
+        servers.push_back(make_tls_server_stream(UniqueSocket(sockets[0]), server_context));
+        clients.push_back(make_tls_client_stream(
+            UniqueSocket(sockets[1]),
+            client_context,
+            i % 2U ? "127.0.0.1" : "localhost"
+        ));
+    }
+    // Streams retain the immutable material after the listener gives up its
+    // references; their connection threads own native session teardown.
+    server_context.reset();
+    client_context.reset();
+    std::mutex mutex;
+    std::condition_variable ready;
+    unsigned waiting = 0U;
+    bool start = false;
+    std::vector<std::future<bool>> workers;
+    for (unsigned i = 0U; i < servers.size(); ++i) {
+        const std::shared_ptr<Stream> streams[] = {servers[i], clients[i]};
+        for (unsigned side = 0U; side < 2U; ++side) {
+            const std::shared_ptr<Stream> stream = streams[side];
+            workers.push_back(std::async(std::launch::async, [&, stream, side]() {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    ++waiting;
+                    ready.notify_all();
+                    ready.wait(lock, [&]() { return start; });
+                }
+                const bool result = exchange(stream, side ? 'c' : 's', side ? 's' : 'c');
+                // Teardown, including native SSL/key/RNG ownership, also occurs
+                // on the thread that ran this connection, not the listener.
+                stream->close();
+                return result;
+            }));
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait(lock, [&]() { return waiting == workers.size(); });
+        start = true;
+        ready.notify_all();
+    }
+    for (std::size_t i = 0U; i < workers.size(); ++i)
+        TEST_ASSERT(workers[i].get());
+}
+#endif

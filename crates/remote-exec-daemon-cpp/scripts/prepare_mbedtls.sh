@@ -1,0 +1,228 @@
+#!/bin/sh
+set -eu
+
+# Both names use this upstream's CMake build, but retain distinct header/API
+# families and explicit build selectors. Only complete release bundles are used.
+provider=${1:?provider must be mbedtls or polarssl}
+case "$provider" in
+    mbedtls)
+        version=${MBEDTLS_VERSION:-3.6.8}
+        sha256=${MBEDTLS_SHA256:-}
+        url=${MBEDTLS_URL:-}
+        deps_dir=${MBEDTLS_DEPS_DIR:-build/deps}
+        source_cache_dir=${MBEDTLS_SOURCE_CACHE_DIR:-}
+        archive=${MBEDTLS_ARCHIVE:-}
+        source_dir=${MBEDTLS_SOURCE_DIR:-}
+        install_dir=${MBEDTLS_INSTALL_DIR:-}
+        profile=${MBEDTLS_PROFILE:-posix}
+        cross_compile=${MBEDTLS_CROSS_COMPILE:-}
+        cmake_command=${MBEDTLS_CMAKE:-cmake}
+        cmake_options=${MBEDTLS_CMAKE_OPTIONS:-}
+        jobs=${MBEDTLS_JOBS:-1}
+        ;;
+    polarssl)
+        version=${POLARSSL_VERSION:-1.3.9}
+        sha256=${POLARSSL_SHA256:-}
+        url=${POLARSSL_URL:-}
+        deps_dir=${POLARSSL_DEPS_DIR:-build/deps}
+        source_cache_dir=${POLARSSL_SOURCE_CACHE_DIR:-}
+        archive=${POLARSSL_ARCHIVE:-}
+        source_dir=${POLARSSL_SOURCE_DIR:-}
+        install_dir=${POLARSSL_INSTALL_DIR:-}
+        profile=${POLARSSL_PROFILE:-posix}
+        cross_compile=${POLARSSL_CROSS_COMPILE:-}
+        cmake_command=${POLARSSL_CMAKE:-cmake}
+        cmake_options=${POLARSSL_CMAKE_OPTIONS:-}
+        jobs=${POLARSSL_JOBS:-1}
+        ;;
+    *) echo "unsupported TLS dependency '$provider'" >&2; exit 1 ;;
+esac
+
+# Modern hashes are published in the upstream release notes. Legacy hashes
+# match the historical FreeBSD security/polarssl13 distinfo release archives.
+case "$provider/$version" in
+    mbedtls/3.6.8)
+        default_sha256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+        archive_name=mbedtls-3.6.8.tar.bz2
+        ;;
+    mbedtls/2.28.10)
+        default_sha256=19e5b81fdac0fe22009b9e2bdcd52d7dcafbf62bc67fc59cf0a76b5b5540d149
+        archive_name=mbedtls-2.28.10.tar.bz2
+        ;;
+    mbedtls/4.3.0)
+        default_sha256=1c87cba094cb40f097ebe0eba440a74939b71dab4e1d0d566bc90749ff381d18
+        archive_name=mbedtls-4.3.0.tar.bz2
+        ;;
+    polarssl/1.3.9)
+        default_sha256=d3605afc28ed4b7d1d9e3142d72e42855e4a23c07c951bbb0299556b02d36755
+        archive_name=polarssl-1.3.9-gpl.tgz
+        ;;
+    polarssl/1.3.22)
+        default_sha256=ded041aa4acf9a3e4d0c85bf334b0860135da996e75afdcc3abf22f403d14457
+        archive_name=mbedtls-1.3.22-gpl.tgz
+        ;;
+    *)
+        if [ -z "$sha256" ] || [ -z "$url" ]; then
+            echo "unlisted $provider version '$version' requires an explicit SHA256 and URL" >&2
+            exit 1
+        fi
+        default_sha256=$sha256
+        archive_name=$provider-$version.tar.gz
+        ;;
+esac
+sha256=${sha256:-$default_sha256}
+if [ -z "$url" ]; then
+    case "$provider" in
+        mbedtls) url=https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$version/$archive_name ;;
+        polarssl) url=https://tls.mbed.org/download/$archive_name ;;
+    esac
+fi
+case "$profile" in
+    posix) ;;
+    windows-xp)
+        if [ -z "$cross_compile" ]; then
+            echo "the windows-xp profile requires CROSS_COMPILE for the selected dependency" >&2
+            exit 1
+        fi
+        # 2.28 and 1.3 use CryptoAPI. Newer native entropy implementations
+        # depend on APIs above the XP floor and need a separate native profile.
+        case "$provider/$version" in
+            mbedtls/2.28.*|polarssl/1.3.*) ;;
+            *) echo "windows-xp preparation supports mbedTLS 2.28 or the PolarSSL 1.3 API family" >&2; exit 1 ;;
+        esac
+        ;;
+    *) echo "unsupported dependency profile '$profile'; use posix or windows-xp" >&2; exit 1 ;;
+esac
+
+archive=${archive:-${source_cache_dir:-$deps_dir/downloads}/$archive_name}
+source_dir=${source_dir:-$deps_dir/src/$provider-$version-$profile}
+install_dir=${install_dir:-$deps_dir/$provider-$version}
+case "$archive" in /*) ;; *) archive=$(pwd)/$archive ;; esac
+case "$source_dir" in /*) ;; *) source_dir=$(pwd)/$source_dir ;; esac
+case "$install_dir" in /*) ;; *) install_dir=$(pwd)/$install_dir ;; esac
+build_dir=$source_dir.build
+mkdir -p "$(dirname "$archive")" "$(dirname "$source_dir")"
+
+if [ ! -f "$archive" ]; then
+    if command -v curl >/dev/null 2>&1; then
+        curl -L --fail --show-error --retry 4 --retry-all-errors \
+            --connect-timeout 20 --output "$archive.tmp" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget --tries=5 -O "$archive.tmp" "$url"
+    else
+        echo "dependency preparation requires curl or wget, or an existing ARCHIVE" >&2
+        exit 1
+    fi
+    mv "$archive.tmp" "$archive"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha256=$(sha256sum "$archive" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    actual_sha256=$(shasum -a 256 "$archive" | awk '{print $1}')
+elif command -v openssl >/dev/null 2>&1; then
+    actual_sha256=$(openssl dgst -sha256 "$archive" | awk '{print $NF}')
+else
+    echo "dependency preparation requires sha256sum, shasum, or openssl" >&2
+    exit 1
+fi
+if [ "$actual_sha256" != "$sha256" ]; then
+    echo "$provider archive checksum mismatch: expected $sha256, found $actual_sha256" >&2
+    exit 1
+fi
+if [ ! -f "$source_dir/.remote-exec-source-$sha256" ]; then
+    if [ -e "$source_dir" ]; then
+        echo "source directory '$source_dir' exists without the matching source checksum marker" >&2
+        echo "select a fresh SOURCE_DIR for the requested release" >&2
+        exit 1
+    fi
+    mkdir -p "$source_dir.tmp"
+    tar -xf "$archive" -C "$source_dir.tmp" --strip-components=1
+    mv "$source_dir.tmp" "$source_dir"
+    touch "$source_dir/.remote-exec-source-$sha256"
+fi
+
+case "$provider/$version" in
+    mbedtls/4.*)
+        config=$source_dir/tf-psa-crypto/include/psa/crypto_config.h
+        if [ ! -f "$config" ]; then
+            echo "mbedTLS 4 requires the complete upstream release bundle including TF-PSA-Crypto" >&2
+            exit 1
+        fi
+        ;;
+    mbedtls/3.*) config=$source_dir/include/mbedtls/mbedtls_config.h ;;
+    mbedtls/*) config=$source_dir/include/mbedtls/config.h ;;
+    polarssl/*) config=$source_dir/include/polarssl/config.h ;;
+esac
+case "$provider" in mbedtls) prefix=MBEDTLS ;; polarssl) prefix=POLARSSL ;; esac
+
+# Patch the upstream default configuration rather than maintaining an unrelated
+# minimal crypto profile. A missing switch fails visibly when upstream changes.
+set_config() {
+    macro=$1
+    enabled=$2
+    awk -v macro="$macro" -v enabled="$enabled" '
+        $0 ~ "^[[:space:]]*(//[[:space:]]*)?#[[:space:]]*define[[:space:]]+" macro "([[:space:]]|$)" {
+            found = 1
+            print (enabled ? "#define " : "//#define ") macro
+            next
+        }
+        { print }
+        END { if (!found) exit 1 }
+    ' "$config" > "$config.tmp" || {
+        rm -f "$config.tmp"
+        echo "required configuration switch $macro is missing in $config" >&2
+        exit 1
+    }
+    mv "$config.tmp" "$config"
+}
+set_config "${prefix}_THREADING_C" 1
+case "$profile" in
+    posix)
+        set_config "${prefix}_THREADING_PTHREAD" 1
+        set_config "${prefix}_THREADING_ALT" 0
+        ;;
+    windows-xp)
+        set_config "${prefix}_THREADING_PTHREAD" 0
+        set_config "${prefix}_THREADING_ALT" 1
+        header_dir=$(dirname "$config")
+        case "$provider" in mbedtls) mutex_type=mbedtls_threading_mutex_t ;; polarssl) mutex_type=threading_mutex_t ;; esac
+        cat > "$header_dir/threading_alt.h" <<EOF_HEADER
+#ifndef REMOTE_EXEC_TLS_THREADING_ALT_H
+#define REMOTE_EXEC_TLS_THREADING_ALT_H
+#define REMOTE_EXEC_CPP_TLS_THREADING_ALT_WIN32 1
+#include <windows.h>
+typedef struct {
+    CRITICAL_SECTION mutex;
+    int is_valid;
+} $mutex_type;
+#endif
+EOF_HEADER
+        ;;
+esac
+
+# Build statically and install both the headers and native libraries. CMake
+# selects TF-PSA-Crypto transitively for the complete 4.x release bundle.
+set -- -S "$source_dir" -B "$build_dir" \
+    -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF \
+    -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+    -DUSE_SHARED_POLARSSL_LIBRARY=OFF -DUSE_STATIC_POLARSSL_LIBRARY=ON
+if [ "$profile" = windows-xp ]; then
+    set -- "$@" -DCMAKE_SYSTEM_NAME=Windows \
+        "-DCMAKE_C_COMPILER=${cross_compile}gcc" \
+        "-DCMAKE_CXX_COMPILER=${cross_compile}g++" \
+        '-DCMAKE_C_FLAGS=-DWINVER=0x0501 -D_WIN32_WINNT=0x0501'
+fi
+# CMAKE_OPTIONS intentionally follows the conventional space-separated compiler
+# flag interface used by the existing OpenSSL preparation target.
+"$cmake_command" "$@" $cmake_options
+"$cmake_command" --build "$build_dir" --parallel "$jobs"
+"$cmake_command" --install "$build_dir"
+mkdir -p "$install_dir/share/licenses/$provider"
+for license in LICENSE LICENSE.txt COPYING; do
+    if [ -f "$source_dir/$license" ]; then
+        cp "$source_dir/$license" "$install_dir/share/licenses/$provider/"
+    fi
+done
+printf '%s\n' "$install_dir"
