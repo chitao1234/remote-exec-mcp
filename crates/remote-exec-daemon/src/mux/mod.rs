@@ -260,6 +260,7 @@ pub(crate) async fn serve_stream(
                         let cancel = connection_cancel.clone();
                         let forwards = forwards.clone();
                         let ownership = ownership.clone();
+                        let registry = registry.clone();
                         let broker_id = hello.broker_id.clone();
                         requests.spawn(async move {
                             let mut guard = stream.abort_guard();
@@ -293,7 +294,7 @@ pub(crate) async fn serve_stream(
                                 }
                                 Ok((MessageKind::TranscriptOpen, body)) => {
                                     match serde_json::from_slice::<TranscriptOpen>(&body) {
-                                        Ok(open) => { guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
+                                        Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid TranscriptOpen preface");
                                         }

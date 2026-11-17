@@ -1,8 +1,8 @@
 //! Daemon-side transcript sink.
 //!
 //! The broker relays pushed exec output here when the local endpoint is this
-//! daemon. Appends are offset-addressed and acknowledged after they are
-//! durable.
+//! daemon. Appends are offset-addressed and acknowledged after their actual
+//! writes and ordinary flush complete.
 
 use std::sync::Arc;
 

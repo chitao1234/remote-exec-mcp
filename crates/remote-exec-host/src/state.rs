@@ -139,6 +139,12 @@ impl HostRuntimeState {
             .await
     }
 
+    pub fn initialized_transcript_store(
+        &self,
+    ) -> Option<&crate::exec::transcript_store::TranscriptStore> {
+        self.transcript_store.get()
+    }
+
     /// Accept one physical source retirement, shared by every release waiter.
     pub async fn begin_exec_release(
         &self,

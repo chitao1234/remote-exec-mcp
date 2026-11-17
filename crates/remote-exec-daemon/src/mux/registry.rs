@@ -11,6 +11,7 @@ use crate::ownership::{BrokerOwner, Ownership, OwnershipLimits};
 use super::forward::ForwardRegistry;
 
 pub(crate) struct MuxRegistry {
+    transcript_maintenance: tokio::sync::OnceCell<()>,
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     ownership: Ownership,
     forwards: Arc<ForwardRegistry>,
@@ -49,6 +50,7 @@ impl MuxRegistry {
     ) -> Self {
         let ownership = Ownership::new(limits);
         Self {
+            transcript_maintenance: tokio::sync::OnceCell::new(),
             connections: Mutex::new(HashMap::new()),
             forwards: ForwardRegistry::new(Duration::from_secs(10)),
             ownership,
@@ -61,6 +63,35 @@ impl MuxRegistry {
 
     pub(crate) fn forwards(&self) -> Arc<ForwardRegistry> {
         self.forwards.clone()
+    }
+
+    pub(crate) async fn start_transcript_maintenance(
+        self: &Arc<Self>,
+        state: &Arc<crate::AppState>,
+    ) {
+        self.transcript_maintenance.get_or_init(|| async {
+            let runtime = Arc::downgrade(state);
+            let registry = Arc::downgrade(self);
+            let shutdown = state.shutdown_token();
+            state.spawn_background_task("transcript-history", async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+                    }
+                    let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
+                        return Ok(());
+                    };
+                    if let Some(store) = runtime.initialized_transcript_store() {
+                        let tokens = registry.ownership.transcript_tokens();
+                        match store.maintain().await {
+                            Ok(rotations) => registry.ownership.reconcile_transcript_history(&tokens, &rotations),
+                            Err(error) => tracing::warn!(%error, "transcript history maintenance failed"),
+                        }
+                    }
+                }
+            }).await;
+        }).await;
     }
 
     /// Whether `broker_id` is in the configured principal allowlist. An empty

@@ -76,6 +76,8 @@ disable_structured_content = true
 # Exec transcript storage on the broker host, also used when [local] is absent.
 # In local relay mode the selected daemon's exec_output store is used instead.
 # Stores retain bounded recent output; ttl accepts seconds or e.g. "24h".
+# Output stays one append-only text file until it exceeds per_session_bytes;
+# then an older prefix is removed in one pass, retaining about 75% of the cap.
 # The directory default is under the platform's user state directory.
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"

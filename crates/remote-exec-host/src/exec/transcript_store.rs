@@ -99,7 +99,7 @@ pub struct TranscriptRotation {
     pub removed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     id: String,
     path: PathBuf,
@@ -109,13 +109,20 @@ struct Entry {
     created_at_ms: u64,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
-    /// Actual pending output I/O, never a second persisted state decision.
     #[serde(skip)]
-    output: Option<Arc<Mutex<TranscriptOutput>>>,
+    output: Option<TranscriptOutput>,
+    #[serde(skip)]
+    removed: bool,
+    // A failed structural checkpoint is retried before any further payload.
+    #[serde(skip)]
+    checkpoint_pending: bool,
+    // Present only while accepted file work may outlive its waiting future.
+    #[serde(skip)]
+    pending_append_end: Option<u64>,
 }
 
-/// The actual output resource retains a deferred write failure after its first
-/// observer consumes Tokio's error, so a later seal cannot misreport success.
+/// One operation owner holds the file and its error together with all offsets.
+/// There is no file mutex nested inside the archive operation mutex.
 #[derive(Debug)]
 enum TranscriptOutput {
     Open(tokio::fs::File),
@@ -129,7 +136,10 @@ impl TranscriptOutput {
 
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let result = match self {
-            Self::Open(file) => file.write_all(bytes).await,
+            Self::Open(file) => match file.write_all(bytes).await {
+                Ok(()) => file.flush().await,
+                Err(error) => Err(error),
+            },
             Self::Failed(kind, message) => return Err(std::io::Error::new(*kind, message.clone())),
         };
         self.observe(result)
@@ -151,6 +161,57 @@ impl TranscriptOutput {
     }
 }
 
+struct Archive {
+    operation: Arc<Mutex<Entry>>,
+    // Read-only projections for quota selection: updated by the operation
+    // owner, never used as the authority for reading, appending or sealing.
+    retained: std::sync::atomic::AtomicU64,
+    touched: std::sync::atomic::AtomicU64,
+    inactive: std::sync::atomic::AtomicBool,
+    total: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Archive {
+    fn new(entry: Entry, total: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        total.fetch_add(retained_bytes(&entry), std::sync::atomic::Ordering::Relaxed);
+        Self {
+            retained: std::sync::atomic::AtomicU64::new(retained_bytes(&entry)),
+            touched: std::sync::atomic::AtomicU64::new(entry.last_touched_ms),
+            inactive: std::sync::atomic::AtomicBool::new(retention_ready(&entry)),
+            operation: Arc::new(Mutex::new(entry)),
+            total,
+        }
+    }
+
+    fn publish(&self, entry: &Entry) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let retained = if entry.removed {
+            0
+        } else {
+            retained_bytes(entry)
+        };
+        let previous = self.retained.swap(retained, Relaxed);
+        if retained >= previous {
+            self.total.fetch_add(retained - previous, Relaxed);
+        } else {
+            self.total.fetch_sub(previous - retained, Relaxed);
+        }
+        // A cancelled maintenance waiter may leave the removed entry in the
+        // catalog. A zero touch projection makes the next pass finalize that
+        // receipt before the ID can be reused; payload quota is already freed.
+        self.touched.store(
+            if entry.removed {
+                0
+            } else {
+                entry.last_touched_ms
+            },
+            Relaxed,
+        );
+        self.inactive
+            .store(entry.removed || retention_ready(entry), Relaxed);
+    }
+}
+
 /// One contiguous retained payload range in source logical coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptReadChunk {
@@ -162,7 +223,12 @@ pub struct TranscriptReadChunk {
 
 pub struct TranscriptStore {
     config: TranscriptConfig,
-    entries: Mutex<HashMap<String, Entry>>,
+    // Lock order: look up/clone an Archive, release the catalog, then acquire
+    // its operation mutex. Never hold two archive mutexes or catalog + archive.
+    entries: Mutex<HashMap<String, Arc<Archive>>>,
+    retained: Arc<std::sync::atomic::AtomicU64>,
+    count: std::sync::atomic::AtomicUsize,
+    next_maintenance_ms: std::sync::atomic::AtomicU64,
 }
 
 impl TranscriptStore {
@@ -174,9 +240,12 @@ impl TranscriptStore {
         let store = Self {
             config,
             entries: Mutex::new(HashMap::new()),
+            retained: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            next_maintenance_ms: std::sync::atomic::AtomicU64::new(0),
         };
         store.load_existing().await?;
-        store.cleanup_expired().await?;
+        store.maintain().await?;
         Ok(store)
     }
 
@@ -184,40 +253,87 @@ impl TranscriptStore {
         &self.config
     }
 
-    pub async fn open_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
+    async fn find(&self, id: &str) -> std::io::Result<Arc<Archive>> {
+        self.entries
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript"))
+    }
+
+    async fn archive(&self, id: &str) -> Arc<Archive> {
         let mut entries = self.entries.lock().await;
-        if let Some(entry) = entries.get_mut(id) {
-            entry.last_touched_ms = now_ms();
-            let result = open_result(entry);
-            drop(entries);
-            self.persist(id).await?;
-            return Ok(result);
+        entries
+            .entry(id.to_string())
+            .or_insert_with(|| {
+                self.count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = now_ms();
+                Arc::new(Archive::new(
+                    Entry {
+                        id: id.to_string(),
+                        path: self.config.dir.join(format!("session-{id}.log")),
+                        total_bytes: 0,
+                        earliest_offset: 0,
+                        seal: None,
+                        created_at_ms: now,
+                        last_touched_ms: now,
+                        gaps: Vec::new(),
+                        output: None,
+                        removed: false,
+                        checkpoint_pending: false,
+                        pending_append_end: None,
+                    },
+                    self.retained.clone(),
+                ))
+            })
+            .clone()
+    }
+
+    async fn ensure_open(
+        &self,
+        archive: Arc<Archive>,
+        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
+        if entry.removed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "transcript was removed",
+            ));
         }
-        let path = self.config.dir.join(format!("session-{id}.log"));
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .await?;
-        let total_bytes = file.metadata().await?.len();
-        let now = now_ms();
-        let entry = Entry {
-            id: id.to_string(),
-            path,
-            total_bytes,
-            earliest_offset: 0,
-            seal: None,
-            created_at_ms: now,
-            last_touched_ms: now,
-            gaps: Vec::new(),
-            output: Some(Arc::new(Mutex::new(TranscriptOutput::Open(file)))),
-        };
-        let result = open_result(&entry);
-        entries.insert(id.to_string(), entry);
-        drop(entries);
-        self.persist(id).await?;
-        Ok(result)
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.output.is_none() && entry.seal.is_none() {
+            let file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&entry.path)
+                .await?;
+            if file.metadata().await?.len() != retained_bytes(&entry) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transcript file does not match its cursor",
+                ));
+            }
+            entry.output = Some(TranscriptOutput::Open(file));
+            if entry.total_bytes == 0 && entry.gaps.is_empty() {
+                entry.checkpoint_pending = true;
+            }
+        }
+        if entry.checkpoint_pending {
+            entry = self.checkpoint_owned(archive, entry, None).await?;
+        }
+        Ok(entry)
+    }
+
+    pub async fn open_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
+        let archive = self.archive(id).await;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry.last_touched_ms = now_ms();
+        entry.checkpoint_pending = true;
+        let entry = self.ensure_open(archive, entry).await?;
+        Ok(open_result(&entry))
     }
 
     pub async fn append(
@@ -226,21 +342,11 @@ impl TranscriptStore {
         from_offset: u64,
         bytes: &[u8],
     ) -> std::io::Result<Vec<TranscriptRotation>> {
+        let archive = self.archive(id).await;
         let mut rotations = Vec::new();
         {
-            let mut entries = self.entries.lock().await;
-            let entry = entries.entry(id.to_string()).or_insert_with(|| Entry {
-                id: id.to_string(),
-                path: self.config.dir.join(format!("session-{id}.log")),
-                total_bytes: 0,
-                earliest_offset: 0,
-                seal: None,
-                created_at_ms: now_ms(),
-                last_touched_ms: now_ms(),
-                gaps: Vec::new(),
-                output: None,
-            });
-            entry.last_touched_ms = now_ms();
+            let entry = archive.operation.clone().lock_owned().await;
+            let mut entry = self.ensure_open(archive.clone(), entry).await?;
             if entry.seal.is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -255,49 +361,75 @@ impl TranscriptStore {
             }
             let skip = (entry.total_bytes - from_offset).min(bytes.len() as u64) as usize;
             if skip < bytes.len() {
-                if entry.output.is_none() {
-                    let file = tokio::fs::OpenOptions::new()
-                        .append(true)
-                        .open(&entry.path)
-                        .await?;
-                    entry.output = Some(Arc::new(Mutex::new(TranscriptOutput::Open(file))));
-                }
-                entry
+                // If this waiting future is cancelled, the owned Tokio file
+                // can still finish a write. Reconcile that physical prefix
+                // before another operation retries this logical range.
+                entry.pending_append_end = Some(entry.total_bytes + (bytes.len() - skip) as u64);
+                let result = entry
                     .output
-                    .as_ref()
-                    .expect("opened output")
-                    .lock()
-                    .await
+                    .as_mut()
+                    .expect("opened archive")
                     .write(&bytes[skip..])
-                    .await?;
-                entry.total_bytes += (bytes.len() - skip) as u64;
+                    .await;
+                if let Err(error) = result {
+                    entry.pending_append_end = None;
+                    archive.publish(&entry);
+                    return Err(error);
+                }
+                entry.total_bytes = entry.pending_append_end.take().expect("accepted append");
             }
-            if let Some(freed) = self.enforce_session_cap(entry).await? {
+            entry.last_touched_ms = now_ms();
+            if retained_bytes(&entry) > self.config.per_session_bytes {
+                let low = self.config.per_session_bytes - self.config.per_session_bytes / 4;
+                let target = self
+                    .aligned_offset(&entry, logical_offset(&entry, retained_bytes(&entry) - low))
+                    .await?;
+                let (owner, freed_bytes) = self.compact(archive.clone(), entry, target).await?;
+                entry = owner;
                 rotations.push(TranscriptRotation {
                     session_id: id.to_string(),
-                    freed_bytes: freed,
+                    freed_bytes,
                     removed: false,
                 });
             }
+            archive.publish(&entry);
         }
-        rotations.extend(self.enforce_total_cap().await?);
-        self.persist(id).await?;
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = now_ms();
+        let due = self.next_maintenance_ms.load(Relaxed);
+        if self.retained.load(Relaxed) > self.config.total_bytes
+            || self.count.load(Relaxed) > self.config.max_entries
+            || (now >= due
+                && self
+                    .next_maintenance_ms
+                    .compare_exchange(due, now.saturating_add(1000), Relaxed, Relaxed)
+                    .is_ok())
+        {
+            rotations.extend(self.maintain().await?);
+        }
         Ok(rotations)
     }
 
-    /// Rotate a transcript prefix to release at most `max_free` retained bytes.
-    /// This is quota pressure, not delivery acknowledgement.
+    /// Quota pressure, not a delivery acknowledgement. Physical data remains a
+    /// normal text file; only exceptional size pressure rewrites its prefix.
     pub async fn rotate_for_quota(&self, id: &str, max_free: u64) -> std::io::Result<u64> {
-        let mut entries = self.entries.lock().await;
-        let Some(entry) = entries.get_mut(id) else {
-            return Ok(0);
+        let archive = match self.find(id).await {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
         };
-        let target = logical_offset(entry, max_free);
-        let target = self.aligned_offset(entry, target).await?;
-        let freed = self.rotate_to(entry, target).await?;
-        if freed > 0 {
-            self.persist_entry(entry).await?;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.removed {
+            return Ok(0);
         }
+        if entry.checkpoint_pending {
+            entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
+        }
+        let target = self
+            .aligned_offset(&entry, logical_offset(&entry, max_free))
+            .await?;
+        let (_, freed) = self.compact(archive, entry, target).await?;
         Ok(freed)
     }
 
@@ -316,12 +448,21 @@ impl TranscriptStore {
         from_offset: u64,
         max_bytes: usize,
     ) -> std::io::Result<TranscriptReadChunk> {
-        let entries = self.entries.lock().await;
-        let entry = entries.get(id).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
-        })?;
-        if let Some(output) = &entry.output {
-            output.lock().await.flush().await?;
+        let archive = self.find(id).await?;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.removed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "transcript was removed",
+            ));
+        }
+        if let Some(output) = &mut entry.output {
+            let result = output.flush().await;
+            if result.is_err() {
+                archive.publish(&entry);
+            }
+            result?;
         }
         let mut from = from_offset.clamp(entry.earliest_offset, entry.total_bytes);
         for gap in &entry.gaps {
@@ -335,7 +476,7 @@ impl TranscriptStore {
             .find(|gap| gap.from_offset > from)
             .map_or(entry.total_bytes, |gap| gap.from_offset);
         let available = end.saturating_sub(from).min(max_bytes as u64) as usize;
-        let file_offset = physical_offset(entry, from);
+        let file_offset = physical_offset(&entry, from);
         let mut file = tokio::fs::File::open(&entry.path).await?;
         file.seek(std::io::SeekFrom::Start(file_offset)).await?;
         let mut bytes = vec![0u8; available];
@@ -348,8 +489,6 @@ impl TranscriptStore {
         })
     }
 
-    /// Save a missing logical suffix before acknowledging its source cursor.
-    /// A replayed gap cannot overwrite an already archived prefix.
     pub async fn record_gap(
         &self,
         id: &str,
@@ -357,14 +496,16 @@ impl TranscriptStore {
         to_offset: u64,
         reason: TranscriptGapReason,
     ) -> std::io::Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.get_mut(id).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
-        })?;
-        if entry.seal.is_some() {
+        let archive = self.find(id).await?;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.checkpoint_pending {
+            entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
+        }
+        if entry.removed || entry.seal.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "cannot add a gap to a sealed transcript",
+                "cannot add a gap to a closed transcript",
             ));
         }
         if from_offset > entry.total_bytes || to_offset < from_offset {
@@ -372,6 +513,9 @@ impl TranscriptStore {
                 std::io::ErrorKind::InvalidInput,
                 "transcript gap is not contiguous with the logical end",
             ));
+        }
+        if let Some(output) = &mut entry.output {
+            output.flush().await?;
         }
         if to_offset > entry.total_bytes {
             let from = entry.total_bytes;
@@ -391,23 +535,38 @@ impl TranscriptStore {
             entry.total_bytes = to_offset;
         }
         entry.last_touched_ms = now_ms();
-        self.persist_entry(entry).await
+        // A gap changes logical/physical mapping and must precede its ACK.
+        self.checkpoint_owned(archive, entry, None)
+            .await
+            .map(|_| ())
     }
 
-    /// Current `(earliest_offset, total_bytes)` for a transcript.
     pub async fn offsets(&self, id: &str) -> std::io::Result<(u64, u64)> {
-        let entries = self.entries.lock().await;
-        let entry = entries.get(id).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
-        })?;
+        let archive = self.find(id).await?;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.removed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "transcript was removed",
+            ));
+        }
         Ok((entry.earliest_offset, entry.total_bytes))
     }
 
     pub async fn seal(&self, id: &str, seal: &TranscriptSeal) -> std::io::Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.get_mut(id).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript")
-        })?;
+        let archive = self.find(id).await?;
+        let mut entry = archive.operation.clone().lock_owned().await;
+        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.removed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "transcript was removed",
+            ));
+        }
+        if entry.checkpoint_pending {
+            entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
+        }
         if let Some(existing) = &entry.seal {
             if existing != seal {
                 return Err(std::io::Error::new(
@@ -415,7 +574,7 @@ impl TranscriptStore {
                     "transcript already has a different completion",
                 ));
             }
-            return self.persist_entry(entry).await;
+            return Ok(());
         }
         if seal.captured_through != entry.total_bytes {
             return Err(std::io::Error::new(
@@ -435,64 +594,56 @@ impl TranscriptStore {
                 ));
             }
         }
-        let mut sealed = entry.clone();
-        if let Some(output) = &entry.output {
-            output.lock().await.flush().await?;
+        if let Some(output) = &mut entry.output {
+            output.flush().await?;
         }
-        sealed.output = None;
-        sealed.seal = Some(seal.clone());
-        sealed.last_touched_ms = now_ms();
-        self.persist_entry(&sealed).await?;
-        *entry = sealed;
-        Ok(())
+        entry.last_touched_ms = now_ms();
+        self.checkpoint_owned(archive, entry, Some(seal.clone()))
+            .await
+            .map(|_| ())
     }
 
     pub async fn entries(&self) -> Vec<TranscriptOpenResult> {
-        self.entries
-            .lock()
-            .await
-            .values()
-            .map(open_result)
-            .collect()
-    }
-
-    async fn enforce_session_cap(&self, entry: &mut Entry) -> std::io::Result<Option<u64>> {
-        let mut total_freed = 0u64;
-        loop {
-            let retained = retained_bytes(entry);
-            if retained <= self.config.per_session_bytes {
-                break;
+        let archives: Vec<_> = self.entries.lock().await.values().cloned().collect();
+        let mut entries = Vec::with_capacity(archives.len());
+        for archive in archives {
+            let entry = archive.operation.clone().lock_owned().await;
+            if !entry.removed {
+                entries.push(open_result(&entry));
             }
-            let needed = retained - self.config.per_session_bytes;
-            let target = self
-                .aligned_offset(entry, logical_offset(entry, needed))
-                .await?;
-            let freed = self.rotate_to(entry, target).await?;
-            if freed == 0 {
-                break;
-            }
-            total_freed = total_freed.saturating_add(freed);
         }
-        Ok((total_freed > 0).then_some(total_freed))
+        entries
     }
 
-    async fn rotate_to(&self, entry: &mut Entry, target: u64) -> std::io::Result<u64> {
+    async fn compact(
+        &self,
+        archive: Arc<Archive>,
+        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+        target: u64,
+    ) -> std::io::Result<(tokio::sync::OwnedMutexGuard<Entry>, u64)> {
         if target <= entry.earliest_offset {
-            return Ok(0);
+            return Ok((entry, 0));
         }
-        let before = retained_bytes(entry);
-        if let Some(output) = &entry.output {
-            output.lock().await.flush().await?;
+        if let Some(output) = &mut entry.output {
+            if let Err(error) = output.flush().await {
+                archive.publish(&entry);
+                return Err(error);
+            }
         }
+        // No pending Tokio operation remains. Closing the writer before the
+        // worker starts also permits replacement on Windows. Once submitted,
+        // the worker owns this very guard until data, mapping and checkpoint
+        // are complete, even if its waiting caller is cancelled.
         entry.output.take();
-        self.trim_entry(entry, target).await?;
-        entry.gaps.retain(|gap| gap.to_offset > target);
-        for gap in &mut entry.gaps {
-            gap.from_offset = gap.from_offset.max(target);
-        }
-        entry.earliest_offset = target;
-        let after = retained_bytes(entry);
-        Ok(before.saturating_sub(after))
+        let dir = self.config.dir.clone();
+        let (entry, result) = tokio::task::spawn_blocking(move || {
+            let result = compact_entry(&dir, &mut entry, target);
+            archive.publish(&entry);
+            (entry, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        result.map(|freed| (entry, freed))
     }
 
     async fn aligned_offset(&self, entry: &Entry, offset: u64) -> std::io::Result<u64> {
@@ -513,174 +664,434 @@ impl TranscriptStore {
         Ok(entry.earliest_offset)
     }
 
-    async fn trim_entry(&self, entry: &Entry, from_offset: u64) -> std::io::Result<()> {
-        let temp_path = entry.path.with_extension("log.tmp");
-        let mut source = tokio::fs::File::open(&entry.path).await?;
-        source
-            .seek(std::io::SeekFrom::Start(physical_offset(
-                entry,
-                from_offset,
-            )))
-            .await?;
-        let mut temp = tokio::fs::File::create(&temp_path).await?;
-        let mut remaining =
-            retained_bytes(entry).saturating_sub(physical_offset(entry, from_offset));
-        let mut buffer = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let chunk = remaining.min(buffer.len() as u64) as usize;
-            source.read_exact(&mut buffer[..chunk]).await?;
-            temp.write_all(&buffer[..chunk]).await?;
-            remaining -= chunk as u64;
-        }
-        temp.flush().await?;
-        temp.sync_all().await?;
-        drop(temp);
-        tokio::fs::rename(&temp_path, &entry.path).await?;
-        Ok(())
-    }
-
-    async fn enforce_total_cap(&self) -> std::io::Result<Vec<TranscriptRotation>> {
+    /// Opportunistic/periodic history maintenance. The caller owns applying
+    /// returned rotations to its existing quota/ownership accounting.
+    pub async fn maintain(&self) -> std::io::Result<Vec<TranscriptRotation>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let mut rotations = Vec::new();
+        let mut failed = std::collections::HashSet::new();
+        let ttl = self.config.ttl.as_millis().min(u64::MAX as u128) as u64;
         loop {
-            let mut entries = self.entries.lock().await;
-            let total: u64 = entries.values().map(retained_bytes).sum();
+            let archives: Vec<_> = self
+                .entries
+                .lock()
+                .await
+                .iter()
+                .map(|(id, archive)| (id.clone(), archive.clone()))
+                .collect();
+            let total: u64 = archives
+                .iter()
+                .map(|(_, archive)| archive.retained.load(Relaxed))
+                .sum();
+            let now = now_ms();
+            let expired = archives
+                .iter()
+                .filter(|(id, archive)| {
+                    !failed.contains(id)
+                        && archive.inactive.load(Relaxed)
+                        && (archive.touched.load(Relaxed) == 0
+                            || now.saturating_sub(archive.touched.load(Relaxed)) > ttl)
+                })
+                .min_by_key(|(_, archive)| archive.touched.load(Relaxed));
+            let inactive = archives
+                .iter()
+                .filter(|(id, archive)| !failed.contains(id) && archive.inactive.load(Relaxed))
+                .min_by_key(|(_, archive)| archive.touched.load(Relaxed));
+            let candidate = expired.or({
+                if total > self.config.total_bytes || archives.len() > self.config.max_entries {
+                    inactive
+                } else {
+                    None
+                }
+            });
+            if let Some((id, archive)) = candidate {
+                let mut entry = archive.operation.clone().lock_owned().await;
+                if entry.removed {
+                    let freed_bytes = retained_bytes(&entry);
+                    drop(entry);
+                    if self.remove_from_catalog(id, archive).await {
+                        rotations.push(TranscriptRotation {
+                            session_id: id.clone(),
+                            freed_bytes,
+                            removed: true,
+                        });
+                    }
+                    continue;
+                }
+                // Selection is only a projection. Recheck under the owner lock.
+                if !retention_ready(&entry) {
+                    archive.publish(&entry);
+                    continue;
+                }
+                let expired_now = now_ms().saturating_sub(entry.last_touched_ms) > ttl;
+                if !expired_now
+                    && total <= self.config.total_bytes
+                    && archives.len() <= self.config.max_entries
+                {
+                    failed.insert(id.clone());
+                    continue;
+                }
+                let freed_bytes = retained_bytes(&entry);
+                entry = match self.remove_owned(archive.clone(), entry).await {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        tracing::warn!(session_id = %id, %error, "failed to remove transcript history; retaining cleanup ownership");
+                        failed.insert(id.clone());
+                        continue;
+                    }
+                };
+                drop(entry);
+                if !self.remove_from_catalog(id, archive).await {
+                    continue;
+                }
+                rotations.push(TranscriptRotation {
+                    session_id: id.clone(),
+                    freed_bytes,
+                    removed: true,
+                });
+                continue;
+            }
             if total <= self.config.total_bytes {
                 break;
             }
-            let mut discardable: Option<&Entry> = None;
-            for entry in entries.values() {
-                if retention_ready(entry).await
-                    && discardable
-                        .is_none_or(|previous| entry.last_touched_ms < previous.last_touched_ms)
-                {
-                    discardable = Some(entry);
-                }
-            }
-            let (victim, discard) = if let Some(entry) = discardable {
-                (entry.id.clone(), true)
-            } else if let Some(entry) = entries.values().min_by_key(|entry| entry.last_touched_ms) {
-                (entry.id.clone(), false)
-            } else {
+            // All archives are active: preserve their owners and reclaim a
+            // substantial oldest prefix outside the catalog, just as for the
+            // per-session cap. Reclaiming only the excess would rewrite the
+            // same file again on the next small append under total pressure.
+            let Some((id, archive)) = archives
+                .iter()
+                .filter(|(id, archive)| !failed.contains(id) && archive.retained.load(Relaxed) > 0)
+                .min_by_key(|(_, archive)| archive.touched.load(Relaxed))
+            else {
                 break;
             };
-            if discard {
-                let entry = entries.get(&victim).expect("selected archive victim");
-                let freed = retained_bytes(entry);
-                self.remove_entry_files(entry).await?;
-                entries.remove(&victim);
-                rotations.push(TranscriptRotation {
-                    session_id: victim,
-                    freed_bytes: freed,
-                    removed: true,
-                });
-                drop(entries);
+            let entry = archive.operation.clone().lock_owned().await;
+            let entry = match self.recover_pending_append(archive.clone(), entry).await {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(session_id = %id, %error, "failed to recover transcript for quota rotation");
+                    failed.insert(id.clone());
+                    continue;
+                }
+            };
+            if entry.removed {
                 continue;
             }
-            let Some(entry) = entries.get_mut(&victim) else {
-                break;
+            let retained = retained_bytes(&entry);
+            let required = total
+                .saturating_sub(self.config.total_bytes)
+                .max(retained / 4)
+                .min(retained);
+            let target = match self
+                .aligned_offset(&entry, logical_offset(&entry, required))
+                .await
+            {
+                Ok(target) => target,
+                Err(error) => {
+                    tracing::warn!(session_id = %id, %error, "failed to locate transcript quota boundary");
+                    failed.insert(id.clone());
+                    continue;
+                }
             };
-            let retained = retained_bytes(entry);
-            let over = total.saturating_sub(self.config.total_bytes);
-            let needed = over.min(retained);
-            let target = self
-                .aligned_offset(entry, logical_offset(entry, needed))
-                .await?;
-            let freed = self.rotate_to(entry, target).await?;
-            if freed == 0 {
+            let freed_bytes = match self.compact(archive.clone(), entry, target).await {
+                Ok((_, freed)) => freed,
+                Err(error) => {
+                    tracing::warn!(session_id = %id, %error, "failed to rotate transcript for quota");
+                    failed.insert(id.clone());
+                    continue;
+                }
+            };
+            if freed_bytes == 0 {
                 break;
             }
             rotations.push(TranscriptRotation {
-                session_id: victim.clone(),
-                freed_bytes: freed,
+                session_id: id.clone(),
+                freed_bytes,
                 removed: false,
             });
-            self.persist_entry(entry).await?;
         }
         Ok(rotations)
     }
 
-    async fn cleanup_expired(&self) -> std::io::Result<()> {
-        let ttl_ms = self.config.ttl.as_millis() as u64;
-        let now = now_ms();
-        let mut entries = self.entries.lock().await;
-        let mut expired = Vec::new();
-        for entry in entries.values() {
-            if now.saturating_sub(entry.last_touched_ms) > ttl_ms && retention_ready(entry).await {
-                expired.push(entry.id.clone());
-            }
+    async fn remove_from_catalog(&self, id: &str, archive: &Arc<Archive>) -> bool {
+        let mut catalog = self.entries.lock().await;
+        if catalog
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, archive))
+        {
+            catalog.remove(id);
+            self.count
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
         }
-        for id in expired {
-            if let Some(entry) = entries.get(&id) {
-                self.remove_entry_files(entry).await?;
-                entries.remove(&id);
-            }
-        }
-        Ok(())
     }
 
-    async fn remove_entry_files(&self, entry: &Entry) -> std::io::Result<()> {
-        // A Failed resource has already closed its file; a sealed entry has no
-        // writer. Keep the entry and quota until both actual removals succeed.
-        for path in [&entry.path, &metadata_path(&self.config.dir, &entry.id)] {
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+    async fn remove_owned(
+        &self,
+        archive: Arc<Archive>,
+        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
+        let dir = self.config.dir.clone();
+        let (entry, result) = tokio::task::spawn_blocking(move || {
+            if matches!(entry.output, Some(TranscriptOutput::Open(_))) {
+                entry.output.take();
             }
-        }
-        Ok(())
+            let result = remove_entry_files(&dir, &entry);
+            if result.is_ok() {
+                entry.removed = true;
+            }
+            archive.publish(&entry);
+            (entry, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        result.map(|_| entry)
     }
 
     async fn load_existing(&self) -> std::io::Result<()> {
-        let mut dir = match tokio::fs::read_dir(&self.config.dir).await {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let mut entries = self.entries.lock().await;
-        while let Some(entry) = dir.next_entry().await? {
-            let path = entry.path();
+        let mut dir = tokio::fs::read_dir(&self.config.dir).await?;
+        while let Some(file) = dir.next_entry().await? {
+            let path = file.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
             let bytes = tokio::fs::read(&path).await?;
-            if let Ok(mut loaded) = serde_json::from_slice::<Entry>(&bytes) {
-                loaded
+            if let Ok(mut entry) = serde_json::from_slice::<Entry>(&bytes) {
+                entry
                     .gaps
-                    .retain(|gap| gap.to_offset > loaded.earliest_offset);
-                for gap in &mut loaded.gaps {
-                    gap.from_offset = gap.from_offset.max(loaded.earliest_offset);
+                    .retain(|gap| gap.to_offset > entry.earliest_offset);
+                for gap in &mut entry.gaps {
+                    gap.from_offset = gap.from_offset.max(entry.earliest_offset);
                 }
-                entries.insert(loaded.id.clone(), loaded);
+                let metadata = tokio::fs::metadata(&entry.path).await?;
+                let saved = retained_bytes(&entry);
+                let mut actual = metadata.len();
+                if entry.seal.is_none() && actual > saved {
+                    let path = entry.path.clone();
+                    actual = tokio::task::spawn_blocking(move || complete_utf8_tail(&path, actual))
+                        .await
+                        .map_err(std::io::Error::other)??;
+                }
+                if actual < saved || (entry.seal.is_some() && actual != saved) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "transcript `{}` data does not match its checkpoint",
+                            entry.id
+                        ),
+                    ));
+                }
+                // Gap/rotation/seal always checkpoint. Only contiguous bytes
+                // may follow that checkpoint, so their logical position follows
+                // directly from the extra physical tail (even after a gap).
+                entry.total_bytes =
+                    entry
+                        .total_bytes
+                        .checked_add(actual - saved)
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "transcript offset overflow",
+                            )
+                        })?;
+                if let Ok(modified) = metadata.modified() {
+                    if let Ok(time) = modified.duration_since(UNIX_EPOCH) {
+                        entry.last_touched_ms = entry
+                            .last_touched_ms
+                            .max(time.as_millis().min(u64::MAX as u128) as u64);
+                    }
+                }
+                self.entries.lock().await.insert(
+                    entry.id.clone(),
+                    Arc::new(Archive::new(entry, self.retained.clone())),
+                );
+                self.count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(())
     }
 
-    async fn persist(&self, id: &str) -> std::io::Result<()> {
-        let entries = self.entries.lock().await;
-        if let Some(entry) = entries.get(id) {
-            self.persist_entry(entry).await?;
+    async fn recover_pending_append(
+        &self,
+        archive: Arc<Archive>,
+        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
+        let Some(end) = entry.pending_append_end else {
+            return Ok(entry);
+        };
+        if let Some(output) = &mut entry.output {
+            if let Err(error) = output.flush().await {
+                archive.publish(&entry);
+                return Err(error);
+            }
         }
-        Ok(())
+        let (entry, result) = tokio::task::spawn_blocking(move || {
+            let result = recover_append_tail(&mut entry, end);
+            archive.publish(&entry);
+            (entry, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        result.map(|_| entry)
     }
 
-    async fn persist_entry(&self, entry: &Entry) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-        let path = metadata_path(&self.config.dir, &entry.id);
-        let temp = path.with_extension("json.tmp");
-        tokio::fs::write(&temp, bytes).await?;
-        tokio::fs::rename(&temp, &path).await
+    async fn checkpoint_owned(
+        &self,
+        archive: Arc<Archive>,
+        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+        seal: Option<TranscriptSeal>,
+    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
+        let dir = self.config.dir.clone();
+        // Tokio filesystem helpers submit blocking work that is not cancelled
+        // with their waiting future. Keep the operation guard in that work,
+        // including write+rename, so a later checkpoint cannot reuse its temp
+        // path while an abandoned predecessor is still publishing metadata.
+        let (entry, result) = tokio::task::spawn_blocking(move || {
+            let previous_seal = entry.seal.clone();
+            let sealing = seal.is_some();
+            if sealing {
+                entry.seal = seal;
+            }
+            let result = checkpoint_entry(&dir, &mut entry);
+            if sealing {
+                if result.is_ok() {
+                    entry.output = None;
+                } else {
+                    entry.seal = previous_seal;
+                }
+            }
+            archive.publish(&entry);
+            (entry, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        result.map(|_| entry)
     }
 }
 
-async fn retention_ready(entry: &Entry) -> bool {
-    if entry.seal.is_some() {
-        return true;
+fn retention_ready(entry: &Entry) -> bool {
+    entry.seal.is_some() || entry.output.as_ref().is_some_and(TranscriptOutput::failed)
+}
+
+fn remove_entry_files(dir: &Path, entry: &Entry) -> std::io::Result<()> {
+    let metadata = metadata_path(dir, &entry.id);
+    for path in [
+        &entry.path,
+        &metadata,
+        &entry.path.with_extension("log.tmp"),
+        &metadata.with_extension("json.tmp"),
+    ] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    match &entry.output {
-        Some(output) => output.lock().await.failed(),
-        None => false,
+    Ok(())
+}
+
+fn recover_append_tail(entry: &mut Entry, end: u64) -> std::io::Result<()> {
+    let actual = complete_utf8_tail(&entry.path, std::fs::metadata(&entry.path)?.len())?;
+    let saved = retained_bytes(entry);
+    if actual < saved || actual - saved > end - entry.total_bytes {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "interrupted transcript write changed an unexpected range",
+        );
+        entry.output = Some(TranscriptOutput::Failed(error.kind(), error.to_string()));
+        return Err(error);
+    }
+    entry.total_bytes += actual - saved;
+    entry.pending_append_end = None;
+    entry.last_touched_ms = now_ms();
+    Ok(())
+}
+
+// This worker runs under the archive's existing operation guard. A cancelled
+// waiter cannot leave the physical text file and in-memory mapping disagreeing.
+fn compact_entry(dir: &Path, entry: &mut Entry, target: u64) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, Write};
+    let before = retained_bytes(entry);
+    let temp_path = entry.path.with_extension("log.tmp");
+    let rewrite = || -> std::io::Result<()> {
+        let mut source = std::fs::File::open(&entry.path)?;
+        source.seek(std::io::SeekFrom::Start(physical_offset(entry, target)))?;
+        let mut temp = std::fs::File::create(&temp_path)?;
+        let mut remaining = before.saturating_sub(physical_offset(entry, target));
+        let mut buffer = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let take = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..take])?;
+            temp.write_all(&buffer[..take])?;
+            remaining -= take as u64;
+        }
+        temp.flush()?;
+        drop(temp);
+        drop(source);
+        std::fs::rename(&temp_path, &entry.path)
+    };
+    if let Err(error) = rewrite() {
+        entry.output = Some(TranscriptOutput::Failed(error.kind(), error.to_string()));
+        let _ = std::fs::remove_file(temp_path);
+        return Err(error);
+    }
+    entry.gaps.retain(|gap| gap.to_offset > target);
+    for gap in &mut entry.gaps {
+        gap.from_offset = gap.from_offset.max(target);
+    }
+    entry.earliest_offset = target;
+    checkpoint_entry(dir, entry)?;
+    Ok(before.saturating_sub(retained_bytes(entry)))
+}
+
+fn checkpoint_entry(dir: &Path, entry: &mut Entry) -> std::io::Result<()> {
+    entry.checkpoint_pending = true;
+    let bytes = serde_json::to_vec(&*entry).map_err(std::io::Error::other)?;
+    let metadata = metadata_path(dir, &entry.id);
+    let temporary = metadata.with_extension("json.tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, &metadata)?;
+    entry.checkpoint_pending = false;
+    Ok(())
+}
+
+// All committed output is UTF-8. An interrupted final write can only leave an
+// incomplete last character; inspect at most four bytes rather than scanning
+// the archive. Interior invalid text is an error, never silently repaired.
+fn complete_utf8_tail(path: &Path, size: u64) -> std::io::Result<u64> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let take = size.min(4) as usize;
+    file.seek(std::io::SeekFrom::Start(size - take as u64))?;
+    let mut bytes = vec![0u8; take];
+    file.read_exact(&mut bytes)?;
+    let start = bytes
+        .iter()
+        .position(|byte| byte & 0xc0 != 0x80)
+        .unwrap_or(bytes.len());
+    if start == bytes.len() && !bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid UTF-8 at transcript tail",
+        ));
+    }
+    match std::str::from_utf8(&bytes[start..]) {
+        Ok(_) => Ok(size),
+        Err(error) if error.error_len().is_none() => {
+            let complete = size - (bytes.len() - start - error.valid_up_to()) as u64;
+            file.set_len(complete)?;
+            Ok(complete)
+        }
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid UTF-8 at transcript tail",
+        )),
     }
 }
 
@@ -776,6 +1187,17 @@ mod tests {
         }
     }
 
+    fn hold_file_worker() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        started_rx.recv().unwrap();
+        (release, blocker)
+    }
+
     async fn failed_archive(
         store: &TranscriptStore,
         id: &str,
@@ -783,10 +1205,9 @@ mod tests {
     ) -> super::TranscriptOpenResult {
         let opened = store.open_session(id).await.unwrap();
         let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
-        store.entries.lock().await.get_mut(id).unwrap().output = Some(std::sync::Arc::new(
-            tokio::sync::Mutex::new(super::TranscriptOutput::Open(readonly)),
-        ));
-        store.append(id, 0, bytes).await.unwrap();
+        store.find(id).await.unwrap().operation.lock().await.output =
+            Some(super::TranscriptOutput::Open(readonly));
+        assert!(store.append(id, 0, bytes).await.is_err());
         assert!(
             store
                 .seal(id, &completed_seal(bytes.len() as u64))
@@ -814,7 +1235,7 @@ mod tests {
             rotations,
             vec![super::TranscriptRotation {
                 session_id: "failed".into(),
-                freed_bytes: 8,
+                freed_bytes: 0,
                 removed: true,
             }]
         );
@@ -837,7 +1258,14 @@ mod tests {
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
         store.open_session("healthy").await.unwrap();
-        assert!(store.append("healthy", 0, b"new-data").await.is_err());
+        assert!(
+            store
+                .append("healthy", 0, b"new-data")
+                .await
+                .unwrap()
+                .is_empty(),
+            "unrelated history cleanup cannot fail a committed append"
+        );
         assert!(
             store.offsets("failed").await.is_ok(),
             "failed physical deletion cannot release quota"
@@ -852,7 +1280,7 @@ mod tests {
             rotations,
             vec![super::TranscriptRotation {
                 session_id: "failed".into(),
-                freed_bytes: 8,
+                freed_bytes: 0,
                 removed: true
             }]
         );
@@ -866,11 +1294,14 @@ mod tests {
         let failed = failed_archive(&store, "failed", b"broken").await;
         let live = store.open_session("live").await.unwrap();
         {
-            let mut entries = store.entries.lock().await;
-            entries.get_mut("failed").unwrap().last_touched_ms = 0;
-            entries.get_mut("live").unwrap().last_touched_ms = 0;
+            for id in ["failed", "live"] {
+                let archive = store.find(id).await.unwrap();
+                let mut entry = archive.operation.clone().lock_owned().await;
+                entry.last_touched_ms = 0;
+                archive.publish(&entry);
+            }
         }
-        store.cleanup_expired().await.unwrap();
+        store.maintain().await.unwrap();
         assert!(store.offsets("failed").await.is_err());
         assert!(!failed.path.exists());
         assert!(live.path.exists());
@@ -971,15 +1402,14 @@ mod tests {
         let opened = store.open_session("output-fault").await.unwrap();
         let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
         store
-            .entries
+            .find("output-fault")
+            .await
+            .unwrap()
+            .operation
             .lock()
             .await
-            .get_mut("output-fault")
-            .unwrap()
-            .output = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-            super::TranscriptOutput::Open(readonly),
-        )));
-        store.append("output-fault", 0, b"pending").await.unwrap();
+            .output = Some(super::TranscriptOutput::Open(readonly));
+        assert!(store.append("output-fault", 0, b"pending").await.is_err());
         let seal = completed_seal(7);
         assert!(store.seal("output-fault", &seal).await.is_err());
         assert!(
@@ -1012,7 +1442,7 @@ mod tests {
             store.append("rotate", offset, bytes).await.unwrap();
         }
         store.seal("rotate", &completed_seal(9)).await.unwrap();
-        assert_eq!(store.read("rotate", 0, 99).await.unwrap(), b"fghi");
+        assert_eq!(store.read("rotate", 0, 99).await.unwrap(), b"ghi");
     }
 
     #[tokio::test]
@@ -1103,12 +1533,12 @@ mod tests {
             .await
             .unwrap();
         let rotations = store.append("rotate-gap", 100, b"BCDE").await.unwrap();
-        assert_eq!(rotations[0].freed_bytes, 1);
-        assert_eq!(store.offsets("rotate-gap").await.unwrap(), (100, 104));
-        assert_eq!(std::fs::read(opened.path).unwrap(), b"BCDE");
+        assert_eq!(rotations[0].freed_bytes, 2);
+        assert_eq!(store.offsets("rotate-gap").await.unwrap(), (101, 104));
+        assert_eq!(std::fs::read(opened.path).unwrap(), b"CDE");
         let read = store.read_chunk("rotate-gap", 0, 32).await.unwrap();
-        assert_eq!((read.from_offset, read.file_offset), (100, 0));
-        assert_eq!(read.bytes, b"BCDE");
+        assert_eq!((read.from_offset, read.file_offset), (101, 0));
+        assert_eq!(read.bytes, b"CDE");
     }
 
     #[tokio::test]
@@ -1152,11 +1582,12 @@ mod tests {
         assert!(store.entries().await[0].total_bytes - entries[0].earliest_offset <= 32);
         assert!(
             store
-                .entries
+                .find("s1")
+                .await
+                .unwrap()
+                .operation
                 .lock()
                 .await
-                .get("s1")
-                .unwrap()
                 .gaps
                 .is_empty()
         );
@@ -1196,6 +1627,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn total_pressure_trims_in_bulk_without_removing_active_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("old").await.unwrap();
+        store.append("old", 0, &[b'a'; 32]).await.unwrap();
+        store.open_session("next").await.unwrap();
+        store.append("next", 0, &[b'b'; 32]).await.unwrap();
+        let old = store.find("old").await.unwrap();
+        {
+            let mut entry = old.operation.lock().await;
+            entry.last_touched_ms = 1;
+            old.publish(&entry);
+        }
+        // max_entries protects active writers. With all three still active,
+        // reclaim enough of the oldest payload to leave room for more output.
+        store.open_session("latest").await.unwrap();
+        let rotations = store.append("latest", 0, b"c").await.unwrap();
+        assert_eq!(
+            rotations,
+            vec![super::TranscriptRotation {
+                session_id: "old".to_string(),
+                freed_bytes: 8,
+                removed: false,
+            }]
+        );
+        let metadata = super::metadata_path(root.path(), "old");
+        let checkpoint = std::fs::read(&metadata).unwrap();
+        assert!(
+            store
+                .append("latest", 1, b"1234567")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(metadata).unwrap(), checkpoint);
+        assert_eq!(store.offsets("old").await.unwrap(), (8, 32));
+        assert_eq!(store.read("old", 0, 99).await.unwrap(), [b'a'; 24]);
+        assert_eq!(store.entries().await.len(), 3);
+    }
+
+    #[tokio::test]
     async fn metadata_reloads_offsets() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
@@ -1204,6 +1676,462 @@ mod tests {
         drop(store);
         let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
         assert_eq!(reopened.entries().await[0].total_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn ordinary_appends_keep_the_text_path_and_do_not_rewrite_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("append-only").await.unwrap();
+        let metadata = super::metadata_path(root.path(), "append-only");
+        let initial = std::fs::read(&metadata).unwrap();
+        for (from, bytes) in [(0, b"abc"), (3, b"def"), (6, b"ghi")] {
+            assert!(
+                store
+                    .append("append-only", from, bytes)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"abcdefghi");
+        assert_eq!(std::fs::read(metadata).unwrap(), initial);
+        assert!(!opened.path.with_extension("log.tmp").exists());
+        drop(store);
+        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert_eq!(reopened.offsets("append-only").await.unwrap(), (0, 9));
+        assert_eq!(
+            reopened.read("append-only", 0, 99).await.unwrap(),
+            b"abcdefghi"
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_reclaims_a_quarter_then_returns_to_append_only() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("bulk").await.unwrap();
+        store.append("bulk", 0, &[b'a'; 32]).await.unwrap();
+        let rotated = store.append("bulk", 32, b"B").await.unwrap();
+        assert_eq!(rotated[0].freed_bytes, 9);
+        assert_eq!(store.offsets("bulk").await.unwrap(), (9, 33));
+        let checkpoint = std::fs::read(super::metadata_path(root.path(), "bulk")).unwrap();
+        assert!(
+            store
+                .append("bulk", 33, b"12345678")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(super::metadata_path(root.path(), "bulk")).unwrap(),
+            checkpoint
+        );
+        assert_eq!(std::fs::read(opened.path).unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn reopen_recovers_a_contiguous_tail_after_a_checkpointed_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("tail-gap").await.unwrap();
+        store.append("tail-gap", 0, b"pre").await.unwrap();
+        store
+            .record_gap("tail-gap", 3, 100, TranscriptGapReason::ReplayOverflow)
+            .await
+            .unwrap();
+        store.append("tail-gap", 100, b"tail").await.unwrap();
+        drop(store);
+        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert_eq!(reopened.offsets("tail-gap").await.unwrap(), (0, 104));
+        let tail = reopened.read_chunk("tail-gap", 3, 99).await.unwrap();
+        assert_eq!((tail.from_offset, tail.file_offset), (100, 3));
+        assert_eq!(tail.bytes, b"tail");
+        reopened.append("tail-gap", 100, b"tail!").await.unwrap();
+        assert_eq!(reopened.read("tail-gap", 100, 99).await.unwrap(), b"tail!");
+    }
+
+    #[tokio::test]
+    async fn a_failed_gap_checkpoint_is_retried_before_appending_its_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("gap-retry").await.unwrap();
+        store.append("gap-retry", 0, b"pre").await.unwrap();
+        let temporary = super::metadata_path(root.path(), "gap-retry").with_extension("json.tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(
+            store
+                .record_gap("gap-retry", 3, 100, TranscriptGapReason::ReplayOverflow)
+                .await
+                .is_err()
+        );
+        assert!(store.append("gap-retry", 100, b"tail").await.is_err());
+        std::fs::remove_dir(temporary).unwrap();
+        store.append("gap-retry", 100, b"tail").await.unwrap();
+        drop(store);
+        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert_eq!(reopened.offsets("gap-retry").await.unwrap(), (0, 104));
+        assert_eq!(reopened.read("gap-retry", 100, 99).await.unwrap(), b"tail");
+    }
+
+    #[tokio::test]
+    async fn one_archive_waiter_does_not_hold_the_catalog_or_another_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(TranscriptStore::open(config(root.path())).await.unwrap());
+        store.open_session("blocked").await.unwrap();
+        store.open_session("other").await.unwrap();
+        let archive = store.find("blocked").await.unwrap();
+        let held = archive.operation.clone().lock_owned().await;
+        let reader = {
+            let store = store.clone();
+            tokio::spawn(async move { store.read("blocked", 0, 99).await })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(1), store.append("other", 0, b"ready"))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held);
+        assert!(reader.await.unwrap().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_count_and_runtime_ttl_do_not_remove_active_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        store.open_session("old").await.unwrap();
+        store.seal("old", &completed_seal(0)).await.unwrap();
+        store.open_session("new").await.unwrap();
+        store.seal("new", &completed_seal(0)).await.unwrap();
+        store.open_session("active").await.unwrap();
+        let rotations = store.maintain().await.unwrap();
+        assert_eq!(rotations.len(), 1);
+        assert!(rotations[0].removed);
+        assert!(store.offsets("active").await.is_ok());
+        let history = match store.find("new").await {
+            Ok(archive) => archive,
+            Err(_) => store.find("old").await.unwrap(),
+        };
+        let mut entry = history.operation.lock().await;
+        entry.last_touched_ms = 0;
+        history.publish(&entry);
+        drop(entry);
+        assert_eq!(store.maintain().await.unwrap().len(), 1);
+        assert_eq!(store.entries().await.len(), 1);
+        assert!(store.offsets("active").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn maintenance_keeps_successful_rotations_when_another_history_cannot_be_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let old = store.open_session("old-cleanup").await.unwrap();
+        store.seal("old-cleanup", &completed_seal(0)).await.unwrap();
+        let blocked = store.open_session("blocked-cleanup").await.unwrap();
+        store
+            .seal("blocked-cleanup", &completed_seal(0))
+            .await
+            .unwrap();
+        store.open_session("active").await.unwrap();
+        for (id, touched) in [("old-cleanup", 0), ("blocked-cleanup", 1)] {
+            let archive = store.find(id).await.unwrap();
+            let mut entry = archive.operation.lock().await;
+            entry.last_touched_ms = touched;
+            archive.publish(&entry);
+        }
+        let data_temp = old.path.with_extension("log.tmp");
+        let metadata_temp =
+            super::metadata_path(root.path(), "old-cleanup").with_extension("json.tmp");
+        std::fs::write(&data_temp, b"abandoned").unwrap();
+        std::fs::write(&metadata_temp, b"abandoned").unwrap();
+        std::fs::remove_file(&blocked.path).unwrap();
+        std::fs::create_dir(&blocked.path).unwrap();
+        let rotations = store.maintain().await.unwrap();
+        assert_eq!(rotations.len(), 1);
+        assert_eq!(rotations[0].session_id, "old-cleanup");
+        assert!(rotations[0].removed);
+        assert!(!data_temp.exists() && !metadata_temp.exists());
+        assert!(store.offsets("blocked-cleanup").await.is_ok());
+        store.append("active", 0, b"unaffected").await.unwrap();
+        store.seal("active", &completed_seal(10)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopen_drops_only_an_incomplete_final_utf8_character() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.open_session("partial").await.unwrap();
+        store.append("partial", 0, b"good").await.unwrap();
+        drop(store);
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&opened.path)
+            .unwrap()
+            .write_all(&[0xe2, 0x82])
+            .unwrap();
+        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert_eq!(reopened.offsets("partial").await.unwrap(), (0, 4));
+        assert_eq!(std::fs::read(opened.path).unwrap(), b"good");
+    }
+
+    #[test]
+    fn cancelling_a_pending_append_cannot_duplicate_its_physical_prefix() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let opened = store.open_session("cancelled").await.unwrap();
+            // Hold the sole blocking worker so the owned file write is really
+            // pending when its waiting future is cancelled, independent of disk
+            // speed and scheduler timing. Dropping release also unblocks on panic.
+            let (release, blocker) = hold_file_worker();
+            let payload = b"only-once";
+            let mut write = Box::pin(store.append("cancelled", 0, payload));
+            let result = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(result.is_pending());
+            drop(write);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            store.append("cancelled", 0, payload).await.unwrap();
+            assert_eq!(
+                store.offsets("cancelled").await.unwrap(),
+                (0, payload.len() as u64)
+            );
+            assert_eq!(std::fs::read(opened.path).unwrap(), payload);
+        });
+    }
+
+    #[test]
+    fn cancelling_a_compaction_waiter_keeps_the_file_owner_until_checkpointed() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let opened = store.open_session("compact-cancel").await.unwrap();
+            store
+                .append("compact-cancel", 0, b"abcdefghijklmnop")
+                .await
+                .unwrap();
+            let archive = store.find("compact-cancel").await.unwrap();
+            let owner = archive.operation.clone().lock_owned().await;
+            let (release, blocker) = hold_file_worker();
+            let mut compact = Box::pin(store.compact(archive.clone(), owner, 8));
+            let result = std::future::poll_fn(|cx| Poll::Ready(compact.as_mut().poll(cx))).await;
+            assert!(result.is_pending());
+            drop(compact);
+            assert!(
+                archive.operation.try_lock().is_err(),
+                "accepted compaction owns its resource after cancellation"
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(store.offsets("compact-cancel").await.unwrap(), (8, 16));
+            assert_eq!(std::fs::read(&opened.path).unwrap(), b"ijklmnop");
+            drop(store);
+            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            assert_eq!(reopened.offsets("compact-cancel").await.unwrap(), (8, 16));
+            assert_eq!(
+                reopened.read("compact-cancel", 0, 99).await.unwrap(),
+                b"ijklmnop"
+            );
+        });
+    }
+
+    #[test]
+    fn cancelling_a_checkpoint_waiter_serializes_later_mapping_publication() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            store.open_session("checkpoint-cancel").await.unwrap();
+            store.append("checkpoint-cancel", 0, b"pre").await.unwrap();
+            let archive = store.find("checkpoint-cancel").await.unwrap();
+            let (release, blocker) = hold_file_worker();
+            let mut gap = Box::pin(store.record_gap(
+                "checkpoint-cancel",
+                3,
+                100,
+                TranscriptGapReason::ReplayOverflow,
+            ));
+            let result = std::future::poll_fn(|cx| Poll::Ready(gap.as_mut().poll(cx))).await;
+            assert!(result.is_pending());
+            drop(gap);
+            assert!(archive.operation.try_lock().is_err());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // This later checkpoint must wait for its abandoned predecessor's
+            // write AND rename. Reusing the same temp path is now serialized.
+            store
+                .record_gap(
+                    "checkpoint-cancel",
+                    100,
+                    200,
+                    TranscriptGapReason::ReplayOverflow,
+                )
+                .await
+                .unwrap();
+            store
+                .append("checkpoint-cancel", 200, b"tail")
+                .await
+                .unwrap();
+            drop(store);
+            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            assert_eq!(
+                reopened.offsets("checkpoint-cancel").await.unwrap(),
+                (0, 204)
+            );
+            assert_eq!(
+                reopened.read("checkpoint-cancel", 3, 99).await.unwrap(),
+                b"tail"
+            );
+        });
+    }
+
+    #[test]
+    fn cancelling_a_history_removal_keeps_cleanup_owned_until_catalog_retirement() {
+        use std::future::Future;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let mut limits = config(root.path());
+            // A completed retirement receipt must be finalized independently
+            // of both configured TTL and the remaining quota pressure.
+            limits.ttl = Duration::from_secs(u64::MAX);
+            let store = TranscriptStore::open(limits).await.unwrap();
+            let opened = store.open_session("remove-cancel").await.unwrap();
+            store.append("remove-cancel", 0, b"old text").await.unwrap();
+            store
+                .seal("remove-cancel", &completed_seal(8))
+                .await
+                .unwrap();
+            let archive = store.find("remove-cancel").await.unwrap();
+            let owner = archive.operation.clone().lock_owned().await;
+            let (release, blocker) = hold_file_worker();
+            let mut remove = Box::pin(store.remove_owned(archive.clone(), owner));
+            let result = std::future::poll_fn(|cx| Poll::Ready(remove.as_mut().poll(cx))).await;
+            assert!(result.is_pending());
+            drop(remove);
+            assert!(
+                archive.operation.try_lock().is_err(),
+                "accepted unlink keeps its owner after the waiter is cancelled"
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(archive.operation.lock().await.removed);
+            assert!(!opened.path.exists());
+            assert!(!super::metadata_path(root.path(), "remove-cancel").exists());
+            assert_eq!(store.retained.load(Relaxed), 0);
+            assert_eq!(store.count.load(Relaxed), 1);
+
+            let rotations = store.maintain().await.unwrap();
+            assert_eq!(
+                rotations,
+                vec![super::TranscriptRotation {
+                    session_id: "remove-cancel".to_string(),
+                    freed_bytes: 8,
+                    removed: true,
+                }]
+            );
+            assert_eq!(store.count.load(Relaxed), 0);
+            assert!(store.maintain().await.unwrap().is_empty());
+            assert!(store.find("remove-cancel").await.is_err());
+
+            let recreated = store.open_session("remove-cancel").await.unwrap();
+            store.append("remove-cancel", 0, b"new text").await.unwrap();
+            assert!(!store.remove_from_catalog("remove-cancel", &archive).await);
+            assert_eq!(store.count.load(Relaxed), 1);
+            assert_eq!(std::fs::read(recreated.path).unwrap(), b"new text");
+            assert_eq!(store.offsets("remove-cancel").await.unwrap(), (0, 8));
+        });
+    }
+
+    #[test]
+    fn cancelling_interrupted_tail_repair_cannot_truncate_a_later_append() {
+        use std::future::Future;
+        use std::io::Write;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let opened = store.open_session("repair-cancel").await.unwrap();
+            store.append("repair-cancel", 0, b"good").await.unwrap();
+            // Model an accepted append stopped inside its final UTF-8 character.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&opened.path)
+                .unwrap()
+                .write_all(b"tail\xe2\x82")
+                .unwrap();
+            let archive = store.find("repair-cancel").await.unwrap();
+            let mut owner = archive.operation.clone().lock_owned().await;
+            owner.pending_append_end = Some(11);
+            let (release, blocker) = hold_file_worker();
+            let mut repair = Box::pin(store.recover_pending_append(archive.clone(), owner));
+            let result = std::future::poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx))).await;
+            assert!(result.is_pending());
+            drop(repair);
+            assert!(
+                archive.operation.try_lock().is_err(),
+                "accepted truncation owns its file until its mapping is repaired"
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+
+            // Retrying the original range keeps the complete prefix and adds
+            // its missing character only after the abandoned repair finishes.
+            store
+                .append("repair-cancel", 4, "tail€".as_bytes())
+                .await
+                .unwrap();
+            store.append("repair-cancel", 11, b"!").await.unwrap();
+            assert_eq!(store.offsets("repair-cancel").await.unwrap(), (0, 12));
+            assert_eq!(
+                std::fs::read(&opened.path).unwrap(),
+                "goodtail€!".as_bytes()
+            );
+            drop(store);
+            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            assert_eq!(reopened.offsets("repair-cancel").await.unwrap(), (0, 12));
+            assert_eq!(
+                reopened.read("repair-cancel", 0, 99).await.unwrap(),
+                "goodtail€!".as_bytes()
+            );
+        });
     }
 
     #[test]

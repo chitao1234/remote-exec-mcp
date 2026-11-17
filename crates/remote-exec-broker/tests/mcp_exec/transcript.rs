@@ -231,7 +231,19 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
                 b"kept".as_slice()
             }
         );
-        assert!(!fixture.exec_session_active());
+        // The result may publish before the independent source release receipt.
+        // A faster archive must not make this assertion depend on disk latency.
+        use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+        assert_eq!(
+            poll_until_ready(
+                100,
+                std::time::Duration::from_millis(10),
+                || async { !fixture.exec_session_active() },
+                || false
+            )
+            .await,
+            ReadinessWaitOutcome::Ready
+        );
         fixture.set_exec_replay_gap().await;
         let next = fixture
             .call_tool(
@@ -391,9 +403,27 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
         remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
             .await
             .unwrap();
-    let bytes = tokio::fs::read(config.state_dir().join("sessions.json"))
-        .await
-        .unwrap();
+    let state_path = config.state_dir().join("sessions.json");
+    assert_eq!(
+        poll_until_ready(
+            200,
+            Duration::from_millis(10),
+            || async {
+                let bytes = tokio::fs::read(&state_path).await.unwrap();
+                let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                stored["sessions"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|record| record["delivery"]["kind"] == "terminal_delivered")
+            },
+            || false
+        )
+        .await,
+        ReadinessWaitOutcome::Ready,
+        "recoverable delivery progress is checkpointed asynchronously"
+    );
+    let bytes = tokio::fs::read(state_path).await.unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let records = stored["sessions"].as_object().unwrap();
     assert_eq!(

@@ -416,6 +416,49 @@ impl Ownership {
             .unwrap_or(0)
     }
 
+    pub(crate) fn transcript_tokens(&self) -> HashMap<String, String> {
+        self.lock()
+            .transcript_owners
+            .iter()
+            .map(|(id, owner)| (id.clone(), owner.token.clone()))
+            .collect()
+    }
+
+    pub(crate) fn reconcile_transcript_history(
+        &self,
+        tokens: &HashMap<String, String>,
+        rotations: &[remote_exec_host::exec::transcript_store::TranscriptRotation],
+    ) {
+        let mut inner = self.lock();
+        for rotation in rotations {
+            let Some(owner) = inner.transcript_owners.get(&rotation.session_id) else {
+                continue;
+            };
+            if tokens.get(&rotation.session_id) != Some(&owner.token) {
+                continue; // A later owner must not inherit an old maintenance result.
+            }
+            let token = owner.token.clone();
+            let freed = if rotation.removed {
+                inner.transcript_owners.remove(&rotation.session_id);
+                inner
+                    .session_transcript_bytes
+                    .remove(&rotation.session_id)
+                    .unwrap_or(0)
+            } else {
+                let bytes = inner
+                    .session_transcript_bytes
+                    .entry(rotation.session_id.clone())
+                    .or_default();
+                let freed = rotation.freed_bytes.min(*bytes);
+                *bytes -= freed;
+                freed
+            };
+            if let Some(bytes) = inner.transcript_bytes.get_mut(&token) {
+                *bytes = bytes.saturating_sub(freed);
+            }
+        }
+    }
+
     pub(crate) fn max_transcript_bytes_per_broker(&self) -> u64 {
         self.limits.max_transcript_bytes_per_broker
     }
@@ -548,6 +591,32 @@ mod tests {
         ownership
             .add_transcript_bytes("broker-a", "sess_a", 8)
             .unwrap();
+    }
+
+    #[test]
+    fn old_history_maintenance_cannot_release_a_reconnected_owners_claim() {
+        use remote_exec_host::exec::transcript_store::TranscriptRotation;
+        let ownership = Ownership::new(limits(4));
+        let old_owner = super::BrokerOwner::new("broker-a");
+        let old = ownership.bind(old_owner.clone());
+        old.claim_transcript("broker-a", "archive").unwrap();
+        old.add_transcript_bytes("broker-a", "archive", 8).unwrap();
+        let tokens = ownership.transcript_tokens();
+        ownership.expire(&old_owner);
+        ownership.release_owner_transcripts(&old_owner.token);
+        let new = ownership.bind(super::BrokerOwner::new("broker-a"));
+        new.claim_transcript("broker-a", "archive").unwrap();
+        new.add_transcript_bytes("broker-a", "archive", 8).unwrap();
+        ownership.reconcile_transcript_history(
+            &tokens,
+            &[TranscriptRotation {
+                session_id: "archive".into(),
+                freed_bytes: 8,
+                removed: true,
+            }],
+        );
+        assert_eq!(new.transcript_bytes_for_session("archive"), 8);
+        assert!(new.claim_transcript("broker-a", "archive").is_ok());
     }
 
     #[test]

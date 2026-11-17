@@ -316,7 +316,14 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = timer.tick() => state.rotate_connections_if_due().await,
+            _ = timer.tick() => {
+                state.rotate_connections_if_due().await;
+                if let Some(transcripts) = &state.exec_transcripts {
+                    if let Err(error) = transcripts.local_store().maintain().await {
+                        tracing::warn!(%error, "exec transcript history maintenance failed");
+                    }
+                }
+            },
         }
     }
     tasks.abort_all();

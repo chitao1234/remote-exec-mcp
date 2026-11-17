@@ -101,6 +101,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # Agent-facing transcript store when this daemon backs the broker's local relay.
 # output_path then refers to a file on this daemon. This is separate from replay.
 # Stores retain bounded recent output; ttl accepts seconds or a value like "24h".
+# Output stays one append-only text file until it exceeds per_session_bytes;
+# then an older prefix is removed in one pass, retaining about 75% of the cap.
 #[exec_output]
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216
