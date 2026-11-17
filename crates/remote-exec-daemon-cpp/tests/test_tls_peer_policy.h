@@ -32,8 +32,12 @@ inline void append(Bytes& into, const Bytes& value) {
 
 // Synthetic envelope tests only the identity walker. TLS integration tests use
 // signed certificates and exercise the native chain/name/usage validation too.
-inline Bytes certificate(const std::vector<std::string>& uris, bool duplicate_extension = false) {
-    Bytes names;
+inline Bytes certificate(
+    const std::vector<std::string>& uris,
+    bool duplicate_extension = false,
+    const Bytes& other_names = Bytes()
+) {
+    Bytes names = other_names;
     for (std::size_t i = 0; i < uris.size(); ++i)
         append(names, der(0x86U, Bytes(uris[i].begin(), uris[i].end())));
     const unsigned char oid[] = {0x55U, 0x1dU, 0x11U};
@@ -62,10 +66,67 @@ inline bool rejected(const TlsPeerPolicy& policy, const Bytes& certificate) {
     }
 }
 
+inline bool ip_rejected(const Bytes& certificate, const Bytes& address) {
+    try {
+        verify_tls_peer_ip_address(certificate, address);
+        return false;
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+}
+
 } // namespace tls_policy_test
 
 inline void run_tls_peer_policy_tests() {
     using namespace tls_policy_test;
+    const unsigned char ipv4[] = {127U, 0U, 0U, 1U};
+    const Bytes loopback4(ipv4, ipv4 + sizeof(ipv4));
+    Bytes loopback6(16U, 0U);
+    loopback6.back() = 1U;
+    TEST_ASSERT(tls_server_name_ip_address("127.0.0.1") == loopback4);
+    TEST_ASSERT(tls_server_name_ip_address("::1") == loopback6);
+    TEST_ASSERT(tls_server_name_ip_address("0:0:0:0:0:0:0:1") == loopback6);
+    TEST_ASSERT(tls_server_name_ip_address("::") == Bytes(16U, 0U));
+    const Bytes mapped = tls_server_name_ip_address("::ffff:192.0.2.128");
+    TEST_ASSERT(mapped == tls_server_name_ip_address("0:0:0:0:0:FFFF:c000:0280"));
+    TEST_ASSERT(mapped.size() == 16U && mapped[10] == 255U && mapped[15] == 128U);
+    const char* non_ip[] = {
+        "localhost",
+        "",
+        "1.2.3",
+        "256.1.2.3",
+        "1.2.3.4.",
+        "01.2.3.4",
+        ":1",
+        "1:",
+        "1:::2",
+        "1::2::3",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8::",
+        "::gg",
+        "::12345",
+        "::ffff:300.1.1.1",
+        "::1%eth0"
+    };
+    for (std::size_t i = 0; i < sizeof(non_ip) / sizeof(non_ip[0]); ++i)
+        TEST_ASSERT(tls_server_name_ip_address(non_ip[i]).empty());
+    const Bytes ip_certificate =
+        certificate(std::vector<std::string>(), false, der(0x87U, loopback4));
+    verify_tls_peer_ip_address(ip_certificate, loopback4);
+    TEST_ASSERT(ip_rejected(ip_certificate, loopback6));
+    const Bytes ipv6_certificate =
+        certificate(std::vector<std::string>(), false, der(0x87U, loopback6));
+    verify_tls_peer_ip_address(ipv6_certificate, loopback6);
+    const std::string ip_text = "127.0.0.1";
+    const Bytes dns_only = certificate(
+        std::vector<std::string>(),
+        false,
+        der(0x82U, Bytes(ip_text.begin(), ip_text.end()))
+    );
+    TEST_ASSERT(ip_rejected(dns_only, loopback4));
+    TEST_ASSERT(ip_rejected(certificate(std::vector<std::string>()), loopback4));
+    TEST_ASSERT(ip_rejected(ip_certificate, Bytes()));
     const std::string broker = "urn:remote-exec:broker:broker-a";
     const Bytes good = certificate(std::vector<std::string>(1U, broker));
     const Bytes anonymous = certificate(std::vector<std::string>());

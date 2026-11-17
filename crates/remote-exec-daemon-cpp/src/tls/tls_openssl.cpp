@@ -79,7 +79,11 @@ void configure_context_identity(
 #endif
 }
 
-std::string verify_peer(SSL* ssl, const TlsPeerPolicy& policy) {
+std::string verify_peer(
+    SSL* ssl,
+    const TlsPeerPolicy& policy,
+    const std::vector<unsigned char>& expected_ip
+) {
     if (SSL_get_verify_result(ssl) != X509_V_OK) {
         throw std::runtime_error("TLS peer certificate verification failed");
     }
@@ -90,7 +94,10 @@ std::string verify_peer(SSL* ssl, const TlsPeerPolicy& policy) {
     if (!certificate) {
         throw std::runtime_error("TLS peer did not present a certificate");
     }
-    return authorize_tls_peer(policy, certificate_der(certificate.get()));
+    const auto der = certificate_der(certificate.get());
+    if (!expected_ip.empty())
+        verify_tls_peer_ip_address(der, expected_ip);
+    return authorize_tls_peer(policy, der);
 }
 
 } // namespace
@@ -177,10 +184,11 @@ public:
         UniqueSocket socket,
         SSL* ssl,
         const std::shared_ptr<TlsContext>& context,
-        bool server
+        bool server,
+        const std::vector<unsigned char>& expected_ip = std::vector<unsigned char>()
     )
-        : socket_(std::move(socket)), ssl_(ssl), context_(context), server_(server),
-          handshake_done_(false), failed_(false), error_(), want_(0),
+        : socket_(std::move(socket)), ssl_(ssl), context_(context), expected_ip_(expected_ip),
+          server_(server), handshake_done_(false), failed_(false), error_(), want_(0),
           continuation_(Continuation::None), read_wait_(IO_READ), write_wait_(IO_WRITE) {
         SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         BIO* ssl_side = nullptr;
@@ -379,7 +387,7 @@ private:
         const int result = server_ ? SSL_accept(ssl_) : SSL_connect(ssl_);
         if (result == 1) {
             try {
-                authenticated_broker_id_ = verify_peer(ssl_, context_->policy());
+                authenticated_broker_id_ = verify_peer(ssl_, context_->policy(), expected_ip_);
             } catch (const std::exception& ex) {
                 fail(ex.what());
                 return IoStatus::Error;
@@ -414,6 +422,7 @@ private:
     std::size_t ciphertext_length_ = 0U;
     bool peer_eof_ = false;
     std::shared_ptr<TlsContext> context_;
+    std::vector<unsigned char> expected_ip_;
     std::string authenticated_broker_id_;
     bool server_;
     bool handshake_done_;
@@ -445,15 +454,20 @@ std::shared_ptr<Stream> make_tls_client_stream(
     const std::shared_ptr<TlsContext>& context,
     const std::string& server_name
 ) {
+    const auto expected_ip = tls_server_name_ip_address(server_name);
     SSL* ssl = SSL_new(context->context());
-    if (ssl == nullptr || SSL_set_tlsext_host_name(ssl, server_name.c_str()) != 1
-        || !openssl_compat::set_expected_host(ssl, server_name)) {
+    if (ssl == nullptr
+        || (expected_ip.empty()
+            && (SSL_set_tlsext_host_name(ssl, server_name.c_str()) != 1
+                || !openssl_compat::set_expected_host(ssl, server_name)))) {
         if (ssl != nullptr) {
             SSL_free(ssl);
         }
         throw std::runtime_error(openssl_compat::error_string("creating TLS client stream"));
     }
-    return std::shared_ptr<Stream>(new OpenSslStream(std::move(socket), ssl, context, false));
+    return std::shared_ptr<Stream>(
+        new OpenSslStream(std::move(socket), ssl, context, false, expected_ip)
+    );
 }
 
 #endif

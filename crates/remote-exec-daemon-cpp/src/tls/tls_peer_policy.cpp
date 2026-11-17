@@ -61,6 +61,10 @@ public:
         return size_ == length && std::memcmp(data_, bytes, length) == 0;
     }
 
+    std::vector<unsigned char> bytes() const {
+        return std::vector<unsigned char>(data_, data_ + size_);
+    }
+
     std::string uri() const {
         for (std::size_t i = 0; i < size_; ++i) {
             if (!data_[i] || data_[i] > 0x7fU)
@@ -75,7 +79,12 @@ private:
     std::size_t size_;
 };
 
-void append_principals(DerReader extensions, std::vector<std::string>& principals) {
+struct SubjectAlternativeNames {
+    std::vector<std::string> principals;
+    std::vector<std::vector<unsigned char>> ip_addresses;
+};
+
+void append_names(DerReader extensions, SubjectAlternativeNames& result) {
     DerReader sequence = extensions.expect(0x30U);
     extensions.end();
     const unsigned char san_oid[] = {0x55U, 0x1dU, 0x11U};
@@ -96,19 +105,24 @@ void append_principals(DerReader extensions, std::vector<std::string>& principal
         value.end();
         while (!names.empty()) {
             DerReader name = names.next(tag);
+            if (tag == 0x87U) {
+                const auto address = name.bytes();
+                if (address.size() != 4U && address.size() != 16U)
+                    throw std::runtime_error("malformed TLS certificate IP address SAN");
+                result.ip_addresses.push_back(address);
+                continue;
+            }
             if (tag != 0x86U)
                 continue;
             const std::string uri = name.uri();
             if (uri.compare(0U, prefix.size(), prefix) == 0) {
-                if (uri.size() == prefix.size())
-                    throw std::runtime_error("empty TLS broker principal");
-                principals.push_back(uri.substr(prefix.size()));
+                result.principals.push_back(uri.substr(prefix.size()));
             }
         }
     }
 }
 
-std::vector<std::string> broker_principals(const std::vector<unsigned char>& der) {
+SubjectAlternativeNames certificate_names(const std::vector<unsigned char>& der) {
     DerReader input(der.data(), der.size());
     DerReader certificate = input.expect(0x30U);
     input.end();
@@ -124,19 +138,41 @@ std::vector<std::string> broker_principals(const std::vector<unsigned char>& der
         throw std::runtime_error("malformed TLS certificate serial number");
     for (unsigned i = 0; i < 5U; ++i)
         (void)tbs.expect(0x30U); // Signature, issuer, validity, subject, public key.
-    std::vector<std::string> principals;
+    SubjectAlternativeNames names;
     bool extensions_seen = false;
     while (!tbs.empty()) {
         DerReader field = tbs.next(tag);
         if (tag == 0xa3U && !extensions_seen) {
-            append_principals(field, principals);
+            append_names(field, names);
             extensions_seen = true;
             tbs.end();
         } else if ((tag != 0x81U && tag != 0x82U) || extensions_seen) {
             throw std::runtime_error("malformed TLS certificate optional field");
         }
     }
-    return principals;
+    return names;
+}
+
+std::vector<unsigned char> ipv4_bytes(const std::string& name) {
+    std::vector<unsigned char> result;
+    std::size_t position = 0U;
+    while (position < name.size() && result.size() < 4U) {
+        const std::size_t start = position;
+        unsigned value = 0U;
+        while (position < name.size() && name[position] >= '0' && name[position] <= '9') {
+            value = value * 10U + static_cast<unsigned>(name[position++] - '0');
+            if (position - start > 3U || value > 255U)
+                return std::vector<unsigned char>();
+        }
+        if (position == start || (position - start > 1U && name[start] == '0'))
+            return std::vector<unsigned char>();
+        result.push_back(static_cast<unsigned char>(value));
+        if (position == name.size())
+            return result.size() == 4U ? result : std::vector<unsigned char>();
+        if (name[position++] != '.')
+            return std::vector<unsigned char>();
+    }
+    return std::vector<unsigned char>();
 }
 
 } // namespace
@@ -149,10 +185,12 @@ std::string authorize_tls_peer(
         throw std::runtime_error("pinned TLS peer certificate mismatch");
     if (policy.allowed_broker_ids.empty() && policy.expected_broker_id.empty())
         return std::string();
-    const std::vector<std::string> principals = broker_principals(leaf_der);
+    const std::vector<std::string> principals = certificate_names(leaf_der).principals;
     if (principals.size() != 1U)
         throw std::runtime_error("TLS certificate must carry exactly one broker principal");
     const std::string& principal = principals.front();
+    if (principal.empty())
+        throw std::runtime_error("empty TLS broker principal");
     if (!policy.allowed_broker_ids.empty()
         && std::find(policy.allowed_broker_ids.begin(), policy.allowed_broker_ids.end(), principal)
                == policy.allowed_broker_ids.end())
@@ -160,4 +198,80 @@ std::string authorize_tls_peer(
     if (!policy.expected_broker_id.empty() && principal != policy.expected_broker_id)
         throw std::runtime_error("TLS server broker principal does not match expected id");
     return principal;
+}
+
+std::vector<unsigned char> tls_server_name_ip_address(const std::string& name) {
+    typedef std::vector<unsigned char> Bytes;
+    if (name.size() > 45U)
+        return Bytes();
+    if (name.find(':') == std::string::npos)
+        return ipv4_bytes(name);
+    Bytes address;
+    std::size_t compressed = std::string::npos;
+    std::size_t position = 0U;
+    if (!name.empty() && name[0] == ':') {
+        if (name.size() < 2U || name[1] != ':')
+            return Bytes();
+        compressed = 0U;
+        position = 2U;
+    }
+    while (position < name.size()) {
+        const std::size_t colon = name.find(':', position);
+        const std::string group = name.substr(position, colon - position);
+        if (group.find('.') != std::string::npos) {
+            if (colon != std::string::npos)
+                return Bytes();
+            const Bytes tail = ipv4_bytes(group);
+            if (tail.empty())
+                return Bytes();
+            address.insert(address.end(), tail.begin(), tail.end());
+            break;
+        }
+        if (group.empty() || group.size() > 4U)
+            return Bytes();
+        unsigned value = 0U;
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            const char c = group[i];
+            const unsigned digit = c >= '0' && c <= '9'   ? static_cast<unsigned>(c - '0')
+                                   : c >= 'a' && c <= 'f' ? static_cast<unsigned>(c - 'a') + 10U
+                                   : c >= 'A' && c <= 'F' ? static_cast<unsigned>(c - 'A') + 10U
+                                                          : 16U;
+            if (digit == 16U)
+                return Bytes();
+            value = (value << 4U) | digit;
+        }
+        address.push_back(static_cast<unsigned char>(value >> 8U));
+        address.push_back(static_cast<unsigned char>(value & 0xffU));
+        if (address.size() > 16U)
+            return Bytes();
+        if (colon == std::string::npos)
+            break;
+        position = colon + 1U;
+        if (position == name.size())
+            return Bytes();
+        if (name[position] == ':') {
+            if (compressed != std::string::npos)
+                return Bytes();
+            compressed = address.size();
+            ++position;
+        }
+    }
+    if (compressed != std::string::npos) {
+        if (address.size() >= 16U)
+            return Bytes();
+        address.insert(address.begin() + compressed, 16U - address.size(), 0U);
+    }
+    return address.size() == 16U ? address : Bytes();
+}
+
+void verify_tls_peer_ip_address(
+    const std::vector<unsigned char>& leaf_der,
+    const std::vector<unsigned char>& expected_ip
+) {
+    if (expected_ip.size() != 4U && expected_ip.size() != 16U)
+        throw std::runtime_error("invalid expected TLS peer IP address");
+    const auto names = certificate_names(leaf_der);
+    if (std::find(names.ip_addresses.begin(), names.ip_addresses.end(), expected_ip)
+        == names.ip_addresses.end())
+        throw std::runtime_error("TLS peer certificate IP address SAN mismatch");
 }
