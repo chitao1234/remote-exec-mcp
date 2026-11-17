@@ -333,9 +333,10 @@ The additional selectors separate the modern and legacy Mbed TLS API families:
 The product rename in 1.3.10 did not change the legacy API family. Use
 `TLS=polarssl` for Mbed TLS 1.3.22 as well. These are source/API families;
 platform support also depends on how the native dependency was built. The
-new backend has been exercised locally with system Mbed TLS 2.28.8 on Linux.
-The pinned 2.28.10, 3.6.8, 4.3.0, and legacy 1.3 preparation paths require their
-own build and interoperability checks before deployment.
+Linux build and mTLS interoperability checks cover Mbed TLS 2.28.10, 3.6.8,
+4.3.0, PolarSSL 1.3.9, and Mbed TLS 1.3.22, as well as system Mbed TLS 2.28.8.
+They include both listen and reverse connections to the Rust broker with the
+project's generated certificates and private keys.
 
 The prepared PolarSSL 1.3.9 includes a small TLS 1.2 signature/hash-pair fix:
 it chooses a hash offered for the actual signature type instead of mixing RSA
@@ -343,6 +344,9 @@ and ECDSA offers. An external 1.3.9 installation must apply
 [`polarssl-1.3.9-signature-pairs.patch`](patches/polarssl-1.3.9-signature-pairs.patch)
 and rebuild the library; the capability probe rejects an unpatched installation.
 The later 1.3.22 implementation already handles these pairs.
+The legacy 1.3 backend uses ECDHE ECDSA/RSA with AES-128-GCM and SHA-256;
+its client-certificate request supports a single transcript hash, so this
+profile keeps P-256 client authentication compatible with modern peers.
 
 ```sh
 make prepare-mbedtls MBEDTLS_JOBS=4
@@ -371,7 +375,8 @@ For another version, supply its `*_SHA256` and `*_URL`. An existing `*_ARCHIVE`
 or `*_SOURCE_CACHE_DIR` supports offline preparation. Legacy 1.3 preparation
 uses pinned upstream tag snapshots carrying the GPL-2.0 license; dependency
 license files are retained under the installation's `share/licenses` directory.
-Use the complete official Mbed TLS 4 release bundle, which includes TF-PSA-Crypto and generated files;
+Use the complete official Mbed TLS 4 release bundle, which includes
+TF-PSA-Crypto and generated files;
 GitHub's automatically generated source snapshots are incomplete.
 
 GNU make also provides XP cross-preparation profiles for Mbed TLS 2.28 and the
@@ -390,9 +395,11 @@ make all-windows-xp TLS=polarssl \
 
 A legacy Windows daemon build does not make a newer TLS dependency compatible
 with that OS. The XP preparation profile rejects newer API families whose
-native entropy implementation requires newer Windows APIs. These alternate
-Windows dependency profiles still need validation on the intended OS; do not
-infer NT 3.x or Windows 9x compatibility from a successful cross-build.
+native entropy implementation requires newer Windows APIs. The XP profiles
+for Mbed TLS 2.28.10, PolarSSL 1.3.9, and Mbed TLS 1.3.22 have passed MinGW
+cross-builds, the Windows test suite under Wine, and mTLS interoperability with
+the Rust broker. Validate on the intended Windows release; Wine does not
+establish compatibility with a real XP, NT 3.x, or Windows 9x installation.
 
 GNU and BSD make accept the same explicit provider flags. NMAKE accepts the
 same selectors and roots with MSVC-built libraries, for example:

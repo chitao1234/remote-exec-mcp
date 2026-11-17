@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/logging.h"
 #include "platform/socket.h"
 #include "tls/mbedtls_compat.h"
 #include "tls/tls_peer_policy.h"
@@ -183,6 +184,7 @@ public:
         continuation_ = Continuation::None;
         if (tls_native::eof(received))
             return ReadResult(IoStatus::Eof, 0U);
+        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS read", received));
         phase_ = Phase::Failed;
         return ReadResult(IoStatus::Error, 0U);
     }
@@ -225,6 +227,7 @@ public:
             continuation_ = Continuation::Write;
             return WriteResult(IoStatus::WouldBlock, 0U);
         }
+        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS write", sent));
         phase_ = Phase::Failed;
         return WriteResult(IoStatus::Error, 0U);
     }
@@ -267,7 +270,8 @@ private:
                 native_->verify_peer();
                 authenticated_broker_id_ =
                     authorize_tls_peer(context_->policy_, native_->peer_der());
-            } catch (const std::exception&) {
+            } catch (const std::exception& ex) {
+                log_message(LOG_DEBUG, "tls", ex.what());
                 phase_ = Phase::Failed;
                 return IoStatus::Error;
             }
@@ -279,6 +283,7 @@ private:
             want_ = tls_native::needs_write(result) ? IO_WRITE : IO_READ;
             return IoStatus::WouldBlock;
         }
+        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS handshake", result));
         phase_ = Phase::Failed;
         return IoStatus::Error;
     }

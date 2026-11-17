@@ -20,6 +20,7 @@
 #include <polarssl/ctr_drbg.h>
 #include <polarssl/entropy.h>
 #include <polarssl/error.h>
+#include <polarssl/net.h>
 #include <polarssl/oid.h>
 #include <polarssl/pk.h>
 #include <polarssl/ssl.h>
@@ -127,12 +128,17 @@ inline void initialize_crypto() {
 #endif
 }
 
-const int want_read = REMOTE_TLS_CONST(ERR_SSL_WANT_READ);
-const int want_write = REMOTE_TLS_CONST(ERR_SSL_WANT_WRITE);
+#ifdef REMOTE_EXEC_CPP_HAS_POLARSSL
+const int want_read = POLARSSL_ERR_NET_WANT_READ;
+const int want_write = POLARSSL_ERR_NET_WANT_WRITE;
+#else
+const int want_read = MBEDTLS_ERR_SSL_WANT_READ;
+const int want_write = MBEDTLS_ERR_SSL_WANT_WRITE;
+#endif
 inline bool retry(int result) {
     // Only transport readiness can suspend this adapter. Sessions below disable
-    // renegotiation, 0-RTT and ticket notifications; no async key callbacks or
-    // finite ECP max-ops budget are installed, so those control returns do not
+    // renegotiation and 0-RTT; ticket notifications are consumed below. No async
+    // key callbacks or finite ECP max-ops budget are installed, so those returns do not
     // require a second continuation mechanism here.
     return result == want_read || result == want_write;
 }
@@ -305,7 +311,38 @@ public:
         Random random;
         PrivateKey key;
         key.parse(key_pem, random);
-#if !defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && MBEDTLS_VERSION_NUMBER >= 0x03000000                 \
+#if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && POLARSSL_VERSION_NUMBER < 0x01030A00
+        // 1.3.9 predates pk_check_pair. Prove possession using the same public
+        // sign/verify interfaces as TLS rather than comparing private structs.
+        unsigned char challenge[32];
+        unsigned char signature[2U * POLARSSL_MPI_MAX_SIZE + 16U];
+        std::size_t signature_size = 0U;
+        check(Random::generate(&random, challenge, sizeof(challenge)), "checking TLS key RNG");
+        check(
+            pk_sign(
+                &key.value,
+                POLARSSL_MD_SHA256,
+                challenge,
+                sizeof(challenge),
+                signature,
+                &signature_size,
+                Random::generate,
+                &random
+            ),
+            "checking TLS private key signing"
+        );
+        check(
+            pk_verify(
+                &identity.value.pk,
+                POLARSSL_MD_SHA256,
+                challenge,
+                sizeof(challenge),
+                signature,
+                signature_size
+            ),
+            "checking TLS certificate/private key pair"
+        );
+#elif !defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && MBEDTLS_VERSION_NUMBER >= 0x03000000               \
     && MBEDTLS_VERSION_NUMBER < 0x04000000
         check(
             mbedtls_pk_check_pair(&identity.value.pk, &key.value, Random::generate, &random),
@@ -353,6 +390,12 @@ public:
             check(ssl_init(&ssl_), "initializing TLS session");
             initialized_ = true;
             ssl_set_endpoint(&ssl_, server ? SSL_IS_SERVER : SSL_IS_CLIENT);
+            // 1.3 advertises only its cipher's transcript hash in
+            // CertificateRequest. SHA-256 keeps P-256 client authentication
+            // usable with peers that bind ECDSA algorithms to their curve.
+            static const int cipher_suites[] =
+                {TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0};
+            ssl_set_ciphersuites(&ssl_, cipher_suites);
             ssl_set_authmode(&ssl_, SSL_VERIFY_REQUIRED);
             ssl_set_rng(&ssl_, Random::generate, &random_);
             // In 1.3 hostname controls SNI only. peer_cn is the independent
@@ -432,9 +475,15 @@ public:
             );
 #endif
             check(mbedtls_ssl_setup(&ssl_, &config_), "initializing TLS session");
-            if (!expected_dns_name_.empty())
+            if (!server)
                 check(
-                    mbedtls_ssl_set_hostname(&ssl_, expected_dns_name_.c_str()),
+                    // Recent releases require an explicit name decision. IPs
+                    // use our exact iPAddress SAN check after native chain
+                    // verification, so intentionally omit DNS/CN matching.
+                    mbedtls_ssl_set_hostname(
+                        &ssl_,
+                        expected_ip_.empty() ? expected_dns_name_.c_str() : nullptr
+                    ),
                     "setting TLS expected server name"
                 );
 #endif
@@ -459,16 +508,32 @@ public:
     }
     int handshake() { return REMOTE_TLS_NATIVE(ssl_handshake)(&ssl_); }
     int read(unsigned char* bytes, std::size_t size) {
-        return REMOTE_TLS_NATIVE(ssl_read)(&ssl_, bytes, size);
+        int result;
+        do {
+            result = REMOTE_TLS_NATIVE(ssl_read)(&ssl_, bytes, size);
+        } while (discarded_ticket(result) || pending_control_read(result));
+        return result;
     }
     int write(const unsigned char* bytes, std::size_t size) {
-        return REMOTE_TLS_NATIVE(ssl_write)(&ssl_, bytes, size);
+        int result;
+        do {
+            result = REMOTE_TLS_NATIVE(ssl_write)(&ssl_, bytes, size);
+        } while (discarded_ticket(result));
+        return result;
     }
     void close() {
         if (initialized_)
             (void)REMOTE_TLS_NATIVE(ssl_close_notify)(&ssl_);
     }
-    bool buffered_read() const { return REMOTE_TLS_NATIVE(ssl_get_bytes_avail)(&ssl_) > 0U; }
+    bool buffered_read() const {
+#ifdef REMOTE_EXEC_CPP_HAS_POLARSSL
+        return ssl_get_bytes_avail(&ssl_) > 0U;
+#else
+        // A record may already be in the native encrypted input buffer even
+        // before it has produced plaintext (notably after TLS 1.3 controls).
+        return mbedtls_ssl_check_pending(&ssl_) != 0;
+#endif
+    }
     void verify_peer() const {
         const auto peer = REMOTE_TLS_NATIVE(ssl_get_peer_cert)(&ssl_);
         if (REMOTE_TLS_NATIVE(ssl_get_verify_result)(&ssl_) != 0U || !peer)
@@ -497,6 +562,29 @@ public:
     }
 
 private:
+    bool pending_control_read(int result) const {
+#ifndef REMOTE_EXEC_CPP_HAS_POLARSSL
+        // TLS 1.3 ticket recognition first returns WANT_READ while retaining
+        // that already-buffered message for the next handshake step. Resume
+        // that internal work before waiting for new transport bytes.
+        return result == want_read && mbedtls_ssl_check_pending(&ssl_) != 0;
+#else
+        (void)result;
+        return false;
+#endif
+    }
+    static bool discarded_ticket(int result) {
+#if !defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+        // TLS 1.3 peers can send tickets even when resumption is disabled. 4.x
+        // reports these without a separate notification switch. Consuming one
+        // is internal progress, not a reason to wait for socket readiness. BIO
+        // callbacks only drain finite ciphertext queues, bounding this work.
+        return result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET;
+#else
+        (void)result;
+        return false;
+#endif
+    }
     void free_native() {
         if (initialized_) {
             REMOTE_TLS_NATIVE(ssl_free)(&ssl_);
