@@ -149,11 +149,10 @@ void MuxSession::submit_transcript(
                     [ownership](const std::vector<TranscriptRotation>& rotations) {
                         if (!ownership)
                             return;
-                        // All production transcript claims run in perform under
-                        // the same store mutex. Expiry may clear a token while
-                        // this operation runs, but a replacement claim cannot
-                        // pass this locked reconciliation. Do not move claims
-                        // outside that boundary or defer this callback to a loop.
+                        // Claims and accounting for an archive run under its
+                        // own operation lock. Replacement claims for this ID
+                        // wait for reconciliation; unrelated archives proceed.
+                        // The ledger never acquires archive locks in reverse.
                         for (const auto& rotation : rotations) {
                             const auto token = ownership->transcript_token(rotation.session_id);
                             if (rotation.removed)
@@ -167,7 +166,7 @@ void MuxSession::submit_transcript(
                         }
                     };
                 const bool ran =
-                    store->perform(active, reconcile, [&](TranscriptStore::Locked& locked) {
+                    store->perform(id, active, reconcile, [&](TranscriptStore::Locked& locked) {
                         std::string error;
                         if (job->kind == MessageKind::TranscriptOpen) {
                             if (ownership && !ownership->check_transcript(broker, id, &error)) {

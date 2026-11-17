@@ -51,6 +51,8 @@ public:
     );
     void close_all();
     void close_shard(std::size_t shard);
+    // Value-only work for the existing blocking pool, independent of sessions.
+    std::function<void()> transcript_maintenance() const;
 
     // Connection callbacks.
     std::shared_ptr<MuxConnectionLease> observe(const std::string& principal);

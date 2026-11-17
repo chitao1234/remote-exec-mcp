@@ -162,6 +162,7 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
         auto released = release.get_future().share();
         std::thread holder([&]() {
             fixture.store->perform(
+                "store-wait",
                 []() { return true; },
                 {},
                 [&](TranscriptStore::Locked&) {
@@ -214,6 +215,14 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     const auto blocker = fixture.root / "session-persist.json.tmp";
     test_fs::create_directories(blocker); // deterministic even for a privileged test runner
     fixture.append(3U, 0U, "saved");
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    fixture.feed(
+        3U,
+        request_frame(
+            MessageKind::ExecGap,
+            Json{{"from_offset", 5U}, {"to_offset", 8U}, {"reason", "sink_outage"}}.dump()
+        )
+    );
     const auto failure = fixture.reply(3U);
     TEST_ASSERT(failure.kind == MessageKind::Error && failure.finish);
     TEST_ASSERT(read_text_file(fixture.root / "session-persist.log") == "saved");
@@ -228,7 +237,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
         5U,
         request_frame(
             MessageKind::ExecGap,
-            Json{{"from_offset", 5U}, {"to_offset", 8U}, {"reason", "sink_outage"}}.dump()
+            Json{{"from_offset", 8U}, {"to_offset", 10U}, {"reason", "sink_outage"}}.dump()
         )
     );
     TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
@@ -295,6 +304,7 @@ void test_transcript_seal_and_ttl_cleanup_reconcile_quota_before_reopen() {
         };
         std::string error;
         store.perform(
+            "old",
             []() { return true; },
             reconcile,
             [&](TranscriptStore::Locked& locked) {
@@ -303,14 +313,24 @@ void test_transcript_seal_and_ttl_cleanup_reconcile_quota_before_reopen() {
                 TEST_ASSERT(ownership->claim_transcript(owner, "old", &error));
                 TEST_ASSERT(ownership->add_transcript_bytes(owner, "old", 4U, &error));
                 TEST_ASSERT(locked.append("old", 0U, "data", nullptr, &error));
-                if (!scenario)
-                    TEST_ASSERT(locked.open_session("other", &opened, &error));
                 TEST_ASSERT(locked.seal("old", test_exec::seal(4U), &error));
             }
         );
+        if (!scenario) {
+            store.perform(
+                "other",
+                []() { return true; },
+                reconcile,
+                [&](TranscriptStore::Locked& locked) {
+                    TranscriptOpenResult other;
+                    TEST_ASSERT(locked.open_session("other", &other, &error));
+                }
+            );
+        }
         if (scenario) {
             platform::sleep_ms(2U); // advance the real TTL boundary, not worker scheduling
             store.perform(
+                "old",
                 []() { return true; },
                 reconcile,
                 [&](TranscriptStore::Locked& locked) {
@@ -352,6 +372,7 @@ void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
     };
     std::string error;
     store.perform(
+        "shared",
         []() { return true; },
         reconcile,
         [&](TranscriptStore::Locked& locked) {
@@ -369,6 +390,7 @@ void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
     std::atomic<bool> reclaimed(false);
     std::thread old([&]() {
         store.perform(
+            "shared",
             []() { return true; },
             reconcile,
             [&](TranscriptStore::Locked& locked) {
@@ -385,6 +407,7 @@ void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
     std::thread replacement([&]() {
         new_entered.set_value();
         store.perform(
+            "shared",
             []() { return true; },
             reconcile,
             [&](TranscriptStore::Locked& locked) {
@@ -408,7 +431,155 @@ void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
     test_fs::remove_all(root);
 }
 
+void test_transcript_independent_archive_operations_do_not_share_an_io_lock() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-independent");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.open_session("a", &opened, &error));
+    TEST_ASSERT(store.open_session("b", &opened, &error));
+    std::promise<void> entered, release;
+    auto started = entered.get_future();
+    auto gate = release.get_future().share();
+    std::thread first([&]() {
+        store.perform(
+            "a",
+            []() { return true; },
+            {},
+            [&](TranscriptStore::Locked&) {
+                entered.set_value();
+                gate.wait();
+            }
+        );
+    });
+    TEST_ASSERT(started.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    auto second = std::async(std::launch::async, [&]() {
+        std::string failure;
+        return store.append("b", 0U, "independent", nullptr, &failure);
+    });
+    const bool finished = second.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    release.set_value();
+    first.join();
+    TEST_ASSERT(finished && second.get());
+    test_fs::remove_all(root);
+}
+
+void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-checkpoints");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.per_session_bytes = 16U;
+    std::string error;
+    TranscriptOpenResult opened;
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session("append", &opened, &error));
+        const auto metadata = read_text_file(root / "session-append.json");
+        TEST_ASSERT(store.append("append", 0U, "abc", nullptr, &error));
+        TEST_ASSERT(store.append("append", 3U, "def", nullptr, &error));
+        TEST_ASSERT(read_text_file(root / "session-append.json") == metadata);
+        TEST_ASSERT(read_text_file(root / "session-append.log") == "abcdef");
+        TEST_ASSERT(store.record_gap("append", 6U, 10U, "sink_outage", &error));
+        TEST_ASSERT(store.append("append", 10U, "ghij", nullptr, &error));
+        // A killed writer can leave only a partial UTF-8 character beyond the
+        // checkpoint. Recovery discards that suffix, never acknowledged text.
+        {
+            std::ofstream partial(
+                (root / "session-append.log").string().c_str(),
+                std::ios::binary | std::ios::app
+            );
+            partial << "\xE2\x82";
+        }
+        TEST_ASSERT(store.open_session("trim", &opened, &error));
+        TEST_ASSERT(store.append("trim", 0U, "0123456789abcdef", nullptr, &error));
+        TEST_ASSERT(store.append("trim", 16U, "g", nullptr, &error));
+        std::uint64_t earliest, total;
+        TEST_ASSERT(store.offsets("trim", &earliest, &total, &error));
+        TEST_ASSERT(earliest == 5U && total == 17U);
+        TEST_ASSERT(read_text_file(root / "session-trim.log") == "56789abcdefg");
+        const auto checkpoint = read_text_file(root / "session-trim.json");
+        TEST_ASSERT(store.append("trim", 17U, "hij", nullptr, &error));
+        TEST_ASSERT(read_text_file(root / "session-trim.json") == checkpoint);
+        TEST_ASSERT(read_text_file(root / "session-trim.log") == "56789abcdefghij");
+    }
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session("append", &opened, &error));
+        TEST_ASSERT(opened.total_bytes == 14U);
+        std::string bytes;
+        std::uint64_t from = 0U, total = 0U, earliest = 0U;
+        TEST_ASSERT(store.read("append", 6U, 64U, &bytes, &from, &total, &earliest, &error));
+        TEST_ASSERT(from == 10U && bytes == "ghij");
+        TEST_ASSERT(store.open_session("trim", &opened, &error));
+        TEST_ASSERT(opened.earliest_offset == 5U && opened.total_bytes == 20U);
+        TEST_ASSERT(store.seal("trim", test_exec::seal(20U), &error));
+    }
+    test_fs::remove_all(root);
+}
+
+void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-cleanup-failure");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.max_entries = 2U;
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.open_session("bad", &opened, &error));
+    TEST_ASSERT(store.append("bad", 0U, "old", nullptr, &error));
+    TEST_ASSERT(store.seal("bad", test_exec::seal(3U), &error));
+    test_fs::remove_all(root / "session-bad.json");
+    test_fs::create_directories(root / "session-bad.json");
+    test_fs::write_file_bytes(
+        root / "session-bad.json" / "blocker",
+        "cannot unlink a nonempty directory"
+    );
+    TEST_ASSERT(store.open_session("active", &opened, &error));
+    TEST_ASSERT(store.open_session("good", &opened, &error));
+    TEST_ASSERT(store.append("good", 0U, "history", nullptr, &error));
+    // There are now three catalog entries. The oldest cannot be fully removed,
+    // but its failure must not make another archive's append/read/seal fail.
+    TEST_ASSERT(store.append("active", 0U, "live", nullptr, &error));
+    std::string text;
+    TEST_ASSERT(store.read("active", 0U, 32U, &text, nullptr, nullptr, nullptr, &error));
+    TEST_ASSERT(text == "live");
+    TEST_ASSERT(store.seal("good", test_exec::seal(7U), &error));
+    TEST_ASSERT(!test_fs::exists(root / "session-good.log"));
+    TEST_ASSERT(test_fs::exists(root / "session-bad.json" / "blocker"));
+    TEST_ASSERT(store.seal("active", test_exec::seal(4U), &error));
+    TEST_ASSERT(read_text_file(root / "session-active.log") == "live");
+    test_fs::remove_all(root);
+}
+
+void test_transcript_failed_rotation_removes_its_temporary_file() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-rotation-failure");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.open_session("broken", &opened, &error));
+    TEST_ASSERT(store.append("broken", 0U, "abcdef", nullptr, &error));
+    // Simulate an external truncation after the owner recorded the data. The
+    // rotation creates a temporary output, then encounters a real short read.
+    test_fs::write_file_bytes(root / "session-broken.log", "abc");
+    std::uint64_t freed = 0U;
+    TEST_ASSERT(!store.rotate_for_quota("broken", 2U, &freed, &error));
+    TEST_ASSERT(!test_fs::exists(root / "session-broken.log.tmp"));
+    test_fs::remove_all(root);
+}
+
 void test_mux_transcript_lifecycle() {
+    test_transcript_cleanup_failure_does_not_block_other_archive_operations();
+    test_transcript_failed_rotation_removes_its_temporary_file();
+    test_transcript_independent_archive_operations_do_not_share_an_io_lock();
+    test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file();
     test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect();
     test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced();
     test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata();

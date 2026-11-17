@@ -58,6 +58,7 @@ private:
     void stop_shard(std::size_t shard);
     void finalize();
     void schedule_reverse_connect();
+    void schedule_transcript_maintenance();
     void start_reverse_connect();
     void reverse_attempt_finished(bool success);
     bool assign_shard(std::size_t* shard);
@@ -90,6 +91,7 @@ private:
     bool reverse_mux_active_;
     bool reverse_mux_connect_in_progress_;
     std::uint64_t reverse_retry_timer_;
+    std::uint64_t transcript_maintenance_timer_ = 0U;
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
 #ifdef REMOTE_EXEC_CPP_TESTING

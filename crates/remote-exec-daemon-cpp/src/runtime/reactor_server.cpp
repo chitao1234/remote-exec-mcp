@@ -727,6 +727,7 @@ bool ReactorServer::start(std::string* error) {
             return false;
         }
     }
+    schedule_transcript_maintenance();
     if (config_.connection_mode == ConnectionMode::Reverse) {
         schedule_reverse_connect();
         return true;
@@ -791,6 +792,28 @@ void ReactorServer::request_stop() {
     }
 }
 
+void ReactorServer::schedule_transcript_maintenance() {
+    if (!transcript_store_ || shutting_down_.load() || transcript_maintenance_timer_ != 0U)
+        return;
+    const auto interval = std::max<std::uint64_t>(
+        1U,
+        std::min<std::uint64_t>(60000U, config_.exec_output_ttl_seconds * 1000U)
+    );
+    transcript_maintenance_timer_ =
+        loops_[0]->add_timer(platform::monotonic_ms() + interval, [this]() {
+            transcript_maintenance_timer_ = 0U;
+            if (shutting_down_.load())
+                return;
+            const auto work = mux_->transcript_maintenance();
+            EventLoop* const loop = loops_[0].get();
+            if (!pool_->post([this, loop, work]() {
+                    work();
+                    loop->post([this]() { schedule_transcript_maintenance(); });
+                }))
+                schedule_transcript_maintenance();
+        });
+}
+
 void ReactorServer::schedule_reverse_connect() {
     if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()
         || reverse_mux_active_ || reverse_mux_connect_in_progress_ || reverse_retry_timer_ != 0U) {
@@ -852,6 +875,10 @@ void ReactorServer::stop_loops() {
 }
 
 void ReactorServer::stop_shard(std::size_t shard) {
+    if (shard == 0U && transcript_maintenance_timer_) {
+        loops_[0]->cancel_timer(transcript_maintenance_timer_);
+        transcript_maintenance_timer_ = 0U;
+    }
     if (mux_)
         mux_->close_shard(shard);
 #ifdef REMOTE_EXEC_CPP_TESTING

@@ -58,8 +58,8 @@ public:
         const std::string& public_session_id,
         std::string* error
     );
-    // Production transcript claims belong inside TranscriptStore::perform;
-    // this ledger mutex never acquires the store mutex in the other direction.
+    // Production transcript claims belong inside that archive's operation;
+    // this ledger mutex never acquires archive or catalog locks in reverse.
     bool claim_transcript(
         const std::shared_ptr<MuxBrokerOwner>& owner,
         const std::string& public_session_id,

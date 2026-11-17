@@ -5,10 +5,18 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <limits>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <sstream>
 #include <vector>
 
 #include "core/json_value.h"
+#include "core/logging.h"
+#include "core/utf8_text.h"
 #include "generated/wire_codecs.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -17,6 +25,18 @@ namespace {
 
 const std::string LOG_SUFFIX(".log");
 const std::string METADATA_SUFFIX(".json");
+
+// Own only a file successfully opened by this operation. The stream is
+// declared after this guard, so Windows closes it before removing the path.
+struct TemporaryFile {
+    explicit TemporaryFile(const std::string& value) : path(value), owned(false) {}
+    ~TemporaryFile() {
+        if (owned)
+            (void)path_utils::remove_path(path);
+    }
+    std::string path;
+    bool owned;
+};
 
 std::string sanitize_component(const std::string& value) {
     std::string output;
@@ -151,195 +171,353 @@ std::uint64_t floor_utf8_boundary(
     return earliest_offset + start + static_cast<std::uint64_t>(index - 1U);
 }
 
-} // namespace
-
-TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
-    if (!config_.dir.empty()) {
-        path_utils::make_directory_if_missing(config_.dir);
-    }
-    BasicLockGuard lock(mutex_);
-    load_existing();
-    std::string error;
-    if (!cleanup_expired(nullptr, &error))
-        throw std::runtime_error(error);
-}
-
-bool TranscriptStore::open_session_locked(
-    const std::string& id,
-    TranscriptOpenResult* result,
-    std::string* error,
-    std::vector<TranscriptRotation>* rotations
+bool recover_utf8_tail(
+    const std::string& path,
+    std::uint64_t checkpoint_size,
+    std::uint64_t* size
 ) {
-    if (config_.dir.empty()) {
-        if (error != nullptr) {
-            *error = "exec_output_dir is not configured";
-        }
+    if (*size <= checkpoint_size)
+        return true;
+    const auto start = *size > 4U ? *size - 4U : 0U;
+    std::string tail;
+    if (!read_range(path, start, static_cast<std::size_t>(*size - start), &tail))
         return false;
-    }
-    if (!cleanup_expired(rotations, error))
+    std::size_t lead = tail.size() - 1U;
+    while (lead > 0U && utf8_text::is_continuation_byte(static_cast<unsigned char>(tail[lead])))
+        --lead;
+    const auto length = utf8_text::sequence_length(static_cast<unsigned char>(tail[lead]));
+    if (length == 0U)
         return false;
-    std::map<std::string, Entry>::iterator it = entries_.find(id);
-    if (it == entries_.end()) {
-        Entry entry;
-        entry.id = id;
-        entry.path = session_path(config_, id);
-        entry.created_at_ms = platform::monotonic_ms();
-        entry.last_touched_ms = entry.created_at_ms;
-        std::uint64_t size = 0U;
-        if (!read_file_size(entry.path, &size)) {
-            if (error != nullptr) {
-                *error = "failed to stat transcript";
-            }
+    for (std::size_t i = lead + 1U; i < tail.size(); ++i)
+        if (!utf8_text::is_valid_sequence_byte(
+                static_cast<unsigned char>(tail[lead]),
+                i - lead,
+                static_cast<unsigned char>(tail[i])
+            ))
             return false;
-        }
-        entry.total_bytes = size;
-        path_utils::create_parent_directories(entry.path);
-        std::ofstream create(entry.path.c_str(), std::ios::binary | std::ios::app);
-        if (!create) {
-            if (error != nullptr) {
-                *error = "failed to create transcript";
-            }
-            return false;
-        }
-        create.close();
-        if (!create) {
-            if (error)
-                *error = "failed to close transcript";
-            return false;
-        }
-        it = entries_.insert(std::make_pair(id, entry)).first;
-        if (!persist(it->second)) {
-            if (error)
-                *error = "failed to persist transcript metadata";
-            return false;
-        }
-    } else {
-        it->second.last_touched_ms = platform::monotonic_ms();
-        if (!persist(it->second)) {
-            if (error)
-                *error = "failed to persist transcript metadata";
-            return false;
-        }
-    }
-    if (result != nullptr) {
-        result->path = it->second.path;
-        result->received_offset = it->second.total_bytes;
-        result->total_bytes = it->second.total_bytes;
-        result->earliest_offset = it->second.earliest_offset;
-        result->seal = it->second.seal;
-    }
+    if (length <= tail.size() - lead)
+        return true;
+    const auto complete = start + lead;
+    if (complete < checkpoint_size)
+        return false;
+    ScopedFile file(path_utils::open_file(path, "r+b"));
+    if (!file.valid())
+        return false;
+#ifdef _WIN32
+    if (complete > static_cast<std::uint64_t>(std::numeric_limits<long>::max())
+        || _chsize(_fileno(file.get()), static_cast<long>(complete)) != 0)
+        return false;
+#else
+    if (complete > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())
+        || ftruncate(fileno(file.get()), static_cast<off_t>(complete)) != 0)
+        return false;
+#endif
+    if (file.close() != 0)
+        return false;
+    *size = complete;
     return true;
 }
 
-bool TranscriptStore::append_locked(
+} // namespace
+
+TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
+    if (!config_.dir.empty())
+        path_utils::make_directory_if_missing(config_.dir);
+    load_existing();
+    std::string error;
+    (void)maintenance({}, &error);
+}
+
+std::shared_ptr<TranscriptStore::Entry> TranscriptStore::find_entry(
     const std::string& id,
-    std::uint64_t from_offset,
-    const std::string& bytes,
-    std::vector<TranscriptRotation>* rotations,
+    bool create
+) const {
+    BasicLockGuard lock(mutex_);
+    const auto found = entries_.find(id);
+    if (found != entries_.end())
+        return found->second;
+    if (!create)
+        return {};
+    auto entry = std::make_shared<Entry>();
+    entry->id = id;
+    entry->path = session_path(config_, id);
+    entries_[id] = entry;
+    entry_count_.fetch_add(1U);
+    return entry;
+}
+std::vector<std::shared_ptr<TranscriptStore::Entry>> TranscriptStore::entry_snapshot() const {
+    BasicLockGuard lock(mutex_);
+    std::vector<std::shared_ptr<Entry>> result;
+    for (const auto& item : entries_)
+        result.push_back(item.second);
+    return result;
+}
+void TranscriptStore::publish_accounting(Entry& entry) {
+    const auto bytes = entry.retired.load() ? 0U : retained_bytes(entry);
+    const auto previous = entry.retained.exchange(bytes);
+    if (bytes >= previous)
+        retained_bytes_.fetch_add(bytes - previous);
+    else
+        retained_bytes_.fetch_sub(previous - bytes);
+    entry.touched.store(entry.last_touched_ms);
+    entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
+}
+bool TranscriptStore::flush(Entry& entry, std::string* error) {
+    if (entry.io_error.empty() && entry.output.valid() && std::fflush(entry.output.get()) != 0)
+        entry.io_error = "failed to flush transcript output";
+    if (entry.io_error.empty())
+        return true;
+    if (error)
+        *error = entry.io_error;
+    return false;
+}
+bool TranscriptStore::close_output(Entry& entry, std::string* error) {
+    const bool flushed = flush(entry, error);
+    if (entry.output.close() != 0 && entry.io_error.empty())
+        entry.io_error = "failed to close transcript output";
+    return flushed && flush(entry, error);
+}
+bool TranscriptStore::remove_entry(Entry& entry, std::string* error) {
+    // Failed output has no further useful writer, but still owns file cleanup.
+    (void)entry.output.close();
+    if ((!path_utils::remove_path(entry.path) && errno != ENOENT)
+        || (!path_utils::remove_path(metadata_path(config_, entry.id)) && errno != ENOENT)
+        || (!path_utils::remove_path(entry.path + ".tmp") && errno != ENOENT)
+        || (!path_utils::remove_path(metadata_path(config_, entry.id) + ".tmp")
+            && errno != ENOENT)) {
+        if (error)
+            *error = "failed to remove retained transcript";
+        return false;
+    }
+    entry.retired.store(true);
+    publish_accounting(entry);
+    return true;
+}
+bool TranscriptStore::maintenance(
+    const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
     std::string* error
 ) {
-    std::map<std::string, Entry>::iterator it = entries_.find(id);
-    if (it == entries_.end()) {
-        if (error != nullptr) {
-            *error = "unknown transcript";
-        }
-        return false;
-    }
-    Entry& entry = it->second;
-    if (from_offset > entry.total_bytes) {
-        if (error != nullptr) {
-            *error = "transcript append starts past the current end";
-        }
-        return false;
-    }
-    const std::uint64_t skip = std::min<std::uint64_t>(
-        entry.total_bytes - from_offset,
-        static_cast<std::uint64_t>(bytes.size())
-    );
-    if (entry.seal && skip < static_cast<std::uint64_t>(bytes.size())) {
-        if (error)
-            *error = "transcript is sealed";
-        return false;
-    }
-    if (skip < static_cast<std::uint64_t>(bytes.size())) {
-        std::ofstream output(entry.path.c_str(), std::ios::binary | std::ios::app);
-        if (!output) {
-            if (error != nullptr) {
-                *error = "failed to open transcript for append";
+    const auto now = platform::monotonic_ms();
+    const auto previous = last_cleanup_ms_.load();
+    const bool check_ttl = now - previous >= 1000U || previous == 0U || config_.ttl_seconds == 0U;
+    if (!check_ttl && retained_bytes_.load() <= config_.total_bytes
+        && entry_count_.load() <= config_.max_entries)
+        return true;
+    if (check_ttl)
+        last_cleanup_ms_.store(now);
+    typedef std::pair<std::uint64_t, std::shared_ptr<Entry>> Candidate;
+    std::vector<Candidate> entries;
+    for (const auto& entry : entry_snapshot())
+        entries.push_back(Candidate(entry->touched.load(), entry));
+    // Concurrent appends may update touched. Sort immutable snapshot keys;
+    // re-read the actual state only after locking the selected archive.
+    std::sort(entries.begin(), entries.end(), [](const Candidate& a, const Candidate& b) {
+        return a.first < b.first;
+    });
+    bool healthy = true;
+    std::string failure;
+    std::size_t count = entries.size();
+    for (const auto& candidate : entries) {
+        const auto& entry = candidate.second;
+        const bool expired = check_ttl && entry->inactive.load() && now > candidate.first
+                             && now - candidate.first > config_.ttl_seconds * 1000U;
+        if (!expired && count <= config_.max_entries
+            && retained_bytes_.load() <= config_.total_bytes)
+            continue;
+        bool removed = false;
+        {
+            BasicLockGuard operation(entry->mutex);
+            if (entry->retired.load())
+                continue;
+            if (entry->seal || !entry->io_error.empty()) {
+                const bool still_expired =
+                    expired && now > entry->last_touched_ms
+                    && now - entry->last_touched_ms > config_.ttl_seconds * 1000U;
+                if (!still_expired && count <= config_.max_entries
+                    && retained_bytes_.load() <= config_.total_bytes)
+                    continue;
+                const auto bytes = retained_bytes(*entry);
+                std::string current_error;
+                if (!remove_entry(*entry, &current_error)) {
+                    healthy = false;
+                    if (failure.empty())
+                        failure = current_error;
+                    continue;
+                }
+                if (on_rotations)
+                    on_rotations({TranscriptRotation(entry->id, bytes, true)});
+                removed = true;
+            } else if (retained_bytes_.load() > config_.total_bytes) {
+                const auto over = retained_bytes_.load() - config_.total_bytes;
+                const auto retained = retained_bytes(*entry);
+                const auto release = std::min(retained, std::max(over, retained / 4U));
+                std::uint64_t freed = 0U;
+                std::string current_error;
+                const bool rotated =
+                    rotate_for_quota_locked(*entry, release, &freed, &current_error);
+                publish_accounting(*entry);
+                if (!rotated) {
+                    healthy = false;
+                    if (failure.empty())
+                        failure = current_error;
+                }
+                if (freed && on_rotations)
+                    on_rotations({TranscriptRotation(entry->id, freed)});
             }
-            return false;
         }
-        const auto before_physical = retained_bytes(entry);
-        output.write(
-            bytes.data() + static_cast<std::ptrdiff_t>(skip),
-            static_cast<std::streamsize>(bytes.size() - skip)
-        );
-        output.flush();
-        output.close();
-        if (!output) {
-            // A failed write/close may have committed a prefix. Keep the live
-            // cursor truthful for a later retry without claiming an Ack.
-            std::uint64_t physical = before_physical;
-            if (read_file_size(entry.path, &physical) && physical > before_physical)
-                entry.total_bytes += physical - before_physical;
+        // Never nest the catalog and archive locks. A waiter holding this
+        // exact retired entry retries against the catalog before doing I/O.
+        if (removed) {
+            BasicLockGuard catalog(mutex_);
+            const auto found = entries_.find(entry->id);
+            if (found != entries_.end() && found->second == entry) {
+                entries_.erase(found);
+                entry_count_.fetch_sub(1U);
+                --count;
+            }
+        }
+    }
+    if (!healthy) {
+        if (error)
+            *error = failure;
+        // Ordinary operations must not fail because unrelated old history is
+        // temporarily undeletable. The store-level timer owns future retries.
+        if (check_ttl)
+            log_message(LOG_WARN, "transcript", failure);
+    }
+    return healthy;
+}
+
+bool TranscriptStore::open_session_locked(
+    Entry& entry,
+    TranscriptOpenResult* result,
+    std::string* error,
+    std::vector<TranscriptRotation>*
+) {
+    if (config_.dir.empty()) {
+        if (error)
+            *error = "exec_output_dir is not configured";
+        return false;
+    }
+    if (!flush(entry, error))
+        return false;
+    if (!entry.initialized) {
+        path_utils::create_parent_directories(entry.path);
+        entry.output.reset(path_utils::open_file(entry.path, "ab"));
+        if (!entry.output.valid()) {
             if (error)
-                *error = "failed to flush or close transcript append";
+                *error = "failed to create transcript";
             return false;
         }
-        entry.total_bytes += static_cast<std::uint64_t>(bytes.size()) - skip;
+        if (!read_file_size(entry.path, &entry.total_bytes)) {
+            if (error)
+                *error = "failed to stat transcript";
+            return false;
+        }
+        entry.created_at_ms = platform::monotonic_ms();
+        entry.initialized = true;
     }
     entry.last_touched_ms = platform::monotonic_ms();
-    std::uint64_t session_freed = 0U;
-    if (!enforce_session_cap(&entry, &session_freed, error)) {
-        return false;
-    }
-    if (session_freed > 0U && rotations != nullptr) {
-        rotations->push_back(TranscriptRotation(entry.id, session_freed));
-    }
     if (!persist(entry)) {
         if (error)
             *error = "failed to persist transcript metadata";
         return false;
     }
-    return enforce_total_cap(rotations, error);
+    if (result) {
+        result->path = entry.path;
+        result->received_offset = result->total_bytes = entry.total_bytes;
+        result->earliest_offset = entry.earliest_offset;
+        result->seal = entry.seal;
+    }
+    return true;
 }
-
-bool TranscriptStore::record_gap_locked(
-    const std::string& id,
+bool TranscriptStore::append_locked(
+    Entry& entry,
     std::uint64_t from_offset,
-    std::uint64_t to_offset,
-    const std::string& reason,
+    const std::string& bytes,
+    std::vector<TranscriptRotation>* rotations,
     std::string* error
 ) {
-    const auto found = entries_.find(id);
-    if (found == entries_.end() || from_offset > to_offset
-        || from_offset > found->second.total_bytes) {
-        if (error != nullptr) {
-            *error = "invalid transcript gap";
-        }
+    if (!entry.initialized || from_offset > entry.total_bytes) {
+        if (error)
+            *error = "transcript append starts past the current end";
         return false;
     }
-    Entry& entry = found->second;
-    if (to_offset <= entry.total_bytes) {
-        if (!persist(entry)) {
-            if (error)
-                *error = "failed to persist transcript gap";
-            return false;
-        }
-        return true;
+    if (!flush(entry, error))
+        return false;
+    if (entry.checkpoint_pending && !persist(entry)) {
+        if (error)
+            *error = "failed to retry transcript mapping checkpoint";
+        return false;
     }
+    const auto skip = std::min<std::uint64_t>(entry.total_bytes - from_offset, bytes.size());
+    if (skip == bytes.size())
+        return true;
     if (entry.seal) {
         if (error)
             *error = "transcript is sealed";
         return false;
     }
-    const auto start = entry.total_bytes;
-    if (!entry.gaps.empty() && entry.gaps.back().to_offset == start
-        && entry.gaps.back().reason == reason) {
-        entry.gaps.back().to_offset = to_offset;
-    } else {
-        entry.gaps.push_back(TranscriptGap(start, to_offset, reason));
+    if (!entry.output.valid())
+        entry.output.reset(path_utils::open_file(entry.path, "ab"));
+    if (!entry.output.valid()) {
+        if (error)
+            *error = "failed to open transcript for append";
+        return false;
     }
+    const auto written =
+        std::fwrite(bytes.data() + skip, 1U, bytes.size() - skip, entry.output.get());
+    entry.total_bytes += written;
+    if (written != bytes.size() - skip)
+        entry.io_error = "failed to append transcript output";
+    if (!flush(entry, error))
+        return false;
+    entry.last_touched_ms = platform::monotonic_ms();
+    std::uint64_t freed = 0U;
+    if (!enforce_session_cap(&entry, &freed, error))
+        return false;
+    if (freed && rotations)
+        rotations->push_back(TranscriptRotation(entry.id, freed));
+    // A continuous suffix is recoverable from the data file length. Only a
+    // mapping change needs an immediate metadata checkpoint.
+    if (freed && !persist(entry)) {
+        if (error)
+            *error = "failed to persist transcript rotation";
+        return false;
+    }
+    return true;
+}
+bool TranscriptStore::record_gap_locked(
+    Entry& entry,
+    std::uint64_t from_offset,
+    std::uint64_t to_offset,
+    const std::string& reason,
+    std::string* error
+) {
+    if (from_offset > to_offset || from_offset > entry.total_bytes) {
+        if (error)
+            *error = "invalid transcript gap";
+        return false;
+    }
+    if (!flush(entry, error))
+        return false;
+    if (entry.checkpoint_pending && !persist(entry)) {
+        if (error)
+            *error = "failed to retry transcript mapping checkpoint";
+        return false;
+    }
+    if (to_offset <= entry.total_bytes)
+        return true;
+    if (entry.seal) {
+        if (error)
+            *error = "transcript is sealed";
+        return false;
+    }
+    if (!entry.gaps.empty() && entry.gaps.back().to_offset == entry.total_bytes
+        && entry.gaps.back().reason == reason)
+        entry.gaps.back().to_offset = to_offset;
+    else
+        entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
     entry.total_bytes = to_offset;
     entry.last_touched_ms = platform::monotonic_ms();
     if (!persist(entry)) {
@@ -349,37 +527,29 @@ bool TranscriptStore::record_gap_locked(
     }
     return true;
 }
-
 bool TranscriptStore::rotate_for_quota_locked(
-    const std::string& id,
+    Entry& entry,
     std::uint64_t max_free,
     std::uint64_t* freed_bytes,
     std::string* error
 ) {
-    if (freed_bytes != nullptr) {
+    if (freed_bytes)
         *freed_bytes = 0U;
-    }
-    std::map<std::string, Entry>::iterator it = entries_.find(id);
-    if (it == entries_.end()) {
-        return true;
-    }
-    const std::uint64_t target =
-        logical_offset(it->second, std::min(max_free, retained_bytes(it->second)));
-    if (!rotate_to(&it->second, target, freed_bytes, error)) {
+    const auto target = logical_offset(entry, std::min(max_free, retained_bytes(entry)));
+    std::uint64_t freed = 0U;
+    if (!rotate_to(&entry, target, &freed, error))
         return false;
-    }
-    if (freed_bytes != nullptr && *freed_bytes > 0U) {
-        if (!persist(it->second)) {
-            if (error)
-                *error = "failed to persist transcript rotation";
-            return false;
-        }
+    if (freed_bytes)
+        *freed_bytes = freed;
+    if (freed && !persist(entry)) {
+        if (error)
+            *error = "failed to persist transcript rotation";
+        return false;
     }
     return true;
 }
-
 bool TranscriptStore::read_locked(
-    const std::string& id,
+    Entry& entry,
     std::uint64_t from_offset,
     std::size_t max_bytes,
     std::string* bytes,
@@ -389,64 +559,48 @@ bool TranscriptStore::read_locked(
     std::string* error,
     std::uint64_t* file_offset
 ) {
-    const auto it = entries_.find(id);
-    if (it == entries_.end()) {
-        if (error != nullptr) {
-            *error = "unknown transcript";
-        }
+    if (!entry.initialized || !flush(entry, error))
         return false;
-    }
-    const Entry& entry = it->second;
     auto start = std::min(std::max(from_offset, entry.earliest_offset), entry.total_bytes);
     auto end = entry.total_bytes;
     for (const auto& gap : entry.gaps) {
-        if (start >= gap.from_offset && start < gap.to_offset) {
+        if (start >= gap.from_offset && start < gap.to_offset)
             start = gap.to_offset;
-        } else if (gap.from_offset > start) {
+        else if (gap.from_offset > start) {
             end = gap.from_offset;
             break;
         }
     }
     const auto physical = physical_offset(entry, start);
     const auto available = std::min<std::uint64_t>(end - start, max_bytes);
-    if (bytes != nullptr) {
+    if (bytes) {
         bytes->clear();
-        if (available > 0U
+        if (available
             && !read_range(entry.path, physical, static_cast<std::size_t>(available), bytes)) {
-            if (error != nullptr) {
+            if (error)
                 *error = "failed to read transcript";
-            }
             return false;
         }
     }
-    if (from != nullptr) {
+    if (from)
         *from = start;
-    }
-    if (file_offset != nullptr) {
+    if (file_offset)
         *file_offset = physical;
-    }
-    if (total_bytes != nullptr) {
+    if (total_bytes)
         *total_bytes = entry.total_bytes;
-    }
-    if (earliest_offset != nullptr) {
+    if (earliest_offset)
         *earliest_offset = entry.earliest_offset;
-    }
     return true;
 }
-
 bool TranscriptStore::seal_locked(
-    const std::string& id,
+    Entry& entry,
     const remote_exec::wire::TranscriptSeal& value,
     std::string* error,
-    std::vector<TranscriptRotation>* rotations
+    std::vector<TranscriptRotation>*
 ) {
-    const auto it = entries_.find(id);
-    if (it == entries_.end()) {
-        if (error)
-            *error = "unknown transcript";
+    if (!entry.initialized || !flush(entry, error))
         return false;
-    }
-    if (value.captured_through != it->second.total_bytes) {
+    if (value.captured_through != entry.total_bytes) {
         if (error)
             *error = "transcript seal does not match capture cursor";
         return false;
@@ -460,46 +614,42 @@ bool TranscriptStore::seal_locked(
             return false;
         }
     }
-    if (it->second.seal) {
-        if (remote_exec::wire::encode(*it->second.seal).dump()
+    if (entry.seal) {
+        if (remote_exec::wire::encode(*entry.seal).dump()
             != remote_exec::wire::encode(value).dump()) {
             if (error)
                 *error = "conflicting transcript seal";
             return false;
         }
-        return enforce_total_cap(rotations, error);
+        return true;
     }
-    Entry sealed = it->second;
-    sealed.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(value);
-    sealed.last_touched_ms = platform::monotonic_ms();
-    if (!persist(sealed)) {
+    if (!close_output(entry, error))
+        return false;
+    entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(value);
+    entry.last_touched_ms = platform::monotonic_ms();
+    if (!persist(entry)) {
+        entry.seal.reset();
         if (error)
             *error = "failed to persist transcript seal";
         return false;
     }
-    it->second = sealed;
-    return enforce_total_cap(rotations, error);
+    return true;
 }
-
 bool TranscriptStore::offsets_locked(
-    const std::string& id,
+    Entry& entry,
     std::uint64_t* earliest_offset,
     std::uint64_t* total_bytes,
     std::string* error
 ) const {
-    const std::map<std::string, Entry>::const_iterator it = entries_.find(id);
-    if (it == entries_.end()) {
-        if (error != nullptr) {
+    if (!entry.initialized) {
+        if (error)
             *error = "unknown transcript";
-        }
         return false;
     }
-    if (earliest_offset != nullptr) {
-        *earliest_offset = it->second.earliest_offset;
-    }
-    if (total_bytes != nullptr) {
-        *total_bytes = it->second.total_bytes;
-    }
+    if (earliest_offset)
+        *earliest_offset = entry.earliest_offset;
+    if (total_bytes)
+        *total_bytes = entry.total_bytes;
     return true;
 }
 
@@ -528,7 +678,8 @@ void TranscriptStore::load_existing() {
         if (parsed.is_discarded() || !parsed.is_object()) {
             continue;
         }
-        Entry entry;
+        const auto holder = std::make_shared<Entry>();
+        Entry& entry = *holder;
         entry.id = parsed.value("id", std::string());
         if (entry.id.empty()) {
             continue;
@@ -566,149 +717,23 @@ void TranscriptStore::load_existing() {
             continue;
         }
         file_size = file_metadata.size;
-        if (entry.earliest_offset > entry.total_bytes || file_size != retained_bytes(entry)) {
-            entry.gaps.clear();
-            entry.total_bytes = entry.earliest_offset + file_size;
+        if (entry.earliest_offset > entry.total_bytes || file_size < retained_bytes(entry)
+            || (entry.seal && file_size != retained_bytes(entry))
+            || (!entry.seal && !recover_utf8_tail(entry.path, retained_bytes(entry), &file_size))) {
+            entry.io_error = "transcript data does not match its saved mapping";
+        } else {
+            // A checkpoint fixes logical gaps and the retained base. Only a
+            // continuous data suffix may follow it without another checkpoint.
+            entry.total_bytes += file_size - retained_bytes(entry);
         }
-        if (entry.earliest_offset > entry.total_bytes) {
-            continue;
-        }
-        entries_[entry.id] = entry;
+        entry.initialized = true;
+        entry.retained.store(retained_bytes(entry));
+        entry.touched.store(entry.last_touched_ms);
+        entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
+        retained_bytes_.fetch_add(entry.retained.load());
+        entries_[entry.id] = holder;
+        entry_count_.fetch_add(1U);
     }
-}
-
-bool TranscriptStore::cleanup_expired(
-    std::vector<TranscriptRotation>* rotations,
-    std::string* error
-) {
-    const std::uint64_t now = platform::monotonic_ms();
-    const std::uint64_t ttl_ms = config_.ttl_seconds * 1000U;
-    std::vector<std::string> expired;
-    for (std::map<std::string, Entry>::const_iterator it = entries_.begin(); it != entries_.end();
-         ++it) {
-        if (!it->second.seal) {
-            continue;
-        }
-        if (now > it->second.last_touched_ms && now - it->second.last_touched_ms > ttl_ms) {
-            expired.push_back(it->first);
-        }
-    }
-    for (std::size_t i = 0U; i < expired.size(); ++i) {
-        std::map<std::string, Entry>::iterator it = entries_.find(expired[i]);
-        if (it == entries_.end()) {
-            continue;
-        }
-        if ((!path_utils::remove_path(it->second.path) && errno != ENOENT)
-            || (!path_utils::remove_path(metadata_path(config_, it->first)) && errno != ENOENT)) {
-            if (error)
-                *error = "failed to remove expired transcript";
-            return false;
-        }
-        if (rotations)
-            rotations->push_back(TranscriptRotation(it->first, retained_bytes(it->second), true));
-        entries_.erase(it);
-    }
-    return true;
-}
-
-bool TranscriptStore::enforce_total_cap(
-    std::vector<TranscriptRotation>* rotations,
-    std::string* error
-) {
-    std::uint64_t total = 0U;
-    for (std::map<std::string, Entry>::const_iterator it = entries_.begin(); it != entries_.end();
-         ++it) {
-        total += retained_bytes(it->second);
-    }
-    while (total > config_.total_bytes && !entries_.empty()) {
-        std::map<std::string, Entry>::iterator victim = entries_.end();
-        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
-             ++it) {
-            if (!it->second.seal) {
-                continue;
-            }
-            if (victim == entries_.end()
-                || it->second.last_touched_ms < victim->second.last_touched_ms) {
-                victim = it;
-            }
-        }
-        if (victim != entries_.end()) {
-            const std::uint64_t freed = retained_bytes(victim->second);
-            total -= freed;
-            if ((!path_utils::remove_path(victim->second.path) && errno != ENOENT)
-                || (!path_utils::remove_path(metadata_path(config_, victim->first))
-                    && errno != ENOENT)) {
-                if (error)
-                    *error = "failed to remove retained transcript";
-                return false;
-            }
-            if (rotations != nullptr) {
-                rotations->push_back(TranscriptRotation(victim->first, freed, true));
-            }
-            entries_.erase(victim);
-            continue;
-        }
-        // Only live entries remain. Rotate the oldest one rather than evicting it.
-        std::map<std::string, Entry>::iterator oldest = entries_.begin();
-        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
-             ++it) {
-            if (it->second.last_touched_ms < oldest->second.last_touched_ms) {
-                oldest = it;
-            }
-        }
-        const std::uint64_t retained = retained_bytes(oldest->second);
-        if (retained == 0U) {
-            break;
-        }
-        const std::uint64_t over = total - config_.total_bytes;
-        const std::uint64_t needed = std::min(over, retained);
-        const std::uint64_t target = logical_offset(oldest->second, needed);
-        std::uint64_t freed = 0U;
-        if (!rotate_to(&oldest->second, target, &freed, error)) {
-            return false;
-        }
-        if (freed == 0U) {
-            break;
-        }
-        total = total > freed ? total - freed : 0U;
-        if (rotations != nullptr) {
-            rotations->push_back(TranscriptRotation(oldest->first, freed));
-        }
-        if (!persist(oldest->second)) {
-            if (error)
-                *error = "failed to persist transcript rotation";
-            return false;
-        }
-    }
-    while (entries_.size() > config_.max_entries) {
-        std::map<std::string, Entry>::iterator victim = entries_.end();
-        for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end();
-             ++it) {
-            if (!it->second.seal) {
-                continue;
-            }
-            if (victim == entries_.end()
-                || it->second.last_touched_ms < victim->second.last_touched_ms) {
-                victim = it;
-            }
-        }
-        if (victim == entries_.end()) {
-            break;
-        }
-        const std::uint64_t freed = retained_bytes(victim->second);
-        if ((!path_utils::remove_path(victim->second.path) && errno != ENOENT)
-            || (!path_utils::remove_path(metadata_path(config_, victim->first))
-                && errno != ENOENT)) {
-            if (error)
-                *error = "failed to remove retained transcript";
-            return false;
-        }
-        if (rotations != nullptr) {
-            rotations->push_back(TranscriptRotation(victim->first, freed, true));
-        }
-        entries_.erase(victim);
-    }
-    return true;
 }
 
 std::uint64_t TranscriptStore::physical_offset(const Entry& entry, std::uint64_t logical) const {
@@ -736,7 +761,8 @@ std::uint64_t TranscriptStore::logical_offset(const Entry& entry, std::uint64_t 
 }
 
 std::uint64_t TranscriptStore::retained_bytes(const Entry& entry) const {
-    const std::uint64_t span = entry.total_bytes - entry.earliest_offset;
+    const std::uint64_t span =
+        entry.total_bytes > entry.earliest_offset ? entry.total_bytes - entry.earliest_offset : 0U;
     std::uint64_t gaps = 0U;
     for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
         const std::uint64_t start = entry.gaps[i].from_offset > entry.earliest_offset
@@ -789,88 +815,8 @@ bool TranscriptStore::rotate_to(
     return true;
 }
 
-bool TranscriptStore::enforce_session_cap(
-    Entry* entry,
-    std::uint64_t* freed_bytes,
-    std::string* error
-) {
-    if (freed_bytes != nullptr) {
-        *freed_bytes = 0U;
-    }
-    for (;;) {
-        const std::uint64_t retained = retained_bytes(*entry);
-        if (retained <= config_.per_session_bytes) {
-            return true;
-        }
-        const std::uint64_t needed = retained - config_.per_session_bytes;
-        const std::uint64_t target = logical_offset(*entry, needed);
-        std::uint64_t freed = 0U;
-        if (!rotate_to(entry, target, &freed, error)) {
-            return false;
-        }
-        if (freed == 0U) {
-            return true;
-        }
-        if (freed_bytes != nullptr) {
-            *freed_bytes += freed;
-        }
-    }
-}
-
-bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error) {
-    const std::uint64_t file_offset = physical_offset(*entry, from_offset);
-    std::string suffix;
-    const std::uint64_t remaining = retained_bytes(*entry) - file_offset;
-    if (remaining > 0U
-        && !read_range(entry->path, file_offset, static_cast<std::size_t>(remaining), &suffix)) {
-        if (error != nullptr) {
-            *error = "failed to read transcript suffix";
-        }
-        return false;
-    }
-    const std::string temp = entry->path + ".tmp";
-    {
-        std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
-        if (!output) {
-            if (error != nullptr) {
-                *error = "failed to create transcript temp file";
-            }
-            return false;
-        }
-        output.write(suffix.data(), static_cast<std::streamsize>(suffix.size()));
-        output.flush();
-        output.close();
-        if (!output) {
-            if (error != nullptr) {
-                *error = "failed to write transcript temp file";
-            }
-            return false;
-        }
-    }
-    if (!path_utils::rename_path(temp, entry->path)) {
-        path_utils::remove_path(temp);
-        if (error != nullptr) {
-            *error = "failed to replace transcript";
-        }
-        return false;
-    }
-    return true;
-}
-
-std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t offset) const {
-    if (offset >= entry.total_bytes) {
-        return entry.total_bytes;
-    }
-    if (offset <= entry.earliest_offset) {
-        return entry.earliest_offset;
-    }
-    return logical_offset(
-        entry,
-        floor_utf8_boundary(entry.path, physical_offset(entry, offset), 0U)
-    );
-}
-
-bool TranscriptStore::persist(const Entry& entry) const {
+bool TranscriptStore::persist(Entry& entry) const {
+    entry.checkpoint_pending = true;
     std::ostringstream out;
     out << "{\"id\":\"" << json_escape(entry.id) << "\""
         << ",\"path\":\"" << json_escape(entry.path) << "\""
@@ -911,16 +857,149 @@ bool TranscriptStore::persist(const Entry& entry) const {
         path_utils::remove_path(temp);
         return false;
     }
+    entry.checkpoint_pending = false;
     return true;
 }
 
-bool TranscriptStore::open_session(
-    const std::string& id,
-    TranscriptOpenResult* result,
+bool TranscriptStore::enforce_session_cap(
+    Entry* entry,
+    std::uint64_t* freed_bytes,
     std::string* error
 ) {
-    BasicLockGuard lock(mutex_);
-    return open_session_locked(id, result, error);
+    if (freed_bytes)
+        *freed_bytes = 0U;
+    const auto retained = retained_bytes(*entry);
+    if (retained <= config_.per_session_bytes)
+        return true;
+    // Ordinary output is append-only. Oversized output pays for one large
+    // prefix trim, leaving a quarter-window for subsequent append-only writes.
+    const auto keep = config_.per_session_bytes - config_.per_session_bytes / 4U;
+    return rotate_to(entry, logical_offset(*entry, retained - keep), freed_bytes, error);
+}
+bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error) {
+    if (!close_output(*entry, error))
+        return false;
+    std::ifstream source(entry->path.c_str(), std::ios::binary);
+    source.seekg(static_cast<std::streamoff>(physical_offset(*entry, from_offset)));
+    const std::string temp = entry->path + ".tmp";
+    TemporaryFile cleanup(temp);
+    std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
+    cleanup.owned = bool(output);
+    if (!source || !output) {
+        if (error)
+            *error = "failed to open transcript rotation files";
+        return false;
+    }
+    auto remaining = retained_bytes(*entry) - physical_offset(*entry, from_offset);
+    char buffer[64U * 1024U];
+    while (remaining) {
+        const auto chunk =
+            static_cast<std::size_t>(std::min<std::uint64_t>(remaining, sizeof(buffer)));
+        source.read(buffer, static_cast<std::streamsize>(chunk));
+        if (source.gcount() != static_cast<std::streamsize>(chunk)) {
+            if (error)
+                *error = "failed to read transcript rotation";
+            return false;
+        }
+        output.write(buffer, static_cast<std::streamsize>(chunk));
+        if (!output) {
+            if (error)
+                *error = "failed to write transcript rotation";
+            return false;
+        }
+        remaining -= chunk;
+    }
+    source.close();
+    output.flush();
+    output.close();
+    if (!output || !path_utils::rename_path(temp, entry->path)) {
+        path_utils::remove_path(temp);
+        if (error)
+            *error = "failed to replace transcript";
+        return false;
+    }
+    return true;
+}
+std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t offset) const {
+    if (offset >= entry.total_bytes)
+        return entry.total_bytes;
+    if (offset <= entry.earliest_offset)
+        return entry.earliest_offset;
+    return logical_offset(
+        entry,
+        floor_utf8_boundary(entry.path, physical_offset(entry, offset), 0U)
+    );
+}
+
+bool TranscriptStore::perform(
+    const std::string& id,
+    const std::function<bool()>& active,
+    const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
+    const std::function<void(Locked&)>& operation
+) {
+    if (active && !active())
+        return false;
+    std::string error;
+    (void)maintenance(on_rotations, &error);
+    for (;;) {
+        const auto entry = find_entry(id, true);
+        bool retired;
+        bool cancelled = false;
+        bool completed = false;
+        {
+            BasicLockGuard lock(entry->mutex);
+            retired = entry->retired.load();
+            if (!retired) {
+                cancelled = active && !active();
+                if (cancelled) {
+                    if (!entry->initialized) {
+                        entry->retired.store(true);
+                        retired = true;
+                    }
+                } else {
+                    Locked view(*this, *entry, on_rotations);
+                    try {
+                        operation(view);
+                    } catch (...) {
+                        publish_accounting(*entry);
+                        view.reconcile();
+                        throw;
+                    }
+                    publish_accounting(*entry);
+                    view.reconcile();
+                    completed = true;
+                    if (!entry->initialized) {
+                        entry->retired.store(true);
+                        retired = true;
+                    }
+                }
+            }
+        }
+        if (retired) {
+            BasicLockGuard catalog(mutex_);
+            const auto current = entries_.find(id);
+            if (current != entries_.end() && current->second == entry) {
+                entries_.erase(current);
+                entry_count_.fetch_sub(1U);
+            }
+            if (cancelled)
+                return false;
+            if (completed)
+                return true;
+            continue;
+        }
+        if (cancelled)
+            return false;
+        break;
+    }
+    (void)maintenance(on_rotations, &error);
+    return true;
+}
+void TranscriptStore::Locked::reconcile() {
+    store_.publish_accounting(entry_);
+    if (on_rotations_ && !rotations_.empty())
+        on_rotations_(rotations_);
+    rotations_.clear();
 }
 
 bool TranscriptStore::Locked::open_session(
@@ -928,193 +1007,177 @@ bool TranscriptStore::Locked::open_session(
     TranscriptOpenResult* result,
     std::string* error
 ) {
-    const bool ok = store_.open_session_locked(id, result, error, &rotations_);
-    reconcile();
-    return ok;
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.open_session_locked(entry_, result, error);
 }
-
-bool TranscriptStore::append(
-    const std::string& id,
-    std::uint64_t from_offset,
-    const std::string& bytes,
-    std::vector<TranscriptRotation>* rotations,
-    std::string* error
-) {
-    BasicLockGuard lock(mutex_);
-    return append_locked(id, from_offset, bytes, rotations, error);
-}
-
 bool TranscriptStore::Locked::append(
     const std::string& id,
-    std::uint64_t from_offset,
+    std::uint64_t from,
     const std::string& bytes,
     std::vector<TranscriptRotation>* rotations,
     std::string* error
 ) {
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
     std::vector<TranscriptRotation> changed;
-    const bool ok = store_.append_locked(id, from_offset, bytes, &changed, error);
+    const bool ok = store_.append_locked(entry_, from, bytes, &changed, error);
     rotations_.insert(rotations_.end(), changed.begin(), changed.end());
     if (rotations)
         rotations->insert(rotations->end(), changed.begin(), changed.end());
     reconcile();
     return ok;
 }
-
-bool TranscriptStore::record_gap(
-    const std::string& id,
-    std::uint64_t from_offset,
-    std::uint64_t to_offset,
-    const std::string& reason,
-    std::string* error
-) {
-    BasicLockGuard lock(mutex_);
-    return record_gap_locked(id, from_offset, to_offset, reason, error);
-}
-
 bool TranscriptStore::Locked::record_gap(
     const std::string& id,
-    std::uint64_t from_offset,
-    std::uint64_t to_offset,
+    std::uint64_t from,
+    std::uint64_t to,
     const std::string& reason,
     std::string* error
 ) {
-    return store_.record_gap_locked(id, from_offset, to_offset, reason, error);
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.record_gap_locked(entry_, from, to, reason, error);
 }
-
-bool TranscriptStore::read(
-    const std::string& id,
-    std::uint64_t from_offset,
-    std::size_t max_bytes,
-    std::string* bytes,
-    std::uint64_t* from,
-    std::uint64_t* total_bytes,
-    std::uint64_t* earliest_offset,
-    std::string* error,
-    std::uint64_t* file_offset
-) {
-    BasicLockGuard lock(mutex_);
-    return read_locked(
-        id,
-        from_offset,
-        max_bytes,
-        bytes,
-        from,
-        total_bytes,
-        earliest_offset,
-        error,
-        file_offset
-    );
-}
-
 bool TranscriptStore::Locked::read(
     const std::string& id,
-    std::uint64_t from_offset,
-    std::size_t max_bytes,
+    std::uint64_t from,
+    std::size_t max,
     std::string* bytes,
-    std::uint64_t* from,
-    std::uint64_t* total_bytes,
-    std::uint64_t* earliest_offset,
+    std::uint64_t* actual_from,
+    std::uint64_t* total,
+    std::uint64_t* earliest,
     std::string* error,
-    std::uint64_t* file_offset
+    std::uint64_t* physical
 ) {
-    return store_.read_locked(
-        id,
-        from_offset,
-        max_bytes,
-        bytes,
-        from,
-        total_bytes,
-        earliest_offset,
-        error,
-        file_offset
-    );
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_
+        .read_locked(entry_, from, max, bytes, actual_from, total, earliest, error, physical);
 }
-
-bool TranscriptStore::rotate_for_quota(
-    const std::string& id,
-    std::uint64_t max_free,
-    std::uint64_t* freed_bytes,
-    std::string* error
-) {
-    BasicLockGuard lock(mutex_);
-    return rotate_for_quota_locked(id, max_free, freed_bytes, error);
-}
-
 bool TranscriptStore::Locked::rotate_for_quota(
     const std::string& id,
-    std::uint64_t max_free,
-    std::uint64_t* freed_bytes,
+    std::uint64_t max,
+    std::uint64_t* freed,
     std::string* error
 ) {
-    std::uint64_t freed = 0U;
-    const bool ok = store_.rotate_for_quota_locked(id, max_free, &freed, error);
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    std::uint64_t reclaimed = 0U;
+    const bool ok = store_.rotate_for_quota_locked(entry_, max, &reclaimed, error);
     if (freed)
-        rotations_.push_back(TranscriptRotation(id, freed));
-    if (freed_bytes)
-        *freed_bytes = freed;
+        *freed = reclaimed;
+    if (reclaimed)
+        rotations_.push_back(TranscriptRotation(id, reclaimed));
     reconcile();
     return ok;
 }
-
-bool TranscriptStore::seal(
-    const std::string& id,
-    const remote_exec::wire::TranscriptSeal& value,
-    std::string* error
-) {
-    BasicLockGuard lock(mutex_);
-    return seal_locked(id, value, error);
-}
-
 bool TranscriptStore::Locked::seal(
     const std::string& id,
     const remote_exec::wire::TranscriptSeal& value,
     std::string* error
 ) {
-    const bool ok = store_.seal_locked(id, value, error, &rotations_);
-    reconcile();
-    return ok;
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.seal_locked(entry_, value, error);
 }
-
-bool TranscriptStore::offsets(
-    const std::string& id,
-    std::uint64_t* earliest_offset,
-    std::uint64_t* total_bytes,
-    std::string* error
-) const {
-    BasicLockGuard lock(mutex_);
-    return offsets_locked(id, earliest_offset, total_bytes, error);
-}
-
 bool TranscriptStore::Locked::offsets(
     const std::string& id,
-    std::uint64_t* earliest_offset,
-    std::uint64_t* total_bytes,
+    std::uint64_t* earliest,
+    std::uint64_t* total,
     std::string* error
 ) const {
-    return store_.offsets_locked(id, earliest_offset, total_bytes, error);
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.offsets_locked(entry_, earliest, total, error);
 }
-
-bool TranscriptStore::perform(
-    const std::function<bool()>& active,
-    const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
-    const std::function<void(Locked&)>& operation
+bool TranscriptStore::open_session(
+    const std::string& id,
+    TranscriptOpenResult* result,
+    std::string* error
 ) {
-    BasicLockGuard lock(mutex_);
-    if (active && !active())
-        return false;
-    Locked view(*this, on_rotations);
-    try {
-        operation(view);
-    } catch (...) {
-        view.reconcile();
-        throw;
-    }
-    view.reconcile();
-    return true;
+    bool ok = false;
+    perform(id, {}, {}, [&](Locked& view) { ok = view.open_session(id, result, error); });
+    return ok;
 }
-
-void TranscriptStore::Locked::reconcile() {
-    if (on_rotations_ && !rotations_.empty())
-        on_rotations_(rotations_);
-    rotations_.clear();
+bool TranscriptStore::append(
+    const std::string& id,
+    std::uint64_t from,
+    const std::string& bytes,
+    std::vector<TranscriptRotation>* rotations,
+    std::string* error
+) {
+    bool ok = false;
+    perform(
+        id,
+        {},
+        [rotations](const std::vector<TranscriptRotation>& value) {
+            if (rotations)
+                rotations->insert(rotations->end(), value.begin(), value.end());
+        },
+        [&](Locked& view) { ok = view.append(id, from, bytes, nullptr, error); }
+    );
+    return ok;
+}
+bool TranscriptStore::record_gap(
+    const std::string& id,
+    std::uint64_t from,
+    std::uint64_t to,
+    const std::string& reason,
+    std::string* error
+) {
+    bool ok = false;
+    perform(id, {}, {}, [&](Locked& view) { ok = view.record_gap(id, from, to, reason, error); });
+    return ok;
+}
+bool TranscriptStore::read(
+    const std::string& id,
+    std::uint64_t from,
+    std::size_t max,
+    std::string* bytes,
+    std::uint64_t* actual_from,
+    std::uint64_t* total,
+    std::uint64_t* earliest,
+    std::string* error,
+    std::uint64_t* physical
+) {
+    bool ok = false;
+    perform(id, {}, {}, [&](Locked& view) {
+        ok = view.read(id, from, max, bytes, actual_from, total, earliest, error, physical);
+    });
+    return ok;
+}
+bool TranscriptStore::rotate_for_quota(
+    const std::string& id,
+    std::uint64_t max,
+    std::uint64_t* freed,
+    std::string* error
+) {
+    bool ok = false;
+    perform(id, {}, {}, [&](Locked& view) { ok = view.rotate_for_quota(id, max, freed, error); });
+    return ok;
+}
+bool TranscriptStore::seal(
+    const std::string& id,
+    const remote_exec::wire::TranscriptSeal& value,
+    std::string* error
+) {
+    bool ok = false;
+    perform(id, {}, {}, [&](Locked& view) { ok = view.seal(id, value, error); });
+    return ok;
+}
+bool TranscriptStore::offsets(
+    const std::string& id,
+    std::uint64_t* earliest,
+    std::uint64_t* total,
+    std::string* error
+) const {
+    const auto entry = find_entry(id, false);
+    if (!entry) {
+        if (error)
+            *error = "unknown transcript";
+        return false;
+    }
+    BasicLockGuard lock(entry->mutex);
+    return !entry->retired.load() && offsets_locked(*entry, earliest, total, error);
 }

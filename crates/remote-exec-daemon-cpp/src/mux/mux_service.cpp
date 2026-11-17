@@ -338,3 +338,32 @@ void MuxService::on_closed(std::uint64_t id) {
         reverse_closed(reverse_hello_complete);
     }
 }
+
+std::function<void()> MuxService::transcript_maintenance() const {
+    const auto store = session_options_.transcript_store;
+    const auto ownership = ownership_;
+    return [store, ownership]() {
+        if (!store)
+            return;
+        std::string error;
+        if (!store->maintain(
+                [ownership](const std::vector<TranscriptRotation>& rotations) {
+                    // Called under the selected archive's lock, so a replacement
+                    // claim cannot overtake cleanup accounting for the same ID.
+                    for (const auto& rotation : rotations) {
+                        const auto token = ownership->transcript_token(rotation.session_id);
+                        if (rotation.removed)
+                            ownership->release_transcript(rotation.session_id, token);
+                        else
+                            ownership->subtract_transcript_bytes_for_session(
+                                rotation.session_id,
+                                rotation.freed_bytes,
+                                token
+                            );
+                    }
+                },
+                &error
+            ))
+            log_message(LOG_WARN, "transcript", error);
+    };
+}

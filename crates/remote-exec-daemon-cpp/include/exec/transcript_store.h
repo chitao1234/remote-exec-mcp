@@ -1,6 +1,7 @@
 #pragma once
 
 #include "generated/wire_types.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "platform/basic_mutex.h"
+#include "platform/scoped_file.h"
 
 struct TranscriptGap {
     TranscriptGap() : from_offset(0U), to_offset(0U), reason() {}
@@ -44,6 +46,8 @@ struct TranscriptRotation {
 
 // Bounded agent-facing transcript store for the daemon transcript sink.
 class TranscriptStore {
+    struct Entry;
+
 public:
     struct Config {
         Config()
@@ -156,18 +160,28 @@ public:
         friend class TranscriptStore;
         Locked(
             TranscriptStore& store,
+            Entry& entry,
             const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations
         )
-            : store_(store), on_rotations_(on_rotations) {}
+            : store_(store), entry_(entry), on_rotations_(on_rotations) {}
         void reconcile();
         TranscriptStore& store_;
+        Entry& entry_;
         const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations_;
         std::vector<TranscriptRotation> rotations_;
     };
 
-    // Execute a single synchronous operation after its cancellation/lease check.
-    // No caller may retain the stack view or invoke locking public APIs here.
+    // One archive owns its entire synchronous operation, including claims and
+    // accounting. Never acquire the catalog or another archive lock in this view.
+    bool maintain(
+        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
+        std::string* error
+    ) {
+        return maintenance(on_rotations, error);
+    }
+
     bool perform(
+        const std::string& id,
         const std::function<bool()>& active,
         const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
         const std::function<void(Locked&)>& operation
@@ -177,7 +191,8 @@ private:
     struct Entry {
         Entry()
             : id(), path(), total_bytes(0U), earliest_offset(0U), seal(), created_at_ms(0U),
-              last_touched_ms(0U), gaps() {}
+              last_touched_ms(0U), gaps(), retired(false), retained(0U), touched(0U),
+              inactive(false), initialized(false), checkpoint_pending(false) {}
 
         std::string id;
         std::string path;
@@ -187,30 +202,39 @@ private:
         std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
+        BasicMutex mutex;
+        ScopedFile output;
+        std::string io_error;
+        std::atomic<bool> retired;
+        std::atomic<std::uint64_t> retained;
+        std::atomic<std::uint64_t> touched;
+        std::atomic<bool> inactive;
+        bool initialized;
+        bool checkpoint_pending;
     };
 
     bool open_session_locked(
-        const std::string& id,
+        Entry& entry,
         TranscriptOpenResult* result,
         std::string* error,
         std::vector<TranscriptRotation>* rotations = nullptr
     );
     bool append_locked(
-        const std::string& id,
+        Entry& entry,
         std::uint64_t from_offset,
         const std::string& bytes,
         std::vector<TranscriptRotation>* rotations,
         std::string* error
     );
     bool record_gap_locked(
-        const std::string& id,
+        Entry& entry,
         std::uint64_t from_offset,
         std::uint64_t to_offset,
         const std::string& reason,
         std::string* error
     );
     bool read_locked(
-        const std::string& id,
+        Entry& entry,
         std::uint64_t from_offset,
         std::size_t max_bytes,
         std::string* bytes,
@@ -221,30 +245,35 @@ private:
         std::uint64_t* file_offset = nullptr
     );
     bool rotate_for_quota_locked(
-        const std::string& id,
+        Entry& entry,
         std::uint64_t max_free,
         std::uint64_t* freed_bytes,
         std::string* error
     );
     bool seal_locked(
-        const std::string& id,
+        Entry& entry,
         const remote_exec::wire::TranscriptSeal& value,
         std::string* error,
         std::vector<TranscriptRotation>* rotations = nullptr
     );
     bool offsets_locked(
-        const std::string& id,
+        Entry& entry,
         std::uint64_t* earliest_offset,
         std::uint64_t* total_bytes,
         std::string* error
     ) const;
 
-    bool cleanup_expired(
-        std::vector<TranscriptRotation>* rotations = nullptr,
-        std::string* error = nullptr
+    std::shared_ptr<Entry> find_entry(const std::string& id, bool create) const;
+    std::vector<std::shared_ptr<Entry>> entry_snapshot() const;
+    void publish_accounting(Entry& entry);
+    bool maintenance(
+        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
+        std::string* error
     );
+    bool flush(Entry& entry, std::string* error);
+    bool close_output(Entry& entry, std::string* error);
+    bool remove_entry(Entry& entry, std::string* error);
     void load_existing();
-    bool enforce_total_cap(std::vector<TranscriptRotation>* rotations, std::string* error);
     bool enforce_session_cap(Entry* entry, std::uint64_t* freed_bytes, std::string* error);
     bool rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error);
     std::uint64_t aligned_offset(const Entry& entry, std::uint64_t offset) const;
@@ -257,9 +286,14 @@ private:
         std::uint64_t* freed_bytes,
         std::string* error
     );
-    bool persist(const Entry& entry) const;
+    bool persist(Entry& entry) const;
 
     mutable BasicMutex mutex_;
     Config config_;
-    std::map<std::string, Entry> entries_;
+    // Catalog lock never nests with Entry::mutex; cached statistics are only
+    // maintenance hints, rechecked under the selected archive's operation lock.
+    mutable std::map<std::string, std::shared_ptr<Entry>> entries_;
+    std::atomic<std::uint64_t> retained_bytes_{0U};
+    std::atomic<std::uint64_t> last_cleanup_ms_{0U};
+    mutable std::atomic<std::size_t> entry_count_{0U};
 };
