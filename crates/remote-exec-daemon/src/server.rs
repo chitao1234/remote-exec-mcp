@@ -16,17 +16,13 @@ where
     F: Future<Output = ()> + Send,
 {
     let state = Arc::new(state);
-    let mux_registry = Arc::new(
-        crate::mux::MuxRegistry::new(
-            daemon_config.ownership_limits(),
-            daemon_config.allowed_brokers.clone(),
-            None,
-        )
-        .with_connection_policy(
-            daemon_config.liveness,
-            std::time::Duration::from_secs(daemon_config.broker_disconnect_ttl_seconds),
-        ),
-    );
+    let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
+        daemon_config.ownership_limits(),
+        daemon_config.allowed_brokers.clone(),
+        None,
+        daemon_config.liveness,
+        std::time::Duration::from_secs(daemon_config.broker_disconnect_ttl_seconds),
+    ));
     let mux_shutdown = CancellationToken::new();
     let mux_handler = crate::mux::accept_handler(
         state.clone(),

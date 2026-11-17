@@ -38,7 +38,13 @@ enum ConnectionEntry {
 
 impl Default for MuxRegistry {
     fn default() -> Self {
-        Self::new(OwnershipLimits::default(), None, None)
+        Self::new(
+            OwnershipLimits::default(),
+            None,
+            None,
+            Default::default(),
+            Duration::from_secs(3600),
+        )
     }
 }
 
@@ -47,17 +53,19 @@ impl MuxRegistry {
         limits: OwnershipLimits,
         allowed_brokers: Option<Vec<String>>,
         expected_broker_id: Option<String>,
+        liveness: remote_exec_mux::LivenessConfig,
+        disconnect_ttl: Duration,
     ) -> Self {
         let ownership = Ownership::new(limits);
         Self {
             transcript_maintenance: tokio::sync::OnceCell::new(),
             connections: Mutex::new(HashMap::new()),
-            forwards: ForwardRegistry::new(Duration::from_secs(10)),
+            forwards: ForwardRegistry::new(disconnect_ttl),
             ownership,
             allowed_brokers,
             expected_broker_id,
-            liveness: Default::default(),
-            disconnect_ttl: Duration::from_secs(3600),
+            liveness,
+            disconnect_ttl,
         }
     }
 
@@ -107,16 +115,6 @@ impl MuxRegistry {
         self.expected_broker_id
             .as_ref()
             .is_none_or(|expected| expected == broker_id)
-    }
-
-    pub(crate) fn with_connection_policy(
-        mut self,
-        liveness: remote_exec_mux::LivenessConfig,
-        disconnect_ttl: Duration,
-    ) -> Self {
-        self.liveness = liveness;
-        self.disconnect_ttl = disconnect_ttl;
-        self
     }
 
     pub(crate) fn current_connection(&self, broker_id: &str) -> Option<String> {
@@ -343,6 +341,8 @@ mod tests {
             OwnershipLimits::default(),
             Some(vec!["broker-a".to_string()]),
             None,
+            Default::default(),
+            Duration::from_secs(3600),
         );
         assert!(registry.broker_allowed("broker-a"));
         assert!(!registry.broker_allowed("broker-b"));
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn empty_allowlist_keeps_plaintext_compatibility() {
-        let registry = MuxRegistry::new(OwnershipLimits::default(), None, None);
+        let registry = MuxRegistry::default();
         assert!(registry.broker_allowed("any"));
     }
 }

@@ -178,10 +178,12 @@ struct ForwardPreparation {
 MuxForwardRegistry::MuxForwardRegistry(
     const std::shared_ptr<MuxOwnership>& ownership,
     EventLoop* loop,
-    std::uint64_t grace_ms
+    std::uint64_t detached_retention_ms
 )
-    : ownership_(ownership), loop_(loop), grace_ms_(grace_ms),
-      sweep_interval_ms_(std::max<std::uint64_t>(1U, std::min<std::uint64_t>(grace_ms, 1000U))),
+    : ownership_(ownership), loop_(loop), detached_retention_ms_(detached_retention_ms),
+      sweep_interval_ms_(
+          std::max<std::uint64_t>(1U, std::min<std::uint64_t>(detached_retention_ms, 1000U))
+      ),
       sweep_timer_(0U), stopping_(false) {
 }
 MuxForwardRegistry::~MuxForwardRegistry() {
@@ -380,22 +382,30 @@ void MuxForwardRegistry::sweep_expired() {
     {
         BasicLockGuard lock(mutex_);
         sweep_timer_ = 0U;
-        const auto now = platform::monotonic_ms();
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            const auto role = it->second;
-            if (role->phase == MuxForwardRole::Phase::Detached
-                && now - role->detached_at_ms >= grace_ms_) {
-                role->phase = MuxForwardRole::Phase::Closed;
-                role->listener.reset();
-                role->udp_socket.reset();
-                role->quota.reset();
-                it = entries_.erase(it);
-            } else
-                ++it;
-        }
+        expire_detached_locked(platform::monotonic_ms());
     }
     schedule_sweep();
 }
+void MuxForwardRegistry::expire_detached_locked(std::uint64_t now_ms) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        const auto role = it->second;
+        if (role->phase == MuxForwardRole::Phase::Detached && now_ms >= role->detached_at_ms
+            && now_ms - role->detached_at_ms >= detached_retention_ms_) {
+            role->phase = MuxForwardRole::Phase::Closed;
+            role->listener.reset();
+            role->udp_socket.reset();
+            role->quota.reset();
+            it = entries_.erase(it);
+        } else
+            ++it;
+    }
+}
+#ifdef REMOTE_EXEC_CPP_TESTING
+void MuxForwardRegistry::expire_detached_for_testing(std::uint64_t now_ms) {
+    BasicLockGuard lock(mutex_);
+    expire_detached_locked(now_ms);
+}
+#endif
 
 namespace {
 remote_exec::wire::ForwardRegisterAck registration_ack(

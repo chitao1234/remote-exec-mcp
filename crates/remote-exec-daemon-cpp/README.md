@@ -45,7 +45,7 @@ The table describes the wire capabilities the daemon provides.
 | Patching | Codex-style `apply_patch`; the complete patch is parsed before any write, then valid actions run sequentially. Actions are not transactional across the whole patch. |
 | Images | PNG, JPEG, and WebP passthrough without resizing. `detail` is accepted for protocol compatibility and has no effect. |
 | Transfers | Regular files, directory trees, and multi-source transfers over yamux with destination-owned placement. Transfer compression is not implemented. |
-| Port forwarding | Yamux TCP/UDP forwarding, including listener grace, reconnect re-registration, and resource limits. |
+| Port forwarding | Yamux TCP/UDP forwarding, including listener retention, reconnect re-registration, and resource limits. |
 | Hidden file tools | `read`, `write`, and `edit` with shared semantics and wire error codes. |
 | Text encoding | Optional. When built in and enabled in config, text tools decode and re-encode legacy encodings instead of requiring UTF-8. |
 

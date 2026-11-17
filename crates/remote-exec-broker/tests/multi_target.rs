@@ -218,7 +218,7 @@ async fn forward_ports_release_remote_listeners_when_broker_stops() {
 
 #[tokio::test]
 async fn forward_ports_release_remote_listeners_after_broker_crash() {
-    let daemon_a = support::DaemonFixture::spawn(DEFAULT_TEST_TARGET).await;
+    let daemon_a = support::DaemonFixture::spawn_with_disconnect_ttl(DEFAULT_TEST_TARGET, 1).await;
     let daemon_b = support::DaemonFixture::spawn("builder-b").await;
     let mut broker = support::HttpBrokerFixture::spawn(&daemon_a, &daemon_b).await;
     let client = RemoteExecClient::connect(Connection::StreamableHttp {
@@ -251,7 +251,7 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
 
     broker.kill().await;
 
-    support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(15)).await;
+    support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(5)).await;
 
     let reopened_broker = support::BrokerFixture::spawn(&daemon_a, &daemon_b).await;
     let reopened = reopened_broker

@@ -33,7 +33,7 @@ public:
     MuxForwardRegistry(
         const std::shared_ptr<MuxOwnership>& ownership,
         EventLoop* loop,
-        std::uint64_t grace_ms
+        std::uint64_t detached_retention_ms
     );
     ~MuxForwardRegistry();
     void set_self(const std::weak_ptr<MuxForwardRegistry>& self);
@@ -53,6 +53,9 @@ public:
         const std::function<void()>& done
     );
     void evict_owner(const std::string& owner_token, const std::function<void()>& done);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    void expire_detached_for_testing(std::uint64_t now_ms);
+#endif
 
     void shutdown();
 
@@ -60,9 +63,10 @@ private:
     typedef std::tuple<std::string, std::string, bool> Key;
     void schedule_sweep();
     void sweep_expired();
+    void expire_detached_locked(std::uint64_t now_ms);
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;
-    std::uint64_t grace_ms_;
+    std::uint64_t detached_retention_ms_;
     std::uint64_t sweep_interval_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;

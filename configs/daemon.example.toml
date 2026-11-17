@@ -48,6 +48,8 @@ allow_login_shell = true
 # Keep a disconnected broker's retained runtime resources for one hour.
 # Reconnecting with the same verified identity cancels expiry. On expiry the
 # daemon evicts remaining sessions/resources, including unacknowledged replay.
+# Detached forward listeners use the same retention period. Each listener must
+# be registered again to retain it; reconnecting alone does not renew it.
 #broker_disconnect_ttl_seconds = 3600
 
 # Total accepted connections, including TLS/candidate handshakes and active mux.

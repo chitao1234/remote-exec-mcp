@@ -38,6 +38,7 @@
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
+#include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "rpc/mux_rpc.h"
 #include "rpc/rpc_failures.h"
@@ -288,6 +289,31 @@ void activate_candidate(
     TEST_ASSERT(Json::parse(bytes_string(body)).at("connection_id") == welcome.at("connection_id"));
     TEST_ASSERT(client.finish_stream(control));
     pump(client, fd);
+}
+
+int connect_mux_service(
+    MuxService& service,
+    EventLoop& loop,
+    std::uint64_t id,
+    const std::string& principal,
+    Connection& client
+) {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    on_loop(loop, [&]() {
+        TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(sockets[0])), ""));
+    });
+    reset_pending_events();
+    std::uint32_t control;
+    TEST_ASSERT(client.open_stream(&control));
+    send_json(client, sockets[1], control, MessageKind::Hello, hello_body(principal));
+    MessageKind kind;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, sockets[1], control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, sockets[1], control, body);
+    return sockets[1];
 }
 
 std::string read_text_file(const test_fs::path& path);
@@ -3796,6 +3822,117 @@ void test_forward_role_retirement_across_loops() {
     second_thread.join();
 }
 
+void test_forward_listeners_follow_configured_retention() {
+    const DaemonConfig defaults{};
+    for (const auto ttl_seconds : {defaults.broker_disconnect_ttl_seconds, 20UL}) {
+        DaemonConfig config;
+        config.target = "forward-retention";
+        config.broker_disconnect_ttl_seconds = ttl_seconds;
+        config.max_forward_streams_per_broker = 1UL;
+        AppMetadata metadata;
+        metadata.daemon_instance_id = "forward-retention-instance";
+        EventLoop loop;
+        BlockingPool pool(1U, 8U);
+        MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {});
+        std::thread worker([&]() { loop.run(); });
+        const auto expect_bound = [](const std::string& endpoint) {
+            bool occupied = false;
+            try {
+                UniqueSocket unexpected(bind_port_forward_socket(endpoint, "tcp"));
+            } catch (const PortForwardError& error) {
+                TEST_ASSERT(error.code() == "port_in_use");
+                occupied = true;
+            }
+            TEST_ASSERT(occupied);
+        };
+
+        Connection first(Mode::Client);
+        const auto first_fd = connect_mux_service(service, loop, 1U, "same-owner", first);
+        const auto owner = service.observe("same-owner")->owner;
+        std::deque<Event> pending;
+        std::string endpoint;
+        TEST_ASSERT(register_forward(
+            first,
+            first_fd,
+            &pending,
+            1U,
+            "retained-listener",
+            remote_exec::wire::ForwardRole::Listen,
+            remote_exec::wire::ForwardProtocol::Tcp,
+            "127.0.0.1:0",
+            "127.0.0.1:9",
+            &endpoint
+        ));
+        on_loop(loop, [&]() { service.close_shard(0U); });
+        ::close(first_fd);
+        const auto detached = platform::monotonic_ms();
+        // Exercise the former ten-second expiry using the real service's
+        // registry and bound socket, without waiting for wall-clock time.
+        on_loop(loop, [&]() { service.expire_detached_forwards_for_testing(detached + 11000U); });
+        expect_bound(endpoint);
+        Connection resumed(Mode::Client);
+        const auto resumed_fd = connect_mux_service(service, loop, 2U, "same-owner", resumed);
+        TEST_ASSERT(service.observe("same-owner")->owner == owner);
+        pending.clear();
+        std::string recovered;
+        TEST_ASSERT(register_forward(
+            resumed,
+            resumed_fd,
+            &pending,
+            1U,
+            "retained-listener",
+            remote_exec::wire::ForwardRole::Listen,
+            remote_exec::wire::ForwardProtocol::Tcp,
+            endpoint,
+            "127.0.0.1:9",
+            &recovered
+        ));
+        TEST_ASSERT(recovered == endpoint);
+
+        on_loop(loop, [&]() { service.close_shard(0U); });
+        ::close(resumed_fd);
+        const auto orphaned = platform::monotonic_ms();
+        Connection unclaimed(Mode::Client);
+        const auto unclaimed_fd = connect_mux_service(service, loop, 3U, "same-owner", unclaimed);
+        TEST_ASSERT(service.observe("same-owner")->owner == owner);
+        const auto ttl_ms = static_cast<std::uint64_t>(ttl_seconds) * 1000U;
+        on_loop(loop, [&]() {
+            service.expire_detached_forwards_for_testing(orphaned + ttl_ms - 1000U);
+        });
+        expect_bound(endpoint);
+        // Reconnecting the owner cancels its disconnect deadline but does not
+        // renew a listener whose forward ID was never registered again.
+        on_loop(loop, [&]() {
+            service.expire_owners_for_testing(orphaned + ttl_ms + 1U);
+            TEST_ASSERT(!owner->expired.load());
+            service.expire_detached_forwards_for_testing(orphaned + ttl_ms + 1U);
+        });
+        UniqueSocket released(bind_port_forward_socket(endpoint, "tcp"));
+        released.reset();
+        pending.clear();
+        TEST_ASSERT(register_forward(
+            unclaimed,
+            unclaimed_fd,
+            &pending,
+            1U,
+            "replacement-listener",
+            remote_exec::wire::ForwardRole::Listen,
+            remote_exec::wire::ForwardProtocol::Tcp,
+            endpoint,
+            "127.0.0.1:9",
+            &recovered
+        ));
+        TEST_ASSERT(recovered == endpoint); // Expiry also released the one-role quota.
+        native_ping(unclaimed, unclaimed_fd, 701U);
+        on_loop(loop, [&]() {
+            service.close_all();
+            loop.stop();
+        });
+        worker.join();
+        ::close(unclaimed_fd);
+    }
+}
+
 void test_broker_liveness_and_disconnected_owner_deadlines() {
     DaemonConfig config;
     config.target = "liveness-test";
@@ -3812,26 +3949,8 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     std::vector<EventLoop*> loops{&loop};
     MuxService service(config, metadata, nullptr, &pool, loops, [](std::size_t) {});
     std::thread worker([&]() { loop.run(); });
-    auto connect = [&](std::uint64_t id, const std::string& principal, Connection& client) {
-        int pair[2];
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-        TEST_ASSERT(socket_set_nonblocking(pair[0], true));
-        on_loop(loop, [&]() {
-            TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(pair[0])), ""));
-        });
-        reset_pending_events();
-        std::uint32_t control = 0U;
-        TEST_ASSERT(client.open_stream(&control));
-        send_json(client, pair[1], control, MessageKind::Hello, hello_body(principal));
-        MessageKind kind = MessageKind::Error;
-        std::vector<std::uint8_t> body;
-        TEST_ASSERT(read_one(client, pair[1], control, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::Welcome);
-        activate_candidate(client, pair[1], control, body);
-        return pair[1];
-    };
     Connection blackhole(Mode::Client);
-    const auto silent_fd = connect(1U, "blackhole", blackhole);
+    const auto silent_fd = connect_mux_service(service, loop, 1U, "blackhole", blackhole);
     std::shared_ptr<MuxBrokerOwner> silent_owner;
     on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
     // Stop servicing the transport while it stays open: daemon probes must
@@ -3842,7 +3961,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     TEST_ASSERT(silent_owner->expired.load());
     ::close(silent_fd);
     Connection responsive(Mode::Client);
-    const auto responsive_fd = connect(2U, "responsive", responsive);
+    const auto responsive_fd = connect_mux_service(service, loop, 2U, "responsive", responsive);
     std::shared_ptr<MuxBrokerOwner> responsive_owner;
     on_loop(loop, [&]() { responsive_owner = service.observe("responsive")->owner; });
     // Client processing answers native Ping even with no business output.
@@ -4354,6 +4473,7 @@ int main(int argc, char** argv) {
     test_transfer_roundtrip_over_mux();
     test_exec_rpc_over_mux();
     test_exec_abandon_lifecycle(argv[0]);
+    test_forward_listeners_follow_configured_retention();
     test_broker_liveness_and_disconnected_owner_deadlines();
     test_exec_global_cap_reports_daemon_details();
     test_forward_quota_details_over_mux();

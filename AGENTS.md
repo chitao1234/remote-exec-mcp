@@ -230,6 +230,10 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 - Forwarding reconnect preserves the forward and future listen-side traffic when
   only broker-daemon transport is lost and the daemon stays alive. Active TCP
   streams and UDP per-peer connector state are not preserved.
+- Detached forward listeners use `broker_disconnect_ttl_seconds` for retention.
+  Reconnecting the broker owner cancels owner expiry; only registering a retained
+  forward again cancels that listener's detached expiry. Unclaimed listeners
+  still expire after a broker restart that loses its in-memory forward IDs.
 - Keep Rust and C++ daemon behavior aligned for MCP behavior and the
   broker-daemon protocol. Report capability differences through target metadata
   or documented errors.

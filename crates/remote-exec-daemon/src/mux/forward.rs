@@ -41,7 +41,7 @@ pub(crate) struct ForwardManager {
 /// Forward records outlive the individual registration/removal waiter.
 pub(crate) struct ForwardRegistry {
     entries: Mutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
-    grace: std::time::Duration,
+    detached_retention: std::time::Duration,
     jobs: StdMutex<JoinSet<()>>,
 }
 
@@ -183,10 +183,10 @@ impl RetainedForward {
 }
 
 impl ForwardRegistry {
-    pub(crate) fn new(grace: std::time::Duration) -> Arc<Self> {
+    pub(crate) fn new(detached_retention: std::time::Duration) -> Arc<Self> {
         let registry = Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
-            grace,
+            detached_retention,
             jobs: StdMutex::new(JoinSet::new()),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -288,7 +288,7 @@ impl ForwardRegistry {
     async fn sweep_expired(self: &Arc<Self>) {
         let entries = self.entries.lock().await;
         let expired_at = std::time::Instant::now()
-            .checked_sub(self.grace)
+            .checked_sub(self.detached_retention)
             .unwrap_or_else(std::time::Instant::now);
         for entry in entries.values() {
             let mut state = entry.state();
@@ -1379,6 +1379,42 @@ mod lifecycle_tests {
             ))
             .unwrap()
             .clone()
+    }
+
+    #[tokio::test]
+    async fn default_retention_keeps_a_detached_listener_past_ten_seconds_for_takeover() {
+        let mut manager = manager(1);
+        Arc::get_mut(&mut manager).unwrap().registry =
+            crate::mux::registry::MuxRegistry::default().forwards();
+        let request = registration("retained", ForwardRole::Listen);
+        let endpoint = manager.register(request.clone()).await.unwrap().unwrap();
+        let entry = record(&manager, "retained", ForwardRole::Listen).await;
+        manager.release_all().await;
+        if let ForwardState::Open(open) = &mut *entry.state() {
+            open.detached_at = Some(std::time::Instant::now() - Duration::from_secs(11));
+        } else {
+            panic!("accepted listener must remain retained after detach");
+        }
+        manager.registry.sweep_expired().await;
+        assert!(!entry.closed.is_cancelled());
+        assert!(std::net::TcpListener::bind(&endpoint).is_err());
+        // A new connection takes the same socket without allocating a slot.
+        let replacement = Arc::new(ForwardManager::new(
+            manager.handle.clone(),
+            CancellationToken::new(),
+            "replacement".into(),
+            manager.broker_id.clone(),
+            manager.ownership.clone(),
+            manager.registry.clone(),
+            ForwardRuntimeLimits {
+                connect_timeout: Duration::from_secs(1),
+                max_active_tcp_streams: 8,
+                max_udp_peers: 8,
+            },
+        ));
+        assert_eq!(replacement.register(request).await.unwrap(), Some(endpoint));
+        replacement.remove("retained").await;
+        assert!(entry.closed.is_cancelled());
     }
 
     #[tokio::test]

@@ -724,6 +724,65 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
 }
 
 #[tokio::test]
+async fn reconnected_owner_does_not_renew_an_unclaimed_listener_past_its_configured_ttl() {
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "broker_disconnect_ttl_seconds = 1\nmax_forward_streams_per_broker = 1\n",
+    )
+    .await;
+    let mut first = support::mux_client::connect(fixture.addr, "unclaimed-forward").await;
+    first
+        .send_control(
+            MessageKind::ForwardRegister,
+            &ForwardRegister {
+                forward_id: "orphan".into(),
+                role: ForwardRole::Listen,
+                protocol: ForwardProtocol::Tcp,
+                listen_endpoint: "127.0.0.1:0".into(),
+                connect_endpoint: "127.0.0.1:9".into(),
+            },
+        )
+        .await;
+    let ack: ForwardRegisterAck = first.read_control(MessageKind::ForwardRegisterAck).await;
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let bound = ack.listen_endpoint.unwrap();
+    // Replacement keeps the resource owner alive, but never claims this ID.
+    let mut replacement = support::mux_client::connect(fixture.addr, "unclaimed-forward").await;
+    first.client.close();
+    assert!(TcpListener::bind(&bound).await.is_err());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(listener) = TcpListener::bind(&bound).await {
+                drop(listener);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("detached expiry must run even though the owner reconnected");
+    // Actual listener cleanup returns its slot to the same still-connected owner.
+    replacement
+        .send_control(
+            MessageKind::ForwardRegister,
+            &ForwardRegister {
+                forward_id: "replacement".into(),
+                role: ForwardRole::Listen,
+                protocol: ForwardProtocol::Tcp,
+                listen_endpoint: bound.clone(),
+                connect_endpoint: "127.0.0.1:9".into(),
+            },
+        )
+        .await;
+    let ack: ForwardRegisterAck = replacement
+        .read_control(MessageKind::ForwardRegisterAck)
+        .await;
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(ack.listen_endpoint, Some(bound));
+}
+
+#[tokio::test]
 async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
     use remote_exec_proto::wire_contract::DatagramHeader;
     use std::time::Duration;

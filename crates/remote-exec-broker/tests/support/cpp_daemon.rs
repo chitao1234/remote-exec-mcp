@@ -676,7 +676,7 @@ pub struct CrashableCppDaemonBrokerFixture {
 }
 
 impl CrashableCppDaemonBrokerFixture {
-    pub async fn spawn() -> Option<Self> {
+    pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
         let daemon_binary = match cpp_daemon_binary() {
             Some(path) => path,
             None => {
@@ -698,7 +698,7 @@ impl CrashableCppDaemonBrokerFixture {
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
         let daemon_config_body = format!(
-            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+            "target = {CPP_TARGET}\nlisten_host = 127.0.0.1\nlisten_port = 0\ndefault_workdir = {}\ntest_bound_addr_file = {}\nexec_replay_dir = {}\nstate_dir = {}\n{extra_daemon_config}",
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&daemon_bound_addr_file),
             cpp_config_path(&replay_dir),

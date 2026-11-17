@@ -37,9 +37,11 @@ MuxService::MuxService(
       )),
       forward_registry_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
       active_(), listener_connections_(), reverse_closed_(), current_() {
-    forward_registry_.reset(
-        new MuxForwardRegistry(ownership_, loops_.empty() ? nullptr : loops_[0], 10000U)
-    );
+    forward_registry_.reset(new MuxForwardRegistry(
+        ownership_,
+        loops_.empty() ? nullptr : loops_[0],
+        broker_disconnect_ttl_ms_
+    ));
     forward_registry_->set_self(std::weak_ptr<MuxForwardRegistry>(forward_registry_));
     session_options_.config = &config;
     session_options_.metadata = &metadata;
@@ -256,6 +258,9 @@ void MuxService::expire_owner(
 }
 
 #ifdef REMOTE_EXEC_CPP_TESTING
+void MuxService::expire_detached_forwards_for_testing(std::uint64_t now_ms) {
+    forward_registry_->expire_detached_for_testing(now_ms);
+}
 void MuxService::expire_owners_for_testing(std::uint64_t now_ms) {
     std::vector<std::pair<std::string, std::shared_ptr<MuxBrokerOwner>>> candidates;
     {

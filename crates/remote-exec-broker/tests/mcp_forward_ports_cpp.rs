@@ -1349,7 +1349,11 @@ async fn cpp_mux_tcp_forward_reports_bind_conflict() {
 
 #[tokio::test]
 async fn real_cpp_daemon_releases_listener_after_broker_crash() {
-    let Some(mut fixture) = CrashableCppDaemonBrokerFixture::spawn().await else {
+    let Some(mut fixture) = CrashableCppDaemonBrokerFixture::spawn_with_daemon_config(
+        "broker_disconnect_ttl_seconds = 1\n",
+    )
+    .await
+    else {
         return;
     };
 
@@ -1378,20 +1382,9 @@ async fn real_cpp_daemon_releases_listener_after_broker_crash() {
 
     fixture.kill_broker().await;
 
-    // The C++ daemon retains the listener for a 10-second grace window. It is
-    // still bound but not accepting; after expiry the port is released.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let during_grace = tokio::net::TcpStream::connect(&listen_endpoint).await;
-    assert!(
-        during_grace.is_ok(),
-        "C++ listener should remain bound during grace: {during_grace:?}"
-    );
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    let after_grace = tokio::net::TcpStream::connect(&listen_endpoint).await;
-    assert!(
-        after_grace.is_err(),
-        "C++ listener should be released after grace"
-    );
+    // Use the configured short retention, then wait for the actual socket
+    // to be released rather than depending on the old hardcoded grace.
+    support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(5)).await;
 }
 
 #[tokio::test]

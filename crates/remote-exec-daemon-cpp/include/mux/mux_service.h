@@ -63,6 +63,7 @@ public:
     );
     void on_closed(std::uint64_t id);
 #ifdef REMOTE_EXEC_CPP_TESTING
+    void expire_detached_forwards_for_testing(std::uint64_t now_ms);
     void expire_owners_for_testing(std::uint64_t now_ms);
 #endif
 

@@ -366,6 +366,7 @@ pub struct DaemonFixture {
     pub workdir: PathBuf,
     mux: bool,
     replay_window_bytes: Option<u64>,
+    disconnect_ttl_seconds: Option<u64>,
     proxy: TunnelDropProxy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
@@ -382,14 +383,23 @@ impl DaemonFixture {
 
     #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn spawn_mux_with_replay_window(target: &str, window_bytes: u64) -> Self {
-        Self::spawn_with_options(target, true, Some(window_bytes)).await
+        Self::spawn_with_options(target, true, Some(window_bytes), None).await
     }
 
     async fn spawn_with_mux(target: &str, mux: bool) -> Self {
-        Self::spawn_with_options(target, mux, None).await
+        Self::spawn_with_options(target, mux, None, None).await
     }
 
-    async fn spawn_with_options(target: &str, mux: bool, replay_window_bytes: Option<u64>) -> Self {
+    pub async fn spawn_with_disconnect_ttl(target: &str, ttl_seconds: u64) -> Self {
+        Self::spawn_with_options(target, true, None, Some(ttl_seconds)).await
+    }
+
+    async fn spawn_with_options(
+        target: &str,
+        mux: bool,
+        replay_window_bytes: Option<u64>,
+        disconnect_ttl_seconds: Option<u64>,
+    ) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let backend_listener =
             bind_reusable_daemon_test_listener("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -413,6 +423,7 @@ impl DaemonFixture {
             workdir,
             mux,
             replay_window_bytes,
+            disconnect_ttl_seconds,
             proxy,
             shutdown: None,
             handle: None,
@@ -553,7 +564,7 @@ expected_daemon_name = {expected_daemon_name}
             port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
             request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
             liveness: Default::default(),
-            broker_disconnect_ttl_seconds: 3600,
+            broker_disconnect_ttl_seconds: self.disconnect_ttl_seconds.unwrap_or(3600),
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
             tls: None,
@@ -640,20 +651,7 @@ fn bind_reusable_daemon_test_listener(
     socket.listen(1024)
 }
 
-pub async fn wait_for_daemon_listener_rebind(endpoint: &str, timeout: Duration) {
-    const DAEMON_LISTENER_REBIND_POLL: Duration = Duration::from_millis(200);
-
-    let started = std::time::Instant::now();
-    loop {
-        if tokio::net::TcpListener::bind(endpoint).await.is_ok() {
-            return;
-        }
-        if started.elapsed() >= timeout {
-            panic!("daemon listener on {endpoint} was not released within {timeout:?}");
-        }
-        tokio::time::sleep(DAEMON_LISTENER_REBIND_POLL).await;
-    }
-}
+pub use shared::wait_for_daemon_listener_rebind;
 
 #[cfg(test)]
 mod tests {
@@ -675,6 +673,7 @@ mod tests {
             workdir: PathBuf::from("/tmp/workdir"),
             mux: false,
             replay_window_bytes: None,
+            disconnect_ttl_seconds: None,
             proxy: TunnelDropProxy {
                 listen_addr: "127.0.0.1:9443".parse().unwrap(),
                 daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),
