@@ -205,6 +205,16 @@ EOF_HEADER
         ;;
 esac
 
+# MinGW headers define _TRUNCATE even when targeting XP's older MSVCRT, which
+# does not export vsnprintf_s. Keep the upstream bounded/zero-terminating
+# fallback instead of selecting secure CRT solely from that header constant.
+if [ "$profile" = windows-xp ] && [ "$provider" = mbedtls ]; then
+    platform_source=$source_dir/library/platform.c
+    sed 's/^#if defined(_TRUNCATE)$/#if defined(_TRUNCATE) \&\& !defined(__MINGW32__)/' \
+        "$platform_source" > "$platform_source.tmp"
+    mv "$platform_source.tmp" "$platform_source"
+fi
+
 # Build statically and install both the headers and native libraries. CMake
 # selects TF-PSA-Crypto transitively for the complete 4.x release bundle.
 set -- -S "$source_dir" -B "$build_dir" \
