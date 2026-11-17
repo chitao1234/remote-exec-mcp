@@ -77,6 +77,7 @@ public:
     void set_owner_capacity(unsigned long limit);
     std::shared_ptr<ExecRequestInterest> write_async(
         const remote_exec::wire::ExecWriteRequest& request,
+        const ExecOwner& owner,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS
     );
@@ -89,7 +90,6 @@ public:
         remote_exec::wire::ExecCloseCause cause,
         const ExecCallback& done
     );
-    void activity_async(const std::string& id, const ExecOwner& owner, const ExecCallback& done);
     void release_async(
         const std::string& id,
         const ExecOwner& owner,

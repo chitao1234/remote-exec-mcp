@@ -13,6 +13,37 @@ async fn fixture(request_ms: u64) -> support::fixture::BrokerFixture {
 }
 
 #[tokio::test]
+async fn polling_captured_output_does_not_require_a_session_metadata_write() {
+    let fixture = fixture(1000).await;
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "stub", "yield_time_ms": 300}),
+        )
+        .await;
+    let id = started.structured_content["session_id"].as_str().unwrap();
+    let config =
+        remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
+            .await
+            .unwrap();
+    let path = config.state_dir().join("sessions.json");
+    let saved = tokio::fs::read(&path).await.unwrap();
+    tokio::fs::remove_file(&path).await.unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    let polled = fixture
+        .raw_call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "yield_time_ms": 1}),
+        )
+        .await;
+    tokio::fs::remove_dir(&path).await.unwrap();
+    tokio::fs::write(path, saved).await.unwrap();
+    assert!(!polled.is_error, "{}", polled.text_output);
+    assert_eq!(polled.structured_content["status"], "running");
+    fixture.finish_exec_session();
+}
+
+#[tokio::test]
 async fn transcript_open_timeout_keeps_the_endpoint_usable_without_starting_a_process() {
     let fixture = fixture(100).await;
     fixture.block_transcript(Some(MessageKind::TranscriptOpen));

@@ -16,11 +16,11 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
 use remote_exec_proto::wire_contract::{
-    Activate, Activated, ExecActivity, ExecActivityAck, ExecOpen, ExecOutputChunk, ExecProgress,
-    ExecReadFailure, ExecRelease, ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover,
-    ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck, ForwardRemove,
-    ForwardRemoveAck, GapInfo, Hello, ImportOpen, ReplayInfo, Roots, SourceTerminal,
-    TranscriptOpen, TranscriptOpenResult, TransferAccept, Welcome,
+    Activate, Activated, ExecOpen, ExecOutputChunk, ExecProgress, ExecReadFailure, ExecRelease,
+    ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen, ForwardAccept,
+    ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, GapInfo, Hello,
+    ImportOpen, ReplayInfo, Roots, SourceTerminal, TranscriptOpen, TranscriptOpenResult,
+    TransferAccept, Welcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -996,21 +996,6 @@ impl DaemonLink {
             MessageKind::ExecRelease,
             request,
             MessageKind::ExecReleased,
-            timeout,
-        )
-        .await
-    }
-    pub(crate) async fn exec_activity(
-        &self,
-        id: &str,
-        timeout: Duration,
-    ) -> Result<ExecActivityAck, DaemonClientError> {
-        self.exec_control(
-            MessageKind::ExecActivity,
-            &ExecActivity {
-                daemon_session_id: id.to_owned(),
-            },
-            MessageKind::ExecActivityAck,
             timeout,
         )
         .await

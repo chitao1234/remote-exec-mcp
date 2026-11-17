@@ -868,42 +868,6 @@ Json encode(const EntryStart& value) {
     return out;
 }
 
-bool decode(const Json& value, ExecActivity* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecActivity must be an object", error);
-    }
-    {
-        const auto it = value.find("daemon_session_id");
-        if (it == value.end()) {
-            return fail("ExecActivity.daemon_session_id is required", error);
-        }
-        if (!decode_string(*it, &out->daemon_session_id, "ExecActivity.daemon_session_id", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const ExecActivity& value) {
-    Json out = Json::object();
-    out["daemon_session_id"] = value.daemon_session_id;
-    return out;
-}
-
-bool decode(const Json& value, ExecActivityAck* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ExecActivityAck must be an object", error);
-    }
-    (void)out;
-    return true;
-}
-
-Json encode(const ExecActivityAck& value) {
-    Json out = Json::object();
-    (void)value;
-    return out;
-}
-
 bool decode(const Json& value, ExecCloseCause* out, std::string* error) {
     if (!value.is_string()) {
         return fail("ExecCloseCause must be a string", error);

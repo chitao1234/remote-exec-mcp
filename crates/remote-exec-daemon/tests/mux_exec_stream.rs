@@ -330,7 +330,7 @@ async fn zero_output_terminal_releases_immediately_without_a_second_completion_f
 
 #[cfg(unix)]
 #[tokio::test]
-async fn progress_trims_replay_and_activity_is_a_separate_operation() {
+async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-progress").await;
     let gate = fixture.workdir.join("release");
@@ -369,15 +369,18 @@ async fn progress_trims_replay_and_activity_is_a_separate_operation() {
     .unwrap();
     let mut activity = mux
         .write_request(
-            RpcOperation::ExecActivity,
-            &ExecActivity {
+            RpcOperation::ExecWrite,
+            &remote_exec_proto::rpc::ExecWriteRequest {
                 daemon_session_id: response.daemon_session_id.clone(),
+                chars: String::new(),
+                pty_size: None,
             },
         )
         .await;
-    let _: ExecActivityAck = read_response_json(&mut activity, RpcOperation::ExecActivity)
-        .await
-        .unwrap();
+    let _: remote_exec_proto::rpc::ExecControlResponse =
+        read_response_json(&mut activity, RpcOperation::ExecWrite)
+            .await
+            .unwrap();
     std::fs::write(gate, b"done").unwrap();
     let (tail, exit) = collect_to_exit(&mut output).await;
     assert_eq!(tail, "bbbbbbbb");

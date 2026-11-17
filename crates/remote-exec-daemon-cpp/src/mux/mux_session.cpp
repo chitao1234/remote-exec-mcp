@@ -950,8 +950,7 @@ void MuxSession::dispatch_request(
         return;
     }
     if (kind == remote_exec::contract::MessageKind::ExecRelease
-        || kind == remote_exec::contract::MessageKind::ExecStop
-        || kind == remote_exec::contract::MessageKind::ExecActivity) {
+        || kind == remote_exec::contract::MessageKind::ExecStop) {
         dispatch_exec_control(stream_id, kind, body);
         return;
     }
@@ -1530,14 +1529,15 @@ void MuxSession::dispatch_exec(
         options_.config != nullptr ? options_.config->request_timeout_ms : 300000UL;
     std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
-    const EventLoop::TimerId timer =
-        loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
-            std::shared_ptr<MuxSession> self = weak.lock();
-            if (self) {
-                self->on_rpc_timeout(stream_id);
-            }
-        });
-    rpc_timers_[stream_id] = timer;
+    if (start_request || !write.chars.empty() || write.pty_size.has) {
+        rpc_timers_[stream_id] =
+            loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+                std::shared_ptr<MuxSession> self = weak.lock();
+                if (self) {
+                    self->on_rpc_timeout(stream_id);
+                }
+            });
+    }
     const std::shared_ptr<MuxOwnership> ownership = options_.ownership;
     const auto owning_broker = options_.broker_owner;
     const std::shared_ptr<ExecStartup> startup =
@@ -1614,7 +1614,8 @@ void MuxSession::dispatch_exec(
         streams_[stream_id].interest =
             options_.exec->start_async(start, options_.broker_owner, done);
     } else {
-        streams_[stream_id].interest = options_.exec->write_async(write, done, timeout_ms);
+        streams_[stream_id].interest =
+            options_.exec->write_async(write, options_.broker_owner, done, timeout_ms);
     }
 }
 
@@ -1666,13 +1667,10 @@ void MuxSession::dispatch_exec_control(
     std::string error;
     remote_exec::wire::ExecRelease release;
     remote_exec::wire::ExecStop stop;
-    remote_exec::wire::ExecActivity activity;
     const bool releasing = kind == remote_exec::contract::MessageKind::ExecRelease;
-    const bool stopping = kind == remote_exec::contract::MessageKind::ExecStop;
     const bool valid = !parsed.is_discarded()
-                       && (releasing  ? remote_exec::wire::decode(parsed, &release, &error)
-                           : stopping ? remote_exec::wire::decode(parsed, &stop, &error)
-                                      : remote_exec::wire::decode(parsed, &activity, &error));
+                       && (releasing ? remote_exec::wire::decode(parsed, &release, &error)
+                                     : remote_exec::wire::decode(parsed, &stop, &error));
     if (!valid) {
         send_error(
             stream_id,
@@ -1692,8 +1690,8 @@ void MuxSession::dispatch_exec_control(
             if (const auto self = weak.lock())
                 self->on_rpc_timeout(stream_id);
         });
-    const auto done = [weak, loop, stream_id, releasing, stopping](const ExecRpcOutcome& outcome) {
-        loop->post([weak, stream_id, releasing, stopping, outcome]() {
+    const auto done = [weak, loop, stream_id, releasing](const ExecRpcOutcome& outcome) {
+        loop->post([weak, stream_id, releasing, outcome]() {
             const auto self = weak.lock();
             if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
                 return;
@@ -1709,21 +1707,12 @@ void MuxSession::dispatch_exec_control(
                     ),
                     true
                 );
-            else if (stopping)
+            else
                 self->send_stream(
                     remote_exec::contract::MessageKind::ExecStopped,
                     stream_id,
                     string_to_bytes(
                         remote_exec::wire::encode(remote_exec::wire::ExecStopped()).dump()
-                    ),
-                    true
-                );
-            else
-                self->send_stream(
-                    remote_exec::contract::MessageKind::ExecActivityAck,
-                    stream_id,
-                    string_to_bytes(
-                        remote_exec::wire::encode(remote_exec::wire::ExecActivityAck()).dump()
                     ),
                     true
                 );
@@ -1733,10 +1722,8 @@ void MuxSession::dispatch_exec_control(
     if (releasing)
         options_.exec
             ->release_async(release.daemon_session_id, options_.broker_owner, release.mode, done);
-    else if (stopping)
-        options_.exec->stop_async(stop.daemon_session_id, options_.broker_owner, stop.cause, done);
     else
-        options_.exec->activity_async(activity.daemon_session_id, options_.broker_owner, done);
+        options_.exec->stop_async(stop.daemon_session_id, options_.broker_owner, stop.cause, done);
 }
 
 void MuxSession::send_error(

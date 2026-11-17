@@ -94,14 +94,6 @@ pub struct ExecProgress {
     pub through_offset: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecActivity {
-    pub daemon_session_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecActivityAck {}
-
 /// A replay read failure does not rewrite an already committed source result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecReadFailure {

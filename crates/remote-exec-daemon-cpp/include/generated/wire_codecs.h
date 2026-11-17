@@ -58,12 +58,6 @@ Json encode(EntryKind value);
 bool decode(const Json& value, EntryStart* out, std::string* error);
 Json encode(const EntryStart& value);
 
-bool decode(const Json& value, ExecActivity* out, std::string* error);
-Json encode(const ExecActivity& value);
-
-bool decode(const Json& value, ExecActivityAck* out, std::string* error);
-Json encode(const ExecActivityAck& value);
-
 bool decode(const Json& value, ExecCloseCause* out, std::string* error);
 Json encode(ExecCloseCause value);
 

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 pub const TARGET_ID_BYTES: usize = 16;
 pub const INSTANCE_ID_BYTES: usize = 16;
@@ -71,12 +71,10 @@ pub enum MessageKind {
     ExecGap,
     ExecStop,
     ExecStopped,
-    ExecActivity,
     ExecReadFailure,
     ExecRelease,
     ExecReleased,
     TranscriptSealed,
-    ExecActivityAck,
     Activate,
     Activated,
 }
@@ -134,12 +132,10 @@ impl MessageKind {
             Self::ExecGap => 53,
             Self::ExecStop => 54,
             Self::ExecStopped => 55,
-            Self::ExecActivity => 56,
             Self::ExecReadFailure => 57,
             Self::ExecRelease => 58,
             Self::ExecReleased => 59,
             Self::TranscriptSealed => 60,
-            Self::ExecActivityAck => 61,
             Self::Activate => 62,
             Self::Activated => 63,
         }
@@ -197,12 +193,10 @@ impl MessageKind {
             Self::ExecGap => "ExecGap",
             Self::ExecStop => "ExecStop",
             Self::ExecStopped => "ExecStopped",
-            Self::ExecActivity => "ExecActivity",
             Self::ExecReadFailure => "ExecReadFailure",
             Self::ExecRelease => "ExecRelease",
             Self::ExecReleased => "ExecReleased",
             Self::TranscriptSealed => "TranscriptSealed",
-            Self::ExecActivityAck => "ExecActivityAck",
             Self::Activate => "Activate",
             Self::Activated => "Activated",
         }
@@ -260,12 +254,10 @@ impl MessageKind {
             53 => Some(Self::ExecGap),
             54 => Some(Self::ExecStop),
             55 => Some(Self::ExecStopped),
-            56 => Some(Self::ExecActivity),
             57 => Some(Self::ExecReadFailure),
             58 => Some(Self::ExecRelease),
             59 => Some(Self::ExecReleased),
             60 => Some(Self::TranscriptSealed),
-            61 => Some(Self::ExecActivityAck),
             62 => Some(Self::Activate),
             63 => Some(Self::Activated),
             _ => None,

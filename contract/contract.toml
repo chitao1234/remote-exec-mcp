@@ -4,7 +4,7 @@
 # Run `cargo run -p xtask -- gen` after editing, and `gen --check` in CI.
 
 [protocol]
-version = 6
+version = 7
 
 [ids]
 target_id_bytes = 16
@@ -560,10 +560,6 @@ name = "ExecStopped"
 id = 55
 
 [[message]]
-name = "ExecActivity"
-id = 56
-
-[[message]]
 name = "ExecReadFailure"
 id = 57
 
@@ -578,10 +574,6 @@ id = 59
 [[message]]
 name = "TranscriptSealed"
 id = 60
-
-[[message]]
-name = "ExecActivityAck"
-id = 61
 
 [[message]]
 name = "Activate"

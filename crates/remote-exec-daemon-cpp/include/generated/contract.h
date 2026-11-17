@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 6;
+constexpr std::uint32_t kProtocolVersion = 7;
 constexpr std::size_t kTargetIdBytes = 16;
 constexpr std::size_t kInstanceIdBytes = 16;
 constexpr std::size_t kObjectIdBytes = 16;
@@ -77,12 +77,10 @@ enum class MessageKind {
     ExecGap,
     ExecStop,
     ExecStopped,
-    ExecActivity,
     ExecReadFailure,
     ExecRelease,
     ExecReleased,
     TranscriptSealed,
-    ExecActivityAck,
     Activate,
     Activated,
 };
@@ -189,8 +187,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 54;
     case MessageKind::ExecStopped:
         return 55;
-    case MessageKind::ExecActivity:
-        return 56;
     case MessageKind::ExecReadFailure:
         return 57;
     case MessageKind::ExecRelease:
@@ -199,8 +195,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 59;
     case MessageKind::TranscriptSealed:
         return 60;
-    case MessageKind::ExecActivityAck:
-        return 61;
     case MessageKind::Activate:
         return 62;
     case MessageKind::Activated:
@@ -311,8 +305,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecStop";
     case MessageKind::ExecStopped:
         return "ExecStopped";
-    case MessageKind::ExecActivity:
-        return "ExecActivity";
     case MessageKind::ExecReadFailure:
         return "ExecReadFailure";
     case MessageKind::ExecRelease:
@@ -321,8 +313,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecReleased";
     case MessageKind::TranscriptSealed:
         return "TranscriptSealed";
-    case MessageKind::ExecActivityAck:
-        return "ExecActivityAck";
     case MessageKind::Activate:
         return "Activate";
     case MessageKind::Activated:
@@ -483,9 +473,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
     case 55:
         *out = MessageKind::ExecStopped;
         return true;
-    case 56:
-        *out = MessageKind::ExecActivity;
-        return true;
     case 57:
         *out = MessageKind::ExecReadFailure;
         return true;
@@ -497,9 +484,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 60:
         *out = MessageKind::TranscriptSealed;
-        return true;
-    case 61:
-        *out = MessageKind::ExecActivityAck;
         return true;
     case 62:
         *out = MessageKind::Activate;

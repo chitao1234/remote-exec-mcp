@@ -122,25 +122,6 @@ async fn dispatch(
             RpcErrorCode::BadRequest,
             "exec output/release requires its dedicated stream owner",
         )),
-        RpcOperation::ExecActivity => {
-            let request: remote_exec_proto::wire_contract::ExecActivity = decode(operation, body)?;
-            if super::exec::authorize_source(
-                state,
-                ownership,
-                broker_id,
-                &request.daemon_session_id,
-            )
-            .await?
-            .is_none()
-            {
-                return Err(DomainError::new(
-                    RpcErrorCode::UnknownSession,
-                    "Unknown daemon session",
-                ));
-            }
-            state.touch_exec_session(&request.daemon_session_id).await;
-            to_value(remote_exec_proto::wire_contract::ExecActivityAck {})
-        }
         RpcOperation::ExecWrite => {
             let request: ExecWriteRequest = decode(operation, body)?;
             if state.config().allow_exec {

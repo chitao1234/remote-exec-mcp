@@ -406,11 +406,11 @@ impl BrokerState {
             .ok_or_else(|| anyhow::anyhow!("target `{target}` metadata is unavailable"))
     }
 
-    pub(crate) async fn touch_exec_session(
+    pub(crate) async fn record_exec_use(
         &self,
         session_id: &str,
         requested_target: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SessionRecord> {
         let record = self.sessions.get(session_id).await.ok_or_else(|| {
             Error::new(
                 RpcErrorCode::UnknownSession,
@@ -435,8 +435,12 @@ impl BrokerState {
             )
             .into());
         }
-        self.sessions.record_use(session_id).await?;
-        if let Ok(Some(name)) = self.resolve_session_target(&record).await {
+        self.sessions.record_use(session_id);
+        Ok(record)
+    }
+
+    pub(crate) async fn notify_exec_poll(&self, record: &SessionRecord) -> anyhow::Result<()> {
+        if let Ok(Some(name)) = self.resolve_session_target(record).await {
             if let Ok(target) = self.configured_target(&name) {
                 let backend = target.backend();
                 let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
@@ -445,8 +449,12 @@ impl BrokerState {
                     if let Ok(link) = crate::exec_transcripts::bound_exec_link(&backend, &identity)
                     {
                         let _ = link
-                            .exec_activity(
-                                &id,
+                            .exec_write(
+                                &ExecWriteRequest {
+                                    daemon_session_id: id,
+                                    chars: String::new(),
+                                    pty_size: None,
+                                },
                                 crate::exec_transcripts::exec_request_timeout(&backend),
                             )
                             .await;
@@ -927,7 +935,6 @@ impl BrokerState {
             )
             .into());
         }
-        self.sessions.record_use(public_session_id).await?;
         let Some(target_name) = self.resolve_session_target(&record).await? else {
             return Err(Error::new(
                 RpcErrorCode::StdinClosed,

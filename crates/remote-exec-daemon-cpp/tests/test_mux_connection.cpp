@@ -2631,6 +2631,11 @@ void test_exec_rpc_over_mux() {
         platform::sleep_ms(1UL);
     }
     TEST_ASSERT(quick_replay->terminal());
+    remote_exec::wire::ExecWriteRequest completed_touch;
+    completed_touch.daemon_session_id = quick.daemon_session_id;
+    const auto completed_ack =
+        exec_control(client, client_fd, MessageKind::ExecWriteRequest, completed_touch);
+    TEST_ASSERT(completed_ack.daemon_session_id == quick.daemon_session_id);
     const CollectedExec quick_output = collect_exec(client, client_fd, quick.daemon_session_id);
     TEST_ASSERT(quick_output.exit_code == 7);
     TEST_ASSERT(quick_output.output.find("mux-exec-ok") != std::string::npos);
@@ -3973,8 +3978,21 @@ void test_exec_global_cap_reports_daemon_details() {
             TEST_ASSERT(exec.adopt_session(result.response.daemon_session_id, owner));
         return result;
     };
+    auto touch = [&exec](const std::string& id, const ExecOwner& owner) {
+        remote_exec::wire::ExecWriteRequest request;
+        request.daemon_session_id = id;
+        const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
+        auto future = promise->get_future();
+        exec.write_async(request, owner, [promise](const ExecRpcOutcome& outcome) {
+            promise->set_value(outcome);
+        });
+        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        return future.get();
+    };
     const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
+    const auto unauthorized_touch = touch(first.response.daemon_session_id, owner_b);
+    TEST_ASSERT(unauthorized_touch.has_error && unauthorized_touch.error.code == "unauthorized");
     const auto other = start("sleep 30", owner_b);
     TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
     TEST_ASSERT(other.error.details.value("limit", std::string()) == "daemon");
@@ -3996,8 +4014,9 @@ void test_exec_global_cap_reports_daemon_details() {
     while (!completed_replay->terminal() && platform::monotonic_ms() < completed_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(completed_replay->terminal());
-    // A blocked PTY write and a second control waiter never occupy shared
-    // workers. The backend deadline kills the group and HUP ends the write.
+    TEST_ASSERT(!touch(recovered.response.daemon_session_id, owner_b).has_error);
+    // A blocked PTY write never holds a fetch/activity ACK behind stdin or
+    // occupies shared workers. The backend deadline ends the physical write.
     const auto ready_file = root / "stdin-ready";
     const auto tty = start("stty raw -echo; touch stdin-ready; exec sleep 30", owner_b, true);
     TEST_ASSERT(!tty.has_error);
@@ -4010,24 +4029,28 @@ void test_exec_global_cap_reports_daemon_details() {
     write.chars = std::string(1024U * 1024U, 'x');
     const auto written = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto written_ready = written->get_future();
-    exec.write_async(write, [written](const ExecRpcOutcome& outcome) {
+    exec.write_async(write, owner_b, [written](const ExecRpcOutcome& outcome) {
         written->set_value(outcome);
     });
     write.chars.clear();
     const auto queued = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto queued_ready = queued->get_future();
-    exec.write_async(write, [queued](const ExecRpcOutcome& outcome) {
+    exec.write_async(write, owner_b, [queued](const ExecRpcOutcome& outcome) {
         queued->set_value(outcome);
     });
     const auto unrelated = std::make_shared<std::promise<void>>();
     auto unrelated_ready = unrelated->get_future();
     TEST_ASSERT(pool.post([unrelated]() { unrelated->set_value(); }));
     TEST_ASSERT(unrelated_ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    TEST_ASSERT(queued_ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    TEST_ASSERT(!queued_ready.get().has_error);
     TEST_ASSERT(written_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     TEST_ASSERT(written_ready.get().has_error);
-    TEST_ASSERT(queued_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    TEST_ASSERT(!touch(tty.response.daemon_session_id, owner_b).has_error);
     const auto old_owner = owner_b;
     old_owner->expired.store(true);
+    const auto expired_touch = touch(tty.response.daemon_session_id, old_owner);
+    TEST_ASSERT(expired_touch.has_error && expired_touch.error.code == "unauthorized");
     const auto ttl_done = std::make_shared<std::promise<void>>();
     auto ttl_ready = ttl_done->get_future();
     exec.evict_owner_async(old_owner, [ttl_done]() { ttl_done->set_value(); });
@@ -4036,6 +4059,8 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto new_owner = std::make_shared<MuxBrokerOwner>("owner-b");
     const auto cleanup_source = start("true", new_owner);
     TEST_ASSERT(!cleanup_source.has_error);
+    const auto replaced_touch = touch(cleanup_source.response.daemon_session_id, old_owner);
+    TEST_ASSERT(replaced_touch.has_error && replaced_touch.error.code == "unauthorized");
     const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
     const auto cleanup_deadline = platform::monotonic_ms() + 3000U;
     while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
@@ -4062,6 +4087,8 @@ void test_exec_global_cap_reports_daemon_details() {
         retirement_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
     );
     TEST_ASSERT(exec.find_output(cleanup_source.response.daemon_session_id));
+    const auto retiring_touch = touch(cleanup_source.response.daemon_session_id, new_owner);
+    TEST_ASSERT(retiring_touch.has_error && retiring_touch.error.code == "unknown_session");
     const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
     const auto still_full = start("true", unrelated_owner);
     TEST_ASSERT(still_full.has_error && still_full.error.code == "exec_session_limit_exceeded");

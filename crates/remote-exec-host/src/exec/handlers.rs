@@ -113,6 +113,7 @@ pub async fn exec_write_local(
             logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
         })?;
     if req.chars.is_empty() && req.pty_size.is_none() {
+        state.touch_exec_session(&daemon_session_id).await;
         return Ok(ExecControlResponse {
             daemon_session_id,
             daemon_instance_id: state.daemon_instance_id.clone(),

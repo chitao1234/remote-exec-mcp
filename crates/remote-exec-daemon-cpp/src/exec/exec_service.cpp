@@ -94,7 +94,6 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 
 struct ExecControlWork {
     enum class Phase { Queued, Active, WaitingPool, Running };
-    remote_exec::wire::ExecWriteRequest request;
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
     std::shared_ptr<ExecRequestInterest> interest;
@@ -466,32 +465,55 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
 }
 std::shared_ptr<ExecRequestInterest> ExecService::write_async(
     const remote_exec::wire::ExecWriteRequest& request,
+    const ExecOwner& owner,
     const ExecCallback& done,
     unsigned long timeout_ms
 ) {
-    const auto work = std::make_shared<ExecControlWork>();
-    work->request = request;
-    work->done = done;
-    work->interest = std::make_shared<ExecRequestInterest>();
-    work->interest->wake = [this, request]() {
-        session_loop_->post([this, request]() {
-            if (const auto session = find_session(request.daemon_session_id))
-                pump_controls(session);
-        });
-    };
-    session_loop_->post([this, work, timeout_ms]() {
-        const auto session = find_session(work->request.daemon_session_id);
-        if (!session || session->close || session->process_exit || session->retirement) {
-            work->done(catalog_error("unknown_session", "Unknown daemon session"));
+    const auto interest = std::make_shared<ExecRequestInterest>();
+    if (!request.chars.empty() || request.pty_size.has) {
+        const auto id = request.daemon_session_id;
+        interest->wake = [this, id]() {
+            session_loop_->post([this, id]() {
+                if (const auto session = find_session(id))
+                    pump_controls(session);
+            });
+        };
+    }
+    session_loop_->post([this, request, owner, done, interest, timeout_ms]() {
+        const auto session = find_session(request.daemon_session_id);
+        if (!session) {
+            done(catalog_error("unknown_session", "Unknown daemon session"));
+            return;
+        }
+        if (session->owner != owner || (owner && owner->expired.load())) {
+            done(catalog_error("unauthorized", "session belongs to another broker"));
+            return;
+        }
+        if (session->retirement) {
+            done(catalog_error("unknown_session", "Unknown daemon session"));
+            return;
+        }
+        // Fetch/activity is independent of stdin and remains valid while a
+        // completed source is retained. It owns no queued control or timer.
+        if (request.chars.empty() && !request.pty_size.has) {
+            session->last_touched.store(make_touch_order());
+            done(acknowledgement(session));
+            return;
+        }
+        if (session->close || session->process_exit) {
+            done(catalog_error("unknown_session", "Unknown daemon session"));
             return;
         }
         if (session->controls.size() >= CONTROL_QUEUE_LIMIT) {
-            work->done(busy_response());
+            done(busy_response());
             return;
         }
+        const auto work = std::make_shared<ExecControlWork>();
+        work->done = done;
+        work->interest = interest;
         try {
             work->prepared =
-                std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(work->request));
+                std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(request));
         } catch (...) {
             work->done(outcome_from_exception("exec/write", std::current_exception()));
             return;
@@ -513,7 +535,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
         session->controls.push_back(work);
         pump_controls(session);
     });
-    return work->interest;
+    return interest;
 }
 void ExecService::finish_control(
     const std::shared_ptr<ExecSession>& session,
@@ -929,25 +951,6 @@ void ExecService::stop_async(
             return;
         }
         stop_session(session, false, cause);
-        done(ExecRpcOutcome());
-    });
-}
-void ExecService::activity_async(
-    const std::string& id,
-    const ExecOwner& owner,
-    const ExecCallback& done
-) {
-    session_loop_->post([this, id, owner, done]() {
-        const auto session = find_session(id);
-        if (!session) {
-            done(catalog_error("unknown_session", "Unknown daemon session"));
-            return;
-        }
-        if (session->owner != owner) {
-            done(catalog_error("unauthorized", "session belongs to another broker"));
-            return;
-        }
-        session->last_touched.store(make_touch_order());
         done(ExecRpcOutcome());
     });
 }

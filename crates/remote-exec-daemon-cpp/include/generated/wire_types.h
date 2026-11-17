@@ -225,12 +225,6 @@ struct EntryStart {
     Optional<std::string> symlink_target{};
 };
 
-struct ExecActivity {
-    std::string daemon_session_id{};
-};
-
-struct ExecActivityAck {};
-
 enum class ExecCloseCause {
     Cancelled,
     CapacityEvicted,

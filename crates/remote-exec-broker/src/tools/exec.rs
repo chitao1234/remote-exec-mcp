@@ -111,8 +111,8 @@ async fn write_stdin_inner(
     state: &crate::BrokerState,
     input: WriteStdinInput,
 ) -> anyhow::Result<WriteStdinCompletion> {
-    state
-        .touch_exec_session(&input.session_id, input.target.as_deref())
+    let record = state
+        .record_exec_use(&input.session_id, input.target.as_deref())
         .await?;
     let view = state.exec_view(&input.session_id).await?.ok_or_else(|| {
         DomainError::new(
@@ -142,6 +142,8 @@ async fn write_stdin_inner(
             )
             .await?;
         warnings = written.response.warnings;
+    } else {
+        state.notify_exec_poll(&record).await?;
     }
     let acknowledged_at = Instant::now();
     if view.status() == ExecViewStatus::Running

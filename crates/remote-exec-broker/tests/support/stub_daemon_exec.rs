@@ -84,6 +84,14 @@ pub(super) async fn exec_write(
             "Unknown daemon session",
         ));
     }
+    if req.chars.is_empty() && req.pty_size.is_none() {
+        return Ok(serde_json::to_value(ExecControlResponse {
+            daemon_session_id: req.daemon_session_id,
+            daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
+            warnings: Vec::new(),
+        })
+        .unwrap());
+    }
 
     *state.last_exec_write_request.lock().await = Some(req.clone());
     let mut behavior = state.exec_write_behavior.lock().await;
@@ -248,10 +256,6 @@ pub(super) async fn serve(
                 .exec_active
                 .store(false, std::sync::atomic::Ordering::Release);
             write_json(stream, MessageKind::ExecReleased, &ExecReleased {}).await?;
-            Ok(())
-        }
-        MessageKind::ExecActivity => {
-            write_json(stream, MessageKind::ExecActivityAck, &ExecActivityAck {}).await?;
             Ok(())
         }
         _ => unreachable!(),

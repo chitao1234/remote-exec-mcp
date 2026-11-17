@@ -269,15 +269,27 @@ impl SessionStore {
         &self,
         mutate: impl Fn(&mut StoreFile) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.update_if_changed(|file| mutate(file).map(|result| (result, true)))
+            .await
+    }
+    async fn update_if_changed<T>(
+        &self,
+        mutate: impl Fn(&mut StoreFile) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<T> {
         let _writer = self.persistence.lock().await;
         let mut candidate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let result = mutate(&mut candidate)?;
+        let (result, changed) = mutate(&mut candidate)?;
+        if !changed {
+            return Ok(result);
+        }
         let path = self.path.clone();
         let stored = candidate.clone();
         tokio::task::spawn_blocking(move || persist_file(&path, &stored)).await??;
         let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        candidate.next_use_order = candidate.next_use_order.max(authority.next_use_order);
         for (id, record) in &mut candidate.sessions {
             if let Some(current) = authority.sessions.get(id) {
+                record.last_used_order = record.last_used_order.max(current.last_used_order);
                 if current.delivery.through_offset() > record.delivery.through_offset()
                     || current.delivery.terminal_delivered()
                 {
@@ -444,15 +456,19 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || persist_file(&path, &candidate)).await??;
         Ok(())
     }
-    pub async fn record_use(&self, id: &str) -> anyhow::Result<()> {
-        self.update(|file| {
-            file.next_use_order = file.next_use_order.saturating_add(1);
-            if let Some(record) = file.sessions.get_mut(id) {
-                record.last_used_order = file.next_use_order;
+    pub fn record_use(&self, id: &str) {
+        {
+            let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !file.sessions.contains_key(id) {
+                return;
             }
-            Ok(())
-        })
-        .await
+            file.next_use_order = file.next_use_order.saturating_add(1);
+            let order = file.next_use_order;
+            if let Some(record) = file.sessions.get_mut(id) {
+                record.last_used_order = order;
+            }
+        }
+        self.schedule_persist();
     }
     pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
         self.update(|file| {
@@ -467,7 +483,7 @@ impl SessionStore {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Option<SessionRecord>> {
-        self.update(|file| {
+        self.update_if_changed(|file| {
             anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
             let victim = file
                 .sessions
@@ -484,7 +500,8 @@ impl SessionStore {
                 file.sessions.get_mut(&victim.session_id).unwrap().intent =
                     Some(ExecCloseCause::CapacityEvicted);
             }
-            Ok(victim)
+            let changed = victim.is_some();
+            Ok((victim, changed))
         })
         .await
     }
@@ -657,6 +674,26 @@ mod tests {
         assert_eq!(restored.delivery, SessionDelivery::Pending(500));
     }
     #[tokio::test]
+    async fn use_is_immediate_in_memory_and_checkpointed_without_waiting_for_the_writer() {
+        let (dir, store, record) = store().await;
+        let path = dir.path().join("sessions.json");
+        let before = std::fs::read(&path).unwrap();
+        let writer = store.persistence.lock().await;
+        for _ in 0..100 {
+            store.record_use(&record.session_id);
+        }
+        let order = store.snapshot(&record.session_id).unwrap().last_used_order;
+        assert!(order > record.last_used_order);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(writer);
+        store.shutdown().await.unwrap();
+        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        assert_eq!(
+            loaded.snapshot(&record.session_id).unwrap().last_used_order,
+            order
+        );
+    }
+    #[tokio::test]
     async fn one_immutable_result_survives_intent_and_conflicting_commit() {
         let (_dir, store, record) = store().await;
         store
@@ -681,13 +718,17 @@ mod tests {
     #[tokio::test]
     async fn delivery_and_capture_concurrent_with_disk_mutation_are_merged() {
         let (_dir, store, record) = store().await;
-        let persisting = store.record_use(&record.session_id);
+        let persisting = store.set_intent(&record.session_id, ExecCloseCause::Abandoned);
         tokio::pin!(persisting);
         assert!(futures_util::FutureExt::now_or_never(persisting.as_mut()).is_none());
+        store.record_use(&record.session_id);
+        let order = store.snapshot(&record.session_id).unwrap().last_used_order;
         store.capture(&record.session_id, 42);
         store.publish_delivered(&record.session_id, 21, false);
         persisting.await.unwrap();
         let snapshot = store.snapshot(&record.session_id).unwrap();
+        assert_eq!(snapshot.last_used_order, order);
+        assert_eq!(store.inner.lock().unwrap().next_use_order, order);
         assert_eq!(snapshot.captured_through, 42);
         assert_eq!(snapshot.delivery, SessionDelivery::Pending(21));
     }
@@ -728,6 +769,9 @@ mod tests {
                 .session_id,
             first.session_id
         );
+        // A no-op claim must succeed even when a new file write would fail.
+        std::fs::remove_file(store.path.as_ref()).unwrap();
+        std::fs::create_dir(store.path.as_ref()).unwrap();
         assert!(store.claim_eviction(&cancel).await.unwrap().is_none());
     }
     #[tokio::test]
@@ -781,7 +825,7 @@ mod tests {
             let id = record.session_id.clone();
             jobs.push(tokio::spawn(async move {
                 store.publish_delivered(&id, offset, false);
-                store.record_use(&id).await.unwrap();
+                store.record_use(&id);
             }));
         }
         for job in jobs {
