@@ -141,7 +141,8 @@ disable_structured_content = true
 #min_ms = 250
 
 # Embedded local replay cache, separate from the agent-facing transcript store.
-# Replay does not survive broker restart. window_bytes * 64 <= total_bytes.
+# Replay does not survive broker restart. At startup, window_bytes * 64 must fit
+# total_bytes. This output budget excludes metadata and filesystem overhead.
 #[local.exec_replay]
 #dir = "/var/lib/remote-exec/exec-replay"
 #window_bytes = 16777216

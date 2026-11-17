@@ -60,10 +60,7 @@ pub async fn exec_command(
         .view
         .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
         .await;
-    let handoff = started
-        .view
-        .prepare_fetch(input.max_output_tokens, state.sessions.clone())
-        .await?;
+    let handoff = started.view.prepare_fetch(input.max_output_tokens).await?;
     let output = push_output(
         input.target,
         input.cmd,
@@ -164,9 +161,7 @@ async fn write_stdin_inner(
             view.wait_until_finished(remaining).await;
         }
     }
-    let handoff = view
-        .prepare_fetch(input.max_output_tokens, state.sessions.clone())
-        .await?;
+    let handoff = view.prepare_fetch(input.max_output_tokens).await?;
     let running = handoff.fetch().running;
     let exit_code = handoff.fetch().exit_code;
     let output = push_output(

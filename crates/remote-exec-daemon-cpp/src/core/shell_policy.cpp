@@ -232,12 +232,6 @@ std::string resolve_default_shell(
 #endif
 }
 
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
-std::string windows_default_shell_for_version_for_test(unsigned long version) {
-    return windows_default_shell_for_version(static_cast<DWORD>(version));
-}
-#endif
-
 std::string selected_shell(
     const std::string& shell_override,
     const std::string& default_shell,

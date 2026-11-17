@@ -28,7 +28,6 @@ async fn spawn_daemon_with_tls_pty_mode(
         state_dir: Some(
             std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
         ),
-        source_path: None,
         allowed_brokers: None,
         expected_broker_id: None,
         max_sessions_per_broker: 64,
@@ -120,7 +119,6 @@ pub async fn spawn_daemon_with_pinned_client_cert(
         state_dir: Some(
             std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
         ),
-        source_path: None,
         allowed_brokers: None,
         expected_broker_id: None,
         max_sessions_per_broker: 64,
@@ -223,7 +221,6 @@ pub async fn spawn_daemon_with_principals(
         target: target.to_string(),
         daemon_id: Some(daemon_id.to_string()),
         state_dir: Some(tempdir.path().join("daemon-state")),
-        source_path: None,
         allowed_brokers: Some(vec![broker_id.to_string()]),
         expected_broker_id: None,
         max_sessions_per_broker: 64,

@@ -199,12 +199,3 @@ void ControlSequenceFilter::pop_last_codepoint() {
     }
     output_.erase(index);
 }
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-ControlSequenceResult filter_control_sequence_for_test(
-    ControlSequenceFilter* filter,
-    const std::string& chunk
-) {
-    return filter->filter_chunk(chunk);
-}
-#endif

@@ -8,7 +8,6 @@ pub mod reverse;
 pub mod rpc;
 pub mod sandbox;
 pub mod system_error;
-pub mod text;
 pub mod transfer;
 mod wire;
 pub mod wire_contract;

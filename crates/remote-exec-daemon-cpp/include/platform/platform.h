@@ -59,10 +59,8 @@ void sleep_ms(unsigned long ms);
 std::string hostname();
 std::string platform_name();
 std::string arch_name();
-bool is_windows();
 
 bool is_absolute_path(const std::string& path);
-std::string normalize_path_separators(std::string path);
 
 std::string resolve_default_shell(
     const std::string& configured_default_shell,
@@ -82,9 +80,5 @@ std::vector<std::string> shell_argv(
     bool login,
     const std::string& command
 );
-
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
-std::string windows_default_shell_for_version_for_test(unsigned long version);
-#endif
 
 } // namespace platform

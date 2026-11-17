@@ -1582,7 +1582,6 @@ mod tests {
             target: "builder-a".to_string(),
             daemon_id: Some(daemon_id.to_string()),
             state_dir: Some(root.join("daemon-state")),
-            source_path: None,
             allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: 64,

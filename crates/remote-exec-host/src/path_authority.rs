@@ -196,10 +196,7 @@ impl<'a> PathAuthority<'a> {
     /// resolved read/write paths instead.
     pub fn resolve_workdir(&self, raw: Option<&str>) -> Result<ResolvedHostPath, SandboxError> {
         match raw {
-            None => Ok(ResolvedHostPath::new(
-                self.default_workdir.display().to_string(),
-                self.default_workdir.to_path_buf(),
-            )),
+            None => Ok(ResolvedHostPath::new(self.default_workdir.to_path_buf())),
             Some(raw) => Ok(host_path::resolve_input_path_for_operation(
                 self.default_workdir,
                 raw,

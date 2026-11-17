@@ -353,7 +353,6 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -415,7 +414,6 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
@@ -502,7 +500,6 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                source_path: None,
                 state_dir: Some(
                     std::env::temp_dir()
                         .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),

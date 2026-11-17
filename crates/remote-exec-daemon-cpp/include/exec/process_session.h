@@ -67,16 +67,6 @@ protected:
 
 bool process_session_supports_pty();
 
-#if !defined(_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
-void set_process_session_test_exit_poll_delay_ms(unsigned long delay_ms);
-#endif
-
 #if defined(_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
-std::string windows_process_command_line_for_test(
-    const std::string& command,
-    const std::string& shell,
-    bool login
-);
-unsigned long windows_pipe_creation_flags_for_test(unsigned long environment_flags);
 void set_windows_missing_pipe_eof_for_test(bool enabled);
 #endif

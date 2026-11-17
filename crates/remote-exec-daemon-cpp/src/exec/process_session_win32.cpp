@@ -1351,22 +1351,6 @@ bool process_session_supports_pty() {
 void set_windows_missing_pipe_eof_for_test(bool enabled) {
     simulate_missing_pipe_eof = enabled;
 }
-
-unsigned long windows_pipe_creation_flags_for_test(unsigned long environment_flags) {
-    return static_cast<unsigned long>(
-        windows_pipe_creation_flags(static_cast<DWORD>(environment_flags))
-    );
-}
-#endif
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-std::string windows_process_command_line_for_test(
-    const std::string& command,
-    const std::string& shell,
-    bool login
-) {
-    return windows_process_command_line(command, shell, login);
-}
 #endif
 
 #endif

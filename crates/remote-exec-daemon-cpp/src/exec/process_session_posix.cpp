@@ -43,20 +43,6 @@ const unsigned long PTY_READ_POLL_INTERVAL_MS = 25UL;
 const std::size_t PROCESS_OUTPUT_READ_BUFFER_SIZE = 4U * 1024U;
 using posix_fd::UniqueFd;
 
-#ifdef REMOTE_EXEC_CPP_TESTING
-std::atomic<unsigned long> g_test_exit_poll_delay_ms(0UL);
-
-void maybe_apply_test_exit_poll_delay() {
-    const unsigned long delay_ms = g_test_exit_poll_delay_ms.load();
-    if (delay_ms > 0UL) {
-        platform::sleep_ms(delay_ms);
-    }
-}
-#else
-void maybe_apply_test_exit_poll_delay() {
-}
-#endif
-
 struct PosixPipePair {
     UniqueFd read_end;
     UniqueFd write_end;
@@ -491,7 +477,6 @@ public:
     }
 
     bool has_exited(int* exit_code, int* signal) override {
-        maybe_apply_test_exit_poll_delay();
         BasicLockGuard lock(exit_status_mutex_);
         return poll_exit_locked(exit_code, signal);
     }
@@ -715,11 +700,5 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         stdin_write_timeout_ms
     ));
 }
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-void set_process_session_test_exit_poll_delay_ms(unsigned long delay_ms) {
-    g_test_exit_poll_delay_ms.store(delay_ms);
-}
-#endif
 
 #endif

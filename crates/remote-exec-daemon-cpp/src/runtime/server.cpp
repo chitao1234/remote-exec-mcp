@@ -109,10 +109,6 @@ ConsoleShutdownState& console_shutdown_state() {
     return *state;
 }
 
-#ifdef REMOTE_EXEC_CPP_TESTING
-std::atomic<bool> g_console_shutdown_registered(false);
-#endif
-
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT
         || ctrl_type == CTRL_CLOSE_EVENT) {
@@ -135,17 +131,11 @@ public:
         if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE)) {
             throw std::runtime_error("failed to register console shutdown handler");
         }
-#ifdef REMOTE_EXEC_CPP_TESTING
-        g_console_shutdown_registered.store(true);
-#endif
     }
 
     ~ConsoleShutdownRegistration() {
         SetEvent(console_shutdown_state().completed);
         SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-#ifdef REMOTE_EXEC_CPP_TESTING
-        g_console_shutdown_registered.store(false);
-#endif
     }
 };
 
@@ -159,15 +149,6 @@ void wake_shutdown_waiter() {
 
 } // namespace
 
-#ifdef REMOTE_EXEC_CPP_TESTING
-bool console_shutdown_registered_for_testing() {
-    return g_console_shutdown_registered.load();
-}
-
-bool invoke_console_shutdown_handler_for_testing(unsigned long ctrl_type) {
-    return console_ctrl_handler(ctrl_type) != FALSE;
-}
-#endif
 #endif
 
 static void write_test_bound_addr_file(const DaemonConfig& config, unsigned short bound_port) {

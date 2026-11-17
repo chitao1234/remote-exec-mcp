@@ -44,10 +44,6 @@ pub struct DaemonConfig {
     /// `daemon_id`.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
-    /// Source config path when loaded from disk. Used only to write a generated
-    /// `daemon_id` back into the config.
-    #[serde(skip)]
-    pub source_path: Option<PathBuf>,
     #[serde(default = "default_daemon_listen")]
     pub listen: SocketAddr,
     #[serde(default)]
@@ -189,7 +185,6 @@ impl From<HostRuntimeConfig> for DaemonConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             daemon_id: Some(daemon_id),
             state_dir: None,
-            source_path: None,
             connection_mode: DaemonConnectionMode::Listen,
             reverse: None,
             default_workdir,
@@ -402,7 +397,6 @@ impl DaemonConfig {
             .await
             .with_context(|| format!("reading {}", path.display()))?;
         let mut config: Self = toml::from_str(&text)?;
-        config.source_path = Some(path.clone());
         if config.daemon_id.as_deref().is_none_or(str::is_empty) {
             let daemon_id = uuid::Uuid::new_v4().to_string();
             let updated = set_top_level_string(&text, "daemon_id", &daemon_id)?;
@@ -411,10 +405,6 @@ impl DaemonConfig {
             config.daemon_id = Some(daemon_id);
         }
         config.into_validated()
-    }
-
-    pub fn source_path(&self) -> Option<&std::path::Path> {
-        self.source_path.as_deref()
     }
 }
 

@@ -1432,10 +1432,7 @@ mod recovery_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let offered = view
-                .prepare_fetch(Some(100), restarted.sessions.clone())
-                .await
-                .unwrap();
+            let offered = view.prepare_fetch(Some(100)).await.unwrap();
             let fetch = offered.fetch().clone();
             offered.accept();
             assert_eq!(fetch.text, "tail");

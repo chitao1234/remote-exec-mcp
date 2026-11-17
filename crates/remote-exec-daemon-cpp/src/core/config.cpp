@@ -484,9 +484,8 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.exec_replay.total_bytes == 0UL) {
         throw std::runtime_error("exec_replay_total_bytes must be greater than zero");
     }
-    if (static_cast<std::uint64_t>(config.exec_replay.window_bytes)
-            * static_cast<std::uint64_t>(config.max_open_sessions)
-        > static_cast<std::uint64_t>(config.exec_replay.total_bytes)) {
+    if (config.exec_replay.window_bytes
+        > config.exec_replay.total_bytes / config.max_open_sessions) {
         throw std::runtime_error(
             "exec_replay_window_bytes * max_open_sessions must not exceed "
             "exec_replay_total_bytes"

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, REVERSE_PROTOCOL_VERSION,
-    ReverseConnectionProtocol, ReverseRegistration, ReverseRegistrationAck,
+    ReverseRegistration, ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
@@ -394,10 +394,6 @@ async fn accept_reverse_io(
             );
         }
     }
-    anyhow::ensure!(
-        matches!(registration.protocol, ReverseConnectionProtocol::Mux),
-        "reverse connections must use the mux protocol"
-    );
     write_ack(
         &mut io,
         &ReverseRegistrationAck {

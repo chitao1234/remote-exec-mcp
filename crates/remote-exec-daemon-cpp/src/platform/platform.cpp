@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -104,14 +103,6 @@ std::string arch_name() {
 #endif
 }
 
-bool is_windows() {
-#ifdef _WIN32
-    return true;
-#else
-    return false;
-#endif
-}
-
 bool is_absolute_path(const std::string& path) {
 #ifdef _WIN32
     return (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) != 0
@@ -120,13 +111,6 @@ bool is_absolute_path(const std::string& path) {
 #else
     return !path.empty() && path[0] == '/';
 #endif
-}
-
-std::string normalize_path_separators(std::string path) {
-#ifdef _WIN32
-    std::replace(path.begin(), path.end(), '/', '\\');
-#endif
-    return path;
 }
 
 } // namespace platform

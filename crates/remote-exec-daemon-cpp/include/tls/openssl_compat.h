@@ -14,9 +14,6 @@
 namespace openssl_compat {
 
 void initialize();
-void cleanup();
-std::string compile_version();
-std::string runtime_version();
 
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
 const SSL_METHOD* server_method();

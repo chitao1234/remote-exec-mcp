@@ -22,8 +22,9 @@ pub const DEFAULT_TRANSCRIPT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 /// Daemon-side exec replay window.
 ///
 /// The replay log covers output produced while no consumer is attached. It is
-/// bounded per session and in total, and it is not durable across a daemon
-/// restart.
+/// bounded by the per-source window and source capacity, and it is not durable
+/// across a daemon restart. `total_bytes` checks that configuration's output
+/// budget at startup; it excludes metadata and filesystem overhead.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ExecReplayConfig {
@@ -56,11 +57,9 @@ impl ExecReplayConfig {
             self.total_bytes > 0,
             "exec_replay.total_bytes must be greater than zero"
         );
-        let required = self
-            .window_bytes
-            .saturating_mul(u64::try_from(max_open_sessions).unwrap_or(u64::MAX));
+        let sources = u64::try_from(max_open_sessions).context("max_open_sessions is too large")?;
         anyhow::ensure!(
-            required <= self.total_bytes,
+            sources <= self.total_bytes / self.window_bytes,
             "exec_replay.window_bytes * max_open_sessions must not exceed exec_replay.total_bytes"
         );
         Ok(())
@@ -399,4 +398,20 @@ pub fn validate_existing_directory(path: &Path, field_name: &str) -> anyhow::Res
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod replay_budget_tests {
+    use super::ExecReplayConfig;
+
+    #[test]
+    fn replay_budget_rejects_a_product_that_would_overflow() {
+        let config = ExecReplayConfig {
+            window_bytes: u64::MAX,
+            total_bytes: u64::MAX,
+            ..ExecReplayConfig::default()
+        };
+        assert!(config.validate(1).is_ok());
+        assert!(config.validate(2).is_err());
+    }
 }

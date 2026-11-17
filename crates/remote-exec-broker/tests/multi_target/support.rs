@@ -527,7 +527,6 @@ expected_daemon_name = {expected_daemon_name}
                     .unwrap_or(&self.workdir)
                     .join("daemon-state"),
             ),
-            source_path: None,
             allowed_brokers: None,
             expected_broker_id: None,
             max_sessions_per_broker: self.session_limits.map_or(64, |(_, owner)| owner),

@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -38,10 +37,6 @@ int g_signal_pipe_write = -1;
 bool g_installed = false;
 std::atomic<bool> g_stopping(false);
 std::unique_ptr<std::thread> g_reaper_thread;
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-std::atomic<unsigned long> g_test_reap_delay_ms(0UL);
-#endif
 
 void sigchld_handler(int) {
     if (g_signal_pipe_write >= 0) {
@@ -77,12 +72,6 @@ void reap_registered_children() {
         int status = 0;
         const pid_t result = posix_process::wait_pid(pids[i], &status, WNOHANG);
         if (result == pids[i]) {
-#ifdef REMOTE_EXEC_CPP_TESTING
-            const unsigned long delay_ms = g_test_reap_delay_ms.load();
-            if (delay_ms > 0UL) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-            }
-#endif
             record_reaped(pids[i], status);
         }
     }
@@ -256,11 +245,5 @@ bool wait_posix_child_exit_event(pid_t pid, int* status) {
         g_reaped_cond.wait(g_mutex);
     }
 }
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-void set_posix_child_reaper_test_reap_delay_ms(unsigned long delay_ms) {
-    g_test_reap_delay_ms.store(delay_ms);
-}
-#endif
 
 #endif

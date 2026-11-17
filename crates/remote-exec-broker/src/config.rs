@@ -30,10 +30,6 @@ pub struct BrokerConfig {
     /// path derived from `broker_id`.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
-    /// Source config path when loaded from disk. Used only to write a generated
-    /// `broker_id` back into the config.
-    #[serde(skip)]
-    pub source_path: Option<PathBuf>,
     #[serde(default)]
     pub mcp: McpServerConfig,
     #[serde(default)]
@@ -708,7 +704,6 @@ impl BrokerConfig {
             }
         }
         let mut config: Self = value.try_into()?;
-        config.source_path = Some(path.clone());
         if config.broker_id.is_empty() {
             let broker_id = uuid::Uuid::new_v4().to_string();
             let updated = set_top_level_string(&text, "broker_id", &broker_id)?;

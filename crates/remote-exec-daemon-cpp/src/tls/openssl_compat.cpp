@@ -58,13 +58,6 @@ void initialize_legacy_locks() {
     legacy_locks = new BasicMutex[static_cast<std::size_t>(legacy_lock_count)];
     CRYPTO_set_locking_callback(legacy_locking_callback);
 }
-
-void cleanup_legacy_locks() {
-    CRYPTO_set_locking_callback(nullptr);
-    delete[] legacy_locks;
-    legacy_locks = nullptr;
-    legacy_lock_count = 0;
-}
 #endif
 
 } // namespace
@@ -95,48 +88,6 @@ void initialize() {
     initialize_legacy_locks();
 #endif
     initialized = true;
-#endif
-}
-
-void cleanup() {
-#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
-    BasicLockGuard lock(initialization_mutex);
-    if (!initialized) {
-        return;
-    }
-#ifdef REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
-    cleanup_legacy_locks();
-#endif
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                            \
-    && OPENSSL_VERSION_NUMBER < 0x10100000L
-    EVP_cleanup();
-    ERR_free_strings();
-#endif
-    initialized = false;
-#endif
-}
-
-std::string compile_version() {
-#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
-    return OPENSSL_VERSION_TEXT;
-#else
-    return "disabled";
-#endif
-}
-
-std::string runtime_version() {
-#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
-#if defined(OPENSSL_IS_BORINGSSL)
-    return OPENSSL_VERSION_TEXT;
-#elif defined(LIBRESSL_VERSION_NUMBER)
-    return OpenSSL_version(OPENSSL_VERSION);
-#elif OPENSSL_VERSION_NUMBER < 0x10100000L
-    return SSLeay_version(SSLEAY_VERSION);
-#else
-    return OpenSSL_version(OPENSSL_VERSION);
-#endif
-#else
-    return "disabled";
 #endif
 }
 

@@ -94,7 +94,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #connect_timeout_ms = 10000
 
 # Output replay supports session reconnects; it is not retained across daemon
-# restart. window_bytes * max_open_sessions must not exceed total_bytes.
+# restart. At startup, window_bytes * max_open_sessions must fit total_bytes.
+# This output budget excludes metadata and filesystem overhead.
 #[exec_replay]
 #dir = "/var/lib/remote-exec/exec-replay"
 #window_bytes = 16777216

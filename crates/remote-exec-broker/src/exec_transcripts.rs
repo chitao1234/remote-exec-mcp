@@ -359,7 +359,6 @@ impl ExecView {
     pub(crate) async fn prepare_fetch(
         self: &Arc<Self>,
         max: Option<u32>,
-        _sessions: SessionStore,
     ) -> anyhow::Result<ExecFetchHandoff> {
         let gate = self.fetch_gate.clone().lock_owned().await;
         let _capture = self.capture_lock.lock().await;
@@ -1733,10 +1732,8 @@ mod tests {
             wall_time_ms: 1200,
         }
     }
-    async fn offer(view: &Arc<ExecView>, sessions: &SessionStore) -> ExecFetchHandoff {
-        view.prepare_fetch(Some(100), sessions.clone())
-            .await
-            .unwrap()
+    async fn offer(view: &Arc<ExecView>) -> ExecFetchHandoff {
+        view.prepare_fetch(Some(100)).await.unwrap()
     }
     #[tokio::test]
     async fn cancelled_snapshot_does_not_consume_output_gap_or_terminal() {
@@ -1753,7 +1750,7 @@ mod tests {
         view.commit_completion(BrokerCompletion::Captured(terminal(103)))
             .await
             .unwrap();
-        let first = offer(&view, &sessions).await;
+        let first = offer(&view).await;
         assert!(first.fetch().gap);
         assert_eq!(first.fetch().to_offset, 103);
         assert_eq!(first.fetch().exit_code, Some(7));
@@ -1762,14 +1759,14 @@ mod tests {
             sessions.snapshot(&view.public_session_id).unwrap().delivery,
             SessionDelivery::Pending(0)
         );
-        let second = offer(&view, &sessions).await;
+        let second = offer(&view).await;
         assert!(second.fetch().text.contains("pre") && second.fetch().text.ends_with("END"));
         second.accept();
         assert_eq!(
             sessions.snapshot(&view.public_session_id).unwrap().delivery,
             SessionDelivery::TerminalDelivered(103)
         );
-        let next = offer(&view, &sessions).await;
+        let next = offer(&view).await;
         assert!(next.fetch().text.is_empty());
         assert!(!next.fetch().gap);
     }
@@ -1779,7 +1776,7 @@ mod tests {
         view.commit_completion(BrokerCompletion::Captured(terminal(0)))
             .await
             .unwrap();
-        let offered = offer(&view, &sessions).await;
+        let offered = offer(&view).await;
         assert!(!offered.fetch().running);
         assert!(offered.fetch().text.is_empty());
         assert_eq!(
@@ -1794,9 +1791,9 @@ mod tests {
     }
     #[tokio::test]
     async fn publishing_snapshot_keeps_later_output_and_gap() {
-        let (_root, _transcripts, view, sessions) = context().await;
+        let (_root, _transcripts, view, _sessions) = context().await;
         view.append(0, "first").await.unwrap();
-        let first = offer(&view, &sessions).await;
+        let first = offer(&view).await;
         view.append(5, " second").await.unwrap();
         view.record_gap(GapInfo {
             from_offset: 12,
@@ -1807,17 +1804,17 @@ mod tests {
         .unwrap();
         view.append(100, "tail").await.unwrap();
         first.accept();
-        let next = offer(&view, &sessions).await;
+        let next = offer(&view).await;
         assert!(next.fetch().text.contains(" second") && next.fetch().text.ends_with("tail"));
         assert!(next.fetch().gap);
         assert_eq!(next.fetch().to_offset, 104);
     }
     #[tokio::test]
     async fn consuming_callers_serialize_without_stopping_capture() {
-        let (_root, _transcripts, view, sessions) = context().await;
+        let (_root, _transcripts, view, _sessions) = context().await;
         view.append(0, "first").await.unwrap();
-        let first = offer(&view, &sessions).await;
-        let second = offer(&view, &sessions);
+        let first = offer(&view).await;
+        let second = offer(&view);
         tokio::pin!(second);
         assert!(second.as_mut().now_or_never().is_none());
         view.append(5, " second").await.unwrap();
@@ -1884,7 +1881,7 @@ mod tests {
         {
             changes.changed().await.unwrap();
         }
-        let fetch = offer(&resumed, &sessions).await;
+        let fetch = offer(&resumed).await;
         assert!(fetch.fetch().text.contains("pre") && fetch.fetch().text.ends_with("END"));
         assert_eq!(fetch.fetch().to_offset, 103);
         assert_eq!(
@@ -1930,7 +1927,7 @@ mod tests {
             }))
         ));
         assert!(record.intent.is_none());
-        let fetched = offer(&view, &sessions).await;
+        let fetched = offer(&view).await;
         assert_eq!(fetched.fetch().text, "saved prefix");
         assert!(!fetched.fetch().running);
         assert!(fetched.fetch().error.is_some());
@@ -1954,7 +1951,7 @@ mod tests {
                 .completion,
             Some(completion)
         );
-        let fetched = offer(&view, &sessions).await;
+        let fetched = offer(&view).await;
         assert_eq!(fetched.fetch().status, ExecViewStatus::Exited);
         assert!(fetched.fetch().error.is_none());
     }
@@ -2043,7 +2040,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let offered = offer(&restored, &sessions).await;
+            let offered = offer(&restored).await;
             assert_eq!(offered.fetch().text, "prefix");
             assert_eq!(record.delivery, SessionDelivery::Pending(0));
         }
@@ -2120,7 +2117,7 @@ mod tests {
             .unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(recovered.status(), ExecViewStatus::Exited);
-        offer(&recovered, &sessions).await.accept();
+        offer(&recovered).await.accept();
     }
     #[tokio::test]
     async fn restored_view_is_consistent_before_a_runtime_or_fetch_can_observe_it() {
@@ -2163,12 +2160,12 @@ mod tests {
                 .unwrap();
             // No output runtime has run. Opening alone must reconcile before
             // any consumer can render the restored bytes with an older cursor.
-            let offered = offer(&restored, &sessions).await;
+            let offered = offer(&restored).await;
             assert_eq!(offered.fetch().text, "restored");
             assert_eq!(offered.fetch().to_offset, 8);
             assert_eq!(offered.fetch().running, !sealed);
             offered.accept();
-            let next = offer(&restored, &sessions).await;
+            let next = offer(&restored).await;
             assert!(next.fetch().text.is_empty());
             assert_eq!(next.fetch().from_offset, 8);
         }

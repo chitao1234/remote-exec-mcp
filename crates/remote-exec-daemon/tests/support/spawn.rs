@@ -64,7 +64,6 @@ pub(crate) fn base_daemon_config(
         state_dir: Some(
             std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
         ),
-        source_path: None,
         allowed_brokers: None,
         expected_broker_id: None,
         max_sessions_per_broker: 64,

@@ -1,6 +1,7 @@
 #include "test_assert.h"
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -491,6 +492,33 @@ int main() {
               "exec_replay_total_bytes = 1024\n"
     );
     TEST_ASSERT(config_rejected(oversubscribed_replay_path));
+
+    // Accept the largest whole number of windows that fits in an unsigned-long
+    // budget, then reject one extra session. On 64-bit unsigned long the old
+    // uint64_t product wrapped to zero for the rejected configuration.
+    const unsigned long replay_total = std::numeric_limits<unsigned long>::max();
+    const unsigned long replay_sessions = replay_total / 8UL;
+    const fs::path replay_boundary_path = root / "replay-budget-boundary.ini";
+    write_text(
+        replay_boundary_path,
+        minimal_config_text(default_workdir)
+            + "max_open_sessions = " + std::to_string(replay_sessions)
+            + "\nexec_replay_window_bytes = 8\nexec_replay_total_bytes = "
+            + std::to_string(replay_total) + "\n"
+    );
+    const DaemonConfig replay_boundary = load_config(replay_boundary_path.string());
+    TEST_ASSERT(replay_boundary.max_open_sessions == replay_sessions);
+    TEST_ASSERT(replay_boundary.exec_replay.total_bytes == replay_total);
+
+    const fs::path replay_overflow_path = root / "replay-budget-overflow.ini";
+    write_text(
+        replay_overflow_path,
+        minimal_config_text(default_workdir)
+            + "max_open_sessions = " + std::to_string(replay_sessions + 1UL)
+            + "\nexec_replay_window_bytes = 8\nexec_replay_total_bytes = "
+            + std::to_string(replay_total) + "\n"
+    );
+    TEST_ASSERT(config_rejected(replay_overflow_path));
 
     {
         const fs::path generated_path = root / "generated-id.ini";

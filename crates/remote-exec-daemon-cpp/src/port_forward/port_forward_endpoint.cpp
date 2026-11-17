@@ -20,11 +20,6 @@ bool all_ascii_digits(const std::string& value) {
     return true;
 }
 
-unsigned long endpoint_port(const std::string& endpoint) {
-    const ParsedPortForwardEndpoint parsed = parse_port_forward_endpoint(endpoint);
-    return parse_port_number(parsed.port);
-}
-
 } // namespace
 
 ParsedPortForwardEndpoint parse_port_forward_endpoint(const std::string& endpoint) {
@@ -97,15 +92,4 @@ std::string normalize_port_forward_endpoint(const std::string& endpoint) {
     }
     parse_port_number(parsed.port);
     return trimmed;
-}
-
-std::string ensure_nonzero_connect_endpoint(const std::string& endpoint) {
-    const std::string normalized = normalize_port_forward_endpoint(endpoint);
-    if (endpoint_port(normalized) == 0UL) {
-        throw PortForwardError(
-            "invalid_endpoint",
-            "connect_endpoint `" + normalized + "` must use a nonzero port"
-        );
-    }
-    return normalized;
 }

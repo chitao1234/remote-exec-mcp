@@ -10,8 +10,4 @@ bool poll_posix_child_exit(pid_t pid, int* status);
 bool wait_posix_child_exit(pid_t pid, int* status);
 bool wait_posix_child_exit_event(pid_t pid, int* status);
 
-#ifdef REMOTE_EXEC_CPP_TESTING
-void set_posix_child_reaper_test_reap_delay_ms(unsigned long delay_ms);
-#endif
-
 #endif

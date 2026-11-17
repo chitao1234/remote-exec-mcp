@@ -45,10 +45,3 @@ private:
     std::string output_;
     std::string response_;
 };
-
-#ifdef REMOTE_EXEC_CPP_TESTING
-ControlSequenceResult filter_control_sequence_for_test(
-    ControlSequenceFilter* filter,
-    const std::string& chunk
-);
-#endif

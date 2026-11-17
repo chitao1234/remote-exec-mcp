@@ -13,22 +13,17 @@ winpty = ["dep:winptyrs"]
 anyhow = { workspace = true }
 fs2 = { workspace = true }
 base64 = { workspace = true }
-bytes = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
-futures-util = { workspace = true }
 gethostname = { workspace = true }
 globset = { workspace = true }
 image = { workspace = true }
 os_pipe = { workspace = true }
 portable-pty = { workspace = true }
-rand = { workspace = true }
 remote-exec-proto = { path = "../remote-exec-proto" }
 remote-exec-util = { path = "../remote-exec-util" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tar = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -46,3 +41,6 @@ nix = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 winptyrs = { path = "../../winptyrs/crates/winptyrs", optional = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
