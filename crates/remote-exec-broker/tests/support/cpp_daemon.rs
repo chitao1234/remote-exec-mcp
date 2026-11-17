@@ -13,6 +13,22 @@ use super::tunnel_drop_proxy::{TunnelDropProxy, TunnelDropProxyOptions};
 #[cfg(feature = "broker-tls")]
 use super::certs::TestCerts;
 
+#[cfg(feature = "broker-tls")]
+type TestCertWriter = fn(&Path, &remote_exec_pki::DevInitSpec) -> TestCerts;
+
+#[cfg(feature = "broker-tls")]
+fn write_rsa_test_certs(dir: &Path, spec: &remote_exec_pki::DevInitSpec) -> TestCerts {
+    // Existing fixture keys are distinct RSA-2048 PKCS#8 keys. Certificates
+    // are freshly signed so the RSA tests exercise current URI/name policies.
+    remote_exec_test_support::certs::write_rsa_test_certs_for_spec(
+        dir,
+        spec,
+        include_str!("../../../remote-exec-daemon-cpp/tests/fixtures/tls/other-client.key"),
+        include_str!("../../../remote-exec-daemon-cpp/tests/fixtures/tls/client.key"),
+        include_str!("../../../remote-exec-daemon-cpp/tests/fixtures/tls/server.key"),
+    )
+}
+
 pub const CPP_TARGET: &str = "builder-cpp";
 pub const CPP_MUX_TARGET_A: &str = "builder-cpp-a";
 pub const CPP_MUX_TARGET_B: &str = "builder-cpp-b";
@@ -106,6 +122,41 @@ impl CppDaemonBrokerFixture {
         daemon_id: &str,
         allowed_brokers: &str,
     ) -> Option<Self> {
+        Self::spawn_tls_with_principals_using(
+            broker_id,
+            certificate_broker_id,
+            daemon_id,
+            allowed_brokers,
+            remote_exec_test_support::certs::write_test_certs_for_spec,
+        )
+        .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_rsa_tls_with_principals(
+        broker_id: &str,
+        certificate_broker_id: &str,
+        daemon_id: &str,
+        allowed_brokers: &str,
+    ) -> Option<Self> {
+        Self::spawn_tls_with_principals_using(
+            broker_id,
+            certificate_broker_id,
+            daemon_id,
+            allowed_brokers,
+            write_rsa_test_certs,
+        )
+        .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    async fn spawn_tls_with_principals_using(
+        broker_id: &str,
+        certificate_broker_id: &str,
+        daemon_id: &str,
+        allowed_brokers: &str,
+        write_certs: TestCertWriter,
+    ) -> Option<Self> {
         let cert_dir = tempfile::tempdir().ok()?;
         let spec = remote_exec_pki::DevInitSpec {
             broker_id: Some(certificate_broker_id.to_string()),
@@ -116,8 +167,7 @@ impl CppDaemonBrokerFixture {
                 ..remote_exec_pki::DaemonCertSpec::localhost(CPP_TARGET)
             }],
         };
-        let certs =
-            remote_exec_test_support::certs::write_test_certs_for_spec(cert_dir.path(), &spec);
+        let certs = write_certs(cert_dir.path(), &spec);
         let daemon_extra =
             format!("daemon_id = {daemon_id}\nallowed_brokers = {allowed_brokers}\n");
         Self::spawn_with_transport(
@@ -792,11 +842,22 @@ impl CppReverseBrokerFixture {
 
     #[cfg(feature = "broker-tls")]
     pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
-        Self::spawn_with_transport(Some((server_name, require_broker_id))).await
+        Self::spawn_with_transport(Some((
+            server_name,
+            require_broker_id,
+            remote_exec_test_support::certs::write_test_certs_for_spec,
+        )))
+        .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_rsa_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
+        Self::spawn_with_transport(Some((server_name, require_broker_id, write_rsa_test_certs)))
+            .await
     }
 
     async fn spawn_with_transport(
-        #[cfg(feature = "broker-tls")] tls: Option<(&str, bool)>,
+        #[cfg(feature = "broker-tls")] tls: Option<(&str, bool, TestCertWriter)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
     ) -> Option<Self> {
         let daemon_binary = match cpp_daemon_binary() {
@@ -823,10 +884,10 @@ impl CppReverseBrokerFixture {
         #[cfg(not(feature = "broker-tls"))]
         let tls_settings: Option<(String, String, String, String)> = None;
         #[cfg(feature = "broker-tls")]
-        let tls_settings = tls.map(|(server_name, require_broker_id)| {
+        let tls_settings = tls.map(|(server_name, require_broker_id, write_certs)| {
             let broker_id = "00000000-0000-4000-8000-0000000000a1";
             let daemon_id = "00000000-0000-4000-8000-0000000000b2";
-            let certs = remote_exec_test_support::certs::write_test_certs_for_spec(
+            let certs = write_certs(
                 tempdir.path(),
                 &remote_exec_pki::DevInitSpec {
                     broker_id: Some(broker_id.into()),

@@ -1823,6 +1823,7 @@ dependencies = [
 name = "remote-exec-test-support"
 version = "0.2.0"
 dependencies = [
+ "rcgen",
  "remote-exec-pki",
  "remote-exec-proto",
  "tar",

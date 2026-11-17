@@ -9,7 +9,6 @@ use remote_exec_proto::public::ExecCommandInput;
 #[cfg(all(feature = "broker-tls", not(windows)))]
 #[tokio::test]
 async fn cpp_reverse_mtls_uses_production_keys_names_and_optional_broker_identity() {
-    use std::sync::atomic::Ordering;
     for (server_name, require_broker_id) in [("localhost", true), ("127.0.0.1", false)] {
         let Some(fixture) =
             support::cpp_daemon::CppReverseBrokerFixture::spawn_tls(server_name, require_broker_id)
@@ -17,26 +16,110 @@ async fn cpp_reverse_mtls_uses_production_keys_names_and_optional_broker_identit
         else {
             return;
         };
-        let result = fixture
-            .client
-            .call_tool(
-                "exec_command",
-                &serde_json::json!({
-                    "target": support::cpp_daemon::CPP_TARGET,
-                    "cmd": "echo reverse-mtls-ok",
-                    "login": false,
-                    "yield_time_ms": 1000,
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(!result.is_error, "{}", result.text_output);
-        assert!(result.text_output.contains("reverse-mtls-ok"));
-        assert!(
-            fixture.rejecting_peer.attempts.load(Ordering::SeqCst) > 0,
-            "TLS failure on the first address must recover on the next candidate"
-        );
+        assert_reverse_mtls_command(&fixture).await;
     }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn cpp_reverse_rsa_mtls_verifies_names_and_optional_broker_identity() {
+    for (server_name, require_broker_id) in [("localhost", true), ("127.0.0.1", false)] {
+        let Some(fixture) = support::cpp_daemon::CppReverseBrokerFixture::spawn_rsa_tls(
+            server_name,
+            require_broker_id,
+        )
+        .await
+        else {
+            return;
+        };
+        assert_reverse_mtls_command(&fixture).await;
+    }
+}
+
+#[cfg(not(windows))]
+async fn assert_reverse_mtls_command(fixture: &support::cpp_daemon::CppReverseBrokerFixture) {
+    use std::sync::atomic::Ordering;
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": support::cpp_daemon::CPP_TARGET,
+                "cmd": "echo reverse-mtls-ok",
+                "login": false,
+                "yield_time_ms": 1000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.text_output);
+    assert!(result.text_output.contains("reverse-mtls-ok"));
+    assert!(
+        fixture.rejecting_peer.attempts.load(Ordering::SeqCst) > 0,
+        "TLS failure on the first address must recover on the next candidate"
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn cpp_daemon_rsa_mtls_accepts_a_certificate_bound_broker_principal() {
+    let broker_id = "00000000-0000-4000-8000-0000000000a1";
+    let daemon_id = "00000000-0000-4000-8000-0000000000b2";
+    let Some(fixture) = support::cpp_daemon::CppDaemonBrokerFixture::spawn_rsa_tls_with_principals(
+        broker_id, broker_id, daemon_id, broker_id,
+    )
+    .await
+    else {
+        return;
+    };
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": support::cpp_daemon::CPP_TARGET,
+                "cmd": "echo rsa-principal-ok",
+                "login": false,
+                "yield_time_ms": 1000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.text_output);
+    assert!(result.text_output.contains("rsa-principal-ok"));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn cpp_daemon_rsa_mtls_rejects_a_hello_with_a_different_broker_principal() {
+    let certificate_broker = "00000000-0000-4000-8000-0000000000a1";
+    let claimed_broker = "00000000-0000-4000-8000-0000000000c3";
+    let daemon_id = "00000000-0000-4000-8000-0000000000b2";
+    let allowlist = format!("{certificate_broker};{claimed_broker}");
+    let Some(fixture) = support::cpp_daemon::CppDaemonBrokerFixture::spawn_rsa_tls_with_principals(
+        claimed_broker,
+        certificate_broker,
+        daemon_id,
+        &allowlist,
+    )
+    .await
+    else {
+        return;
+    };
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": support::cpp_daemon::CPP_TARGET,
+                "cmd": "echo must-not-run",
+                "login": false,
+                "yield_time_ms": 1000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error, "{}", result.text_output);
 }
 
 #[cfg(all(feature = "broker-tls", not(windows)))]
