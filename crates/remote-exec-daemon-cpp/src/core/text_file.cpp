@@ -2,6 +2,11 @@
 
 #include "core/encoding_detect.h"
 #include "core/legacy_encoding.h"
+#include "core/utf8_text.h"
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
 
 namespace {
 
@@ -38,63 +43,6 @@ void append_utf8_code_point(std::uint32_t code_point, std::string* out) {
     out->push_back(static_cast<char>(0x80U | ((code_point >> 12) & 0x3FU)));
     out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
     out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-}
-
-// Strict UTF-8 validation. Rejects overlong forms, surrogates, and values
-// above U+10FFFF.
-bool decode_utf8(const std::string& bytes, std::string* out) {
-    out->clear();
-    out->reserve(bytes.size());
-    std::size_t i = 0U;
-    while (i < bytes.size()) {
-        const unsigned char first = static_cast<unsigned char>(bytes[i]);
-        if (first < 0x80U) {
-            out->push_back(static_cast<char>(first));
-            i += 1U;
-            continue;
-        }
-
-        std::size_t width = 0U;
-        std::uint32_t code_point = 0U;
-        std::uint32_t lowest = 0U;
-        if ((first & 0xE0U) == 0xC0U) {
-            width = 2U;
-            code_point = first & 0x1FU;
-            lowest = 0x80U;
-        } else if ((first & 0xF0U) == 0xE0U) {
-            width = 3U;
-            code_point = first & 0x0FU;
-            lowest = 0x800U;
-        } else if ((first & 0xF8U) == 0xF0U) {
-            width = 4U;
-            code_point = first & 0x07U;
-            lowest = 0x10000U;
-        } else {
-            return false;
-        }
-
-        if (i + width > bytes.size()) {
-            return false;
-        }
-        for (std::size_t k = 1U; k < width; ++k) {
-            const unsigned char continuation = static_cast<unsigned char>(bytes[i + k]);
-            if ((continuation & 0xC0U) != 0x80U) {
-                return false;
-            }
-            code_point = (code_point << 6) | (continuation & 0x3FU);
-        }
-
-        if (code_point < lowest || code_point > 0x10FFFFU) {
-            return false;
-        }
-        if (code_point >= 0xD800U && code_point <= 0xDFFFU) {
-            return false;
-        }
-
-        out->append(bytes, i, width);
-        i += width;
-    }
-    return true;
 }
 
 std::string encode_utf16(const std::string& text, bool little_endian) {
@@ -154,14 +102,14 @@ std::string encode_utf16(const std::string& text, bool little_endian) {
 }
 
 // Decode UTF-16 into UTF-8. `bytes` excludes any byte-order mark.
-bool decode_utf16(const std::string& bytes, bool little_endian, std::string* out) {
-    if (bytes.size() % 2U != 0U) {
+bool decode_utf16(const char* bytes, std::size_t size, bool little_endian, std::string* out) {
+    if (size % 2U != 0U) {
         return false;
     }
 
     out->clear();
-    out->reserve(bytes.size());
-    for (std::size_t i = 0U; i < bytes.size(); i += 2U) {
+    out->reserve(size);
+    for (std::size_t i = 0U; i < size; i += 2U) {
         const unsigned char low_byte = static_cast<unsigned char>(bytes[i]);
         const unsigned char high_byte = static_cast<unsigned char>(bytes[i + 1U]);
         std::uint32_t unit = 0U;
@@ -174,7 +122,7 @@ bool decode_utf16(const std::string& bytes, bool little_endian, std::string* out
         }
 
         if (unit >= 0xD800U && unit <= 0xDBFFU) {
-            if (i + 3U >= bytes.size()) {
+            if (i + 3U >= size) {
                 return false;
             }
             const unsigned char next_low = static_cast<unsigned char>(bytes[i + 2U]);
@@ -246,16 +194,8 @@ bool looks_like_utf16_without_bom(const std::string& bytes, bool* little_endian)
 // statistical legacy-encoding stage is layered on top of this.
 bool detect_and_decode(const std::string& bytes, std::string* text, DetectedTextEncoding* out) {
     if (bytes.size() >= UTF8_BOM_LEN
-        && bytes.compare(0U, UTF8_BOM_LEN, UTF8_BOM, UTF8_BOM_LEN) == 0) {
-        const std::string content = bytes.substr(UTF8_BOM_LEN);
-        if (!decode_utf8(content, text)) {
-            return false;
-        }
-        out->kind_id = ENCODING_UTF8;
-        out->bom.assign(bytes, 0U, UTF8_BOM_LEN);
-        out->bom_length = UTF8_BOM_LEN;
-        return true;
-    }
+        && bytes.compare(0U, UTF8_BOM_LEN, UTF8_BOM, UTF8_BOM_LEN) == 0)
+        return false;
 
     if (bytes.size() >= UTF16_BOM_LEN) {
         const unsigned char first = static_cast<unsigned char>(bytes[0]);
@@ -273,8 +213,12 @@ bool detect_and_decode(const std::string& bytes, std::string* text, DetectedText
         }
 
         if (has_bom) {
-            const std::string content = bytes.substr(UTF16_BOM_LEN);
-            if (!decode_utf16(content, little_endian, text)) {
+            if (!decode_utf16(
+                    bytes.data() + UTF16_BOM_LEN,
+                    bytes.size() - UTF16_BOM_LEN,
+                    little_endian,
+                    text
+                )) {
                 return false;
             }
             out->bom.assign(bytes, 0U, UTF16_BOM_LEN);
@@ -285,7 +229,7 @@ bool detect_and_decode(const std::string& bytes, std::string* text, DetectedText
 
     bool little_endian = false;
     if (looks_like_utf16_without_bom(bytes, &little_endian)) {
-        if (!decode_utf16(bytes, little_endian, text)) {
+        if (!decode_utf16(bytes.data(), bytes.size(), little_endian, text)) {
             return false;
         }
         out->kind_id = little_endian ? ENCODING_UTF16LE : ENCODING_UTF16BE;
@@ -350,14 +294,14 @@ bool looks_like_text(const std::string& text) {
            || suspicious_controls * 20U <= (char_count == 0U ? 1U : char_count);
 }
 
-TextFile TextFile::from_bytes(const std::string& bytes, bool allow_autodetect) {
+TextFile TextFile::from_bytes(std::string bytes, bool allow_autodetect) {
     TextFile file;
     std::string decoded;
-    if (decode_utf8(bytes, &decoded)) {
+    if (utf8_text::valid(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())) {
         // Deliberately not routed through detection: valid UTF-8 wins over a
         // byte-order mark guess; detection runs only after strict UTF-8
         // validation fails.
-        file.text_ = decoded;
+        file.text_ = std::move(bytes);
         file.encoding_.kind_id = ENCODING_UTF8;
         file.encoding_.bom.clear();
         file.encoding_.bom_length = 0U;
@@ -386,22 +330,40 @@ TextFile TextFile::from_bytes(const std::string& bytes, bool allow_autodetect) {
 
     // Round-trip check. A decoding that cannot be reproduced byte for byte
     // would silently rewrite the file on an edit, so it is rejected here.
-    TextFile candidate;
-    candidate.text_ = decoded;
-    candidate.encoding_ = detected;
-    if (candidate.encode(decoded) != bytes) {
+    std::size_t compared = detected.bom.size();
+    bool equal = bytes.size() >= compared && bytes.compare(0U, compared, detected.bom) == 0;
+    encode_text_span(
+        detected,
+        decoded.data(),
+        decoded.size(),
+        [&](const char* data, std::size_t size) {
+            if (compared > bytes.size() || size > bytes.size() - compared
+                || std::memcmp(bytes.data() + compared, data, size) != 0) {
+                equal = false;
+            } else {
+                compared += size;
+            }
+        }
+    );
+    if (!equal || compared != bytes.size()) {
         throw TextFileError(
             TextFileError::DECODE_FAILED,
             "detected content did not round-trip cleanly"
         );
     }
-
+    TextFile candidate;
+    candidate.encoding_ = detected;
+    candidate.text_ = std::move(decoded);
     return candidate;
 }
 
 std::string TextFile::encode(const std::string& text) const {
+    return encode_text(encoding_, text);
+}
+
+std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text) {
     std::string encoded;
-    switch (encoding_.kind_id) {
+    switch (encoding.kind_id) {
     case ENCODING_UTF8:
         encoded = text;
         break;
@@ -412,11 +374,11 @@ std::string TextFile::encode(const std::string& text) const {
         encoded = encode_utf16(text, false);
         break;
     case ENCODING_LEGACY:
-        if (!legacy_encoding_encode(encoding_.legacy, text, &encoded)) {
+        if (!legacy_encoding_encode(encoding.legacy, text, &encoded)) {
             throw TextFileError(
                 TextFileError::ENCODE_FAILED,
                 std::string("updated text cannot be represented in detected ")
-                    + legacy_encoding_name(encoding_.legacy) + " encoding"
+                    + legacy_encoding_name(encoding.legacy) + " encoding"
             );
         }
         break;
@@ -424,8 +386,38 @@ std::string TextFile::encode(const std::string& text) const {
         throw TextFileError(TextFileError::ENCODE_FAILED, "detected encoding cannot be re-encoded");
     }
 
-    if (encoding_.bom.empty()) {
+    if (encoding.bom.empty()) {
         return encoded;
     }
-    return encoding_.bom + encoded;
+    encoded.insert(0U, encoding.bom);
+    return encoded;
+}
+
+void encode_text_span(
+    const DetectedTextEncoding& encoding,
+    const char* text,
+    std::size_t size,
+    const std::function<void(const char*, std::size_t)>& sink
+) {
+    if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(text), size)) {
+        throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
+    }
+    if (encoding.kind_id == ENCODING_UTF8) {
+        if (size)
+            sink(text, size);
+        return;
+    }
+    DetectedTextEncoding chunk_encoding = encoding;
+    chunk_encoding.bom.clear();
+    chunk_encoding.bom_length = 0U;
+    std::size_t offset = 0U;
+    while (offset < size) {
+        auto end = std::min(size, offset + 32U * 1024U);
+        while (end < size && (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U)
+            --end;
+        const auto encoded = encode_text(chunk_encoding, std::string(text + offset, end - offset));
+        if (!encoded.empty())
+            sink(encoded.data(), encoded.size());
+        offset = end;
+    }
 }

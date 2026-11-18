@@ -33,61 +33,123 @@ enum class PatchKind {
     Update,
 };
 
+// Ranges borrow the request or one owned source file throughout this action.
+// No per-line strings or file-sized line-offset arrays are materialized.
+enum class LineSelection { All, Old, New };
+
+struct LineView {
+    LineView() = default;
+    LineView(const char* bytes, std::size_t length, std::size_t start, std::size_t finish)
+        : data(bytes), size(length), begin(start), after(finish) {}
+    const char* data = nullptr;
+    std::size_t size = 0U;
+    std::size_t begin = 0U;
+    std::size_t after = 0U;
+    std::string str() const { return std::string(data, size); }
+    bool equals(const LineView& other) const {
+        return size == other.size && (size == 0U || std::memcmp(data, other.data, size) == 0);
+    }
+};
+
+class LineCursor {
+public:
+    LineCursor() = default;
+    LineCursor(
+        const std::string* source,
+        std::size_t begin,
+        std::size_t end,
+        LineSelection selection = LineSelection::All
+    )
+        : source_(source), next_(begin), end_(end), selection_(selection) {}
+    bool next(LineView* line) {
+        while (source_ && next_ < end_) {
+            const auto begin = next_;
+            auto end = source_->find('\n', begin);
+            if (end == std::string::npos || end >= end_)
+                end = end_;
+            next_ = end < end_ ? end + 1U : end;
+            auto length = end - begin;
+            if (length && (*source_)[end - 1U] == '\r')
+                --length;
+            auto content = begin;
+            if (selection_ != LineSelection::All && length) {
+                const auto prefix = (*source_)[content];
+                if (prefix != ' ' && prefix != (selection_ == LineSelection::Old ? '-' : '+'))
+                    continue;
+                ++content;
+                --length;
+            }
+            *line = LineView{source_->data() + content, length, begin, next_};
+            return true;
+        }
+        return false;
+    }
+
+private:
+    const std::string* source_ = nullptr;
+    std::size_t next_ = 0U;
+    std::size_t end_ = 0U;
+    LineSelection selection_ = LineSelection::All;
+};
+
+struct LineRange {
+    const std::string* source = nullptr;
+    std::size_t begin = 0U;
+    std::size_t end = 0U;
+    LineSelection selection = LineSelection::All;
+    std::size_t count = 0U;
+    std::size_t bytes = 0U;
+    LineRange() = default;
+    LineRange(
+        const std::string& text,
+        std::size_t start,
+        std::size_t finish,
+        LineSelection mode = LineSelection::All
+    )
+        : source(&text), begin(start), end(finish), selection(mode) {
+        auto scan = cursor();
+        LineView line;
+        while (scan.next(&line)) {
+            ++count;
+            bytes += line.size;
+        }
+    }
+    LineCursor cursor() const { return LineCursor(source, begin, end, selection); }
+    std::size_t boundary(std::size_t lines) const {
+        if (!lines)
+            return begin;
+        if (lines >= count)
+            return end;
+        auto scan = cursor();
+        LineView line;
+        while (lines--)
+            scan.next(&line);
+        return line.after;
+    }
+    LineRange slice(std::size_t start, std::size_t length) const {
+        return LineRange(*source, boundary(start), boundary(start + length), selection);
+    }
+};
+
 struct UpdateChunk {
-    bool has_change_context;
+    bool has_change_context = false;
     std::string change_context;
-    std::vector<std::string> old_lines;
-    std::vector<std::string> new_lines;
-    bool is_end_of_file;
+    LineRange old_lines;
+    LineRange new_lines;
+    bool is_end_of_file = false;
 };
 
 struct PatchAction {
     PatchKind kind;
     std::string path;
     std::string move_to;
-    std::vector<std::string> lines;
+    LineRange lines;
     std::vector<UpdateChunk> chunks;
 };
 
 struct ParsedPatch {
     std::vector<PatchAction> actions;
     std::string environment_id;
-};
-
-struct PlannedFile {
-    std::string text;
-    // Set when the file was decoded with a detected encoding, so a later write
-    // re-encodes into it. Unset means the text is byte-identical to UTF-8.
-    bool has_encoding = false;
-    TextFile encoding_source;
-};
-
-struct PlannedPathState {
-    bool deleted = false;
-    PlannedFile file;
-};
-
-struct PlannedPathEntry {
-    std::string path;
-    PlannedPathState state;
-};
-
-struct PlannedAction {
-    PatchKind kind = PatchKind::Add;
-    std::string source_path;
-    std::string destination_path;
-    std::string summary_path;
-    std::string content;
-    bool remove_source = false;
-    // Set when the written content must be re-encoded into the target file's
-    // detected encoding.
-    bool has_encoding = false;
-    TextFile encoding_source;
-};
-
-struct PathOverlay {
-    std::vector<PlannedPathEntry> files;
-    std::vector<std::string> directories;
 };
 
 enum class LineEndingKind {
@@ -116,19 +178,6 @@ std::string action_description(const PatchAction& action) {
         return "move `" + action.path + "` to `" + action.move_to + "`";
     }
     return "update `" + action.path + "`";
-}
-
-std::string action_description(const PlannedAction& action) {
-    if (action.kind == PatchKind::Add) {
-        return "add `" + action.summary_path + "`";
-    }
-    if (action.kind == PatchKind::Delete) {
-        return "delete `" + action.summary_path + "`";
-    }
-    if (action.remove_source) {
-        return "move `" + action.source_path + "` to `" + action.destination_path + "`";
-    }
-    return "update `" + action.summary_path + "`";
 }
 
 template <typename Action>
@@ -296,59 +345,10 @@ std::string read_text_file(const PathAuthority& authority, const std::string& pa
     return text;
 }
 
-void write_text_file(
-    const PathAuthority& authority,
-    const std::string& path,
-    const std::string& content
-) {
-    // Check the actual encoded bytes before opening a writable handle: opening
-    // an existing destination may truncate it.
-    enforce_patch_file_size(path, content.size());
-    ScopedFile output = authority.open_write(path, true);
-    if (!output.valid()) {
-        throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
-    }
-    if (!content.empty()
-        && !stdio_retry::fwrite_all(output.get(), content.data(), content.size())) {
-        throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
-    }
-    if (output.close() != 0) {
-        throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
-    }
-}
-
 void remove_file_required(const PathAuthority& authority, const std::string& path) {
     if (!authority.remove(path)) {
         throw std::runtime_error("unable to remove " + path + ": " + system_error_detail());
     }
-}
-
-std::vector<std::string> split_lines(const std::string& text, bool* trailing_newline) {
-    *trailing_newline = !text.empty() && text[text.size() - 1] == '\n';
-    std::vector<std::string> lines;
-    std::string current;
-
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char ch = text[i];
-        if (ch == '\n') {
-            if (!current.empty() && current[current.size() - 1] == '\r') {
-                current.erase(current.size() - 1);
-            }
-            lines.push_back(current);
-            current.clear();
-        } else {
-            current.push_back(ch);
-        }
-    }
-
-    if (!current.empty()) {
-        if (!current.empty() && current[current.size() - 1] == '\r') {
-            current.erase(current.size() - 1);
-        }
-        lines.push_back(current);
-    }
-
-    return lines;
 }
 
 LineEndingKind detect_line_ending(const std::string& text) {
@@ -366,24 +366,6 @@ LineEndingKind detect_line_ending(const std::string& text) {
 
 const char* line_ending_text(LineEndingKind line_ending) {
     return line_ending == LineEndingKind::Crlf ? "\r\n" : "\n";
-}
-
-std::string join_lines(
-    const std::vector<std::string>& lines,
-    bool trailing_newline,
-    LineEndingKind line_ending
-) {
-    std::ostringstream out;
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (i != 0) {
-            out << line_ending_text(line_ending);
-        }
-        out << lines[i];
-    }
-    if (trailing_newline && !lines.empty()) {
-        out << line_ending_text(line_ending);
-    }
-    return out.str();
 }
 
 static bool starts_with(const std::string& line, const char* prefix) {
@@ -480,351 +462,291 @@ static bool is_structural_line(const std::string& line) {
     return starts_with(trim_patch_whitespace(line), "*** ");
 }
 
-static bool is_update_data_line(const std::string& line) {
-    return line.empty() || line[0] == ' ' || line[0] == '+' || line[0] == '-';
-}
-
-std::vector<std::string> split_patch_lines(const std::string& patch_text) {
-    std::istringstream input(patch_text);
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (!line.empty() && line[line.size() - 1] == '\r') {
-            line.erase(line.size() - 1);
-        }
-        lines.push_back(line);
-    }
-    return lines;
-}
-
-static void parse_update_chunk_line(const std::string& line, UpdateChunk* chunk) {
-    if (line.empty()) {
-        chunk->old_lines.push_back(std::string());
-        chunk->new_lines.push_back(std::string());
-        return;
-    }
-    const std::string value = line.substr(1);
-    if (line[0] == ' ') {
-        chunk->old_lines.push_back(value);
-        chunk->new_lines.push_back(value);
-        return;
-    }
-    if (line[0] == '-') {
-        chunk->old_lines.push_back(value);
-        return;
-    }
-    if (line[0] == '+') {
-        chunk->new_lines.push_back(value);
-        return;
-    }
-    throw std::runtime_error("invalid update hunk line");
-}
-
 ParsedPatch parse_patch(const std::string& patch_text, const std::string& windows_posix_root) {
-    const std::vector<std::string> lines = split_patch_lines(patch_text);
-    if (lines.empty() || trim_patch_whitespace(lines.front()) != "*** Begin Patch") {
+    LineCursor input(&patch_text, 0U, patch_text.size());
+    LineView current;
+    bool present = input.next(&current);
+    if (!present || trim_patch_whitespace(current.str()) != "*** Begin Patch")
         throw std::runtime_error("invalid patch header");
-    }
-    if (lines.size() < 2 || trim_patch_whitespace(lines.back()) != "*** End Patch") {
-        throw std::runtime_error("invalid patch footer");
-    }
-
-    std::vector<PatchAction> actions;
-    std::size_t index = 1;
-    std::string environment_id;
+    const auto advance = [&]() { present = input.next(&current); };
+    const auto position = [&]() { return present ? current.begin : patch_text.size(); };
+    advance();
+    ParsedPatch parsed;
     const std::string environment_marker = "*** Environment ID:";
-    if (index + 1 < lines.size()) {
-        const std::string line = trim_patch_whitespace(lines[index]);
-        if (starts_with(line, environment_marker.c_str())) {
-            environment_id = trim_patch_whitespace(line.substr(environment_marker.size()));
-            if (environment_id.empty()) {
-                throw std::runtime_error("patch environment ID cannot be empty");
-            }
-            ++index;
-        }
+    if (present && starts_with(trim_patch_whitespace(current.str()), environment_marker.c_str())) {
+        parsed.environment_id = trim_patch_whitespace(
+            trim_patch_whitespace(current.str()).substr(environment_marker.size())
+        );
+        if (parsed.environment_id.empty())
+            throw std::runtime_error("patch environment ID cannot be empty");
+        advance();
     }
-    while (index + 1 < lines.size()) {
-        const std::string line = trim_patch_whitespace(lines[index]);
-        if (starts_with(line, "*** Add File: ")) {
-            PatchAction action;
+    while (present) {
+        const auto control = trim_patch_whitespace(current.str());
+        if (control == "*** End Patch") {
+            advance();
+            if (present)
+                throw std::runtime_error("invalid patch footer");
+            return parsed;
+        }
+        PatchAction action;
+        if (starts_with(control, "*** Add File: ")) {
             action.kind = PatchKind::Add;
-            action.path = normalize_patch_path(line.substr(14), windows_posix_root);
-            ++index;
-            while (index + 1 < lines.size() && !is_structural_line(lines[index])) {
-                if (lines[index].empty() || lines[index][0] != '+') {
+            action.path = normalize_patch_path(control.substr(14U), windows_posix_root);
+            advance();
+            const auto begin = position();
+            while (present && !is_structural_line(current.str())) {
+                if (!current.size || current.data[0] != '+')
                     throw std::runtime_error("add file lines must start with +");
-                }
-                action.lines.push_back(lines[index].substr(1));
-                ++index;
+                advance();
             }
-            actions.push_back(action);
-            continue;
-        }
-
-        if (starts_with(line, "*** Delete File: ")) {
-            PatchAction action;
+            action.lines = LineRange(patch_text, begin, position(), LineSelection::New);
+        } else if (starts_with(control, "*** Delete File: ")) {
             action.kind = PatchKind::Delete;
-            action.path = normalize_patch_path(line.substr(17), windows_posix_root);
-            actions.push_back(action);
-            ++index;
-            continue;
-        }
-
-        if (starts_with(line, "*** Update File: ")) {
-            PatchAction action;
+            action.path = normalize_patch_path(control.substr(17U), windows_posix_root);
+            advance();
+        } else if (starts_with(control, "*** Update File: ")) {
             action.kind = PatchKind::Update;
-            action.path = normalize_patch_path(line.substr(17), windows_posix_root);
-            ++index;
-
-            if (index + 1 < lines.size()
-                && starts_with(trim_patch_whitespace(lines[index]), "*** Move to: ")) {
+            action.path = normalize_patch_path(control.substr(17U), windows_posix_root);
+            advance();
+            if (present && starts_with(trim_patch_whitespace(current.str()), "*** Move to: ")) {
                 action.move_to = normalize_patch_path(
-                    trim_patch_whitespace(lines[index]).substr(13),
+                    trim_patch_whitespace(current.str()).substr(13U),
                     windows_posix_root
                 );
-                ++index;
+                advance();
             }
-
-            while (index + 1 < lines.size() && !is_structural_line(lines[index])) {
+            while (present && !is_structural_line(current.str())) {
                 UpdateChunk chunk;
-                chunk.has_change_context = false;
-                chunk.is_end_of_file = false;
-
-                const std::string control_line = trim_patch_whitespace(lines[index]);
-                if (starts_with(control_line, "@@")) {
-                    if (control_line == "@@") {
-                        chunk.has_change_context = false;
-                    } else if (starts_with(control_line, "@@ ")) {
+                const auto header = trim_patch_whitespace(current.str());
+                if (starts_with(header, "@@")) {
+                    if (header != "@@") {
+                        if (!starts_with(header, "@@ "))
+                            throw std::runtime_error("invalid update hunk header");
                         chunk.has_change_context = true;
-                        chunk.change_context = control_line.substr(3);
-                    } else {
-                        throw std::runtime_error("invalid update hunk header");
+                        chunk.change_context = header.substr(3U);
                     }
-                    ++index;
+                    advance();
                 } else if (!action.chunks.empty()) {
                     throw std::runtime_error("invalid update hunk header");
                 }
-
-                while (index + 1 < lines.size() && is_update_data_line(lines[index])) {
-                    parse_update_chunk_line(lines[index], &chunk);
-                    ++index;
-                }
-                if (index + 1 < lines.size()
-                    && trim_patch_whitespace(lines[index]) == "*** End of File") {
+                const auto begin = position();
+                while (present
+                       && (!current.size || current.data[0] == ' ' || current.data[0] == '+'
+                           || current.data[0] == '-'))
+                    advance();
+                chunk.old_lines = LineRange(patch_text, begin, position(), LineSelection::Old);
+                chunk.new_lines = LineRange(patch_text, begin, position(), LineSelection::New);
+                if (present && trim_patch_whitespace(current.str()) == "*** End of File") {
                     chunk.is_end_of_file = true;
-                    ++index;
-                    while (index + 1 < lines.size()
-                           && trim_patch_whitespace(lines[index]).empty()) {
-                        ++index;
-                    }
+                    advance();
+                    while (present && trim_patch_whitespace(current.str()).empty())
+                        advance();
                 }
-                if (chunk.old_lines.empty() && chunk.new_lines.empty()) {
+                if (!chunk.old_lines.count && !chunk.new_lines.count)
                     throw std::runtime_error("update hunk with no changes");
-                }
-                action.chunks.push_back(chunk);
+                action.chunks.push_back(std::move(chunk));
             }
-
-            if (action.chunks.empty()) {
+            if (action.chunks.empty())
                 throw std::runtime_error("update file hunk is empty");
-            }
-            actions.push_back(action);
-            continue;
+        } else {
+            throw std::runtime_error("unsupported patch line");
         }
-
-        throw std::runtime_error("unsupported patch line");
+        parsed.actions.push_back(std::move(action));
     }
-
-    return ParsedPatch{actions, environment_id};
+    throw std::runtime_error("invalid patch footer");
 }
 
-static std::size_t find_sequence(
-    const std::vector<std::string>& lines,
-    const std::vector<std::string>& needle,
-    std::size_t start,
-    bool require_eof
-) {
-    if (needle.empty()) {
-        return std::min(start, lines.size());
+// Each hunk adds at most two surviving original ranges and one patch range.
+// An iterator scans lines lazily, including text installed by previous hunks.
+class LineSequence {
+public:
+    explicit LineSequence(LineRange range) {
+        if (range.count)
+            ranges_.push_back(range);
     }
-    if (needle.size() > lines.size()) {
+    std::size_t count() const {
+        std::size_t result = 0U;
+        for (const auto& range : ranges_)
+            result += range.count;
+        return result;
+    }
+    std::size_t rendered_size(std::size_t newline_size) const {
+        std::size_t result = 0U;
+        for (const auto& range : ranges_)
+            result += range.bytes + range.count * newline_size;
+        return result;
+    }
+    class Iterator {
+    public:
+        explicit Iterator(const std::vector<LineRange>& ranges) : ranges_(&ranges) {}
+        bool next(LineView* line) {
+            for (;;) {
+                if (current_.next(line))
+                    return true;
+                if (index_ == ranges_->size())
+                    return false;
+                current_ = (*ranges_)[index_++].cursor();
+            }
+        }
+
+    private:
+        const std::vector<LineRange>* ranges_;
+        std::size_t index_ = 0U;
+        LineCursor current_;
+    };
+    Iterator cursor(std::size_t skip = 0U) const {
+        Iterator it(ranges_);
+        LineView ignored;
+        while (skip-- && it.next(&ignored)) {
+        }
+        return it;
+    }
+    std::size_t find(const LineRange& needle, std::size_t start, bool eof) const {
+        const auto total = count();
+        if (needle.count > total || start > total - needle.count)
+            return std::string::npos;
+        auto candidate = eof ? total - needle.count : start;
+        auto scan = cursor(candidate);
+        for (; candidate <= total - needle.count; ++candidate) {
+            auto look = scan;
+            auto pattern = needle.cursor();
+            LineView expected, actual;
+            bool matched = true;
+            while (pattern.next(&expected)) {
+                if (!look.next(&actual) || !actual.equals(expected)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched)
+                return candidate;
+            if (eof || !scan.next(&actual))
+                break;
+        }
         return std::string::npos;
     }
-    const std::size_t max_start = lines.size() - needle.size();
-    for (std::size_t i = std::min(start, lines.size()); i <= max_start; ++i) {
-        bool matches = true;
-        for (std::size_t j = 0; j < needle.size(); ++j) {
-            if (lines[i + j] != needle[j]) {
-                matches = false;
-                break;
+    std::size_t find_context(const std::string& text, std::size_t start) const {
+        auto scan = cursor(start);
+        LineView line;
+        for (; scan.next(&line); ++start)
+            if (line.size == text.size()
+                && (!line.size || std::memcmp(line.data, text.data(), line.size) == 0))
+                return start;
+        return std::string::npos;
+    }
+    void replace(std::size_t start, std::size_t removed, const LineRange& inserted) {
+        std::vector<LineRange> next;
+        append_slice(&next, 0U, start);
+        if (inserted.count)
+            next.push_back(inserted);
+        append_slice(&next, start + removed, count());
+        ranges_ = std::move(next);
+    }
+    void chunks(
+        LineEndingKind ending,
+        const std::function<void(const char*, std::size_t)>& sink
+    ) const {
+        const auto newline = line_ending_text(ending);
+        const auto newline_size = std::strlen(newline);
+        std::string buffer;
+        buffer.reserve(32U * 1024U);
+        auto scan = cursor();
+        LineView line;
+        while (scan.next(&line)) {
+            if (buffer.size() + line.size + newline_size > 32U * 1024U) {
+                if (!buffer.empty())
+                    sink(buffer.data(), buffer.size());
+                buffer.clear();
             }
+            if (line.size >= 32U * 1024U)
+                sink(line.data, line.size);
+            else
+                buffer.append(line.data, line.size);
+            buffer.append(newline, newline_size);
         }
-        if (!matches) {
-            continue;
-        }
-        if (require_eof && i + needle.size() != lines.size()) {
-            continue;
-        }
-        return i;
+        if (!buffer.empty())
+            sink(buffer.data(), buffer.size());
     }
-    return std::string::npos;
-}
 
-static std::size_t find_context_anchor(
-    const std::vector<std::string>& lines,
-    const std::string& context,
-    std::size_t start,
-    bool require_eof
-) {
-    const std::vector<std::string> needle(1, context);
-    return find_sequence(lines, needle, start, require_eof);
-}
+private:
+    void append_slice(std::vector<LineRange>* result, std::size_t begin, std::size_t end) const {
+        std::size_t offset = 0U;
+        for (const auto& range : ranges_) {
+            const auto from = std::max(begin, offset);
+            const auto through = std::min(end, offset + range.count);
+            if (from < through) {
+                if (from == offset && through == offset + range.count)
+                    result->push_back(range);
+                else
+                    result->push_back(range.slice(from - offset, through - from));
+            }
+            offset += range.count;
+            if (offset >= end)
+                break;
+        }
+    }
+    std::vector<LineRange> ranges_;
+};
 
-static void apply_update_chunk(
-    std::vector<std::string>* lines,
-    std::size_t* cursor,
-    const UpdateChunk& chunk
-) {
-    std::size_t search_start = std::min(*cursor, lines->size());
+void apply_update_chunk(LineSequence* lines, std::size_t* cursor, const UpdateChunk& chunk) {
+    auto search_start = std::min(*cursor, lines->count());
     if (chunk.has_change_context) {
-        search_start = find_context_anchor(*lines, chunk.change_context, *cursor, false);
-        if (search_start == std::string::npos) {
+        search_start = lines->find_context(chunk.change_context, *cursor);
+        if (search_start == std::string::npos)
             throw std::runtime_error("patch context not found");
-        }
     }
-
-    if (!chunk.old_lines.empty()) {
-        const std::size_t start =
-            find_sequence(*lines, chunk.old_lines, search_start, chunk.is_end_of_file);
-        if (start == std::string::npos) {
+    if (chunk.old_lines.count) {
+        const auto start = lines->find(chunk.old_lines, search_start, chunk.is_end_of_file);
+        if (start == std::string::npos)
             throw std::runtime_error("patch removal not found");
-        }
-        lines->erase(lines->begin() + start, lines->begin() + start + chunk.old_lines.size());
-        lines->insert(lines->begin() + start, chunk.new_lines.begin(), chunk.new_lines.end());
-        *cursor = start + chunk.new_lines.size();
-        return;
+        lines->replace(start, chunk.old_lines.count, chunk.new_lines);
+        *cursor = start + chunk.new_lines.count;
+    } else {
+        const auto start =
+            chunk.has_change_context && !chunk.is_end_of_file ? search_start : lines->count();
+        lines->replace(start, 0U, chunk.new_lines);
+        *cursor = start + chunk.new_lines.count
+                  + (chunk.has_change_context && !chunk.is_end_of_file ? 1U : 0U);
     }
-
-    if (chunk.has_change_context) {
-        const std::size_t anchor = search_start;
-        const std::size_t insert_at = chunk.is_end_of_file ? lines->size() : anchor;
-        lines->insert(lines->begin() + insert_at, chunk.new_lines.begin(), chunk.new_lines.end());
-        *cursor = insert_at + chunk.new_lines.size() + (chunk.is_end_of_file ? 0 : 1);
-        return;
-    }
-
-    const std::size_t insert_at = lines->size();
-    lines->insert(lines->begin() + insert_at, chunk.new_lines.begin(), chunk.new_lines.end());
-    *cursor = insert_at + chunk.new_lines.size();
 }
 
-static std::string apply_update_chunks(
-    const std::string& old_text,
-    const std::vector<UpdateChunk>& chunks
-) {
-    bool had_trailing_newline = false;
-    const LineEndingKind line_ending = detect_line_ending(old_text);
-    std::vector<std::string> lines = split_lines(old_text, &had_trailing_newline);
-    std::size_t cursor = 0;
-
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-        apply_update_chunk(&lines, &cursor, chunks[i]);
-    }
-
-    return join_lines(lines, had_trailing_newline || !lines.empty(), line_ending);
-}
-
-std::string render_added_content(const std::vector<std::string>& lines) {
-    return join_lines(lines, !lines.empty(), LineEndingKind::Lf);
-}
-
-PlannedPathState planned_file_state(const std::string& text) {
-    PlannedPathState state;
-    state.deleted = false;
-    state.file.text = text;
-    state.file.has_encoding = false;
-    return state;
-}
-
-PlannedFile planned_file_from_text_file(const TextFile& file) {
-    PlannedFile planned;
-    planned.text = file.text();
-    planned.has_encoding = true;
-    planned.encoding_source = file;
-    return planned;
-}
-
-PlannedPathState planned_file_state_from(const TextFile& file) {
-    PlannedPathState state;
-    state.deleted = false;
-    state.file.text = file.text();
-    state.file.has_encoding = true;
-    state.file.encoding_source = file;
-    return state;
-}
-
-PlannedPathState planned_deleted_state() {
-    PlannedPathState state;
-    state.deleted = true;
-    return state;
-}
-
-PlannedPathEntry* find_overlay_entry(PathOverlay* overlay, const std::string& path) {
-    for (std::size_t i = 0; i < overlay->files.size(); ++i) {
-        if (paths_equal(overlay->files[i].path, path)) {
-            return &overlay->files[i];
-        }
-    }
-    return nullptr;
-}
-
-const PlannedPathEntry* find_overlay_entry(const PathOverlay& overlay, const std::string& path) {
-    for (std::size_t i = 0; i < overlay.files.size(); ++i) {
-        if (paths_equal(overlay.files[i].path, path)) {
-            return &overlay.files[i];
-        }
-    }
-    return nullptr;
-}
-
-void set_overlay_state(
-    PathOverlay* overlay,
+void write_sequence(
+    const PathAuthority& authority,
     const std::string& path,
-    const PlannedPathState& state
+    const LineSequence& lines,
+    LineEndingKind ending,
+    const DetectedTextEncoding& encoding
 ) {
-    PlannedPathEntry* existing = find_overlay_entry(overlay, path);
-    if (existing != nullptr) {
-        existing->state = state;
-        return;
-    }
-
-    PlannedPathEntry entry;
-    entry.path = path;
-    entry.state = state;
-    overlay->files.push_back(entry);
-}
-
-bool overlay_contains_directory(const PathOverlay& overlay, const std::string& path) {
-    for (std::size_t i = 0; i < overlay.directories.size(); ++i) {
-        if (paths_equal(overlay.directories[i], path)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void mark_overlay_directory(PathOverlay* overlay, const std::string& path) {
-    if (path.empty() || overlay_contains_directory(*overlay, path)) {
-        return;
-    }
-    overlay->directories.push_back(path);
-}
-
-void mark_overlay_parent_directories(PathOverlay* overlay, const std::string& path) {
-    std::string parent = path_utils::parent_directory(path);
-    while (!parent.empty()) {
-        mark_overlay_directory(overlay, parent);
-        parent = path_utils::parent_directory(parent);
-    }
+    if (encoding.kind_id == 0U)
+        enforce_patch_file_size(path, lines.rendered_size(std::strlen(line_ending_text(ending))));
+    ScopedFile output;
+    std::size_t written = encoding.bom.size();
+    const auto open_output = [&]() {
+        if (output.valid())
+            return;
+        output = authority.open_write(path, true);
+        if (!output.valid())
+            throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
+        if (!encoding.bom.empty()
+            && !stdio_retry::fwrite_all(output.get(), encoding.bom.data(), encoding.bom.size()))
+            throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
+    };
+    lines.chunks(ending, [&](const char* data, std::size_t size) {
+        // Conversion and byte checks happen on each bounded chunk. Opening is
+        // deferred until the first encoded chunk is ready, without retaining
+        // a second whole file or encoding the output twice.
+        encode_text_span(encoding, data, size, [&](const char* bytes, std::size_t count) {
+            enforce_patch_file_size(path, written + count);
+            open_output();
+            if (!stdio_retry::fwrite_all(output.get(), bytes, count))
+                throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
+            written += count;
+        });
+    });
+    open_output();
+    if (output.close() != 0)
+        throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
 }
 
 void require_metadata_or_missing(
@@ -845,328 +767,73 @@ void require_metadata_or_missing(
     throw std::runtime_error("unable to stat " + path);
 }
 
-void ensure_parent_directories_can_exist(
-    const PathAuthority& authority,
-    const std::string& path,
-    const PathOverlay& overlay
-) {
-    std::string parent = path_utils::parent_directory(path);
+void ensure_writable_file_target(const PathAuthority& authority, const std::string& path) {
+    auto parent = path_utils::parent_directory(path);
     while (!parent.empty()) {
-        const PlannedPathEntry* planned = find_overlay_entry(overlay, parent);
-        if (planned != nullptr) {
-            if (!planned->state.deleted) {
-                throw std::runtime_error("parent path is not a directory: " + parent);
-            }
-            parent = path_utils::parent_directory(parent);
-            continue;
-        }
-        if (overlay_contains_directory(overlay, parent)) {
-            parent = path_utils::parent_directory(parent);
-            continue;
-        }
-
         path_utils::PathMetadata metadata;
         bool exists = false;
         require_metadata_or_missing(authority, parent, &metadata, &exists);
-        if (exists && !metadata.is_directory) {
+        if (exists && !metadata.is_directory)
             throw std::runtime_error("parent path is not a directory: " + parent);
-        }
         parent = path_utils::parent_directory(parent);
     }
-}
-
-void ensure_writable_file_target(
-    const PathAuthority& authority,
-    const std::string& path,
-    const PathOverlay& overlay
-) {
-    if (overlay_contains_directory(overlay, path)) {
-        throw std::runtime_error("patch target is not a file: " + path);
-    }
-    ensure_parent_directories_can_exist(authority, path, overlay);
-
-    const PlannedPathEntry* planned = find_overlay_entry(overlay, path);
-    if (planned != nullptr) {
-        return;
-    }
-
     path_utils::PathMetadata metadata;
     bool exists = false;
     require_metadata_or_missing(authority, path, &metadata, &exists);
-    if (exists && !metadata.is_regular_file) {
+    if (exists && !metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + path);
-    }
 }
 
-PlannedFile require_planned_file(
-    const PathAuthority& authority,
-    const std::string& path,
-    const PathOverlay& overlay,
-    const PatchApplyOptions& options
-) {
-    if (overlay_contains_directory(overlay, path)) {
-        throw std::runtime_error("patch target is not a file: " + path);
-    }
-
-    const PlannedPathEntry* planned = find_overlay_entry(overlay, path);
-    if (planned != nullptr) {
-        if (planned->state.deleted) {
-            throw std::runtime_error("unable to read " + path);
-        }
-        return planned->state.file;
-    }
-
-    path_utils::PathMetadata metadata;
-    bool exists = false;
-    require_metadata_or_missing(authority, path, &metadata, &exists);
-    if (!exists || !metadata.is_regular_file) {
-        throw std::runtime_error("unable to read " + path);
-    }
-
-    PlannedFile file;
-    file.has_encoding = false;
-    if (options.allow_encoding_autodetect) {
-        try {
-            const TextFile decoded = TextFile::from_bytes(read_text_file(authority, path), true);
-            return planned_file_from_text_file(decoded);
-        } catch (const TextFileError& error) {
-            throw std::runtime_error("unable to read " + path + ": " + error.what());
-        }
-    }
-    file.text = read_text_file(authority, path);
-    return file;
-}
-
-void require_deletable_file_target(
-    const PathAuthority& authority,
-    const std::string& path,
-    const PathOverlay& overlay
-) {
-    if (overlay_contains_directory(overlay, path)) {
-        throw std::runtime_error("patch target is not a file: " + path);
-    }
-
-    const PlannedPathEntry* planned = find_overlay_entry(overlay, path);
-    if (planned != nullptr) {
-        if (planned->state.deleted) {
-            throw std::runtime_error("unable to read " + path);
-        }
-        return;
-    }
-
-    path_utils::PathMetadata metadata;
-    bool exists = false;
-    require_metadata_or_missing(authority, path, &metadata, &exists);
-    if (!exists || !metadata.is_regular_file) {
-        throw std::runtime_error("unable to read " + path);
-    }
-}
-
-PlannedAction plan_add_action(
+void execute_action(
     const std::string& root,
     const PatchAction& action,
     const PathAuthority& authority,
     const PatchApplyOptions& options,
-    PathOverlay* overlay,
     std::map<std::string, std::string>* auth_cache
 ) {
-    const std::string source_path =
-        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
-    ensure_writable_file_target(authority, source_path, *overlay);
-
-    const std::string content = render_added_content(action.lines);
-    mark_overlay_parent_directories(overlay, source_path);
-
-    PlannedAction planned;
-    planned.kind = PatchKind::Add;
-    planned.source_path = source_path;
-    planned.destination_path = source_path;
-    planned.summary_path = action.path;
-    planned.content = content;
-    planned.remove_source = false;
-    planned.has_encoding = false;
-
-    // Overwriting an existing file keeps that file's detected encoding.
-    if (options.allow_encoding_autodetect) {
-        const PlannedPathEntry* planned_entry = find_overlay_entry(*overlay, source_path);
-        const bool exists = planned_entry != nullptr ? !planned_entry->state.deleted
-                                                     : file_exists(authority, source_path);
-        if (exists) {
-            try {
-                const TextFile existing =
-                    TextFile::from_bytes(read_text_file(authority, source_path), true);
-                planned.has_encoding = true;
-                planned.encoding_source = existing;
-                set_overlay_state(overlay, source_path, planned_file_state_from(existing));
-                return planned;
-            } catch (const TextFileError& error) {
-                throw std::runtime_error("unable to read " + source_path + ": " + error.what());
-            }
-        }
+    const auto source = authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
+    if (action.kind == PatchKind::Delete) {
+        path_utils::PathMetadata metadata;
+        if (!authority.stat(source, &metadata) || !metadata.is_regular_file)
+            throw std::runtime_error("unable to read " + source);
+        remove_file_required(authority, source);
+        return;
     }
-
-    set_overlay_state(overlay, source_path, planned_file_state(content));
-    return planned;
-}
-
-PlannedAction plan_delete_action(
-    const std::string& root,
-    const PatchAction& action,
-    const PathAuthority& authority,
-    PathOverlay* overlay,
-    std::map<std::string, std::string>* auth_cache
-) {
-    const std::string source_path =
-        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
-    require_deletable_file_target(authority, source_path, *overlay);
-    set_overlay_state(overlay, source_path, planned_deleted_state());
-
-    PlannedAction planned;
-    planned.kind = PatchKind::Delete;
-    planned.source_path = source_path;
-    planned.destination_path = source_path;
-    planned.summary_path = action.path;
-    planned.remove_source = false;
-    return planned;
-}
-
-PlannedAction plan_update_action(
-    const std::string& root,
-    const PatchAction& action,
-    const PathAuthority& authority,
-    const PatchApplyOptions& options,
-    PathOverlay* overlay,
-    std::map<std::string, std::string>* auth_cache
-) {
-    const std::string source_path =
-        authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
-    const PlannedFile current = require_planned_file(authority, source_path, *overlay, options);
-    const std::string destination_path =
+    if (action.kind == PatchKind::Add) {
+        ensure_writable_file_target(authority, source);
+        DetectedTextEncoding encoding;
+        if (options.allow_encoding_autodetect && file_exists(authority, source)) {
+            auto existing = TextFile::from_bytes(read_text_file(authority, source), true);
+            encoding = existing.encoding();
+        }
+        write_sequence(authority, source, LineSequence(action.lines), LineEndingKind::Lf, encoding);
+        return;
+    }
+    path_utils::PathMetadata metadata;
+    if (!authority.stat(source, &metadata) || !metadata.is_regular_file)
+        throw std::runtime_error("unable to read " + source);
+    auto current =
+        TextFile::from_bytes(read_text_file(authority, source), options.allow_encoding_autodetect);
+    const auto destination =
         action.move_to.empty()
-            ? source_path
+            ? source
             : authority.resolve_cached_from(root, action.move_to, SANDBOX_WRITE, auth_cache);
-    const bool remove_source =
-        !action.move_to.empty() && !paths_equal(source_path, destination_path);
-    if (remove_source) {
-        ensure_writable_file_target(authority, destination_path, *overlay);
-    }
-
-    const std::string content = apply_update_chunks(current.text, action.chunks);
-    mark_overlay_parent_directories(overlay, destination_path);
-    if (remove_source) {
-        set_overlay_state(overlay, source_path, planned_deleted_state());
-    }
-    if (current.has_encoding) {
-        set_overlay_state(
-            overlay,
-            destination_path,
-            planned_file_state_from(current.encoding_source)
-        );
-    } else {
-        set_overlay_state(overlay, destination_path, planned_file_state(content));
-    }
-
-    PlannedAction planned;
-    planned.kind = PatchKind::Update;
-    planned.source_path = source_path;
-    planned.destination_path = destination_path;
-    planned.summary_path = action.move_to.empty() ? action.path : action.move_to;
-    planned.content = content;
-    planned.remove_source = remove_source;
-    planned.has_encoding = current.has_encoding;
-    planned.encoding_source = current.encoding_source;
-    return planned;
-}
-
-std::vector<PlannedAction> plan_patch_action(
-    const std::string& root,
-    const PatchAction& action,
-    const PathAuthority& authority,
-    const PatchApplyOptions& options,
-    std::map<std::string, std::string>* auth_cache
-) {
-    PathOverlay overlay;
-    std::vector<PlannedAction> planned;
-    try {
-        if (action.kind == PatchKind::Add) {
-            planned.push_back(
-                plan_add_action(root, action, authority, options, &overlay, auth_cache)
-            );
-        } else if (action.kind == PatchKind::Delete) {
-            planned.push_back(plan_delete_action(root, action, authority, &overlay, auth_cache));
-        } else {
-            planned.push_back(
-                plan_update_action(root, action, authority, options, &overlay, auth_cache)
-            );
-        }
-    } catch (const PatchLimitError& error) {
-        throw PatchLimitError(action_failure_message(action, error.what()));
-    } catch (const SandboxError& error) {
-        throw SandboxError(action_failure_message(action, error.what()));
-    } catch (const std::exception& error) {
-        throw std::runtime_error(action_failure_message(action, error.what()));
-    }
-    return planned;
-}
-
-void write_planned_content(
-    const PathAuthority& authority,
-    const PlannedAction& action,
-    const std::string& path
-) {
-    if (!action.has_encoding) {
-        write_text_file(authority, path, action.content);
-        return;
-    }
-    try {
-        write_text_file(authority, path, action.encoding_source.encode(action.content));
-    } catch (const TextFileError& error) {
-        throw std::runtime_error("unable to encode updated text for " + path + ": " + error.what());
-    }
-}
-
-std::vector<std::string> execute_planned_actions(
-    const PathAuthority& authority,
-    const std::vector<PlannedAction>& actions
-) {
-    std::vector<std::string> summary;
-    summary.reserve(actions.size());
-
-    for (std::size_t i = 0; i < actions.size(); ++i) {
-        const PlannedAction& action = actions[i];
-        try {
-            if (action.kind == PatchKind::Add) {
-                write_planned_content(authority, action, action.source_path);
-                summary.push_back("A " + action.summary_path);
-                continue;
-            }
-            if (action.kind == PatchKind::Delete) {
-                remove_file_required(authority, action.source_path);
-                summary.push_back("D " + action.summary_path);
-                continue;
-            }
-
-            write_planned_content(authority, action, action.destination_path);
-            if (action.remove_source && file_exists(authority, action.source_path)) {
-                remove_file_required(authority, action.source_path);
-            }
-            summary.push_back("M " + action.summary_path);
-        } catch (const PatchLimitError& error) {
-            const std::string message = action_failure_message(action, error.what());
-            if (summary.empty()) {
-                throw PatchLimitError(message);
-            }
-            throw PatchApplyPartialError(message, summary, true);
-        } catch (const std::exception& error) {
-            const std::string message = action_failure_message(action, error.what());
-            if (summary.empty()) {
-                throw std::runtime_error(message);
-            }
-            throw PatchApplyPartialError(message, summary);
-        }
-    }
-
-    return summary;
+    const bool remove_source = !action.move_to.empty() && !paths_equal(source, destination);
+    if (remove_source)
+        ensure_writable_file_target(authority, destination);
+    LineSequence lines(LineRange(current.text(), 0U, current.text().size()));
+    std::size_t cursor = 0U;
+    for (const auto& chunk : action.chunks)
+        apply_update_chunk(&lines, &cursor, chunk);
+    write_sequence(
+        authority,
+        destination,
+        lines,
+        detect_line_ending(current.text()),
+        current.encoding()
+    );
+    if (remove_source && file_exists(authority, source))
+        remove_file_required(authority, source);
 }
 
 } // namespace
@@ -1209,30 +876,30 @@ PatchApplyResult apply_patch_with_options(
 
     for (std::size_t i = 0; i < parsed.actions.size(); ++i) {
         try {
-            const std::vector<PlannedAction> planned = plan_patch_action(
-                root,
-                parsed.actions[i],
-                resolved_authority,
-                options,
-                &auth_cache
-            );
-            const std::vector<std::string> updated =
-                execute_planned_actions(resolved_authority, planned);
-            summary.insert(summary.end(), updated.begin(), updated.end());
+            execute_action(root, parsed.actions[i], resolved_authority, options, &auth_cache);
+            const auto& action = parsed.actions[i];
+            const auto prefix = action.kind == PatchKind::Add      ? "A "
+                                : action.kind == PatchKind::Delete ? "D "
+                                                                   : "M ";
+            summary.push_back(prefix + (action.move_to.empty() ? action.path : action.move_to));
         } catch (const PatchLimitError& error) {
-            if (summary.empty()) {
-                throw;
-            }
-            throw PatchApplyPartialError(error.what(), summary, true);
-        } catch (const PatchApplyPartialError& error) {
-            summary
-                .insert(summary.end(), error.updated_paths().begin(), error.updated_paths().end());
-            throw PatchApplyPartialError(error.what(), summary, error.limit_exceeded());
+            if (summary.empty())
+                throw PatchLimitError(action_failure_message(parsed.actions[i], error.what()));
+            throw PatchApplyPartialError(
+                action_failure_message(parsed.actions[i], error.what()),
+                summary,
+                true
+            );
+        } catch (const SandboxError& error) {
+            const auto message = action_failure_message(parsed.actions[i], error.what());
+            if (summary.empty())
+                throw SandboxError(message);
+            throw PatchApplyPartialError(message, summary);
         } catch (const std::exception& error) {
-            if (summary.empty()) {
-                throw;
-            }
-            throw PatchApplyPartialError(error.what(), summary);
+            const auto message = action_failure_message(parsed.actions[i], error.what());
+            if (summary.empty())
+                throw std::runtime_error(message);
+            throw PatchApplyPartialError(message, summary);
         }
     }
 

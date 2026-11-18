@@ -7,6 +7,7 @@
 #endif
 
 #include "core/encoding_detect.h"
+#include "core/text_file.h"
 #include "patch/patch_engine.h"
 #include "test_filesystem.h"
 
@@ -30,11 +31,91 @@ static void expect_patch_failure(const fs::path& root, const std::string& patch)
     TEST_ASSERT(threw);
 }
 
+static void assert_text_ownership_and_chunk_encoding() {
+    std::string input(256U * 1024U, 'x');
+    input += "🙂";
+    const auto allocation = input.data();
+    auto file = TextFile::from_bytes(std::move(input), true);
+    TEST_ASSERT(file.text().data() == allocation);
+    const auto encoding = file.encoding();
+    auto text = file.take_text();
+    TEST_ASSERT(text.data() == allocation);
+    std::size_t emitted = 0U;
+    encode_text_span(encoding, text.data(), text.size(), [&](const char* bytes, std::size_t size) {
+        TEST_ASSERT(bytes == allocation);
+        emitted += size;
+    });
+    TEST_ASSERT(emitted == text.size());
+
+    // A descriptor survives independently of the decoded file. Chunks cross
+    // the encoder's scratch boundary immediately before a four-byte character.
+    const auto utf16 = TextFile::from_bytes(
+                           std::string(
+                               "\xff\xfe"
+                               "a\0",
+                               4U
+                           ),
+                           true
+    )
+                           .encoding();
+    const auto unicode = std::string(32U * 1024U - 1U, 'a') + "🙂中tail";
+    std::string encoded = utf16.bom;
+    std::size_t largest = 0U;
+    encode_text_span(
+        utf16,
+        unicode.data(),
+        unicode.size(),
+        [&](const char* bytes, std::size_t size) {
+            largest = std::max(largest, size);
+            encoded.append(bytes, size);
+        }
+    );
+    TEST_ASSERT(encoded == encode_text(utf16, unicode));
+    TEST_ASSERT(largest <= 64U * 1024U);
+    TEST_ASSERT(TextFile::from_bytes(std::move(encoded), true).text() == unicode);
+}
+
+static void assert_lazy_patch_lines(const fs::path& root) {
+    const auto path = root / "many-lines.txt";
+    // Millions of lines must stay one source allocation rather than millions
+    // of owning strings or even a file-sized line index.
+    write_text(path, std::string(PATCH_MAX_FILE_BYTES, '\n'));
+    apply_patch(
+        root.string(),
+        "*** Begin Patch\n*** Update File: many-lines.txt\n@@\n-\n-\n+\n*** End Patch\n"
+    );
+    const auto result = read_text(path);
+    TEST_ASSERT(result.size() == PATCH_MAX_FILE_BYTES - 1U);
+    TEST_ASSERT(result.find_first_not_of('\n') == std::string::npos);
+
+    const auto context_path = root / "many-context-lines.txt";
+    write_text(context_path, std::string(1024U * 1024U, '\n'));
+    const auto context = std::string(512U * 1024U, '\n');
+    apply_patch(
+        root.string(),
+        "*** Begin Patch\n*** Update File: many-context-lines.txt\n@@\n" + context
+            + "+middle\n*** End Patch\n"
+    );
+    TEST_ASSERT(read_text(context_path) == context + "middle\n" + context);
+
+    write_text(root / "hunk-after-change.txt", "before\nold\ntail\n");
+    apply_patch(
+        root.string(),
+        "*** Begin Patch\n*** Update File: hunk-after-change.txt\n@@\n-old\n+first\n+second\n@@ "
+        "tail\n+inserted\n*** End Patch\n"
+    );
+    TEST_ASSERT(
+        read_text(root / "hunk-after-change.txt") == "before\nfirst\nsecond\ninserted\ntail\n"
+    );
+}
+
 #ifndef _WIN32
 static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     const fs::path script = root / "script.sh";
     write_text(script, "#!/bin/sh\nexit 0\n");
     TEST_ASSERT(chmod(script.string().c_str(), 0755) == 0);
+    const fs::path alias = root / "script-hardlink.sh";
+    TEST_ASSERT(link(script.string().c_str(), alias.string().c_str()) == 0);
 
     const std::string patch = "*** Begin Patch\n"
                               "*** Update File: script.sh\n"
@@ -49,6 +130,7 @@ static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     struct stat st;
     TEST_ASSERT(stat(script.string().c_str(), &st) == 0);
     TEST_ASSERT((st.st_mode & 0777) == 0755);
+    TEST_ASSERT(read_text(alias) == "#!/bin/sh\nexit 1\n");
 }
 
 static void assert_patch_writes_follow_symlinks(const fs::path& root) {
@@ -186,6 +268,8 @@ static void assert_patch_size_limits(const fs::path& root) {
 
 int main() {
     const fs::path root = make_test_root();
+    assert_text_ownership_and_chunk_encoding();
+    assert_lazy_patch_lines(root);
     assert_patch_size_limits(root);
 
     write_text(root / "hello.txt", "hello\n");

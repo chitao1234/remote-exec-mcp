@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "core/legacy_encoding.h"
 
@@ -51,13 +53,15 @@ public:
     // Decode raw file bytes. `allow_autodetect` enables the
     // experimental_apply_patch_target_encoding_autodetect behavior; when false
     // only UTF-8 is accepted.
-    static TextFile from_bytes(const std::string& bytes, bool allow_autodetect);
+    static TextFile from_bytes(std::string bytes, bool allow_autodetect);
 
     // Encode `text` back into the original encoding. Fails when a character
     // cannot be represented.
     std::string encode(const std::string& text) const;
 
     const std::string& text() const { return text_; }
+    std::string take_text() { return std::move(text_); }
+    const DetectedTextEncoding& encoding() const { return encoding_; }
 
 private:
     std::string text_;
@@ -67,3 +71,15 @@ private:
 // True when decoded text looks like text rather than a binary blob: no NUL
 // bytes, and only a small share of control characters.
 bool looks_like_text(const std::string& text);
+
+// Encoding metadata is independent of the original file contents.
+std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text);
+
+// Encode a complete UTF-8 span, without a BOM. The sink consumes each borrowed
+// chunk synchronously. Callers emit encoding.bom once at the file boundary.
+void encode_text_span(
+    const DetectedTextEncoding& encoding,
+    const char* text,
+    std::size_t size,
+    const std::function<void(const char*, std::size_t)>& sink
+);
