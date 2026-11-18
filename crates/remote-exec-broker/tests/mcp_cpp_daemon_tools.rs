@@ -761,6 +761,54 @@ async fn cpp_file_read_limits_the_selected_page_instead_of_the_source_file() {
 }
 
 #[tokio::test]
+#[ignore = "requires a C++ daemon built with text encoding support; run with --ignored"]
+async fn cpp_legacy_encoding_probe_streams_large_reads_and_preserves_overwrite_encoding() {
+    let fixture = CppDaemonBrokerFixture::spawn_with_daemon_and_broker_config(
+        "experimental_apply_patch_target_encoding_autodetect = true\n",
+        CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG,
+    )
+    .await;
+    // Independent Shift_JIS fixture for "価格を反映します。\n次の行です。\n".
+    let original = b"\x89\xbf\x8a\x69\x82\xf0\x94\xbd\x89\x66\x82\xb5\x82\xdc\x82\xb7\x81\x42\n\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\n";
+    let source = fixture.daemon_workdir().join("large-legacy.txt");
+    let mut bytes = Vec::with_capacity(original.len() * 100_000);
+    for _ in 0..100_000 {
+        bytes.extend_from_slice(original);
+    }
+    assert!(bytes.len() > 1024 * 1024);
+    std::fs::write(&source, &bytes).unwrap();
+    let read = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({"file_path": "large-legacy.txt", "offset": 2001, "limit": 2}),
+    )
+    .await;
+    assert_tool_ok(&read, "page from large Shift_JIS source");
+    assert!(read.text_output.contains("2001: 価格を反映します。"));
+    assert!(read.text_output.contains("2002: 次の行です。"));
+    assert!(read.text_output.len() < 1024);
+    assert_eq!(
+        std::fs::metadata(&source).unwrap().len(),
+        bytes.len() as u64
+    );
+
+    let destination = fixture.daemon_workdir().join("overwrite-legacy.txt");
+    std::fs::write(&destination, original).unwrap();
+    let write = file_tool(
+        &fixture,
+        "write",
+        serde_json::json!({"file_path": "overwrite-legacy.txt", "content": "価格を更新します。\n"}),
+    )
+    .await;
+    assert_tool_ok(&write, "overwrite preserving Shift_JIS");
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        b"\x89\xbf\x8a\x69\x82\xf0\x8d\x58\x90\x56\x82\xb5\x82\xdc\x82\xb7\x81\x42\n"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_file_edit_rejects_ambiguous_matches_without_modifying_the_file() {
     let fixture = file_tools_fixture().await;

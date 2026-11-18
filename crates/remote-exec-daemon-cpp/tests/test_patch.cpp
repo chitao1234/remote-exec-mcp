@@ -75,6 +75,126 @@ static void assert_text_ownership_and_chunk_encoding() {
     TEST_ASSERT(TextFile::from_bytes(std::move(encoded), true).text() == unicode);
 }
 
+static void assert_incremental_text_decoder(
+    DetectedTextEncoding encoding,
+    const std::string& text
+) {
+    const auto raw = encode_text(encoding, text);
+    for (std::size_t split = 0U; split <= raw.size(); ++split) {
+        TextDecoder decoder(encoding, true);
+        std::string decoded;
+        const auto emit = [&](const char* bytes, std::size_t count) {
+            decoded.append(bytes, count);
+        };
+        decoder.feed(raw.data(), split, false, emit);
+        decoder.feed(raw.data() + split, raw.size() - split, true, emit);
+        TEST_ASSERT(decoded == text);
+    }
+    TextDecoder bytes(encoding, true);
+    std::string decoded;
+    for (const auto byte : raw)
+        bytes.feed(&byte, 1U, false, [&](const char* data, std::size_t size) {
+            decoded.append(data, size);
+        });
+    bytes.feed(nullptr, 0U, true, [&](const char*, std::size_t) {});
+    TEST_ASSERT(decoded == text);
+}
+
+static void assert_streaming_encoding_detection(const fs::path& root) {
+    assert_incremental_text_decoder(DetectedTextEncoding(), "texté🙂\n");
+    const auto utf16le = TextFile::from_bytes(
+                             std::string(
+                                 "\xff\xfe"
+                                 "a\0",
+                                 4U
+                             ),
+                             true
+    )
+                             .encoding();
+    const auto utf16be = TextFile::from_bytes(std::string("\xfe\xff\0a", 4U), true).encoding();
+    assert_incremental_text_decoder(utf16le, "é🙂text\n");
+    assert_incremental_text_decoder(utf16be, "é🙂text\n");
+    const auto path = root / "encoding-probe.txt";
+    const auto expected = std::string(32U * 1024U - 1U, 'a') + "🙂tail\n";
+    const auto raw = encode_text(utf16le, expected);
+    write_text(path, raw);
+    ScopedFile file(fs::open_file(path, "rb"));
+    TEST_ASSERT(file.valid());
+    TEST_ASSERT(std::fseek(file.get(), 3L, SEEK_SET) == 0);
+    const auto found = detect_file_encoding(file.get(), true, raw.size());
+    TEST_ASSERT(found.kind_id == utf16le.kind_id && found.bom == utf16le.bom);
+    TEST_ASSERT(std::ftell(file.get()) == 0L);
+    bool limited = false;
+    try {
+        detect_file_encoding(file.get(), true, raw.size() - 1U);
+    } catch (const TextFileError& error) {
+        limited = error.kind() == TextFileError::TOO_LARGE;
+    }
+    TEST_ASSERT(limited && std::ftell(file.get()) == 0L);
+    bool rejected = false;
+    try {
+        detect_file_encoding(file.get(), false, raw.size());
+    } catch (const TextFileError& error) {
+        rejected = error.kind() == TextFileError::DECODE_FAILED;
+    }
+    TEST_ASSERT(rejected && std::ftell(file.get()) == 0L);
+    file.close();
+    write_text(path, std::string("\xff\xfe\0\0\xe9\0", 6U));
+    file.reset(fs::open_file(path, "rb"));
+    rejected = false;
+    try {
+        detect_file_encoding(file.get(), true, 100U);
+    } catch (const TextFileError& error) {
+        rejected = error.kind() == TextFileError::BINARY;
+    }
+    TEST_ASSERT(rejected);
+    file.close();
+
+#ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
+    const std::pair<const char*, const char*> samples[] = {
+        {"SHIFT_JIS", "日本語ｱ\n"},
+        {"EUC-JP", "日本語ｱ\n"},
+        {"GB18030", "中文🙂€\n"},
+        {"BIG5", "中文\n"},
+        {"EUC-KR", "한글\n"},
+        {"WINDOWS-1252", "café€\n"},
+    };
+    for (const auto& sample : samples) {
+        DetectedTextEncoding encoding;
+        encoding.kind_id = 3U;
+        TEST_ASSERT(legacy_encoding_from_label(sample.first, &encoding.legacy));
+        assert_incremental_text_decoder(encoding, sample.second);
+    }
+    // Shift_JIS's 0x80 is a complete single-byte character, not a lead byte.
+    // Put it immediately before a two-byte lead at the internal block edge.
+    DetectedTextEncoding sjis;
+    sjis.kind_id = 3U;
+    TEST_ASSERT(legacy_encoding_from_label("SHIFT_JIS", &sjis.legacy));
+    const auto edge = std::string(32U * 1024U - 2U, 'x') + "\x80\x82\xa0";
+    std::string decoded_edge;
+    TEST_ASSERT(legacy_encoding_decode(sjis.legacy, edge, &decoded_edge));
+    TextDecoder edge_decoder(sjis);
+    std::string actual;
+    edge_decoder.feed(edge.data(), edge.size(), true, [&](const char* data, std::size_t size) {
+        actual.append(data, size);
+    });
+    TEST_ASSERT(actual == decoded_edge);
+    // GB18030 has two byte encodings of the euro sign. Decoding succeeds, but
+    // exact round-trip must reject the noncanonical bytes instead of rewriting.
+    DetectedTextEncoding gb;
+    gb.kind_id = 3U;
+    TEST_ASSERT(legacy_encoding_from_label("GB18030", &gb.legacy));
+    TextDecoder roundtrip(gb, true);
+    rejected = false;
+    try {
+        roundtrip.feed("\xa2\xe3", 2U, true, [](const char*, std::size_t) {});
+    } catch (const TextFileError& error) {
+        rejected = error.kind() == TextFileError::DECODE_FAILED;
+    }
+    TEST_ASSERT(rejected);
+#endif
+}
+
 static void assert_lazy_patch_lines(const fs::path& root) {
     const auto path = root / "many-lines.txt";
     // Millions of lines must stay one source allocation rather than millions
@@ -269,6 +389,7 @@ static void assert_patch_size_limits(const fs::path& root) {
 int main() {
     const fs::path root = make_test_root();
     assert_text_ownership_and_chunk_encoding();
+    assert_streaming_encoding_detection(root);
     assert_lazy_patch_lines(root);
     assert_patch_size_limits(root);
 

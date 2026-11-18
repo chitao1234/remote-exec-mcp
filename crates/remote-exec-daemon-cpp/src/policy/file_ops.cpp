@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -113,6 +114,8 @@ TextFile decode_text(
         return TextFile::from_bytes(std::move(bytes), settings.allow_encoding_autodetect);
     } catch (const TextFileError& ex) {
         switch (ex.kind()) {
+        case TextFileError::TOO_LARGE:
+            throw FileFailure(FileRpcCode::TooLarge, ex.what());
         case TextFileError::READ_FAILED:
             throw FileFailure(
                 FileRpcCode::ReadFailed,
@@ -128,6 +131,32 @@ TextFile decode_text(
         }
     }
     throw FileFailure(FileRpcCode::DecodeFailed, "unable to decode file `" + path + "` as text");
+}
+
+DetectedTextEncoding probe_encoding(
+    FILE* file,
+    const TextDecodeSettings& settings,
+    const std::string& path,
+    std::uint64_t max_bytes
+) {
+    try {
+        return detect_file_encoding(file, settings.allow_encoding_autodetect, max_bytes);
+    } catch (const TextFileError& error) {
+        if (error.kind() == TextFileError::TOO_LARGE)
+            throw FileFailure(
+                FileRpcCode::TooLarge,
+                "file `" + path + "` exceeds max_read_bytes " + std::to_string(max_bytes)
+            );
+        if (error.kind() == TextFileError::READ_FAILED)
+            throw FileFailure(
+                FileRpcCode::ReadFailed,
+                "unable to read file `" + path + "`: " + error.what()
+            );
+        throw FileFailure(
+            FileRpcCode::DecodeFailed,
+            "unable to decode file `" + path + "` as text: " + error.what()
+        );
+    }
 }
 
 template <typename Emit>
@@ -241,9 +270,10 @@ struct FileReadStream::Impl {
     std::size_t input_size = 0U;
     bool utf16 = false;
     bool little_endian = false;
-    bool legacy = false;
-    std::string fallback;
-    std::size_t fallback_at = 0U;
+    std::unique_ptr<TextDecoder> decoder;
+    std::string decoded;
+    std::size_t decoded_at = 0U;
+    bool decoder_finished = false;
     std::uint64_t start;
     std::uint64_t end;
     std::uint64_t max_bytes;
@@ -277,27 +307,10 @@ struct FileReadStream::Impl {
             input_at = 2U;
         } else if (settings.allow_encoding_autodetect
                    && !valid_utf8_prefix(input.data(), input_size)) {
-            // Statistical detection remains a bounded whole-file fallback.
-            if (std::fseek(file.get(), 0, SEEK_SET) != 0)
-                read_failed();
-            std::string bytes;
-            for (;;) {
-                const auto remaining = max_bytes - bytes.size();
-                const auto wanted = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(input.size(), remaining + (remaining != UINT64_MAX))
-                );
-                const auto got = stdio_retry::fread_some(file.get(), input.data(), wanted);
-                enforce_max_bytes(path, bytes.size() + got, max_bytes);
-                bytes.append(input.data(), got);
-                if (got < wanted) {
-                    if (std::ferror(file.get()))
-                        read_failed();
-                    break;
-                }
-            }
-            auto text = decode_text(std::move(bytes), settings, path);
-            fallback = text.take_text();
-            legacy = true;
+            // Detection validates the source with bounded scratch and rewinds
+            // this actual descriptor. The tool budget applies to the selected
+            // formatted output, so it must not reject a larger source file.
+            decoder.reset(new TextDecoder(probe_encoding(file.get(), settings, path, UINT64_MAX)));
             input_at = input_size;
         }
     }
@@ -314,10 +327,29 @@ struct FileReadStream::Impl {
         );
     }
     int byte() {
-        if (legacy)
-            return fallback_at < fallback.size()
-                       ? static_cast<unsigned char>(fallback[fallback_at++])
-                       : -1;
+        if (decoder) {
+            while (decoded_at == decoded.size()) {
+                if (decoder_finished)
+                    return -1;
+                decoded.clear();
+                decoded_at = 0U;
+                const auto size = stdio_retry::fread_some(file.get(), input.data(), input.size());
+                if (std::ferror(file.get()))
+                    read_failed();
+                decoder_finished = std::feof(file.get()) != 0;
+                try {
+                    decoder->feed(
+                        input.data(),
+                        size,
+                        decoder_finished,
+                        [&](const char* bytes, std::size_t count) { decoded.append(bytes, count); }
+                    );
+                } catch (const TextFileError&) {
+                    decode_failed();
+                }
+            }
+            return static_cast<unsigned char>(decoded[decoded_at++]);
+        }
         if (input_at == input_size) {
             input_size = stdio_retry::fread_some(file.get(), input.data(), input.size());
             input_at = 0U;
@@ -338,7 +370,16 @@ struct FileReadStream::Impl {
         const int first = byte();
         if (first < 0)
             return false;
-        if (utf16 && !legacy) {
+        if (decoder) {
+            // TextDecoder already validates and emits complete UTF-8
+            // sequences. Consume its current chunk without decoding it again.
+            const auto width = utf8_text::sequence_length(static_cast<unsigned char>(first));
+            assert(width && width - 1U <= decoded.size() - decoded_at);
+            text->append(decoded.data() + decoded_at - 1U, width);
+            decoded_at += width - 1U;
+            return true;
+        }
+        if (utf16) {
             const auto second = required_byte();
             const auto unit = little_endian ? static_cast<unsigned>(first) | (second << 8)
                                             : (static_cast<unsigned>(first) << 8) | second;
@@ -634,8 +675,16 @@ std::unique_ptr<FileWriteStream> open_file_write(
         if (!metadata.is_regular_file)
             throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
         enforce_max_bytes(path, metadata.size, max_bytes);
-        auto old = decode_text(read_file_bytes(authority, path, max_bytes), settings, path);
-        encoding = old.encoding();
+        // Old contents are needed only to determine a safe encoding. Keep the
+        // read descriptor and detection scratch inside this scope so neither
+        // survives opening/truncating the output on Windows or POSIX.
+        ScopedFile old = authority.open_read(path);
+        if (!old.valid())
+            throw FileFailure(
+                FileRpcCode::ReadFailed,
+                "unable to read file `" + path + "`: " + system_error_detail()
+            );
+        encoding = probe_encoding(old.get(), settings, path, max_bytes);
     }
     auto file = authority.open_write(path, true);
     if (!file.valid())

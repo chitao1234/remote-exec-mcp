@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -33,6 +35,7 @@ class TextFileError : public std::runtime_error {
 public:
     enum Kind {
         READ_FAILED,
+        TOO_LARGE,
         DECODE_FAILED,
         ENCODE_FAILED,
         BINARY,
@@ -82,4 +85,47 @@ void encode_text_span(
     const char* text,
     std::size_t size,
     const std::function<void(const char*, std::size_t)>& sink
+);
+
+// Scan the same descriptor with bounded buffers and rewind it for its caller.
+// Legacy detection samples the same 1 MiB prefix as the in-memory detector;
+// decoded-text and exact round-trip checks cover the complete file.
+DetectedTextEncoding detect_file_encoding(
+    FILE* file,
+    bool allow_autodetect,
+    std::uint64_t max_bytes
+);
+
+class TextDecoder {
+public:
+    explicit TextDecoder(DetectedTextEncoding encoding, bool verify_roundtrip = false);
+    ~TextDecoder();
+    TextDecoder(TextDecoder&& other) noexcept;
+    TextDecoder& operator=(TextDecoder&& other) noexcept;
+    TextDecoder(const TextDecoder&) = delete;
+    TextDecoder& operator=(const TextDecoder&) = delete;
+    void feed(
+        const char* bytes,
+        std::size_t size,
+        bool final,
+        const std::function<void(const char*, std::size_t)>& sink
+    );
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Internal complete-sequence block conversion, shared by the incremental
+// decoder and the owning compatibility API.
+void decode_text_block(
+    const DetectedTextEncoding& encoding,
+    const char* bytes,
+    std::size_t size,
+    std::string* decoded
+);
+void encode_text_block(
+    const DetectedTextEncoding& encoding,
+    const std::string& text,
+    std::string* encoded
 );

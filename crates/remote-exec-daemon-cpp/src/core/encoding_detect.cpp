@@ -2,6 +2,7 @@
 
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 
@@ -24,6 +25,27 @@ void feed_detector(uchardet_t detector, const std::string& bytes) {
 }
 
 } // namespace
+
+LegacyEncodingDetector::LegacyEncodingDetector() : detector_(uchardet_new()), sampled_(0U) {
+}
+LegacyEncodingDetector::~LegacyEncodingDetector() {
+    if (detector_)
+        uchardet_delete(static_cast<uchardet_t>(detector_));
+}
+void LegacyEncodingDetector::feed(const char* bytes, std::size_t size) {
+    const auto count = std::min(size, MAX_DETECTION_BYTES - sampled_);
+    if (detector_ && count)
+        uchardet_handle_data(static_cast<uchardet_t>(detector_), bytes, count);
+    sampled_ += count;
+}
+bool LegacyEncodingDetector::finish(LegacyEncoding* out) {
+    if (!detector_)
+        return false;
+    const auto detector = static_cast<uchardet_t>(detector_);
+    uchardet_data_end(detector);
+    const auto label = uchardet_get_charset(detector);
+    return label && legacy_encoding_from_label(label, out);
+}
 
 std::string detect_encoding_label(const std::string& bytes) {
     if (bytes.empty()) {

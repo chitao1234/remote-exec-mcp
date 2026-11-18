@@ -45,9 +45,9 @@ void append_utf8_code_point(std::uint32_t code_point, std::string* out) {
     out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
 }
 
-std::string encode_utf16(const std::string& text, bool little_endian) {
-    std::string out;
-    out.reserve(text.size() * 2U);
+void encode_utf16(const std::string& text, bool little_endian, std::string* out) {
+    out->clear();
+    out->reserve(text.size() * 2U);
 
     std::size_t i = 0U;
     while (i < text.size()) {
@@ -90,15 +90,14 @@ std::string encode_utf16(const std::string& text, bool little_endian) {
         for (std::size_t u = 0U; u < unit_count; ++u) {
             const std::uint16_t unit = static_cast<std::uint16_t>(units[u]);
             if (little_endian) {
-                out.push_back(static_cast<char>(unit & 0xFFU));
-                out.push_back(static_cast<char>((unit >> 8) & 0xFFU));
+                out->push_back(static_cast<char>(unit & 0xFFU));
+                out->push_back(static_cast<char>((unit >> 8) & 0xFFU));
             } else {
-                out.push_back(static_cast<char>((unit >> 8) & 0xFFU));
-                out.push_back(static_cast<char>(unit & 0xFFU));
+                out->push_back(static_cast<char>((unit >> 8) & 0xFFU));
+                out->push_back(static_cast<char>(unit & 0xFFU));
             }
         }
     }
-    return out;
 }
 
 // Decode UTF-16 into UTF-8. `bytes` excludes any byte-order mark.
@@ -361,20 +360,55 @@ std::string TextFile::encode(const std::string& text) const {
     return encode_text(encoding_, text);
 }
 
-std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text) {
-    std::string encoded;
+void decode_text_block(
+    const DetectedTextEncoding& encoding,
+    const char* bytes,
+    std::size_t size,
+    std::string* decoded
+) {
+    decoded->clear();
+    if (encoding.kind_id == ENCODING_UTF8) {
+        if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(bytes), size))
+            throw TextFileError(
+                TextFileError::DECODE_FAILED,
+                "target file is not valid utf-8 text"
+            );
+        decoded->assign(bytes, size);
+    } else if (encoding.kind_id == ENCODING_UTF16LE || encoding.kind_id == ENCODING_UTF16BE) {
+        if (!decode_utf16(bytes, size, encoding.kind_id == ENCODING_UTF16LE, decoded))
+            throw TextFileError(
+                TextFileError::DECODE_FAILED,
+                "target file is not valid UTF-16 text"
+            );
+    } else if (encoding.kind_id == ENCODING_LEGACY) {
+        if (!legacy_encoding_decode(encoding.legacy, bytes, size, decoded))
+            throw TextFileError(
+                TextFileError::DECODE_FAILED,
+                "target file contains invalid encoded text"
+            );
+    } else {
+        throw TextFileError(TextFileError::DECODE_FAILED, "target file encoding is unsupported");
+    }
+}
+
+void encode_text_block(
+    const DetectedTextEncoding& encoding,
+    const std::string& text,
+    std::string* encoded
+) {
+    encoded->clear();
     switch (encoding.kind_id) {
     case ENCODING_UTF8:
-        encoded = text;
+        *encoded = text;
         break;
     case ENCODING_UTF16LE:
-        encoded = encode_utf16(text, true);
+        encode_utf16(text, true, encoded);
         break;
     case ENCODING_UTF16BE:
-        encoded = encode_utf16(text, false);
+        encode_utf16(text, false, encoded);
         break;
     case ENCODING_LEGACY:
-        if (!legacy_encoding_encode(encoding.legacy, text, &encoded)) {
+        if (!legacy_encoding_encode(encoding.legacy, text, encoded)) {
             throw TextFileError(
                 TextFileError::ENCODE_FAILED,
                 std::string("updated text cannot be represented in detected ")
@@ -385,11 +419,13 @@ std::string encode_text(const DetectedTextEncoding& encoding, const std::string&
     default:
         throw TextFileError(TextFileError::ENCODE_FAILED, "detected encoding cannot be re-encoded");
     }
+}
 
-    if (encoding.bom.empty()) {
-        return encoded;
-    }
-    encoded.insert(0U, encoding.bom);
+std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text) {
+    std::string encoded;
+    encode_text_block(encoding, text, &encoded);
+    if (!encoding.bom.empty())
+        encoded.insert(0U, encoding.bom);
     return encoded;
 }
 

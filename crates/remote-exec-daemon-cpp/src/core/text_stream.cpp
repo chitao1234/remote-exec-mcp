@@ -1,0 +1,304 @@
+#include "core/text_file.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include "core/encoding_detect.h"
+#include "core/stdio_retry.h"
+#include "core/utf8_text.h"
+
+namespace {
+
+const std::size_t BLOCK_BYTES = 32U * 1024U;
+
+void decode_failed(const char* message) {
+    throw TextFileError(TextFileError::DECODE_FAILED, message);
+}
+
+void rewind_file(FILE* file) {
+    std::clearerr(file);
+    if (std::fseek(file, 0L, SEEK_SET) != 0)
+        throw TextFileError(TextFileError::READ_FAILED, "unable to rewind text file");
+}
+
+std::size_t sequence_size(
+    const DetectedTextEncoding& encoding,
+    const char* bytes,
+    std::size_t size
+) {
+    const auto first = static_cast<unsigned char>(bytes[0]);
+    switch (encoding.kind_id) {
+    case 0U: {
+        const auto length = utf8_text::sequence_length(first);
+        if (!length)
+            decode_failed("target file is not valid utf-8 text");
+        for (std::size_t i = 1U; i < length && i < size; ++i)
+            if (!utf8_text::is_valid_sequence_byte(first, i, static_cast<unsigned char>(bytes[i])))
+                decode_failed("target file is not valid utf-8 text");
+        return length;
+    }
+    case 1U:
+    case 2U: {
+        if (size < 2U)
+            return 2U;
+        const auto second = static_cast<unsigned char>(bytes[1]);
+        const auto unit = static_cast<unsigned>(
+            encoding.kind_id == 1U ? first | (second << 8U) : (first << 8U) | second
+        );
+        return unit >= 0xd800U && unit <= 0xdbffU ? 4U : 2U;
+    }
+    case 3U:
+        if (first < 0x80U || encoding.legacy.id >= LEGACY_ENCODING_SINGLE_BYTE_BASE)
+            return 1U;
+        switch (encoding.legacy.id) {
+        case LEGACY_ENCODING_SHIFT_JIS:
+            return first == 0x80U || (first >= 0xa1U && first <= 0xdfU) ? 1U : 2U;
+        case LEGACY_ENCODING_EUC_JP:
+            return first == 0x8fU ? 3U : 2U;
+        case LEGACY_ENCODING_GB18030:
+            if (first == 0x80U)
+                return 1U;
+            if (size < 2U)
+                return 2U;
+            return bytes[1] >= '0' && bytes[1] <= '9' ? 4U : 2U;
+        case LEGACY_ENCODING_BIG5:
+        case LEGACY_ENCODING_EUC_KR:
+            return 2U;
+        default:
+            decode_failed("target file encoding is unsupported");
+        }
+        break;
+    default:
+        decode_failed("target file encoding is unsupported");
+    }
+    return 0U;
+}
+
+struct Utf8Probe {
+    unsigned char lead = 0U;
+    std::size_t offset = 0U;
+    std::size_t length = 0U;
+    bool valid = true;
+    void feed(const char* bytes, std::size_t size) {
+        for (std::size_t i = 0U; valid && i < size; ++i) {
+            const auto byte = static_cast<unsigned char>(bytes[i]);
+            if (!offset) {
+                length = utf8_text::sequence_length(byte);
+                if (!length) {
+                    valid = false;
+                    break;
+                }
+                lead = byte;
+                if (length > 1U)
+                    offset = 1U;
+            } else if (!utf8_text::is_valid_sequence_byte(lead, offset, byte))
+                valid = false;
+            else if (++offset == length)
+                offset = 0U;
+        }
+    }
+};
+
+struct TextProbe {
+    std::uint64_t controls = 0U;
+    std::uint64_t characters = 0U;
+    bool nul = false;
+    void feed(const char* bytes, std::size_t size) {
+        for (std::size_t at = 0U; at < size;) {
+            const auto byte = static_cast<unsigned char>(bytes[at]);
+            nul |= byte == 0U;
+            if (byte < 0x20U && byte != '\n' && byte != '\r' && byte != '\t' && byte != '\f')
+                ++controls;
+            ++characters;
+            at += utf8_text::sequence_length(byte);
+        }
+    }
+    bool valid() const { return !nul && (!controls || controls <= characters / 20U); }
+};
+
+template <typename Visitor>
+std::uint64_t scan(FILE* file, std::uint64_t max_bytes, Visitor visitor) {
+    std::array<char, BLOCK_BYTES> buffer;
+    std::uint64_t read = 0U;
+    for (;;) {
+        const auto remaining = max_bytes - read;
+        const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(
+            buffer.size(),
+            remaining + (remaining != std::numeric_limits<std::uint64_t>::max())
+        ));
+        const auto received = stdio_retry::fread_some(file, buffer.data(), wanted);
+        if (received > remaining)
+            throw TextFileError(TextFileError::TOO_LARGE, "text file exceeds the read byte limit");
+        read += received;
+        visitor(buffer.data(), received, received < wanted);
+        if (received < wanted) {
+            if (std::ferror(file))
+                throw TextFileError(TextFileError::READ_FAILED, "unable to read text file");
+            return read;
+        }
+    }
+}
+
+DetectedTextEncoding detect_impl(FILE* file, bool allow_autodetect, std::uint64_t max_bytes) {
+    rewind_file(file);
+    Utf8Probe utf8;
+    LegacyEncodingDetector detector;
+    std::string prefix;
+    prefix.reserve(1024U);
+    const auto size = scan(file, max_bytes, [&](const char* data, std::size_t count, bool) {
+        utf8.feed(data, count);
+        if (prefix.size() < 1024U)
+            prefix.append(data, std::min(count, 1024U - prefix.size()));
+        if (allow_autodetect)
+            detector.feed(data, count);
+    });
+    DetectedTextEncoding encoding;
+    if (utf8.valid && !utf8.offset)
+        return encoding;
+    if (!allow_autodetect)
+        decode_failed(
+            "target file is not valid utf-8 text; enable "
+            "experimental_apply_patch_target_encoding_autodetect to decode other encodings"
+        );
+    if (prefix.size() >= 3U && prefix.compare(0U, 3U, "\xef\xbb\xbf", 3U) == 0)
+        decode_failed("target file encoding could not be detected");
+    if (prefix.size() >= 2U
+        && (prefix.compare(0U, 2U, "\xff\xfe", 2U) == 0
+            || prefix.compare(0U, 2U, "\xfe\xff", 2U) == 0)) {
+        encoding.kind_id = static_cast<unsigned char>(prefix[0]) == 0xffU ? 1U : 2U;
+        encoding.bom.assign(prefix, 0U, 2U);
+        encoding.bom_length = 2U;
+    } else {
+        std::size_t odd = 0U, even = 0U;
+        for (std::size_t i = 0U; i + 1U < prefix.size(); i += 2U) {
+            even += prefix[i] == '\0';
+            odd += prefix[i + 1U] == '\0';
+        }
+        const auto pairs = prefix.size() / 2U;
+        if (size >= 4U && size % 2U == 0U && pairs && odd * 4U >= pairs * 3U && !even)
+            encoding.kind_id = 1U;
+        else if (size >= 4U && size % 2U == 0U && pairs && even * 4U >= pairs * 3U && !odd)
+            encoding.kind_id = 2U;
+        else if (detector.finish(&encoding.legacy))
+            encoding.kind_id = 3U;
+        else
+            decode_failed("target file encoding could not be detected");
+    }
+    rewind_file(file);
+    TextDecoder decoder(encoding, true);
+    TextProbe text;
+    scan(file, max_bytes, [&](const char* bytes, std::size_t count, bool final) {
+        decoder.feed(bytes, count, final, [&](const char* decoded, std::size_t length) {
+            text.feed(decoded, length);
+        });
+    });
+    if (!text.valid())
+        throw TextFileError(TextFileError::BINARY, "detected content does not look like text");
+    return encoding;
+}
+
+} // namespace
+
+struct TextDecoder::Impl {
+    DetectedTextEncoding encoding;
+    std::string carry;
+    std::string joined;
+    std::string decoded;
+    std::string encoded;
+    std::size_t bom_offset = 0U;
+    bool verify;
+    Impl(DetectedTextEncoding value, bool roundtrip)
+        : encoding(std::move(value)), verify(roundtrip) {}
+    void block(
+        const char* bytes,
+        std::size_t size,
+        const std::function<void(const char*, std::size_t)>& sink
+    ) {
+        if (!size)
+            return;
+        if (encoding.kind_id == 0U) {
+            sink(bytes, size);
+            return;
+        }
+        decode_text_block(encoding, bytes, size, &decoded);
+        if (verify) {
+            encode_text_block(encoding, decoded, &encoded);
+            if (encoded.size() != size || std::memcmp(bytes, encoded.data(), size))
+                decode_failed("detected content did not round-trip cleanly");
+        }
+        sink(decoded.data(), decoded.size());
+    }
+    void feed(
+        const char* bytes,
+        std::size_t size,
+        bool final,
+        const std::function<void(const char*, std::size_t)>& sink
+    ) {
+        while (bom_offset < encoding.bom.size() && size) {
+            if (*bytes != encoding.bom[bom_offset])
+                decode_failed("text file byte-order mark changed");
+            ++bom_offset;
+            ++bytes;
+            --size;
+        }
+        while (size) {
+            const auto incoming = std::min(size, BLOCK_BYTES);
+            auto data = bytes;
+            auto count = incoming;
+            if (!carry.empty()) {
+                joined.assign(carry);
+                joined.append(data, count);
+                data = joined.data();
+                count = joined.size();
+                carry.clear();
+            }
+            std::size_t through = 0U;
+            while (through < count) {
+                const auto length = sequence_size(encoding, data + through, count - through);
+                if (length > count - through)
+                    break;
+                through += length;
+            }
+            block(data, through, sink);
+            carry.assign(data + through, count - through);
+            bytes += incoming;
+            size -= incoming;
+        }
+        if (final && (bom_offset != encoding.bom.size() || !carry.empty()))
+            decode_failed("target file ends in an incomplete encoded character");
+    }
+};
+
+TextDecoder::TextDecoder(DetectedTextEncoding encoding, bool verify_roundtrip)
+    : impl_(new Impl(std::move(encoding), verify_roundtrip)) {
+}
+TextDecoder::~TextDecoder() = default;
+TextDecoder::TextDecoder(TextDecoder&& other) noexcept = default;
+TextDecoder& TextDecoder::operator=(TextDecoder&& other) noexcept = default;
+void TextDecoder::feed(
+    const char* bytes,
+    std::size_t size,
+    bool final,
+    const std::function<void(const char*, std::size_t)>& sink
+) {
+    impl_->feed(bytes, size, final, sink);
+}
+
+DetectedTextEncoding detect_file_encoding(
+    FILE* file,
+    bool allow_autodetect,
+    std::uint64_t max_bytes
+) {
+    try {
+        auto encoding = detect_impl(file, allow_autodetect, max_bytes);
+        rewind_file(file);
+        return encoding;
+    } catch (...) {
+        std::clearerr(file);
+        (void)std::fseek(file, 0L, SEEK_SET);
+        throw;
+    }
+}

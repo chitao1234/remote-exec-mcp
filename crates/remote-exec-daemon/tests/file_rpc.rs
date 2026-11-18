@@ -450,3 +450,101 @@ async fn range_read_streams_bom_utf16_across_native_read_boundaries() {
     );
     assert_eq!(response.total_lines, Some(2));
 }
+
+#[tokio::test]
+async fn legacy_range_read_uses_the_returned_budget_without_buffering_the_source() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    // One ASCII byte places a two-byte Shift-JIS character across the 32 KiB
+    // physical boundary. The source is much larger than the returned budget.
+    let text = format!(
+        "x{}\n選択した価格\r\n後続\n",
+        "価格を更新します。".repeat(5000)
+    );
+    let bytes = encoded_bytes(SHIFT_JIS, &text);
+    assert!(bytes.len() > 64 * 1024);
+    tokio::fs::write(fixture.workdir.join("legacy.txt"), bytes)
+        .await
+        .unwrap();
+    let response = fixture
+        .rpc::<_, FileReadResponse>(
+            "/v1/file/read",
+            &FileReadRequest {
+                path: "legacy.txt".into(),
+                offset: Some(2),
+                limit: 1,
+                max_bytes: 128,
+            },
+        )
+        .await;
+    assert_eq!(
+        response.output,
+        "2: 選択した価格\n\n(showing lines 2-2; total lines unknown)"
+    );
+    assert_eq!(response.total_lines, None);
+    assert!(!response.eof);
+}
+
+#[tokio::test]
+async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_truncation() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("old.txt");
+    let original = encoded_bytes(SHIFT_JIS, &"価格を更新します。\n".repeat(8000));
+    tokio::fs::write(&path, original).await.unwrap();
+    fixture
+        .rpc::<_, FileWriteResponse>(
+            "/v1/file/write",
+            &FileWriteRequest {
+                path: "old.txt".into(),
+                content: "更新した価格\n".into(),
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .await;
+    assert_eq!(
+        tokio::fs::read(&path).await.unwrap(),
+        encoded_bytes(SHIFT_JIS, "更新した価格\n")
+    );
+    for bytes in [vec![0xff, 0, 0xfe, 1, 0xfd, 2], vec![0xff, 0xfe, b'x']] {
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let error = fixture
+            .rpc_error(
+                "/v1/file/write",
+                &FileWriteRequest {
+                    path: "old.txt".into(),
+                    content: "must not replace invalid input".into(),
+                    max_bytes: 1024,
+                },
+            )
+            .await;
+        assert_eq!(error.wire_code(), "file_decode_failed");
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("legacy.txt");
+    let original = encoded_bytes(SHIFT_JIS, "価格を更新します。\n");
+    tokio::fs::write(&path, &original).await.unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/file/write",
+            &FileWriteRequest {
+                path: "legacy.txt".into(),
+                content: "must not replace encoded input".into(),
+                max_bytes: 1024,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "file_decode_failed");
+    assert_eq!(tokio::fs::read(path).await.unwrap(), original);
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -43,6 +44,14 @@ const char* legacy_encoding_name(const LegacyEncoding& encoding);
 bool legacy_encoding_decode(
     const LegacyEncoding& encoding,
     const std::string& bytes,
+    std::string* utf8_out
+);
+
+// Pointer form avoids copying an already owned input block.
+bool legacy_encoding_decode(
+    const LegacyEncoding& encoding,
+    const char* bytes,
+    std::size_t size,
     std::string* utf8_out
 );
 

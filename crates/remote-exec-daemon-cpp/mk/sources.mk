@@ -56,6 +56,7 @@ LOGGING_SRCS = $(SOURCE_PREFIX)src/core/logging.cpp
 TEXT_UTILS_SRCS = \
 	$(SOURCE_PREFIX)src/core/text_utils.cpp \
 	$(SOURCE_PREFIX)src/core/text_file.cpp \
+	$(SOURCE_PREFIX)src/core/text_stream.cpp \
 	$(SOURCE_PREFIX)src/core/legacy_encoding_disabled.cpp
 
 # Legacy encoding autodetection and conversion. These are linked only when

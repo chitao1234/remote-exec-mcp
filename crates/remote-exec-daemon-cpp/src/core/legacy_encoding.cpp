@@ -12,6 +12,13 @@ namespace {
 
 namespace wt = whatwg_tables;
 
+struct EncodedBytes {
+    const char* data;
+    std::size_t length;
+    std::size_t size() const { return length; }
+    char operator[](std::size_t index) const { return data[index]; }
+};
+
 const std::uint32_t REPLACEMENT_LIMIT = 0x10FFFFU;
 
 void append_utf8(std::uint32_t code_point, std::string* out) {
@@ -111,7 +118,7 @@ bool decode_ascii(unsigned char byte, std::string* out) {
     return true;
 }
 
-bool decode_shift_jis(const std::string& bytes, std::string* out) {
+bool decode_shift_jis(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
         if (decode_ascii(byte, out)) {
@@ -164,7 +171,7 @@ bool decode_shift_jis(const std::string& bytes, std::string* out) {
     return true;
 }
 
-bool decode_euc_jp(const std::string& bytes, std::string* out) {
+bool decode_euc_jp(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
         if (decode_ascii(byte, out)) {
@@ -222,7 +229,7 @@ bool decode_euc_jp(const std::string& bytes, std::string* out) {
     return true;
 }
 
-bool decode_big5(const std::string& bytes, std::string* out) {
+bool decode_big5(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
         if (decode_ascii(byte, out)) {
@@ -252,7 +259,7 @@ bool decode_big5(const std::string& bytes, std::string* out) {
     return true;
 }
 
-bool decode_euc_kr(const std::string& bytes, std::string* out) {
+bool decode_euc_kr(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
         if (decode_ascii(byte, out)) {
@@ -276,7 +283,7 @@ bool decode_euc_kr(const std::string& bytes, std::string* out) {
     return true;
 }
 
-bool decode_gb18030(const std::string& bytes, std::string* out) {
+bool decode_gb18030(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
         if (decode_ascii(byte, out)) {
@@ -642,6 +649,16 @@ bool legacy_encoding_decode(
     const std::string& bytes,
     std::string* utf8_out
 ) {
+    return legacy_encoding_decode(encoding, bytes.data(), bytes.size(), utf8_out);
+}
+
+bool legacy_encoding_decode(
+    const LegacyEncoding& encoding,
+    const char* data,
+    std::size_t size,
+    std::string* utf8_out
+) {
+    const EncodedBytes bytes{data, size};
     utf8_out->clear();
     utf8_out->reserve(bytes.size());
 
@@ -688,23 +705,13 @@ bool legacy_encoding_encode(
         if (encoding.single_byte_index >= wt::SINGLE_BYTE_ENCODING_COUNT) {
             return false;
         }
-        std::string encoded;
-        if (!encode_single_byte(encoding, utf8, &encoded)) {
-            return false;
-        }
-        bytes_out->swap(encoded);
-        return true;
+        return encode_single_byte(encoding, utf8, bytes_out);
     }
     if (encoding.id == LEGACY_ENCODING_NONE) {
         return false;
     }
 
-    std::string encoded;
-    if (!encode_multi_byte(encoding, utf8, &encoded)) {
-        return false;
-    }
-    bytes_out->swap(encoded);
-    return true;
+    return encode_multi_byte(encoding, utf8, bytes_out);
 }
 
 #endif

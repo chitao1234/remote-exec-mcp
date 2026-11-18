@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "core/text_file.h"
 #include "policy/file_ops.h"
 #include "rpc/file_request_utils.h"
 #include "runtime/route_context.h"
@@ -106,6 +107,77 @@ inline void run_file_limit_tests() {
     const auto wide = read_file_text(paths, autodetect, read);
     TEST_ASSERT(wide.output == "2: selected\n\n(EOF reached, file has 2 lines)");
     TEST_ASSERT(wide.has_total_lines && wide.total_lines == 2U);
+
+    // Invalid Unicode in a replacement target must be rejected before the
+    // write descriptor truncates it, including when detection is disabled.
+    const std::string binary("\xff\xfe\0\0\0\0", 6U);
+    for (const auto allow : {false, true}) {
+        test_fs::write_file_bytes(file, binary);
+        TextDecodeSettings options;
+        options.allow_encoding_autodetect = allow;
+        bool rejected = false;
+        try {
+            open_file_write(paths, options, "bounded.txt", 128U, 1U);
+        } catch (const FileFailure& error) {
+            rejected = error.code == FileRpcCode::DecodeFailed;
+        }
+        TEST_ASSERT(rejected);
+        TEST_ASSERT(test_fs::read_file_bytes(file) == binary);
+    }
+
+#ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
+    // The source greatly exceeds the requested page. A Shift_JIS character
+    // straddles the 32 KiB decoder input boundary (the ASCII prefix shifts the
+    // two-byte pairs), and the selected line is near EOF of the long source.
+    const std::string japanese(
+        "\x89\xbf\x8a\x69\x82\xf0\x94\xbd\x89\x66\x82\xb5\x82\xdc\x82\xb7\x81\x42",
+        18U
+    );
+    std::string legacy("a");
+    for (std::size_t i = 0U; i < 128U * 1024U; ++i)
+        legacy += japanese;
+    legacy += "\nselected\n";
+    test_fs::write_file_bytes(file, legacy);
+    read.offset = 2U;
+    read.limit = 1U;
+    read.max_bytes = 128U;
+    const auto legacy_page = read_file_text(paths, autodetect, read);
+    TEST_ASSERT(legacy_page.output == "2: selected\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT(legacy_page.has_total_lines && legacy_page.total_lines == 2U && legacy_page.eof);
+
+    bool legacy_rejected = false;
+    try {
+        read_file_text(paths, settings, read);
+    } catch (const FileFailure& error) {
+        legacy_rejected = error.code == FileRpcCode::DecodeFailed;
+    }
+    TEST_ASSERT(legacy_rejected);
+    const std::string updated("価格を更新します。\n");
+    auto legacy_write =
+        open_file_write(paths, autodetect, "bounded.txt", legacy.size(), updated.size());
+    legacy_write->write(updated.data(), 8U); // Deliberately splits a UTF-8 character.
+    legacy_write->write(updated.data() + 8U, updated.size() - 8U);
+    const auto legacy_done = legacy_write->finish();
+    TEST_ASSERT(!legacy_done.created && legacy_done.line_count == 1U);
+    const auto rewritten = test_fs::read_file_bytes(file);
+    TEST_ASSERT(
+        rewritten == "\x89\xbf\x8a\x69\x82\xf0\x8d\x58\x90\x56\x82\xb5\x82\xdc\x82\xb7\x81\x42\n"
+    );
+    TEST_ASSERT(TextFile::from_bytes(rewritten, true).text() == updated);
+
+    // Reusing that encoding cannot silently substitute an unrepresentable
+    // replacement. The write is allowed to leave its actual partial prefix.
+    auto unrepresentable = open_file_write(paths, autodetect, "bounded.txt", 128U, 4U);
+    bool encode_rejected = false;
+    try {
+        unrepresentable->write("\xf0\x9f\x99\x82", 4U);
+        unrepresentable->finish();
+    } catch (const FileFailure& error) {
+        encode_rejected = error.code == FileRpcCode::WriteFailed;
+    }
+    TEST_ASSERT(encode_rejected);
+    unrepresentable.reset();
+#endif
 
     // Split UTF-8 input is validated and encoded incrementally.
     test_fs::remove_all(file);

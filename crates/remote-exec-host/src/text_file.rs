@@ -1,8 +1,11 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TextFile {
@@ -25,6 +28,7 @@ pub(crate) enum TextFileErrorKind {
     Decode,
     Encode,
     Binary,
+    TooLarge,
 }
 
 #[derive(Debug)]
@@ -33,12 +37,10 @@ pub(crate) enum TextFileError {
     Decode(String),
     Encode(String),
     Binary(String),
+    TooLarge(u64),
 }
 
 impl TextFile {
-    pub(crate) fn into_encoding(self) -> TextEncoding {
-        self.encoding
-    }
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match &self.encoding {
             TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
@@ -95,6 +97,13 @@ impl TextFile {
 }
 
 impl TextEncoding {
+    pub(crate) fn decoder(&self) -> encoding_rs::Decoder {
+        match self {
+            Self::Utf8 => UTF_8.new_decoder_without_bom_handling(),
+            Self::Detected { encoding, .. } => encoding.new_decoder_without_bom_handling(),
+        }
+    }
+
     pub(crate) fn bom(&self) -> &[u8] {
         match self {
             Self::Utf8 => &[],
@@ -121,6 +130,7 @@ impl TextFileError {
             Self::Decode(_) => TextFileErrorKind::Decode,
             Self::Encode(_) => TextFileErrorKind::Encode,
             Self::Binary(_) => TextFileErrorKind::Binary,
+            Self::TooLarge(_) => TextFileErrorKind::TooLarge,
         }
     }
 }
@@ -129,6 +139,7 @@ impl fmt::Display for TextFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "{err}"),
+            Self::TooLarge(limit) => write!(f, "file exceeds max_read_bytes {limit}"),
             Self::Decode(message) | Self::Encode(message) | Self::Binary(message) => {
                 f.write_str(message)
             }
@@ -140,9 +151,235 @@ impl std::error::Error for TextFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Decode(_) | Self::Encode(_) | Self::Binary(_) => None,
+            Self::Decode(_) | Self::Encode(_) | Self::Binary(_) | Self::TooLarge(_) => None,
         }
     }
+}
+
+fn check_probe_cancel(cancel: Option<&CancellationToken>) -> Result<(), TextFileError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(TextFileError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "file encoding probe was cancelled",
+        )));
+    }
+    Ok(())
+}
+
+/// Select only an encoding descriptor. Detection and validation retain fixed
+/// work buffers, never the old document. UTF-8 keeps priority over detection,
+/// including a UTF-8 BOM, matching TextFile::from_bytes.
+pub(crate) async fn probe_file_encoding(
+    file: &mut tokio::fs::File,
+    allow_autodetect: bool,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<TextEncoding, TextFileError> {
+    file.rewind().await.map_err(TextFileError::Io)?;
+    let mut input = vec![0; 32 * 1024].into_boxed_slice();
+    let mut scratch = vec![0; 32 * 1024].into_boxed_slice();
+    let mut utf8 = UTF_8.new_decoder_without_bom_handling();
+    let mut valid_utf8 = true;
+    let mut detector = allow_autodetect.then(|| EncodingDetector::new(Iso2022JpDetection::Allow));
+    let mut prefix = Vec::with_capacity(4);
+    let mut total = 0u64;
+    loop {
+        check_probe_cancel(cancel)?;
+        let wanted = input.len().min(
+            max_bytes
+                .saturating_sub(total)
+                .saturating_add(1)
+                .min(usize::MAX as u64) as usize,
+        );
+        let count = file
+            .read(&mut input[..wanted])
+            .await
+            .map_err(TextFileError::Io)?;
+        total = total.saturating_add(count as u64);
+        if total > max_bytes {
+            return Err(TextFileError::TooLarge(max_bytes));
+        }
+        prefix.extend(input[..count].iter().take(4 - prefix.len()));
+        if let Some(detector) = &mut detector {
+            detector.feed(&input[..count], count == 0);
+        }
+        if valid_utf8 {
+            let mut consumed = 0;
+            loop {
+                let (result, read, _) = utf8.decode_to_utf8_without_replacement(
+                    &input[consumed..count],
+                    &mut scratch,
+                    count == 0,
+                );
+                consumed += read;
+                match result {
+                    DecoderResult::InputEmpty => break,
+                    DecoderResult::OutputFull => {}
+                    DecoderResult::Malformed(_, _) => {
+                        valid_utf8 = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    if valid_utf8 {
+        file.rewind().await.map_err(TextFileError::Io)?;
+        return Ok(TextEncoding::Utf8);
+    }
+    let (encoding, bom_len) = {
+        let Some(detector) = detector else {
+            return Err(TextFileError::Decode(
+                "target file is not valid UTF-8 text".into(),
+            ));
+        };
+        Encoding::for_bom(&prefix)
+            .unwrap_or_else(|| (detector.guess(None, Utf8Detection::Allow), 0))
+    };
+    validate_detected_stream(file, encoding, bom_len, max_bytes, cancel).await?;
+    file.rewind().await.map_err(TextFileError::Io)?;
+    Ok(TextEncoding::Detected {
+        encoding,
+        bom: prefix[..bom_len].to_vec(),
+    })
+}
+
+async fn validate_detected_stream(
+    file: &mut tokio::fs::File,
+    encoding: &'static Encoding,
+    bom_len: usize,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), TextFileError> {
+    file.seek(std::io::SeekFrom::Start(bom_len as u64))
+        .await
+        .map_err(TextFileError::Io)?;
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut encoder = encoding.new_encoder();
+    let mut input = vec![0; 32 * 1024].into_boxed_slice();
+    let mut decoded = vec![0; 32 * 1024].into_boxed_slice();
+    let mut encoded = vec![0; 64 * 1024].into_boxed_slice();
+    let mut originals = VecDeque::<u8>::with_capacity(64 * 1024);
+    let mut total = bom_len as u64;
+    let mut characters = 0u64;
+    let mut controls = 0u64;
+    let roundtrip_error = || {
+        TextFileError::Decode(format!(
+            "detected {} content did not round-trip cleanly",
+            encoding.name()
+        ))
+    };
+    loop {
+        check_probe_cancel(cancel)?;
+        let wanted = input.len().min(
+            max_bytes
+                .saturating_sub(total)
+                .saturating_add(1)
+                .min(usize::MAX as u64) as usize,
+        );
+        let count = file
+            .read(&mut input[..wanted])
+            .await
+            .map_err(TextFileError::Io)?;
+        total = total.saturating_add(count as u64);
+        if total > max_bytes {
+            return Err(TextFileError::TooLarge(max_bytes));
+        }
+        // Decoders can retain only a few source bytes. A whole scratch block
+        // with no canonical output is redundant stateful input, not a reason
+        // to grow an unbounded comparison queue.
+        if originals.len() > input.len() {
+            return Err(roundtrip_error());
+        }
+        originals.extend(&input[..count]);
+        let mut consumed = 0;
+        loop {
+            let (result, read, written) = decoder.decode_to_utf8_without_replacement(
+                &input[consumed..count],
+                &mut decoded,
+                count == 0,
+            );
+            consumed += read;
+            if matches!(result, DecoderResult::Malformed(_, _)) {
+                return Err(TextFileError::Decode(format!(
+                    "target file is not valid {} text",
+                    encoding.name()
+                )));
+            }
+            let text = std::str::from_utf8(&decoded[..written]).expect("decoder produces UTF-8");
+            for ch in text.chars() {
+                if ch == '\0' {
+                    return Err(TextFileError::Binary(format!(
+                        "detected {} content does not look like text",
+                        encoding.name()
+                    )));
+                }
+                characters += 1;
+                controls +=
+                    u64::from(ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\u{000c}'));
+            }
+            let last = count == 0 && result == DecoderResult::InputEmpty;
+            if encoding == UTF_16LE || encoding == UTF_16BE {
+                let mut length = 0;
+                for unit in text.encode_utf16() {
+                    let bytes = if encoding == UTF_16LE {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    };
+                    encoded[length..length + 2].copy_from_slice(&bytes);
+                    length += 2;
+                }
+                compare_encoded(&mut originals, &encoded[..length])
+                    .map_err(|_| roundtrip_error())?;
+            } else {
+                let mut at = 0;
+                loop {
+                    let (result, read, written) = encoder.encode_from_utf8_without_replacement(
+                        &text[at..],
+                        &mut encoded,
+                        last,
+                    );
+                    at += read;
+                    compare_encoded(&mut originals, &encoded[..written])
+                        .map_err(|_| roundtrip_error())?;
+                    match result {
+                        EncoderResult::InputEmpty => break,
+                        EncoderResult::OutputFull => {}
+                        EncoderResult::Unmappable(_) => return Err(roundtrip_error()),
+                    }
+                }
+            }
+            if result == DecoderResult::InputEmpty {
+                break;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    if !originals.is_empty() {
+        return Err(roundtrip_error());
+    }
+    if controls > 0 && controls.saturating_mul(20) > characters.max(1) {
+        return Err(TextFileError::Binary(format!(
+            "detected {} content does not look like text",
+            encoding.name()
+        )));
+    }
+    Ok(())
+}
+
+fn compare_encoded(originals: &mut VecDeque<u8>, encoded: &[u8]) -> Result<(), ()> {
+    for &byte in encoded {
+        if originals.pop_front() != Some(byte) {
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 fn detect_encoding(bytes: &[u8]) -> (&'static Encoding, usize) {
@@ -213,9 +450,113 @@ fn encode_text_for_encoding(
 
 #[cfg(test)]
 mod tests {
-    use encoding_rs::{BIG5, EUC_KR, GBK, SHIFT_JIS};
+    use encoding_rs::{BIG5, EUC_KR, GBK, ISO_2022_JP, SHIFT_JIS};
+    use tokio::io::AsyncReadExt;
 
-    use super::{TextFile, encode_text_for_encoding};
+    use super::{
+        TextEncoding, TextFile, TextFileError, encode_text_for_encoding, probe_file_encoding,
+    };
+
+    #[tokio::test]
+    async fn file_probe_keeps_utf8_priority_and_rewinds_without_retaining_text() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        for text in [
+            format!("{}🙂\n", "x".repeat(32 * 1024 - 1)),
+            "\u{feff}text\n".into(),
+        ] {
+            tokio::fs::write(&path, text.as_bytes()).await.unwrap();
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            let encoding = probe_file_encoding(&mut file, true, u64::MAX, None)
+                .await
+                .unwrap();
+            assert!(matches!(encoding, TextEncoding::Utf8));
+            let mut prefix = [0; 3];
+            file.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, text.as_bytes()[..3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_probe_validates_split_legacy_sequences_and_preserves_encoding() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        for (encoding, text) in [
+            (SHIFT_JIS, "価格を更新します。\n".repeat(6000)),
+            (GBK, "简体中文文件。\n".repeat(6000)),
+            (BIG5, "繁體中文檔案。\n".repeat(6000)),
+            (EUC_KR, "한국어 파일입니다.\n".repeat(6000)),
+        ] {
+            let bytes = encode_text_for_encoding(encoding, &text).unwrap();
+            assert!(bytes.len() > 32 * 1024);
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            // This also forces code points across physical reads, independent
+            // of whether the filesystem would normally return a full block.
+            file.set_max_buf_size(7);
+            let detected = probe_file_encoding(&mut file, true, bytes.len() as u64, None)
+                .await
+                .unwrap();
+            let expected = TextFile::from_bytes(bytes, true).unwrap();
+            assert_eq!(
+                detected.encode_content(&text).unwrap(),
+                expected.encode(&text).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_probe_rejects_binary_truncated_limit_and_disabled_detection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        for (bytes, autodetect, limit) in [
+            (vec![0xff, 0, 0xfe, 1, 0xfd, 2], true, 128),
+            (vec![0xff, 0xfe, b'x'], true, 128),
+            (
+                encode_text_for_encoding(SHIFT_JIS, "価格\n").unwrap(),
+                false,
+                128,
+            ),
+            (b"ordinary utf8".to_vec(), true, 4),
+        ] {
+            tokio::fs::write(&path, bytes).await.unwrap();
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            assert!(
+                probe_file_encoding(&mut file, autodetect, limit, None)
+                    .await
+                    .is_err()
+            );
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        assert!(
+            matches!(probe_file_encoding(&mut file, true, 128, Some(&cancel)).await,
+            Err(TextFileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[tokio::test]
+    async fn roundtrip_validation_keeps_stateful_decoder_and_encoder_across_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stateful");
+        let text = "日本語の文章です。".repeat(20000);
+        let bytes = encode_text_for_encoding(ISO_2022_JP, &text).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        super::validate_detected_stream(&mut file, ISO_2022_JP, 0, bytes.len() as u64, None)
+            .await
+            .unwrap();
+        let mut redundant = b"\x1b(B".to_vec();
+        redundant.extend(bytes);
+        tokio::fs::write(&path, redundant).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        assert!(
+            super::validate_detected_stream(&mut file, ISO_2022_JP, 0, u64::MAX, None)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn autodetect_decodes_utf16le_with_bom_and_preserves_encoding() {

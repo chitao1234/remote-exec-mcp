@@ -17,6 +17,10 @@ bool legacy_encoding_decode(const LegacyEncoding&, const std::string&, std::stri
     return false;
 }
 
+bool legacy_encoding_decode(const LegacyEncoding&, const char*, std::size_t, std::string*) {
+    return false;
+}
+
 bool legacy_encoding_encode(const LegacyEncoding&, const std::string&, std::string*) {
     return false;
 }

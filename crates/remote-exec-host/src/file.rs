@@ -14,7 +14,9 @@ use crate::error::FileError;
 use crate::host_path::ResolvedHostPath;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
-use crate::text_file::{TextEncoding, TextFile, TextFileError, TextFileErrorKind};
+use crate::text_file::{
+    TextEncoding, TextFile, TextFileError, TextFileErrorKind, probe_file_encoding,
+};
 
 pub async fn read_file_local(
     state: Arc<AppState>,
@@ -50,9 +52,17 @@ pub struct FileReadStream {
     input_at: usize,
     input_len: usize,
     encoding: ReadEncoding,
-    fallback: Option<std::io::Cursor<Vec<u8>>>,
+    legacy: Option<LegacyReadDecoder>,
     selection: ReadSelection,
     summary: Option<FileReadSummary>,
+}
+
+struct LegacyReadDecoder {
+    decoder: encoding_rs::Decoder,
+    output: Box<[u8]>,
+    at: usize,
+    len: usize,
+    finished: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +107,7 @@ pub async fn open_file_read(
         .experimental_apply_patch_target_encoding_autodetect;
     let mut input_at = 0;
     let mut encoding = ReadEncoding::Utf8;
-    let mut fallback = None;
+    let mut legacy = None;
     if autodetect && input_len >= 2 && matches!(&input[..2], [0xff, 0xfe] | [0xfe, 0xff]) {
         encoding = ReadEncoding::Utf16 {
             little_endian: input[0] == 0xff,
@@ -106,18 +116,20 @@ pub async fn open_file_read(
     } else if autodetect
         && std::str::from_utf8(&input[..input_len]).is_err_and(|err| err.error_len().is_some())
     {
-        // Statistical legacy detection still needs a complete bounded sample.
-        // Native UTF-8 and BOM UTF-16 do not pay this whole-file fallback cost.
-        file.seek(std::io::SeekFrom::Start(0))
+        let descriptor = probe_file_encoding(&mut file, true, u64::MAX, None)
+            .await
+            .map_err(|err| text_read_error(&path, err))?;
+        let bom = descriptor.bom().len() as u64;
+        file.seek(std::io::SeekFrom::Start(bom))
             .await
             .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
-        let bytes = crate::bounded_read::read_up_to(&mut file, req.max_bytes.saturating_add(1))
-            .await
-            .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
-        enforce_max_bytes(&path, bytes.len() as u64, req.max_bytes)?;
-        let decoded =
-            TextFile::from_bytes(bytes, true).map_err(|err| text_read_error(&path, err))?;
-        fallback = Some(std::io::Cursor::new(decoded.text.into_bytes()));
+        legacy = Some(LegacyReadDecoder {
+            decoder: descriptor.decoder(),
+            output: vec![0; 32 * 1024].into_boxed_slice(),
+            at: 0,
+            len: 0,
+            finished: false,
+        });
         input_at = input_len;
     }
     Ok(FileReadStream {
@@ -127,7 +139,7 @@ pub async fn open_file_read(
         input_at,
         input_len,
         encoding,
-        fallback,
+        legacy,
         selection: ReadSelection::new(req.offset, req.limit, req.max_bytes),
         summary: None,
     })
@@ -139,13 +151,8 @@ impl FileReadStream {
     }
 
     async fn next_byte(&mut self) -> Result<Option<u8>, FileError> {
-        if let Some(fallback) = &mut self.fallback {
-            let position = fallback.position() as usize;
-            return Ok(fallback
-                .get_ref()
-                .get(position)
-                .copied()
-                .inspect(|_| fallback.set_position(position as u64 + 1)));
+        if self.legacy.is_some() {
+            return self.next_legacy_byte().await;
         }
         if self.input_at == self.input_len {
             self.input_len = self
@@ -163,6 +170,41 @@ impl FileReadStream {
         Ok(Some(byte))
     }
 
+    async fn next_legacy_byte(&mut self) -> Result<Option<u8>, FileError> {
+        loop {
+            let legacy = self.legacy.as_mut().expect("legacy reader");
+            if legacy.at < legacy.len {
+                let byte = legacy.output[legacy.at];
+                legacy.at += 1;
+                return Ok(Some(byte));
+            }
+            if legacy.finished {
+                return Ok(None);
+            }
+            if self.input_at == self.input_len {
+                self.input_len = self
+                    .file
+                    .read(&mut self.input)
+                    .await
+                    .map_err(|err| text_read_error(&self.path, TextFileError::Io(err)))?;
+                self.input_at = 0;
+            }
+            let (result, consumed, written) = legacy.decoder.decode_to_utf8_without_replacement(
+                &self.input[self.input_at..self.input_len],
+                &mut legacy.output,
+                self.input_len == 0,
+            );
+            self.input_at += consumed;
+            legacy.at = 0;
+            legacy.len = written;
+            legacy.finished =
+                self.input_len == 0 && result == encoding_rs::DecoderResult::InputEmpty;
+            if matches!(result, encoding_rs::DecoderResult::Malformed(_, _)) {
+                return Err(self.invalid_text());
+            }
+        }
+    }
+
     fn invalid_text(&self) -> FileError {
         FileError::decode_failed(format!(
             "unable to decode file `{}` as text: invalid or incomplete Unicode",
@@ -175,7 +217,7 @@ impl FileReadStream {
             return Ok(None);
         };
         if let ReadEncoding::Utf16 { little_endian } = self.encoding {
-            if self.fallback.is_none() {
+            if self.legacy.is_none() {
                 let second = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
                 let unit = if little_endian {
                     u16::from_le_bytes([first, second])
@@ -393,9 +435,20 @@ pub async fn open_file_write_cancellable(
     let encoding = if target.created {
         TextEncoding::Utf8
     } else {
-        read_text_file_with_max_bytes(&state, &authority, &resolved, max_bytes)
-            .await?
-            .into_encoding()
+        let mut original = authority
+            .open_read(&resolved)
+            .await
+            .map_err(|err| text_read_error(resolved.path(), TextFileError::Io(err)))?;
+        probe_file_encoding(
+            &mut original,
+            state
+                .config
+                .experimental_apply_patch_target_encoding_autodetect,
+            max_bytes,
+            cancel,
+        )
+        .await
+        .map_err(|err| text_read_error(resolved.path(), err))?
     };
     let path = resolved.path().to_path_buf();
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -716,6 +769,9 @@ fn enforce_max_bytes(path: &Path, len: u64, max_bytes: u64) -> Result<(), FileEr
 
 fn text_read_error(path: &Path, err: TextFileError) -> FileError {
     match err.kind() {
+        TextFileErrorKind::TooLarge => {
+            FileError::too_large(format!("file `{}`: {err}", path.display()))
+        }
         TextFileErrorKind::Io => {
             FileError::read_failed(format!("unable to read file `{}`: {err}", path.display()))
         }
