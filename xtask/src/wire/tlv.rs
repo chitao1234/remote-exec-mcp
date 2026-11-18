@@ -333,4 +333,51 @@ mod tests {
         schema.structs.get_mut("Sample").unwrap().since_minor = 1;
         assert!(validate(&schema, &model(), 1).is_err());
     }
+
+    #[test]
+    fn typed_renderer_rejects_open_enums_without_unknown_storage() {
+        let mut model = Model::default();
+        super::super::collect_source(&mut model, "pub enum Mode { Existing }", "fixture").unwrap();
+        let schema: Schema = toml::from_str(
+            r#"
+            [struct]
+            [enum.Mode]
+            openness = "open"
+            [enum.Mode.variants.Existing]
+            id = 1
+            "#,
+        )
+        .unwrap();
+        validate(&schema, &model, 0).unwrap();
+        let error = typed::render(&model, &schema, "fixture.h").unwrap_err();
+        assert!(
+            error.to_string().contains("unknown numeric representation"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unsupported_fields_are_rejected_before_rendering() {
+        for (source, expected) in [
+            (
+                "pub struct Bad { pub value: usize }",
+                "platform-sized integers",
+            ),
+            (
+                "pub struct Bad { pub values: Vec<Option<u32>> }",
+                "Option is only supported as a direct field wrapper",
+            ),
+            ("pub struct Bad { pub values: Vec<Vec<u32>> }", "nested Vec"),
+            (
+                "pub struct Bad { pub values: [u32; 4] }",
+                "only [u8; N] arrays",
+            ),
+        ] {
+            let mut model = Model::default();
+            let error = super::super::collect_source(&mut model, source, "fixture")
+                .and_then(|()| super::super::validate(&model))
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{source}: {error}");
+        }
+    }
 }

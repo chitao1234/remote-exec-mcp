@@ -6,3 +6,8 @@ duplicate_label 01 01 11 02 01 01 03 00 04 01 01 03 01 78
 duplicate_enabled 01 01 11 02 01 01 03 00 04 01 01 04 01 00
 enum_added 02
 record_added_mode 01 01 11 02 01 02
+array_baseline 01 06 01 01 11 02 01 01
+array_additions 01 0b 01 01 11 02 01 01 03 00 04 01 01
+array_added_mode 01 06 01 01 11 02 01 02
+invalid_later_bool 01 01 11 02 01 01 04 01 02
+unknown_payload 01 01 11 02 01 01 63 02 ff 00

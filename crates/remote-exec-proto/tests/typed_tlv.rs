@@ -144,3 +144,70 @@ fn generated_closed_enum_minor_gate_applies_to_direct_and_nested_values() {
     assert_eq!(encode(&record, 1).unwrap(), bytes);
     assert_eq!(decode::<MinorRecord>(&bytes, 1).unwrap(), record);
 }
+
+#[test]
+fn generated_minor_rules_propagate_through_collection_elements() {
+    use minor_fixture::{MinorMode, MinorRecord};
+    let vectors = include_str!("fixtures/minor_evolution_vectors.txt");
+    let baseline = vec![MinorRecord {
+        required: 17,
+        mode: MinorMode::Existing,
+        label: None,
+        enabled: false,
+    }];
+    let current = vec![MinorRecord {
+        label: Some(String::new()),
+        enabled: true,
+        ..baseline[0].clone()
+    }];
+    let old_bytes = vector_bytes(vectors, "array_baseline");
+    let bytes = vector_bytes(vectors, "array_additions");
+    assert_eq!(encode(&baseline, 0).unwrap(), old_bytes);
+    assert_eq!(encode(&current, 0).unwrap(), old_bytes);
+    assert_eq!(encode(&current, 1).unwrap(), bytes);
+    assert_eq!(decode::<Vec<MinorRecord>>(&bytes, 0).unwrap(), baseline);
+    assert_eq!(decode::<Vec<MinorRecord>>(&bytes, 1).unwrap(), current);
+
+    let added = vec![MinorRecord {
+        mode: MinorMode::Added,
+        ..baseline[0].clone()
+    }];
+    let bytes = vector_bytes(vectors, "array_added_mode");
+    assert_eq!(encode(&added, 0), Err(CodecError::UnsupportedMinor(0)));
+    assert_eq!(
+        decode::<Vec<MinorRecord>>(&bytes, 0),
+        Err(CodecError::UnknownVariant(2))
+    );
+    assert_eq!(encode(&added, 1).unwrap(), bytes);
+    assert_eq!(decode::<Vec<MinorRecord>>(&bytes, 1).unwrap(), added);
+}
+
+#[test]
+fn generated_readers_validate_only_fields_visible_at_the_selected_minor() {
+    use minor_fixture::{MinorMode, MinorRecord};
+    let vectors = include_str!("fixtures/minor_evolution_vectors.txt");
+    let baseline = MinorRecord {
+        required: 17,
+        mode: MinorMode::Existing,
+        label: None,
+        enabled: false,
+    };
+    let bytes = vector_bytes(vectors, "invalid_later_bool");
+    assert_eq!(decode::<MinorRecord>(&bytes, 0).unwrap(), baseline);
+    assert_eq!(
+        decode::<MinorRecord>(&bytes, 1),
+        Err(CodecError::InvalidValue)
+    );
+
+    // Unknown fields have opaque payloads. They still require valid TLV framing,
+    // but neither reader may interpret these bytes as a known scalar value.
+    let bytes = vector_bytes(vectors, "unknown_payload");
+    for minor in [0, 1] {
+        let decoded = decode::<MinorRecord>(&bytes, minor).unwrap();
+        assert_eq!(decoded, baseline);
+        assert_eq!(
+            encode(&decoded, minor).unwrap(),
+            vector_bytes(vectors, "baseline")
+        );
+    }
+}

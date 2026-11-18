@@ -353,6 +353,7 @@ bool check_minor_evolution_vectors(const std::string& dir) {
         return false;
     std::string line;
     std::vector<std::uint8_t> baseline_bytes;
+    std::vector<std::uint8_t> array_baseline_bytes;
     while (std::getline(input, line)) {
         std::istringstream parts(line);
         std::string name;
@@ -365,6 +366,35 @@ bool check_minor_evolution_vectors(const std::string& dir) {
         if (!hex_decode(text, &bytes))
             return false;
         std::string error;
+        if (name.compare(0U, 6U, "array_") == 0) {
+            std::vector<wire::MinorRecord> values;
+            if (name == "array_added_mode") {
+                if (id_tlv::decode(bytes, &values, 0U, &error)
+                    || !id_tlv::decode(bytes, &values, 1U, &error) || values.size() != 1U
+                    || values[0].mode != wire::MinorMode::Added
+                    || id_tlv::encode(values, 1U) != bytes || !rejects_old_minor_encoding(values))
+                    return false;
+                continue;
+            }
+            if (!id_tlv::decode(bytes, &values, 1U, &error) || values.size() != 1U
+                || values[0].required != 17U || values[0].mode != wire::MinorMode::Existing
+                || values[0].label.has != (name == "array_additions")
+                || (values[0].label.has && !values[0].label.value.empty())
+                || values[0].enabled != (name == "array_additions")
+                || id_tlv::encode(values, 1U) != bytes)
+                return false;
+            if (name == "array_baseline")
+                array_baseline_bytes = bytes;
+            else if (name != "array_additions")
+                return false;
+            if (id_tlv::encode(values, 0U) != array_baseline_bytes
+                || !id_tlv::decode(bytes, &values, 0U, &error) || values.size() != 1U
+                || values[0].required != 17U || values[0].mode != wire::MinorMode::Existing
+                || values[0].label.has || values[0].enabled
+                || id_tlv::encode(values, 0U) != array_baseline_bytes)
+                return false;
+            continue;
+        }
         if (name == "enum_added") {
             wire::MinorMode value;
             if (id_tlv::decode(bytes, &value, 0U, &error)
@@ -382,8 +412,14 @@ bool check_minor_evolution_vectors(const std::string& dir) {
                 return false;
             continue;
         }
-        if (name == "duplicate_label" || name == "duplicate_enabled") {
+        if (name == "duplicate_label" || name == "duplicate_enabled"
+            || name == "invalid_later_bool") {
             if (id_tlv::decode(bytes, &value, 1U, &error))
+                return false;
+        } else if (name == "unknown_payload") {
+            if (!id_tlv::decode(bytes, &value, 1U, &error) || value.required != 17U
+                || value.mode != wire::MinorMode::Existing || value.label.has || value.enabled
+                || id_tlv::encode(value, 1U) != baseline_bytes)
                 return false;
         } else {
             if (!id_tlv::decode(bytes, &value, 1U, &error) || value.required != 17U
@@ -404,7 +440,7 @@ bool check_minor_evolution_vectors(const std::string& dir) {
             || id_tlv::encode(value, 0U) != baseline_bytes)
             return false;
     }
-    return !baseline_bytes.empty();
+    return !baseline_bytes.empty() && !array_baseline_bytes.empty();
 }
 
 bool check_typed_vectors(const std::string& dir) {
