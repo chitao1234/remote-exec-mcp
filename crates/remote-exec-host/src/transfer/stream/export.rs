@@ -484,14 +484,25 @@ fn send_file(
 
     let mut file = std::fs::File::open(path).map_err(|err| map_source_error(path, err))?;
     let mut buffer = Vec::new();
+    let mut entry_read = 0u64;
     loop {
         check_receiver(sender)?;
-        buffer.resize(EXPORT_CHUNK_BYTES, 0);
+        // An owned tail or tiny file must not pin a full transfer chunk. Keep
+        // probing EOF after the declared size so concurrent source growth still
+        // reaches the existing import validation instead of being hidden.
+        let remaining = size.saturating_sub(entry_read);
+        let wanted = if remaining == 0 {
+            1
+        } else {
+            remaining.min(EXPORT_CHUNK_BYTES as u64) as usize
+        };
+        buffer.resize(wanted, 0);
         let read = std::io::Read::read(&mut file, &mut buffer)
             .map_err(|err| map_source_error(path, err))?;
         if read == 0 {
             break;
         }
+        entry_read += read as u64;
         counters.bytes = counters
             .bytes
             .checked_add(read as u64)

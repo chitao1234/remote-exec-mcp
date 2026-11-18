@@ -592,6 +592,36 @@ async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
 }
 
 #[tokio::test]
+async fn owned_export_keeps_tiny_files_and_tail_allocations_small() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::transfer::{TRANSFER_CHUNK_BYTES, TransferSymlinkMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    for size in [17, TRANSFER_CHUNK_BYTES + 17] {
+        let source = temp.path().join("source");
+        std::fs::write(&source, vec![b'x'; size]).unwrap();
+        let prepared = prepare_export(
+            &context(),
+            vec![source.display().to_string()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut stream = stream_export(prepared, vec!["source".into()], TransferCompression::None);
+        let mut total = 0;
+        while let Some(event) = stream.recv().await {
+            if let ExportEvent::Data(bytes) = event.unwrap() {
+                assert!(bytes.capacity() <= (size - total).clamp(8, TRANSFER_CHUNK_BYTES));
+                total += bytes.len();
+            }
+        }
+        assert_eq!(total, size);
+        stream.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_handle() {
     use remote_exec_host::transfer::stream::{prepare_export, stream_export};
     use remote_exec_proto::transfer::TransferSymlinkMode;
