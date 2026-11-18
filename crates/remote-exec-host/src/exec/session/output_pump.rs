@@ -4,7 +4,7 @@
 //! whether or not a consumer is attached. Readers tail the log by absolute
 //! offset, so a slow or absent consumer never blocks the child.
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,10 +39,10 @@ pub(crate) enum SessionWriter {
         Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
         Arc<Mutex<()>>,
     ),
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     Pty(Arc<StdMutex<Box<dyn Write + Send>>>),
-    #[cfg(all(windows, feature = "winpty"))]
-    Winpty(Arc<super::super::winpty::WinptySession>),
+    #[cfg(windows)]
+    WindowsPty(Arc<super::reader::InputWriter>),
     Closed,
 }
 
@@ -103,7 +103,27 @@ impl SessionWriter {
                 Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match self {
+                Self::WindowsPty(writer) => {
+                    let result = writer
+                        .write(chars.as_bytes(), &output.inner.control_cancel, deadline)
+                        .await;
+                    if result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut
+                        )
+                    }) {
+                        output.stop_process().await?;
+                    }
+                    result.map_err(Into::into)
+                }
+                Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if matches!(self, Self::Closed) {
                 anyhow::bail!(STDIN_CLOSED_MESSAGE);
@@ -121,8 +141,6 @@ impl SessionWriter {
                             writer.flush()?;
                             Ok(())
                         }),
-                    #[cfg(all(windows, feature = "winpty"))]
-                    Self::Winpty(pty) => pty.write(&text),
                     Self::Closed => unreachable!(),
                 };
                 let _ = done.send(result);
@@ -253,7 +271,7 @@ struct StopJob {
 /// Physical work stays with the source until its actual completion. A cancelled
 /// cleanup waiter leaves its join handle in this owner rather than detaching it.
 pub(crate) enum CaptureWorker {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Task(tokio::task::JoinHandle<()>),
     #[cfg(not(unix))]
     Thread {
@@ -265,7 +283,7 @@ pub(crate) enum CaptureWorker {
 impl CaptureWorker {
     pub(super) async fn join(&mut self) {
         match self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Task(task) => {
                 let _ = task.await;
             }
@@ -280,7 +298,7 @@ impl CaptureWorker {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn spawn_capture_task(
     work: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> CaptureWorker {
@@ -962,44 +980,41 @@ fn spawn_windows_exit_waiter(
     pid: u32,
     exit: watch::Sender<Option<SessionExit>>,
 ) -> Option<CaptureWorker> {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
     };
 
-    let failed_exit = exit.clone();
-    let spawned = spawn_capture_worker("remote-exec-exit-waiter", move || {
-        let process =
-            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-        if process.is_null() {
-            tracing::error!(pid, "failed to open process for exit waiter");
+    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    let waiter = if process.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        super::reader::native_wait::NativeWait::new(unsafe {
+            std::os::windows::io::OwnedHandle::from_raw_handle(process)
+        })
+    };
+    let mut waiter = match waiter {
+        Ok(waiter) => waiter,
+        Err(error) => {
+            tracing::error!(%error, pid, "failed to register exec process exit notification");
             exit.send_replace(Some(SessionExit::Unknown));
-            return;
+            return None;
         }
-        let status = unsafe { WaitForSingleObject(process, INFINITE) };
-        let mut exit_code = 0;
-        let result = if status == WAIT_OBJECT_0
-            && unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0
-        {
-            SessionExit::Exited(exit_code as i32)
+    };
+    Some(spawn_capture_task(async move {
+        (&mut waiter).await;
+        let mut code = 0;
+        let status = if unsafe { GetExitCodeProcess(waiter.raw_handle(), &mut code) } != 0 {
+            SessionExit::Exited(code as i32)
         } else {
-            tracing::error!(pid, status, "failed while waiting for exec process exit");
+            tracing::error!(pid, "failed to read exec process exit status");
             SessionExit::Unknown
         };
-        unsafe {
-            CloseHandle(process);
-        }
-        let _ = exit.send_replace(Some(result));
-    });
-    match spawned {
-        Ok(worker) => Some(worker),
-        Err(error) => {
-            tracing::error!(%error, pid, "failed to start exec exit waiter thread");
-            failed_exit.send_replace(Some(SessionExit::Unknown));
-            None
-        }
-    }
+        // Join the one-shot callback before publishing completion or releasing
+        // the process handle; the registration is not a per-session thread.
+        drop(waiter);
+        exit.send_replace(Some(status));
+    }))
 }
 
 #[cfg(test)]
@@ -1019,7 +1034,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn exit_notification_handles_already_exited_children_without_reaping_other_pids() {
-        let child = std::process::Command::new("/bin/sh")
+        let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 7"])
             .spawn()
             .unwrap();
@@ -1046,6 +1061,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*observed.borrow(), Some(super::SessionExit::Exited(7)));
+        assert_eq!(
+            child.wait().unwrap_err().raw_os_error(),
+            Some(nix::libc::ECHILD)
+        );
         assert_eq!(unrelated.wait().unwrap().code(), Some(9));
     }
 

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "winpty")]
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(feature = "winpty")]
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::bail;
@@ -93,19 +95,19 @@ fn spawn_compiled_winpty_session(
     let replay = replay_root
         .open(session_id)
         .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
-    let (session, receiver, reader, reader_wake) =
+    let spawned =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
     let session = new_winpty_live_session(
         true,
-        SessionChild::Winpty(session.clone()),
-        SessionWriter::Winpty(session),
-        receiver,
+        SessionChild::Winpty(spawned.session),
+        SessionWriter::WindowsPty(Arc::new(spawned.writer)),
+        spawned.receiver,
         replay,
     );
-    session.output_handle().add_worker(reader);
+    session.output_handle().add_worker(spawned.worker);
     session
         .output_handle()
-        .set_reader_cancel(move || reader_wake.cancel());
+        .set_reader_cancel(move || spawned.wake.cancel());
     Ok(session)
 }
 

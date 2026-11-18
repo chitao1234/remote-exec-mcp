@@ -1,17 +1,17 @@
-#[cfg(not(unix))]
-use std::io::Read as CaptureRead;
+#[cfg(not(any(unix, windows)))]
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::sync::Mutex as StdMutex;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use tokio::io::{AsyncRead as CaptureRead, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 
 #[cfg(not(windows))]
 use portable_pty::PtySystem;
@@ -35,11 +35,16 @@ use super::capability::default_pty_size;
 use super::capability::supports_pty;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::output_pump::spawn_capture_task;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use super::output_pump::spawn_capture_worker;
 use super::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker, SessionWriter};
+
+#[cfg(any(unix, windows))]
+type CaptureReader = super::reader::OutputReader;
+#[cfg(not(any(unix, windows)))]
+type CaptureReader = Box<dyn Read + Send>;
 
 const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
 
@@ -239,8 +244,11 @@ pub(super) fn spawn_pty(
     #[cfg(windows)]
     let (reader, writer, reader_wake) = super::reader::output_pipe()?;
     #[cfg(windows)]
-    let pty = NativePtySystem::default().openpty_with_output(
+    let (input, input_writer) = super::reader::input_pipe()?;
+    #[cfg(windows)]
+    let pty = NativePtySystem::default().openpty_with_input_output(
         default_pty_size(),
+        input,
         reader.clone_pipe()?,
         writer,
     )?;
@@ -284,7 +292,9 @@ pub(super) fn spawn_pty(
             reader,
         )
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let writer = SessionWriter::WindowsPty(Arc::new(input_writer));
+    #[cfg(not(any(unix, windows)))]
     let writer = SessionWriter::Pty(Arc::new(StdMutex::new(pty.master.take_writer()?)));
     #[cfg(not(any(unix, windows)))]
     let reader = pty.master.try_clone_reader()?;
@@ -391,14 +401,11 @@ fn spawn_pipe(
     Ok(session)
 }
 
-fn spawn_output_reader<R>(
-    reader: R,
+fn spawn_output_reader(
+    reader: CaptureReader,
     sender: Sender<String>,
     #[cfg(unix)] cancel: tokio_util::sync::CancellationToken,
-) -> std::io::Result<CaptureWorker>
-where
-    R: CaptureRead + Unpin + Send + 'static,
-{
+) -> std::io::Result<CaptureWorker> {
     spawn_decoded_reader(
         reader,
         sender,
@@ -410,7 +417,7 @@ where
 
 #[cfg(all(windows, feature = "winpty"))]
 pub(crate) fn spawn_utf8_output_reader(
-    reader: impl CaptureRead + Unpin + Send + 'static,
+    reader: CaptureReader,
     sender: Sender<String>,
 ) -> std::io::Result<CaptureWorker> {
     spawn_decoded_reader(reader, sender, Utf8PipeDecoder::new())
@@ -421,20 +428,24 @@ trait CaptureDecoder {
     fn finish(&mut self) -> Option<String>;
 }
 
-fn spawn_decoded_reader<R, D>(
-    mut reader: R,
+fn spawn_decoded_reader<D>(
+    mut reader: CaptureReader,
     sender: Sender<String>,
     mut decoder: D,
     #[cfg(unix)] cancel: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<CaptureWorker>
 where
-    R: CaptureRead + Unpin + Send + 'static,
     D: CaptureDecoder + Send + 'static,
 {
-    #[cfg(unix)]
+    #[cfg(windows)]
+    let cancel = reader.cancellation();
+    #[cfg(any(unix, windows))]
     return Ok(spawn_capture_task(async move {
         let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
         loop {
+            #[cfg(windows)]
+            let read = reader.read(&mut buffer).await;
+            #[cfg(unix)]
             let read = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -456,7 +467,7 @@ where
             }
         }
     }));
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     spawn_capture_worker("remote-exec-output-reader", move || {
         let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
         loop {

@@ -90,18 +90,21 @@ pub(crate) fn supports_winpty() -> anyhow::Result<()> {
         .map_err(anyhow::Error::new)
 }
 
+pub(crate) struct SpawnedWinpty {
+    pub session: Arc<WinptySession>,
+    pub receiver: Receiver<String>,
+    pub worker: CaptureWorker,
+    pub writer: super::session::reader::InputWriter,
+    pub wake: super::session::reader::ReaderWake,
+}
+
 pub(crate) fn spawn_winpty(
     cmd: &SpawnCommand,
     cwd: &Path,
     environment: EnvBlock,
-) -> anyhow::Result<(
-    Arc<WinptySession>,
-    Receiver<String>,
-    CaptureWorker,
-    super::session::reader::ReaderWake,
-)> {
-    let (mut pty, reader) = winpty_builder()
-        .open_with_output_reader()
+) -> anyhow::Result<SpawnedWinpty> {
+    let (mut pty, writer, reader) = winpty_builder()
+        .open_with_io_handles()
         .map_err(anyhow::Error::new)?;
     let (reader, wake) = super::session::reader::OutputReader::from_pipe(reader)?;
     let spawn = SpawnConfig::new(resolve_executable_for_winpty(&cmd.program))
@@ -122,12 +125,13 @@ pub(crate) fn spawn_winpty(
     // and drain CONOUT before closing it. Only that real EOF ends normal capture.
     let worker = super::session::spawn_utf8_output_reader(reader, sender)?;
 
-    Ok((
-        Arc::new(WinptySession { child, pid, pty }),
+    Ok(SpawnedWinpty {
+        session: Arc::new(WinptySession { child, pid, pty }),
         receiver,
         worker,
+        writer: super::session::reader::InputWriter::from_pipe(writer),
         wake,
-    ))
+    })
 }
 
 impl WinptySession {
@@ -139,13 +143,6 @@ impl WinptySession {
         lock_winpty(&self.child, "child")?
             .try_wait()
             .map(|status| status.map(|value| value as i32))
-            .map_err(anyhow::Error::new)
-    }
-
-    pub(crate) fn write(&self, chars: &str) -> anyhow::Result<()> {
-        lock_winpty(&self.pty, "pty")?
-            .write(chars)
-            .map(|_| ())
             .map_err(anyhow::Error::new)
     }
 

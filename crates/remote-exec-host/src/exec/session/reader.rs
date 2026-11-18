@@ -81,8 +81,10 @@ mod unix {
 pub(crate) use unix::OutputReader;
 
 #[cfg(windows)]
-mod windows;
+pub(super) mod native_wait;
 #[cfg(windows)]
-pub(crate) use windows::output_pipe;
+mod windows;
 #[cfg(all(windows, feature = "winpty"))]
-pub(crate) use windows::{OutputReader, ReaderWake};
+pub(crate) use windows::ReaderWake;
+#[cfg(windows)]
+pub(crate) use windows::{InputWriter, OutputReader, input_pipe, output_pipe};
