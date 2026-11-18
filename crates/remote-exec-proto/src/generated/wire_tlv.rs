@@ -2440,40 +2440,53 @@ impl Value for crate::rpc::ImageReadRequest {
 }
 impl Value for crate::rpc::ImageReadResponse {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
-        let value = &self.image_url;
-        value.check_minor(_minor)?;
         if let Some(value) = &self.detail {
             value.check_minor(_minor)?;
         }
+        let value = &self.mime_type;
+        value.check_minor(_minor)?;
+        let value = &self.bytes;
+        value.check_minor(_minor)?;
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
         let mut length = 0;
-        let value = &self.image_url;
-        length += field_len(1, value, _minor);
         if let Some(value) = &self.detail {
             length += field_len(2, value, _minor);
         }
+        let value = &self.mime_type;
+        length += field_len(3, value, _minor);
+        let value = &self.bytes;
+        length += field_len(4, value, _minor);
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
-        let value = &self.image_url;
-        field(_output, 1, value, _minor);
         if let Some(value) = &self.detail {
             field(_output, 2, value, _minor);
         }
+        let value = &self.mime_type;
+        field(_output, 3, value, _minor);
+        let value = &self.bytes;
+        field(_output, 4, value, _minor);
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
-        let mut image_url = None;
+        let mut mime_type = None;
+        let mut bytes = None;
         let mut detail = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
-                1 => {
-                    if image_url.is_some() {
-                        return Err(CodecError::DuplicateField(1));
+                3 => {
+                    if mime_type.is_some() {
+                        return Err(CodecError::DuplicateField(3));
                     }
-                    image_url = Some(Value::read_value(item.payload, _minor)?);
+                    mime_type = Some(Value::read_value(item.payload, _minor)?);
+                }
+                4 => {
+                    if bytes.is_some() {
+                        return Err(CodecError::DuplicateField(4));
+                    }
+                    bytes = Some(Value::read_value(item.payload, _minor)?);
                 }
                 2 => {
                     if detail.is_some() {
@@ -2485,7 +2498,8 @@ impl Value for crate::rpc::ImageReadResponse {
             }
         }
         Ok(Self {
-            image_url: image_url.ok_or(CodecError::MissingField(1))?,
+            mime_type: mime_type.ok_or(CodecError::MissingField(3))?,
+            bytes: bytes.ok_or(CodecError::MissingField(4))?,
             detail,
         })
     }

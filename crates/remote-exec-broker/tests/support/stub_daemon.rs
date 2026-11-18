@@ -130,7 +130,8 @@ pub(super) fn stub_daemon_state(
         last_file_edit_request: Arc::new(Mutex::new(None)),
         image_read_response: Arc::new(Mutex::new(StubImageReadResponse::Success(
             ImageReadResponse {
-                image_url: "data:image/png;base64,AAAA".to_string(),
+                mime_type: "image/png".into(),
+                bytes: remote_exec_proto::id_tlv::value::Binary(vec![0, 0, 0]),
                 detail: None,
             },
         ))),

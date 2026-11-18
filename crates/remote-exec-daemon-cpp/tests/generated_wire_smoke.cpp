@@ -224,6 +224,7 @@ bool check_typed_vectors(const std::string& dir) {
         continue;                                                                                  \
     }
         CHECK_TYPED(Hello, "hello")
+        CHECK_TYPED(ImageReadResponse, "image_read")
         CHECK_TYPED(Welcome, "welcome")
         CHECK_TYPED(Activate, "activate")
         CHECK_TYPED(Activated, "activated")

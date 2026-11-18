@@ -2,8 +2,8 @@
 
 #include <exception>
 #include <string>
+#include <utility>
 
-#include "codec/base64_codec.h"
 #include "core/common.h"
 #include "core/logging.h"
 #include "generated/wire_tlv.h"
@@ -225,11 +225,11 @@ MuxRpc::Result MuxRpc::image_read(
         const PathAuthority authority(paths_);
         const std::string base = resolve_typed_workdir(paths_, workdir);
         const std::string path = authority.resolve_from(base, request.path, SANDBOX_READ);
-        const ImageReadResult image = read_image_original(authority, path);
+        ImageReadResult image = read_image_original(authority, path);
 
         remote_exec::wire::ImageReadResponse response;
-        response.image_url =
-            "data:" + image.mime_type + ";base64," + base64_encode_bytes(image.bytes);
+        response.mime_type = std::move(image.mime_type);
+        response.bytes.assign(image.bytes.begin(), image.bytes.end());
         if (request.detail.has) {
             response.detail.has = true;
             response.detail.value = request.detail.value;

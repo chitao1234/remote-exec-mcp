@@ -28,6 +28,7 @@ fn shared_typed_vectors() {
         };
     }
     sample!(Hello, "hello");
+    sample!(remote_exec_proto::rpc::ImageReadResponse, "image_read");
     sample!(Welcome, "welcome");
     sample!(Activate, "activate");
     sample!(Activated, "activated");

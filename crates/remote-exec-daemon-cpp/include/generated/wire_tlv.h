@@ -3990,37 +3990,41 @@ template <> struct Codec<wire::ImageReadResponse> {
         (void)minor;
         (void)value;
         (void)error;
-        if (!Codec<std::string>::check(value.image_url, minor, error))
-            return false;
         if (value.detail.has) {
             if (!Codec<std::string>::check(value.detail.value, minor, error))
                 return false;
         }
+        if (!Codec<std::string>::check(value.mime_type, minor, error))
+            return false;
+        if (!Codec<std::vector<std::uint8_t>>::check(value.bytes, minor, error))
+            return false;
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
         (void)minor;
         (void)value;
         std::size_t length = 0U;
-        length += field_size(1U, value.image_url, minor);
         if (value.detail.has) {
             length += field_size(2U, value.detail.value, minor);
         }
+        length += field_size(3U, value.mime_type, minor);
+        length += field_size(4U, value.bytes, minor);
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
         (void)minor;
         (void)value;
         (void)out;
-        field(out, 1U, value.image_url, minor);
         if (value.detail.has) {
             field(out, 2U, value.detail.value, minor);
         }
+        field(out, 3U, value.mime_type, minor);
+        field(out, 4U, value.bytes, minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[2] = {};
+        bool seen[3] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -4030,22 +4034,34 @@ template <> struct Codec<wire::ImageReadResponse> {
             if (result == Result::Invalid)
                 return invalid(error, "invalid field framing");
             switch (item.id) {
-            case 1U:
+            case 3U:
                 if (seen[0])
-                    return invalid(error, "duplicate ImageReadResponse.image_url");
+                    return invalid(error, "duplicate ImageReadResponse.mime_type");
                 seen[0] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
-                        &value.image_url,
+                        &value.mime_type,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 4U:
+                if (seen[1])
+                    return invalid(error, "duplicate ImageReadResponse.bytes");
+                seen[1] = true;
+                if (!Codec<std::vector<std::uint8_t>>::read(
+                        View{item.payload, item.length},
+                        &value.bytes,
                         minor,
                         error
                     ))
                     return false;
                 break;
             case 2U:
-                if (seen[1])
+                if (seen[2])
                     return invalid(error, "duplicate ImageReadResponse.detail");
-                seen[1] = true;
+                seen[2] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
                         &value.detail.value,
@@ -4060,7 +4076,9 @@ template <> struct Codec<wire::ImageReadResponse> {
             }
         }
         if (!seen[0])
-            return invalid(error, "missing ImageReadResponse.image_url");
+            return invalid(error, "missing ImageReadResponse.mime_type");
+        if (!seen[1])
+            return invalid(error, "missing ImageReadResponse.bytes");
         *out = std::move(value);
         return true;
     }

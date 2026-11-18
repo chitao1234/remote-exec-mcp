@@ -4,7 +4,6 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageFormat};
@@ -54,17 +53,18 @@ pub async fn read_image_local(
         .await
         .map_err(|err| read_error(path, err))?;
     let (format, rendered_bytes) = render_image_bytes(path, bytes)?;
-    let image_url = encode_data_url(format, rendered_bytes)?;
+    let mime_type = image_mime(format)?;
     tracing::info!(
         target = %state.config.target,
         path = %path.display(),
         detail = req.detail.as_deref().unwrap_or("default"),
-        image_url_len = image_url.len(),
+        image_bytes = rendered_bytes.len(),
         "image_read completed"
     );
 
     Ok(ImageReadResponse {
-        image_url,
+        mime_type: mime_type.into(),
+        bytes: remote_exec_proto::id_tlv::value::Binary(rendered_bytes),
         detail: req.detail,
     })
 }
@@ -152,7 +152,7 @@ fn render_image_bytes(path: &Path, bytes: Vec<u8>) -> Result<(ImageFormat, Vec<u
     Ok((output_format, rendered_bytes))
 }
 
-fn encode_data_url(format: ImageFormat, bytes: Vec<u8>) -> Result<String, ImageError> {
+fn image_mime(format: ImageFormat) -> Result<&'static str, ImageError> {
     let mime = match format {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
@@ -165,8 +165,5 @@ fn encode_data_url(format: ImageFormat, bytes: Vec<u8>) -> Result<String, ImageE
         }
     };
 
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    Ok(mime)
 }

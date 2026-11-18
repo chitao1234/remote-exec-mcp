@@ -75,6 +75,7 @@ enum TypeRef {
     I64,
     F64,
     Json,
+    Blob,
     Bytes(usize),
     Vec(Box<TypeRef>),
     Named(String),
@@ -689,6 +690,7 @@ impl Usage {
             TypeRef::I64 => self.i64 = true,
             TypeRef::F64 => self.f64 = true,
             TypeRef::Json => {}
+            TypeRef::Blob => self.u8 = true,
             TypeRef::Bytes(_) => self.bytes = true,
             TypeRef::Vec(inner) => self.scan_type(inner),
             TypeRef::Named(_) => {}
@@ -1121,6 +1123,9 @@ fn decode_scalar(ty: &TypeRef, value: &str, target: &str, label: &str) -> String
             "if (!decode_i64({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
         ),
         TypeRef::Json => format!("{target} = {value};"),
+        TypeRef::Blob => format!(
+            "if (!({value}).is_array()) return fail(\"{label} must be bytes\", error);\n{target}.clear();\nfor (const auto& byte : {value}) {{ std::uint8_t decoded; if (!decode_u8(byte, &decoded, \"{label}\", error)) return false; {target}.push_back(decoded); }}"
+        ),
         TypeRef::Bytes(size) => format!(
             "if (!decode_hex<{size}>({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
         ),
@@ -1144,7 +1149,7 @@ fn encode_scalar(ty: &TypeRef, source: &str) -> String {
         | TypeRef::I32
         | TypeRef::I64
         | TypeRef::F64 => source.to_string(),
-        TypeRef::Json => source.to_string(),
+        TypeRef::Json | TypeRef::Blob => source.to_string(),
         TypeRef::Bytes(_) => format!("encode_hex({source})"),
         TypeRef::Named(_) => format!("encode({source})"),
         TypeRef::Vec(_) => "Json()".to_string(),
@@ -1163,6 +1168,7 @@ fn cpp_type(ty: &TypeRef) -> String {
         TypeRef::I64 => "std::int64_t".to_string(),
         TypeRef::F64 => "double".to_string(),
         TypeRef::Json => "Json".to_string(),
+        TypeRef::Blob => "std::vector<std::uint8_t>".to_string(),
         TypeRef::Bytes(size) => format!("std::array<std::uint8_t, {size}>"),
         TypeRef::Vec(inner) => format!("std::vector<{}>", cpp_type(inner)),
         TypeRef::Named(name) => name.clone(),
@@ -1196,6 +1202,7 @@ fn parse_type(ty: &Type) -> Result<TypeRef> {
                 "i64" => TypeRef::I64,
                 "f64" => TypeRef::F64,
                 "Value" => TypeRef::Json,
+                "Binary" => TypeRef::Blob,
                 "usize" | "isize" => bail!("platform-sized integers are not supported"),
                 "f32" => bail!("f32 is not supported"),
                 _ => TypeRef::Named(ident),

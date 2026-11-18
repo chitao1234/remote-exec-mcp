@@ -11,7 +11,8 @@ pub struct ImageReadRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImageReadResponse {
-    pub image_url: String,
+    pub mime_type: String,
+    pub bytes: crate::id_tlv::value::Binary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

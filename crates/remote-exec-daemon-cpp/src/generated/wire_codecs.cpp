@@ -42,6 +42,21 @@ bool require_integer(const Json& value, const char* field, std::string* error) {
     return true;
 }
 
+bool decode_u8(const Json& value, std::uint8_t* out, const char* field, std::string* error) {
+    if (!require_integer(value, field, error)) {
+        return false;
+    }
+    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
+        return fail(std::string(field) + " must not be negative", error);
+    }
+    const auto raw = value.get<std::uint64_t>();
+    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint8_t>::max())) {
+        return fail(std::string(field) + " is out of range", error);
+    }
+    *out = static_cast<std::uint8_t>(raw);
+    return true;
+}
+
 bool decode_u16(const Json& value, std::uint16_t* out, const char* field, std::string* error) {
     if (!require_integer(value, field, error)) {
         return false;
@@ -2436,12 +2451,27 @@ bool decode(const Json& value, ImageReadResponse* out, std::string* error) {
         return fail("ImageReadResponse must be an object", error);
     }
     {
-        const auto it = value.find("image_url");
+        const auto it = value.find("mime_type");
         if (it == value.end()) {
-            return fail("ImageReadResponse.image_url is required", error);
+            return fail("ImageReadResponse.mime_type is required", error);
         }
-        if (!decode_string(*it, &out->image_url, "ImageReadResponse.image_url", error)) {
+        if (!decode_string(*it, &out->mime_type, "ImageReadResponse.mime_type", error)) {
             return false;
+        }
+    }
+    {
+        const auto it = value.find("bytes");
+        if (it == value.end()) {
+            return fail("ImageReadResponse.bytes is required", error);
+        }
+        if (!(*it).is_array())
+            return fail("ImageReadResponse.bytes must be bytes", error);
+        out->bytes.clear();
+        for (const auto& byte : *it) {
+            std::uint8_t decoded;
+            if (!decode_u8(byte, &decoded, "ImageReadResponse.bytes", error))
+                return false;
+            out->bytes.push_back(decoded);
         }
     }
     {
@@ -2458,7 +2488,8 @@ bool decode(const Json& value, ImageReadResponse* out, std::string* error) {
 
 Json encode(const ImageReadResponse& value) {
     Json out = Json::object();
-    out["image_url"] = value.image_url;
+    out["mime_type"] = value.mime_type;
+    out["bytes"] = value.bytes;
     if (value.detail.has) {
         out["detail"] = value.detail.value;
     }

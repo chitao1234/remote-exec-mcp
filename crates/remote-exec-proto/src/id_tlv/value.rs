@@ -33,6 +33,23 @@ pub trait Value: Sized {
     fn read_value(bytes: &[u8], _minor: u16) -> Result<Self, CodecError>;
 }
 
+/// A byte string, distinct from a counted array of typed elements.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Binary(pub Vec<u8>);
+
+impl Value for Binary {
+    fn value_len(&self, _minor: u16) -> usize {
+        self.0.len()
+    }
+    fn write_value(&self, output: &mut Vec<u8>, _minor: u16) {
+        output.extend_from_slice(&self.0);
+    }
+    fn read_value(bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
 pub fn encode<T: Value>(value: &T, minor: u16) -> Result<Vec<u8>, CodecError> {
     value.check_minor(minor)?;
     let mut output = Vec::with_capacity(value.value_len(minor));

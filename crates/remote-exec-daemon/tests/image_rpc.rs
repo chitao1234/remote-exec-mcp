@@ -4,7 +4,6 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use base64::Engine;
 use image::{GenericImageView, ImageFormat};
 use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
 use support::test_helpers::DEFAULT_TEST_TARGET;
@@ -20,19 +19,6 @@ async fn write_image(path: &Path, width: u32, height: u32, format: ImageFormat) 
 
 async fn write_invalid_bytes(path: &Path) {
     tokio::fs::write(path, b"not an image").await.unwrap();
-}
-
-fn decode_data_url(image_url: &str) -> (String, Vec<u8>) {
-    let (metadata, data) = image_url.split_once(',').unwrap();
-    let mime = metadata
-        .strip_prefix("data:")
-        .unwrap()
-        .strip_suffix(";base64")
-        .unwrap();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .unwrap();
-    (mime.to_string(), bytes)
 }
 
 async fn assert_passthrough(
@@ -59,7 +45,7 @@ async fn assert_passthrough(
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, expected_mime);
     assert_eq!(returned, original);
     assert_eq!(response.detail, None);
@@ -83,7 +69,7 @@ async fn image_read_preserves_large_passthrough_bytes_by_default() {
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/webp");
     assert_eq!(returned, original);
     assert_eq!(response.detail, None);
@@ -114,7 +100,7 @@ async fn image_read_preserves_original_detail_for_passthrough_formats() {
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/webp");
     assert_eq!(returned, original);
     assert_eq!(response.detail, Some("original".to_string()));
@@ -148,7 +134,7 @@ async fn image_read_reencodes_gif_in_default_mode() {
         )
         .await;
 
-    let (mime, bytes) = decode_data_url(&response.image_url);
+    let (mime, bytes) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
     assert_ne!(bytes, original);
 }
@@ -171,7 +157,7 @@ async fn image_read_transcodes_ppm_to_png() {
         )
         .await;
 
-    let (mime, bytes) = decode_data_url(&response.image_url);
+    let (mime, bytes) = (response.mime_type, response.bytes.0);
     let image = image::load_from_memory(&bytes).unwrap();
     assert_eq!(mime, "image/png");
     assert_eq!(image.dimensions(), (2, 1));
@@ -201,7 +187,7 @@ async fn image_read_transcodes_additional_non_native_formats_to_png() {
             )
             .await;
 
-        let (mime, bytes) = decode_data_url(&response.image_url);
+        let (mime, bytes) = (response.mime_type, response.bytes.0);
         let image = image::load_from_memory(&bytes).unwrap();
         assert_eq!(mime, "image/png");
         assert_eq!(image.dimensions(), (2, 1));
@@ -248,7 +234,7 @@ async fn image_read_accepts_msys_style_absolute_paths_on_windows() {
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
     assert_eq!(returned, original);
 }
@@ -286,7 +272,7 @@ async fn image_read_accepts_windows_posix_root_paths_on_windows() {
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
     assert_eq!(returned, original);
 }
@@ -354,7 +340,7 @@ async fn image_read_accepts_detail_as_a_noop() {
         )
         .await;
 
-    let (mime, returned) = decode_data_url(&response.image_url);
+    let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
     assert_eq!(returned, tokio::fs::read(path).await.unwrap());
     assert_eq!(response.detail, Some("low".to_string()));
@@ -393,7 +379,8 @@ allow = {allow}
         )
         .await;
 
-    assert!(response.image_url.starts_with("data:image/png;base64,"));
+    assert_eq!(response.mime_type, "image/png");
+    assert!(!response.bytes.0.is_empty());
 }
 
 #[tokio::test]

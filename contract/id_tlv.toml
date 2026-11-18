@@ -86,8 +86,12 @@ id = 3
 presence = "optional"
 
 [struct.ImageReadResponse]
-[struct.ImageReadResponse.fields.image_url]
-id = 1
+# Field 1 held the removed internal data URL; it is not reused.
+[struct.ImageReadResponse.fields.mime_type]
+id = 3
+presence = "required"
+[struct.ImageReadResponse.fields.bytes]
+id = 4
 presence = "required"
 [struct.ImageReadResponse.fields.detail]
 id = 2

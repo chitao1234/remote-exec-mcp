@@ -565,7 +565,8 @@ struct ImageReadRequest {
 };
 
 struct ImageReadResponse {
-    std::string image_url{};
+    std::string mime_type{};
+    std::vector<std::uint8_t> bytes{};
     Optional<std::string> detail{};
 };
 

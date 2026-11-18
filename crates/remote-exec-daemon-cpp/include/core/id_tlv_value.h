@@ -219,6 +219,29 @@ template <typename T> struct Codec<std::vector<T>> {
         return true;
     }
 };
+// Binary is distinct from a counted array; schema byte strings use vector<u8>.
+template <> struct Codec<std::vector<std::uint8_t>> {
+    static bool check(const std::vector<std::uint8_t>&, std::uint16_t, std::string*) {
+        return true;
+    }
+    static std::size_t size(const std::vector<std::uint8_t>& value, std::uint16_t) {
+        return value.size();
+    }
+    static void write(
+        std::vector<std::uint8_t>* out,
+        const std::vector<std::uint8_t>& value,
+        std::uint16_t
+    ) {
+        out->insert(out->end(), value.begin(), value.end());
+    }
+    static bool read(View bytes, std::vector<std::uint8_t>* out, std::uint16_t, std::string*) {
+        if (bytes.size == 0U)
+            out->clear();
+        else
+            out->assign(bytes.data, bytes.data + bytes.size);
+        return true;
+    }
+};
 template <typename T>
 inline std::size_t field_size(std::uint32_t id, const T& value, std::uint16_t minor) {
     const auto length = Codec<T>::size(value, minor);
