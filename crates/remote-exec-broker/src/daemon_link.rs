@@ -1946,21 +1946,39 @@ pub(crate) mod health_tests {
     use crate::daemon_client::DaemonLinkSlot;
     use crate::target::CachedTargetHealthStatus;
     use futures_util::task::AtomicWaker;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU8;
 
     #[derive(Default)]
     pub(crate) struct PauseGate {
-        paused: AtomicBool,
+        mode: AtomicU8,
         wake: AtomicWaker,
+        pong_held: tokio::sync::Notify,
     }
     impl PauseGate {
         pub(crate) fn set(&self, paused: bool) {
-            self.paused.store(paused, Ordering::Release);
+            self.mode.store(u8::from(paused), Ordering::Release);
             self.wake.wake();
+        }
+        pub(crate) fn hold_pongs(&self) {
+            self.mode.store(2, Ordering::Release);
+        }
+        pub(crate) async fn wait_for_held_pong(&self) {
+            self.pong_held.notified().await;
         }
         fn blocked(&self, cx: &TaskContext<'_>) -> bool {
             self.wake.register(cx.waker());
-            self.paused.load(Ordering::Acquire)
+            self.mode.load(Ordering::Acquire) == 1
+        }
+        fn hold_pong(&self, bytes: &[u8]) -> bool {
+            // The test peer writes native yamux headers separately from their
+            // bodies. Hold a Ping ACK before any bytes leave the peer: observing
+            // this write proves the request reached the peer, with no Pong yet.
+            if self.mode.load(Ordering::Acquire) == 2 && bytes.starts_with(&[0, 2, 0, 2]) {
+                self.pong_held.notify_one();
+                true
+            } else {
+                false
+            }
         }
     }
     struct PausableIo {
@@ -1985,7 +2003,7 @@ pub(crate) mod health_tests {
             cx: &mut TaskContext<'_>,
             bytes: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            if self.gate.blocked(cx) {
+            if self.gate.blocked(cx) || self.gate.hold_pong(bytes) {
                 return Poll::Pending;
             }
             Pin::new(&mut self.io).poll_write(cx, bytes)

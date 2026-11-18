@@ -490,22 +490,25 @@ mod tests {
             })
             .await;
 
-        let join_handle = tokio::spawn({
-            let tasks = tasks.clone();
-            async move { tasks.join_all().await }
-        });
-        tokio::task::yield_now().await;
+        let joining = tasks.join_all();
+        tokio::pin!(joining);
+        std::future::poll_fn(|cx| {
+            // Enter the actual join wait while the parent is still held. A
+            // yield after spawning does not prove this precondition occurred.
+            assert!(joining.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
 
-        tokio::time::timeout(Duration::from_millis(200), async {
+        tokio::time::timeout(Duration::from_secs(3), async {
             tasks.spawn("child", async move { Ok(()) }).await;
         })
         .await
         .expect("join_all should not hold the task set mutex while awaiting joins");
 
         allow_parent_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), join_handle)
+        tokio::time::timeout(Duration::from_secs(3), joining)
             .await
-            .expect("join_all should finish after tracked tasks complete")
-            .unwrap();
+            .expect("join_all should finish after tracked tasks complete");
     }
 }

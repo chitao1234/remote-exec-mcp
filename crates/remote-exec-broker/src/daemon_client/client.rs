@@ -498,7 +498,10 @@ mod tests {
     #[tokio::test]
     async fn rotation_does_not_wait_for_a_pending_ping_timeout() {
         let (link, _handle, _inbound, gate) = crate::daemon_link::health_tests::peer_link().await;
-        gate.set(true);
+        // Complete a probe first so the initial RTT exchange cannot satisfy the
+        // held-Pong barrier for the supervisor's subsequent explicit probe.
+        link.ping().await.unwrap();
+        gate.hold_pongs();
         let slot = DaemonLinkSlot::default();
         slot.install(link.clone());
         let owned_slot = slot.clone();
@@ -516,9 +519,12 @@ mod tests {
             )
             .await;
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(3), gate.wait_for_held_pong())
+            .await
+            .expect("the peer must receive a probe while its reply is held");
+        assert!(!task.is_finished());
         link.request_rotation();
-        tokio::time::timeout(Duration::from_millis(200), task)
+        tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .expect("rotation must be observed while a probe is pending")
             .unwrap();

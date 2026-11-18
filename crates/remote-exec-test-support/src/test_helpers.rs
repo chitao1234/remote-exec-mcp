@@ -47,6 +47,7 @@ pub enum ReadinessWaitOutcome {
 }
 
 #[allow(dead_code)]
+/// Poll within a total budget of `attempts * interval`, including probe time.
 pub async fn poll_until_ready<Probe, ProbeFuture, Finished>(
     attempts: usize,
     interval: Duration,
@@ -58,19 +59,86 @@ where
     ProbeFuture: Future<Output = bool>,
     Finished: Fn() -> bool,
 {
-    for _ in 0..attempts {
-        if probe().await {
-            return ReadinessWaitOutcome::Ready;
+    let budget = interval.saturating_mul(u32::try_from(attempts).unwrap_or(u32::MAX));
+    let deadline = tokio::time::Instant::now() + budget;
+    let polling = async {
+        for _ in 0..attempts {
+            if probe().await {
+                return ReadinessWaitOutcome::Ready;
+            }
+            if finished() {
+                return ReadinessWaitOutcome::Finished;
+            }
+            tokio::time::sleep(interval).await;
         }
-        if finished() {
-            return ReadinessWaitOutcome::Finished;
-        }
-        tokio::time::sleep(interval).await;
+        ReadinessWaitOutcome::TimedOut
+    };
+
+    match tokio::time::timeout_at(deadline, polling).await {
+        Ok(ReadinessWaitOutcome::TimedOut) | Err(_) if finished() => ReadinessWaitOutcome::Finished,
+        Ok(outcome) => outcome,
+        Err(_) => ReadinessWaitOutcome::TimedOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn readiness_deadline_cancels_a_probe_that_never_completes() {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            poll_until_ready(2, Duration::from_millis(10), std::future::pending, || false),
+        )
+        .await
+        .expect("the helper's budget must include a stalled probe");
+        assert_eq!(outcome, ReadinessWaitOutcome::TimedOut);
     }
 
-    if finished() {
-        ReadinessWaitOutcome::Finished
-    } else {
-        ReadinessWaitOutcome::TimedOut
+    #[tokio::test]
+    async fn readiness_success_precedes_finished_and_stops_polling() {
+        let probes = Cell::new(0);
+        let outcome = poll_until_ready(
+            5,
+            Duration::from_secs(1),
+            || {
+                probes.set(probes.get() + 1);
+                std::future::ready(true)
+            },
+            || true,
+        )
+        .await;
+        assert_eq!(outcome, ReadinessWaitOutcome::Ready);
+        assert_eq!(probes.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_completion_after_failed_or_timed_out_probe() {
+        assert_eq!(
+            poll_until_ready(5, Duration::from_secs(1), || async { false }, || true).await,
+            ReadinessWaitOutcome::Finished
+        );
+        let finished = Cell::new(false);
+        let outcome = poll_until_ready(
+            2,
+            Duration::from_millis(10),
+            || {
+                finished.set(true);
+                std::future::pending()
+            },
+            || finished.get(),
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), outcome)
+                .await
+                .expect("a stalled probe cannot hide a finished owner indefinitely"),
+            ReadinessWaitOutcome::Finished
+        );
+        assert_eq!(
+            poll_until_ready(0, Duration::from_secs(1), || async { true }, || true).await,
+            ReadinessWaitOutcome::Finished
+        );
     }
 }
