@@ -295,12 +295,13 @@ async fn serve_output(
             }
             event = tail.recv(), if pending.is_none() => {
                 let Some(event) = event else { break; };
-                let message = match encode_event(event, minor) {
+                let mut message = match encode_event(event, minor) {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
-                if writer.enqueue_frame(message.kind(), message.body()).is_err() { break; }
-                pending = Some(message.kind());
+                let kind = message.kind();
+                if writer.enqueue_owned_frame(kind, message.body_mut()).is_err() { break; }
+                pending = Some(kind);
             }
         }
     }
@@ -320,8 +321,8 @@ async fn reject(
 fn encode_event(
     event: SessionEvent,
     minor: u16,
-) -> Result<message_codec::EncodedMessage, CodecError> {
-    match event {
+) -> Result<message_codec::OwnedMessage, CodecError> {
+    let message = match event {
         SessionEvent::ReplayInfo(snapshot) => message_codec::encode::<msg::ReplayInfo>(
             &ReplayInfo {
                 earliest_offset: snapshot.earliest_offset,
@@ -330,10 +331,10 @@ fn encode_event(
             minor,
         ),
         SessionEvent::Output { from_offset, text } => {
-            message_codec::encode::<msg::ExecOutputChunk>(
-                &ExecOutputChunk { from_offset, text },
+            return message_codec::encode_owned::<msg::ExecOutputChunk>(
+                ExecOutputChunk { from_offset, text },
                 minor,
-            )
+            );
         }
         SessionEvent::Gap {
             from_offset,
@@ -352,5 +353,6 @@ fn encode_event(
         SessionEvent::ReadFailure(failure) => {
             message_codec::encode::<msg::ExecReadFailure>(&failure, minor)
         }
-    }
+    };
+    message.map(Into::into)
 }

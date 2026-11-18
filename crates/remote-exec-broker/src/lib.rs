@@ -7,6 +7,7 @@ mod daemon_link;
 mod exec_stream;
 mod exec_transcripts;
 mod identity;
+mod image_data;
 mod local;
 mod logging;
 mod mcp_server;

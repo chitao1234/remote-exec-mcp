@@ -5,7 +5,10 @@ use tokio::sync::{mpsc, watch};
 #[derive(Debug)]
 pub(crate) enum ExecEvent {
     Replay(ReplayInfo),
-    Output { from_offset: u64, text: String },
+    Output {
+        from_offset: u64,
+        text: bytes::Bytes,
+    },
     Gap(GapInfo),
     Terminal(SourceTerminal),
     ReadFailure(ExecReadFailure),

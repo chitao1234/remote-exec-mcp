@@ -13,7 +13,9 @@ use super::{
     Frame,
 };
 use crate::connection::Id;
+use bytes::Bytes;
 use futures::{prelude::*, ready};
+use std::collections::VecDeque;
 use std::{
     fmt, io,
     pin::Pin,
@@ -52,11 +54,11 @@ enum WriteState {
     Init,
     Header {
         header: [u8; header::HEADER_SIZE],
-        buffer: Vec<u8>,
+        buffer: VecDeque<Bytes>,
         offset: usize,
     },
     Body {
-        buffer: Vec<u8>,
+        buffer: VecDeque<Bytes>,
         offset: usize,
     },
     Poisoned,
@@ -134,31 +136,38 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
                 WriteState::Body {
                     buffer,
                     ref mut offset,
-                } => match Pin::new(&mut this.io).poll_write(cx, &buffer[*offset..]) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(n)) => {
-                        if n == 0 {
-                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                        }
-                        *offset += n;
+                } => {
+                    let Some(front) = buffer.front() else {
+                        this.write_state = WriteState::Init;
+                        continue;
+                    };
+                    match Pin::new(&mut this.io).poll_write(cx, &front[*offset..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(n)) => {
+                            if n == 0 {
+                                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                            }
+                            *offset += n;
 
-                        if *offset > buffer.len() {
-                            let err = io::Error::other(format!(
+                            if *offset > front.len() {
+                                let err = io::Error::other(format!(
                                 "Writer body returned invalid write count n={n}: {offset} > {} ",
                                 buffer.len(),
                             ));
 
-                            this.write_state = WriteState::Poisoned;
+                                this.write_state = WriteState::Poisoned;
 
-                            return Poll::Ready(Err(err));
-                        }
+                                return Poll::Ready(Err(err));
+                            }
 
-                        if *offset == buffer.len() {
-                            this.write_state = WriteState::Init;
+                            if *offset == front.len() {
+                                buffer.pop_front();
+                                *offset = 0;
+                            }
                         }
                     }
-                },
+                }
                 WriteState::Poisoned => {
                     return Poll::Ready(Err(io::Error::other(
                         "Sink is in poisoned state due to previous write error",
@@ -286,7 +295,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
                         let h = header.clone();
                         let v = std::mem::take(buffer);
                         this.read_state = ReadState::Init;
-                        return Poll::Ready(Some(Ok(Frame { header: h, body: v })));
+                        return Poll::Ready(Some(Ok(Frame {
+                            header: h,
+                            body: VecDeque::from([Bytes::from(v)]),
+                        })));
                     }
 
                     let buf = &mut buffer[*offset..body_len];

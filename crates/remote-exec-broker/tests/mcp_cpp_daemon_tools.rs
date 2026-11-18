@@ -446,8 +446,8 @@ async fn assert_view_image_smoke(fixture: &CppDaemonBrokerFixture) {
         .await
         .unwrap();
     assert_tool_ok(&result, "view_image");
-    assert_eq!(result.structured_content["target"], CPP_TARGET);
-    assert_eq!(result.structured_content["detail"], "original");
+    assert_eq!(result.structured_content, serde_json::Value::Null);
+    assert_eq!(result.raw_content.len(), 1);
     assert_eq!(result.raw_content[0]["type"], "input_image");
     assert!(
         result.raw_content[0]["image_url"]

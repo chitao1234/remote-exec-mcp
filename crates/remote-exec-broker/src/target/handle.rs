@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use remote_exec_proto::rpc::{
     ExecStartRequest, FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse,
-    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest,
-    PatchApplyResponse, TargetInfoResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, PatchApplyRequest, PatchApplyResponse,
+    TargetInfoResponse,
 };
 
 use crate::daemon_client::DaemonClientError;
@@ -161,15 +161,12 @@ impl<'a> VerifiedTarget<'a> {
     pub(crate) async fn image_read(
         &self,
         req: &ImageReadRequest,
-    ) -> Result<ImageReadResponse, DaemonClientError> {
+    ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         if self.handle.local_info.is_some() {
             self.handle.backend.image_read(req).await
         } else {
             self.link
-                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::ImageRead>(
-                    req,
-                    self.request_timeout(),
-                )
+                .image_read_with_timeout(req, self.request_timeout())
                 .await
         }
     }

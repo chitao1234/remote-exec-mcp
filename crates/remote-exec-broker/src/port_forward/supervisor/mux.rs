@@ -803,7 +803,10 @@ where
             }
             _ => return Poll::Ready(Err(anyhow::anyhow!("unexpected UDP lane frame"))),
         };
-        writer.enqueue_frame(kind, &body)?;
+        writer.enqueue_owned_frame(
+            kind,
+            &mut remote_exec_proto::message_codec::MessageBody::new(body),
+        )?;
     }
     cx.waker().wake_by_ref();
     Poll::Pending

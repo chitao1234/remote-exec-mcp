@@ -4,7 +4,7 @@ use std::time::Duration;
 use remote_exec_proto::generated::messages::rpc;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
-    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
+    FileWriteResponse, ImageReadRequest, PatchApplyRequest, PatchApplyResponse,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -217,9 +217,9 @@ impl DaemonClient {
     pub async fn image_read(
         &self,
         req: &ImageReadRequest,
-    ) -> Result<ImageReadResponse, DaemonClientError> {
+    ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout::<rpc::ImageRead>(req, self.request_timeout)
+            .image_read_with_timeout(req, self.request_timeout)
             .await
     }
 

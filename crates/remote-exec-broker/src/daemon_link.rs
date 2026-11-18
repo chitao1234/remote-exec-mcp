@@ -12,14 +12,15 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::Context;
+use bytes::Bytes;
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, FrameError, FrameRead, FrameWrite, MuxHandle, MuxStream, RpcError,
-    read_frame, read_response_tlv, read_welcome, start_client, write_hello, write_message,
+    read_frame, read_response, read_welcome, start_client, write_hello, write_message,
     write_request,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, TlvMessage};
-use remote_exec_proto::id_tlv::value::Value;
+use remote_exec_proto::id_tlv::value::{CodecError, Value};
 use remote_exec_proto::message_codec;
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecProgress, ExecRelease, ExecReleased, ExecResume, ExecStop,
@@ -171,6 +172,13 @@ impl FrameWrite for TrackedMuxStream {
     }
     fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
         self.inner.enqueue_frame(kind, body)
+    }
+    fn enqueue_owned_frame(
+        &mut self,
+        kind: MessageKind,
+        body: &mut remote_exec_proto::message_codec::MessageBody,
+    ) -> Result<(), FrameError> {
+        self.inner.enqueue_owned_frame(kind, body)
     }
     fn poll_flush_frame(
         self: Pin<&mut Self>,
@@ -891,7 +899,7 @@ impl DaemonLink {
         if kind == MessageKind::Error {
             return Err(remote_wire_error(&body, minor));
         }
-        let first = decode_exec_event(kind, &body, minor).ok_or_else(|| {
+        let first = decode_exec_event(kind, body, minor).ok_or_else(|| {
             DaemonClientError::Decode(anyhow::anyhow!("unexpected exec frame {}", kind.name()))
         })?;
         let (mut reader, mut writer) = stream.into_split();
@@ -903,9 +911,9 @@ impl DaemonLink {
             loop {
                 tokio::select! {
                     permit=events.reserve(),if event.is_some()=>{let Ok(permit)=permit else{break;};let next=event.take().unwrap();let terminal=matches!(next,crate::exec_stream::ExecEvent::Terminal(_)|crate::exec_stream::ExecEvent::ReadFailure(_));permit.send(next);if terminal { let _=abort.finish_ref(&mut writer).await;break;}}
-                    frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,&body,minor)else{break;};event=Some(next);}
+                    frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,body,minor)else{break;};event=Some(next);}
                     result=remote_exec_mux::flush_frame(&mut writer),if flushing=>{if result.is_err(){break;}flushing=false;}
-                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(message)=message_codec::encode::<msg::ExecProgress>(&ExecProgress{through_offset:through},minor)else{break;};if writer.enqueue_frame(message.kind(),message.body()).is_err(){break;}flushing=true;}
+                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(message)=message_codec::encode::<msg::ExecProgress>(&ExecProgress{through_offset:through},minor)else{break;};if writer.enqueue_encoded(message).is_err(){break;}flushing=true;}
                 }
             }
         });
@@ -1012,7 +1020,32 @@ impl DaemonLink {
         request: &RpcRequest<R>,
         timeout: Duration,
     ) -> Result<RpcResponse<R>, DaemonClientError> {
-        match tokio::time::timeout(timeout, self.rpc_inner::<R>(request)).await {
+        self.rpc_decode_with_timeout::<R, _>(request, timeout, |body, minor| {
+            message_codec::decode::<R::ResponseMessage>(&body, minor)
+        })
+        .await
+    }
+
+    pub(crate) async fn image_read_with_timeout(
+        &self,
+        request: &remote_exec_proto::rpc::ImageReadRequest,
+        timeout: Duration,
+    ) -> Result<crate::image_data::ImageData, DaemonClientError> {
+        self.rpc_decode_with_timeout::<remote_exec_proto::generated::messages::rpc::ImageRead, _>(
+            request,
+            timeout,
+            crate::image_data::ImageData::decode,
+        )
+        .await
+    }
+
+    async fn rpc_decode_with_timeout<R: Rpc, T>(
+        &self,
+        request: &RpcRequest<R>,
+        timeout: Duration,
+        decode: impl FnOnce(Bytes, u16) -> Result<T, CodecError>,
+    ) -> Result<T, DaemonClientError> {
+        match tokio::time::timeout(timeout, self.rpc_inner::<R, T>(request, decode)).await {
             Ok(result) => result,
             Err(_) => Err(DaemonClientError::RequestTimeout(anyhow::anyhow!(
                 "{:?} RPC timed out after {timeout:?}",
@@ -1021,10 +1054,11 @@ impl DaemonLink {
         }
     }
 
-    async fn rpc_inner<R: Rpc>(
+    async fn rpc_inner<R: Rpc, T>(
         &self,
         request: &RpcRequest<R>,
-    ) -> Result<RpcResponse<R>, DaemonClientError> {
+        decode: impl FnOnce(Bytes, u16) -> Result<T, CodecError>,
+    ) -> Result<T, DaemonClientError> {
         let _in_flight = RpcInFlight::new(&self.in_flight);
         let mut stream = self
             .handle
@@ -1036,7 +1070,11 @@ impl DaemonLink {
         write_request::<R>(&mut stream, request)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        let result = read_response_tlv::<R>(&mut stream).await;
+        let result = match read_response::<R>(&mut stream).await {
+            Ok(body) => decode(body.into(), stream.protocol_minor())
+                .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
+            Err(error) => Err(error),
+        };
         if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
             abort
                 .finish(&mut stream)
@@ -1099,27 +1137,31 @@ async fn read_exec_opened(
 }
 fn decode_exec_event(
     kind: MessageKind,
-    body: &[u8],
+    body: Vec<u8>,
     minor: u16,
 ) -> Option<crate::exec_stream::ExecEvent> {
     use crate::exec_stream::ExecEvent;
+    let body = bytes::Bytes::from(body);
     match kind {
-        MessageKind::ReplayInfo => message_codec::decode::<msg::ReplayInfo>(body, minor)
+        MessageKind::ReplayInfo => message_codec::decode::<msg::ReplayInfo>(&body, minor)
             .ok()
             .map(ExecEvent::Replay),
-        MessageKind::ExecOutputChunk => message_codec::decode::<msg::ExecOutputChunk>(body, minor)
-            .ok()
-            .map(|chunk| ExecEvent::Output {
+        MessageKind::ExecOutputChunk => {
+            let chunk =
+                remote_exec_proto::generated::wire_tlv::ExecOutputChunkView::decode(&body, minor)
+                    .ok()?;
+            Some(ExecEvent::Output {
                 from_offset: chunk.from_offset,
-                text: chunk.text,
-            }),
-        MessageKind::ExecGap => message_codec::decode::<msg::ExecGap>(body, minor)
+                text: body.slice_ref(chunk.text.as_bytes()),
+            })
+        }
+        MessageKind::ExecGap => message_codec::decode::<msg::ExecGap>(&body, minor)
             .ok()
             .map(ExecEvent::Gap),
-        MessageKind::ExecTerminal => message_codec::decode::<msg::ExecTerminal>(body, minor)
+        MessageKind::ExecTerminal => message_codec::decode::<msg::ExecTerminal>(&body, minor)
             .ok()
             .map(ExecEvent::Terminal),
-        MessageKind::ExecReadFailure => message_codec::decode::<msg::ExecReadFailure>(body, minor)
+        MessageKind::ExecReadFailure => message_codec::decode::<msg::ExecReadFailure>(&body, minor)
             .ok()
             .map(ExecEvent::ReadFailure),
         _ => None,
@@ -1905,7 +1947,9 @@ mod tests {
         let mut text = String::new();
         while let Some(event) = output.recv().await {
             match event {
-                crate::exec_stream::ExecEvent::Output { text: chunk, .. } => text.push_str(&chunk),
+                crate::exec_stream::ExecEvent::Output { text: chunk, .. } => {
+                    text.push_str(std::str::from_utf8(&chunk).unwrap())
+                }
                 crate::exec_stream::ExecEvent::Terminal(_) => break,
                 _ => {}
             }

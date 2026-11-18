@@ -8,6 +8,7 @@
 // at https://www.apache.org/licenses/LICENSE-2.0 and a copy of the MIT license
 // at https://opensource.org/licenses/MIT.
 
+use bytes::Bytes;
 use std::{collections::VecDeque, io};
 
 /// A sequence of [`Chunk`] values.
@@ -36,7 +37,7 @@ impl Chunks {
     }
 
     /// Add another chunk of bytes to the end.
-    pub(crate) fn push(&mut self, x: Vec<u8>) {
+    pub(crate) fn push(&mut self, x: Bytes) {
         self.len += x.len();
         if !x.is_empty() {
             self.seq.push_back(Chunk {
@@ -58,13 +59,13 @@ impl Chunks {
     }
 }
 
-/// A `Chunk` wraps a `std::io::Cursor<Vec<u8>>`.
+/// A `Chunk` wraps a `std::io::Cursor<Bytes>`.
 ///
 /// It provides a byte-slice view and a way to advance the cursor so the
 /// vector can be consumed in steps.
 #[derive(Debug)]
 pub(crate) struct Chunk {
-    cursor: io::Cursor<Vec<u8>>,
+    cursor: io::Cursor<Bytes>,
 }
 
 impl Chunk {
@@ -100,7 +101,7 @@ impl Chunk {
     }
 
     /// Consume `self` and return the inner vector.
-    pub(crate) fn into_vec(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Bytes {
         self.cursor.into_inner()
     }
 }

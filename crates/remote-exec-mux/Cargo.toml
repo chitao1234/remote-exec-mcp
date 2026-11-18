@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+bytes = { workspace = true }
 futures-util = { workspace = true }
 remote-exec-proto = { path = "../remote-exec-proto" }
 serde = { workspace = true }

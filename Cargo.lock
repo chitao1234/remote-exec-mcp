@@ -1773,6 +1773,7 @@ dependencies = [
 name = "remote-exec-mux"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "remote-exec-proto",
  "remote-exec-test-support",
@@ -3445,6 +3446,7 @@ dependencies = [
 name = "yamux"
 version = "0.14.1"
 dependencies = [
+ "bytes",
  "futures",
  "log",
  "nohash-hasher",

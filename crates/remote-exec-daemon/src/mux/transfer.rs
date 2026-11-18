@@ -244,7 +244,13 @@ pub(crate) async fn serve_export(
             .await;
             return;
         };
-        if stream.enqueue_frame(kind, &body).is_err() {
+        if stream
+            .enqueue_owned_frame(
+                kind,
+                &mut remote_exec_proto::message_codec::MessageBody::new(body),
+            )
+            .is_err()
+        {
             break;
         }
         if !matches!(sending, Sending::Complete) {

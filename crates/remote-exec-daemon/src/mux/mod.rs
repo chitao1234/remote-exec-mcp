@@ -423,7 +423,7 @@ async fn serve_forward(
     match result {
         Ok(Ok(message)) => {
             let _ = tokio::time::timeout_at(deadline, async {
-                remote_exec_mux::write_encoded(stream, &message).await?;
+                remote_exec_mux::write_encoded(stream, message).await?;
                 guard.finish_ref(stream).await?;
                 Ok::<_, remote_exec_mux::MuxError>(())
             })

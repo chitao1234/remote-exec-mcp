@@ -21,6 +21,12 @@ const BYTES_PER_TOKEN: u64 = 4;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
 const RELAY_MIN_BACKOFF: Duration = Duration::from_millis(100);
 const RELAY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+async fn wait_cleanup_retry(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(RELAY_MAX_BACKOFF);
+}
+
 #[derive(Clone)]
 pub(crate) enum ViewTranscript {
     Local(Arc<TranscriptStore>),
@@ -195,7 +201,11 @@ impl ExecView {
         cache.earliest = cache.earliest.max(replay.earliest_offset);
         cache.total = cache.total.max(replay.total_bytes);
     }
+    #[cfg(test)]
     async fn append(&self, from: u64, text: &str) -> anyhow::Result<()> {
+        self.append_bytes(from, text.as_bytes()).await
+    }
+    async fn append_bytes(&self, from: u64, text: &[u8]) -> anyhow::Result<()> {
         let _capture = self.capture_lock.lock().await;
         let through = self.received();
         anyhow::ensure!(from <= through, "exec output is missing an explicit gap");
@@ -206,11 +216,11 @@ impl ExecView {
         let text = &text[skip..];
         let saved = match &self.transcript {
             ViewTranscript::Local(store) => store
-                .append(&self.public_session_id, through, text.as_bytes())
+                .append(&self.public_session_id, through, text)
                 .await
                 .map(|_| ())
                 .map_err(anyhow::Error::from),
-            ViewTranscript::Remote(sink) => sink.append(through, text.as_bytes()).await.map(|_| ()),
+            ViewTranscript::Remote(sink) => sink.append(through, text).await.map(|_| ()),
         };
         saved.map_err(|error| {
             archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
@@ -219,11 +229,11 @@ impl ExecView {
         Ok(())
     }
 
-    fn publish_append(&self, through: u64, text: &str) {
+    fn publish_append(&self, through: u64, text: &[u8]) {
         let end = through + text.len() as u64;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.delta.push(text.as_bytes());
+            cache.delta.push(text);
             cache.total = cache.total.max(end);
         }
         self.sessions.capture(&self.public_session_id, end);
@@ -1003,6 +1013,7 @@ impl ExecTranscripts {
                         .await;
                     }
                     publish.send_replace(Some(Ok(runtime.view.clone())));
+                    let mut cleanup_delay = RELAY_MIN_BACKOFF;
                     loop {
                         let recovery = ExecRuntimeStart {
                             view: runtime.view.clone(),
@@ -1024,7 +1035,7 @@ impl ExecTranscripts {
                             session_id,
                             "exec runtime panicked; restoring its owned session"
                         );
-                        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                        wait_cleanup_retry(&mut cleanup_delay).await;
                         runtime = recovery;
                     }
                 } else if let Ok(Err(failed)) = initialized {
@@ -1078,6 +1089,7 @@ async fn wait_for_runtime(
 }
 
 async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &ArchiveFailure) {
+    let mut cleanup_delay = RELAY_MIN_BACKOFF;
     tracing::error!(session_id=id,error=%failure.error,"exec archive failed; retaining captured prefix and abandoning source capture");
     loop {
         let Some(record) = sessions.snapshot(id) else {
@@ -1100,7 +1112,7 @@ async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &A
             Ok(()) => return,
             Err(error) => {
                 tracing::warn!(%error,"preserving unavailable exec archive result");
-                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                wait_cleanup_retry(&mut cleanup_delay).await;
             }
         }
     }
@@ -1167,9 +1179,10 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
         .snapshot(&record.session_id)
         .is_some_and(|current| current.intent.is_some() || current.delivery.terminal_delivered())
     {
+        let mut cleanup_delay = RELAY_MIN_BACKOFF;
         while let Err(error) = sessions.remove(&record.session_id).await {
             tracing::warn!(%error,"removing abandoned unavailable exec archive mapping");
-            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+            wait_cleanup_retry(&mut cleanup_delay).await;
         }
     }
 }
@@ -1192,9 +1205,10 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
             ))),
             known_terminal: None,
         });
+        let mut cleanup_delay = RELAY_MIN_BACKOFF;
         while let Err(error) = commit_owned_completion(view, completion.clone()).await {
             tracing::warn!(%error,"preserving abandoned endpoint result");
-            tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+            wait_cleanup_retry(&mut cleanup_delay).await;
         }
     }
 }
@@ -1240,6 +1254,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                 abandon_capture.cancel();
                 return;
             }
+            let mut cleanup_delay = RELAY_MIN_BACKOFF;
             loop {
                 let result = bound_exec_link(backend, &daemon_identity);
                 if let Ok(link) = result {
@@ -1257,18 +1272,19 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                         return;
                     }
                 }
-                tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                wait_cleanup_retry(&mut cleanup_delay).await;
             }
         };
         let abandoned = async {
             if let Some(cancel) = startup_cancel {
                 cancel.cancelled().await;
+                let mut cleanup_delay = RELAY_MIN_BACKOFF;
                 while let Err(error) = sessions
                     .set_intent(&view.public_session_id, ExecCloseCause::Abandoned)
                     .await
                 {
                     tracing::warn!(%error, "preserving abandoned exec intent");
-                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                    wait_cleanup_retry(&mut cleanup_delay).await;
                 }
                 abandon_capture.cancel();
             } else {
@@ -1314,6 +1330,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
     // broker recovery instead; it does not prove that daemon resources are gone.
     // In either case, preserve the archived result until caller delivery.
     let mut changes = sessions.subscribe();
+    let mut cleanup_delay = RELAY_MIN_BACKOFF;
     loop {
         let Some(record) = sessions.snapshot(&view.public_session_id) else {
             return;
@@ -1323,7 +1340,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::warn!(%error,"removing delivered exec mapping");
-                    tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+                    wait_cleanup_retry(&mut cleanup_delay).await;
                     continue;
                 }
             }
@@ -1557,9 +1574,10 @@ async fn finish_abandoned_capture(view: &ExecView) {
         ))),
         known_terminal: None,
     });
+    let mut cleanup_delay = RELAY_MIN_BACKOFF;
     while let Err(error) = commit_owned_completion(view, completion.clone()).await {
         tracing::warn!(%error, "preserving abandoned exec result");
-        tokio::time::sleep(RELAY_MIN_BACKOFF).await;
+        wait_cleanup_retry(&mut cleanup_delay).await;
     }
 }
 
@@ -1570,7 +1588,7 @@ async fn relay_stream(
 ) -> anyhow::Result<bool> {
     struct PendingSave {
         from: u64,
-        text: String,
+        text: bytes::Bytes,
         receipt: crate::transcript_sink::PendingTranscriptAppend,
     }
     let mut pending = std::collections::VecDeque::<PendingSave>::new();
@@ -1624,22 +1642,18 @@ async fn relay_stream(
                     if skip == text.len() {
                         continue;
                     }
-                    let text = if skip == 0 {
-                        text
-                    } else {
-                        text[skip..].to_string()
-                    };
-                    let receipt = sink
-                        .queue_append(submitted, text.as_bytes())
-                        .await
-                        .map_err(|error| {
-                            archive_operation_error(
-                                &view.transcript,
-                                error,
-                                None,
-                                RpcErrorCode::FileWriteFailed,
-                            )
-                        })?;
+                    let text = if skip == 0 { text } else { text.slice(skip..) };
+                    let receipt =
+                        sink.queue_append(submitted, text.clone())
+                            .await
+                            .map_err(|error| {
+                                archive_operation_error(
+                                    &view.transcript,
+                                    error,
+                                    None,
+                                    RpcErrorCode::FileWriteFailed,
+                                )
+                            })?;
                     let from = submitted;
                     submitted += text.len() as u64;
                     pending.push_back(PendingSave {
@@ -1648,7 +1662,7 @@ async fn relay_stream(
                         receipt,
                     });
                 } else {
-                    view.append(from_offset, &text).await?;
+                    view.append_bytes(from_offset, &text).await?;
                     submitted = view.received();
                     stream.saved(submitted);
                 }

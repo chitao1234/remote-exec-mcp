@@ -8,11 +8,19 @@ dependency of the parent workspace and is maintained separately from the Rust
 Upstream: <https://github.com/paritytech/yamux>, commit
 `cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d`, package directory `yamux/`.
 The original Apache-2.0 OR MIT licenses and copyright notices are retained.
-`Cargo.toml` and `Cargo.toml.orig` match the published crate. This is a crate
+`Cargo.toml` and `Cargo.toml.orig` add the `bytes` dependency for owned payloads. This is a crate
 source snapshot, not a checkout of the entire upstream repository and its test
 support packages.
 
 ## Local changes
+
+- **Owned payloads** (`src/frame.rs`, `src/frame/io.rs`, `src/chunks.rs`,
+  `src/connection/stream.rs`): immutable byte ranges move through stream and
+  connection queues. `poll_write_owned` and `poll_write_chunks` preserve the
+  caller's data on backpressure and share accepted ranges without payload
+  copies. A data frame can own several memory segments, so application headers
+  do not require extra tiny yamux frames. Borrowed `AsyncWrite` retains its
+  ordinary copy contract and uses the same window and admission logic.
 
 - **Native probes** (`src/connection.rs`, `src/connection/rtt.rs`): expose
   `Connection::request_ping` and `Connection::take_ping_ack` using the existing

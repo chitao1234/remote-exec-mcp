@@ -87,6 +87,11 @@ impl Drop for StreamAbortGuard {
 }
 
 impl MuxStream {
+    fn owned_yamux(inner: Compat<yamux::Stream>) -> Self {
+        crate::frame::Framed::new(inner).with_owned_writer(|io, cx, chunks, limit| {
+            Pin::new(io.get_mut()).poll_write_chunks(cx, chunks, limit)
+        })
+    }
     pub fn abort_handle(&self) -> StreamAbortHandle {
         StreamAbortHandle(self.get_ref().get_ref().abort_handle())
     }
@@ -400,7 +405,7 @@ async fn run_connection(
                     let reply = pending_open.take().expect("polled an open interest");
                     match result {
                         Ok(stream) => {
-                            let stream = MuxStream::new(stream.compat());
+                            let stream = MuxStream::owned_yamux(stream.compat());
                             if let Err(Ok(stream)) = reply.send(Ok(stream)) { stream.abort_handle().abort(); }
                         }
                         Err(error @ yamux::ConnectionError::TooManyStreams) => { let _ = reply.send(Err(error.into())); }
@@ -427,7 +432,7 @@ async fn run_connection(
                         // The socket driver must keep polling every stream and
                         // local shutdown even when an application stops accepting.
                         // Dropping only this stream makes yamux reset it.
-                        match inbound_tx.try_send(MuxStream::new(stream.compat())) {
+                        match inbound_tx.try_send(MuxStream::owned_yamux(stream.compat())) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(stream)) => {
                                 drop(stream);

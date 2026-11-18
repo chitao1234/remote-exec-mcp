@@ -33,14 +33,13 @@ pub async fn view_image(
             },
         )
         .await?;
-    let base64 = base64::engine::general_purpose::STANDARD.encode(&response.bytes.0);
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&response.bytes);
     let image_content = ContentBlock::image(base64, response.mime_type);
 
     tracing::info!(
         tool = "view_image",
         target = %input.target,
         path = %path,
-        detail = response.detail.as_deref().unwrap_or("default"),
         "image read completed"
     );
 

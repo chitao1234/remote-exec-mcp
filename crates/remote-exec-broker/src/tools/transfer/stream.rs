@@ -337,7 +337,10 @@ async fn relay<
                         cleanup_deadline = Some(Instant::now() + cleanup_timeout);
                     }
                     Ok((kind, body)) => {
-                        if let Err(error) = destination.enqueue_frame(kind, &body) {
+                        if let Err(error) = destination.enqueue_owned_frame(
+                            kind,
+                            &mut remote_exec_proto::message_codec::MessageBody::new(body),
+                        ) {
                             return Err(unconfirmed(frame_error("destination", error), None));
                         }
                     }
@@ -369,7 +372,7 @@ fn queue_tlv<M: TlvMessage, W: FrameWrite>(
     let message = message_codec::encode::<M>(value, minor)
         .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))?;
     writer
-        .enqueue_frame(message.kind(), message.body())
+        .enqueue_encoded(message)
         .map_err(|error| frame_error("outbound", error))
 }
 

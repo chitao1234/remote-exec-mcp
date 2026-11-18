@@ -34,6 +34,9 @@ repository = "https://github.com/paritytech/yamux"
 name = "yamux"
 path = "src/lib.rs"
 
+[dependencies.bytes]
+version = "1"
+
 [dependencies.futures]
 version = "0.3"
 features = [

@@ -3,8 +3,7 @@ use std::sync::Arc;
 use remote_exec_mux::BoxedIo;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
-    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
-    TargetInfoResponse,
+    FileWriteResponse, ImageReadRequest, PatchApplyRequest, PatchApplyResponse, TargetInfoResponse,
 };
 
 use crate::daemon_client::DaemonClientError;
@@ -182,9 +181,10 @@ impl LocalDaemonClient {
     pub async fn image_read(
         &self,
         req: &ImageReadRequest,
-    ) -> Result<ImageReadResponse, DaemonClientError> {
+    ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         remote_exec_host::image::read_image_local(self.state.clone(), req.clone())
             .await
+            .map(crate::image_data::ImageData::from)
             .map_err(map_local_image_error)
     }
 
@@ -281,7 +281,7 @@ mod tests {
                     .await
                     .expect("local source should stay attached until readiness")
                 {
-                    if text.contains("ready") {
+                    if text.windows(5).any(|part| part == b"ready") {
                         break;
                     }
                 }

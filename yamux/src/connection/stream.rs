@@ -20,6 +20,7 @@ use crate::{
     },
     Config, DEFAULT_CREDIT,
 };
+use bytes::Bytes;
 use flow_control::FlowController;
 use futures::{
     channel::mpsc,
@@ -28,6 +29,7 @@ use futures::{
     ready, SinkExt,
 };
 use parking_lot::{Mutex, MutexGuard};
+use std::collections::VecDeque;
 use std::{
     fmt, io,
     pin::Pin,
@@ -313,7 +315,7 @@ impl Stream {
 
 /// Byte data produced by the [`futures::stream::Stream`] impl of [`Stream`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Packet(Vec<u8>);
+pub struct Packet(Bytes);
 
 impl AsRef<[u8]> for Packet {
     fn as_ref(&self) -> &[u8] {
@@ -340,7 +342,7 @@ impl futures::stream::Stream for Stream {
 
         if let Some(bytes) = shared.buffer.pop() {
             let off = bytes.offset();
-            let mut vec = bytes.into_vec();
+            let mut vec = bytes.into_bytes();
             if off != 0 {
                 // This should generally not happen when the stream is used only as
                 // a `futures::stream::Stream` since the whole point of this impl is
@@ -351,7 +353,7 @@ impl futures::stream::Stream for Stream {
                     self.conn,
                     self.id
                 );
-                vec = vec.split_off(off)
+                vec = vec.slice(off..)
             }
             return Poll::Ready(Some(Ok(Packet(vec))));
         }
@@ -425,53 +427,113 @@ impl AsyncRead for Stream {
     }
 }
 
+impl Stream {
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        requested: usize,
+        body: impl FnOnce(usize) -> VecDeque<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        ready!(self
+            .sender
+            .poll_ready(cx)
+            .map_err(|_| self.write_zero_err())?);
+        let length = {
+            let mut shared = self.shared();
+            if !shared.state().can_write() {
+                return Poll::Ready(Err(self.write_zero_err()));
+            }
+            if requested == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            if shared.send_window() == 0 {
+                shared.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let length = (shared.send_window() as usize)
+                .min(requested)
+                .min(self.config.split_send_size);
+            shared
+                .consume_send_window(length as u32)
+                .expect("not exceed send window");
+            length
+        };
+        let mut frame = Frame::data_chunks(self.id, body(length))
+            .expect("body <= u32::MAX")
+            .left();
+        self.add_flag(frame.header_mut());
+        if frame.header().flags().contains(ACK) {
+            self.shared()
+                .update_state(self.conn, self.id, State::Open { acknowledged: true });
+        }
+        self.sender
+            .start_send(StreamCommand::SendFrame(frame))
+            .map_err(|_| self.write_zero_err())?;
+        Poll::Ready(Ok(length))
+    }
+
+    /// Queue a range without copying its payload. Pending/error leaves `bytes`
+    /// untouched; success transfers exactly the returned prefix to the connection.
+    pub fn poll_write_owned(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        let result = self.poll_send(cx, bytes.len(), |length| {
+            VecDeque::from([bytes.slice(..length)])
+        });
+        if let Poll::Ready(Ok(length)) = result {
+            let _ = bytes.split_to(length);
+        }
+        result
+    }
+    /// Transfer ready ranges into one Yamux frame, including small protocol
+    /// headers, without adding a tiny transport frame for each memory segment.
+    pub fn poll_write_chunks(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        chunks: &mut VecDeque<Bytes>,
+        max_bytes: usize,
+    ) -> Poll<io::Result<usize>> {
+        let requested = chunks.iter().map(Bytes::len).sum::<usize>().min(max_bytes);
+        let result = self.poll_send(cx, requested, |mut length| {
+            let mut output = VecDeque::new();
+            for chunk in chunks.iter() {
+                let take = chunk.len().min(length);
+                if take != 0 {
+                    output.push_back(chunk.slice(..take));
+                }
+                length -= take;
+                if length == 0 {
+                    break;
+                }
+            }
+            output
+        });
+        if let Poll::Ready(Ok(mut length)) = result {
+            while length != 0 {
+                let front = chunks.front_mut().expect("accepted input range");
+                let take = front.len().min(length);
+                let _ = front.split_to(take);
+                length -= take;
+                if front.is_empty() {
+                    chunks.pop_front();
+                }
+            }
+        }
+        result
+    }
+}
+
 impl AsyncWrite for Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self
-            .sender
-            .poll_ready(cx)
-            .map_err(|_| self.write_zero_err())?);
-        let body = {
-            let mut shared = self.shared();
-            if !shared.state().can_write() {
-                log::debug!("{}/{}: can no longer write", self.conn, self.id);
-                return Poll::Ready(Err(self.write_zero_err()));
-            }
-            if shared.send_window() == 0 {
-                log::trace!("{}/{}: no more credit left", self.conn, self.id);
-                shared.writer = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            let k = std::cmp::min(shared.send_window() as usize, buf.len());
-            let k = std::cmp::min(k, self.config.split_send_size);
-            shared
-                .consume_send_window(k as u32)
-                .expect("not exceed receive window");
-            Vec::from(&buf[..k])
-        };
-        let n = body.len();
-        let mut frame = Frame::data(self.id, body).expect("body <= u32::MAX").left();
-        self.add_flag(frame.header_mut());
-        log::trace!("{}/{}: write {} bytes", self.conn, self.id, n);
-
-        // technically, the frame hasn't been sent yet on the wire but from the perspective of this data structure, we've queued the frame for sending
-        // We are tracking this information:
-        // a) to be consistent with outbound streams
-        // b) to correctly test our behaviour around timing of when ACKs are sent. See `ack_timing.rs` test.
-        if frame.header().flags().contains(ACK) {
-            self.shared()
-                .update_state(self.conn, self.id, State::Open { acknowledged: true });
-        }
-
-        let cmd = StreamCommand::SendFrame(frame);
-        self.sender
-            .start_send(cmd)
-            .map_err(|_| self.write_zero_err())?;
-        Poll::Ready(Ok(n))
+        self.poll_send(cx, buf.len(), |length| {
+            VecDeque::from([Bytes::copy_from_slice(&buf[..length])])
+        })
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {

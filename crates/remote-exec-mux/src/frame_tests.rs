@@ -24,6 +24,48 @@ struct TransportState {
     write_error: Option<io::ErrorKind>,
     write_zero: bool,
     shutdown: bool,
+    owned_pointers: Vec<usize>,
+}
+
+#[test]
+fn owned_admission_preserves_rejected_data_and_split_keeps_the_payload_allocation() {
+    use bytes::Bytes;
+    use remote_exec_proto::message_codec::MessageBody;
+
+    let io = ControlledIo::default();
+    let mut stream = Framed::new(io.clone()).with_owned_writer(|io, cx, chunks, limit| {
+        io.0.lock()
+            .unwrap()
+            .owned_pointers
+            .push(chunks.front().unwrap().as_ptr() as usize);
+        super::write_borrowed(io, cx, chunks, limit)
+    });
+    let data = vec![b'x'; 127];
+    let original = data.as_ptr() as usize;
+    let expected = encode_frame(MessageKind::RawData, &data).unwrap();
+    let mut body = MessageBody::new(data);
+    stream
+        .enqueue_owned_frame(MessageKind::RawData, &mut body)
+        .unwrap();
+    assert!(body.is_empty());
+    let rejected = Bytes::from_static(b"next frame");
+    let mut next = MessageBody::new(rejected.clone());
+    assert!(matches!(
+        stream.enqueue_owned_frame(MessageKind::RawData, &mut next),
+        Err(FrameError::WritePending)
+    ));
+    assert_eq!(
+        next.into_chunks().pop_front().unwrap().as_ptr(),
+        rejected.as_ptr()
+    );
+
+    io.permit_write(1, false);
+    cancel_pending(flush_frame(&mut stream));
+    let (_, mut writer) = stream.into_split();
+    io.permit_write(usize::MAX, true);
+    ready(flush_frame(&mut writer)).unwrap();
+    assert_eq!(io.output(), expected);
+    assert!(io.0.lock().unwrap().owned_pointers.contains(&original));
 }
 
 #[derive(Clone, Default)]

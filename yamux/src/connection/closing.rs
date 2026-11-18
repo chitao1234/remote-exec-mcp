@@ -150,7 +150,9 @@ mod tests {
         fn encode(buf: &mut Vec<u8>, frame: &Frame<()>) {
             buf.extend_from_slice(&frame::header::encode(frame.header()));
             if frame.header().tag() == frame::header::Tag::Data {
-                buf.extend_from_slice(frame.clone().into_data().body());
+                for chunk in frame.clone().into_data().body_chunks() {
+                    buf.extend_from_slice(chunk);
+                }
             }
         }
         let mut expected_written = vec![];

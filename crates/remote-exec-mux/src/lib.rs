@@ -10,7 +10,7 @@ pub mod rpc;
 pub use error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
 pub use frame::{
     FrameError, FrameRead, FrameWrite, Framed, FramedRead, FramedWrite, flush_frame, read_frame,
-    write_encoded, write_frame, write_message,
+    write_encoded, write_frame, write_message, write_owned_frame,
 };
 pub use handshake::{activate, read_hello, read_welcome, write_hello, write_welcome};
 pub use liveness::{LivenessConfig, supervise_liveness};

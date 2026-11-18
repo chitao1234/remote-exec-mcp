@@ -110,8 +110,15 @@ async fn patch_and_image_calls_only_touch_the_selected_target() {
 
         assert!(cluster.daemon_a.workdir.join("marker.txt").exists());
         assert!(!cluster.daemon_b.workdir.join("marker.txt").exists());
-        assert_eq!(image.structured_content["target"], "builder-b");
+        assert!(image.structured_content.is_null());
+        assert_eq!(image.raw_content.len(), 1);
         assert_eq!(image.raw_content[0]["type"], "input_image");
+        let image_url = image.raw_content[0]["image_url"].as_str().unwrap();
+        assert_eq!(
+            remote_exec_broker::cli::decode_data_url(image_url).unwrap(),
+            std::fs::read(cluster.daemon_b.workdir.join("builder-b.png")).unwrap()
+        );
+        assert!(!cluster.daemon_a.workdir.join("builder-b.png").exists());
 
         let wrong_target = cluster
             .broker

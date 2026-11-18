@@ -321,9 +321,13 @@ pub(crate) async fn serve(
                 {
                     break;
                 }
-                if remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, &bytes)
-                    .await
-                    .is_err()
+                if remote_exec_mux::write_owned_frame(
+                    &mut stream,
+                    MessageKind::RawData,
+                    remote_exec_proto::message_codec::MessageBody::new(bytes),
+                )
+                .await
+                .is_err()
                 {
                     break;
                 }

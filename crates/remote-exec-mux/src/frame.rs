@@ -1,9 +1,13 @@
 //! Stream-owned envelope state. Waiting futures may be cancelled at any byte.
 
+use bytes::{Buf, Bytes};
+use remote_exec_proto::message_codec::{EncodedMessage, MessageBody};
+use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use remote_exec_proto::envelope::{EnvelopeError, decode_length, encode_frame};
+use remote_exec_proto::envelope::{EnvelopeError, decode_length, encode_header};
 use remote_exec_proto::generated::contract::MessageKind;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -49,7 +53,19 @@ pub trait FrameWrite: Unpin {
         0
     }
     /// Enqueue exactly once. A cancelled flush must be resumed with `flush_frame`.
-    fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError>;
+    fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
+        self.enqueue_owned_frame(kind, &mut MessageBody::new(Bytes::copy_from_slice(body)))
+    }
+    /// Admission errors leave the caller's payload untouched.
+    fn enqueue_owned_frame(
+        &mut self,
+        kind: MessageKind,
+        body: &mut MessageBody,
+    ) -> Result<(), FrameError>;
+    fn enqueue_encoded(&mut self, message: EncodedMessage) -> Result<(), FrameError> {
+        let (kind, body) = message.into_parts();
+        self.enqueue_owned_frame(kind, &mut MessageBody::new(body))
+    }
     fn poll_flush_frame(self: Pin<&mut Self>, cx: &mut Context<'_>)
     -> Poll<Result<(), FrameError>>;
     fn frame_pending(&self) -> bool;
@@ -78,6 +94,15 @@ pub async fn write_frame<W: FrameWrite + ?Sized>(
     flush_frame(writer).await
 }
 
+pub async fn write_owned_frame<W: FrameWrite + ?Sized>(
+    writer: &mut W,
+    kind: MessageKind,
+    mut body: MessageBody,
+) -> Result<(), FrameError> {
+    writer.enqueue_owned_frame(kind, &mut body)?;
+    flush_frame(writer).await
+}
+
 /// Write a typed message using this stream's negotiated protocol minor.
 pub async fn write_message<M: remote_exec_proto::generated::messages::TlvMessage>(
     writer: &mut (impl FrameWrite + ?Sized),
@@ -87,14 +112,16 @@ pub async fn write_message<M: remote_exec_proto::generated::messages::TlvMessage
         .map_err(|error| {
             FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         })?;
-    write_encoded(writer, &message).await
+    write_encoded(writer, message).await
 }
 
 pub async fn write_encoded(
     writer: &mut (impl FrameWrite + ?Sized),
-    message: &remote_exec_proto::message_codec::EncodedMessage,
+    message: impl Into<remote_exec_proto::message_codec::OwnedMessage>,
 ) -> Result<(), FrameError> {
-    write_frame(writer, message.kind(), message.body()).await
+    let mut message = message.into();
+    writer.enqueue_owned_frame(message.kind(), message.body_mut())?;
+    flush_frame(writer).await
 }
 
 #[derive(Default)]
@@ -103,6 +130,8 @@ struct ReceiveState {
     prefix_len: usize,
     body: Vec<u8>,
     received: usize,
+    length: Option<usize>,
+    kind: Option<MessageKind>,
     failed: bool,
 }
 
@@ -133,7 +162,7 @@ impl ReceiveState {
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
         let mut budget = 64;
         let mut bytes_budget = 256 * 1024;
-        while self.body.is_empty() {
+        while self.length.is_none() {
             if budget == 0 {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
@@ -152,7 +181,10 @@ impl ReceiveState {
             self.prefix[self.prefix_len] = byte[0];
             self.prefix_len += 1;
             match decode_length(&self.prefix[..self.prefix_len]) {
-                Ok((length, _)) => self.body.resize(length, 0),
+                Ok((length, _)) => {
+                    self.length = Some(length);
+                    self.body.resize(length - 1, 0);
+                }
                 Err(EnvelopeError::Truncated) => continue,
                 Err(error) => {
                     return Poll::Ready(Err(match error {
@@ -163,6 +195,15 @@ impl ReceiveState {
                     }));
                 }
             }
+        }
+        if self.kind.is_none() {
+            let mut kind = [0u8; 1];
+            let mut buffer = ReadBuf::new(&mut kind);
+            ready!(Pin::new(&mut *io).poll_read(cx, &mut buffer))?;
+            if buffer.filled().is_empty() {
+                return Poll::Ready(Err(FrameError::Truncated));
+            }
+            self.kind = Some(MessageKind::from_id(kind[0]).ok_or(FrameError::InvalidKind)?);
         }
         while self.received < self.body.len() {
             if budget == 0 || bytes_budget == 0 {
@@ -179,84 +220,149 @@ impl ReceiveState {
             self.received += buffer.filled().len();
             bytes_budget -= buffer.filled().len();
         }
-        let Some(kind) = MessageKind::from_id(self.body[0]) else {
-            return Poll::Ready(Err(FrameError::InvalidKind));
-        };
-        let mut body = std::mem::take(&mut self.body);
-        body.remove(0);
+        let kind = self.kind.take().expect("read message kind");
+        let body = std::mem::take(&mut self.body);
         self.prefix_len = 0;
         self.received = 0;
+        self.length = None;
         Poll::Ready(Ok((kind, body)))
     }
 }
 
+type OwnedWriter<W> =
+    fn(&mut W, &mut Context<'_>, &mut VecDeque<Bytes>, usize) -> Poll<std::io::Result<usize>>;
+
+fn write_borrowed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cx: &mut Context<'_>,
+    chunks: &mut VecDeque<Bytes>,
+    limit: usize,
+) -> Poll<std::io::Result<usize>> {
+    let chunk = chunks.front_mut().expect("nonempty frame");
+    let count = ready!(Pin::new(writer).poll_write(cx, &chunk[..chunk.len().min(limit)]))?;
+    chunk.advance(count);
+    if chunk.is_empty() {
+        chunks.pop_front();
+    }
+    Poll::Ready(Ok(count))
+}
+
 #[derive(Default)]
-struct SendState {
-    frame: Option<Vec<u8>>,
-    sent: usize,
-    failed: bool,
+enum SendState {
+    #[default]
+    Idle,
+    Pending(VecDeque<Bytes>),
+    Failed,
 }
 
 impl SendState {
-    fn enqueue(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
-        if self.failed {
-            return Err(FrameError::Unusable);
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+    fn enqueue(&mut self, kind: MessageKind, body: &mut MessageBody) -> Result<(), FrameError> {
+        match self {
+            Self::Failed => return Err(FrameError::Unusable),
+            Self::Pending(_) => return Err(FrameError::WritePending),
+            Self::Idle => {}
         }
-        if self.frame.is_some() {
-            return Err(FrameError::WritePending);
-        }
-        self.frame = Some(encode_frame(kind, body).map_err(FrameError::Encode)?);
+        let prefix = encode_header(kind, body.len()).map_err(FrameError::Encode)?;
+        let mut chunks = std::mem::take(body).into_chunks();
+        chunks.push_front(prefix.into());
+        *self = Self::Pending(chunks);
         Ok(())
     }
-
     fn poll<W: AsyncWrite + Unpin>(
         &mut self,
         io: &mut W,
+        write_owned: OwnedWriter<W>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), FrameError>> {
-        if self.failed {
-            return Poll::Ready(Err(FrameError::Unusable));
-        }
-        let result = self.poll_inner(io, cx);
+        let result = self.poll_inner(io, write_owned, cx);
         if matches!(result, Poll::Ready(Err(_))) {
-            self.failed = true;
+            *self = Self::Failed;
         }
         result
     }
-
     fn poll_inner<W: AsyncWrite + Unpin>(
         &mut self,
         io: &mut W,
+        write_owned: OwnedWriter<W>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), FrameError>> {
-        let Some(frame) = &self.frame else {
-            return Poll::Ready(Ok(()));
+        let chunks = match self {
+            Self::Idle => return Poll::Ready(Ok(())),
+            Self::Failed => return Poll::Ready(Err(FrameError::Unusable)),
+            Self::Pending(chunks) => chunks,
         };
         let mut budget = 64;
-        let mut bytes_budget = 256 * 1024;
-        while self.sent < frame.len() {
-            if budget == 0 || bytes_budget == 0 {
+        let mut byte_budget = 256 * 1024;
+        while !chunks.is_empty() {
+            if budget == 0 || byte_budget == 0 {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             budget -= 1;
-            let end = frame.len().min(self.sent + bytes_budget);
-            let written = ready!(Pin::new(&mut *io).poll_write(cx, &frame[self.sent..end]))?;
+            let written = ready!(write_owned(io, cx, chunks, byte_budget))?;
             if written == 0 {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "unable to send frame",
-                )
-                .into()));
+                return Poll::Ready(Err(
+                    std::io::Error::from(std::io::ErrorKind::WriteZero).into()
+                ));
             }
-            self.sent += written;
-            bytes_budget -= written;
+            byte_budget -= written;
         }
         ready!(Pin::new(io).poll_flush(cx))?;
-        self.frame = None;
-        self.sent = 0;
+        *self = Self::Idle;
         Poll::Ready(Ok(()))
     }
+}
+
+// Like Tokio's I/O split, these halves share one short synchronous I/O lock.
+// Keeping the owned-write operation with the transport avoids reverting to
+// AsyncWrite's borrowed-buffer copy after a stream is split.
+pub struct FrameReadHalf<S>(Arc<Mutex<S>>);
+pub struct FrameWriteHalf<S> {
+    inner: Arc<Mutex<S>>,
+    owned_writer: OwnedWriter<S>,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for FrameReadHalf<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner())).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for FrameWriteHalf<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.inner.lock().unwrap_or_else(|p| p.into_inner())).poll_write(cx, bytes)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner.lock().unwrap_or_else(|p| p.into_inner())).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner.lock().unwrap_or_else(|p| p.into_inner())).poll_shutdown(cx)
+    }
+}
+fn write_half_owned<S: AsyncWrite + Unpin>(
+    half: &mut FrameWriteHalf<S>,
+    cx: &mut Context<'_>,
+    chunks: &mut VecDeque<Bytes>,
+    limit: usize,
+) -> Poll<std::io::Result<usize>> {
+    (half.owned_writer)(
+        &mut *half.inner.lock().unwrap_or_else(|p| p.into_inner()),
+        cx,
+        chunks,
+        limit,
+    )
 }
 
 /// A framed stream that may switch to raw byte forwarding at frame boundaries.
@@ -265,6 +371,7 @@ pub struct Framed<S> {
     inner: S,
     receive: ReceiveState,
     send: SendState,
+    owned_writer: OwnedWriter<S>,
 }
 pub struct FramedRead<R> {
     protocol_minor: u16,
@@ -275,9 +382,10 @@ pub struct FramedWrite<W> {
     protocol_minor: u16,
     inner: W,
     send: SendState,
+    owned_writer: OwnedWriter<W>,
 }
 
-impl<S> Framed<S> {
+impl<S: AsyncWrite + Unpin> Framed<S> {
     // Before Hello/Welcome completes, only baseline bootstrap messages exist.
     pub fn new(inner: S) -> Self {
         Self {
@@ -285,9 +393,16 @@ impl<S> Framed<S> {
             inner,
             receive: ReceiveState::default(),
             send: SendState::default(),
+            owned_writer: write_borrowed,
         }
     }
 
+    pub(crate) fn with_owned_writer(mut self, writer: OwnedWriter<S>) -> Self {
+        self.owned_writer = writer;
+        self
+    }
+}
+impl<S> Framed<S> {
     /// Bind the immutable connection minor while admitting a newly created stream.
     pub fn with_protocol_minor(mut self, minor: u16) -> Self {
         self.protocol_minor = minor;
@@ -312,24 +427,25 @@ impl<R> FramedRead<R> {
         }
     }
 }
-impl<W> FramedWrite<W> {
+impl<W: AsyncWrite + Unpin> FramedWrite<W> {
     pub fn new(inner: W) -> Self {
         Self {
             protocol_minor: 0,
             inner,
             send: SendState::default(),
+            owned_writer: write_borrowed,
         }
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
-    pub fn into_split(
-        self,
-    ) -> (
-        FramedRead<tokio::io::ReadHalf<S>>,
-        FramedWrite<tokio::io::WriteHalf<S>>,
-    ) {
-        let (reader, writer) = tokio::io::split(self.inner);
+    pub fn into_split(self) -> (FramedRead<FrameReadHalf<S>>, FramedWrite<FrameWriteHalf<S>>) {
+        let inner = Arc::new(Mutex::new(self.inner));
+        let reader = FrameReadHalf(inner.clone());
+        let writer = FrameWriteHalf {
+            inner,
+            owned_writer: self.owned_writer,
+        };
         (
             FramedRead {
                 protocol_minor: self.protocol_minor,
@@ -340,6 +456,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
                 protocol_minor: self.protocol_minor,
                 inner: writer,
                 send: self.send,
+                owned_writer: write_half_owned,
             },
         )
     }
@@ -391,7 +508,11 @@ macro_rules! frame_write_impl {
             fn protocol_minor(&self) -> u16 {
                 self.protocol_minor
             }
-            fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
+            fn enqueue_owned_frame(
+                &mut self,
+                kind: MessageKind,
+                body: &mut MessageBody,
+            ) -> Result<(), FrameError> {
                 if kind.since_minor() > self.protocol_minor {
                     return Err(FrameError::UnsupportedMinor {
                         kind,
@@ -405,10 +526,10 @@ macro_rules! frame_write_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(), FrameError>> {
                 let this = self.get_mut();
-                this.send.poll(&mut this.inner, cx)
+                this.send.poll(&mut this.inner, this.owned_writer, cx)
             }
             fn frame_pending(&self) -> bool {
-                self.send.frame.is_some()
+                self.send.pending()
             }
         }
         impl<W: AsyncWrite + Unpin> AsyncWrite for $name<W> {
@@ -418,7 +539,7 @@ macro_rules! frame_write_impl {
                 buffer: &[u8],
             ) -> Poll<std::io::Result<usize>> {
                 let this = self.get_mut();
-                if this.send.failed || this.send.frame.is_some() {
+                if this.send.failed() || this.send.pending() {
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "raw write during an incomplete or failed frame",
@@ -428,7 +549,8 @@ macro_rules! frame_write_impl {
             }
             fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                 let this = self.get_mut();
-                ready!(this.send.poll(&mut this.inner, cx)).map_err(std::io::Error::other)?;
+                ready!(this.send.poll(&mut this.inner, this.owned_writer, cx))
+                    .map_err(std::io::Error::other)?;
                 Pin::new(&mut this.inner).poll_flush(cx)
             }
             fn poll_shutdown(
@@ -436,7 +558,8 @@ macro_rules! frame_write_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<std::io::Result<()>> {
                 let this = self.get_mut();
-                ready!(this.send.poll(&mut this.inner, cx)).map_err(std::io::Error::other)?;
+                ready!(this.send.poll(&mut this.inner, this.owned_writer, cx))
+                    .map_err(std::io::Error::other)?;
                 Pin::new(&mut this.inner).poll_shutdown(cx)
             }
         }

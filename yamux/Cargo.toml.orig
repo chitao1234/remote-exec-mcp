@@ -10,6 +10,7 @@ repository = "https://github.com/paritytech/yamux"
 edition = "2021"
 
 [dependencies]
+bytes = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 log = "0.4"
 nohash-hasher = "0.2"

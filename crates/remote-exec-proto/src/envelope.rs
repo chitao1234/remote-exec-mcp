@@ -17,14 +17,21 @@ pub enum EnvelopeError {
 
 /// Encode a message as `varint(kind + body len) | kind | body`.
 pub fn encode_frame(kind: MessageKind, body: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
-    let total = body.len().checked_add(1).ok_or(EnvelopeError::TooLarge)?;
+    let mut out = encode_header(kind, body.len())?;
+    out.reserve(body.len());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// The small prefix is independent of the owned message payload.
+pub fn encode_header(kind: MessageKind, body_len: usize) -> Result<Vec<u8>, EnvelopeError> {
+    let total = body_len.checked_add(1).ok_or(EnvelopeError::TooLarge)?;
     if total as u64 > limits::MAX_ENVELOPE_BYTES {
         return Err(EnvelopeError::TooLarge);
     }
-    let mut out = Vec::with_capacity(total + 10);
+    let mut out = Vec::with_capacity(11);
     write_varint(&mut out, total as u64);
     out.push(kind.id());
-    out.extend_from_slice(body);
     Ok(out)
 }
 

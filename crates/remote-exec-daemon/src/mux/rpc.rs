@@ -6,7 +6,7 @@ use std::time::Duration;
 use remote_exec_mux::{RpcOperation, write_encoded};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, rpc};
-use remote_exec_proto::message_codec::{self, EncodedMessage};
+use remote_exec_proto::message_codec::{self, OwnedMessage};
 use remote_exec_proto::rpc::{ExecStartRequest, RpcErrorCode};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -84,7 +84,7 @@ pub(crate) async fn handle_frame(
 
     match outcome {
         Ok(Some(Ok(value))) => {
-            if write_encoded(&mut stream, &value).await.is_ok() {
+            if write_encoded(&mut stream, value).await.is_ok() {
                 guard.disarm();
             }
         }
@@ -110,7 +110,7 @@ async fn dispatch(
     broker_id: &str,
     cancel: &CancellationToken,
     minor: u16,
-) -> Result<EncodedMessage, DomainError> {
+) -> Result<OwnedMessage, DomainError> {
     if cancel.is_cancelled() {
         return Err(DomainError::new(
             RpcErrorCode::DaemonUnavailable,
@@ -151,10 +151,11 @@ async fn dispatch(
         }
         RpcOperation::ImageRead => {
             let request = decode::<rpc::ImageRead>(body, minor)?;
-            encode::<rpc::ImageRead>(
+            message_codec::encode_owned::<<rpc::ImageRead as Rpc>::ResponseMessage>(
                 remote_exec_host::image::read_image_local(state.clone(), request).await?,
                 minor,
             )
+            .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::FileRead => {
             let request = decode::<rpc::FileRead>(body, minor)?;
@@ -213,13 +214,15 @@ fn decode<R: Rpc>(body: &[u8], minor: u16) -> Result<RpcRequest<R>, DomainError>
     })
 }
 
-fn encode<R: Rpc>(response: RpcResponse<R>, minor: u16) -> Result<EncodedMessage, DomainError> {
-    message_codec::encode::<R::ResponseMessage>(&response, minor).map_err(|error| {
-        DomainError::internal(
-            RpcErrorCode::Internal,
-            format!("failed to encode RPC response: {error}"),
-        )
-    })
+fn encode<R: Rpc>(response: RpcResponse<R>, minor: u16) -> Result<OwnedMessage, DomainError> {
+    message_codec::encode::<R::ResponseMessage>(&response, minor)
+        .map(Into::into)
+        .map_err(|error| {
+            DomainError::internal(
+                RpcErrorCode::Internal,
+                format!("failed to encode RPC response: {error}"),
+            )
+        })
 }
 
 #[cfg(test)]

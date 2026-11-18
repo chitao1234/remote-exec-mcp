@@ -11,8 +11,10 @@
 pub mod header;
 mod io;
 
+use bytes::Bytes;
 use futures::future::Either;
 use header::{Data, GoAway, Header, Ping, StreamId, WindowUpdate};
+use std::collections::VecDeque;
 use std::{convert::TryInto, num::TryFromIntError};
 
 pub use io::FrameDecodeError;
@@ -22,17 +24,17 @@ pub(crate) use io::Io;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame<T> {
     header: Header<T>,
-    body: Vec<u8>,
+    body: VecDeque<Bytes>,
 }
 
 impl<T> Frame<T> {
     pub(crate) fn wire_len(&self) -> usize {
-        header::HEADER_SIZE + self.body.len()
+        header::HEADER_SIZE + self.body.iter().map(Bytes::len).sum::<usize>()
     }
     pub fn new(header: Header<T>) -> Self {
         Frame {
             header,
-            body: Vec::new(),
+            body: VecDeque::new(),
         }
     }
 
@@ -94,10 +96,19 @@ impl Frame<()> {
 }
 
 impl Frame<Data> {
-    pub fn data(id: StreamId, b: Vec<u8>) -> Result<Self, TryFromIntError> {
+    #[cfg(test)]
+    pub fn data(id: StreamId, b: impl Into<Bytes>) -> Result<Self, TryFromIntError> {
+        Self::data_chunks(id, VecDeque::from([b.into()]))
+    }
+
+    pub(crate) fn data_chunks(
+        id: StreamId,
+        body: VecDeque<Bytes>,
+    ) -> Result<Self, TryFromIntError> {
+        let length: usize = body.iter().map(Bytes::len).sum();
         Ok(Frame {
-            header: Header::data(id, b.len().try_into()?),
-            body: b,
+            header: Header::data(id, length.try_into()?),
+            body,
         })
     }
 
@@ -111,17 +122,14 @@ impl Frame<Data> {
         Frame::new(header)
     }
 
-    pub fn body(&self) -> &[u8] {
-        &self.body
+    #[cfg(test)]
+    pub fn body_chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.body.iter().map(AsRef::as_ref)
     }
-
     pub fn body_len(&self) -> u32 {
-        // Safe cast since we construct `Frame::<Data>`s only with
-        // `Vec<u8>` of length [0, u32::MAX] in `Frame::data` above.
-        self.body().len() as u32
+        self.header.len().val()
     }
-
-    pub fn into_body(self) -> Vec<u8> {
+    pub fn into_body(self) -> VecDeque<Bytes> {
         self.body
     }
 }
@@ -130,7 +138,7 @@ impl Frame<WindowUpdate> {
     pub fn window_update(id: StreamId, credit: u32) -> Self {
         Frame {
             header: Header::window_update(id, credit),
-            body: Vec::new(),
+            body: VecDeque::new(),
         }
     }
 }
@@ -142,7 +150,7 @@ impl Frame<Ping> {
 
         Frame {
             header,
-            body: Vec::new(),
+            body: VecDeque::new(),
         }
     }
 
@@ -155,14 +163,14 @@ impl Frame<GoAway> {
     pub fn term() -> Self {
         Frame {
             header: Header::term(),
-            body: Vec::new(),
+            body: VecDeque::new(),
         }
     }
 
     pub fn protocol_error() -> Self {
         Frame {
             header: Header::protocol_error(),
-            body: Vec::new(),
+            body: VecDeque::new(),
         }
     }
 }

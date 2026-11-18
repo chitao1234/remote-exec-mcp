@@ -65,7 +65,7 @@ enum SinkRequest {
     },
     Append {
         from_offset: u64,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Gap {
@@ -138,13 +138,16 @@ impl RemoteTranscriptSink {
         from_offset: u64,
         bytes: &[u8],
     ) -> anyhow::Result<TranscriptLocation> {
-        self.queue_append(from_offset, bytes).await?.wait().await
+        self.queue_append(from_offset, bytes::Bytes::copy_from_slice(bytes))
+            .await?
+            .wait()
+            .await
     }
 
     pub(crate) async fn queue_append(
         &self,
         from_offset: u64,
-        bytes: &[u8],
+        bytes: bytes::Bytes,
     ) -> anyhow::Result<PendingTranscriptAppend> {
         let (reply, response) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + self.request_timeout;
@@ -152,7 +155,7 @@ impl RemoteTranscriptSink {
             deadline,
             self.requests.send(SinkRequest::Append {
                 from_offset,
-                bytes: bytes.to_vec(),
+                bytes,
                 reply,
             }),
         )
@@ -403,7 +406,7 @@ async fn append_pipeline(
     let mut replies = VecDeque::<AppendReply>::new();
     let mut next_request = Some(first);
     let mut barrier = None;
-    let mut sending: Option<(Vec<u8>, bool)> = None;
+    let mut sending: Option<(remote_exec_proto::message_codec::MessageBody, bool)> = None;
     let result: anyhow::Result<()> = async {
         let Some(SinkRequest::Append { reply, .. }) = next_request.as_mut() else {
             unreachable!()
@@ -442,7 +445,7 @@ async fn append_pipeline(
                     let bytes = if skip == 0 {
                         bytes
                     } else {
-                        bytes[skip..].to_vec()
+                        bytes.slice(skip..)
                     };
                     let header = message_codec::encode::<msg::TranscriptAppendHeader>(
                         &TranscriptAppendHeader {
@@ -456,12 +459,11 @@ async fn append_pipeline(
                         through: next,
                         reply,
                     });
-                    manager
-                        .stream
-                        .as_mut()
-                        .unwrap()
-                        .enqueue_frame(header.kind(), header.body())?;
-                    sending = Some((bytes, false));
+                    manager.stream.as_mut().unwrap().enqueue_encoded(header)?;
+                    sending = Some((
+                        remote_exec_proto::message_codec::MessageBody::new(bytes),
+                        false,
+                    ));
                 }
             }
             if sending.is_none() && replies.is_empty() {
@@ -499,13 +501,13 @@ async fn append_pipeline(
                 Event::Cancelled => anyhow::bail!("transcript append waiter was cancelled"),
                 Event::Flushed(result) => {
                     result?;
-                    let (bytes, payload) = sending.take().unwrap();
+                    let (mut bytes, payload) = sending.take().unwrap();
                     if !payload {
                         manager
                             .stream
                             .as_mut()
                             .unwrap()
-                            .enqueue_frame(MessageKind::RawData, &bytes)?;
+                            .enqueue_owned_frame(MessageKind::RawData, &mut bytes)?;
                         sending = Some((bytes, true));
                     }
                 }
@@ -611,7 +613,7 @@ mod tests {
         requests
             .send(SinkRequest::Append {
                 from_offset: 3,
-                bytes: b"def".to_vec(),
+                bytes: bytes::Bytes::from_static(b"def"),
                 reply: second_reply,
             })
             .await
@@ -619,7 +621,7 @@ mod tests {
         requests
             .send(SinkRequest::Append {
                 from_offset: 0,
-                bytes: b"abc".to_vec(),
+                bytes: bytes::Bytes::from_static(b"abc"),
                 reply: duplicate_reply,
             })
             .await
@@ -651,7 +653,7 @@ mod tests {
                 &mut receiver,
                 SinkRequest::Append {
                     from_offset: 0,
-                    bytes: b"abc".to_vec(),
+                    bytes: bytes::Bytes::from_static(b"abc"),
                     reply: first_reply,
                 },
             )
@@ -664,7 +666,7 @@ mod tests {
                     &mut receiver,
                     SinkRequest::Append {
                         from_offset: 6,
-                        bytes: b"ghi".to_vec(),
+                        bytes: bytes::Bytes::from_static(b"ghi"),
                         reply: cancel_reply,
                     }
                 )

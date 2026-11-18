@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
-    FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
+    FileWriteResponse, ImageReadRequest, PatchApplyRequest, PatchApplyResponse,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -44,7 +44,7 @@ trait TargetBackendClient: Send + Sync {
     fn image_read<'a>(
         &'a self,
         req: &'a ImageReadRequest,
-    ) -> BoxFuture<'a, Result<ImageReadResponse, DaemonClientError>>;
+    ) -> BoxFuture<'a, Result<crate::image_data::ImageData, DaemonClientError>>;
 
     fn file_read<'a>(
         &'a self,
@@ -122,7 +122,7 @@ impl TargetBackend {
     pub(crate) async fn image_read(
         &self,
         req: &ImageReadRequest,
-    ) -> Result<ImageReadResponse, DaemonClientError> {
+    ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         self.client.image_read(req).await
     }
 
@@ -191,7 +191,7 @@ impl TargetBackendClient for DaemonClient {
     fn image_read<'a>(
         &'a self,
         req: &'a ImageReadRequest,
-    ) -> BoxFuture<'a, Result<ImageReadResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<crate::image_data::ImageData, DaemonClientError>> {
         Box::pin(DaemonClient::image_read(self, req))
     }
 
@@ -244,7 +244,7 @@ impl TargetBackendClient for LocalDaemonClient {
     fn image_read<'a>(
         &'a self,
         req: &'a ImageReadRequest,
-    ) -> BoxFuture<'a, Result<ImageReadResponse, DaemonClientError>> {
+    ) -> BoxFuture<'a, Result<crate::image_data::ImageData, DaemonClientError>> {
         Box::pin(LocalDaemonClient::image_read(self, req))
     }
 

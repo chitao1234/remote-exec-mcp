@@ -8,7 +8,7 @@ use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::{
     ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileEditRequest, FileEditResponse,
     FileReadRequest, FileReadResponse, FileWriteRequest, FileWriteResponse, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorCode,
+    PatchApplyRequest, PatchApplyResponse, RpcErrorCode,
 };
 
 use crate::{
@@ -484,7 +484,7 @@ impl BrokerState {
         &self,
         name: &str,
         req: &ImageReadRequest,
-    ) -> anyhow::Result<ImageReadResponse> {
+    ) -> anyhow::Result<crate::image_data::ImageData> {
         let target = self.verified_target(name)?;
         let info = target.info();
         if !info.supports_image_read {

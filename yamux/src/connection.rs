@@ -665,7 +665,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 header.rst();
                 return Action::Reject(Frame::new(header).into());
             }
-            if frame.body().len() > DEFAULT_CREDIT as usize {
+            if frame.body_len() > DEFAULT_CREDIT {
                 log::error!(
                     "{}/{}: 1st body of stream exceeds default credit",
                     self.id,
@@ -688,7 +688,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
 
                     return Action::Terminate(Frame::protocol_error());
                 }
-                shared.buffer.push(frame.into_body());
+                for chunk in frame.into_body() {
+                    shared.buffer.push(chunk);
+                }
             }
             self.streams.insert(stream_id, stream.clone_shared());
             return Action::New(stream);
@@ -711,7 +713,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 shared.update_state(self.id, stream_id, State::RecvClosed);
             }
 
-            shared.buffer.push(frame.into_body());
+            for chunk in frame.into_body() {
+                shared.buffer.push(chunk);
+            }
             if let Some(w) = shared.reader.take() {
                 w.wake()
             }
