@@ -1,3 +1,5 @@
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 /// Yamux connection acceptance and RPC dispatch for the daemon.
 mod exec;
 mod forward;
@@ -11,10 +13,9 @@ use std::time::Duration;
 
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::wire_contract::{
-    Activate, Activated, ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister,
-    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
+    Activate, Activated, ForwardRegister, ForwardRegisterAck, ForwardRemove, ForwardRemoveAck,
+    Welcome,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
@@ -146,7 +147,7 @@ pub(crate) async fn serve_stream(
                     "candidate requires Activate before business access".into(),
                 ));
             }
-            let activate: Activate = value::decode(&body, minor)?;
+            let activate: Activate = message_codec::decode::<msg::Activate>(&body, minor)?;
             if activate.connection_id != connection_id {
                 return Err(remote_exec_mux::MuxError::Protocol(
                     "activation belongs to another candidate".into(),
@@ -196,9 +197,7 @@ pub(crate) async fn serve_stream(
         // Commit is irreversible. A missing Activated response closes this new
         // transport; it does not resurrect the already fenced incumbent.
         let acknowledge = async {
-            remote_exec_mux::write_message(
-                &mut control,
-                MessageKind::Activated,
+            remote_exec_mux::write_message::<msg::Activated>(&mut control,
                 &Activated {
                     connection_id: connection_id.clone(),
                 },
@@ -297,7 +296,7 @@ pub(crate) async fn serve_stream(
                                     }).await;
                                 }
                                 Ok((MessageKind::ForwardDial, body)) => {
-                                    match value::decode::<ForwardDial>(&body, minor) {
+                                    match message_codec::decode::<msg::ForwardDial>(&body, minor) {
                                         Ok(dial) => { guard.disarm(); forwards.handle_dial(stream, dial).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ForwardDial preface");
@@ -305,7 +304,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::TranscriptOpen, body)) => {
-                                    match value::decode::<TranscriptOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::TranscriptOpen>(&body, minor) {
                                         Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid TranscriptOpen preface");
@@ -313,7 +312,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecOpen, body)) => {
-                                    match value::decode::<ExecOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::ExecOpen>(&body, minor) {
                                         Ok(open) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-output-stream", async move {
@@ -328,7 +327,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecRelease, body)) => {
-                                    match value::decode::<ExecRelease>(&body, minor) {
+                                    match message_codec::decode::<msg::ExecRelease>(&body, minor) {
                                         Ok(release) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-release-stream", async move {
@@ -343,7 +342,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExportOpen, body)) => {
-                                    match value::decode::<ExportOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::ExportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ExportOpen preface");
@@ -351,7 +350,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ImportOpen, body)) => {
-                                    match value::decode::<ImportOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::ImportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_import(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ImportOpen preface");
@@ -422,9 +421,9 @@ async fn serve_forward(
         result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards, stream.protocol_minor())) => result,
     };
     match result {
-        Ok(Ok((kind, body))) => {
+        Ok(Ok(message)) => {
             let _ = tokio::time::timeout_at(deadline, async {
-                remote_exec_mux::write_frame(stream, kind, &body).await?;
+                remote_exec_mux::write_encoded(stream, &message).await?;
                 guard.finish_ref(stream).await?;
                 Ok::<_, remote_exec_mux::MuxError>(())
             })
@@ -442,43 +441,38 @@ async fn prepare_forward(
     body: &[u8],
     forwards: &Arc<ForwardManager>,
     minor: u16,
-) -> Result<(MessageKind, Vec<u8>), remote_exec_mux::MuxError> {
+) -> Result<message_codec::EncodedMessage, remote_exec_mux::MuxError> {
     use remote_exec_proto::generated::contract::MessageKind;
     match kind {
         MessageKind::ForwardRegister => {
             let registration: ForwardRegister =
-                value::decode(body, minor).map_err(remote_exec_mux::MuxError::Codec)?;
+                message_codec::decode::<msg::ForwardRegister>(body, minor)
+                    .map_err(remote_exec_mux::MuxError::Codec)?;
             let forward_id = registration.forward_id.clone();
             let registered = forwards.register(registration).await;
             let (listen_endpoint, error) = match registered {
                 Ok(listen_endpoint) => (listen_endpoint, None),
                 Err(error) => (None, Some(error)),
             };
-            Ok((
-                MessageKind::ForwardRegisterAck,
-                value::encode(
-                    &ForwardRegisterAck {
-                        forward_id,
-                        listen_endpoint,
-                        error: error.as_ref().map(remote_exec_mux::domain_to_wire),
-                    },
-                    minor,
-                )?,
-            ))
+            Ok(message_codec::encode::<msg::ForwardRegisterAck>(
+                &ForwardRegisterAck {
+                    forward_id,
+                    listen_endpoint,
+                    error: error.as_ref().map(remote_exec_mux::domain_to_wire),
+                },
+                minor,
+            )?)
         }
         MessageKind::ForwardRemove => {
-            let removal: ForwardRemove =
-                value::decode(body, minor).map_err(remote_exec_mux::MuxError::Codec)?;
+            let removal: ForwardRemove = message_codec::decode::<msg::ForwardRemove>(body, minor)
+                .map_err(remote_exec_mux::MuxError::Codec)?;
             forwards.remove(&removal.forward_id).await;
-            Ok((
-                MessageKind::ForwardRemoveAck,
-                value::encode(
-                    &ForwardRemoveAck {
-                        forward_id: removal.forward_id,
-                    },
-                    minor,
-                )?,
-            ))
+            Ok(message_codec::encode::<msg::ForwardRemoveAck>(
+                &ForwardRemoveAck {
+                    forward_id: removal.forward_id,
+                },
+                minor,
+            )?)
         }
         MessageKind::Error => {
             tracing::debug!("broker sent a forward-stream error");

@@ -1,5 +1,7 @@
 //! Pushed exec session output streams.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::sync::Arc;
 
 use remote_exec_host::exec::session::SessionEvent;
@@ -8,11 +10,11 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value::{self, CodecError};
+use remote_exec_proto::id_tlv::value::CodecError;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    ExecControlResponse, ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode,
-    ExecReleased, ExecResume, ExecTakeover, GapInfo, GapReason, ReplayInfo,
+    ExecControlResponse, ExecOpen, ExecOutputChunk, ExecRelease, ExecReleaseMode, ExecReleased,
+    ExecResume, ExecTakeover, GapInfo, GapReason, ReplayInfo,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -102,7 +104,7 @@ pub(crate) async fn serve_release(
             _ = receipt.wait() => {},
         }
     }
-    if write_message(&mut stream, MessageKind::ExecReleased, &ExecReleased {})
+    if write_message::<msg::ExecReleased>(&mut stream, &ExecReleased {})
         .await
         .is_err()
     {
@@ -152,14 +154,14 @@ async fn serve_start(
         return;
     };
     let handoff = async {
-        write_message(&mut stream, MessageKind::ExecOpened, &response).await?;
+        write_message::<msg::ExecOpened>(&mut stream, &response).await?;
         let (kind, body) = read_frame(&mut stream).await?;
         if kind != MessageKind::ExecTakeover {
             return Err(MuxError::Protocol(
                 "exec start requires a takeover acknowledgement".into(),
             ));
         }
-        let _: ExecTakeover = value::decode(&body, minor)?;
+        let _: ExecTakeover = message_codec::decode::<msg::ExecTakeover>(&body, minor)?;
         ownership
             .owner_token(&broker_id)
             .map_err(|error| MuxError::Protocol(error.to_string()))?;
@@ -246,7 +248,7 @@ async fn serve_resume(
         daemon_instance_id: state.daemon_instance_id().to_string(),
         warnings: Vec::new(),
     };
-    if write_message(&mut stream, MessageKind::ExecOpened, &response)
+    if write_message::<msg::ExecOpened>(&mut stream, &response)
         .await
         .is_err()
     {
@@ -276,7 +278,7 @@ async fn serve_output(
             frame = read_frame(&mut reader), if !input_closed => {
                 match frame {
                     Ok((MessageKind::ExecProgress, body)) => {
-                        let Ok(progress) = value::decode::<ExecProgress>(&body, minor) else { break; };
+                        let Ok(progress) = message_codec::decode::<msg::ExecProgress>(&body, minor) else { break; };
                         if progress.through_offset > output.state().total_bytes { break; }
                         output.acknowledge(progress.through_offset).await;
                     }
@@ -293,12 +295,12 @@ async fn serve_output(
             }
             event = tail.recv(), if pending.is_none() => {
                 let Some(event) = event else { break; };
-                let (kind, body) = match encode_event(event, minor) {
+                let message = match encode_event(event, minor) {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
-                if writer.enqueue_frame(kind, &body).is_err() { break; }
-                pending = Some(kind);
+                if writer.enqueue_frame(message.kind(), message.body()).is_err() { break; }
+                pending = Some(message.kind());
             }
         }
     }
@@ -315,42 +317,40 @@ async fn reject(
     let _ = guard.reject_ref(stream, &error).await;
 }
 
-fn encode_event(event: SessionEvent, minor: u16) -> Result<(MessageKind, Vec<u8>), CodecError> {
+fn encode_event(
+    event: SessionEvent,
+    minor: u16,
+) -> Result<message_codec::EncodedMessage, CodecError> {
     match event {
-        SessionEvent::ReplayInfo(snapshot) => Ok((
-            MessageKind::ReplayInfo,
-            value::encode(
-                &ReplayInfo {
-                    earliest_offset: snapshot.earliest_offset,
-                    total_bytes: snapshot.total_bytes,
-                },
+        SessionEvent::ReplayInfo(snapshot) => message_codec::encode::<msg::ReplayInfo>(
+            &ReplayInfo {
+                earliest_offset: snapshot.earliest_offset,
+                total_bytes: snapshot.total_bytes,
+            },
+            minor,
+        ),
+        SessionEvent::Output { from_offset, text } => {
+            message_codec::encode::<msg::ExecOutputChunk>(
+                &ExecOutputChunk { from_offset, text },
                 minor,
-            )?,
-        )),
-        SessionEvent::Output { from_offset, text } => Ok((
-            MessageKind::ExecOutputChunk,
-            value::encode(&ExecOutputChunk { from_offset, text }, minor)?,
-        )),
+            )
+        }
         SessionEvent::Gap {
             from_offset,
             to_offset,
-        } => Ok((
-            MessageKind::ExecGap,
-            value::encode(
-                &GapInfo {
-                    from_offset,
-                    to_offset,
-                    reason: GapReason::ReplayOverflow,
-                },
-                minor,
-            )?,
-        )),
+        } => message_codec::encode::<msg::ExecGap>(
+            &GapInfo {
+                from_offset,
+                to_offset,
+                reason: GapReason::ReplayOverflow,
+            },
+            minor,
+        ),
         SessionEvent::Terminal(terminal) => {
-            Ok((MessageKind::ExecTerminal, value::encode(&terminal, minor)?))
+            message_codec::encode::<msg::ExecTerminal>(&terminal, minor)
         }
-        SessionEvent::ReadFailure(failure) => Ok((
-            MessageKind::ExecReadFailure,
-            value::encode(&failure, minor)?,
-        )),
+        SessionEvent::ReadFailure(failure) => {
+            message_codec::encode::<msg::ExecReadFailure>(&failure, minor)
+        }
     }
 }

@@ -459,9 +459,7 @@ async fn handle_stub_stream(
     };
     let response_kind = operation.response_kind();
     match operation {
-        remote_exec_mux::RpcOperation::ExecOpen
-        | remote_exec_mux::RpcOperation::ExecStop
-        | remote_exec_mux::RpcOperation::ExecRelease => {
+        remote_exec_mux::RpcOperation::ExecStop => {
             unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::ExecWrite => {
@@ -475,40 +473,40 @@ async fn handle_stub_stream(
         }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result(stream, response_kind, patch_apply(state, request).await).await?;
+            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::PatchApply>(
+                stream,
+                patch_apply(state, request).await,
+            )
+            .await?;
         }
         remote_exec_mux::RpcOperation::ImageRead => {
             let request: ImageReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result(
+            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::ImageRead>(
                 stream,
-                response_kind,
                 stub_daemon_image::image_read(state, request).await,
             )
             .await?;
         }
         remote_exec_mux::RpcOperation::FileRead => {
             let request: FileReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result(
+            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileRead>(
                 stream,
-                response_kind,
                 stub_daemon_file::file_read(state, request).await,
             )
             .await?;
         }
         remote_exec_mux::RpcOperation::FileWrite => {
             let request: FileWriteRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result(
+            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileWrite>(
                 stream,
-                response_kind,
                 stub_daemon_file::file_write(state, request).await,
             )
             .await?;
         }
         remote_exec_mux::RpcOperation::FileEdit => {
             let request: FileEditRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result(
+            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileEdit>(
                 stream,
-                response_kind,
                 stub_daemon_file::file_edit(state, request).await,
             )
             .await?;
@@ -546,13 +544,14 @@ async fn write_stub_result<T: serde::Serialize>(
     Ok(())
 }
 
-async fn write_stub_tlv_result<T: remote_exec_proto::id_tlv::value::Value>(
+async fn write_stub_tlv_result<R: remote_exec_proto::generated::messages::Rpc>(
     stream: &mut remote_exec_mux::MuxStream,
-    kind: MessageKind,
-    result: Result<T, DomainError>,
+    result: Result<remote_exec_proto::generated::messages::RpcResponse<R>, DomainError>,
 ) -> anyhow::Result<()> {
     match result {
-        Ok(response) => remote_exec_mux::write_tlv(stream, kind, &response, 0).await?,
+        Ok(response) => {
+            remote_exec_mux::write_message::<R::ResponseMessage>(stream, &response).await?
+        }
         Err(error) => remote_exec_mux::write_error(stream, &error).await?,
     }
     Ok(())

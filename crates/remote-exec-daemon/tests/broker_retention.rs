@@ -1,7 +1,7 @@
 use crate::support::rpc_codec::read_response_json;
 use std::time::Duration;
 
-use remote_exec_mux::{RpcOperation, read_frame};
+use remote_exec_mux::read_frame;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest};
 
@@ -9,7 +9,7 @@ mod support;
 
 async fn create(mux: &support::mux_client::TestMux, command: &str) -> remote_exec_mux::MuxStream {
     mux.write_request(
-        RpcOperation::ExecOpen,
+        MessageKind::ExecOpen,
         &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
             cmd: command.into(),
             workdir: None,
@@ -34,7 +34,7 @@ async fn owner_expiry_joins_reader_while_escaped_descendant_keeps_the_pipe_open(
         .await
         .unwrap();
     let mut output = create(&first, support::exec::ESCAPED_PIPE_WRITER).await;
-    let _: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+    let _: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
@@ -76,7 +76,7 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
         .await;
         let first = support::mux_client::connect(fixture.addr, "old-owner").await;
         let mut output = create(&first, command).await;
-        let old: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+        let old: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
             .await
             .unwrap();
         support::exec::accept_start(&mut output).await;
@@ -125,7 +125,7 @@ async fn an_unactivated_candidate_does_not_renew_disconnected_resource_retention
     .await;
     let old = support::mux_client::connect(fixture.addr, "retained-owner").await;
     let mut output = create(&old, "printf retained").await;
-    let _: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+    let _: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
@@ -173,7 +173,7 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
     .await;
     let first = support::mux_client::connect(fixture.addr, "same-owner").await;
     let mut output = create(&first, "printf retained; sleep 30").await;
-    let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+    let response: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
@@ -192,7 +192,7 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
     );
     let mut stop = replacement
         .write_request(
-            RpcOperation::ExecStop,
+            MessageKind::ExecStop,
             &remote_exec_proto::wire_contract::ExecStop {
                 daemon_session_id: response.daemon_session_id,
                 cause: remote_exec_proto::wire_contract::ExecCloseCause::Stopped,
@@ -200,7 +200,7 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
         )
         .await;
     let terminated: remote_exec_proto::wire_contract::ExecStopped =
-        read_response_json(&mut stop, RpcOperation::ExecStop)
+        read_response_json(&mut stop, MessageKind::ExecStop)
             .await
             .unwrap();
     assert_eq!(terminated, remote_exec_proto::wire_contract::ExecStopped {});
@@ -220,7 +220,7 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
     let first = support::mux_client::connect(fixture.addr, "retained-owner").await;
     let daemon_id = first.welcome.metadata.daemon_id.clone();
     let mut output = create(&first, "printf retained").await;
-    let response: ExecControlResponse = read_response_json(&mut output, RpcOperation::ExecOpen)
+    let response: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
@@ -244,11 +244,11 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
         mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
     };
     let mut denied = replacement
-        .write_request(RpcOperation::ExecRelease, &release)
+        .write_request(MessageKind::ExecRelease, &release)
         .await;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        read_response_json::<ExecReleased>(&mut denied, RpcOperation::ExecRelease),
+        read_response_json::<ExecReleased>(&mut denied, MessageKind::ExecRelease),
     )
     .await
     .unwrap()
@@ -262,9 +262,9 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let mut probe = replacement
-                .write_request(RpcOperation::ExecRelease, &release)
+                .write_request(MessageKind::ExecRelease, &release)
                 .await;
-            match read_response_json::<ExecReleased>(&mut probe, RpcOperation::ExecRelease).await {
+            match read_response_json::<ExecReleased>(&mut probe, MessageKind::ExecRelease).await {
                 Ok(_) => {
                     assert!(!path.exists());
                     break;

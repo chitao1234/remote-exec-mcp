@@ -5,6 +5,8 @@
 //! serves `ImportOpen`: it resolves placement, returns `TransferAccept`, then
 //! writes the incoming entry stream.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -17,11 +19,10 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value::{self, CodecError, Value};
+use remote_exec_proto::id_tlv::value::CodecError;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    EntryEnd, EntryStart, ExportOpen, ImportOpen, RootStart, Roots, TransferAccept,
-    TransferComplete,
+    EntryEnd, ExportOpen, ImportOpen, RootStart, Roots, TransferAccept, TransferComplete,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +55,7 @@ pub(crate) async fn serve_export(
         roots: prepared.roots.clone(),
         compression: open.compression,
     };
-    if write_message(&mut stream, MessageKind::Roots, &roots)
+    if write_message::<msg::Roots>(&mut stream, &roots)
         .await
         .is_err()
     {
@@ -67,18 +68,20 @@ pub(crate) async fn serve_export(
         frame = read_frame(&mut stream) => frame,
     };
     let accept: TransferAccept = match received {
-        Ok((MessageKind::TransferAccept, body)) => match value::decode(&body, minor) {
-            Ok(accept) => accept,
-            Err(error) => {
-                reject_invalid(
-                    &mut guard,
-                    &mut stream,
-                    &format!("invalid transfer accept: {error}"),
-                )
-                .await;
-                return;
+        Ok((MessageKind::TransferAccept, body)) => {
+            match message_codec::decode::<msg::TransferAccept>(&body, minor) {
+                Ok(accept) => accept,
+                Err(error) => {
+                    reject_invalid(
+                        &mut guard,
+                        &mut stream,
+                        &format!("invalid transfer accept: {error}"),
+                    )
+                    .await;
+                    return;
+                }
             }
-        },
+        }
         Ok((MessageKind::Error, body)) => {
             if let Err(error) = log_remote_error(&body, minor) {
                 reject_invalid(
@@ -192,17 +195,19 @@ pub(crate) async fn serve_export(
                 return;
             }
         };
-        let (kind, body) = match event {
-            Ok(ExportEvent::RootStart { root_index, name }) => (
-                MessageKind::RootStart,
-                value::encode(&RootStart { root_index, name }, minor),
-            ),
-            Ok(ExportEvent::EntryStart(entry)) => {
-                (MessageKind::EntryStart, value::encode(&entry, minor))
+        let frame = match event {
+            Ok(ExportEvent::RootStart { root_index, name }) => {
+                message_codec::encode::<msg::RootStart>(&RootStart { root_index, name }, minor)
+                    .map(message_codec::EncodedMessage::into_parts)
             }
-            Ok(ExportEvent::Data(bytes)) => (MessageKind::RawData, Ok(bytes)),
+            Ok(ExportEvent::EntryStart(entry)) => {
+                message_codec::encode::<msg::EntryStart>(&entry, minor)
+                    .map(message_codec::EncodedMessage::into_parts)
+            }
+            Ok(ExportEvent::Data(bytes)) => Ok((MessageKind::RawData, bytes)),
             Ok(ExportEvent::EntryEnd) => {
-                (MessageKind::EntryEnd, value::encode(&EntryEnd {}, minor))
+                message_codec::encode::<msg::EntryEnd>(&EntryEnd {}, minor)
+                    .map(message_codec::EncodedMessage::into_parts)
             }
             Ok(ExportEvent::Complete {
                 entries,
@@ -210,29 +215,27 @@ pub(crate) async fn serve_export(
                 warnings,
             }) => {
                 sending = Sending::Complete;
-                (
-                    MessageKind::TransferComplete,
-                    value::encode(
-                        &TransferComplete {
-                            entries,
-                            bytes,
-                            files: 0,
-                            directories: 0,
-                            destination_state:
-                                remote_exec_proto::wire_contract::DestinationState::Merged,
-                            committed_roots: Vec::new(),
-                            warnings,
-                        },
-                        minor,
-                    ),
+                message_codec::encode::<msg::TransferComplete>(
+                    &TransferComplete {
+                        entries,
+                        bytes,
+                        files: 0,
+                        directories: 0,
+                        destination_state:
+                            remote_exec_proto::wire_contract::DestinationState::Merged,
+                        committed_roots: Vec::new(),
+                        warnings,
+                    },
+                    minor,
                 )
+                .map(message_codec::EncodedMessage::into_parts)
             }
             Err(error) => {
                 reject_transfer(&mut guard, &mut stream, error).await;
                 return;
             }
         };
-        let Ok(body) = body else {
+        let Ok((kind, body)) = frame else {
             reject_transfer(
                 &mut guard,
                 &mut stream,
@@ -276,7 +279,7 @@ pub(crate) async fn serve_import(
     let accepted = tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
-        result = write_message(&mut stream, MessageKind::TransferAccept, &accept) => result.is_ok(),
+        result = write_message::<msg::TransferAccept>(&mut stream, &accept) => result.is_ok(),
     };
     if !accepted {
         return;
@@ -309,7 +312,7 @@ pub(crate) async fn serve_import(
         };
         match result {
             Ok(Some(summary)) => {
-                if write_message(&mut stream, MessageKind::TransferComplete, &summary)
+                if write_message::<msg::TransferComplete>(&mut stream, &summary)
                     .await
                     .is_err()
                 {
@@ -336,8 +339,11 @@ async fn apply_import_frame(
     body: Vec<u8>,
     minor: u16,
 ) -> Result<Option<TransferComplete>, DomainError> {
-    fn decode<T: Value>(body: &[u8], minor: u16) -> Result<T, DomainError> {
-        value::decode(body, minor).map_err(|error| {
+    fn decode<M: remote_exec_proto::generated::messages::TlvMessage>(
+        body: &[u8],
+        minor: u16,
+    ) -> Result<M::Payload, DomainError> {
+        message_codec::decode::<M>(body, minor).map_err(|error| {
             DomainError::new(
                 RpcErrorCode::BadRequest,
                 format!("invalid transfer message: {error}"),
@@ -346,25 +352,26 @@ async fn apply_import_frame(
     }
     match kind {
         MessageKind::RootStart => {
-            let frame: RootStart = decode(&body, minor)?;
+            let frame = decode::<msg::RootStart>(&body, minor)?;
             writer.begin_root(frame.root_index, frame.name).await?;
         }
         MessageKind::EntryStart => {
             writer
-                .begin_entry(decode::<EntryStart>(&body, minor)?)
+                .begin_entry(decode::<msg::EntryStart>(&body, minor)?)
                 .await?
         }
         MessageKind::RawData => writer.write_data(body).await?,
         MessageKind::EntryEnd => {
-            let _: EntryEnd = decode(&body, minor)?;
+            let _: EntryEnd = decode::<msg::EntryEnd>(&body, minor)?;
             writer.end_entry().await?;
         }
         MessageKind::TransferComplete => {
-            let _: TransferComplete = decode(&body, minor)?;
+            let _: TransferComplete = decode::<msg::TransferComplete>(&body, minor)?;
             return writer.finish().await.map(Some);
         }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error = decode(&body, minor)?;
+            let error: remote_exec_proto::wire_contract::Error =
+                decode::<msg::Error>(&body, minor)?;
             return Err(remote_exec_proto::transfer::error_from_wire(&error));
         }
         other => {
@@ -395,7 +402,8 @@ async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, me
 }
 
 fn log_remote_error(body: &[u8], minor: u16) -> Result<(), CodecError> {
-    let error: remote_exec_proto::wire_contract::Error = value::decode(body, minor)?;
+    let error: remote_exec_proto::wire_contract::Error =
+        message_codec::decode::<msg::Error>(body, minor)?;
     let error = remote_exec_proto::transfer::error_from_wire(&error);
     tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
     Ok(())

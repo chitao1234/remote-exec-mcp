@@ -3,14 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_mux::{RpcOperation, write_frame};
+use remote_exec_mux::{RpcOperation, write_encoded};
 use remote_exec_proto::error::Error as DomainError;
-use remote_exec_proto::id_tlv::value::{self, Value};
-use remote_exec_proto::rpc::{
-    ExecStartRequest, ExecWriteRequest, FileEditRequest, FileReadRequest, FileWriteRequest,
-    ImageReadRequest, PatchApplyRequest, RpcErrorCode,
-};
-use remote_exec_proto::wire_contract::ExecStop;
+use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, rpc};
+use remote_exec_proto::message_codec::{self, EncodedMessage};
+use remote_exec_proto::rpc::{ExecStartRequest, RpcErrorCode};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -87,10 +84,7 @@ pub(crate) async fn handle_frame(
 
     match outcome {
         Ok(Some(Ok(value))) => {
-            if write_frame(&mut stream, operation.response_kind(), &value)
-                .await
-                .is_ok()
-            {
+            if write_encoded(&mut stream, &value).await.is_ok() {
                 guard.disarm();
             }
         }
@@ -116,7 +110,7 @@ async fn dispatch(
     broker_id: &str,
     cancel: &CancellationToken,
     minor: u16,
-) -> Result<Vec<u8>, DomainError> {
+) -> Result<EncodedMessage, DomainError> {
     if cancel.is_cancelled() {
         return Err(DomainError::new(
             RpcErrorCode::DaemonUnavailable,
@@ -124,13 +118,8 @@ async fn dispatch(
         ));
     }
     match operation {
-        RpcOperation::ExecOpen | RpcOperation::ExecRelease => Err(DomainError::new(
-            RpcErrorCode::BadRequest,
-            "exec output/release requires its dedicated stream owner",
-        )),
         RpcOperation::ExecWrite => {
-            let request: ExecWriteRequest = value::decode(body, minor)
-                .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
+            let request = decode::<rpc::ExecWrite>(body, minor)?;
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_write_for_owner(
                 state.clone(),
@@ -139,12 +128,10 @@ async fn dispatch(
                 cancel.clone(),
             )
             .await?;
-            value::encode(&response, minor)
-                .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
+            encode::<rpc::ExecWrite>(response, minor)
         }
         RpcOperation::ExecStop => {
-            let request: ExecStop = value::decode(body, minor)
-                .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
+            let request = decode::<rpc::ExecStop>(body, minor)?;
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_stop_for_owner(
                 state.clone(),
@@ -153,40 +140,39 @@ async fn dispatch(
                 cancel,
             )
             .await?;
-            value::encode(&response, minor)
-                .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
+            encode::<rpc::ExecStop>(response, minor)
         }
         RpcOperation::PatchApply => {
-            let request: PatchApplyRequest = decode(operation, body, minor)?;
-            encode(
+            let request = decode::<rpc::PatchApply>(body, minor)?;
+            encode::<rpc::PatchApply>(
                 remote_exec_host::patch::apply_patch_local(state.clone(), request).await?,
                 minor,
             )
         }
         RpcOperation::ImageRead => {
-            let request: ImageReadRequest = decode(operation, body, minor)?;
-            encode(
+            let request = decode::<rpc::ImageRead>(body, minor)?;
+            encode::<rpc::ImageRead>(
                 remote_exec_host::image::read_image_local(state.clone(), request).await?,
                 minor,
             )
         }
         RpcOperation::FileRead => {
-            let request: FileReadRequest = decode(operation, body, minor)?;
-            encode(
+            let request = decode::<rpc::FileRead>(body, minor)?;
+            encode::<rpc::FileRead>(
                 remote_exec_host::file::read_file_local(state.clone(), request).await?,
                 minor,
             )
         }
         RpcOperation::FileWrite => {
-            let request: FileWriteRequest = decode(operation, body, minor)?;
-            encode(
+            let request = decode::<rpc::FileWrite>(body, minor)?;
+            encode::<rpc::FileWrite>(
                 remote_exec_host::file::write_file_local(state.clone(), request).await?,
                 minor,
             )
         }
         RpcOperation::FileEdit => {
-            let request: FileEditRequest = decode(operation, body, minor)?;
-            encode(
+            let request = decode::<rpc::FileEdit>(body, minor)?;
+            encode::<rpc::FileEdit>(
                 remote_exec_host::file::edit_file_local(state.clone(), request).await?,
                 minor,
             )
@@ -218,17 +204,17 @@ pub(crate) async fn start_session(
     .await
 }
 
-fn decode<T: Value>(operation: RpcOperation, body: &[u8], minor: u16) -> Result<T, DomainError> {
-    value::decode(body, minor).map_err(|error| {
+fn decode<R: Rpc>(body: &[u8], minor: u16) -> Result<RpcRequest<R>, DomainError> {
+    message_codec::decode::<R::RequestMessage>(body, minor).map_err(|error| {
         DomainError::new(
             RpcErrorCode::BadRequest,
-            format!("invalid {operation:?} request body: {error}"),
+            format!("invalid {:?} request body: {error}", R::OPERATION),
         )
     })
 }
 
-fn encode<T: Value>(response: T, minor: u16) -> Result<Vec<u8>, DomainError> {
-    value::encode(&response, minor).map_err(|error| {
+fn encode<R: Rpc>(response: RpcResponse<R>, minor: u16) -> Result<EncodedMessage, DomainError> {
+    message_codec::encode::<R::ResponseMessage>(&response, minor).map_err(|error| {
         DomainError::internal(
             RpcErrorCode::Internal,
             format!("failed to encode RPC response: {error}"),
@@ -240,6 +226,7 @@ fn encode<T: Value>(response: T, minor: u16) -> Result<Vec<u8>, DomainError> {
 mod tests {
     use super::*;
     use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::rpc::FileWriteRequest;
     use remote_exec_proto::wire_contract::TranscriptOpen;
 
     #[cfg(unix)]

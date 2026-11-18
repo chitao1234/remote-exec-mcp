@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::rpc_codec::read_response_json;
+use remote_exec_proto::generated::contract::MessageKind;
 
 const WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD: &str =
     r#"echo marker&echo external|findstr .&echo done"#;
@@ -878,7 +879,7 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
         let slow_poll = tokio::spawn(async move {
             let mut stream = slow_mux
                 .write_request(
-                    remote_exec_mux::RpcOperation::ExecWrite,
+                    MessageKind::ExecWriteRequest,
                     &ExecWriteRequest {
                         daemon_session_id: slow_session_id,
                         chars: String::new(),
@@ -889,7 +890,7 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
                 .await;
             crate::support::rpc_codec::read_response_json::<
                 remote_exec_proto::rpc::ExecControlResponse,
-            >(&mut stream, remote_exec_mux::RpcOperation::ExecWrite)
+            >(&mut stream, MessageKind::ExecWriteRequest)
             .await
             .unwrap()
         });
@@ -1009,7 +1010,6 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
 
 #[tokio::test]
 async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
-    use remote_exec_mux::RpcOperation;
     use remote_exec_proto::rpc::ExecControlResponse;
     use std::time::Duration;
     if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {
@@ -1023,7 +1023,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     let mux = fixture.connect_mux().await;
     let mut started = mux
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 remote_exec_proto::rpc::ExecStartRequest {
                     cmd: "echo ready & ping -n 31 127.0.0.1 >nul".into(),
@@ -1035,13 +1035,13 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
             ),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut started, RpcOperation::ExecOpen)
+    let response: ExecControlResponse = read_response_json(&mut started, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut started).await;
     let mut request = mux
         .write_request(
-            RpcOperation::ExecWrite,
+            MessageKind::ExecWriteRequest,
             &remote_exec_proto::rpc::ExecWriteRequest {
                 daemon_session_id: response.daemon_session_id.clone(),
                 chars: "x".repeat(7 * 1024 * 1024),
@@ -1051,7 +1051,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
         .await;
     let result = tokio::time::timeout(
         Duration::from_secs(15),
-        read_response_json::<ExecControlResponse>(&mut request, RpcOperation::ExecWrite),
+        read_response_json::<ExecControlResponse>(&mut request, MessageKind::ExecWriteRequest),
     )
     .await
     .expect("the WinPTY input owner must return after its absolute deadline");
@@ -1068,7 +1068,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     mux.assert_alive().await;
     let mut stop = mux
         .write_request(
-            RpcOperation::ExecStop,
+            MessageKind::ExecStop,
             &remote_exec_proto::wire_contract::ExecStop {
                 daemon_session_id: response.daemon_session_id.clone(),
                 cause: remote_exec_proto::wire_contract::ExecCloseCause::Stopped,
@@ -1077,7 +1077,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
         .await;
     let _: remote_exec_proto::wire_contract::ExecStopped = tokio::time::timeout(
         Duration::from_secs(5),
-        read_response_json(&mut stop, RpcOperation::ExecStop),
+        read_response_json(&mut stop, MessageKind::ExecStop),
     )
     .await
     .unwrap()

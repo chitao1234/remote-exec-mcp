@@ -2,95 +2,23 @@
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value::{self, Value};
-use remote_exec_proto::wire_contract::Error as WireError;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
 use crate::frame::{read_frame, write_message};
 use crate::mux::MuxStream;
 
-/// Operations that use one request and one response stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RpcOperation {
-    /// Start or poll an exec session.
-    ExecOpen,
-    /// Write stdin or poll an exec session.
-    ExecWrite,
-    /// Terminate an owned exec session and wait for output capture to finish.
-    ExecStop,
-    ExecRelease,
-    /// Apply a patch.
-    PatchApply,
-    /// Read an image.
-    ImageRead,
-    /// Read a text file.
-    FileRead,
-    /// Write a text file.
-    FileWrite,
-    /// Edit a text file.
-    FileEdit,
-}
-
-impl RpcOperation {
-    /// Request message kind.
-    pub fn request_kind(self) -> MessageKind {
-        match self {
-            Self::ExecOpen => MessageKind::ExecOpen,
-            Self::ExecWrite => MessageKind::ExecWriteRequest,
-            Self::ExecStop => MessageKind::ExecStop,
-            Self::ExecRelease => MessageKind::ExecRelease,
-            Self::PatchApply => MessageKind::PatchApplyRequest,
-            Self::ImageRead => MessageKind::ImageReadRequest,
-            Self::FileRead => MessageKind::FileReadRequest,
-            Self::FileWrite => MessageKind::FileWriteRequest,
-            Self::FileEdit => MessageKind::FileEditRequest,
-        }
-    }
-
-    /// Expected response message kind.
-    pub fn response_kind(self) -> MessageKind {
-        match self {
-            Self::ExecOpen => MessageKind::ExecOpened,
-            Self::ExecWrite => MessageKind::ExecWriteResponse,
-            Self::ExecStop => MessageKind::ExecStopped,
-            Self::ExecRelease => MessageKind::ExecReleased,
-            Self::PatchApply => MessageKind::PatchApplyResponse,
-            Self::ImageRead => MessageKind::ImageReadResponse,
-            Self::FileRead => MessageKind::FileReadResponse,
-            Self::FileWrite => MessageKind::FileWriteResponse,
-            Self::FileEdit => MessageKind::FileEditResponse,
-        }
-    }
-
-    /// Operations that can be encoded as a request.
-    pub fn from_request_kind(kind: MessageKind) -> Option<Self> {
-        match kind {
-            MessageKind::ExecOpen => Some(Self::ExecOpen),
-            MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
-            MessageKind::ExecStop => Some(Self::ExecStop),
-            MessageKind::ExecRelease => Some(Self::ExecRelease),
-            MessageKind::PatchApplyRequest => Some(Self::PatchApply),
-            MessageKind::ImageReadRequest => Some(Self::ImageRead),
-            MessageKind::FileReadRequest => Some(Self::FileRead),
-            MessageKind::FileWriteRequest => Some(Self::FileWrite),
-            MessageKind::FileEditRequest => Some(Self::FileEdit),
-            _ => None,
-        }
-    }
-}
+pub use remote_exec_proto::generated::messages::RpcOperation;
+use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, message};
+use remote_exec_proto::message_codec;
 
 /// Write a typed ID-TLV request frame.
-pub async fn write_request<T>(
+pub async fn write_request<R: Rpc>(
     stream: &mut MuxStream,
-    operation: RpcOperation,
-    request: &T,
-) -> Result<(), MuxError>
-where
-    T: Value,
-{
+    request: &RpcRequest<R>,
+) -> Result<(), MuxError> {
     let guard = stream.abort_guard();
-    write_message(stream, operation.request_kind(), request).await?;
+    write_message::<R::RequestMessage>(stream, request).await?;
     guard.disarm();
     Ok(())
 }
@@ -111,26 +39,19 @@ pub async fn read_request(stream: &mut MuxStream) -> Result<(RpcOperation, Vec<u
 }
 
 /// Write a typed ID-TLV response frame.
-pub async fn write_response<T>(
+pub async fn write_response<R: Rpc>(
     stream: &mut MuxStream,
-    operation: RpcOperation,
-    response: &T,
-) -> Result<(), MuxError>
-where
-    T: Value,
-{
+    response: &RpcResponse<R>,
+) -> Result<(), MuxError> {
     let guard = stream.abort_guard();
-    write_message(stream, operation.response_kind(), response).await?;
+    write_message::<R::ResponseMessage>(stream, response).await?;
     stream.shutdown().await?;
     guard.disarm();
     Ok(())
 }
 
-/// Read and validate the response frame for `operation`.
-pub async fn read_response(
-    stream: &mut MuxStream,
-    operation: RpcOperation,
-) -> Result<Vec<u8>, RpcError> {
+/// Read and validate the response frame for the RPC descriptor.
+pub async fn read_response<R: Rpc>(stream: &mut MuxStream) -> Result<Vec<u8>, RpcError> {
     let guard = stream.abort_guard();
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
@@ -138,10 +59,10 @@ pub async fn read_response(
         guard.disarm();
         return Err(RpcError::Remote(error));
     }
-    if kind != operation.response_kind() {
+    if kind != R::OPERATION.response_kind() {
         return Err(RpcError::Protocol(format!(
             "expected {}, received {}",
-            operation.response_kind().name(),
+            R::OPERATION.response_kind().name(),
             kind.name()
         )));
     }
@@ -149,17 +70,11 @@ pub async fn read_response(
     Ok(body)
 }
 
-/// Read and decode the response body for `operation`.
-pub async fn read_response_tlv<T>(
-    stream: &mut MuxStream,
-    operation: RpcOperation,
-) -> Result<T, RpcError>
-where
-    T: Value,
-{
+/// Read and decode the response body for the RPC descriptor.
+pub async fn read_response_tlv<R: Rpc>(stream: &mut MuxStream) -> Result<RpcResponse<R>, RpcError> {
     let guard = stream.abort_guard();
-    let result = match read_response(stream, operation).await {
-        Ok(body) => value::decode(&body, stream.protocol_minor())
+    let result = match read_response::<R>(stream).await {
+        Ok(body) => message_codec::decode::<R::ResponseMessage>(&body, stream.protocol_minor())
             .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
         Err(error) => Err(error),
     };
@@ -175,12 +90,12 @@ where
     W: crate::frame::FrameWrite + ?Sized,
 {
     let wire = domain_to_wire(error);
-    write_message(stream, MessageKind::Error, &wire).await?;
+    write_message::<message::Error>(stream, &wire).await?;
     Ok(())
 }
 
 fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, RpcError> {
-    let wire: WireError = value::decode(body, minor)
+    let wire = message_codec::decode::<message::Error>(body, minor)
         .map_err(|error| RpcError::Protocol(format!("invalid error body: {error}")))?;
     Ok(wire_to_domain(&wire))
 }

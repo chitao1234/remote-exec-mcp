@@ -1,5 +1,7 @@
 //! Broker client for the local endpoint's transcript sink.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 #[cfg(test)]
 use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::VecDeque;
@@ -10,10 +12,9 @@ use std::time::Duration;
 
 use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, read_frame, write_message};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::wire_contract::{
-    GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead,
-    TranscriptReadResult, TranscriptSeal,
+    GapInfo, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
+    TranscriptSeal,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -268,10 +269,11 @@ async fn seal_archive(manager: &mut Manager, seal: TranscriptSeal) -> anyhow::Re
     ensure_open(manager).await?;
     let stream = manager.stream.as_mut().unwrap();
     let minor = stream.protocol_minor();
-    write_message(stream, MessageKind::TranscriptSeal, &seal).await?;
+    write_message::<msg::TranscriptSeal>(stream, &seal).await?;
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
-        let error: remote_exec_proto::wire_contract::Error = value::decode(&body, minor)?;
+        let error: remote_exec_proto::wire_contract::Error =
+            message_codec::decode::<msg::Error>(&body, minor)?;
         return Err(remote_exec_mux::wire_to_domain(&error).into());
     }
     anyhow::ensure!(
@@ -289,12 +291,15 @@ async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<Tran
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
     let minor = stream.protocol_minor();
-    write_message(stream, MessageKind::ExecGap, gap).await?;
+    write_message::<msg::ExecGap>(stream, gap).await?;
     let (kind, body) = read_frame(stream).await?;
     let through = match kind {
-        MessageKind::TranscriptAck => value::decode::<TranscriptAck>(&body, minor)?.through_offset,
+        MessageKind::TranscriptAck => {
+            message_codec::decode::<msg::TranscriptAck>(&body, minor)?.through_offset
+        }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error = value::decode(&body, minor)?;
+            let error: remote_exec_proto::wire_contract::Error =
+                message_codec::decode::<msg::Error>(&body, minor)?;
             return Err(remote_exec_mux::wire_to_domain(&error).into());
         }
         other => anyhow::bail!("unexpected transcript gap response {}", other.name()),
@@ -336,9 +341,8 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
     let minor = stream.protocol_minor();
-    write_message(
+    write_message::<msg::TranscriptRead>(
         stream,
-        MessageKind::TranscriptRead,
         &TranscriptRead {
             from_offset,
             max_bytes,
@@ -348,7 +352,8 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
     let (kind, body) = read_frame(stream).await?;
     match kind {
         MessageKind::TranscriptReadResult => {
-            let result: TranscriptReadResult = value::decode(&body, minor)?;
+            let result: TranscriptReadResult =
+                message_codec::decode::<msg::TranscriptReadResult>(&body, minor)?;
             let (kind, bytes) = read_frame(stream).await?;
             if kind != MessageKind::RawData || bytes.len() as u64 != result.length {
                 anyhow::bail!("invalid transcript read payload");
@@ -356,7 +361,8 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
             Ok((result.from_offset, result.total_bytes, bytes))
         }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error = value::decode(&body, minor)?;
+            let error: remote_exec_proto::wire_contract::Error =
+                message_codec::decode::<msg::Error>(&body, minor)?;
             Err(remote_exec_mux::wire_to_domain(&error).into())
         }
         other => anyhow::bail!("unexpected transcript read frame {}", other.name()),
@@ -438,7 +444,7 @@ async fn append_pipeline(
                     } else {
                         bytes[skip..].to_vec()
                     };
-                    let header = value::encode(
+                    let header = message_codec::encode::<msg::TranscriptAppendHeader>(
                         &TranscriptAppendHeader {
                             from_offset: next,
                             length: bytes.len() as u64,
@@ -454,7 +460,7 @@ async fn append_pipeline(
                         .stream
                         .as_mut()
                         .unwrap()
-                        .enqueue_frame(MessageKind::TranscriptAppendHeader, &header)?;
+                        .enqueue_frame(header.kind(), header.body())?;
                     sending = Some((bytes, false));
                 }
             }
@@ -512,14 +518,15 @@ async fn append_pipeline(
                     let (kind, body) = frame?;
                     if kind == MessageKind::Error {
                         let error: remote_exec_proto::wire_contract::Error =
-                            value::decode(&body, minor)?;
+                            message_codec::decode::<msg::Error>(&body, minor)?;
                         return Err(remote_exec_mux::wire_to_domain(&error).into());
                     }
                     anyhow::ensure!(
                         kind == MessageKind::TranscriptAck,
                         "unexpected transcript append response"
                     );
-                    let through = value::decode::<TranscriptAck>(&body, minor)?.through_offset;
+                    let through =
+                        message_codec::decode::<msg::TranscriptAck>(&body, minor)?.through_offset;
                     let location = manager.location.as_mut().unwrap();
                     anyhow::ensure!(
                         through >= location.received_offset && through <= next,
@@ -575,6 +582,7 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remote_exec_proto::wire_contract::TranscriptAck;
 
     #[tokio::test]
     async fn later_appends_are_sent_before_the_first_receipt_and_a_read_is_a_barrier() {

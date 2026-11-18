@@ -318,13 +318,44 @@ pub async fn read_json<R: remote_exec_mux::FrameRead + ?Sized, T: DeserializeOwn
 
 pub async fn read_response_json<T: DeserializeOwned>(
     stream: &mut remote_exec_mux::MuxStream,
-    operation: remote_exec_mux::RpcOperation,
+    request_kind: MessageKind,
 ) -> Result<T, remote_exec_mux::RpcError> {
-    let body = remote_exec_mux::read_response(stream, operation).await?;
-    let value = decode_json(operation.response_kind(), &body)
+    use remote_exec_proto::generated::messages::{RpcOperation, message};
+    let guard = stream.abort_guard();
+    let (kind, body) = remote_exec_mux::read_frame(stream).await?;
+    if kind == MessageKind::Error {
+        let wire = remote_exec_proto::message_codec::decode::<message::Error>(
+            &body,
+            stream.protocol_minor(),
+        )
         .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))?;
-    serde_json::from_value(value)
-        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))
+        guard.disarm();
+        return Err(remote_exec_mux::RpcError::Remote(
+            remote_exec_mux::wire_to_domain(&wire),
+        ));
+    }
+    let expected = match request_kind {
+        MessageKind::ExecOpen => MessageKind::ExecOpened,
+        MessageKind::ExecRelease => MessageKind::ExecReleased,
+        other => RpcOperation::from_request_kind(other)
+            .expect("fixture request must have a response")
+            .response_kind(),
+    };
+    if kind != expected {
+        return Err(remote_exec_mux::RpcError::Protocol(format!(
+            "expected {}, received {}",
+            expected.name(),
+            kind.name()
+        )));
+    }
+    let value = decode_json(expected, &body)
+        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))?;
+    let result = serde_json::from_value(value)
+        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()));
+    if result.is_ok() {
+        guard.disarm();
+    }
+    result
 }
 
 /// Typed baseline decode for protocol tests, without a JSON intermediate.

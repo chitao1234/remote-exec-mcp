@@ -7,7 +7,8 @@ use futures_util::FutureExt;
 use remote_exec_mux::{FrameError, FrameRead, FrameWrite, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use remote_exec_proto::port_forward::{
     ForwardId, PortForwardProtoError, ensure_nonzero_connect_endpoint, normalize_endpoint,
 };
@@ -335,7 +336,7 @@ async fn prepare_pair(
             stream_seq: 0,
             peer: String::new(),
         };
-        write_message(&mut dialed, MessageKind::ForwardDial, &dial).await?;
+        write_message::<msg::ForwardDial>(&mut dialed, &dial).await?;
         Ok(Some(PreparedUdp {
             accepted: accepted.stream,
             dialed,
@@ -645,7 +646,7 @@ async fn run_relay(
                         stream_seq: inbound.accept.stream_seq,
                         peer: inbound.accept.peer,
                     };
-                    let writing = write_message(&mut dialed, MessageKind::ForwardDial, &dial);
+                    let writing = write_message::<msg::ForwardDial>(&mut dialed, &dial);
                     let written = tokio::select! {
                         _ = relay_cancel.cancelled() => return,
                         written = writing => written,
@@ -779,14 +780,16 @@ where
             }
             Err(error) => return Poll::Ready(Err(error.into())),
         };
-        let body = match kind {
+        let (kind, body) = match kind {
             MessageKind::DatagramHeader if matches!(state, UdpDirection::Header) => {
-                let header: DatagramHeader = value::decode(&body, reader.protocol_minor())?;
+                let header: DatagramHeader =
+                    message_codec::decode::<msg::DatagramHeader>(&body, reader.protocol_minor())?;
                 if header.length > 65_536 {
                     return Poll::Ready(Err(anyhow::anyhow!("UDP datagram is too large")));
                 }
                 *state = UdpDirection::Payload(header.length);
-                value::encode(&header, writer.protocol_minor())?
+                message_codec::encode::<msg::DatagramHeader>(&header, writer.protocol_minor())?
+                    .into_parts()
             }
             MessageKind::RawData => {
                 let UdpDirection::Payload(length) = *state else {
@@ -796,7 +799,7 @@ where
                     return Poll::Ready(Err(anyhow::anyhow!("UDP datagram length mismatch")));
                 }
                 *state = UdpDirection::Header;
-                body
+                (MessageKind::RawData, body)
             }
             _ => return Poll::Ready(Err(anyhow::anyhow!("unexpected UDP lane frame"))),
         };
@@ -826,9 +829,8 @@ mod cleanup_tests {
         });
         let left = async move {
             let mut peer = Framed::new(left_user).with_protocol_minor(0);
-            write_message(
+            write_message::<msg::DatagramHeader>(
                 &mut peer,
-                MessageKind::DatagramHeader,
                 &DatagramHeader {
                     peer: "127.0.0.1:7".into(),
                     length: 3,
@@ -842,7 +844,8 @@ mod cleanup_tests {
             peer.shutdown().await.unwrap();
             let (kind, body) = read_frame(&mut peer).await.unwrap();
             assert_eq!(kind, MessageKind::DatagramHeader);
-            let header: DatagramHeader = value::decode(&body, 0).unwrap();
+            let header: DatagramHeader =
+                message_codec::decode::<msg::DatagramHeader>(&body, 0).unwrap();
             assert_eq!(header.length, 3);
             assert_eq!(
                 read_frame(&mut peer).await.unwrap(),
@@ -854,14 +857,15 @@ mod cleanup_tests {
             let mut peer = Framed::new(right_user).with_protocol_minor(1);
             let (kind, body) = read_frame(&mut peer).await.unwrap();
             assert_eq!(kind, MessageKind::DatagramHeader);
-            let header: DatagramHeader = value::decode(&body, 1).unwrap();
+            let header: DatagramHeader =
+                message_codec::decode::<msg::DatagramHeader>(&body, 1).unwrap();
             assert_eq!(header.length, 3);
             assert_eq!(
                 read_frame(&mut peer).await.unwrap(),
                 (MessageKind::RawData, b"one".to_vec())
             );
             assert!(matches!(read_frame(&mut peer).await, Err(FrameError::Eof)));
-            write_message(&mut peer, MessageKind::DatagramHeader, &header)
+            write_message::<msg::DatagramHeader>(&mut peer, &header)
                 .await
                 .unwrap();
             write_frame(&mut peer, MessageKind::RawData, b"two")

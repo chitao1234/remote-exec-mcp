@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_mux::RpcOperation;
+use remote_exec_proto::generated::messages::rpc;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
     FileWriteResponse, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
@@ -210,7 +210,7 @@ impl DaemonClient {
         req: &PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout(RpcOperation::PatchApply, req, self.request_timeout)
+            .rpc_with_timeout::<rpc::PatchApply>(req, self.request_timeout)
             .await
     }
 
@@ -219,7 +219,7 @@ impl DaemonClient {
         req: &ImageReadRequest,
     ) -> Result<ImageReadResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout(RpcOperation::ImageRead, req, self.request_timeout)
+            .rpc_with_timeout::<rpc::ImageRead>(req, self.request_timeout)
             .await
     }
 
@@ -228,7 +228,7 @@ impl DaemonClient {
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout(RpcOperation::FileRead, req, self.request_timeout)
+            .rpc_with_timeout::<rpc::FileRead>(req, self.request_timeout)
             .await
     }
 
@@ -237,7 +237,7 @@ impl DaemonClient {
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout(RpcOperation::FileWrite, req, self.request_timeout)
+            .rpc_with_timeout::<rpc::FileWrite>(req, self.request_timeout)
             .await
     }
 
@@ -246,7 +246,7 @@ impl DaemonClient {
         req: &FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout(RpcOperation::FileEdit, req, self.request_timeout)
+            .rpc_with_timeout::<rpc::FileEdit>(req, self.request_timeout)
             .await
     }
 }

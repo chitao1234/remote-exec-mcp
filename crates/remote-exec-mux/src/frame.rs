@@ -79,24 +79,22 @@ pub async fn write_frame<W: FrameWrite + ?Sized>(
 }
 
 /// Write a typed message using this stream's negotiated protocol minor.
-pub async fn write_message<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::value::Value>(
-    writer: &mut W,
-    kind: MessageKind,
-    value: &T,
+pub async fn write_message<M: remote_exec_proto::generated::messages::TlvMessage>(
+    writer: &mut (impl FrameWrite + ?Sized),
+    value: &M::Payload,
 ) -> Result<(), FrameError> {
-    write_tlv(writer, kind, value, writer.protocol_minor()).await
+    let message = remote_exec_proto::message_codec::encode::<M>(value, writer.protocol_minor())
+        .map_err(|error| {
+            FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+    write_encoded(writer, &message).await
 }
 
-pub async fn write_tlv<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::value::Value>(
-    writer: &mut W,
-    kind: MessageKind,
-    value: &T,
-    minor: u16,
+pub async fn write_encoded(
+    writer: &mut (impl FrameWrite + ?Sized),
+    message: &remote_exec_proto::message_codec::EncodedMessage,
 ) -> Result<(), FrameError> {
-    let body = remote_exec_proto::id_tlv::value::encode(value, minor).map_err(|error| {
-        FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    })?;
-    write_frame(writer, kind, &body).await
+    write_frame(writer, message.kind(), message.body()).await
 }
 
 #[derive(Default)]

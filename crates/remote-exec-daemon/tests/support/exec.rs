@@ -71,12 +71,12 @@ impl super::fixture::DaemonFixture {
         body: &Req,
     ) -> CollectedExec {
         let operation = match path {
-            "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecOpen,
-            "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
+            "/v1/exec/start" => MessageKind::ExecOpen,
+            "/v1/exec/write" => MessageKind::ExecWriteRequest,
             _ => panic!("unexpected exec operation: {path}"),
         };
         let mux = self.connect_mux().await;
-        let mut rpc = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+        let mut rpc = if operation == MessageKind::ExecOpen {
             let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
             mux.write_request(operation, &ExecOpen::Start(start)).await
         } else {
@@ -86,7 +86,7 @@ impl super::fixture::DaemonFixture {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms());
         let mut offsets = self.exec_offsets.lock().await;
         let offset = offsets.entry(ack.daemon_session_id.clone()).or_default();
-        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+        let mut stream = if operation == MessageKind::ExecOpen {
             accept_start(&mut rpc).await;
             rpc
         } else {
@@ -228,7 +228,7 @@ pub struct ObservedExit {
 pub async fn release(mux: &super::mux_client::TestMux, id: &str, mode: ExecReleaseMode) {
     let mut stream = mux
         .write_request(
-            remote_exec_mux::RpcOperation::ExecRelease,
+            MessageKind::ExecRelease,
             &ExecRelease {
                 daemon_session_id: id.to_string(),
                 mode,
@@ -236,7 +236,7 @@ pub async fn release(mux: &super::mux_client::TestMux, id: &str, mode: ExecRelea
         )
         .await;
     let _: remote_exec_proto::wire_contract::ExecReleased =
-        read_response_json(&mut stream, remote_exec_mux::RpcOperation::ExecRelease)
+        read_response_json(&mut stream, MessageKind::ExecRelease)
             .await
             .unwrap();
 }

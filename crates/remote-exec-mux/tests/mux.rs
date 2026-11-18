@@ -3,6 +3,7 @@ use remote_exec_mux::{
     start_client, start_server, write_hello, write_request, write_response, write_welcome,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR};
+use remote_exec_proto::generated::messages::{message as msg, rpc};
 use remote_exec_proto::wire_contract::{Hello, Welcome};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -102,9 +103,8 @@ async fn handshake_and_rpc_round_trip() {
     assert_eq!(welcome.connection_id, "conn-a");
 
     let mut request = client.open_stream().await.unwrap();
-    write_request(
+    write_request::<rpc::FileRead>(
         &mut request,
-        RpcOperation::FileRead,
         &remote_exec_proto::rpc::FileReadRequest {
             path: "probe".into(),
             offset: None,
@@ -127,9 +127,8 @@ async fn handshake_and_rpc_round_trip() {
         .path,
         "probe"
     );
-    write_response(
+    write_response::<rpc::FileRead>(
         &mut server_request,
-        operation,
         &remote_exec_proto::rpc::FileReadResponse {
             output: "daemon-a".into(),
             lines_returned: 1,
@@ -141,7 +140,9 @@ async fn handshake_and_rpc_round_trip() {
     .unwrap();
 
     let response: remote_exec_proto::rpc::FileReadResponse =
-        read_response_tlv(&mut request, operation).await.unwrap();
+        read_response_tlv::<rpc::FileRead>(&mut request)
+            .await
+            .unwrap();
     assert_eq!(response.output, "daemon-a");
 }
 
@@ -433,55 +434,48 @@ async fn outbound_stream_capacity_rejects_only_the_open_and_recovers_after_relea
     client.close();
 }
 
-/// A test payload which fails if either RPC direction uses a second minor value.
-#[derive(Debug, PartialEq, Eq)]
-struct MinorWitness(u16);
-
-impl remote_exec_proto::id_tlv::value::Value for MinorWitness {
-    fn check_minor(&self, minor: u16) -> Result<(), remote_exec_proto::id_tlv::value::CodecError> {
-        if self.0 == minor {
-            Ok(())
-        } else {
-            Err(remote_exec_proto::id_tlv::value::CodecError::UnsupportedMinor(minor))
-        }
-    }
-    fn value_len(&self, minor: u16) -> usize {
-        minor.value_len(minor)
-    }
-    fn write_value(&self, out: &mut Vec<u8>, minor: u16) {
-        minor.write_value(out, minor)
-    }
-    fn read_value(
-        bytes: &[u8],
-        minor: u16,
-    ) -> Result<Self, remote_exec_proto::id_tlv::value::CodecError> {
-        let value = Self(u16::read_value(bytes, minor)?);
-        value.check_minor(minor)?;
-        Ok(value)
-    }
-}
-
 #[tokio::test]
-async fn rpc_encoding_and_response_decoding_use_the_stream_minor() {
-    use remote_exec_proto::id_tlv::value;
+async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
+    use remote_exec_proto::message_codec;
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client, _, _) = start_client(boxed(client_io), Config::default());
     let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
     let mut request = client.open_stream().await.unwrap().with_protocol_minor(7);
-    write_request(&mut request, RpcOperation::FileRead, &MinorWitness(7))
-        .await
-        .unwrap();
+    write_request::<rpc::FileRead>(
+        &mut request,
+        &remote_exec_proto::rpc::FileReadRequest {
+            path: "minor-seven".into(),
+            offset: None,
+            limit: 1,
+            max_bytes: 100,
+        },
+    )
+    .await
+    .unwrap();
     let mut server_request = incoming.recv().await.unwrap().with_protocol_minor(7);
     let (operation, body) = read_request(&mut server_request).await.unwrap();
-    assert_eq!(
-        value::decode::<MinorWitness>(&body, server_request.protocol_minor()).unwrap(),
-        MinorWitness(7)
-    );
-    write_response(&mut server_request, operation, &MinorWitness(7))
+    assert_eq!(operation, RpcOperation::FileRead);
+    assert_eq!(request.protocol_minor(), 7);
+    assert_eq!(server_request.protocol_minor(), 7);
+    let decoded =
+        message_codec::decode::<msg::FileReadRequest>(&body, server_request.protocol_minor())
+            .unwrap();
+    assert_eq!(decoded.path, "minor-seven");
+    write_response::<rpc::FileRead>(
+        &mut server_request,
+        &remote_exec_proto::rpc::FileReadResponse {
+            output: decoded.path,
+            lines_returned: 1,
+            total_lines: 1,
+            eof: true,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = read_response_tlv::<rpc::FileRead>(&mut request)
         .await
         .unwrap();
-    let reply: MinorWitness = read_response_tlv(&mut request, operation).await.unwrap();
-    assert_eq!(reply, MinorWitness(7));
+    assert_eq!(reply.output, "minor-seven");
 }
 
 #[tokio::test]

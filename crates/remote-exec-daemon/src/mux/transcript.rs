@@ -4,15 +4,16 @@
 //! daemon. Appends are offset-addressed and acknowledged after their actual
 //! writes and ordinary flush complete.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::sync::Arc;
 
 use remote_exec_mux::{MuxStream, StreamAbortGuard, read_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenResult, TranscriptRead,
+    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenResult,
     TranscriptReadResult, TranscriptSeal, TranscriptSealed,
 };
 use tokio_util::sync::CancellationToken;
@@ -88,7 +89,7 @@ pub(crate) async fn serve(
         earliest_offset: opened.earliest_offset,
         seal: opened.seal,
     };
-    if write_message(&mut stream, MessageKind::TranscriptOpenResult, &result)
+    if write_message::<msg::TranscriptOpenResult>(&mut stream, &result)
         .await
         .is_err()
     {
@@ -106,18 +107,19 @@ pub(crate) async fn serve(
         };
         match kind {
             MessageKind::TranscriptAppendHeader => {
-                let header: TranscriptAppendHeader = match value::decode(&body, minor) {
-                    Ok(header) => header,
-                    Err(error) => {
-                        reject_invalid(
-                            &mut guard,
-                            &mut stream,
-                            &format!("invalid append header: {error}"),
-                        )
-                        .await;
-                        break;
-                    }
-                };
+                let header: TranscriptAppendHeader =
+                    match message_codec::decode::<msg::TranscriptAppendHeader>(&body, minor) {
+                        Ok(header) => header,
+                        Err(error) => {
+                            reject_invalid(
+                                &mut guard,
+                                &mut stream,
+                                &format!("invalid append header: {error}"),
+                            )
+                            .await;
+                            break;
+                        }
+                    };
                 let payload_frame = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
@@ -223,9 +225,8 @@ pub(crate) async fn serve(
                         );
                     }
                 }
-                if write_message(
+                if write_message::<msg::TranscriptAck>(
                     &mut stream,
-                    MessageKind::TranscriptAck,
                     &TranscriptAck {
                         through_offset: appended.through_offset,
                     },
@@ -237,9 +238,7 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::ExecGap => {
-                let Ok(gap) =
-                    value::decode::<remote_exec_proto::wire_contract::GapInfo>(&body, minor)
-                else {
+                let Ok(gap) = message_codec::decode::<msg::ExecGap>(&body, minor) else {
                     reject_invalid(&mut guard, &mut stream, "invalid transcript gap").await;
                     break;
                 };
@@ -270,9 +269,8 @@ pub(crate) async fn serve(
                 let Ok((_, total)) = store.offsets(&session_id).await else {
                     break;
                 };
-                if write_message(
+                if write_message::<msg::TranscriptAck>(
                     &mut stream,
-                    MessageKind::TranscriptAck,
                     &TranscriptAck {
                         through_offset: total,
                     },
@@ -284,7 +282,7 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::TranscriptRead => {
-                let Ok(read) = value::decode::<TranscriptRead>(&body, minor) else {
+                let Ok(read) = message_codec::decode::<msg::TranscriptRead>(&body, minor) else {
                     reject_invalid(&mut guard, &mut stream, "invalid transcript read").await;
                     break;
                 };
@@ -309,9 +307,8 @@ pub(crate) async fn serve(
                 let total = chunk.total_bytes;
                 let bytes = chunk.bytes;
                 let length = bytes.len() as u64;
-                if write_message(
+                if write_message::<msg::TranscriptReadResult>(
                     &mut stream,
-                    MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
                         from_offset: from,
                         file_offset,
@@ -332,27 +329,24 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::TranscriptSeal => {
-                let seal: TranscriptSeal = match value::decode(&body, minor) {
-                    Ok(seal) => seal,
-                    Err(error) => {
-                        reject_invalid(
-                            &mut guard,
-                            &mut stream,
-                            &format!("invalid transcript seal: {error}"),
-                        )
-                        .await;
-                        break;
-                    }
-                };
+                let seal: TranscriptSeal =
+                    match message_codec::decode::<msg::TranscriptSeal>(&body, minor) {
+                        Ok(seal) => seal,
+                        Err(error) => {
+                            reject_invalid(
+                                &mut guard,
+                                &mut stream,
+                                &format!("invalid transcript seal: {error}"),
+                            )
+                            .await;
+                            break;
+                        }
+                    };
                 match store.seal(&session_id, &seal).await {
                     Ok(()) => {
-                        if write_message(
-                            &mut stream,
-                            MessageKind::TranscriptSealed,
-                            &TranscriptSealed {},
-                        )
-                        .await
-                        .is_ok()
+                        if write_message::<msg::TranscriptSealed>(&mut stream, &TranscriptSealed {})
+                            .await
+                            .is_ok()
                         {
                             let _ = guard.finish_ref(&mut stream).await;
                         }

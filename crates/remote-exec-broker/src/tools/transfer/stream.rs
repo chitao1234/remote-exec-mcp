@@ -1,5 +1,7 @@
 //! One coordinator owns each transfer, its cancellation, and both framed streams.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -8,13 +10,13 @@ use std::time::Duration;
 use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value::{self, Value};
+use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferSourceType};
 use remote_exec_proto::wire_contract::{
-    DestinationState, EntryEnd, EntryStart, ExportOpen, ImportOpen, Root, RootKind, RootStart,
-    TransferAccept, TransferComplete, TransferMode,
+    DestinationState, ExportOpen, ImportOpen, Root, RootKind, TransferAccept, TransferComplete,
+    TransferMode,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -184,12 +186,7 @@ async fn relay<
 ) -> Result<TransferComplete, DomainError> {
     let source_minor = FrameRead::protocol_minor(&source);
     let destination_minor = FrameRead::protocol_minor(&destination);
-    let initial = queue_tlv(
-        &mut source,
-        MessageKind::TransferAccept,
-        accept,
-        source_minor,
-    );
+    let initial = queue_tlv::<msg::TransferAccept, _>(&mut source, accept, source_minor);
     let mut source = Some(source);
     let mut source_complete = false;
     let mut warnings = Vec::new();
@@ -208,12 +205,9 @@ async fn relay<
             source.take();
             if !abort_queued && !destination.frame_pending() {
                 let wire = remote_exec_mux::domain_to_wire(error);
-                if let Err(cleanup_error) = queue_tlv(
-                    &mut destination,
-                    MessageKind::Error,
-                    &wire,
-                    destination_minor,
-                ) {
+                if let Err(cleanup_error) =
+                    queue_tlv::<msg::Error, _>(&mut destination, &wire, destination_minor)
+                {
                     return Err(unconfirmed(failure.take().unwrap(), Some(cleanup_error)));
                 }
                 abort_queued = true;
@@ -241,13 +235,14 @@ async fn relay<
                     .unwrap_or_else(|error| unconfirmed(error, None)));
             }
             Event::Destination(Ok((MessageKind::TransferComplete, body))) => {
-                let mut complete: TransferComplete = value::decode(&body, destination_minor)
-                    .map_err(|error| {
-                        unconfirmed(
-                            invalid_input(format!("invalid destination completion: {error}")),
-                            None,
-                        )
-                    })?;
+                let mut complete: TransferComplete =
+                    message_codec::decode::<msg::TransferComplete>(&body, destination_minor)
+                        .map_err(|error| {
+                            unconfirmed(
+                                invalid_input(format!("invalid destination completion: {error}")),
+                                None,
+                            )
+                        })?;
                 if !source_complete
                     || !matches!(
                         complete.destination_state,
@@ -294,17 +289,17 @@ async fn relay<
             Event::Source(Ok((kind, body))) => {
                 let validated = match kind {
                     MessageKind::RootStart => {
-                        transcode::<RootStart>(&body, source_minor, destination_minor)
+                        transcode::<msg::RootStart>(&body, source_minor, destination_minor)
                     }
                     MessageKind::EntryStart => {
-                        transcode::<EntryStart>(&body, source_minor, destination_minor)
+                        transcode::<msg::EntryStart>(&body, source_minor, destination_minor)
                     }
                     MessageKind::EntryEnd => {
-                        transcode::<EntryEnd>(&body, source_minor, destination_minor)
+                        transcode::<msg::EntryEnd>(&body, source_minor, destination_minor)
                     }
-                    MessageKind::RawData => Ok(body),
+                    MessageKind::RawData => Ok((MessageKind::RawData, body)),
                     MessageKind::TransferComplete => {
-                        match value::decode::<TransferComplete>(&body, source_minor) {
+                        match message_codec::decode::<msg::TransferComplete>(&body, source_minor) {
                             Ok(complete) => {
                                 source_complete = true;
                                 warnings = complete.warnings.clone();
@@ -316,8 +311,12 @@ async fn relay<
                                     }
                                 }
                                 source.take();
-                                value::encode(&complete, destination_minor)
-                                    .map_err(|error| invalid_input(error.to_string()))
+                                message_codec::encode::<msg::TransferComplete>(
+                                    &complete,
+                                    destination_minor,
+                                )
+                                .map(message_codec::EncodedMessage::into_parts)
+                                .map_err(|error| invalid_input(error.to_string()))
                             }
                             Err(error) => {
                                 Err(invalid_input(format!("invalid source completion: {error}")))
@@ -337,7 +336,7 @@ async fn relay<
                         failure = Some(error);
                         cleanup_deadline = Some(Instant::now() + cleanup_timeout);
                     }
-                    Ok(body) => {
+                    Ok((kind, body)) => {
                         if let Err(error) = destination.enqueue_frame(kind, &body) {
                             return Err(unconfirmed(frame_error("destination", error), None));
                         }
@@ -348,28 +347,29 @@ async fn relay<
     }
 }
 
-fn transcode<T: Value>(
+fn transcode<M: TlvMessage>(
     body: &[u8],
     source_minor: u16,
     destination_minor: u16,
-) -> Result<Vec<u8>, DomainError> {
-    let value: T = value::decode(body, source_minor)
+) -> Result<(MessageKind, Vec<u8>), DomainError> {
+    let value = message_codec::decode::<M>(body, source_minor)
         .map_err(|error| invalid_input(format!("invalid transfer source message: {error}")))?;
-    value::encode(&value, destination_minor).map_err(|error| {
-        invalid_input(format!("unsupported transfer destination message: {error}"))
-    })
+    message_codec::encode::<M>(&value, destination_minor)
+        .map(message_codec::EncodedMessage::into_parts)
+        .map_err(|error| {
+            invalid_input(format!("unsupported transfer destination message: {error}"))
+        })
 }
 
-fn queue_tlv<T: Value, W: FrameWrite>(
+fn queue_tlv<M: TlvMessage, W: FrameWrite>(
     writer: &mut W,
-    kind: MessageKind,
-    value: &T,
+    value: &M::Payload,
     minor: u16,
 ) -> Result<(), DomainError> {
-    let body = value::encode(value, minor)
+    let message = message_codec::encode::<M>(value, minor)
         .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))?;
     writer
-        .enqueue_frame(kind, &body)
+        .enqueue_frame(message.kind(), message.body())
         .map_err(|error| frame_error("outbound", error))
 }
 
@@ -434,7 +434,7 @@ fn cancelled() -> DomainError {
 }
 
 fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, DomainError> {
-    value::decode::<remote_exec_proto::wire_contract::Error>(body, minor)
+    message_codec::decode::<msg::Error>(body, minor)
         .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
         .map_err(|error| invalid_input(format!("invalid transfer error: {error}")))
 }

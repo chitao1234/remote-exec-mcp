@@ -1,5 +1,7 @@
 //! Daemon-side yamux forwarding.
 
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -10,7 +12,6 @@ use std::task::{Context, Poll};
 use remote_exec_mux::{FrameWrite, MuxHandle, MuxStream, read_frame, write_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::system_error;
 use remote_exec_proto::wire_contract::{
@@ -905,7 +906,7 @@ async fn run_tcp_listener(
         };
         let written = tokio::select! {
             _ = cancel.cancelled() => break,
-            written = write_message(&mut stream, MessageKind::ForwardAccept, &accept) => written,
+            written = write_message::<msg::ForwardAccept>(&mut stream, &accept) => written,
         };
         if let Err(error) = written {
             tracing::debug!(forward_id = %forward_id, %error, "forward accept preface failed");
@@ -1003,7 +1004,7 @@ async fn run_udp_listener(
     };
     let preface = tokio::select! {
         _ = cancel.cancelled() => return,
-        result = write_message(&mut stream, MessageKind::ForwardAccept, &accept) => result,
+        result = write_message::<msg::ForwardAccept>(&mut stream, &accept) => result,
     };
     if let Err(error) = preface {
         tracing::debug!(forward_id = %forward_id, %error, "UDP forward preface failed");
@@ -1114,9 +1115,8 @@ async fn write_datagram(
     peer: &str,
     bytes: &[u8],
 ) -> Result<(), remote_exec_mux::FrameError> {
-    write_message(
+    write_message::<msg::DatagramHeader>(
         stream,
-        MessageKind::DatagramHeader,
         &DatagramHeader {
             peer: peer.to_string(),
             length: bytes.len() as u32,
@@ -1279,7 +1279,8 @@ fn decode_datagram_frame(
 ) -> Result<Option<(String, Vec<u8>)>, ()> {
     match kind {
         MessageKind::DatagramHeader if pending.is_none() => {
-            let header: DatagramHeader = value::decode(&body, minor).map_err(|_| ())?;
+            let header: DatagramHeader =
+                message_codec::decode::<msg::DatagramHeader>(&body, minor).map_err(|_| ())?;
             if header.length > 65_536 {
                 return Err(());
             }

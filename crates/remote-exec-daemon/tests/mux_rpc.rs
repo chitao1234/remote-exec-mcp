@@ -1,5 +1,5 @@
 use crate::support::rpc_codec::read_response_json;
-use remote_exec_mux::{MuxState, RpcOperation};
+use remote_exec_mux::MuxState;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWriteRequest};
 
@@ -22,7 +22,7 @@ async fn mux_welcome_metadata_and_exec_round_trip() {
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "printf mux-ok".to_string(),
                 workdir: None,
@@ -32,7 +32,7 @@ async fn mux_welcome_metadata_and_exec_round_trip() {
             }),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecOpen)
+    let response: ExecControlResponse = read_response_json(&mut stream, MessageKind::ExecOpen)
         .await
         .unwrap();
     assert!(!response.daemon_session_id.is_empty());
@@ -49,7 +49,7 @@ async fn mux_invalid_request_returns_structured_error() {
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
 
     let mut stream = mux.write_raw(MessageKind::ExecOpen, b"not-json").await;
-    let error = read_response_json::<serde_json::Value>(&mut stream, RpcOperation::ExecOpen)
+    let error = read_response_json::<serde_json::Value>(&mut stream, MessageKind::ExecOpen)
         .await
         .expect_err("invalid request must fail");
     let message = error.to_string();
@@ -87,7 +87,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 
     let mut stream = broker_a
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
@@ -97,7 +97,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             }),
         )
         .await;
-    let started: ExecControlResponse = read_response_json(&mut stream, RpcOperation::ExecOpen)
+    let started: ExecControlResponse = read_response_json(&mut stream, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut stream).await;
@@ -105,7 +105,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 
     let mut stream = broker_b
         .write_request(
-            RpcOperation::ExecWrite,
+            MessageKind::ExecWriteRequest,
             &ExecWriteRequest {
                 daemon_session_id: daemon_session_id.clone(),
                 chars: String::new(),
@@ -113,14 +113,15 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             },
         )
         .await;
-    let error = read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
-        .await
-        .expect_err("broker B must not access broker A's session");
+    let error =
+        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
+            .await
+            .expect_err("broker B must not access broker A's session");
     assert!(error.to_string().contains("unauthorized"), "{error}");
 
     let mut stream = broker_a
         .write_request(
-            RpcOperation::ExecWrite,
+            MessageKind::ExecWriteRequest,
             &ExecWriteRequest {
                 daemon_session_id,
                 chars: String::new(),
@@ -128,7 +129,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             },
         )
         .await;
-    read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
+    read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
         .await
         .expect("broker A should still access its own session");
 }
@@ -136,7 +137,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecControlResponse {
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
@@ -146,7 +147,7 @@ async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecContr
             }),
         )
         .await;
-    let response = read_response_json(&mut stream, RpcOperation::ExecOpen)
+    let response = read_response_json(&mut stream, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut stream).await;
@@ -176,7 +177,7 @@ async fn global_session_cap_evicts_same_broker_session() {
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecWrite,
+            MessageKind::ExecWriteRequest,
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
@@ -185,7 +186,7 @@ async fn global_session_cap_evicts_same_broker_session() {
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
+        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );
@@ -208,7 +209,7 @@ async fn broker_session_quota_evicts_same_broker_session() {
 
     let mut stream = mux
         .write_request(
-            RpcOperation::ExecWrite,
+            MessageKind::ExecWriteRequest,
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
@@ -217,7 +218,7 @@ async fn broker_session_quota_evicts_same_broker_session() {
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, RpcOperation::ExecWrite)
+        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );
@@ -307,7 +308,7 @@ async fn incomplete_rpc_request_cannot_execute_its_mutation() {
         if complete {
             stream.write_all(&bytes[bytes.len() - 1..]).await.unwrap();
             let response: FileWriteResponse =
-                read_response_json(&mut stream, RpcOperation::FileWrite)
+                read_response_json(&mut stream, MessageKind::FileWriteRequest)
                     .await
                     .unwrap();
             assert!(response.created);
@@ -315,7 +316,7 @@ async fn incomplete_rpc_request_cannot_execute_its_mutation() {
         } else {
             stream.shutdown().await.unwrap();
             assert!(
-                read_response_json::<FileWriteResponse>(&mut stream, RpcOperation::FileWrite)
+                read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteRequest)
                     .await
                     .is_err()
             );
@@ -337,11 +338,13 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
         content: "a complete request survives request-side FIN".into(),
         max_bytes: 100,
     };
-    let mut stream = mux.write_request(RpcOperation::FileWrite, &request).await;
+    let mut stream = mux
+        .write_request(MessageKind::FileWriteRequest, &request)
+        .await;
     stream.shutdown().await.unwrap();
     let response: FileWriteResponse = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        read_response_json(&mut stream, RpcOperation::FileWrite),
+        read_response_json(&mut stream, MessageKind::FileWriteRequest),
     )
     .await
     .expect("half-closing the request must not prevent a response")

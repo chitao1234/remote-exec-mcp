@@ -1,8 +1,9 @@
 //! Hello/Welcome handshake helpers.
 
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::id_tlv::value;
-use remote_exec_proto::wire_contract::{Error as WireError, Hello, Welcome};
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
+use remote_exec_proto::wire_contract::{Hello, Welcome};
 
 use crate::error::MuxError;
 use crate::frame::{read_frame, write_frame, write_message};
@@ -53,7 +54,7 @@ pub async fn read_welcome(stream: &mut MuxStream) -> Result<Welcome, MuxError> {
 }
 
 pub(crate) fn remote_error(body: &[u8], operation: &str, minor: u16) -> MuxError {
-    match value::decode::<WireError>(body, minor) {
+    match message_codec::decode::<msg::Error>(body, minor) {
         Ok(error) => MuxError::Protocol(format!(
             "{operation} failed: {} ({})",
             error.message, error.code
@@ -65,9 +66,8 @@ pub(crate) fn remote_error(body: &[u8], operation: &str, minor: u16) -> MuxError
 /// Commit a validated candidate on its original handshake stream.
 pub async fn activate(stream: &mut MuxStream, connection_id: &str) -> Result<(), MuxError> {
     let guard = stream.abort_guard();
-    write_message(
+    write_message::<msg::Activate>(
         stream,
-        MessageKind::Activate,
         &remote_exec_proto::wire_contract::Activate {
             connection_id: connection_id.to_string(),
         },
@@ -81,7 +81,7 @@ pub async fn activate(stream: &mut MuxStream, connection_id: &str) -> Result<(),
         return Err(MuxError::Protocol("expected Activated".into()));
     }
     let reply: remote_exec_proto::wire_contract::Activated =
-        value::decode(&body, stream.protocol_minor())?;
+        message_codec::decode::<msg::Activated>(&body, stream.protocol_minor())?;
     if reply.connection_id != connection_id {
         return Err(MuxError::Protocol(
             "activation acknowledgement belongs to another connection".into(),

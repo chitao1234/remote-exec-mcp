@@ -2,7 +2,7 @@ use remote_exec_test_support::wire_fixture::write_json;
 use std::time::Duration;
 
 use crate::support::rpc_codec::read_response_json;
-use remote_exec_mux::RpcOperation;
+
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::Activate;
 
@@ -21,7 +21,7 @@ async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business(
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            read_response_json::<serde_json::Value>(&mut premature, RpcOperation::FileRead),
+            read_response_json::<serde_json::Value>(&mut premature, MessageKind::FileReadRequest),
         )
         .await
         .is_err(),

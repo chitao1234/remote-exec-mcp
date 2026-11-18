@@ -113,7 +113,7 @@ async fn normal_response_fin_and_drop_preserve_the_response_for_a_late_reader() 
 }
 
 #[tokio::test]
-async fn json_response_validation_aborts_bad_bodies_but_preserves_typed_errors() {
+async fn typed_response_validation_aborts_bad_bodies_but_preserves_typed_errors() {
     use remote_exec_mux::{RpcError, RpcOperation, read_response_tlv, write_error, write_frame};
     use remote_exec_proto::error::Error as DomainError;
     use remote_exec_proto::rpc::RpcErrorCode;
@@ -143,9 +143,8 @@ async fn json_response_validation_aborts_bad_bodies_but_preserves_typed_errors()
             .unwrap();
         }
         response.shutdown().await.unwrap();
-        let result = read_response_tlv::<remote_exec_proto::rpc::FileReadResponse>(
+        let result = read_response_tlv::<remote_exec_proto::generated::messages::rpc::FileRead>(
             &mut request,
-            RpcOperation::FileRead,
         )
         .await;
         if remote_error {
@@ -477,7 +476,10 @@ async fn cancelling_the_shared_rpc_response_wait_after_request_fin_aborts_the_st
     let mut fin = [0; 1];
     assert_eq!(peer.read(&mut fin).await.unwrap(), 0);
     let waiting = tokio::spawn(async move {
-        remote_exec_mux::read_response(&mut request, remote_exec_mux::RpcOperation::FileRead).await
+        remote_exec_mux::read_response::<remote_exec_proto::generated::messages::rpc::FileRead>(
+            &mut request,
+        )
+        .await
     });
     client.ping(Duration::from_secs(2)).await.unwrap();
     waiting.abort();

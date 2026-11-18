@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::rpc_codec::read_response_json;
+use remote_exec_proto::generated::contract::MessageKind;
 
 const EXPECTED_ENV_OVERLAY_OUTPUT: &str = "dumb|1|cat|cat|1|C|en_US.UTF-8|";
 const ENV_OVERLAY_COMMAND: &str = "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$CODEX_CI\" \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"";
@@ -710,14 +711,13 @@ async fn exec_write_rejects_zero_pty_size() {
 
 #[tokio::test]
 async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
-    use remote_exec_mux::RpcOperation;
     use remote_exec_proto::rpc::ExecControlResponse;
     use std::time::Duration;
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = fixture.connect_mux().await;
     let mut slow = mux
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 serde_json::from_value(
                     serde_json::to_value(unix_start_request("sleep 30", true, None)).unwrap(),
@@ -726,14 +726,14 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             ),
         )
         .await;
-    let slow_response: ExecControlResponse = read_response_json(&mut slow, RpcOperation::ExecOpen)
+    let slow_response: ExecControlResponse = read_response_json(&mut slow, MessageKind::ExecOpen)
         .await
         .unwrap();
     crate::support::exec::accept_start(&mut slow).await;
     let slow = slow_response;
     let mut fast = mux
         .write_request(
-            RpcOperation::ExecOpen,
+            MessageKind::ExecOpen,
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 serde_json::from_value(
                     serde_json::to_value(unix_start_request(
@@ -747,7 +747,7 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             ),
         )
         .await;
-    let fast_response: ExecControlResponse = read_response_json(&mut fast, RpcOperation::ExecOpen)
+    let fast_response: ExecControlResponse = read_response_json(&mut fast, MessageKind::ExecOpen)
         .await
         .unwrap();
     crate::support::exec::accept_start(&mut fast).await;
@@ -758,7 +758,7 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
     ] {
         let mut request = mux
             .write_request(
-                RpcOperation::ExecWrite,
+                MessageKind::ExecWriteRequest,
                 &ExecWriteRequest {
                     daemon_session_id: id.clone(),
                     chars: chars.to_string(),
@@ -769,7 +769,7 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             .await;
         let ack: ExecControlResponse = tokio::time::timeout(
             Duration::from_secs(1),
-            read_response_json(&mut request, RpcOperation::ExecWrite),
+            read_response_json(&mut request, MessageKind::ExecWriteRequest),
         )
         .await
         .expect("write ACK must be immediate")

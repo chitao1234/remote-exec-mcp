@@ -151,8 +151,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.patch_apply(req).await
         } else {
             self.link
-                .rpc_with_timeout(
-                    remote_exec_mux::RpcOperation::PatchApply,
+                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::PatchApply>(
                     req,
                     self.request_timeout(),
                 )
@@ -167,8 +166,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.image_read(req).await
         } else {
             self.link
-                .rpc_with_timeout(
-                    remote_exec_mux::RpcOperation::ImageRead,
+                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::ImageRead>(
                     req,
                     self.request_timeout(),
                 )
@@ -183,8 +181,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_read(req).await
         } else {
             self.link
-                .rpc_with_timeout(
-                    remote_exec_mux::RpcOperation::FileRead,
+                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileRead>(
                     req,
                     self.request_timeout(),
                 )
@@ -199,8 +196,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_write(req).await
         } else {
             self.link
-                .rpc_with_timeout(
-                    remote_exec_mux::RpcOperation::FileWrite,
+                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileWrite>(
                     req,
                     self.request_timeout(),
                 )
@@ -215,8 +211,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_edit(req).await
         } else {
             self.link
-                .rpc_with_timeout(
-                    remote_exec_mux::RpcOperation::FileEdit,
+                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileEdit>(
                     req,
                     self.request_timeout(),
                 )

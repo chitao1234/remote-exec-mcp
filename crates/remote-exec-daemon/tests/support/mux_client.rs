@@ -91,11 +91,7 @@ impl TestMux {
         remote_exec_test_support::wire_fixture::decode(&body).unwrap()
     }
 
-    pub async fn write_request<T: Serialize>(
-        &self,
-        operation: remote_exec_mux::RpcOperation,
-        value: &T,
-    ) -> MuxStream {
+    pub async fn write_request<T: Serialize>(&self, kind: MessageKind, value: &T) -> MuxStream {
         let mut stream = self
             .client
             .open_stream()
@@ -104,8 +100,8 @@ impl TestMux {
             .with_protocol_minor(self.welcome.protocol_minor);
         remote_exec_mux::write_frame(
             &mut stream,
-            operation.request_kind(),
-            &super::rpc_codec::encode_request(operation.request_kind(), value),
+            kind,
+            &super::rpc_codec::encode_request(kind, value),
         )
         .await
         .unwrap();
@@ -152,14 +148,13 @@ impl TestMux {
     /// A typed rejection on an unrelated RPC proves that a partial business
     /// stream did not block request dispatch. This performs no filesystem I/O.
     pub async fn assert_alive(&self) {
-        let operation = remote_exec_mux::RpcOperation::FileRead;
-        let mut stream = self.write_raw(operation.request_kind(), &[]).await;
+        let kind = MessageKind::FileReadRequest;
+        let mut stream = self.write_raw(kind, &[]).await;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            remote_exec_mux::read_response_tlv::<remote_exec_proto::rpc::FileReadResponse>(
-                &mut stream,
-                operation,
-            ),
+            remote_exec_mux::read_response_tlv::<
+                remote_exec_proto::generated::messages::rpc::FileRead,
+            >(&mut stream),
         )
         .await
         .unwrap()

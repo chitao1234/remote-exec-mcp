@@ -1,4 +1,5 @@
 use super::rpc_codec::read_response_json;
+use remote_exec_proto::generated::contract::MessageKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -149,7 +150,7 @@ impl DaemonFixture {
         let operation = operation_for_path(path);
         let io = connect_io(self.addr, self.tls.as_ref()).await?;
         let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
-        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+        let mut stream = if operation == MessageKind::ExecOpen {
             let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
             mux.write_request(
                 operation,
@@ -162,7 +163,7 @@ impl DaemonFixture {
         let response = read_response_json(&mut stream, operation)
             .await
             .map_err(|error| anyhow::anyhow!(error))?;
-        if operation == remote_exec_mux::RpcOperation::ExecOpen {
+        if operation == MessageKind::ExecOpen {
             super::exec::accept_start(&mut stream).await;
         }
         Ok(response)
@@ -178,7 +179,7 @@ impl DaemonFixture {
             &self.broker_id,
         )
         .await;
-        let mut stream = if operation == remote_exec_mux::RpcOperation::ExecOpen {
+        let mut stream = if operation == MessageKind::ExecOpen {
             let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
             mux.write_request(
                 operation,
@@ -202,15 +203,15 @@ fn unique_broker_id() -> String {
     format!("daemon-test-{}", uuid::Uuid::new_v4())
 }
 
-fn operation_for_path(path: &str) -> remote_exec_mux::RpcOperation {
+fn operation_for_path(path: &str) -> MessageKind {
     match path {
-        "/v1/exec/start" => remote_exec_mux::RpcOperation::ExecOpen,
-        "/v1/exec/write" => remote_exec_mux::RpcOperation::ExecWrite,
-        "/v1/patch/apply" => remote_exec_mux::RpcOperation::PatchApply,
-        "/v1/image/read" => remote_exec_mux::RpcOperation::ImageRead,
-        "/v1/file/read" => remote_exec_mux::RpcOperation::FileRead,
-        "/v1/file/write" => remote_exec_mux::RpcOperation::FileWrite,
-        "/v1/file/edit" => remote_exec_mux::RpcOperation::FileEdit,
+        "/v1/exec/start" => MessageKind::ExecOpen,
+        "/v1/exec/write" => MessageKind::ExecWriteRequest,
+        "/v1/patch/apply" => MessageKind::PatchApplyRequest,
+        "/v1/image/read" => MessageKind::ImageReadRequest,
+        "/v1/file/read" => MessageKind::FileReadRequest,
+        "/v1/file/write" => MessageKind::FileWriteRequest,
+        "/v1/file/edit" => MessageKind::FileEditRequest,
         other => panic!("unsupported daemon test RPC path `{other}`"),
     }
 }
