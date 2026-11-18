@@ -1,9 +1,7 @@
 //! Read-only inspection of private store records for behavioral tests.
-use remote_exec_proto::id_tlv::{
-    store::{self, Record},
-    value::Binary,
-};
-use remote_exec_proto::wire_contract::{BrokerCompletion, ExecCloseCause, TranscriptSeal};
+use remote_exec_proto::generated::store_layouts::broker_sessions::{DeliveryKind, Root};
+use remote_exec_proto::id_tlv::store::{self, Record};
+use remote_exec_proto::wire_contract::TranscriptSeal;
 
 pub fn transcript_metadata(path: &std::path::Path) -> anyhow::Result<serde_json::Value> {
     let bytes = store::read_file(path)?;
@@ -23,31 +21,30 @@ pub fn transcript_metadata(path: &std::path::Path) -> anyhow::Result<serde_json:
 }
 
 pub fn sessions(bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let (_, body) = store::decode_file(bytes, b"REXSESS\0", 1)?;
-    let fields = Record::decode(body)?;
-    let mut sessions = serde_json::Map::new();
-    for bytes in fields.required::<Vec<Binary>>(2)? {
-        let record = Record::decode(&bytes.0)?;
-        let id: String = record.required(1)?;
-        let delivery = match record.required::<u8>(9)? {
-            1 => "pending",
-            2 => "terminal_delivered",
-            _ => anyhow::bail!("invalid fixture delivery"),
-        };
-        sessions.insert(
-            id.clone(),
-            serde_json::json!({
-                "session_id": id,
-                "target": record.required::<String>(2)?,
-                "daemon_id": record.required::<String>(3)?,
-                "daemon_session_id": record.required::<String>(4)?,
-                "daemon_instance_id": record.required::<String>(5)?,
-                "captured_through": record.required::<u64>(7)?,
-                "completion": record.optional::<BrokerCompletion>(8)?,
-                "delivery": { "kind": delivery, "through_offset": record.required::<u64>(10)? },
-                "intent": record.optional::<ExecCloseCause>(11)?,
-            }),
-        );
-    }
-    Ok(serde_json::json!({"broker_id": fields.required::<String>(1)?, "sessions": sessions}))
+    let (_, root) = Root::decode_file(bytes)?;
+    let sessions = root
+        .sessions
+        .into_iter()
+        .map(|record| {
+            let delivery = match record.delivery_kind {
+                DeliveryKind::Pending => "pending",
+                DeliveryKind::TerminalDelivered => "terminal_delivered",
+            };
+            (
+                record.session_id.clone(),
+                serde_json::json!({
+                    "session_id": record.session_id,
+                    "target": record.target,
+                    "daemon_id": record.daemon_id,
+                    "daemon_session_id": record.daemon_session_id,
+                    "daemon_instance_id": record.daemon_instance_id,
+                    "captured_through": record.captured_through,
+                    "completion": record.completion,
+                    "delivery": { "kind": delivery, "through_offset": record.delivered_through },
+                    "intent": record.intent,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Ok(serde_json::json!({"broker_id": root.broker_id, "sessions": sessions}))
 }

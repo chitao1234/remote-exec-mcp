@@ -1,0 +1,107 @@
+# Private disk layouts, independently versioned from the live protocol.
+# IDs and enum values are explicit. Keep existing bytes when editing a layout.
+# No filesystem paths, runtime state or transaction policies belong here.
+
+[store.BrokerSessions]
+module = "broker_sessions"
+magic = "REXSESS\u0000"
+major = 1
+minor = 0
+root = "Root"
+
+[[store.BrokerSessions.enum]]
+name = "DeliveryKind"
+variants = { Pending = 1, TerminalDelivered = 2 }
+
+[[store.BrokerSessions.enum]]
+name = "EndpointKind"
+variants = { EmbeddedLocal = 1, Daemon = 2 }
+
+[[store.BrokerSessions.record]]
+name = "Session"
+fields = [
+  { name = "session_id", id = 1, type = "string", presence = "required" },
+  { name = "target", id = 2, type = "string", presence = "required" },
+  { name = "daemon_id", id = 3, type = "string", presence = "required" },
+  { name = "daemon_session_id", id = 4, type = "string", presence = "required" },
+  { name = "daemon_instance_id", id = 5, type = "string", presence = "required" },
+  { name = "session_command", id = 6, type = "string", presence = "required" },
+  { name = "captured_through", id = 7, type = "u64", presence = "required" },
+  { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional", preserve_raw = true },
+  { name = "delivery_kind", id = 9, type = "DeliveryKind", presence = "required" },
+  { name = "delivered_through", id = 10, type = "u64", presence = "required" },
+  { name = "intent", id = 11, type = "ExecCloseCause", presence = "optional" },
+  { name = "last_used_order", id = 12, type = "u64", presence = "required" },
+  { name = "endpoint_kind", id = 13, type = "EndpointKind", presence = "required" },
+  { name = "endpoint_daemon_id", id = 14, type = "string", presence = "optional" },
+]
+
+[[store.BrokerSessions.record]]
+name = "Root"
+fields = [
+  { name = "broker_id", id = 1, type = "string", presence = "required" },
+  { name = "sessions", id = 2, type = "Session[]", presence = "required" },
+  { name = "next_use_order", id = 3, type = "u64", presence = "required" },
+]
+
+[store.RustTranscript]
+module = "rust_transcript"
+magic = "REXTRSR\u0000"
+major = 1
+minor = 0
+root = "Root"
+# Unix timestamps and a closed numeric gap reason are specific to this store.
+
+[[store.RustTranscript.enum]]
+name = "GapReason"
+variants = { TranscriptTrim = 1, ReplayOverflow = 2, SinkOutage = 3 }
+
+[[store.RustTranscript.record]]
+name = "Gap"
+fields = [
+  { name = "from_offset", id = 1, type = "u64", presence = "required" },
+  { name = "to_offset", id = 2, type = "u64", presence = "required" },
+  { name = "reason", id = 3, type = "GapReason", presence = "required" },
+]
+
+[[store.RustTranscript.record]]
+name = "Root"
+fields = [
+  { name = "id", id = 1, type = "string", presence = "required" },
+  { name = "total_bytes", id = 2, type = "u64", presence = "required" },
+  { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
+  { name = "created_at_ms", id = 5, type = "u64", presence = "required" },
+  { name = "last_touched_ms", id = 6, type = "u64", presence = "required" },
+  { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+]
+
+[store.CppTranscript]
+module = "cpp_transcript"
+magic = "REXTRSC\u0000"
+major = 1
+minor = 0
+root = "Root"
+cpp = true
+# C++ retains monotonic timestamps and string reasons. Do not merge this store
+# with RustTranscript: sharing generation does not promise disk interchange.
+
+[[store.CppTranscript.record]]
+name = "Gap"
+fields = [
+  { name = "from_offset", id = 1, type = "u64", presence = "required" },
+  { name = "to_offset", id = 2, type = "u64", presence = "required" },
+  { name = "reason", id = 3, type = "string", presence = "required" },
+]
+
+[[store.CppTranscript.record]]
+name = "Root"
+fields = [
+  { name = "id", id = 1, type = "string", presence = "required" },
+  { name = "total_bytes", id = 2, type = "u64", presence = "required" },
+  { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
+  { name = "created_at_ms", id = 5, type = "u64", presence = "required" },
+  { name = "last_touched_ms", id = 6, type = "u64", presence = "required" },
+  { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+]

@@ -1,9 +1,11 @@
 //! The broker's authority for captured results, caller delivery, and close intent.
 use anyhow::Context;
-use remote_exec_proto::id_tlv::{
-    store::{self, Record},
-    value::{self, Binary},
+use remote_exec_proto::generated::store_layouts::broker_sessions::{
+    self as layout, DeliveryKind, EndpointKind,
 };
+use remote_exec_proto::id_tlv::store::{self, Record};
+#[cfg(test)]
+use remote_exec_proto::id_tlv::value::{self, Binary};
 use remote_exec_proto::wire_contract::{BrokerCompletion, ExecCloseCause};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,8 +15,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, Notify, watch};
 
 // Private session metadata has its own schema; it does not negotiate wire versions.
-const STORE_MAGIC: &[u8; 8] = b"REXSESS\0";
-const STORE_MAJOR: u16 = 1;
+#[cfg(test)]
+const STORE_MAGIC: &[u8; 8] = layout::MAGIC;
+#[cfg(test)]
+const STORE_MAJOR: u16 = layout::MAJOR;
 pub(crate) const STORE_FILE_NAME: &str = "sessions.tlv";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -145,7 +149,7 @@ impl Default for SessionStore {
                 .join(format!("broker-sessions-{}", uuid::Uuid::new_v4()))
                 .join(STORE_FILE_NAME),
             StoreFile {
-                schema_minor: 0,
+                schema_minor: layout::CURRENT_MINOR,
                 persistent_fields: Record::default(),
                 broker_id: "broker-test".into(),
                 sessions: BTreeMap::new(),
@@ -204,7 +208,7 @@ impl SessionStore {
                     legacy.display()
                 );
                 StoreFile {
-                    schema_minor: 0,
+                    schema_minor: layout::CURRENT_MINOR,
                     persistent_fields: Record::default(),
                     broker_id: broker_id.into(),
                     sessions: BTreeMap::new(),
@@ -585,123 +589,88 @@ impl SessionStore {
         .await
     }
 }
-// Field IDs are explicit and never renumbered. Store: 1 broker, 2 records,
-// 3 usage order. Session: 1 public ID, 2 target, 3 daemon, 4 source ID,
-// 5 instance, 6 command, 7 capture, 8 completion, 9 delivery kind,
-// 10 delivered cursor, 11 close intent, 12 usage order, 13 endpoint kind,
-// 14 endpoint daemon. Unknown fields remain attached to their record.
-fn encode_session(session: &SessionRecord) -> std::io::Result<Binary> {
-    let mut out = session.persistent_fields.clone();
-    out.set(1, &session.session_id)?;
-    out.set(2, &session.target)?;
-    out.set(3, &session.daemon_id)?;
-    out.set(4, &session.daemon_session_id)?;
-    out.set(5, &session.daemon_instance_id)?;
-    out.set(6, &session.session_command)?;
-    out.set(7, &session.captured_through)?;
-    if let Some(completion) = &session.completion {
-        out.set(8, completion)?;
-    } else {
-        out.remove(8);
-    }
-    out.set(
-        9,
-        &if session.delivery.terminal_delivered() {
-            2u8
+// These adapters own the runtime semantics; the generated layout owns field
+// assignments, presence, enum encoding and unknown/raw preservation.
+fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
+    let (endpoint_kind, endpoint_daemon_id) = match &session.transcript_endpoint {
+        TranscriptEndpoint::EmbeddedLocal => (EndpointKind::EmbeddedLocal, None),
+        TranscriptEndpoint::Daemon { daemon_id } => (EndpointKind::Daemon, Some(daemon_id)),
+    };
+    layout::SessionRef {
+        session_id: &session.session_id,
+        target: &session.target,
+        daemon_id: &session.daemon_id,
+        daemon_session_id: &session.daemon_session_id,
+        daemon_instance_id: &session.daemon_instance_id,
+        session_command: &session.session_command,
+        captured_through: session.captured_through,
+        completion: session.completion.as_ref(),
+        delivery_kind: if session.delivery.terminal_delivered() {
+            DeliveryKind::TerminalDelivered
         } else {
-            1u8
+            DeliveryKind::Pending
         },
-    )?;
-    out.set(10, &session.delivery.through_offset())?;
-    if let Some(intent) = &session.intent {
-        out.set(11, intent)?;
-    } else {
-        out.remove(11);
+        delivered_through: session.delivery.through_offset(),
+        intent: session.intent.as_ref(),
+        last_used_order: session.last_used_order,
+        endpoint_kind,
+        endpoint_daemon_id,
+        persistent_fields: &session.persistent_fields,
     }
-    out.set(12, &session.last_used_order)?;
-    match &session.transcript_endpoint {
-        TranscriptEndpoint::EmbeddedLocal => {
-            out.set(13, &1u8)?;
-            out.remove(14);
-        }
-        TranscriptEndpoint::Daemon { daemon_id } => {
-            out.set(13, &2u8)?;
-            out.set(14, daemon_id)?;
-        }
-    }
-    Ok(Binary(out.encode()?))
 }
-fn decode_session(bytes: &[u8]) -> std::io::Result<SessionRecord> {
-    let fields = Record::decode(bytes)?;
-    let through = fields.required(10)?;
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unknown private session enum",
-        )
-    };
-    let delivery = match fields.required::<u8>(9)? {
-        1 => SessionDelivery::Pending(through),
-        2 => SessionDelivery::TerminalDelivered(through),
-        _ => return Err(invalid()),
-    };
-    let transcript_endpoint = match fields.required::<u8>(13)? {
-        1 => TranscriptEndpoint::EmbeddedLocal,
-        2 => TranscriptEndpoint::Daemon {
-            daemon_id: fields.required(14)?,
-        },
-        _ => return Err(invalid()),
-    };
-    let mut session = SessionRecord {
-        session_id: fields.required(1)?,
-        target: fields.required(2)?,
-        daemon_id: fields.required(3)?,
-        daemon_session_id: fields.required(4)?,
-        daemon_instance_id: fields.required(5)?,
-        session_command: fields.required(6)?,
-        captured_through: fields.required(7)?,
-        completion: fields.optional(8)?,
-        delivery,
-        intent: fields.optional(11)?,
-        last_used_order: fields.required(12)?,
-        transcript_endpoint,
-        persistent_fields: fields,
-    };
-    // Keep only unknown fields and the immutable nested result's original bytes.
-    // Retaining the known strings here would duplicate the session in memory.
-    for id in 1..=14 {
-        if id != 8 {
-            session.persistent_fields.remove(id);
+fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
+    let delivery = match session.delivery_kind {
+        DeliveryKind::Pending => SessionDelivery::Pending(session.delivered_through),
+        DeliveryKind::TerminalDelivered => {
+            SessionDelivery::TerminalDelivered(session.delivered_through)
         }
-    }
-    Ok(session)
+    };
+    let transcript_endpoint = match session.endpoint_kind {
+        EndpointKind::EmbeddedLocal => TranscriptEndpoint::EmbeddedLocal,
+        EndpointKind::Daemon => TranscriptEndpoint::Daemon {
+            daemon_id: session.endpoint_daemon_id.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "daemon transcript endpoint has no daemon ID",
+                )
+            })?,
+        },
+    };
+    Ok(SessionRecord {
+        session_id: session.session_id,
+        target: session.target,
+        daemon_id: session.daemon_id,
+        daemon_session_id: session.daemon_session_id,
+        daemon_instance_id: session.daemon_instance_id,
+        session_command: session.session_command,
+        captured_through: session.captured_through,
+        completion: session.completion,
+        delivery,
+        intent: session.intent,
+        last_used_order: session.last_used_order,
+        transcript_endpoint,
+        persistent_fields: session.persistent_fields,
+    })
+}
+#[cfg(test)]
+fn decode_session(bytes: &[u8]) -> std::io::Result<SessionRecord> {
+    restore_session(layout::Session::decode(bytes)?)
 }
 fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
-    let mut fields = file.persistent_fields.clone();
-    fields.set(1, &file.broker_id)?;
-    let records = file
-        .sessions
-        .values()
-        .map(encode_session)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    fields.set_raw(
-        2,
-        value::encode(&records, 0).map_err(std::io::Error::other)?,
-    );
-    fields.set(3, &file.next_use_order)?;
-    store::encode_file(
-        STORE_MAGIC,
-        STORE_MAJOR,
-        file.schema_minor,
-        &fields.encode()?,
-    )
+    let sessions = file.sessions.values().map(session_view).collect::<Vec<_>>();
+    layout::RootRef {
+        broker_id: &file.broker_id,
+        sessions: &sessions,
+        next_use_order: file.next_use_order,
+        persistent_fields: &file.persistent_fields,
+    }
+    .encode_file(file.schema_minor)
 }
 fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
-    let (schema_minor, body) = store::decode_file(bytes, STORE_MAGIC, STORE_MAJOR)?;
-    let mut fields = Record::decode(body)?;
+    let (schema_minor, root) = layout::Root::decode_file(bytes)?;
     let mut sessions = BTreeMap::new();
-    for record in fields.required::<Vec<Binary>>(2)? {
-        let session = decode_session(&record.0)?;
+    for record in root.sessions {
+        let session = restore_session(record)?;
         if sessions
             .insert(session.session_id.clone(), session)
             .is_some()
@@ -712,17 +681,12 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
             ));
         }
     }
-    let broker_id = fields.required(1)?;
-    let next_use_order = fields.required(3)?;
-    for id in 1..=3 {
-        fields.remove(id);
-    }
     Ok(StoreFile {
         schema_minor,
-        broker_id,
-        next_use_order,
+        broker_id: root.broker_id,
+        next_use_order: root.next_use_order,
         sessions,
-        persistent_fields: fields,
+        persistent_fields: root.persistent_fields,
     })
 }
 fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> {
@@ -803,6 +767,24 @@ mod tests {
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.delivery, SessionDelivery::TerminalDelivered(0));
         assert_eq!(restored.completion, Some(completion()));
+    }
+    #[tokio::test]
+    async fn daemon_endpoint_semantics_remain_in_the_runtime_adapter() {
+        let (_dir, store, mut record) = store().await;
+        record.transcript_endpoint = TranscriptEndpoint::Daemon {
+            daemon_id: "transcript-daemon".into(),
+        };
+        let bytes = session_view(&record).encode().unwrap();
+        let restored = decode_session(&bytes).unwrap();
+        assert_eq!(restored.transcript_endpoint, record.transcript_endpoint);
+        let mut fields = Record::decode(&bytes).unwrap();
+        fields.remove(layout::Session::ENDPOINT_DAEMON_ID);
+        let error = decode_session(&fields.encode().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("no daemon ID"));
+        // The declaration remains a flat optional field. The endpoint kind
+        // controls its semantic requirement in this adapter, without a DSL.
+        assert!(layout::Session::decode(&fields.encode().unwrap()).is_ok());
+        store.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn shutdown_saves_coalesced_progress_without_waiting_for_the_checkpoint_timer() {

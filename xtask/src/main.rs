@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 mod schemas;
+mod stores;
 mod wire;
 
 const RUST_OUT: &str = "crates/remote-exec-proto/src/generated/contract.rs";
@@ -122,11 +123,12 @@ fn main() -> Result<()> {
 
     // Validate message/type/schema associations before writing any tracked output.
     let ok_wire = wire::generate(&root, &contract, check)?;
+    let ok_stores = stores::generate(&root, check)?;
     let ok_rust = emit(&root, RUST_OUT, &rust, check)?;
     let ok_cpp = emit(&root, CPP_OUT, &cpp, check)?;
     let ok_schemas = schemas::generate(&root, check)?;
     let ok_fixtures = emit_fixtures(&root, &contract, check)?;
-    if !ok_rust || !ok_cpp || !ok_wire || !ok_schemas || !ok_fixtures {
+    if !ok_rust || !ok_cpp || !ok_wire || !ok_stores || !ok_schemas || !ok_fixtures {
         bail!("generated contract is out of date; run `cargo run -p xtask -- gen`");
     }
     if check {
