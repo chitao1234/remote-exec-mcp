@@ -1452,6 +1452,24 @@ mod lifecycle_tests {
             .clone()
     }
 
+    fn resources(entry: &RetainedForward) -> Arc<ForwardResources> {
+        match &*entry.state() {
+            ForwardState::Open(open) => open.resources.clone(),
+            _ => panic!("accepted forward must be open"),
+        }
+    }
+
+    // Observe the exact owned socket: an ephemeral endpoint can be claimed by
+    // another test as soon as our listener is released.
+    async fn tcp_listener(entry: &RetainedForward) -> std::sync::Weak<TcpListener> {
+        let resources = resources(entry);
+        let workers = resources.workers.lock().await;
+        let Some(RetainedListener::Tcp(listener)) = &workers.listener else {
+            panic!("accepted TCP forward must own its listener");
+        };
+        Arc::downgrade(listener)
+    }
+
     #[tokio::test]
     async fn detached_expiry_wakes_an_idle_registry_at_its_deadline() {
         let mut manager = manager(1);
@@ -1463,24 +1481,20 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let entry = record(&manager, "deadline", ForwardRole::Listen).await;
-        let resources = match &*entry.state() {
-            ForwardState::Open(open) => open.resources.clone(),
-            _ => panic!("accepted listener must be open"),
-        };
-        let listener = {
-            let workers = resources.workers.lock().await;
-            let Some(RetainedListener::Tcp(listener)) = &workers.listener else {
-                panic!("accepted TCP listener must own its socket");
-            };
-            assert_eq!(listener.local_addr().unwrap().to_string(), endpoint);
-            Arc::downgrade(listener)
-        };
+        let listener = tcp_listener(&entry).await;
+        assert_eq!(
+            listener
+                .upgrade()
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .to_string(),
+            endpoint
+        );
         manager.release_all().await;
         tokio::time::timeout(Duration::from_millis(500), entry.closed.cancelled())
             .await
             .expect("detached expiry must not wait for a periodic sweep");
-        // Another test can claim the ephemeral port as soon as our socket is
-        // closed. Check the exact owned socket instead of racing a fresh bind.
         assert!(
             listener.upgrade().is_none(),
             "closed must release the physical listener"
@@ -1502,6 +1516,7 @@ mod lifecycle_tests {
         let request = registration("retained", ForwardRole::Listen);
         let endpoint = manager.register(request.clone()).await.unwrap().unwrap();
         let entry = record(&manager, "retained", ForwardRole::Listen).await;
+        let listener = tcp_listener(&entry).await;
         manager.release_all().await;
         if let ForwardState::Open(open) = &mut *entry.state() {
             open.detached_at = Some(std::time::Instant::now() - Duration::from_secs(11));
@@ -1510,7 +1525,10 @@ mod lifecycle_tests {
         }
         manager.registry.sweep_expired().await;
         assert!(!entry.closed.is_cancelled());
-        assert!(std::net::TcpListener::bind(&endpoint).is_err());
+        assert!(
+            listener.upgrade().is_some(),
+            "detached retention must keep the physical listener"
+        );
         // A new connection takes the same socket without allocating a slot.
         let replacement = Arc::new(ForwardManager::new(
             manager.handle.clone(),
@@ -1527,8 +1545,13 @@ mod lifecycle_tests {
             },
         ));
         assert_eq!(replacement.register(request).await.unwrap(), Some(endpoint));
+        assert!(
+            listener.ptr_eq(&tcp_listener(&entry).await),
+            "takeover must preserve the same listener"
+        );
         replacement.remove("retained").await;
         assert!(entry.closed.is_cancelled());
+        assert!(listener.upgrade().is_none());
     }
 
     #[tokio::test]
@@ -1626,7 +1649,6 @@ mod lifecycle_tests {
         assert!(weak_listener.upgrade().is_none());
         assert!(release_tx.send(()).is_err());
         assert!(pending.await.unwrap().is_err());
-        TcpListener::bind(address).await.unwrap();
     }
 
     #[tokio::test]
@@ -1672,13 +1694,7 @@ mod lifecycle_tests {
         let entry = record(&manager, "accepted", ForwardRole::Connect).await;
         let (stopping_tx, stopping_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        let resources = {
-            let state = entry.state();
-            let ForwardState::Open(open) = &*state else {
-                panic!("accepted record must be open");
-            };
-            open.resources.clone()
-        };
+        let resources = resources(&entry);
         resources.workers.lock().await.listener_task = Some(tokio::spawn(async move {
             let _ = stopping_tx.send(());
             let _ = release_rx.await;
@@ -1781,10 +1797,24 @@ mod lifecycle_tests {
             .await
             .unwrap()
             .unwrap();
+        let entry = record(&manager, "blocked", ForwardRole::Listen).await;
+        let resources = resources(&entry);
+        let socket = {
+            let workers = resources.workers.lock().await;
+            let Some(RetainedListener::Udp(socket)) = &workers.listener else {
+                panic!("accepted UDP forward must own its socket");
+            };
+            assert_eq!(socket.local_addr().unwrap().to_string(), bound);
+            Arc::downgrade(socket)
+        };
         tokio::time::timeout(Duration::from_secs(1), manager.remove("blocked"))
             .await
             .unwrap();
-        UdpSocket::bind(&bound).await.unwrap();
+        assert!(entry.closed.is_cancelled());
+        assert!(
+            socket.upgrade().is_none(),
+            "remove must release the physical UDP socket"
+        );
         ownership.reserve_forward("broker-test").unwrap();
         ownership.release_forward("broker-test");
         handle.close();
@@ -1793,16 +1823,14 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn detached_remove_keeps_retiring_children_and_quota_until_they_finish() {
         let manager = manager(1);
-        let bound = manager
+        manager
             .register(registration("retiring", ForwardRole::Listen))
             .await
             .unwrap()
             .unwrap();
         let entry = record(&manager, "retiring", ForwardRole::Listen).await;
-        let resources = match &*entry.state() {
-            ForwardState::Open(open) => open.resources.clone(),
-            _ => panic!("accepted role"),
-        };
+        let listener = tcp_listener(&entry).await;
+        let resources = resources(&entry);
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         resources.workers.lock().await.children.spawn(async move {
@@ -1832,7 +1860,10 @@ mod lifecycle_tests {
         tokio::task::yield_now().await;
         assert!(!entry.closed.is_cancelled());
         assert!(manager.ownership.reserve_forward("broker-test").is_err());
-        assert!(TcpListener::bind(&bound).await.is_err());
+        assert!(
+            listener.upgrade().is_some(),
+            "retiring children must retain the listener"
+        );
         release_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), detaching)
             .await
@@ -1842,7 +1873,11 @@ mod lifecycle_tests {
             .await
             .unwrap()
             .unwrap();
-        TcpListener::bind(&bound).await.unwrap();
+        assert!(entry.closed.is_cancelled());
+        assert!(
+            listener.upgrade().is_none(),
+            "remove must release the physical listener"
+        );
         manager.ownership.reserve_forward("broker-test").unwrap();
         manager.ownership.release_forward("broker-test");
     }
