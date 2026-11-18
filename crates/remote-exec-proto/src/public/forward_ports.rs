@@ -70,16 +70,6 @@ impl JsonSchema for ForwardPortsInput {
     }
 }
 
-impl ForwardPortsInput {
-    pub fn action(&self) -> ForwardPortsAction {
-        match self {
-            Self::Open { .. } => ForwardPortsAction::Open,
-            Self::List { .. } => ForwardPortsAction::List,
-            Self::Close { .. } => ForwardPortsAction::Close,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardPortSpec {

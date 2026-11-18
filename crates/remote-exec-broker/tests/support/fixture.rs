@@ -46,12 +46,6 @@ impl BrokerFixture {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn transcript_read_count(&self) -> usize {
-        self.stub_state
-            .transcript_read_calls
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
     pub fn forward_stub(&self) -> std::sync::Arc<super::forward_stub::ForwardStub> {
         self.stub_state.forward.clone()
     }
@@ -141,10 +135,6 @@ impl BrokerFixture {
         .unwrap();
     }
 
-    pub async fn set_exec_attach_delay(&self, delay: std::time::Duration) {
-        *self.stub_state.exec_attach_delay.lock().await = delay;
-    }
-
     pub fn block_exec_attach(&self, blocked: bool) {
         self.stub_state.exec_attach_blocked.send_replace(blocked);
     }
@@ -187,23 +177,6 @@ impl BrokerFixture {
             .unwrap();
 
         ToolResult::from_call_tool_result(result)
-    }
-
-    pub async fn open_remote_tcp_forward(&self, connect_endpoint: &str) -> ToolResult {
-        self.call_tool(
-            "forward_ports",
-            serde_json::json!({
-                "action": "open",
-                "listen_side": DEFAULT_TEST_TARGET,
-                "connect_side": "local",
-                "forwards": [{
-                    "listen_endpoint": "127.0.0.1:0",
-                    "connect_endpoint": connect_endpoint,
-                    "protocol": "tcp"
-                }]
-            }),
-        )
-        .await
     }
 }
 
@@ -291,13 +264,6 @@ impl BrokerFixture {
 
     pub async fn set_file_edit_response(&self, response: StubFileEditResponse) {
         set_file_edit_response(&self.stub_state, response).await;
-    }
-
-    pub async fn set_exec_start_warnings(
-        &self,
-        warnings: Vec<remote_exec_proto::rpc::ExecWarning>,
-    ) {
-        *self.stub_state.exec_start_warnings.lock().await = warnings;
     }
 
     pub async fn set_exec_capture_failure(&self, first_event: bool) {

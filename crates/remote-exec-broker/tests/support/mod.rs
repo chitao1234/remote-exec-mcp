@@ -44,15 +44,6 @@ pub fn assert_correlated_tool_error(
     assert_correlated_tool_error_named(error, &tool, target, expected_suffix);
 }
 
-pub fn assert_correlated_direct_tool_error(
-    error: &str,
-    tool: &str,
-    target: Option<&str>,
-    expected_suffix: &str,
-) {
-    assert_correlated_tool_error_named(error, tool, target, expected_suffix);
-}
-
 fn assert_correlated_tool_error_named(
     error: &str,
     tool: &str,

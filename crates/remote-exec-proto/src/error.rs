@@ -307,12 +307,6 @@ impl Error {
         self
     }
 
-    /// Attach the request correlation id.
-    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = Some(request_id.into());
-        self
-    }
-
     /// Stable wire code.
     pub fn wire_code(&self) -> &str {
         self.code.as_str()

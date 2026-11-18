@@ -231,14 +231,6 @@ pub(super) async fn spawn_plain_mux_daemon_with_platform(
     (addr, state)
 }
 
-pub(super) async fn spawn_named_plain_mux_daemon_on_addr(
-    addr: std::net::SocketAddr,
-    state: StubDaemonState,
-) {
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    spawn_named_plain_mux_daemon_on_listener(listener, state).await;
-}
-
 pub(super) async fn spawn_named_plain_mux_daemon_on_listener(
     listener: tokio::net::TcpListener,
     state: StubDaemonState,

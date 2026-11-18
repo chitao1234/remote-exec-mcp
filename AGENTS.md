@@ -381,7 +381,7 @@ in a shared home. Before adding a test helper, check these first:
 - Rust daemon tests: `crates/remote-exec-daemon/tests/support/`
 - Cross-crate Rust test helpers: `crates/remote-exec-test-support/`
 - C++ tests: `crates/remote-exec-daemon-cpp/tests/` shared headers
-  (`test_assert.h`, `test_filesystem.h`, `test_text_file.h`,
+  (`test_assert.h`, `test_filesystem.h`,
   `test_contract_fixtures.h`, `test_tar_helpers.h`)
 
 A helper used by more than one test file belongs in the shared home for

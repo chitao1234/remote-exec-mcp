@@ -29,13 +29,6 @@ pub fn install_crypto_provider() -> Result<()> {
     tls::install_crypto_provider()
 }
 
-pub fn build_app_state(config: ValidatedDaemonConfig) -> Result<AppState> {
-    let daemon_config = config.into_inner();
-    let state = remote_exec_host::build_runtime_state((&daemon_config).into())?;
-    state.set_transcript_config(daemon_config.exec_output.clone());
-    Ok(state)
-}
-
 /// Serve one in-process mux connection. Used by the broker's embedded local
 /// endpoint so local and remote endpoints share the same forwarding model.
 pub async fn serve_mux_connection(

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
 #[path = "../support/mod.rs"]
-mod shared;
+pub(crate) mod shared;
 pub use shared::assert_stream_closed;
 use shared::blocking_child_process::BlockingChildProcess;
 use shared::fixture::mcp_tool_name;
@@ -507,18 +507,7 @@ impl DaemonFixture {
     }
 
     pub fn target_config_fragment(&self) -> String {
-        format!(
-            r#"[targets.{target}]
-base_url = {base_url}
-allow_insecure_http = true
-mux = {mux}
-expected_daemon_name = {expected_daemon_name}
-"#,
-            target = self.target,
-            base_url = test_helpers::toml_string(&format!("http://{}", self.addr)),
-            mux = self.mux,
-            expected_daemon_name = test_helpers::toml_string(&self.target),
-        )
+        render_target_config(&self.target, self.addr, self.mux)
     }
 
     fn daemon_config(&self) -> remote_exec_daemon::config::DaemonConfig {
@@ -667,52 +656,15 @@ fn bind_reusable_daemon_test_listener(
 
 pub use shared::wait_for_daemon_listener_rebind;
 
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-
-    use super::DEFAULT_TEST_TARGET;
-    use super::{DaemonFixture, TunnelDropProxy};
-
-    #[test]
-    fn target_config_fragment_renders_insecure_http_target() {
-        let fixture = DaemonFixture {
-            _tempdir: tempfile::tempdir().unwrap(),
-            target: DEFAULT_TEST_TARGET.to_string(),
-            addr: "127.0.0.1:9443".parse().unwrap(),
-            backend_addr: "127.0.0.1:9444".parse().unwrap(),
-            workdir: PathBuf::from("/tmp/workdir"),
-            mux: false,
-            replay_window_bytes: None,
-            disconnect_ttl_seconds: None,
-            session_limits: None,
-            proxy: TunnelDropProxy {
-                listen_addr: "127.0.0.1:9443".parse().unwrap(),
-                daemon_addr: Arc::new(Mutex::new("127.0.0.1:9444".parse().unwrap())),
-                active_connections: Arc::new(Mutex::new(Vec::new())),
-                background_tasks: Arc::new(Mutex::new(Vec::new())),
-                shutdown: None,
-                handle: None,
-            },
-            shutdown: None,
-            handle: None,
-        };
-
-        let parsed = fixture
-            .target_config_fragment()
-            .parse::<toml::Table>()
-            .expect("config fragment should parse as TOML");
-
-        assert_eq!(
-            parsed["targets"][DEFAULT_TEST_TARGET]["base_url"].as_str(),
-            Some("http://127.0.0.1:9443")
-        );
-        assert_eq!(
-            parsed["targets"][DEFAULT_TEST_TARGET]["allow_insecure_http"].as_bool(),
-            Some(true)
-        );
-    }
+pub(crate) fn render_target_config(target: &str, addr: std::net::SocketAddr, mux: bool) -> String {
+    format!(
+        r#"[targets.{target}]
+base_url = {base_url}
+allow_insecure_http = true
+mux = {mux}
+expected_daemon_name = {expected_daemon_name}
+"#,
+        base_url = test_helpers::toml_string(&format!("http://{addr}")),
+        expected_daemon_name = test_helpers::toml_string(target),
+    )
 }

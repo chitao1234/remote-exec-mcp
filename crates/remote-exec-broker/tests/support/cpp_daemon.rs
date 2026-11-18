@@ -413,17 +413,6 @@ pty = "none"
         .await
     }
 
-    pub async fn open_tcp_forward_local_to_cpp(&self, connect_endpoint: &str) -> ToolResponse {
-        self.open_forward(
-            "local",
-            CPP_TARGET,
-            "127.0.0.1:0".to_string(),
-            connect_endpoint.to_string(),
-            ForwardPortProtocol::Tcp,
-        )
-        .await
-    }
-
     pub async fn close_forward(&self, forward_id: String) -> ToolResponse {
         self.client
             .call_tool(
@@ -768,56 +757,6 @@ path = "/mcp"
     pub async fn kill_broker(&mut self) {
         let _ = self.broker.start_kill();
         let _ = self.broker.wait().await;
-    }
-
-    pub async fn wait_for_public_forward_reopen(
-        &self,
-        endpoint: &str,
-        timeout: Duration,
-    ) -> (RemoteExecClient, String) {
-        const CPP_PUBLIC_REOPEN_POLL: Duration = Duration::from_millis(200);
-
-        let started = std::time::Instant::now();
-        loop {
-            let client = RemoteExecClient::connect(Connection::Config {
-                config_path: self.broker_config.clone(),
-            })
-            .await
-            .unwrap();
-            let response = client
-                .call_tool(
-                    "forward_ports",
-                    &ForwardPortsInput::Open {
-                        listen_side: CPP_TARGET.to_string(),
-                        connect_side: "local".to_string(),
-                        forwards: vec![remote_exec_proto::public::ForwardPortSpec {
-                            listen_endpoint: endpoint.to_string(),
-                            connect_endpoint: "127.0.0.1:9".to_string(),
-                            protocol: ForwardPortProtocol::Tcp,
-                        }],
-                    },
-                )
-                .await
-                .unwrap();
-            if !response.is_error {
-                assert_eq!(
-                    response.structured_content["forwards"][0]["listen_endpoint"],
-                    endpoint
-                );
-                let forward_id = response.structured_content["forwards"][0]["forward_id"]
-                    .as_str()
-                    .unwrap()
-                    .to_string();
-                return (client, forward_id);
-            }
-            if started.elapsed() >= timeout {
-                panic!(
-                    "C++ daemon listener on {endpoint} was not released within {timeout:?}; last error={}",
-                    response.text_output
-                );
-            }
-            tokio::time::sleep(CPP_PUBLIC_REOPEN_POLL).await;
-        }
     }
 }
 

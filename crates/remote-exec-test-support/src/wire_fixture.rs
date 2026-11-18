@@ -71,16 +71,6 @@ pub async fn write_json<W: remote_exec_mux::FrameWrite + ?Sized, T: Serialize>(
     remote_exec_mux::write_frame(writer, kind, &encode_request(kind, value)).await
 }
 
-pub async fn read_json<R: remote_exec_mux::FrameRead + ?Sized, T: DeserializeOwned>(
-    reader: &mut R,
-) -> anyhow::Result<(MessageKind, T)> {
-    let (kind, body) = remote_exec_mux::read_frame(reader).await?;
-    Ok((
-        kind,
-        serde_json::from_value(decode_wire_body_json(kind, &body, reader.protocol_minor())?)?,
-    ))
-}
-
 pub async fn read_response_json<T: DeserializeOwned>(
     stream: &mut remote_exec_mux::MuxStream,
     request_kind: MessageKind,

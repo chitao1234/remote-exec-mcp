@@ -21,7 +21,7 @@ pub struct BlockingChildProcess {
     writer: std::sync::mpsc::Sender<WriteRequest>,
 }
 
-struct WriteRequest {
+pub(crate) struct WriteRequest {
     item: TxJsonRpcMessage<RoleClient>,
     reply: oneshot::Sender<io::Result<()>>,
 }
@@ -106,7 +106,7 @@ impl Transport<RoleClient> for BlockingChildProcess {
     }
 }
 
-fn spawn_writer<W: Write + Send + 'static>(
+pub(crate) fn spawn_writer<W: Write + Send + 'static>(
     stdin: Arc<Mutex<Option<W>>>,
 ) -> io::Result<std::sync::mpsc::Sender<WriteRequest>> {
     let (sender, receiver) = std::sync::mpsc::channel::<WriteRequest>();
@@ -120,7 +120,7 @@ fn spawn_writer<W: Write + Send + 'static>(
     Ok(sender)
 }
 
-fn ordered_send(
+pub(crate) fn ordered_send(
     writer: &std::sync::mpsc::Sender<WriteRequest>,
     item: TxJsonRpcMessage<RoleClient>,
 ) -> impl Future<Output = io::Result<()>> + Send + 'static {
@@ -218,44 +218,4 @@ fn terminate_child(child: &mut std::process::Child) {
 
 fn join_error_to_io(err: tokio::task::JoinError) -> io::Error {
     io::Error::other(err)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_unpolled_request_is_written_before_a_later_cancellation() {
-        let bytes = Arc::new(Mutex::new(Some(Vec::new())));
-        let writer = spawn_writer(bytes.clone()).unwrap();
-        let request = ordered_send(
-            &writer,
-            serde_json::from_value(serde_json::json!({
-                "jsonrpc":"2.0", "id":1, "method":"ping",
-            }))
-            .unwrap(),
-        );
-        let cancellation = ordered_send(
-            &writer,
-            serde_json::from_value(serde_json::json!({
-                "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1},
-            }))
-            .unwrap(),
-        );
-        // Reproduce the service's independently scheduled send tasks by polling
-        // the later notification before polling the original request at all.
-        cancellation.await.unwrap();
-        request.await.unwrap();
-        let bytes = bytes.lock().unwrap();
-        let messages: Vec<serde_json::Value> = bytes
-            .as_ref()
-            .unwrap()
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["method"], "ping");
-        assert_eq!(messages[1]["method"], "notifications/cancelled");
-    }
 }

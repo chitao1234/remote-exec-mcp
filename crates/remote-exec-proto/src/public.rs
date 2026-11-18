@@ -24,35 +24,6 @@ mod tests {
     use crate::port_forward::ForwardId;
 
     #[test]
-    fn forward_ports_input_reports_matching_action() {
-        assert_eq!(
-            ForwardPortsInput::Open {
-                listen_side: "local".to_string(),
-                connect_side: "builder-a".to_string(),
-                forwards: Vec::new(),
-            }
-            .action(),
-            ForwardPortsAction::Open
-        );
-        assert_eq!(
-            ForwardPortsInput::List {
-                listen_side: None,
-                connect_side: None,
-                forward_ids: Vec::new(),
-            }
-            .action(),
-            ForwardPortsAction::List
-        );
-        assert_eq!(
-            ForwardPortsInput::Close {
-                forward_ids: vec![ForwardId::new("fwd_123")],
-            }
-            .action(),
-            ForwardPortsAction::Close
-        );
-    }
-
-    #[test]
     fn forward_snapshot_exposes_one_phase_and_a_structured_error() {
         let error = crate::error::Error::new(
             crate::rpc::RpcErrorCode::DaemonUnavailable,

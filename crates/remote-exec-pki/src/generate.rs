@@ -96,10 +96,6 @@ impl CertificateAuthority {
         })
     }
 
-    pub fn issue_reverse_broker_cert(&self, common_name: &str) -> anyhow::Result<GeneratedPemPair> {
-        self.issue_reverse_broker_cert_with_principal(common_name, None)
-    }
-
     pub fn issue_reverse_broker_cert_with_principal(
         &self,
         common_name: &str,
@@ -121,10 +117,6 @@ impl CertificateAuthority {
             cert_pem: cert.pem(),
             key_pem: PrivateKeyPem::new(key.serialize_pem()),
         })
-    }
-
-    pub fn issue_reverse_daemon_cert(&self, target: &str) -> anyhow::Result<GeneratedPemPair> {
-        self.issue_reverse_daemon_cert_with_principal(target, target)
     }
 
     pub fn issue_reverse_daemon_cert_with_principal(

@@ -5,8 +5,6 @@ use rmcp::ServiceExt;
 use tempfile::TempDir;
 
 use super::blocking_child_process::BlockingChildProcess;
-#[cfg(feature = "broker-tls")]
-use super::certs::TestCerts;
 use super::fixture::{BrokerFixture, DummyClientHandler};
 use super::streamable_http_child::{
     configure_streamable_http_broker_child, wait_for_streamable_http_bound_addr,
@@ -22,29 +20,6 @@ use super::test_helpers::{DEFAULT_TEST_TARGET, XP_TEST_TARGET, toml_string};
 
 const TEST_HTTP_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_HTTP_READY_POLL: Duration = Duration::from_millis(50);
-
-#[allow(dead_code, reason = "Shared across broker integration test crates")]
-pub struct DelayedTargetFixture {
-    pub broker: BrokerFixture,
-    delayed_listener: tokio::sync::Mutex<Option<tokio::net::TcpListener>>,
-}
-
-#[allow(dead_code, reason = "Shared across broker integration test crates")]
-impl DelayedTargetFixture {
-    pub async fn spawn_target(&self, target: &str) {
-        let listener = self
-            .delayed_listener
-            .lock()
-            .await
-            .take()
-            .expect("late target listener should only be consumed once");
-        spawn_plain_mux_stub_on_listener(
-            listener,
-            stub_daemon_state(target, ExecWriteBehavior::Success, "linux", true),
-        )
-        .await;
-    }
-}
 
 pub struct HttpBrokerFixture {
     pub _tempdir: TempDir,
@@ -62,17 +37,7 @@ pub struct BrokerConfigFixture {
 struct BrokerConfigTarget<'a> {
     name: &'a str,
     addr: std::net::SocketAddr,
-    transport: BrokerTargetTransport<'a>,
     extra_config: Option<&'a str>,
-}
-
-#[derive(Clone, Copy)]
-enum BrokerTargetTransport<'a> {
-    Http,
-    #[cfg(feature = "broker-tls")]
-    Https(&'a TestCerts),
-    #[cfg(not(feature = "broker-tls"))]
-    _Lifetime(std::marker::PhantomData<&'a ()>),
 }
 
 struct LocalBrokerConfig<'a> {
@@ -106,40 +71,16 @@ fn render_extra_config(extra_config: Option<&str>) -> String {
 
 fn render_broker_target(target: &BrokerConfigTarget<'_>) -> String {
     let extra_config = render_extra_config(target.extra_config);
-    match target.transport {
-        BrokerTargetTransport::Http => format!(
-            r#"[targets.{name}]
+    format!(
+        r#"[targets.{name}]
 base_url = {base_url}
 allow_insecure_http = true
 expected_daemon_name = {expected_daemon_name}
 {extra_config}"#,
-            name = target.name,
-            base_url = toml_string(&format!("http://{}", target.addr)),
-            expected_daemon_name = toml_string(target.name),
-            extra_config = extra_config,
-        ),
-        #[cfg(feature = "broker-tls")]
-        BrokerTargetTransport::Https(certs) => format!(
-            r#"[targets.{name}]
-base_url = {base_url}
-ca_pem = {ca_pem}
-client_cert_pem = {client_cert_pem}
-client_key_pem = {client_key_pem}
-expected_daemon_name = {expected_daemon_name}
-{extra_config}"#,
-            name = target.name,
-            base_url = toml_string(&format!("https://{}", target.addr)),
-            ca_pem = toml_string(&certs.ca_cert.display().to_string()),
-            client_cert_pem = toml_string(&certs.client_cert.display().to_string()),
-            client_key_pem = toml_string(&certs.client_key.display().to_string()),
-            expected_daemon_name = toml_string(target.name),
-            extra_config = extra_config,
-        ),
-        #[cfg(not(feature = "broker-tls"))]
-        BrokerTargetTransport::_Lifetime(_) => {
-            unreachable!("lifetime marker variant is never constructed")
-        }
-    }
+        name = target.name,
+        base_url = toml_string(&format!("http://{}", target.addr)),
+        expected_daemon_name = toml_string(target.name),
+    )
 }
 
 fn render_local_broker_config(local: &LocalBrokerConfig<'_>) -> String {
@@ -259,7 +200,7 @@ async fn spawn_broker_fixture_with_stub_target(
         &[BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
             addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: extra_target_config,
         }],
         None,
@@ -414,7 +355,7 @@ pub async fn spawn_broker_config_with_stub_daemon() -> BrokerConfigFixture {
         &[BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
             addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: None,
         }],
         None,
@@ -481,6 +422,12 @@ pub async fn spawn_broker_local_only_with_port_forward_limits(
 }
 
 pub async fn spawn_streamable_http_broker_with_stub_daemon() -> HttpBrokerFixture {
+    spawn_streamable_http_broker_with_stub_daemon_and_mcp_config("").await
+}
+
+pub async fn spawn_streamable_http_broker_with_stub_daemon_and_mcp_config(
+    extra_mcp: &str,
+) -> HttpBrokerFixture {
     let tempdir = tempfile::tempdir().unwrap();
     let (daemon_addr, stub_state) = spawn_plain_mux_stub_daemon().await;
     let broker_config = write_broker_fixture_config(
@@ -488,7 +435,7 @@ pub async fn spawn_streamable_http_broker_with_stub_daemon() -> HttpBrokerFixtur
         &[BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
             addr: daemon_addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: None,
         }],
         None,
@@ -498,6 +445,7 @@ pub async fn spawn_streamable_http_broker_with_stub_daemon() -> HttpBrokerFixtur
 transport = "streamable_http"
 listen = {listen}
 path = "/mcp"
+{extra_mcp}
 "#,
             listen = toml_string("127.0.0.1:0"),
         )),
@@ -591,7 +539,7 @@ async fn spawn_broker_with_forward_stub_options(
         &[BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
             addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: extra_target,
         }],
         Some(&LocalBrokerConfig {
@@ -620,7 +568,7 @@ pub async fn spawn_broker_with_plain_mux_stub_daemon() -> BrokerFixture {
         &[BrokerConfigTarget {
             name: XP_TEST_TARGET,
             addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: None,
         }],
         None,
@@ -640,13 +588,13 @@ async fn spawn_broker_with_live_and_dead_targets_in_order(reverse: bool) -> Brok
         BrokerConfigTarget {
             name: DEFAULT_TEST_TARGET,
             addr: live_addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: None,
         },
         BrokerConfigTarget {
             name: "builder-b",
             addr: unavailable_addr,
-            transport: BrokerTargetTransport::Http,
+
             extra_config: None,
         },
     ];
@@ -678,47 +626,6 @@ pub async fn spawn_broker_with_unknown_session_exec_write_error() -> BrokerFixtu
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
 }
 
-#[allow(dead_code, reason = "Shared across broker integration test crates")]
-pub async fn spawn_broker_with_late_target() -> DelayedTargetFixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let (live_addr, stub_state) = spawn_plain_mux_stub_daemon().await;
-    let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let delayed_addr = delayed_listener.local_addr().unwrap();
-    let late_target_extra_config = r#"[targets.builder-b.timeouts]
-startup_probe_ms = 100"#;
-    let broker_config = write_broker_fixture_config(
-        &tempdir,
-        &[
-            BrokerConfigTarget {
-                name: DEFAULT_TEST_TARGET,
-                addr: live_addr,
-                transport: BrokerTargetTransport::Http,
-                extra_config: None,
-            },
-            BrokerConfigTarget {
-                name: "builder-b",
-                addr: delayed_addr,
-                transport: BrokerTargetTransport::Http,
-                extra_config: Some(late_target_extra_config),
-            },
-        ],
-        None,
-        None,
-        None,
-    );
-
-    let client = spawn_broker_child(&broker_config).await;
-
-    DelayedTargetFixture {
-        broker: BrokerFixture {
-            _tempdir: tempdir,
-            client,
-            stub_state,
-        },
-        delayed_listener: tokio::sync::Mutex::new(Some(delayed_listener)),
-    }
-}
-
 pub async fn spawn_broker_with_local_target() -> BrokerFixture {
     remote_exec_daemon::install_crypto_provider().unwrap();
 
@@ -737,10 +644,6 @@ pub async fn spawn_broker_with_local_target() -> BrokerFixture {
         local_stub_state(),
     )
     .await
-}
-
-pub async fn spawn_broker_with_local_target_and_host_sandbox(host_sandbox: &str) -> BrokerFixture {
-    spawn_broker_with_local_target_and_host_sandbox_for_workdir(|_| host_sandbox.to_string()).await
 }
 
 pub async fn spawn_broker_with_local_target_and_host_sandbox_for_workdir<F>(

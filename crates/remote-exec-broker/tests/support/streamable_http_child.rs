@@ -130,31 +130,11 @@ fn handle_stderr_line(
     }
 }
 
-fn parse_bound_addr_from_log_line(line: &str) -> Option<SocketAddr> {
+pub(crate) fn parse_bound_addr_from_log_line(line: &str) -> Option<SocketAddr> {
     if !line.contains("starting broker MCP streamable HTTP service") {
         return None;
     }
     let start = line.find("listen=")? + "listen=".len();
     let raw = line[start..].split_whitespace().next()?;
     raw.trim_matches('"').parse().ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_bound_addr_from_log_line;
-
-    #[test]
-    fn parses_compact_tracing_listen_field() {
-        let line = "2026-05-13T12:34:56.000000Z  INFO remote_exec_broker::mcp_server: starting broker MCP streamable HTTP service listen=127.0.0.1:43123 path=/mcp stateful=false";
-        assert_eq!(
-            parse_bound_addr_from_log_line(line).unwrap().to_string(),
-            "127.0.0.1:43123"
-        );
-    }
-
-    #[test]
-    fn ignores_non_startup_lines() {
-        let line = "2026-05-13T12:34:56.000000Z  INFO remote_exec_broker::startup: starting broker";
-        assert!(parse_bound_addr_from_log_line(line).is_none());
-    }
 }
