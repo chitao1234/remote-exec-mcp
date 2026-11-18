@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::rpc_codec::read_response_json;
 
 const WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD: &str =
     r#"echo marker&echo external|findstr .&echo done"#;
@@ -886,10 +887,9 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
                     },
                 )
                 .await;
-            remote_exec_mux::read_response_json::<remote_exec_proto::rpc::ExecControlResponse>(
-                &mut stream,
-                remote_exec_mux::RpcOperation::ExecWrite,
-            )
+            crate::support::rpc_codec::read_response_json::<
+                remote_exec_proto::rpc::ExecControlResponse,
+            >(&mut stream, remote_exec_mux::RpcOperation::ExecWrite)
             .await
             .unwrap()
         });
@@ -1009,7 +1009,7 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
 
 #[tokio::test]
 async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
-    use remote_exec_mux::{RpcOperation, read_response_json};
+    use remote_exec_mux::RpcOperation;
     use remote_exec_proto::rpc::ExecControlResponse;
     use std::time::Duration;
     if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {

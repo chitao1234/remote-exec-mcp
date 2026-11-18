@@ -10,7 +10,7 @@ pub mod rpc;
 pub use error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
 pub use frame::{
     FrameError, FrameRead, FrameWrite, Framed, FramedRead, FramedWrite, flush_frame, read_frame,
-    read_json, write_frame, write_json,
+    read_json, write_frame, write_json, write_tlv,
 };
 pub use handshake::{activate, read_hello, read_welcome, write_hello, write_welcome};
 pub use liveness::{LivenessConfig, supervise_liveness};
@@ -19,6 +19,6 @@ pub use mux::{
     start_client, start_server,
 };
 pub use rpc::{
-    RpcOperation, read_request, read_response, read_response_json, write_error, write_request,
+    RpcOperation, read_request, read_response, read_response_tlv, write_error, write_request,
     write_response,
 };

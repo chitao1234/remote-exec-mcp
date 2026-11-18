@@ -248,3 +248,5 @@ pub(crate) fn posix_root_relative_path(root: &std::path::Path, path: &std::path:
         format!("/{}", text.trim_start_matches('/'))
     }
 }
+
+pub mod rpc_codec;

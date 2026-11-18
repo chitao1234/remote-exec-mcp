@@ -472,12 +472,12 @@ async fn handle_stub_stream(
             .await?;
         }
         remote_exec_mux::RpcOperation::PatchApply => {
-            let request: PatchApplyRequest = serde_json::from_slice(&body)?;
-            write_stub_result(stream, response_kind, patch_apply(state, request).await).await?;
+            let request: PatchApplyRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            write_stub_tlv_result(stream, response_kind, patch_apply(state, request).await).await?;
         }
         remote_exec_mux::RpcOperation::ImageRead => {
-            let request: ImageReadRequest = serde_json::from_slice(&body)?;
-            write_stub_result(
+            let request: ImageReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            write_stub_tlv_result(
                 stream,
                 response_kind,
                 stub_daemon_image::image_read(state, request).await,
@@ -485,8 +485,8 @@ async fn handle_stub_stream(
             .await?;
         }
         remote_exec_mux::RpcOperation::FileRead => {
-            let request: FileReadRequest = serde_json::from_slice(&body)?;
-            write_stub_result(
+            let request: FileReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            write_stub_tlv_result(
                 stream,
                 response_kind,
                 stub_daemon_file::file_read(state, request).await,
@@ -494,8 +494,8 @@ async fn handle_stub_stream(
             .await?;
         }
         remote_exec_mux::RpcOperation::FileWrite => {
-            let request: FileWriteRequest = serde_json::from_slice(&body)?;
-            write_stub_result(
+            let request: FileWriteRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            write_stub_tlv_result(
                 stream,
                 response_kind,
                 stub_daemon_file::file_write(state, request).await,
@@ -503,8 +503,8 @@ async fn handle_stub_stream(
             .await?;
         }
         remote_exec_mux::RpcOperation::FileEdit => {
-            let request: FileEditRequest = serde_json::from_slice(&body)?;
-            write_stub_result(
+            let request: FileEditRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            write_stub_tlv_result(
                 stream,
                 response_kind,
                 stub_daemon_file::file_edit(state, request).await,
@@ -523,6 +523,18 @@ async fn write_stub_result<T: serde::Serialize>(
 ) -> anyhow::Result<()> {
     match result {
         Ok(response) => remote_exec_mux::write_json(stream, kind, &response).await?,
+        Err(error) => remote_exec_mux::write_error(stream, &error).await?,
+    }
+    Ok(())
+}
+
+async fn write_stub_tlv_result<T: remote_exec_proto::id_tlv::value::Value>(
+    stream: &mut remote_exec_mux::MuxStream,
+    kind: MessageKind,
+    result: Result<T, DomainError>,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(response) => remote_exec_mux::write_tlv(stream, kind, &response, 0).await?,
         Err(error) => remote_exec_mux::write_error(stream, &error).await?,
     }
     Ok(())

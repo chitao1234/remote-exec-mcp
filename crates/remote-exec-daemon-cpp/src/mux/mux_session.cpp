@@ -916,19 +916,7 @@ void MuxSession::dispatch_request(
             streams_.erase(stream_id);
             return;
         }
-        const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
-        if (parsed.is_discarded()) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "invalid RPC request body",
-                false
-            );
-            streams_.erase(stream_id);
-            return;
-        }
-        dispatch_typed_rpc(stream_id, kind, parsed);
+        dispatch_typed_rpc(stream_id, kind, body);
         return;
     }
 
@@ -955,7 +943,7 @@ void MuxSession::dispatch_request(
 void MuxSession::dispatch_typed_rpc(
     std::uint32_t stream_id,
     remote_exec::contract::MessageKind kind,
-    const Json& parsed
+    const std::vector<std::uint8_t>& body
 ) {
     if (options_.pool == nullptr || options_.loop == nullptr || options_.config == nullptr) {
         send_error(
@@ -986,14 +974,17 @@ void MuxSession::dispatch_typed_rpc(
     streams_[stream_id].interest = interest;
     const MuxRpc* rpc = options_.mux_rpc;
     EventLoop* loop = options_.loop;
-    const bool posted =
-        options_.pool->post([rpc, loop, weak, stream_id, kind, parsed, interest, lease]() {
+    const auto request_body = std::make_shared<const std::vector<std::uint8_t>>(body);
+    const std::uint16_t minor = protocol_minor_;
+    const bool posted = options_.pool->post(
+        [rpc, loop, weak, stream_id, kind, request_body, minor, interest, lease]() {
             // Worker jobs own values and cancellation interest, never the loop's
             // session. Only the completion posted to that loop may lock it.
             if (interest->cancelled.load() || !lease || !lease->valid.load()
                 || lease->owner->expired.load())
                 return;
-            const MuxRpc::Result result = rpc->dispatch(kind, parsed);
+            const auto result =
+                std::make_shared<const MuxRpc::Result>(rpc->dispatch(kind, *request_body, minor));
             loop->post([weak, stream_id, kind, result, interest, lease]() {
                 const auto self = weak.lock();
                 if (!self || self->closed_ || interest->cancelled.load() || !lease->valid.load())
@@ -1002,25 +993,21 @@ void MuxSession::dispatch_typed_rpc(
                 if (request == self->streams_.end() || request->second.interest != interest)
                     return;
                 self->cancel_rpc_timer(stream_id);
-                if (!result.ok) {
+                if (!result->ok) {
                     self->send_error(
                         stream_id,
-                        result.error_kind,
-                        result.code,
-                        result.message,
-                        result.retryable
+                        result->error_kind,
+                        result->code,
+                        result->message,
+                        result->retryable
                     );
                 } else {
-                    self->send_stream(
-                        typed_mux_response_kind(kind),
-                        stream_id,
-                        string_to_bytes(result.body.dump()),
-                        true
-                    );
+                    self->send_stream(typed_mux_response_kind(kind), stream_id, result->body, true);
                 }
                 self->streams_.erase(stream_id);
             });
-        });
+        }
+    );
     if (!posted) {
         cancel_rpc_timer(stream_id);
         send_error(

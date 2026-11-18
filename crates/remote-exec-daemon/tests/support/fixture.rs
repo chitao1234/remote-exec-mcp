@@ -1,8 +1,9 @@
+use super::rpc_codec::read_response_json;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
-use remote_exec_mux::{BoxedIo, read_response_json};
+use remote_exec_mux::BoxedIo;
 use remote_exec_proto::error::Error as DomainError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;

@@ -6,7 +6,7 @@
 #include "codec/base64_codec.h"
 #include "core/common.h"
 #include "core/logging.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "image/image_ops.h"
 #include "patch/patch_engine.h"
 #include "platform/platform.h"
@@ -53,47 +53,48 @@ MuxRpc::MuxRpc(
 
 MuxRpc::Result MuxRpc::dispatch(
     remote_exec::contract::MessageKind request_kind,
-    const Json& body
+    const std::vector<std::uint8_t>& body,
+    std::uint16_t minor
 ) const {
     if (request_kind == remote_exec::contract::MessageKind::FileReadRequest) {
         remote_exec::wire::FileReadRequest request;
         std::string error;
-        if (!remote_exec::wire::decode(body, &request, &error)) {
+        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
             return make_error("bad_request", error);
         }
-        return file_read(request);
+        return file_read(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::FileWriteRequest) {
         remote_exec::wire::FileWriteRequest request;
         std::string error;
-        if (!remote_exec::wire::decode(body, &request, &error)) {
+        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
             return make_error("bad_request", error);
         }
-        return file_write(request);
+        return file_write(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::FileEditRequest) {
         remote_exec::wire::FileEditRequest request;
         std::string error;
-        if (!remote_exec::wire::decode(body, &request, &error)) {
+        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
             return make_error("bad_request", error);
         }
-        return file_edit(request);
+        return file_edit(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::ImageReadRequest) {
         remote_exec::wire::ImageReadRequest request;
         std::string error;
-        if (!remote_exec::wire::decode(body, &request, &error)) {
+        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
             return make_error("bad_request", error);
         }
-        return image_read(request);
+        return image_read(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::PatchApplyRequest) {
         remote_exec::wire::PatchApplyRequest request;
         std::string error;
-        if (!remote_exec::wire::decode(body, &request, &error)) {
+        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
             return make_error("bad_request", error);
         }
-        return patch_apply(request);
+        return patch_apply(request, minor);
     }
     return make_error("bad_request", "unexpected mux request kind");
 }
@@ -128,7 +129,10 @@ remote_exec::wire::TargetInfoResponse MuxRpc::target_info(bool supports_transcri
     return info;
 }
 
-MuxRpc::Result MuxRpc::file_read(const remote_exec::wire::FileReadRequest& request) const {
+MuxRpc::Result MuxRpc::file_read(
+    const remote_exec::wire::FileReadRequest& request,
+    std::uint16_t minor
+) const {
     try {
         FileReadRequestSpec spec;
         spec.path = request.path;
@@ -145,7 +149,7 @@ MuxRpc::Result MuxRpc::file_read(const remote_exec::wire::FileReadRequest& reque
         response.eof = outcome.eof;
         Result result;
         result.ok = true;
-        result.body = remote_exec::wire::encode(response);
+        result.body = remote_exec::id_tlv::encode(response, minor);
         return result;
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what());
@@ -156,7 +160,10 @@ MuxRpc::Result MuxRpc::file_read(const remote_exec::wire::FileReadRequest& reque
     }
 }
 
-MuxRpc::Result MuxRpc::file_write(const remote_exec::wire::FileWriteRequest& request) const {
+MuxRpc::Result MuxRpc::file_write(
+    const remote_exec::wire::FileWriteRequest& request,
+    std::uint16_t minor
+) const {
     try {
         FileWriteRequestSpec spec;
         spec.path = request.path;
@@ -169,7 +176,7 @@ MuxRpc::Result MuxRpc::file_write(const remote_exec::wire::FileWriteRequest& req
         response.line_count = outcome.line_count;
         Result result;
         result.ok = true;
-        result.body = remote_exec::wire::encode(response);
+        result.body = remote_exec::id_tlv::encode(response, minor);
         return result;
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what());
@@ -180,7 +187,10 @@ MuxRpc::Result MuxRpc::file_write(const remote_exec::wire::FileWriteRequest& req
     }
 }
 
-MuxRpc::Result MuxRpc::file_edit(const remote_exec::wire::FileEditRequest& request) const {
+MuxRpc::Result MuxRpc::file_edit(
+    const remote_exec::wire::FileEditRequest& request,
+    std::uint16_t minor
+) const {
     try {
         FileEditRequestSpec spec;
         spec.path = request.path;
@@ -195,7 +205,7 @@ MuxRpc::Result MuxRpc::file_edit(const remote_exec::wire::FileEditRequest& reque
         response.line_count = outcome.line_count;
         Result result;
         result.ok = true;
-        result.body = remote_exec::wire::encode(response);
+        result.body = remote_exec::id_tlv::encode(response, minor);
         return result;
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what());
@@ -206,7 +216,10 @@ MuxRpc::Result MuxRpc::file_edit(const remote_exec::wire::FileEditRequest& reque
     }
 }
 
-MuxRpc::Result MuxRpc::image_read(const remote_exec::wire::ImageReadRequest& request) const {
+MuxRpc::Result MuxRpc::image_read(
+    const remote_exec::wire::ImageReadRequest& request,
+    std::uint16_t minor
+) const {
     try {
         const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
         const PathAuthority authority(paths_);
@@ -223,7 +236,7 @@ MuxRpc::Result MuxRpc::image_read(const remote_exec::wire::ImageReadRequest& req
         }
         Result result;
         result.ok = true;
-        result.body = remote_exec::wire::encode(response);
+        result.body = remote_exec::id_tlv::encode(response, minor);
         return result;
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what());
@@ -234,7 +247,10 @@ MuxRpc::Result MuxRpc::image_read(const remote_exec::wire::ImageReadRequest& req
     }
 }
 
-MuxRpc::Result MuxRpc::patch_apply(const remote_exec::wire::PatchApplyRequest& request) const {
+MuxRpc::Result MuxRpc::patch_apply(
+    const remote_exec::wire::PatchApplyRequest& request,
+    std::uint16_t minor
+) const {
     if (!allow_apply_patch_) {
         return make_error("patch_disabled", "apply_patch is disabled by daemon config");
     }
@@ -260,7 +276,7 @@ MuxRpc::Result MuxRpc::patch_apply(const remote_exec::wire::PatchApplyRequest& r
         }
         Result result;
         result.ok = true;
-        result.body = remote_exec::wire::encode(response);
+        result.body = remote_exec::id_tlv::encode(response, minor);
         return result;
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what());

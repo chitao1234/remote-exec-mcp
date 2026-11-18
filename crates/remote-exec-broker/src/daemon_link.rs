@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, FrameError, FrameRead, FrameWrite, MuxHandle, MuxStream, RpcError,
-    RpcOperation, read_frame, read_response_json, read_welcome, start_client, write_hello,
+    RpcOperation, read_frame, read_response_tlv, read_welcome, start_client, write_hello,
     write_json, write_request,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
@@ -176,6 +176,7 @@ impl FrameWrite for TrackedMuxStream {
 
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
+    protocol_minor: u16,
     activation: Option<(MuxStream, tokio::time::Instant)>,
     connection_id: String,
     info: Arc<remote_exec_proto::rpc::TargetInfoResponse>,
@@ -431,6 +432,7 @@ impl DaemonLink {
         close_on_cancel.0 = None;
         Ok(Self {
             handle,
+            protocol_minor: welcome.protocol_minor,
             activation: Some((control, deadline)),
             info: Arc::new(welcome.metadata),
             connection_id: welcome.connection_id,
@@ -898,8 +900,13 @@ impl DaemonLink {
         request: &remote_exec_proto::rpc::ExecWriteRequest,
         timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
-        self.rpc_with_timeout(RpcOperation::ExecWrite, request, timeout)
-            .await
+        self.exec_control(
+            MessageKind::ExecWriteRequest,
+            request,
+            MessageKind::ExecWriteResponse,
+            timeout,
+        )
+        .await
     }
 
     pub(crate) async fn start_exec(
@@ -1008,8 +1015,8 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<Resp, DaemonClientError>
     where
-        Req: Serialize,
-        Resp: DeserializeOwned,
+        Req: remote_exec_proto::id_tlv::value::Value,
+        Resp: remote_exec_proto::id_tlv::value::Value,
     {
         match tokio::time::timeout(timeout, self.rpc_inner(operation, request)).await {
             Ok(result) => result,
@@ -1025,8 +1032,8 @@ impl DaemonLink {
         request: &Req,
     ) -> Result<Resp, DaemonClientError>
     where
-        Req: Serialize,
-        Resp: DeserializeOwned,
+        Req: remote_exec_proto::id_tlv::value::Value,
+        Resp: remote_exec_proto::id_tlv::value::Value,
     {
         let _in_flight = RpcInFlight::new(&self.in_flight);
         let mut stream = self
@@ -1035,10 +1042,10 @@ impl DaemonLink {
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
         let abort = stream.abort_guard();
-        write_request(&mut stream, operation, request)
+        write_request(&mut stream, operation, request, self.protocol_minor)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        let result = read_response_json(&mut stream, operation).await;
+        let result = read_response_tlv(&mut stream, operation, self.protocol_minor).await;
         if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
             abort
                 .finish(&mut stream)

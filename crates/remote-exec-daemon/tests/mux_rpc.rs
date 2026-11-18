@@ -1,4 +1,5 @@
-use remote_exec_mux::{MuxState, RpcOperation, read_response_json};
+use crate::support::rpc_codec::read_response_json;
+use remote_exec_mux::{MuxState, RpcOperation};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWriteRequest};
 

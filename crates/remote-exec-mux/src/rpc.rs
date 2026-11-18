@@ -2,13 +2,12 @@
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value::{self, Value};
 use remote_exec_proto::wire_contract::Error as WireError;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
-use crate::frame::{read_frame, write_json};
+use crate::frame::{read_frame, write_json, write_tlv};
 use crate::mux::MuxStream;
 
 /// Operations that use one request and one response stream.
@@ -81,17 +80,18 @@ impl RpcOperation {
     }
 }
 
-/// Write a JSON request frame.
+/// Write a typed ID-TLV request frame.
 pub async fn write_request<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
     request: &T,
+    minor: u16,
 ) -> Result<(), MuxError>
 where
-    T: Serialize,
+    T: Value,
 {
     let guard = stream.abort_guard();
-    write_json(stream, operation.request_kind(), request).await?;
+    write_tlv(stream, operation.request_kind(), request, minor).await?;
     guard.disarm();
     Ok(())
 }
@@ -111,17 +111,18 @@ pub async fn read_request(stream: &mut MuxStream) -> Result<(RpcOperation, Vec<u
     Ok((operation, body))
 }
 
-/// Write a JSON response frame.
+/// Write a typed ID-TLV response frame.
 pub async fn write_response<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
     response: &T,
+    minor: u16,
 ) -> Result<(), MuxError>
 where
-    T: Serialize,
+    T: Value,
 {
     let guard = stream.abort_guard();
-    write_json(stream, operation.response_kind(), response).await?;
+    write_tlv(stream, operation.response_kind(), response, minor).await?;
     stream.shutdown().await?;
     guard.disarm();
     Ok(())
@@ -151,16 +152,17 @@ pub async fn read_response(
 }
 
 /// Read and decode the response body for `operation`.
-pub async fn read_response_json<T>(
+pub async fn read_response_tlv<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
+    minor: u16,
 ) -> Result<T, RpcError>
 where
-    T: DeserializeOwned,
+    T: Value,
 {
     let guard = stream.abort_guard();
     let result = match read_response(stream, operation).await {
-        Ok(body) => serde_json::from_slice(&body)
+        Ok(body) => value::decode(&body, minor)
             .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
         Err(error) => Err(error),
     };

@@ -200,6 +200,15 @@ remote_exec::wire::Welcome decode_welcome(const std::vector<std::uint8_t>& body)
     return welcome;
 }
 
+template <typename T> T decode_tlv(const std::vector<std::uint8_t>& body) {
+    T value;
+    std::string error;
+    TEST_ASSERT(
+        remote_exec::id_tlv::decode(body, &value, remote_exec::contract::kMaxProtocolMinor, &error)
+    );
+    return value;
+}
+
 void native_ping(Connection& client, int fd, std::uint32_t value) {
     TEST_ASSERT(client.ping(value));
     pump(client, fd);
@@ -273,6 +282,23 @@ void send_json(
     MessageKind kind,
     const std::string& body
 );
+
+template <typename T>
+void send_tlv(
+    Connection& client,
+    int fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const T& value
+) {
+    send_json(
+        client,
+        fd,
+        stream_id,
+        kind,
+        bytes_string(remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor))
+    );
+}
 
 void activate_candidate(
     Connection& client,
@@ -757,13 +783,11 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     auto queue_write = [&](Connection& client, int fd, const std::string& path) {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
-        send_json(
-            client,
-            fd,
-            stream,
-            MessageKind::FileWriteRequest,
-            Json{{"path", path}, {"content", "obsolete"}, {"create_parents", false}}.dump()
-        );
+        remote_exec::wire::FileWriteRequest request;
+        request.path = path;
+        request.content = "obsolete";
+        request.max_bytes = 1024U;
+        send_tlv(client, fd, stream, MessageKind::FileWriteRequest, request);
         native_ping(client, fd, 881U); // Request was admitted while its worker is held.
         return stream;
     };
@@ -1004,39 +1028,32 @@ void test_handshake_control_and_metadata() {
     std::uint32_t write_stream = 0U;
     TEST_ASSERT(client.open_stream(&write_stream));
     pump(client, client_fd);
-    send_json(
-        client,
-        client_fd,
-        write_stream,
-        MessageKind::FileWriteRequest,
-        "{\"path\":\"mux-file.txt\",\"content\":\"alpha\\nbeta\\n\","
-        "\"max_bytes\":1024}"
-    );
+    remote_exec::wire::FileWriteRequest write_request;
+    write_request.path = "mux-file.txt";
+    write_request.content = "alpha\nbeta\n";
+    write_request.max_bytes = 1024U;
+    send_tlv(client, client_fd, write_stream, MessageKind::FileWriteRequest, write_request);
     MessageKind write_kind = MessageKind::Error;
     std::vector<std::uint8_t> write_body;
     TEST_ASSERT(read_one(client, client_fd, write_stream, &write_kind, &write_body));
     TEST_ASSERT(write_kind == MessageKind::FileWriteResponse);
-    Json write = Json::parse(bytes_string(write_body), nullptr, false);
-    TEST_ASSERT(!write.is_discarded());
-    TEST_ASSERT(write.value("line_count", 0UL) == 2UL);
+    const auto write = decode_tlv<remote_exec::wire::FileWriteResponse>(write_body);
+    TEST_ASSERT(write.line_count == 2UL);
 
     std::uint32_t read_stream = 0U;
     TEST_ASSERT(client.open_stream(&read_stream));
     pump(client, client_fd);
-    send_json(
-        client,
-        client_fd,
-        read_stream,
-        MessageKind::FileReadRequest,
-        "{\"path\":\"mux-file.txt\",\"limit\":10,\"max_bytes\":1024}"
-    );
+    remote_exec::wire::FileReadRequest read_request;
+    read_request.path = "mux-file.txt";
+    read_request.limit = 10U;
+    read_request.max_bytes = 1024U;
+    send_tlv(client, client_fd, read_stream, MessageKind::FileReadRequest, read_request);
     MessageKind read_kind = MessageKind::Error;
     std::vector<std::uint8_t> read_body;
     TEST_ASSERT(read_one(client, client_fd, read_stream, &read_kind, &read_body));
     TEST_ASSERT(read_kind == MessageKind::FileReadResponse);
-    Json read = Json::parse(bytes_string(read_body), nullptr, false);
-    TEST_ASSERT(!read.is_discarded());
-    TEST_ASSERT(read.value("output", std::string()).find("alpha") != std::string::npos);
+    const auto read = decode_tlv<remote_exec::wire::FileReadResponse>(read_body);
+    TEST_ASSERT(read.output.find("alpha") != std::string::npos);
 
     std::uint32_t bad_stream = 0U;
     TEST_ASSERT(client.open_stream(&bad_stream));
@@ -1325,9 +1342,13 @@ void test_handshake_control_and_metadata() {
 
     // Every truncated request prefix must fail without dispatching the write,
     // while the next complete request on this same connection still succeeds.
-    const auto mutation = request_frame(
+    remote_exec::wire::FileWriteRequest mutation_request;
+    mutation_request.path = "uncommitted.txt";
+    mutation_request.content = "value";
+    mutation_request.max_bytes = 1024U;
+    const auto mutation = remote_exec::mux::encode_envelope(
         MessageKind::FileWriteRequest,
-        "{\"path\":\"uncommitted.txt\",\"content\":\"value\",\"max_bytes\":1024}"
+        remote_exec::id_tlv::encode(mutation_request, remote_exec::contract::kMaxProtocolMinor)
     );
     for (std::size_t cut = 0U; cut < mutation.size(); ++cut) {
         std::uint32_t interrupted = 0U;

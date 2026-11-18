@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::rpc_codec::read_response_json;
 
 const EXPECTED_ENV_OVERLAY_OUTPUT: &str = "dumb|1|cat|cat|1|C|en_US.UTF-8|";
 const ENV_OVERLAY_COMMAND: &str = "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$CODEX_CI\" \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"";
@@ -709,7 +710,7 @@ async fn exec_write_rejects_zero_pty_size() {
 
 #[tokio::test]
 async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
-    use remote_exec_mux::{RpcOperation, read_response_json};
+    use remote_exec_mux::RpcOperation;
     use remote_exec_proto::rpc::ExecControlResponse;
     use std::time::Duration;
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;

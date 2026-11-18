@@ -149,13 +149,13 @@ pub(crate) async fn serve_stream(
                     "activation belongs to another candidate".into(),
                 ));
             }
-            Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed))
+            Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed, protocol_minor))
         };
         let result = tokio::select! {
             _ = shutdown.cancelled() => return false,
             result = tokio::time::timeout_at(deadline, handshake) => result,
         };
-        let (mut control, mut control_guard, hello, connection_id, observed) = match result {
+        let (mut control, mut control_guard, hello, connection_id, observed, protocol_minor) = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "mux candidate rejected");
@@ -363,6 +363,7 @@ pub(crate) async fn serve_stream(
                                         request_timeout,
                                         ownership,
                                         broker_id,
+                                        protocol_minor,
                                     )
                                     .await;
                                 }

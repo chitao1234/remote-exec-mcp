@@ -93,9 +93,13 @@ impl TestMux {
         value: &T,
     ) -> MuxStream {
         let mut stream = self.client.open_stream().await.unwrap();
-        remote_exec_mux::write_request(&mut stream, operation, value)
-            .await
-            .unwrap();
+        remote_exec_mux::write_frame(
+            &mut stream,
+            operation.request_kind(),
+            &super::rpc_codec::encode_request(operation.request_kind(), value),
+        )
+        .await
+        .unwrap();
         stream
     }
 
@@ -108,7 +112,8 @@ impl TestMux {
 
 /// Encode a frame for deliberate byte fragmentation and truncation tests.
 pub fn frame_bytes<T: Serialize>(kind: MessageKind, value: &T) -> Vec<u8> {
-    remote_exec_proto::envelope::encode_frame(kind, &serde_json::to_vec(value).unwrap()).unwrap()
+    remote_exec_proto::envelope::encode_frame(kind, &super::rpc_codec::encode_request(kind, value))
+        .unwrap()
 }
 
 /// Send each byte independently without inventing a second protocol decoder.
@@ -134,10 +139,14 @@ impl TestMux {
     /// stream did not block request dispatch. This performs no filesystem I/O.
     pub async fn assert_alive(&self) {
         let operation = remote_exec_mux::RpcOperation::FileRead;
-        let mut stream = self.write_request(operation, &()).await;
+        let mut stream = self.write_raw(operation.request_kind(), &[]).await;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            remote_exec_mux::read_response_json::<serde_json::Value>(&mut stream, operation),
+            remote_exec_mux::read_response_tlv::<remote_exec_proto::rpc::FileReadResponse>(
+                &mut stream,
+                operation,
+                self.welcome.protocol_minor,
+            ),
         )
         .await
         .unwrap()

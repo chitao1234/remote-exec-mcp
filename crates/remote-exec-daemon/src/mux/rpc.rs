@@ -3,14 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_mux::{RpcOperation, write_response};
+use remote_exec_mux::{RpcOperation, write_frame};
 use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::id_tlv::value::{self, Value};
 use remote_exec_proto::rpc::{
     ExecStartRequest, ExecWriteRequest, FileEditRequest, FileReadRequest, FileWriteRequest,
     ImageReadRequest, PatchApplyRequest, RpcErrorCode,
 };
 use remote_exec_proto::wire_contract::ExecStop;
-use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +29,7 @@ pub(crate) async fn handle_frame(
     request_timeout: Duration,
     ownership: crate::ownership::Ownership,
     broker_id: String,
+    minor: u16,
 ) {
     let mut guard = stream.abort_guard();
     if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
@@ -46,7 +47,9 @@ pub(crate) async fn handle_frame(
         }
     };
     let timeout = request_timeout;
-    let dispatch = dispatch(&state, operation, &body, &ownership, &broker_id, &cancel);
+    let dispatch = dispatch(
+        &state, operation, &body, &ownership, &broker_id, &cancel, minor,
+    );
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
     let outcome = tokio::time::timeout(timeout, async {
@@ -84,7 +87,10 @@ pub(crate) async fn handle_frame(
 
     match outcome {
         Ok(Some(Ok(value))) => {
-            if write_response(&mut stream, operation, &value).await.is_ok() {
+            if write_frame(&mut stream, operation.response_kind(), &value)
+                .await
+                .is_ok()
+            {
                 guard.disarm();
             }
         }
@@ -109,7 +115,8 @@ async fn dispatch(
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
     cancel: &CancellationToken,
-) -> Result<serde_json::Value, DomainError> {
+    minor: u16,
+) -> Result<Vec<u8>, DomainError> {
     if cancel.is_cancelled() {
         return Err(DomainError::new(
             RpcErrorCode::DaemonUnavailable,
@@ -122,7 +129,8 @@ async fn dispatch(
             "exec output/release requires its dedicated stream owner",
         )),
         RpcOperation::ExecWrite => {
-            let request: ExecWriteRequest = decode(operation, body)?;
+            let request: ExecWriteRequest = serde_json::from_slice(body)
+                .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_write_for_owner(
                 state.clone(),
@@ -131,40 +139,57 @@ async fn dispatch(
                 cancel.clone(),
             )
             .await?;
-            to_value(response)
+            serde_json::to_vec(&response)
+                .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::ExecStop => {
-            let request: ExecStop = decode(operation, body)?;
+            let request: ExecStop = serde_json::from_slice(body)
+                .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
             let owner = ownership.exec_owner(broker_id)?;
-            to_value(
-                remote_exec_host::exec::exec_stop_for_owner(
-                    state.clone(),
-                    request.daemon_session_id,
-                    &owner,
-                    cancel,
-                )
-                .await?,
+            let response = remote_exec_host::exec::exec_stop_for_owner(
+                state.clone(),
+                request.daemon_session_id,
+                &owner,
+                cancel,
             )
+            .await?;
+            serde_json::to_vec(&response)
+                .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::PatchApply => {
-            let request: PatchApplyRequest = decode(operation, body)?;
-            to_value(remote_exec_host::patch::apply_patch_local(state.clone(), request).await?)
+            let request: PatchApplyRequest = decode(operation, body, minor)?;
+            encode(
+                remote_exec_host::patch::apply_patch_local(state.clone(), request).await?,
+                minor,
+            )
         }
         RpcOperation::ImageRead => {
-            let request: ImageReadRequest = decode(operation, body)?;
-            to_value(remote_exec_host::image::read_image_local(state.clone(), request).await?)
+            let request: ImageReadRequest = decode(operation, body, minor)?;
+            encode(
+                remote_exec_host::image::read_image_local(state.clone(), request).await?,
+                minor,
+            )
         }
         RpcOperation::FileRead => {
-            let request: FileReadRequest = decode(operation, body)?;
-            to_value(remote_exec_host::file::read_file_local(state.clone(), request).await?)
+            let request: FileReadRequest = decode(operation, body, minor)?;
+            encode(
+                remote_exec_host::file::read_file_local(state.clone(), request).await?,
+                minor,
+            )
         }
         RpcOperation::FileWrite => {
-            let request: FileWriteRequest = decode(operation, body)?;
-            to_value(remote_exec_host::file::write_file_local(state.clone(), request).await?)
+            let request: FileWriteRequest = decode(operation, body, minor)?;
+            encode(
+                remote_exec_host::file::write_file_local(state.clone(), request).await?,
+                minor,
+            )
         }
         RpcOperation::FileEdit => {
-            let request: FileEditRequest = decode(operation, body)?;
-            to_value(remote_exec_host::file::edit_file_local(state.clone(), request).await?)
+            let request: FileEditRequest = decode(operation, body, minor)?;
+            encode(
+                remote_exec_host::file::edit_file_local(state.clone(), request).await?,
+                minor,
+            )
         }
     }
 }
@@ -193,11 +218,8 @@ pub(crate) async fn start_session(
     .await
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
-    operation: RpcOperation,
-    body: &[u8],
-) -> Result<T, DomainError> {
-    serde_json::from_slice(body).map_err(|error| {
+fn decode<T: Value>(operation: RpcOperation, body: &[u8], minor: u16) -> Result<T, DomainError> {
+    value::decode(body, minor).map_err(|error| {
         DomainError::new(
             RpcErrorCode::BadRequest,
             format!("invalid {operation:?} request body: {error}"),
@@ -205,8 +227,8 @@ fn decode<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn to_value<T: Serialize>(value: T) -> Result<serde_json::Value, DomainError> {
-    serde_json::to_value(value).map_err(|error| {
+fn encode<T: Value>(response: T, minor: u16) -> Result<Vec<u8>, DomainError> {
+    value::encode(&response, minor).map_err(|error| {
         DomainError::internal(
             RpcErrorCode::Internal,
             format!("failed to encode RPC response: {error}"),
@@ -333,6 +355,7 @@ mod tests {
                     Duration::from_secs(1),
                     ownership.clone(),
                     "broker".into(),
+                    0,
                 )
                 .await;
             } else {

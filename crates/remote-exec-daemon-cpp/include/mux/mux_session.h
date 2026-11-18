@@ -110,7 +110,7 @@ private:
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        const Json& parsed
+        const std::vector<std::uint8_t>& body
     );
     void on_rpc_timeout(std::uint32_t stream_id);
     void on_preface_timeout(std::uint32_t stream_id);

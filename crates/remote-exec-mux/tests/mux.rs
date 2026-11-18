@@ -1,5 +1,5 @@
 use remote_exec_mux::{
-    BoxedIo, BoxedIoStream, MuxState, RpcOperation, read_hello, read_request, read_response_json,
+    BoxedIo, BoxedIoStream, MuxState, RpcOperation, read_hello, read_request, read_response_tlv,
     start_client, start_server, write_hello, write_request, write_response, write_welcome,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR};
@@ -105,7 +105,13 @@ async fn handshake_and_rpc_round_trip() {
     write_request(
         &mut request,
         RpcOperation::FileRead,
-        &serde_json::json!({"probe": true}),
+        &remote_exec_proto::rpc::FileReadRequest {
+            path: "probe".into(),
+            offset: None,
+            limit: 1,
+            max_bytes: 1,
+        },
+        0,
     )
     .await
     .unwrap();
@@ -115,19 +121,30 @@ async fn handshake_and_rpc_round_trip() {
     let (operation, body) = read_request(&mut server_request).await.unwrap();
     assert_eq!(operation, RpcOperation::FileRead);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"probe": true})
+        remote_exec_proto::id_tlv::value::decode::<remote_exec_proto::rpc::FileReadRequest>(
+            &body, 0
+        )
+        .unwrap()
+        .path,
+        "probe"
     );
     write_response(
         &mut server_request,
         operation,
-        &serde_json::json!({"target": "daemon-a"}),
+        &remote_exec_proto::rpc::FileReadResponse {
+            output: "daemon-a".into(),
+            lines_returned: 1,
+            total_lines: 1,
+            eof: true,
+        },
+        0,
     )
     .await
     .unwrap();
 
-    let response: serde_json::Value = read_response_json(&mut request, operation).await.unwrap();
-    assert_eq!(response, serde_json::json!({"target": "daemon-a"}));
+    let response: remote_exec_proto::rpc::FileReadResponse =
+        read_response_tlv(&mut request, operation, 0).await.unwrap();
+    assert_eq!(response.output, "daemon-a");
 }
 
 #[tokio::test]

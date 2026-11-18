@@ -1,8 +1,9 @@
+use crate::support::rpc_codec::read_response_json;
 use std::time::Duration;
 
 #[cfg(unix)]
 use remote_exec_mux::write_json;
-use remote_exec_mux::{MuxStream, RpcOperation, read_frame, read_response_json};
+use remote_exec_mux::{MuxStream, RpcOperation, read_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 #[cfg(unix)]
 use remote_exec_proto::rpc::ExecWriteRequest;

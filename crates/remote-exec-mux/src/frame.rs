@@ -82,6 +82,18 @@ pub async fn write_json<W: FrameWrite + ?Sized, T: Serialize>(
     write_frame(writer, kind, &body).await
 }
 
+pub async fn write_tlv<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::value::Value>(
+    writer: &mut W,
+    kind: MessageKind,
+    value: &T,
+    minor: u16,
+) -> Result<(), FrameError> {
+    let body = remote_exec_proto::id_tlv::value::encode(value, minor).map_err(|error| {
+        FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })?;
+    write_frame(writer, kind, &body).await
+}
+
 pub async fn read_json<R: FrameRead + ?Sized, T: DeserializeOwned>(
     reader: &mut R,
 ) -> Result<(MessageKind, T), FrameError> {

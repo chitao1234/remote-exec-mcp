@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use remote_exec_mux::{RpcOperation, read_response_json, write_json};
+use crate::support::rpc_codec::read_response_json;
+use remote_exec_mux::{RpcOperation, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::Activate;
 
@@ -15,12 +16,7 @@ async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business(
         candidate.welcome.metadata.daemon_id,
         candidate.welcome.daemon_id
     );
-    let mut premature = candidate
-        .write_request(
-            RpcOperation::FileRead,
-            &serde_json::json!({"path": "missing"}),
-        )
-        .await;
+    let mut premature = candidate.write_raw(MessageKind::FileReadRequest, &[]).await;
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),

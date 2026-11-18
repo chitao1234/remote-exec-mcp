@@ -1,6 +1,7 @@
 //! Explicit push-output collection for shell and PTY behavior tests.
 #![allow(dead_code, reason = "shared by daemon integration tests")]
-use remote_exec_mux::{read_frame, read_response_json, write_json};
+use super::rpc_codec::read_response_json;
+use remote_exec_mux::{read_frame, write_json};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecWarning};
 use remote_exec_proto::wire_contract::{
