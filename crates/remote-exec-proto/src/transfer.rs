@@ -17,35 +17,10 @@ pub fn error_from_wire(wire: &crate::wire_contract::Error) -> crate::error::Erro
 
 /// Attach an authoritative destination snapshot without replacing the cause.
 pub fn with_partial(
-    mut error: crate::error::Error,
+    error: crate::error::Error,
     partial: &crate::wire_contract::TransferComplete,
 ) -> crate::error::Error {
-    use crate::id_tlv::extensions::ExtensionValue;
-    error.details.insert(
-        "partial",
-        ExtensionValue::from_json(&serde_json::json!(partial))
-            .expect("typed transfer partial fits binary error context"),
-    );
-    // Public compatibility aliases are formed once by the error adapter later.
-    error.details.insert(
-        "destination_state",
-        ExtensionValue::from_json(&serde_json::json!(partial.destination_state)).unwrap(),
-    );
-    error.details.insert(
-        "committed_paths",
-        ExtensionValue::from_json(&serde_json::json!(partial.committed_roots)).unwrap(),
-    );
-    error
-        .details
-        .insert("bytes_copied", ExtensionValue::uint(partial.bytes));
-    error
-        .details
-        .insert("files_copied", ExtensionValue::uint(partial.files));
-    error.details.insert(
-        "directories_copied",
-        ExtensionValue::uint(partial.directories),
-    );
-    error
+    error.with_transfer_snapshot(partial.clone())
 }
 
 pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;

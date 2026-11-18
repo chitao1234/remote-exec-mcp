@@ -2,8 +2,20 @@ use remote_exec_host::transfer::stream::{TransferContext, prepare_import};
 use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
 use remote_exec_proto::wire_contract::{
-    EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferMode,
+    DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
+    TransferMode, TransferOutcome,
 };
+
+fn partial(error: &remote_exec_proto::error::Error) -> &TransferComplete {
+    let context = error
+        .transfer
+        .as_ref()
+        .expect("destination failure has a typed outcome");
+    let TransferOutcome::Snapshot(partial) = &context.outcome else {
+        panic!("destination owner must return its authoritative snapshot");
+    };
+    partial
+}
 
 fn context() -> TransferContext {
     TransferContext {
@@ -65,11 +77,22 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
     let error = writer.begin_entry(file(4)).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.code.as_str(), "transfer_destination_exists");
-    assert_eq!(error.details.to_json()["partial"]["files"], 0);
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+    for alias in [
+        "partial",
+        "bytes_copied",
+        "destination_state",
+        "committed_paths",
+    ] {
+        assert!(
+            error.details.get(alias).is_none(),
+            "fixed outcome duplicated as {alias}"
+        );
+    }
+    assert_eq!(partial(&error).files, 0);
+    assert_eq!(partial(&error).bytes, 0);
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert_eq!(std::fs::read(&destination).unwrap(), b"original");
@@ -90,12 +113,9 @@ async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
     writer.write_data(b"half".to_vec()).await.unwrap();
     let error = writer.end_entry().await.unwrap_err();
     assert_eq!(error.code.as_str(), "bad_request");
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 4);
-    assert_eq!(error.details.to_json()["partial"]["files"], 0);
-    assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "partial"
-    );
+    assert_eq!(partial(&error).bytes, 4);
+    assert_eq!(partial(&error).files, 0);
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
     assert_eq!(writer.finish().await.unwrap_err(), error);
     assert_eq!(std::fs::read(destination).unwrap(), b"half");
 }
@@ -116,8 +136,8 @@ async fn finish_failure_returns_its_snapshot_without_a_second_abort() {
     writer.end_entry().await.unwrap();
     let error = writer.finish().await.unwrap_err();
     assert_eq!(error.code.as_str(), "bad_request");
-    assert_eq!(error.details.to_json()["partial"]["files"], 1);
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 4);
+    assert_eq!(partial(&error).files, 1);
+    assert_eq!(partial(&error).bytes, 4);
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert!(!destination.join("root-1").exists());
 }
@@ -141,8 +161,8 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
     assert!(writer.begin_entry(file(1)).await.is_err());
     let error = writer.completed().await.unwrap_err();
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert!(!destination.parent().unwrap().exists());
 }
@@ -159,8 +179,8 @@ async fn create_parent_false_keeps_placement_and_result_semantics() {
     };
     assert_eq!(error.code.as_str(), "transfer_parent_missing");
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert!(!destination.parent().unwrap().exists());
 
@@ -234,8 +254,8 @@ async fn root_start_remains_unique_when_no_entry_has_been_written() {
         .unwrap_err();
     assert_eq!(error.code.as_str(), "bad_request");
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert!(!destination.exists());
@@ -264,16 +284,10 @@ async fn root_alias_created_after_prepare_is_rejected_before_overwriting_an_earl
         .await
         .unwrap_err();
     assert_eq!(error.code.as_str(), "transfer_destination_exists");
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 4);
-    assert_eq!(error.details.to_json()["partial"]["files"], 1);
-    assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "partial"
-    );
-    assert_eq!(
-        error.details.to_json()["partial"]["committed_roots"],
-        serde_json::json!([])
-    );
+    assert_eq!(partial(&error).bytes, 4);
+    assert_eq!(partial(&error).files, 1);
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+    assert_eq!(partial(&error).committed_roots, Vec::<String>::new());
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert_eq!(std::fs::read(first).unwrap(), b"done");
     assert_eq!(std::fs::read(second).unwrap(), b"done");
@@ -315,8 +329,8 @@ async fn same_instance_root_hardlink_is_rejected_before_truncation() {
     };
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert_eq!(std::fs::read(source).unwrap(), b"original");
 }
@@ -388,7 +402,7 @@ async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
         let compressed = zstd::stream::encode_all(&vec![b'x'; 16 * 1024 * 1024][..], 3).unwrap();
         let error = writer.write_data(compressed).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::ResourceExhausted);
-        assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+        assert_eq!(partial(&error).bytes, 0);
         assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
     }
 }
@@ -416,8 +430,8 @@ async fn entry_limits_accumulate_across_roots_including_empty_files() {
     extra.rel_path = "extra".into();
     let error = writer.begin_entry(extra).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::ResourceExhausted);
-    assert_eq!(error.details.to_json()["partial"]["files"], 2);
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+    assert_eq!(partial(&error).files, 2);
+    assert_eq!(partial(&error).bytes, 0);
 }
 
 #[tokio::test]
@@ -437,8 +451,8 @@ async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
     let error = writer.begin_entry(entry).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::ResourceExhausted);
     assert_eq!(
-        error.details.to_json()["partial"]["destination_state"],
-        "unchanged"
+        partial(&error).destination_state,
+        DestinationState::Unchanged
     );
     assert!(!temp.path().join("dest").exists());
 }
@@ -502,22 +516,10 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
         let error = writer.finish().await.unwrap_err();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(error.kind, ErrorKind::Internal);
-        assert_eq!(
-            error.details.to_json()["partial"]["files"],
-            u64::from(write_entry)
-        );
-        assert_eq!(
-            error.details.to_json()["partial"]["bytes"],
-            if write_entry { 4 } else { 0 }
-        );
-        assert_eq!(
-            error.details.to_json()["partial"]["destination_state"],
-            "partial"
-        );
-        assert_eq!(
-            error.details.to_json()["partial"]["committed_roots"],
-            serde_json::json!([])
-        );
+        assert_eq!(partial(&error).files, u64::from(write_entry));
+        assert_eq!(partial(&error).bytes, if write_entry { 4 } else { 0 });
+        assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+        assert_eq!(partial(&error).committed_roots, Vec::<String>::new());
         assert_eq!(writer.completed().await.unwrap_err(), error);
         if write_entry {
             assert_eq!(std::fs::read(destination.join("new")).unwrap(), b"done");

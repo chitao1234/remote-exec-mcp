@@ -10,9 +10,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
-#include "core/id_tlv_extensions_json.h"
 #include "core/logging.h"
-#include "generated/wire_codecs.h"
 #include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
@@ -48,23 +46,8 @@ void add_partial(
     remote_exec::wire::Error& error,
     const remote_exec::wire::TransferComplete& partial
 ) {
-    const Json partial_json = remote_exec::wire::encode(partial);
-    error.details.set("partial", remote_exec::id_tlv::extension_json::from_json(partial_json));
-    error.details.set("entries_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.entries));
-    error.details.set("files_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.files));
-    error.details.set(
-        "directories_copied",
-        remote_exec::id_tlv::ExtensionValue::uint(partial.directories)
-    );
-    error.details.set("bytes_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.bytes));
-    error.details.set(
-        "destination_state",
-        remote_exec::id_tlv::extension_json::from_json(partial_json.at("destination_state"))
-    );
-    error.details.set(
-        "committed_paths",
-        remote_exec::id_tlv::extension_json::from_json(partial_json.at("committed_roots"))
-    );
+    error.transfer.has = true;
+    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
 }
 
 struct TransferFrame {

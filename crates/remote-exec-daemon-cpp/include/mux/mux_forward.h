@@ -11,7 +11,6 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
-#include "core/json_value.h"
 #include "generated/wire_types.h"
 #include "mux/mux_ownership.h"
 #include "platform/socket.h"

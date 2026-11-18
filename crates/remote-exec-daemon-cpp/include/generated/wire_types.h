@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "core/id_tlv_extensions.h"
-#include "core/json_value.h"
 
 namespace remote_exec {
 namespace wire {
@@ -56,6 +55,136 @@ private:
     std::shared_ptr<const void> payload_;
 };
 
+struct SystemContext {
+    std::string kind{};
+    Optional<std::int32_t> os_code{};
+    Optional<std::string> endpoint{};
+};
+
+struct QuotaContext {
+    std::string scope{};
+    std::string resource{};
+    Optional<std::uint64_t> same_owner_sessions{};
+};
+
+// Final destination state.
+enum class DestinationState {
+    // The transfer made no destination changes.
+    Unchanged,
+    // The destination did not exist.
+    Created,
+    // Entries were merged into an existing destination.
+    Merged,
+    // The destination roots were replaced.
+    Replaced,
+    // The transfer failed after writing something.
+    Partial,
+};
+
+// One non-fatal transfer warning.
+struct TransferWarning {
+    // Stable warning code.
+    std::string code{};
+    // Human-readable message.
+    std::string message{};
+};
+
+// Transfer completion summary.
+struct TransferComplete {
+    // Number of entries written.
+    std::uint64_t entries{};
+    // Number of files written.
+    std::uint64_t files{};
+    // Number of directories written.
+    std::uint64_t directories{};
+    // Number of bytes written.
+    std::uint64_t bytes{};
+    // Final destination state.
+    DestinationState destination_state{};
+    // Destination roots that were fully committed.
+    std::vector<std::string> committed_roots{};
+    // Non-fatal warnings raised while streaming.
+    std::vector<TransferWarning> warnings{};
+};
+
+struct TransferUnconfirmed {};
+
+class TransferOutcome {
+public:
+    enum class Kind {
+        Snapshot,
+        Unconfirmed,
+    };
+    TransferOutcome()
+        : kind_(Kind::Snapshot), payload_(std::make_shared<const TransferComplete>()) {}
+    Kind kind() const { return kind_; }
+    static TransferOutcome snapshot(const TransferComplete& value) {
+        return TransferOutcome(Kind::Snapshot, std::make_shared<const TransferComplete>(value));
+    }
+    const TransferComplete* as_snapshot() const {
+        return kind_ == Kind::Snapshot ? static_cast<const TransferComplete*>(payload_.get())
+                                       : nullptr;
+    }
+    static TransferOutcome unconfirmed(const TransferUnconfirmed& value) {
+        return TransferOutcome(
+            Kind::Unconfirmed,
+            std::make_shared<const TransferUnconfirmed>(value)
+        );
+    }
+    const TransferUnconfirmed* as_unconfirmed() const {
+        return kind_ == Kind::Unconfirmed ? static_cast<const TransferUnconfirmed*>(payload_.get())
+                                          : nullptr;
+    }
+
+private:
+    TransferOutcome(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(payload) {}
+    Kind kind_;
+    std::shared_ptr<const void> payload_;
+};
+
+// A leaf diagnostic for a secondary cleanup failure. It cannot recursively
+// carry another transfer or forward-cleanup result.
+struct ErrorSummary {
+    std::string kind{};
+    std::string code{};
+    std::string message{};
+    bool retryable{};
+    Optional<std::uint32_t> retry_after_ms{};
+    Optional<std::string> target{};
+    Optional<std::string> instance_id{};
+    Optional<std::string> operation{};
+    Optional<std::string> request_id{};
+    Optional<SystemContext> system{};
+    Optional<QuotaContext> quota{};
+    remote_exec::id_tlv::Extensions details{};
+};
+
+struct TransferContext {
+    TransferOutcome outcome{};
+    Optional<ErrorSummary> cleanup_error{};
+};
+
+// Role of this daemon for a forward.
+enum class ForwardRole {
+    // Bind the listen endpoint and open streams on accept.
+    Listen,
+    // Dial the destination when the broker opens a stream.
+    Connect,
+};
+
+struct ForwardUnconfirmed {
+    std::string side{};
+    std::vector<ForwardRole> roles{};
+    ErrorSummary error{};
+};
+
+struct ForwardCleanupContext {
+    std::string listen_endpoint{};
+    std::string connect_endpoint{};
+    std::vector<ForwardUnconfirmed> unconfirmed{};
+};
+
 // A protocol error.
 struct Error {
     // Error kind, for example `invalid_input`.
@@ -78,6 +207,10 @@ struct Error {
     Optional<std::string> operation{};
     // Request correlation id.
     Optional<std::string> request_id{};
+    Optional<SystemContext> system{};
+    Optional<QuotaContext> quota{};
+    Optional<TransferContext> transfer{};
+    Optional<ForwardCleanupContext> forward_cleanup{};
 };
 
 struct CaptureFailure {
@@ -181,20 +314,6 @@ struct DatagramHeader {
     std::string peer{};
     // Payload length in bytes.
     std::uint32_t length{};
-};
-
-// Final destination state.
-enum class DestinationState {
-    // The transfer made no destination changes.
-    Unchanged,
-    // The destination did not exist.
-    Created,
-    // Entries were merged into an existing destination.
-    Merged,
-    // The destination roots were replaced.
-    Replaced,
-    // The transfer failed after writing something.
-    Partial,
 };
 
 // End one entry.
@@ -482,14 +601,6 @@ enum class ForwardProtocol {
     Tcp,
     // Datagram-oriented UDP.
     Udp,
-};
-
-// Role of this daemon for a forward.
-enum class ForwardRole {
-    // Bind the listen endpoint and open streams on accept.
-    Listen,
-    // Dial the destination when the broker opens a stream.
-    Connect,
 };
 
 // Register a forward.
@@ -784,32 +895,6 @@ struct TransferAccept {
     std::vector<std::string> root_plan{};
     // Negotiated compression.
     TransferCompression compression{};
-};
-
-// One non-fatal transfer warning.
-struct TransferWarning {
-    // Stable warning code.
-    std::string code{};
-    // Human-readable message.
-    std::string message{};
-};
-
-// Transfer completion summary.
-struct TransferComplete {
-    // Number of entries written.
-    std::uint64_t entries{};
-    // Number of files written.
-    std::uint64_t files{};
-    // Number of directories written.
-    std::uint64_t directories{};
-    // Number of bytes written.
-    std::uint64_t bytes{};
-    // Final destination state.
-    DestinationState destination_state{};
-    // Destination roots that were fully committed.
-    std::vector<std::string> committed_roots{};
-    // Non-fatal warnings raised while streaming.
-    std::vector<TransferWarning> warnings{};
 };
 
 // Daemon response to `Hello`.

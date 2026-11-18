@@ -186,6 +186,1283 @@ template <> struct Codec<wire::ProcessExit> {
         }
     }
 };
+template <> struct Codec<wire::SystemContext> {
+    using Type = wire::SystemContext;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.kind, minor, error))
+            return false;
+        if (value.os_code.has) {
+            if (!Codec<std::int32_t>::check(value.os_code.value, minor, error))
+                return false;
+        }
+        if (value.endpoint.has) {
+            if (!Codec<std::string>::check(value.endpoint.value, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.kind, minor);
+        if (value.os_code.has) {
+            length += field_size(2U, value.os_code.value, minor);
+        }
+        if (value.endpoint.has) {
+            length += field_size(3U, value.endpoint.value, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.kind, minor);
+        if (value.os_code.has) {
+            field(out, 2U, value.os_code.value, minor);
+        }
+        if (value.endpoint.has) {
+            field(out, 3U, value.endpoint.value, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate SystemContext.kind");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.kind,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate SystemContext.os_code");
+                seen[1] = true;
+                if (!Codec<std::int32_t>::read(
+                        View{item.payload, item.length},
+                        &value.os_code.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.os_code.has = true;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate SystemContext.endpoint");
+                seen[2] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.endpoint.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.endpoint.has = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing SystemContext.kind");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::QuotaContext> {
+    using Type = wire::QuotaContext;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.scope, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.resource, minor, error))
+            return false;
+        if (value.same_owner_sessions.has) {
+            if (!Codec<std::uint64_t>::check(value.same_owner_sessions.value, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.scope, minor);
+        length += field_size(2U, value.resource, minor);
+        if (value.same_owner_sessions.has) {
+            length += field_size(3U, value.same_owner_sessions.value, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.scope, minor);
+        field(out, 2U, value.resource, minor);
+        if (value.same_owner_sessions.has) {
+            field(out, 3U, value.same_owner_sessions.value, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate QuotaContext.scope");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.scope,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate QuotaContext.resource");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.resource,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate QuotaContext.same_owner_sessions");
+                seen[2] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.same_owner_sessions.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.same_owner_sessions.has = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing QuotaContext.scope");
+        if (!seen[1])
+            return invalid(error, "missing QuotaContext.resource");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::DestinationState> {
+    using Type = wire::DestinationState;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        switch (value) {
+        case Type::Unchanged:
+            return true;
+        case Type::Created:
+            return true;
+        case Type::Merged:
+            return true;
+        case Type::Replaced:
+            return true;
+        case Type::Partial:
+            return true;
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value) {
+        case Type::Unchanged:
+            return varint_size(1U);
+        case Type::Created:
+            return varint_size(2U);
+        case Type::Merged:
+            return varint_size(3U);
+        case Type::Replaced:
+            return varint_size(4U);
+        case Type::Partial:
+            return varint_size(5U);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value) {
+        case Type::Unchanged:
+            write_uvarint(out, 1U);
+            return;
+        case Type::Created:
+            write_uvarint(out, 2U);
+            return;
+        case Type::Merged:
+            write_uvarint(out, 3U);
+            return;
+        case Type::Replaced:
+            write_uvarint(out, 4U);
+            return;
+        case Type::Partial:
+            write_uvarint(out, 5U);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        std::uint64_t id;
+        if (!scalar(bytes, &id, error))
+            return false;
+        switch (id) {
+        case 1U: {
+            *out = Type::Unchanged;
+            return true;
+        }
+        case 2U: {
+            *out = Type::Created;
+            return true;
+        }
+        case 3U: {
+            *out = Type::Merged;
+            return true;
+        }
+        case 4U: {
+            *out = Type::Replaced;
+            return true;
+        }
+        case 5U: {
+            *out = Type::Partial;
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
+template <> struct Codec<wire::TransferWarning> {
+    using Type = wire::TransferWarning;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.code, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.message, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.code, minor);
+        length += field_size(2U, value.message, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.code, minor);
+        field(out, 2U, value.message, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[2] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate TransferWarning.code");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.code,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate TransferWarning.message");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.message,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing TransferWarning.code");
+        if (!seen[1])
+            return invalid(error, "missing TransferWarning.message");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::TransferComplete> {
+    using Type = wire::TransferComplete;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::uint64_t>::check(value.entries, minor, error))
+            return false;
+        if (!Codec<std::uint64_t>::check(value.files, minor, error))
+            return false;
+        if (!Codec<std::uint64_t>::check(value.directories, minor, error))
+            return false;
+        if (!Codec<std::uint64_t>::check(value.bytes, minor, error))
+            return false;
+        if (!Codec<wire::DestinationState>::check(value.destination_state, minor, error))
+            return false;
+        if (!Codec<std::vector<std::string>>::check(value.committed_roots, minor, error))
+            return false;
+        if (!value.warnings.empty()) {
+            if (!Codec<std::vector<wire::TransferWarning>>::check(value.warnings, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.entries, minor);
+        length += field_size(2U, value.files, minor);
+        length += field_size(3U, value.directories, minor);
+        length += field_size(4U, value.bytes, minor);
+        length += field_size(5U, value.destination_state, minor);
+        length += field_size(6U, value.committed_roots, minor);
+        if (!value.warnings.empty()) {
+            length += field_size(7U, value.warnings, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.entries, minor);
+        field(out, 2U, value.files, minor);
+        field(out, 3U, value.directories, minor);
+        field(out, 4U, value.bytes, minor);
+        field(out, 5U, value.destination_state, minor);
+        field(out, 6U, value.committed_roots, minor);
+        if (!value.warnings.empty()) {
+            field(out, 7U, value.warnings, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[7] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate TransferComplete.entries");
+                seen[0] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.entries,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate TransferComplete.files");
+                seen[1] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.files,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate TransferComplete.directories");
+                seen[2] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.directories,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 4U:
+                if (seen[3])
+                    return invalid(error, "duplicate TransferComplete.bytes");
+                seen[3] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.bytes,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 5U:
+                if (seen[4])
+                    return invalid(error, "duplicate TransferComplete.destination_state");
+                seen[4] = true;
+                if (!Codec<wire::DestinationState>::read(
+                        View{item.payload, item.length},
+                        &value.destination_state,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 6U:
+                if (seen[5])
+                    return invalid(error, "duplicate TransferComplete.committed_roots");
+                seen[5] = true;
+                if (!Codec<std::vector<std::string>>::read(
+                        View{item.payload, item.length},
+                        &value.committed_roots,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 7U:
+                if (seen[6])
+                    return invalid(error, "duplicate TransferComplete.warnings");
+                seen[6] = true;
+                if (!Codec<std::vector<wire::TransferWarning>>::read(
+                        View{item.payload, item.length},
+                        &value.warnings,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing TransferComplete.entries");
+        if (!seen[1])
+            return invalid(error, "missing TransferComplete.files");
+        if (!seen[2])
+            return invalid(error, "missing TransferComplete.directories");
+        if (!seen[3])
+            return invalid(error, "missing TransferComplete.bytes");
+        if (!seen[4])
+            return invalid(error, "missing TransferComplete.destination_state");
+        if (!seen[5])
+            return invalid(error, "missing TransferComplete.committed_roots");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::TransferUnconfirmed> {
+    using Type = wire::TransferUnconfirmed;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            default:
+                break;
+            }
+        }
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::TransferOutcome> {
+    using Type = wire::TransferOutcome;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        switch (value.kind()) {
+        case Type::Kind::Snapshot:
+            return Codec<wire::TransferComplete>::check(*value.as_snapshot(), minor, error);
+        case Type::Kind::Unconfirmed:
+            return Codec<wire::TransferUnconfirmed>::check(*value.as_unconfirmed(), minor, error);
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value.kind()) {
+        case Type::Kind::Snapshot:
+            return field_size(1U, *value.as_snapshot(), minor);
+        case Type::Kind::Unconfirmed:
+            return field_size(2U, *value.as_unconfirmed(), minor);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value.kind()) {
+        case Type::Kind::Snapshot:
+            field(out, 1U, *value.as_snapshot(), minor);
+            return;
+        case Type::Kind::Unconfirmed:
+            field(out, 2U, *value.as_unconfirmed(), minor);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Reader reader(bytes.data, bytes.size);
+        Field item, extra;
+        if (reader.next(&item) != Result::Field || reader.next(&extra) != Result::End)
+            return invalid(error, "invalid enum payload");
+        const std::uint64_t id = item.id;
+        switch (id) {
+        case 1U: {
+            wire::TransferComplete value;
+            if (!Codec<wire::TransferComplete>::read(
+                    View{item.payload, item.length},
+                    &value,
+                    minor,
+                    error
+                ))
+                return false;
+            *out = Type::snapshot(value);
+            return true;
+        }
+        case 2U: {
+            wire::TransferUnconfirmed value;
+            if (!Codec<wire::TransferUnconfirmed>::read(
+                    View{item.payload, item.length},
+                    &value,
+                    minor,
+                    error
+                ))
+                return false;
+            *out = Type::unconfirmed(value);
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
+template <> struct Codec<wire::ErrorSummary> {
+    using Type = wire::ErrorSummary;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.kind, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.code, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.message, minor, error))
+            return false;
+        if (!Codec<bool>::check(value.retryable, minor, error))
+            return false;
+        if (value.retry_after_ms.has) {
+            if (!Codec<std::uint32_t>::check(value.retry_after_ms.value, minor, error))
+                return false;
+        }
+        if (value.target.has) {
+            if (!Codec<std::string>::check(value.target.value, minor, error))
+                return false;
+        }
+        if (value.instance_id.has) {
+            if (!Codec<std::string>::check(value.instance_id.value, minor, error))
+                return false;
+        }
+        if (value.operation.has) {
+            if (!Codec<std::string>::check(value.operation.value, minor, error))
+                return false;
+        }
+        if (value.request_id.has) {
+            if (!Codec<std::string>::check(value.request_id.value, minor, error))
+                return false;
+        }
+        if (value.system.has) {
+            if (!Codec<wire::SystemContext>::check(value.system.value, minor, error))
+                return false;
+        }
+        if (value.quota.has) {
+            if (!Codec<wire::QuotaContext>::check(value.quota.value, minor, error))
+                return false;
+        }
+        if (!value.details.empty()) {
+            if (!Codec<remote_exec::id_tlv::Extensions>::check(value.details, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.kind, minor);
+        length += field_size(2U, value.code, minor);
+        length += field_size(3U, value.message, minor);
+        length += field_size(4U, value.retryable, minor);
+        if (value.retry_after_ms.has) {
+            length += field_size(5U, value.retry_after_ms.value, minor);
+        }
+        if (value.target.has) {
+            length += field_size(6U, value.target.value, minor);
+        }
+        if (value.instance_id.has) {
+            length += field_size(7U, value.instance_id.value, minor);
+        }
+        if (value.operation.has) {
+            length += field_size(8U, value.operation.value, minor);
+        }
+        if (value.request_id.has) {
+            length += field_size(9U, value.request_id.value, minor);
+        }
+        if (value.system.has) {
+            length += field_size(10U, value.system.value, minor);
+        }
+        if (value.quota.has) {
+            length += field_size(11U, value.quota.value, minor);
+        }
+        if (!value.details.empty()) {
+            length += field_size(12U, value.details, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.kind, minor);
+        field(out, 2U, value.code, minor);
+        field(out, 3U, value.message, minor);
+        field(out, 4U, value.retryable, minor);
+        if (value.retry_after_ms.has) {
+            field(out, 5U, value.retry_after_ms.value, minor);
+        }
+        if (value.target.has) {
+            field(out, 6U, value.target.value, minor);
+        }
+        if (value.instance_id.has) {
+            field(out, 7U, value.instance_id.value, minor);
+        }
+        if (value.operation.has) {
+            field(out, 8U, value.operation.value, minor);
+        }
+        if (value.request_id.has) {
+            field(out, 9U, value.request_id.value, minor);
+        }
+        if (value.system.has) {
+            field(out, 10U, value.system.value, minor);
+        }
+        if (value.quota.has) {
+            field(out, 11U, value.quota.value, minor);
+        }
+        if (!value.details.empty()) {
+            field(out, 12U, value.details, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[12] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ErrorSummary.kind");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.kind,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ErrorSummary.code");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.code,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate ErrorSummary.message");
+                seen[2] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.message,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 4U:
+                if (seen[3])
+                    return invalid(error, "duplicate ErrorSummary.retryable");
+                seen[3] = true;
+                if (!Codec<bool>::read(
+                        View{item.payload, item.length},
+                        &value.retryable,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 5U:
+                if (seen[4])
+                    return invalid(error, "duplicate ErrorSummary.retry_after_ms");
+                seen[4] = true;
+                if (!Codec<std::uint32_t>::read(
+                        View{item.payload, item.length},
+                        &value.retry_after_ms.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.retry_after_ms.has = true;
+                break;
+            case 6U:
+                if (seen[5])
+                    return invalid(error, "duplicate ErrorSummary.target");
+                seen[5] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.target.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.target.has = true;
+                break;
+            case 7U:
+                if (seen[6])
+                    return invalid(error, "duplicate ErrorSummary.instance_id");
+                seen[6] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.instance_id.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.instance_id.has = true;
+                break;
+            case 8U:
+                if (seen[7])
+                    return invalid(error, "duplicate ErrorSummary.operation");
+                seen[7] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.operation.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.operation.has = true;
+                break;
+            case 9U:
+                if (seen[8])
+                    return invalid(error, "duplicate ErrorSummary.request_id");
+                seen[8] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.request_id.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.request_id.has = true;
+                break;
+            case 10U:
+                if (seen[9])
+                    return invalid(error, "duplicate ErrorSummary.system");
+                seen[9] = true;
+                if (!Codec<wire::SystemContext>::read(
+                        View{item.payload, item.length},
+                        &value.system.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.system.has = true;
+                break;
+            case 11U:
+                if (seen[10])
+                    return invalid(error, "duplicate ErrorSummary.quota");
+                seen[10] = true;
+                if (!Codec<wire::QuotaContext>::read(
+                        View{item.payload, item.length},
+                        &value.quota.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.quota.has = true;
+                break;
+            case 12U:
+                if (seen[11])
+                    return invalid(error, "duplicate ErrorSummary.details");
+                seen[11] = true;
+                if (!Codec<remote_exec::id_tlv::Extensions>::read(
+                        View{item.payload, item.length},
+                        &value.details,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ErrorSummary.kind");
+        if (!seen[1])
+            return invalid(error, "missing ErrorSummary.code");
+        if (!seen[2])
+            return invalid(error, "missing ErrorSummary.message");
+        if (!seen[3])
+            return invalid(error, "missing ErrorSummary.retryable");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::TransferContext> {
+    using Type = wire::TransferContext;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<wire::TransferOutcome>::check(value.outcome, minor, error))
+            return false;
+        if (value.cleanup_error.has) {
+            if (!Codec<wire::ErrorSummary>::check(value.cleanup_error.value, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.outcome, minor);
+        if (value.cleanup_error.has) {
+            length += field_size(2U, value.cleanup_error.value, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.outcome, minor);
+        if (value.cleanup_error.has) {
+            field(out, 2U, value.cleanup_error.value, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[2] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate TransferContext.outcome");
+                seen[0] = true;
+                if (!Codec<wire::TransferOutcome>::read(
+                        View{item.payload, item.length},
+                        &value.outcome,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate TransferContext.cleanup_error");
+                seen[1] = true;
+                if (!Codec<wire::ErrorSummary>::read(
+                        View{item.payload, item.length},
+                        &value.cleanup_error.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.cleanup_error.has = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing TransferContext.outcome");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::ForwardRole> {
+    using Type = wire::ForwardRole;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        switch (value) {
+        case Type::Listen:
+            return true;
+        case Type::Connect:
+            return true;
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value) {
+        case Type::Listen:
+            return varint_size(1U);
+        case Type::Connect:
+            return varint_size(2U);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value) {
+        case Type::Listen:
+            write_uvarint(out, 1U);
+            return;
+        case Type::Connect:
+            write_uvarint(out, 2U);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        std::uint64_t id;
+        if (!scalar(bytes, &id, error))
+            return false;
+        switch (id) {
+        case 1U: {
+            *out = Type::Listen;
+            return true;
+        }
+        case 2U: {
+            *out = Type::Connect;
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
+template <> struct Codec<wire::ForwardUnconfirmed> {
+    using Type = wire::ForwardUnconfirmed;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.side, minor, error))
+            return false;
+        if (!Codec<std::vector<wire::ForwardRole>>::check(value.roles, minor, error))
+            return false;
+        if (!Codec<wire::ErrorSummary>::check(value.error, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.side, minor);
+        length += field_size(2U, value.roles, minor);
+        length += field_size(3U, value.error, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.side, minor);
+        field(out, 2U, value.roles, minor);
+        field(out, 3U, value.error, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ForwardUnconfirmed.side");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.side,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ForwardUnconfirmed.roles");
+                seen[1] = true;
+                if (!Codec<std::vector<wire::ForwardRole>>::read(
+                        View{item.payload, item.length},
+                        &value.roles,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate ForwardUnconfirmed.error");
+                seen[2] = true;
+                if (!Codec<wire::ErrorSummary>::read(
+                        View{item.payload, item.length},
+                        &value.error,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ForwardUnconfirmed.side");
+        if (!seen[1])
+            return invalid(error, "missing ForwardUnconfirmed.roles");
+        if (!seen[2])
+            return invalid(error, "missing ForwardUnconfirmed.error");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::ForwardCleanupContext> {
+    using Type = wire::ForwardCleanupContext;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.listen_endpoint, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.connect_endpoint, minor, error))
+            return false;
+        if (!Codec<std::vector<wire::ForwardUnconfirmed>>::check(value.unconfirmed, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.listen_endpoint, minor);
+        length += field_size(2U, value.connect_endpoint, minor);
+        length += field_size(3U, value.unconfirmed, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.listen_endpoint, minor);
+        field(out, 2U, value.connect_endpoint, minor);
+        field(out, 3U, value.unconfirmed, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ForwardCleanupContext.listen_endpoint");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.listen_endpoint,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ForwardCleanupContext.connect_endpoint");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.connect_endpoint,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate ForwardCleanupContext.unconfirmed");
+                seen[2] = true;
+                if (!Codec<std::vector<wire::ForwardUnconfirmed>>::read(
+                        View{item.payload, item.length},
+                        &value.unconfirmed,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ForwardCleanupContext.listen_endpoint");
+        if (!seen[1])
+            return invalid(error, "missing ForwardCleanupContext.connect_endpoint");
+        if (!seen[2])
+            return invalid(error, "missing ForwardCleanupContext.unconfirmed");
+        *out = std::move(value);
+        return true;
+    }
+};
 template <> struct Codec<wire::Error> {
     using Type = wire::Error;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -224,6 +1501,26 @@ template <> struct Codec<wire::Error> {
             if (!Codec<std::string>::check(value.request_id.value, minor, error))
                 return false;
         }
+        if (value.system.has) {
+            if (!Codec<wire::SystemContext>::check(value.system.value, minor, error))
+                return false;
+        }
+        if (value.quota.has) {
+            if (!Codec<wire::QuotaContext>::check(value.quota.value, minor, error))
+                return false;
+        }
+        if (value.transfer.has) {
+            if (!Codec<wire::TransferContext>::check(value.transfer.value, minor, error))
+                return false;
+        }
+        if (value.forward_cleanup.has) {
+            if (!Codec<wire::ForwardCleanupContext>::check(
+                    value.forward_cleanup.value,
+                    minor,
+                    error
+                ))
+                return false;
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -251,6 +1548,18 @@ template <> struct Codec<wire::Error> {
         }
         if (value.request_id.has) {
             length += field_size(10U, value.request_id.value, minor);
+        }
+        if (value.system.has) {
+            length += field_size(11U, value.system.value, minor);
+        }
+        if (value.quota.has) {
+            length += field_size(12U, value.quota.value, minor);
+        }
+        if (value.transfer.has) {
+            length += field_size(13U, value.transfer.value, minor);
+        }
+        if (value.forward_cleanup.has) {
+            length += field_size(14U, value.forward_cleanup.value, minor);
         }
         return length;
     }
@@ -280,11 +1589,23 @@ template <> struct Codec<wire::Error> {
         if (value.request_id.has) {
             field(out, 10U, value.request_id.value, minor);
         }
+        if (value.system.has) {
+            field(out, 11U, value.system.value, minor);
+        }
+        if (value.quota.has) {
+            field(out, 12U, value.quota.value, minor);
+        }
+        if (value.transfer.has) {
+            field(out, 13U, value.transfer.value, minor);
+        }
+        if (value.forward_cleanup.has) {
+            field(out, 14U, value.forward_cleanup.value, minor);
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[10] = {};
+        bool seen[14] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -418,6 +1739,58 @@ template <> struct Codec<wire::Error> {
                     ))
                     return false;
                 value.request_id.has = true;
+                break;
+            case 11U:
+                if (seen[10])
+                    return invalid(error, "duplicate Error.system");
+                seen[10] = true;
+                if (!Codec<wire::SystemContext>::read(
+                        View{item.payload, item.length},
+                        &value.system.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.system.has = true;
+                break;
+            case 12U:
+                if (seen[11])
+                    return invalid(error, "duplicate Error.quota");
+                seen[11] = true;
+                if (!Codec<wire::QuotaContext>::read(
+                        View{item.payload, item.length},
+                        &value.quota.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.quota.has = true;
+                break;
+            case 13U:
+                if (seen[12])
+                    return invalid(error, "duplicate Error.transfer");
+                seen[12] = true;
+                if (!Codec<wire::TransferContext>::read(
+                        View{item.payload, item.length},
+                        &value.transfer.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.transfer.has = true;
+                break;
+            case 14U:
+                if (seen[13])
+                    return invalid(error, "duplicate Error.forward_cleanup");
+                seen[13] = true;
+                if (!Codec<wire::ForwardCleanupContext>::read(
+                        View{item.payload, item.length},
+                        &value.forward_cleanup.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.forward_cleanup.has = true;
                 break;
             default:
                 break;
@@ -1143,97 +2516,6 @@ template <> struct Codec<wire::DatagramHeader> {
             return invalid(error, "missing DatagramHeader.length");
         *out = std::move(value);
         return true;
-    }
-};
-template <> struct Codec<wire::DestinationState> {
-    using Type = wire::DestinationState;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        switch (value) {
-        case Type::Unchanged:
-            return true;
-        case Type::Created:
-            return true;
-        case Type::Merged:
-            return true;
-        case Type::Replaced:
-            return true;
-        case Type::Partial:
-            return true;
-        }
-        return invalid(error, "invalid closed enum value");
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        switch (value) {
-        case Type::Unchanged:
-            return varint_size(1U);
-        case Type::Created:
-            return varint_size(2U);
-        case Type::Merged:
-            return varint_size(3U);
-        case Type::Replaced:
-            return varint_size(4U);
-        case Type::Partial:
-            return varint_size(5U);
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        switch (value) {
-        case Type::Unchanged:
-            write_uvarint(out, 1U);
-            return;
-        case Type::Created:
-            write_uvarint(out, 2U);
-            return;
-        case Type::Merged:
-            write_uvarint(out, 3U);
-            return;
-        case Type::Replaced:
-            write_uvarint(out, 4U);
-            return;
-        case Type::Partial:
-            write_uvarint(out, 5U);
-            return;
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        std::uint64_t id;
-        if (!scalar(bytes, &id, error))
-            return false;
-        switch (id) {
-        case 1U: {
-            *out = Type::Unchanged;
-            return true;
-        }
-        case 2U: {
-            *out = Type::Created;
-            return true;
-        }
-        case 3U: {
-            *out = Type::Merged;
-            return true;
-        }
-        case 4U: {
-            *out = Type::Replaced;
-            return true;
-        }
-        case 5U: {
-            *out = Type::Partial;
-            return true;
-        }
-        default:
-            return invalid(error, "unknown closed enum value");
-        }
     }
 };
 template <> struct Codec<wire::EntryEnd> {
@@ -4073,64 +5355,6 @@ template <> struct Codec<wire::ForwardProtocol> {
         }
         case 2U: {
             *out = Type::Udp;
-            return true;
-        }
-        default:
-            return invalid(error, "unknown closed enum value");
-        }
-    }
-};
-template <> struct Codec<wire::ForwardRole> {
-    using Type = wire::ForwardRole;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        switch (value) {
-        case Type::Listen:
-            return true;
-        case Type::Connect:
-            return true;
-        }
-        return invalid(error, "invalid closed enum value");
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        switch (value) {
-        case Type::Listen:
-            return varint_size(1U);
-        case Type::Connect:
-            return varint_size(2U);
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        switch (value) {
-        case Type::Listen:
-            write_uvarint(out, 1U);
-            return;
-        case Type::Connect:
-            write_uvarint(out, 2U);
-            return;
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        std::uint64_t id;
-        if (!scalar(bytes, &id, error))
-            return false;
-        switch (id) {
-        case 1U: {
-            *out = Type::Listen;
-            return true;
-        }
-        case 2U: {
-            *out = Type::Connect;
             return true;
         }
         default:
@@ -7186,252 +8410,6 @@ template <> struct Codec<wire::TransferAccept> {
             return invalid(error, "missing TransferAccept.root_plan");
         if (!seen[3])
             return invalid(error, "missing TransferAccept.compression");
-        *out = std::move(value);
-        return true;
-    }
-};
-template <> struct Codec<wire::TransferWarning> {
-    using Type = wire::TransferWarning;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        if (!Codec<std::string>::check(value.code, minor, error))
-            return false;
-        if (!Codec<std::string>::check(value.message, minor, error))
-            return false;
-        return true;
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        std::size_t length = 0U;
-        length += field_size(1U, value.code, minor);
-        length += field_size(2U, value.message, minor);
-        return length;
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        field(out, 1U, value.code, minor);
-        field(out, 2U, value.message, minor);
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        Type value;
-        bool seen[2] = {};
-        Reader reader(bytes.data, bytes.size);
-        Field item;
-        for (;;) {
-            const auto result = reader.next(&item);
-            if (result == Result::End)
-                break;
-            if (result == Result::Invalid)
-                return invalid(error, "invalid field framing");
-            switch (item.id) {
-            case 1U:
-                if (seen[0])
-                    return invalid(error, "duplicate TransferWarning.code");
-                seen[0] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.code,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate TransferWarning.message");
-                seen[1] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.message,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            default:
-                break;
-            }
-        }
-        if (!seen[0])
-            return invalid(error, "missing TransferWarning.code");
-        if (!seen[1])
-            return invalid(error, "missing TransferWarning.message");
-        *out = std::move(value);
-        return true;
-    }
-};
-template <> struct Codec<wire::TransferComplete> {
-    using Type = wire::TransferComplete;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        if (!Codec<std::uint64_t>::check(value.entries, minor, error))
-            return false;
-        if (!Codec<std::uint64_t>::check(value.files, minor, error))
-            return false;
-        if (!Codec<std::uint64_t>::check(value.directories, minor, error))
-            return false;
-        if (!Codec<std::uint64_t>::check(value.bytes, minor, error))
-            return false;
-        if (!Codec<wire::DestinationState>::check(value.destination_state, minor, error))
-            return false;
-        if (!Codec<std::vector<std::string>>::check(value.committed_roots, minor, error))
-            return false;
-        if (!value.warnings.empty()) {
-            if (!Codec<std::vector<wire::TransferWarning>>::check(value.warnings, minor, error))
-                return false;
-        }
-        return true;
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        std::size_t length = 0U;
-        length += field_size(1U, value.entries, minor);
-        length += field_size(2U, value.files, minor);
-        length += field_size(3U, value.directories, minor);
-        length += field_size(4U, value.bytes, minor);
-        length += field_size(5U, value.destination_state, minor);
-        length += field_size(6U, value.committed_roots, minor);
-        if (!value.warnings.empty()) {
-            length += field_size(7U, value.warnings, minor);
-        }
-        return length;
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        field(out, 1U, value.entries, minor);
-        field(out, 2U, value.files, minor);
-        field(out, 3U, value.directories, minor);
-        field(out, 4U, value.bytes, minor);
-        field(out, 5U, value.destination_state, minor);
-        field(out, 6U, value.committed_roots, minor);
-        if (!value.warnings.empty()) {
-            field(out, 7U, value.warnings, minor);
-        }
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        Type value;
-        bool seen[7] = {};
-        Reader reader(bytes.data, bytes.size);
-        Field item;
-        for (;;) {
-            const auto result = reader.next(&item);
-            if (result == Result::End)
-                break;
-            if (result == Result::Invalid)
-                return invalid(error, "invalid field framing");
-            switch (item.id) {
-            case 1U:
-                if (seen[0])
-                    return invalid(error, "duplicate TransferComplete.entries");
-                seen[0] = true;
-                if (!Codec<std::uint64_t>::read(
-                        View{item.payload, item.length},
-                        &value.entries,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate TransferComplete.files");
-                seen[1] = true;
-                if (!Codec<std::uint64_t>::read(
-                        View{item.payload, item.length},
-                        &value.files,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 3U:
-                if (seen[2])
-                    return invalid(error, "duplicate TransferComplete.directories");
-                seen[2] = true;
-                if (!Codec<std::uint64_t>::read(
-                        View{item.payload, item.length},
-                        &value.directories,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 4U:
-                if (seen[3])
-                    return invalid(error, "duplicate TransferComplete.bytes");
-                seen[3] = true;
-                if (!Codec<std::uint64_t>::read(
-                        View{item.payload, item.length},
-                        &value.bytes,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 5U:
-                if (seen[4])
-                    return invalid(error, "duplicate TransferComplete.destination_state");
-                seen[4] = true;
-                if (!Codec<wire::DestinationState>::read(
-                        View{item.payload, item.length},
-                        &value.destination_state,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 6U:
-                if (seen[5])
-                    return invalid(error, "duplicate TransferComplete.committed_roots");
-                seen[5] = true;
-                if (!Codec<std::vector<std::string>>::read(
-                        View{item.payload, item.length},
-                        &value.committed_roots,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 7U:
-                if (seen[6])
-                    return invalid(error, "duplicate TransferComplete.warnings");
-                seen[6] = true;
-                if (!Codec<std::vector<wire::TransferWarning>>::read(
-                        View{item.payload, item.length},
-                        &value.warnings,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            default:
-                break;
-            }
-        }
-        if (!seen[0])
-            return invalid(error, "missing TransferComplete.entries");
-        if (!seen[1])
-            return invalid(error, "missing TransferComplete.files");
-        if (!seen[2])
-            return invalid(error, "missing TransferComplete.directories");
-        if (!seen[3])
-            return invalid(error, "missing TransferComplete.bytes");
-        if (!seen[4])
-            return invalid(error, "missing TransferComplete.destination_state");
-        if (!seen[5])
-            return invalid(error, "missing TransferComplete.committed_roots");
         *out = std::move(value);
         return true;
     }

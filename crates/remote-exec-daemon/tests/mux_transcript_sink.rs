@@ -158,8 +158,11 @@ async fn transcript_quota_error_carries_broker_details() {
     let error: remote_exec_proto::wire_contract::Error =
         remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "transfer_limit_exceeded");
-    assert_eq!(error.details.to_json()["limit"], "broker");
-    assert_eq!(error.details.to_json()["resource"], "transcript_bytes");
+    let quota = error.quota.expect("transcript quota context");
+    assert_eq!(quota.scope, "broker");
+    assert_eq!(quota.resource, "transcript_bytes");
+    assert_eq!(quota.same_owner_sessions, None);
+    assert!(error.details.is_empty());
 
     let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
     assert_eq!(append(&mut stream, 0, b"four").await, 4);

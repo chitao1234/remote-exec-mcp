@@ -341,7 +341,10 @@ fn owner_ended(identity: &Identity) -> DomainError {
         "target ended before remote forward removal was confirmed",
     )
     .with_instance_id(&identity.1)
-    .with_details(serde_json::json!({ "daemon_id": identity.0 }))
+    .with_extension(
+        "daemon_id",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(identity.0.clone()),
+    )
 }
 
 #[cfg(test)]

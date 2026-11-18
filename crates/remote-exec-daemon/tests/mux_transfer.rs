@@ -5,13 +5,27 @@ use remote_exec_mux::{read_frame, write_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::transfer::{TransferCompression, TransferOverwrite, TransferSymlinkMode};
 use remote_exec_proto::wire_contract::{
-    ExportOpen, ImportOpen, Roots, TransferAccept, TransferComplete, TransferMode,
+    DestinationState, ExportOpen, ImportOpen, Roots, TransferAccept, TransferComplete,
+    TransferMode, TransferOutcome,
 };
 
 mod support;
 
 use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
+
+fn destination_snapshot(error: &remote_exec_proto::wire_contract::Error) -> &TransferComplete {
+    assert!(error.details.get("partial").is_none());
+    match &error
+        .transfer
+        .as_ref()
+        .expect("destination context")
+        .outcome
+    {
+        TransferOutcome::Snapshot(snapshot) => snapshot,
+        TransferOutcome::Unconfirmed(_) => panic!("destination should have confirmed its result"),
+    }
+}
 
 async fn run_transfer(
     mux: &support::mux_client::TestMux,
@@ -292,7 +306,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
     let error: remote_exec_proto::wire_contract::Error =
         remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "bad_request");
-    assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+    assert_eq!(destination_snapshot(&error).bytes, 0);
     assert_eq!(
         std::fs::read(destination.join("stale.txt")).unwrap(),
         b"keep until complete"
@@ -372,8 +386,8 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
             remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, "bad_request");
         assert_eq!(
-            error.details.to_json()["partial"]["destination_state"],
-            "unchanged"
+            destination_snapshot(&error).destination_state,
+            DestinationState::Unchanged
         );
         assert!(!destination.exists());
         mux.assert_alive().await;
@@ -411,10 +425,10 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         assert_eq!(error.retryable, cause.retryable);
         assert_eq!(error.details.to_json()["origin"], "source");
         assert_eq!(error.details.to_json()["retry_context"], 7);
-        assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+        assert_eq!(destination_snapshot(&error).bytes, 0);
         assert_eq!(
-            error.details.to_json()["partial"]["destination_state"],
-            "unchanged"
+            destination_snapshot(&error).destination_state,
+            DestinationState::Unchanged
         );
         assert!(!destination.exists());
     }

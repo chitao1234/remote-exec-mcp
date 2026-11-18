@@ -266,9 +266,15 @@ impl SessionStore {
         {
             return Ok(SessionAdmission::Retiring(receipt, work));
         }
-        Err(HostRpcError::new(RpcErrorCode::ExecSessionLimitExceeded,
-            "exec session capacity is exhausted and this broker has no evictable session")
-            .with_details(serde_json::json!({"limit": if owner_full { "broker" } else { "daemon" }, "resource": "sessions", "same_owner_sessions": owned})))
+        Err(HostRpcError::new(
+            RpcErrorCode::ExecSessionLimitExceeded,
+            "exec session capacity is exhausted and this broker has no evictable session",
+        )
+        .with_quota(
+            if owner_full { "broker" } else { "daemon" },
+            "sessions",
+            Some(owned as u64),
+        ))
     }
 
     pub fn insert_reserved(

@@ -353,12 +353,12 @@ async fn admission_counts_pending_and_physical_sources_under_both_limits() {
         panic!("first owner must reserve");
     };
     let error = store.admit(&owner_a).err().unwrap();
-    assert_eq!(error.details.to_json()["limit"], "broker");
+    assert_eq!(error.public_details()["limit"], "broker");
     let SessionAdmission::Reserved(second) = store.admit(&owner_b).unwrap() else {
         panic!("second owner must reserve");
     };
     let error = store.admit(&owner_b).err().unwrap();
-    assert_eq!(error.details.to_json()["limit"], "daemon");
+    assert_eq!(error.public_details()["limit"], "daemon");
     // Commit changes pending into a physical entry, never opening a quota gap.
     store.insert_reserved("physical-a".into(), spawn_pipe_session("echo done"), first);
     assert_eq!(store.pending_count(), 1);
@@ -403,7 +403,7 @@ fn expired_generation_reservations_cannot_free_a_later_owners_pending_slot() {
     drop(old_pending);
     assert_eq!(store.pending_count(), 1);
     assert_eq!(
-        store.admit(&new).err().unwrap().details.to_json()["limit"],
+        store.admit(&new).err().unwrap().public_details()["limit"],
         "broker"
     );
     drop(new_pending);

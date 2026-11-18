@@ -61,6 +61,10 @@ pub fn domain_to_wire(error: &DomainError) -> WireError {
         instance_id: error.instance_id.clone(),
         operation: error.operation.clone(),
         request_id: error.request_id.clone(),
+        system: error.system.clone(),
+        quota: error.quota.clone(),
+        transfer: error.transfer.clone(),
+        forward_cleanup: error.forward_cleanup.clone(),
     }
 }
 

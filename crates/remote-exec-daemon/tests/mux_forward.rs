@@ -611,9 +611,13 @@ async fn tcp_forward_register_reports_bind_conflict() {
     let error = ack.error.expect("bind conflict should fail");
     assert_eq!(error.kind, "conflict");
     assert_eq!(error.code, "port_in_use");
-    assert_eq!(error.details.to_json()["address_in_use"], endpoint);
-    assert_eq!(error.details.to_json()["system_error"], "address_in_use");
-    assert!(error.details.to_json()["os_code"].is_number());
+    let system = error
+        .system
+        .expect("bind conflict should carry system context");
+    assert_eq!(system.endpoint.as_deref(), Some(endpoint.as_str()));
+    assert_eq!(system.kind, "address_in_use");
+    assert!(system.os_code.is_some());
+    assert!(error.details.is_empty());
 }
 
 #[tokio::test]
@@ -637,8 +641,12 @@ async fn tcp_forward_register_reports_unresolvable_endpoint() {
     let error = ack.error.expect("unresolvable endpoint should fail");
     assert_eq!(error.kind, "not_found");
     assert_eq!(error.code, "unknown_endpoint");
-    assert_eq!(error.details.to_json()["endpoint"], endpoint);
-    assert!(error.details.to_json()["system_error"].is_string());
+    let system = error
+        .system
+        .expect("resolution failure should carry system context");
+    assert_eq!(system.endpoint.as_deref(), Some(endpoint.as_str()));
+    assert!(!system.kind.is_empty());
+    assert!(error.details.is_empty());
 }
 
 #[tokio::test]
@@ -675,8 +683,13 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
     let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
     let error = ack.error.expect("second forward should exceed quota");
     assert_eq!(error.code, "forward_limit_exceeded");
-    assert_eq!(error.details.to_json()["limit"], "broker");
-    assert_eq!(error.details.to_json()["resource"], "forward_streams");
+    let quota = error
+        .quota
+        .expect("forward limit should carry quota context");
+    assert_eq!(quota.scope, "broker");
+    assert_eq!(quota.resource, "forward_streams");
+    assert_eq!(quota.same_owner_sessions, None);
+    assert!(error.details.is_empty());
 }
 
 #[tokio::test]

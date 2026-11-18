@@ -50,11 +50,9 @@ struct TranscriptJob {
         error.message = message;
         error.retryable = retryable;
         if (code == "transfer_limit_exceeded") {
-            error.details.set("limit", remote_exec::id_tlv::ExtensionValue::string("broker"));
-            error.details.set(
-                "resource",
-                remote_exec::id_tlv::ExtensionValue::string("transcript_bytes")
-            );
+            error.quota.has = true;
+            error.quota.value.scope = "broker";
+            error.quota.value.resource = "transcript_bytes";
         }
         typed(MessageKind::Error, error, true);
     }

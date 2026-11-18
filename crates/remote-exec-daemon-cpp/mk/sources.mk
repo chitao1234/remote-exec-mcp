@@ -191,14 +191,13 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/event_loop_win32.cpp \
 	$(SOURCE_PREFIX)src/core/socket_stream.cpp \
 	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
-	$(SOURCE_PREFIX)src/core/json_value.cpp \
 	$(EXEC_REPLAY_SRCS) \
 	$(TRANSCRIPT_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
 	$(SOURCE_PREFIX)src/exec/control_sequence_filter.cpp \
 	$(SOURCE_PREFIX)src/runtime/reactor_server.cpp
 
-JSON_SRCS = $(SOURCE_PREFIX)src/core/json_value.cpp
+TEST_JSON_SRCS = $(SOURCE_PREFIX)src/generated/wire_codecs.cpp
 
 BASE_COMMON_SRCS_NO_MAIN = \
 	$(CONFIG_SRCS) \
@@ -221,8 +220,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(POLICY_SRCS) \
 	$(RPC_FAILURE_SRCS) \
 	$(MUX_RPC_SRCS) \
-	$(REACTOR_SRCS) \
-	$(SOURCE_PREFIX)src/generated/wire_codecs.cpp
+	$(REACTOR_SRCS)
 
 POSIX_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
@@ -316,8 +314,7 @@ HOST_PATH_AUTHORITY_SRCS = \
 EXEC_REPLAY_RUNTIME_SRCS = \
 	$(SOURCE_PREFIX)src/core/event_loop_posix.cpp \
 	$(SOURCE_PREFIX)src/core/event_loop_win32.cpp \
-	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
-	$(SOURCE_PREFIX)src/generated/wire_codecs.cpp
+	$(SOURCE_PREFIX)src/core/blocking_pool.cpp
 
 HOST_EXEC_REPLAY_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
@@ -366,6 +363,7 @@ HOST_MUX_SRCS = \
 	$(MUX_CORE_SRCS)
 
 HOST_MUX_CONNECTION_SRCS = \
+	$(TEST_JSON_SRCS) \
 	$(SOURCE_PREFIX)tests/test_mux_connection.cpp \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)

@@ -7,12 +7,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+mod error_context;
 mod exec;
 mod exec_authority;
 mod forward;
 mod transcript;
 mod transfer;
 
+pub use error_context::*;
 pub use exec::{
     ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest,
     ExecYieldPolicy, ExecYieldTime,
@@ -123,6 +125,14 @@ pub struct Error {
     /// Request correlation id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<QuotaContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_cleanup: Option<ForwardCleanupContext>,
 }
 
 /// First message on a broker-daemon connection.

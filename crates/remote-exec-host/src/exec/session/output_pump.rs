@@ -184,6 +184,10 @@ pub(crate) fn domain_to_wire(error: DomainError) -> remote_exec_proto::wire_cont
         instance_id: error.instance_id,
         operation: error.operation,
         request_id: error.request_id,
+        system: error.system,
+        quota: error.quota,
+        transfer: error.transfer,
+        forward_cleanup: error.forward_cleanup,
     }
 }
 

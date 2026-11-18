@@ -176,6 +176,61 @@ bool check_hello_bootstrap_range() {
            && decoded.max_minor == 7U;
 }
 
+bool check_fixed_error_vectors(const std::string& dir) {
+    std::ifstream input((dir + "/fixed_error_context_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream parts(line);
+        std::string name, hex, text;
+        if (!(parts >> name) || name[0] == '#')
+            continue;
+        while (parts >> hex)
+            text += hex;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(text, &bytes))
+            return false;
+        remote_exec::wire::Error value;
+        std::string error;
+        if (!remote_exec::id_tlv::decode(bytes, &value, 0U, &error)
+            || remote_exec::id_tlv::encode(value, 0U) != bytes)
+            return false;
+        const auto opaque = value.details.get("future");
+        if (!opaque || opaque->kind() != 200U
+            || opaque->payload() != std::vector<std::uint8_t>{0U, 255U, 17U})
+            return false;
+        if (value.details.get("partial") || value.details.get("limit"))
+            return false;
+        if (name == "system") {
+            if (!value.system.has || value.system.value.kind != "address_in_use"
+                || !value.system.value.os_code.has || value.system.value.os_code.value != 98)
+                return false;
+        } else if (name == "quota") {
+            if (!value.quota.has || value.quota.value.scope != "broker"
+                || !value.quota.value.same_owner_sessions.has
+                || value.quota.value.same_owner_sessions.value != 3U)
+                return false;
+        } else if (name == "snapshot") {
+            if (!value.transfer.has || !value.transfer.value.outcome.as_snapshot()
+                || value.transfer.value.outcome.as_snapshot()->bytes != 3U
+                || !value.transfer.value.cleanup_error.has)
+                return false;
+        } else if (name == "unconfirmed") {
+            if (!value.transfer.has || !value.transfer.value.outcome.as_unconfirmed()
+                || !value.transfer.value.cleanup_error.has)
+                return false;
+        } else if (name == "forward") {
+            if (value.code != "port_read_failed" || !value.forward_cleanup.has
+                || value.forward_cleanup.value.unconfirmed.size() != 1U
+                || value.forward_cleanup.value.unconfirmed[0].roles.size() != 2U)
+                return false;
+        } else
+            return false;
+    }
+    return true;
+}
+
 template <typename T> bool check(const std::string& path) {
     const Json expected = read_json(path);
     if (expected.is_null()) {
@@ -470,6 +525,7 @@ int main(int argc, char** argv) {
     ok = check_handshake_vectors(dir) && ok;
     ok = check_hello_bootstrap_range() && ok;
     ok = check_typed_vectors(dir) && ok;
+    ok = check_fixed_error_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;
     ok = check<Error>(wire + "/error.json") && ok;

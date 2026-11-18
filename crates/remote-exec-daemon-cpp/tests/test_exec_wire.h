@@ -1,6 +1,6 @@
 #pragma once
 
-#include "generated/wire_codecs.h"
+#include "generated/wire_types.h"
 
 namespace test_exec {
 

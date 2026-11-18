@@ -446,7 +446,7 @@ impl PortForwardStore {
             let reason = match old {
                 RuntimeState::Closing { reason, .. } => match (reason, cleanup_error) {
                     (FinishReason::Failed(mut original), Some(cleanup)) => {
-                        original.details.insert("cleanup", cleanup.to_extension());
+                        original.forward_cleanup = cleanup.forward_cleanup;
                         FinishReason::Failed(original)
                     }
                     (reason, None) => reason,
@@ -708,7 +708,7 @@ fn runtime_lock(runtime: &Mutex<RuntimeData>) -> MutexGuard<'_, RuntimeData> {
 
 fn limit_error(resource: &str, message: &str) -> anyhow::Error {
     DomainError::new(RpcErrorCode::ForwardLimitExceeded, message)
-        .with_details(serde_json::json!({ "limit": "broker", "resource": resource }))
+        .with_quota("broker", resource, None)
         .into()
 }
 

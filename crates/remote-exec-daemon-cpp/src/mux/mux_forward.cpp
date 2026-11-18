@@ -14,8 +14,6 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
-#include "core/id_tlv_extensions_json.h"
-#include "core/json_value.h"
 #include "core/logging.h"
 #include "core/stream.h"
 #include "generated/contract.h"
@@ -163,7 +161,7 @@ struct ForwardPreparation {
     ForwardRegister registration;
     std::string error;
     std::string error_code;
-    Json error_details;
+    remote_exec::wire::Optional<remote_exec::wire::SystemContext> error_system;
     std::vector<MuxForwardManager::RegisterDone> callbacks;
     UniqueSocket listener;
     UniqueSocket udp_socket;
@@ -409,7 +407,7 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     const std::string& error,
     const std::string& code,
     bool quota,
-    const Json& details
+    const remote_exec::wire::Optional<remote_exec::wire::SystemContext>& system
 ) {
     remote_exec::wire::ForwardRegisterAck ack;
     ack.forward_id = registration.forward_id;
@@ -431,14 +429,12 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     ack.error.value.code = fallback->wire;
     ack.error.value.message = error.empty() ? "forward registration failed" : error;
     ack.error.value.retryable = fallback->retryable;
+    ack.error.value.system = system;
     if (quota) {
-        ack.error.value.details.set("limit", remote_exec::id_tlv::ExtensionValue::string("broker"));
-        ack.error.value.details.set(
-            "resource",
-            remote_exec::id_tlv::ExtensionValue::string("forward_streams")
-        );
-    } else if (!details.is_null())
-        ack.error.value.details = remote_exec::id_tlv::extension_json::from_json_object(details);
+        ack.error.value.quota.has = true;
+        ack.error.value.quota.value.scope = "broker";
+        ack.error.value.quota.value.resource = "forward_streams";
+    }
     return ack;
 }
 } // namespace
@@ -459,7 +455,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* endpoint,
         bool* quota_exhausted,
         std::string* error_code,
-        Json* error_details,
+        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system,
         const std::shared_ptr<ForwardEntry>& prepared
     );
     void register_forward_async(const ForwardRegister& registration, const RegisterDone& done);
@@ -521,7 +517,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* error,
         std::string* bound_endpoint,
         std::string* error_code,
-        Json* error_details
+        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
     );
     bool register_udp_listener(
         const std::shared_ptr<ForwardEntry>& entry,
@@ -531,7 +527,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* error,
         std::string* bound_endpoint,
         std::string* error_code,
-        Json* error_details
+        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
     );
     void udp_listen_ready(std::uint32_t stream_id);
     void udp_events(std::uint32_t stream_id, int bits);
@@ -693,7 +689,7 @@ bool MuxForwardManager::Impl::register_forward(
     std::string* endpoint,
     bool*,
     std::string* code,
-    Json* details,
+    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* system,
     const std::shared_ptr<ForwardEntry>& role
 ) {
     role->max_streams = options_.limits ? options_.limits->max_active_tcp_streams : 1UL;
@@ -711,7 +707,7 @@ bool MuxForwardManager::Impl::register_forward(
                 error,
                 endpoint,
                 code,
-                details
+                system
             );
         else
             ok = register_udp_listener(
@@ -722,7 +718,7 @@ bool MuxForwardManager::Impl::register_forward(
                 error,
                 endpoint,
                 code,
-                details
+                system
             );
     } else if (registration.connect_endpoint.empty()) {
         *error = "connect endpoint must not be empty";
@@ -758,7 +754,7 @@ void MuxForwardManager::Impl::register_forward_async(
                     "",
                     "",
                     false,
-                    Json()
+                    remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
                 ));
                 return;
             }
@@ -770,7 +766,7 @@ void MuxForwardManager::Impl::register_forward_async(
             "forward role is attached or retiring",
             "forward_already_attached",
             false,
-            Json()
+            remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
         return;
     }
@@ -782,7 +778,7 @@ void MuxForwardManager::Impl::register_forward_async(
             "invalid forward registration",
             "unavailable",
             false,
-            Json()
+            remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
         return;
     }
@@ -827,7 +823,7 @@ void MuxForwardManager::Impl::register_forward_async(
             error,
             "forward_already_attached",
             quota,
-            Json()
+            remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
         return;
     }
@@ -859,7 +855,7 @@ void MuxForwardManager::Impl::register_forward_async(
         } catch (const PortForwardError& error) {
             work->error = error.what();
             work->error_code = error.code();
-            work->error_details = error.details();
+            work->error_system = error.system();
         } catch (const std::exception& error) {
             work->error = error.what();
             work->error_code = "internal_error";
@@ -893,9 +889,9 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
     work->udp_socket.reset();
     bool ok = false, quota = false;
     std::string error = work->error, code = work->error_code, endpoint;
-    Json details = work->error_details;
+    auto system = work->error_system;
     if (!closed_ && role->phase == ForwardEntry::Phase::Preparing && error.empty())
-        ok = register_forward(work->registration, &error, &endpoint, &quota, &code, &details, role);
+        ok = register_forward(work->registration, &error, &endpoint, &quota, &code, &system, role);
     if (!ok && error.empty()) {
         error = "forward registration was cancelled";
         code = "unavailable";
@@ -905,7 +901,7 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
     if (!ok)
         retire_role(role, ForwardEntry::Retirement::Remove);
     for (const auto& callback : callbacks)
-        callback(registration_ack(work->registration, ok, endpoint, error, code, quota, details));
+        callback(registration_ack(work->registration, ok, endpoint, error, code, quota, system));
     finish_retirement(role);
 }
 
@@ -1002,7 +998,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
     std::string* error,
     std::string* bound_endpoint,
     std::string* error_code,
-    Json* error_details
+    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
     SOCKET raw = reused_socket.release();
@@ -1021,8 +1017,8 @@ bool MuxForwardManager::Impl::register_tcp_listener(
         if (error_code != nullptr) {
             *error_code = ex.code();
         }
-        if (error_details != nullptr) {
-            *error_details = ex.details();
+        if (error_system != nullptr) {
+            *error_system = ex.system();
         }
         return false;
     } catch (const std::exception& ex) {
@@ -1074,8 +1070,8 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             if (error_code != nullptr) {
                 *error_code = ex.code();
             }
-            if (error_details != nullptr) {
-                *error_details = ex.details();
+            if (error_system != nullptr) {
+                *error_system = ex.system();
             }
             return false;
         } catch (const std::exception& ex) {
@@ -1101,7 +1097,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
     std::string* error,
     std::string* bound_endpoint,
     std::string* error_code,
-    Json* error_details
+    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
     SOCKET raw = reused_socket.release();
@@ -1120,8 +1116,8 @@ bool MuxForwardManager::Impl::register_udp_listener(
         if (error_code != nullptr) {
             *error_code = ex.code();
         }
-        if (error_details != nullptr) {
-            *error_details = ex.details();
+        if (error_system != nullptr) {
+            *error_system = ex.system();
         }
         return false;
     } catch (const std::exception& ex) {
@@ -1148,8 +1144,8 @@ bool MuxForwardManager::Impl::register_udp_listener(
         if (error_code != nullptr) {
             *error_code = ex.code();
         }
-        if (error_details != nullptr) {
-            *error_details = ex.details();
+        if (error_system != nullptr) {
+            *error_system = ex.system();
         }
         return false;
     } catch (const std::exception& ex) {

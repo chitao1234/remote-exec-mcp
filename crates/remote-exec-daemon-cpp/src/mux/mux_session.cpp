@@ -13,8 +13,6 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
-#include "core/id_tlv_extensions_json.h"
-#include "core/json_value.h"
 #include "core/logging.h"
 #include "exec/exec_service.h"
 #include "generated/wire_tlv.h"
@@ -1658,38 +1656,18 @@ void MuxSession::send_error(
     const std::string& message,
     bool retryable
 ) {
-    send_error_with_details(stream_id, kind, code, message, retryable, Json());
+    remote_exec::wire::Error error;
+    error.kind = remote_exec::contract::error_kind_name(kind);
+    error.code = code;
+    error.message = message;
+    error.retryable = retryable;
+    send_wire_error(stream_id, error);
 }
 
 void MuxSession::send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error) {
     if (closed_) {
         return;
     }
-    send_stream(
-        remote_exec::contract::MessageKind::Error,
-        stream_id,
-        remote_exec::id_tlv::encode(error, protocol_minor_),
-        true
-    );
-}
-
-void MuxSession::send_error_with_details(
-    std::uint32_t stream_id,
-    remote_exec::contract::ErrorKind kind,
-    const std::string& code,
-    const std::string& message,
-    bool retryable,
-    const Json& details
-) {
-    if (closed_) {
-        return;
-    }
-    remote_exec::wire::Error error;
-    error.kind = remote_exec::contract::error_kind_name(kind);
-    error.code = code;
-    error.message = message;
-    error.details = remote_exec::id_tlv::extension_json::from_json_object(details);
-    error.retryable = retryable;
     send_stream(
         remote_exec::contract::MessageKind::Error,
         stream_id,

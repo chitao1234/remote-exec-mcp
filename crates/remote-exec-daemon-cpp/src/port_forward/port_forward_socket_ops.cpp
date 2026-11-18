@@ -71,25 +71,30 @@ std::string system_error_name(int error) {
 #endif
 }
 
-Json system_error_details(const std::string& endpoint, const std::string& name, int error_code) {
-    Json details = Json::object();
-    details["system_error"] = name;
-    details["os_code"] = error_code;
+remote_exec::wire::Optional<remote_exec::wire::SystemContext> system_error_context(
+    const std::string& endpoint,
+    const std::string& name,
+    int error_code,
+    bool has_os_code = true
+) {
+    remote_exec::wire::Optional<remote_exec::wire::SystemContext> result;
+    result.has = true;
+    result.value.kind = name;
+    result.value.os_code.has = has_os_code;
+    result.value.os_code.value = error_code;
     if (!endpoint.empty()) {
-        details["endpoint"] = endpoint;
+        result.value.endpoint.has = true;
+        result.value.endpoint.value = endpoint;
     }
-    return details;
+    return result;
 }
 
 PortForwardError bind_error(const std::string& endpoint, const std::string& operation) {
     const int error_code = last_socket_error();
     const std::string name = system_error_name(error_code);
-    Json details = system_error_details(endpoint, name, error_code);
+    const auto system = system_error_context(endpoint, name, error_code);
     const std::string code = name == "address_in_use" ? "port_in_use" : "port_bind_failed";
-    if (name == "address_in_use") {
-        details["address_in_use"] = endpoint;
-    }
-    return PortForwardError(code, socket_error_message(operation), details);
+    return PortForwardError(code, socket_error_message(operation), system);
 }
 
 PortForwardError connect_error(const std::string& endpoint, const std::string& operation) {
@@ -97,7 +102,7 @@ PortForwardError connect_error(const std::string& endpoint, const std::string& o
     return PortForwardError(
         "port_connect_failed",
         socket_error_message(operation),
-        system_error_details(endpoint, system_error_name(error_code), error_code)
+        system_error_context(endpoint, system_error_name(error_code), error_code)
     );
 }
 
@@ -106,7 +111,7 @@ PortForwardError local_socket_error(const std::string& operation) {
     return PortForwardError(
         "port_bind_failed",
         socket_error_message(operation),
-        system_error_details("", system_error_name(error_code), error_code)
+        system_error_context("", system_error_name(error_code), error_code)
     );
 }
 
@@ -181,7 +186,7 @@ std::vector<SocketAddress> resolve_endpoint(
         throw PortForwardError(
             "unknown_endpoint",
             message.str(),
-            Json{{"endpoint", endpoint}, {"system_error", "name_resolution"}}
+            system_error_context(endpoint, "name_resolution", 0, false)
         );
     }
     return addresses;
@@ -322,7 +327,7 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
         throw PortForwardError(
             "port_bind_failed",
             message,
-            system_error_details(endpoint, system_error_name(error_code), error_code)
+            system_error_context(endpoint, system_error_name(error_code), error_code)
         );
     }
 

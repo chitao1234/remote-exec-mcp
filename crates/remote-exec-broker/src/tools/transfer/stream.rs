@@ -398,21 +398,8 @@ fn frame_error(side: &str, error: FrameError) -> DomainError {
     DomainError::new(code, format!("transfer {side} stream failed: {error}"))
 }
 
-fn unconfirmed(mut error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
-    use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-    error
-        .details
-        .insert("destination_outcome", ExtensionValue::string("unconfirmed"));
-    error.details.insert(
-        "destination_may_have_changed",
-        ExtensionValue::boolean(true),
-    );
-    if let Some(cleanup_error) = cleanup_error {
-        error
-            .details
-            .insert("cleanup_error", cleanup_error.to_extension());
-    }
-    error
+fn unconfirmed(error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
+    error.with_transfer_unconfirmed(cleanup_error.as_ref())
 }
 
 async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {

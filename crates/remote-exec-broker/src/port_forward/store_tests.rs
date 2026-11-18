@@ -358,19 +358,28 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
                 .map(FinishReason::Failed)
                 .unwrap_or(FinishReason::RequestedClose),
         );
-        let cleanup = DomainError::new(
+        let mut cleanup = DomainError::new(
             RpcErrorCode::ForwardCleanupUnconfirmed,
             "remote removal is unconfirmed",
         );
+        cleanup.forward_cleanup = Some(remote_exec_proto::wire_contract::ForwardCleanupContext {
+            listen_endpoint: "127.0.0.1:1".into(),
+            connect_endpoint: "127.0.0.1:2".into(),
+            unconfirmed: vec![remote_exec_proto::wire_contract::ForwardUnconfirmed {
+                side: "listen".into(),
+                roles: vec![remote_exec_proto::wire_contract::ForwardRole::Listen],
+                error: DomainError::new(RpcErrorCode::DaemonUnavailable, "disconnected").summary(),
+            }],
+        });
         store.finished(&id, Some(cleanup.clone()));
         let terminal = store.list(&all()).await;
         assert_eq!(terminal[0].phase, ForwardPortPhase::Failed);
         let error = terminal[0].error.as_ref().unwrap();
         if let Some(original) = original {
             assert_eq!(error.code, original.code);
-            assert_eq!(error.details.to_json()["source"], "relay");
+            assert_eq!(error.public_details()["source"], "relay");
             assert_eq!(
-                error.details.to_json()["cleanup"]["code"],
+                error.public_details()["cleanup"]["code"],
                 "forward_cleanup_unconfirmed"
             );
         } else {

@@ -390,8 +390,7 @@ fn quota_error(resource: &str, message: &str) -> DomainError {
         "transcript_bytes" => RpcErrorCode::TransferLimitExceeded,
         _ => RpcErrorCode::ExecSessionLimitExceeded,
     };
-    DomainError::new(code, message)
-        .with_details(serde_json::json!({ "limit": "broker", "resource": resource }))
+    DomainError::new(code, message).with_quota("broker", resource, None)
 }
 
 #[cfg(test)]
@@ -437,7 +436,7 @@ mod tests {
         let error = ownership
             .add_transcript_bytes("broker-a", "sess_a", 1)
             .unwrap_err();
-        assert_eq!(error.details.to_json()["limit"], "broker");
+        assert_eq!(error.public_details()["limit"], "broker");
         ownership.release_transcript("sess_a");
         ownership
             .add_transcript_bytes("broker-a", "sess_a", 8)

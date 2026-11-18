@@ -3945,6 +3945,11 @@ void test_forward_listeners_follow_configured_retention() {
                 UniqueSocket unexpected(bind_port_forward_socket(endpoint, "tcp"));
             } catch (const PortForwardError& error) {
                 TEST_ASSERT(error.code() == "port_in_use");
+                TEST_ASSERT(error.system().has);
+                TEST_ASSERT(error.system().value.kind == "address_in_use");
+                TEST_ASSERT(error.system().value.os_code.has);
+                TEST_ASSERT(error.system().value.endpoint.has);
+                TEST_ASSERT(error.system().value.endpoint.value == endpoint);
                 occupied = true;
             }
             TEST_ASSERT(occupied);
@@ -4340,10 +4345,10 @@ void test_exec_global_cap_reports_daemon_details() {
     }
     const auto other = start("sleep 30", owner_b);
     TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
-    const auto limit = other.error.details.get("limit");
-    std::string limit_scope;
-    TEST_ASSERT(limit && limit->get(remote_exec::id_tlv::ExtensionKind::String, &limit_scope));
-    TEST_ASSERT(limit_scope == "daemon");
+    TEST_ASSERT(other.error.quota.has);
+    TEST_ASSERT(other.error.quota.value.scope == "daemon");
+    TEST_ASSERT(other.error.quota.value.resource == "sessions");
+    TEST_ASSERT(other.error.details.get("limit") == nullptr);
     // Mapping loss on a connected owner can no longer strand its own daemon
     // capacity: daemon admission retires the unattached LRU source itself.
     const auto replacement = start("sleep 30", owner_a);

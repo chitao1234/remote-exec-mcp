@@ -9,7 +9,6 @@ version.workspace = true
 futures-util = { workspace = true }
 remote-exec-proto = { path = "../remote-exec-proto" }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -17,4 +16,5 @@ tracing = { workspace = true }
 yamux = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 remote-exec-test-support = { path = "../remote-exec-test-support" }

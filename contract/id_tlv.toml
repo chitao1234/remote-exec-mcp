@@ -876,3 +876,115 @@ id = 4
 [enum.DestinationState.variants.Partial]
 id = 5
 
+
+[struct.Error.fields.system]
+id = 11
+presence = "optional"
+[struct.Error.fields.quota]
+id = 12
+presence = "optional"
+[struct.Error.fields.transfer]
+id = 13
+presence = "optional"
+[struct.Error.fields.forward_cleanup]
+id = 14
+presence = "optional"
+
+[struct.SystemContext]
+[struct.SystemContext.fields.kind]
+id = 1
+presence = "required"
+[struct.SystemContext.fields.os_code]
+id = 2
+presence = "optional"
+[struct.SystemContext.fields.endpoint]
+id = 3
+presence = "optional"
+
+[struct.QuotaContext]
+[struct.QuotaContext.fields.scope]
+id = 1
+presence = "required"
+[struct.QuotaContext.fields.resource]
+id = 2
+presence = "required"
+[struct.QuotaContext.fields.same_owner_sessions]
+id = 3
+presence = "optional"
+
+[struct.ErrorSummary]
+[struct.ErrorSummary.fields.kind]
+id = 1
+presence = "required"
+[struct.ErrorSummary.fields.code]
+id = 2
+presence = "required"
+[struct.ErrorSummary.fields.message]
+id = 3
+presence = "required"
+[struct.ErrorSummary.fields.retryable]
+id = 4
+presence = "required"
+[struct.ErrorSummary.fields.retry_after_ms]
+id = 5
+presence = "optional"
+[struct.ErrorSummary.fields.target]
+id = 6
+presence = "optional"
+[struct.ErrorSummary.fields.instance_id]
+id = 7
+presence = "optional"
+[struct.ErrorSummary.fields.operation]
+id = 8
+presence = "optional"
+[struct.ErrorSummary.fields.request_id]
+id = 9
+presence = "optional"
+[struct.ErrorSummary.fields.system]
+id = 10
+presence = "optional"
+[struct.ErrorSummary.fields.quota]
+id = 11
+presence = "optional"
+[struct.ErrorSummary.fields.details]
+id = 12
+presence = "defaulted"
+
+[struct.TransferUnconfirmed]
+
+[struct.TransferContext]
+[struct.TransferContext.fields.outcome]
+id = 1
+presence = "required"
+[struct.TransferContext.fields.cleanup_error]
+id = 2
+presence = "optional"
+
+[struct.ForwardUnconfirmed]
+[struct.ForwardUnconfirmed.fields.side]
+id = 1
+presence = "required"
+[struct.ForwardUnconfirmed.fields.roles]
+id = 2
+presence = "required"
+[struct.ForwardUnconfirmed.fields.error]
+id = 3
+presence = "required"
+
+[struct.ForwardCleanupContext]
+[struct.ForwardCleanupContext.fields.listen_endpoint]
+id = 1
+presence = "required"
+[struct.ForwardCleanupContext.fields.connect_endpoint]
+id = 2
+presence = "required"
+[struct.ForwardCleanupContext.fields.unconfirmed]
+id = 3
+presence = "required"
+
+[enum.TransferOutcome]
+openness = "closed"
+[enum.TransferOutcome.variants.Snapshot]
+id = 1
+[enum.TransferOutcome.variants.Unconfirmed]
+id = 2

@@ -3,15 +3,16 @@
 PortForwardError::PortForwardError(
     const std::string& code,
     const std::string& message,
-    const Json& details
+    const remote_exec::wire::Optional<remote_exec::wire::SystemContext>& system
 )
-    : std::runtime_error(message), code_(code), details_(details) {
+    : std::runtime_error(message), code_(code), system_(system) {
 }
 
 const std::string& PortForwardError::code() const {
     return code_;
 }
 
-const Json& PortForwardError::details() const {
-    return details_;
+const remote_exec::wire::Optional<remote_exec::wire::SystemContext>& PortForwardError::
+    system() const {
+    return system_;
 }

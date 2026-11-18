@@ -11,7 +11,6 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
-#include "core/json_value.h"
 #include "core/stream.h"
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
@@ -183,14 +182,6 @@ private:
         bool retryable
     );
     void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
-    void send_error_with_details(
-        std::uint32_t stream_id,
-        remote_exec::contract::ErrorKind kind,
-        const std::string& code,
-        const std::string& message,
-        bool retryable,
-        const Json& details
-    );
     void send_stream(
         remote_exec::contract::MessageKind kind,
         std::uint32_t stream_id,

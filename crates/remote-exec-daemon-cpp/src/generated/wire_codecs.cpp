@@ -254,6 +254,667 @@ Json encode(const ProcessExit& value) {
     return out;
 }
 
+bool decode(const Json& value, SystemContext* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("SystemContext must be an object", error);
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("SystemContext.kind is required", error);
+        }
+        if (!decode_string(*it, &out->kind, "SystemContext.kind", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("os_code");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_i32(*it, &out->os_code.value, "SystemContext.os_code", error)) {
+                return false;
+            }
+            out->os_code.has = true;
+        }
+    }
+    {
+        const auto it = value.find("endpoint");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->endpoint.value, "SystemContext.endpoint", error)) {
+                return false;
+            }
+            out->endpoint.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const SystemContext& value) {
+    Json out = Json::object();
+    out["kind"] = value.kind;
+    if (value.os_code.has) {
+        out["os_code"] = value.os_code.value;
+    }
+    if (value.endpoint.has) {
+        out["endpoint"] = value.endpoint.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, QuotaContext* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("QuotaContext must be an object", error);
+    }
+    {
+        const auto it = value.find("scope");
+        if (it == value.end()) {
+            return fail("QuotaContext.scope is required", error);
+        }
+        if (!decode_string(*it, &out->scope, "QuotaContext.scope", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("resource");
+        if (it == value.end()) {
+            return fail("QuotaContext.resource is required", error);
+        }
+        if (!decode_string(*it, &out->resource, "QuotaContext.resource", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("same_owner_sessions");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(
+                    *it,
+                    &out->same_owner_sessions.value,
+                    "QuotaContext.same_owner_sessions",
+                    error
+                )) {
+                return false;
+            }
+            out->same_owner_sessions.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const QuotaContext& value) {
+    Json out = Json::object();
+    out["scope"] = value.scope;
+    out["resource"] = value.resource;
+    if (value.same_owner_sessions.has) {
+        out["same_owner_sessions"] = value.same_owner_sessions.value;
+    }
+    return out;
+}
+
+bool decode(const Json& value, DestinationState* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("DestinationState must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "unchanged") {
+        *out = DestinationState::Unchanged;
+        return true;
+    }
+    if (text == "created") {
+        *out = DestinationState::Created;
+        return true;
+    }
+    if (text == "merged") {
+        *out = DestinationState::Merged;
+        return true;
+    }
+    if (text == "replaced") {
+        *out = DestinationState::Replaced;
+        return true;
+    }
+    if (text == "partial") {
+        *out = DestinationState::Partial;
+        return true;
+    }
+    return fail("unknown DestinationState value", error);
+}
+
+Json encode(DestinationState value) {
+    switch (value) {
+    case DestinationState::Unchanged:
+        return "unchanged";
+    case DestinationState::Created:
+        return "created";
+    case DestinationState::Merged:
+        return "merged";
+    case DestinationState::Replaced:
+        return "replaced";
+    case DestinationState::Partial:
+        return "partial";
+    }
+    return "";
+}
+
+bool decode(const Json& value, TransferWarning* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TransferWarning must be an object", error);
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("TransferWarning.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "TransferWarning.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("TransferWarning.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "TransferWarning.message", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const TransferWarning& value) {
+    Json out = Json::object();
+    out["code"] = value.code;
+    out["message"] = value.message;
+    return out;
+}
+
+bool decode(const Json& value, TransferComplete* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TransferComplete must be an object", error);
+    }
+    {
+        const auto it = value.find("entries");
+        if (it == value.end()) {
+            return fail("TransferComplete.entries is required", error);
+        }
+        if (!decode_u64(*it, &out->entries, "TransferComplete.entries", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("files");
+        if (it == value.end()) {
+            return fail("TransferComplete.files is required", error);
+        }
+        if (!decode_u64(*it, &out->files, "TransferComplete.files", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("directories");
+        if (it == value.end()) {
+            return fail("TransferComplete.directories is required", error);
+        }
+        if (!decode_u64(*it, &out->directories, "TransferComplete.directories", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("bytes");
+        if (it == value.end()) {
+            return fail("TransferComplete.bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->bytes, "TransferComplete.bytes", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("destination_state");
+        if (it == value.end()) {
+            return fail("TransferComplete.destination_state is required", error);
+        }
+        if (!decode(*it, &out->destination_state, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("committed_roots");
+        if (it == value.end()) {
+            return fail("TransferComplete.committed_roots is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("TransferComplete.committed_roots must be an array", error);
+        }
+        out->committed_roots.clear();
+        for (const auto& item : (*it)) {
+            std::string element{};
+            if (!decode_string(item, &element, "TransferComplete.committed_roots", error)) {
+                return false;
+            }
+            out->committed_roots.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("warnings");
+        if (it != value.end()) {
+            if (!(*it).is_array()) {
+                return fail("TransferComplete.warnings must be an array", error);
+            }
+            out->warnings.clear();
+            for (const auto& item : (*it)) {
+                TransferWarning element{};
+                if (!decode(item, &element, error)) {
+                    return false;
+                }
+                out->warnings.push_back(std::move(element));
+            }
+        }
+    }
+    return true;
+}
+
+Json encode(const TransferComplete& value) {
+    Json out = Json::object();
+    out["entries"] = value.entries;
+    out["files"] = value.files;
+    out["directories"] = value.directories;
+    out["bytes"] = value.bytes;
+    out["destination_state"] = encode(value.destination_state);
+    out["committed_roots"] = Json::array();
+    for (const auto& item : value.committed_roots) {
+        out["committed_roots"].push_back(item);
+    }
+    if (!value.warnings.empty()) {
+        out["warnings"] = Json::array();
+        for (const auto& item : value.warnings) {
+            out["warnings"].push_back(encode(item));
+        }
+    }
+    return out;
+}
+
+bool decode(const Json& value, TransferUnconfirmed* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TransferUnconfirmed must be an object", error);
+    }
+    (void)out;
+    return true;
+}
+
+Json encode(const TransferUnconfirmed& value) {
+    Json out = Json::object();
+    (void)value;
+    return out;
+}
+
+bool decode(const Json& value, TransferOutcome* out, std::string* error) {
+    if (!value.is_object())
+        return fail("TransferOutcome must be an object", error);
+    const auto tag = value.find("kind");
+    const auto payload = value.find("value");
+    if (tag == value.end() || !tag->is_string() || payload == value.end())
+        return fail("TransferOutcome requires kind and value", error);
+    const std::string kind = tag->get<std::string>();
+    if (kind == "snapshot") {
+        TransferComplete decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = TransferOutcome::snapshot(decoded);
+        return true;
+    }
+    if (kind == "unconfirmed") {
+        TransferUnconfirmed decoded{};
+        if (!decode(*payload, &decoded, error)) {
+            return false;
+        }
+        *out = TransferOutcome::unconfirmed(decoded);
+        return true;
+    }
+    return fail("unknown TransferOutcome kind", error);
+}
+
+Json encode(const TransferOutcome& value) {
+    Json out = Json::object();
+    switch (value.kind()) {
+    case TransferOutcome::Kind::Snapshot: {
+        out["kind"] = "snapshot";
+        out["value"] = encode(*value.as_snapshot());
+        return out;
+    }
+    case TransferOutcome::Kind::Unconfirmed: {
+        out["kind"] = "unconfirmed";
+        out["value"] = encode(*value.as_unconfirmed());
+        return out;
+    }
+    }
+    return out;
+}
+
+bool decode(const Json& value, ErrorSummary* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ErrorSummary must be an object", error);
+    }
+    {
+        const auto it = value.find("kind");
+        if (it == value.end()) {
+            return fail("ErrorSummary.kind is required", error);
+        }
+        if (!decode_string(*it, &out->kind, "ErrorSummary.kind", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("code");
+        if (it == value.end()) {
+            return fail("ErrorSummary.code is required", error);
+        }
+        if (!decode_string(*it, &out->code, "ErrorSummary.code", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("ErrorSummary.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "ErrorSummary.message", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("retryable");
+        if (it == value.end()) {
+            return fail("ErrorSummary.retryable is required", error);
+        }
+        if (!decode_bool(*it, &out->retryable, "ErrorSummary.retryable", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("retry_after_ms");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u32(
+                    *it,
+                    &out->retry_after_ms.value,
+                    "ErrorSummary.retry_after_ms",
+                    error
+                )) {
+                return false;
+            }
+            out->retry_after_ms.has = true;
+        }
+    }
+    {
+        const auto it = value.find("target");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->target.value, "ErrorSummary.target", error)) {
+                return false;
+            }
+            out->target.has = true;
+        }
+    }
+    {
+        const auto it = value.find("instance_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->instance_id.value, "ErrorSummary.instance_id", error)) {
+                return false;
+            }
+            out->instance_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("operation");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->operation.value, "ErrorSummary.operation", error)) {
+                return false;
+            }
+            out->operation.has = true;
+        }
+    }
+    {
+        const auto it = value.find("request_id");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->request_id.value, "ErrorSummary.request_id", error)) {
+                return false;
+            }
+            out->request_id.has = true;
+        }
+    }
+    {
+        const auto it = value.find("system");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->system.value, error)) {
+                return false;
+            }
+            out->system.has = true;
+        }
+    }
+    {
+        const auto it = value.find("quota");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->quota.value, error)) {
+                return false;
+            }
+            out->quota.has = true;
+        }
+    }
+    {
+        const auto it = value.find("details");
+        if (it != value.end()) {
+            if (!id_tlv::extension_json::from_json_object(*it, &out->details, error))
+                return false;
+        } else {
+            out->details = {};
+        }
+    }
+    return true;
+}
+
+Json encode(const ErrorSummary& value) {
+    Json out = Json::object();
+    out["kind"] = value.kind;
+    out["code"] = value.code;
+    out["message"] = value.message;
+    out["retryable"] = value.retryable;
+    if (value.retry_after_ms.has) {
+        out["retry_after_ms"] = value.retry_after_ms.value;
+    }
+    if (value.target.has) {
+        out["target"] = value.target.value;
+    }
+    if (value.instance_id.has) {
+        out["instance_id"] = value.instance_id.value;
+    }
+    if (value.operation.has) {
+        out["operation"] = value.operation.value;
+    }
+    if (value.request_id.has) {
+        out["request_id"] = value.request_id.value;
+    }
+    if (value.system.has) {
+        out["system"] = encode(value.system.value);
+    }
+    if (value.quota.has) {
+        out["quota"] = encode(value.quota.value);
+    }
+    out["details"] = id_tlv::extension_json::to_json(value.details);
+    return out;
+}
+
+bool decode(const Json& value, TransferContext* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("TransferContext must be an object", error);
+    }
+    {
+        const auto it = value.find("outcome");
+        if (it == value.end()) {
+            return fail("TransferContext.outcome is required", error);
+        }
+        if (!decode(*it, &out->outcome, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("cleanup_error");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->cleanup_error.value, error)) {
+                return false;
+            }
+            out->cleanup_error.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const TransferContext& value) {
+    Json out = Json::object();
+    out["outcome"] = encode(value.outcome);
+    if (value.cleanup_error.has) {
+        out["cleanup_error"] = encode(value.cleanup_error.value);
+    }
+    return out;
+}
+
+bool decode(const Json& value, ForwardRole* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("ForwardRole must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "listen") {
+        *out = ForwardRole::Listen;
+        return true;
+    }
+    if (text == "connect") {
+        *out = ForwardRole::Connect;
+        return true;
+    }
+    return fail("unknown ForwardRole value", error);
+}
+
+Json encode(ForwardRole value) {
+    switch (value) {
+    case ForwardRole::Listen:
+        return "listen";
+    case ForwardRole::Connect:
+        return "connect";
+    }
+    return "";
+}
+
+bool decode(const Json& value, ForwardUnconfirmed* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardUnconfirmed must be an object", error);
+    }
+    {
+        const auto it = value.find("side");
+        if (it == value.end()) {
+            return fail("ForwardUnconfirmed.side is required", error);
+        }
+        if (!decode_string(*it, &out->side, "ForwardUnconfirmed.side", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("roles");
+        if (it == value.end()) {
+            return fail("ForwardUnconfirmed.roles is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ForwardUnconfirmed.roles must be an array", error);
+        }
+        out->roles.clear();
+        for (const auto& item : (*it)) {
+            ForwardRole element{};
+            if (!decode(item, &element, error)) {
+                return false;
+            }
+            out->roles.push_back(std::move(element));
+        }
+    }
+    {
+        const auto it = value.find("error");
+        if (it == value.end()) {
+            return fail("ForwardUnconfirmed.error is required", error);
+        }
+        if (!decode(*it, &out->error, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardUnconfirmed& value) {
+    Json out = Json::object();
+    out["side"] = value.side;
+    out["roles"] = Json::array();
+    for (const auto& item : value.roles) {
+        out["roles"].push_back(encode(item));
+    }
+    out["error"] = encode(value.error);
+    return out;
+}
+
+bool decode(const Json& value, ForwardCleanupContext* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ForwardCleanupContext must be an object", error);
+    }
+    {
+        const auto it = value.find("listen_endpoint");
+        if (it == value.end()) {
+            return fail("ForwardCleanupContext.listen_endpoint is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->listen_endpoint,
+                "ForwardCleanupContext.listen_endpoint",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("connect_endpoint");
+        if (it == value.end()) {
+            return fail("ForwardCleanupContext.connect_endpoint is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->connect_endpoint,
+                "ForwardCleanupContext.connect_endpoint",
+                error
+            )) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("unconfirmed");
+        if (it == value.end()) {
+            return fail("ForwardCleanupContext.unconfirmed is required", error);
+        }
+        if (!(*it).is_array()) {
+            return fail("ForwardCleanupContext.unconfirmed must be an array", error);
+        }
+        out->unconfirmed.clear();
+        for (const auto& item : (*it)) {
+            ForwardUnconfirmed element{};
+            if (!decode(item, &element, error)) {
+                return false;
+            }
+            out->unconfirmed.push_back(std::move(element));
+        }
+    }
+    return true;
+}
+
+Json encode(const ForwardCleanupContext& value) {
+    Json out = Json::object();
+    out["listen_endpoint"] = value.listen_endpoint;
+    out["connect_endpoint"] = value.connect_endpoint;
+    out["unconfirmed"] = Json::array();
+    for (const auto& item : value.unconfirmed) {
+        out["unconfirmed"].push_back(encode(item));
+    }
+    return out;
+}
+
 bool decode(const Json& value, Error* out, std::string* error) {
     if (!value.is_object()) {
         return fail("Error must be an object", error);
@@ -348,6 +1009,42 @@ bool decode(const Json& value, Error* out, std::string* error) {
             out->request_id.has = true;
         }
     }
+    {
+        const auto it = value.find("system");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->system.value, error)) {
+                return false;
+            }
+            out->system.has = true;
+        }
+    }
+    {
+        const auto it = value.find("quota");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->quota.value, error)) {
+                return false;
+            }
+            out->quota.has = true;
+        }
+    }
+    {
+        const auto it = value.find("transfer");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->transfer.value, error)) {
+                return false;
+            }
+            out->transfer.has = true;
+        }
+    }
+    {
+        const auto it = value.find("forward_cleanup");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->forward_cleanup.value, error)) {
+                return false;
+            }
+            out->forward_cleanup.has = true;
+        }
+    }
     return true;
 }
 
@@ -372,6 +1069,18 @@ Json encode(const Error& value) {
     }
     if (value.request_id.has) {
         out["request_id"] = value.request_id.value;
+    }
+    if (value.system.has) {
+        out["system"] = encode(value.system.value);
+    }
+    if (value.quota.has) {
+        out["quota"] = encode(value.quota.value);
+    }
+    if (value.transfer.has) {
+        out["transfer"] = encode(value.transfer.value);
+    }
+    if (value.forward_cleanup.has) {
+        out["forward_cleanup"] = encode(value.forward_cleanup.value);
     }
     return out;
 }
@@ -712,50 +1421,6 @@ Json encode(const DatagramHeader& value) {
     out["peer"] = value.peer;
     out["length"] = value.length;
     return out;
-}
-
-bool decode(const Json& value, DestinationState* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("DestinationState must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "unchanged") {
-        *out = DestinationState::Unchanged;
-        return true;
-    }
-    if (text == "created") {
-        *out = DestinationState::Created;
-        return true;
-    }
-    if (text == "merged") {
-        *out = DestinationState::Merged;
-        return true;
-    }
-    if (text == "replaced") {
-        *out = DestinationState::Replaced;
-        return true;
-    }
-    if (text == "partial") {
-        *out = DestinationState::Partial;
-        return true;
-    }
-    return fail("unknown DestinationState value", error);
-}
-
-Json encode(DestinationState value) {
-    switch (value) {
-    case DestinationState::Unchanged:
-        return "unchanged";
-    case DestinationState::Created:
-        return "created";
-    case DestinationState::Merged:
-        return "merged";
-    case DestinationState::Replaced:
-        return "replaced";
-    case DestinationState::Partial:
-        return "partial";
-    }
-    return "";
 }
 
 bool decode(const Json& value, EntryEnd* out, std::string* error) {
@@ -2094,32 +2759,6 @@ Json encode(ForwardProtocol value) {
         return "tcp";
     case ForwardProtocol::Udp:
         return "udp";
-    }
-    return "";
-}
-
-bool decode(const Json& value, ForwardRole* out, std::string* error) {
-    if (!value.is_string()) {
-        return fail("ForwardRole must be a string", error);
-    }
-    const std::string text = value.get<std::string>();
-    if (text == "listen") {
-        *out = ForwardRole::Listen;
-        return true;
-    }
-    if (text == "connect") {
-        *out = ForwardRole::Connect;
-        return true;
-    }
-    return fail("unknown ForwardRole value", error);
-}
-
-Json encode(ForwardRole value) {
-    switch (value) {
-    case ForwardRole::Listen:
-        return "listen";
-    case ForwardRole::Connect:
-        return "connect";
     }
     return "";
 }
@@ -3618,143 +4257,6 @@ Json encode(const TransferAccept& value) {
         out["root_plan"].push_back(item);
     }
     out["compression"] = encode(value.compression);
-    return out;
-}
-
-bool decode(const Json& value, TransferWarning* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("TransferWarning must be an object", error);
-    }
-    {
-        const auto it = value.find("code");
-        if (it == value.end()) {
-            return fail("TransferWarning.code is required", error);
-        }
-        if (!decode_string(*it, &out->code, "TransferWarning.code", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("message");
-        if (it == value.end()) {
-            return fail("TransferWarning.message is required", error);
-        }
-        if (!decode_string(*it, &out->message, "TransferWarning.message", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const TransferWarning& value) {
-    Json out = Json::object();
-    out["code"] = value.code;
-    out["message"] = value.message;
-    return out;
-}
-
-bool decode(const Json& value, TransferComplete* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("TransferComplete must be an object", error);
-    }
-    {
-        const auto it = value.find("entries");
-        if (it == value.end()) {
-            return fail("TransferComplete.entries is required", error);
-        }
-        if (!decode_u64(*it, &out->entries, "TransferComplete.entries", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("files");
-        if (it == value.end()) {
-            return fail("TransferComplete.files is required", error);
-        }
-        if (!decode_u64(*it, &out->files, "TransferComplete.files", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("directories");
-        if (it == value.end()) {
-            return fail("TransferComplete.directories is required", error);
-        }
-        if (!decode_u64(*it, &out->directories, "TransferComplete.directories", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("bytes");
-        if (it == value.end()) {
-            return fail("TransferComplete.bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->bytes, "TransferComplete.bytes", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("destination_state");
-        if (it == value.end()) {
-            return fail("TransferComplete.destination_state is required", error);
-        }
-        if (!decode(*it, &out->destination_state, error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("committed_roots");
-        if (it == value.end()) {
-            return fail("TransferComplete.committed_roots is required", error);
-        }
-        if (!(*it).is_array()) {
-            return fail("TransferComplete.committed_roots must be an array", error);
-        }
-        out->committed_roots.clear();
-        for (const auto& item : (*it)) {
-            std::string element{};
-            if (!decode_string(item, &element, "TransferComplete.committed_roots", error)) {
-                return false;
-            }
-            out->committed_roots.push_back(std::move(element));
-        }
-    }
-    {
-        const auto it = value.find("warnings");
-        if (it != value.end()) {
-            if (!(*it).is_array()) {
-                return fail("TransferComplete.warnings must be an array", error);
-            }
-            out->warnings.clear();
-            for (const auto& item : (*it)) {
-                TransferWarning element{};
-                if (!decode(item, &element, error)) {
-                    return false;
-                }
-                out->warnings.push_back(std::move(element));
-            }
-        }
-    }
-    return true;
-}
-
-Json encode(const TransferComplete& value) {
-    Json out = Json::object();
-    out["entries"] = value.entries;
-    out["files"] = value.files;
-    out["directories"] = value.directories;
-    out["bytes"] = value.bytes;
-    out["destination_state"] = encode(value.destination_state);
-    out["committed_roots"] = Json::array();
-    for (const auto& item : value.committed_roots) {
-        out["committed_roots"].push_back(item);
-    }
-    if (!value.warnings.empty()) {
-        out["warnings"] = Json::array();
-        for (const auto& item : value.warnings) {
-            out["warnings"].push_back(encode(item));
-        }
-    }
     return out;
 }
 

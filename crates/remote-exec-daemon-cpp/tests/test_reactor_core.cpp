@@ -18,7 +18,6 @@
 
 #include "core/byte_buffer.h"
 #include "core/event_loop.h"
-#include "core/json_value.h"
 #include "mux/handshake_codec.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
@@ -87,48 +86,6 @@ void test_byte_buffer() {
     TEST_ASSERT(buffer.size() == 4U);
     TEST_ASSERT(buffer.take() == "bcde");
     TEST_ASSERT(buffer.empty());
-}
-
-void test_json_depth_limit() {
-    bool parsed = false;
-    try {
-        (void)parse_request_json_object("{\"cmd\":\"dir\"}");
-        parsed = true;
-    } catch (const JsonRequestError&) {
-    }
-    TEST_ASSERT(parsed);
-
-    bool rejected = false;
-    try {
-        (void)parse_request_json_object("{\"cmd\":");
-    } catch (const JsonRequestError&) {
-        rejected = true;
-    }
-    TEST_ASSERT(rejected);
-
-    std::string deep = "{\"x\":";
-    for (int i = 0; i < 40; ++i) {
-        deep += "[";
-    }
-    for (int i = 0; i < 40; ++i) {
-        deep += "]";
-    }
-    deep += "}";
-    rejected = false;
-    try {
-        (void)parse_request_json_object(deep);
-    } catch (const JsonRequestError&) {
-        rejected = true;
-    }
-    TEST_ASSERT(rejected);
-
-    rejected = false;
-    try {
-        (void)parse_request_json_object("[]");
-    } catch (const JsonRequestError&) {
-        rejected = true;
-    }
-    TEST_ASSERT(rejected);
 }
 
 #ifndef _WIN32
@@ -348,7 +305,6 @@ void test_event_loop() {
 int main() {
     test_socket_capacity_and_thread_configuration();
     test_byte_buffer();
-    test_json_depth_limit();
 #ifndef _WIN32
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();

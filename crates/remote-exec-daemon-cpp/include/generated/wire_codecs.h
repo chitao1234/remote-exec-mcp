@@ -19,6 +19,42 @@ Json encode(const Activated& value);
 bool decode(const Json& value, ProcessExit* out, std::string* error);
 Json encode(const ProcessExit& value);
 
+bool decode(const Json& value, SystemContext* out, std::string* error);
+Json encode(const SystemContext& value);
+
+bool decode(const Json& value, QuotaContext* out, std::string* error);
+Json encode(const QuotaContext& value);
+
+bool decode(const Json& value, DestinationState* out, std::string* error);
+Json encode(DestinationState value);
+
+bool decode(const Json& value, TransferWarning* out, std::string* error);
+Json encode(const TransferWarning& value);
+
+bool decode(const Json& value, TransferComplete* out, std::string* error);
+Json encode(const TransferComplete& value);
+
+bool decode(const Json& value, TransferUnconfirmed* out, std::string* error);
+Json encode(const TransferUnconfirmed& value);
+
+bool decode(const Json& value, TransferOutcome* out, std::string* error);
+Json encode(const TransferOutcome& value);
+
+bool decode(const Json& value, ErrorSummary* out, std::string* error);
+Json encode(const ErrorSummary& value);
+
+bool decode(const Json& value, TransferContext* out, std::string* error);
+Json encode(const TransferContext& value);
+
+bool decode(const Json& value, ForwardRole* out, std::string* error);
+Json encode(ForwardRole value);
+
+bool decode(const Json& value, ForwardUnconfirmed* out, std::string* error);
+Json encode(const ForwardUnconfirmed& value);
+
+bool decode(const Json& value, ForwardCleanupContext* out, std::string* error);
+Json encode(const ForwardCleanupContext& value);
+
 bool decode(const Json& value, Error* out, std::string* error);
 Json encode(const Error& value);
 
@@ -45,9 +81,6 @@ Json encode(const DaemonIdentity& value);
 
 bool decode(const Json& value, DatagramHeader* out, std::string* error);
 Json encode(const DatagramHeader& value);
-
-bool decode(const Json& value, DestinationState* out, std::string* error);
-Json encode(DestinationState value);
 
 bool decode(const Json& value, EntryEnd* out, std::string* error);
 Json encode(const EntryEnd& value);
@@ -151,9 +184,6 @@ Json encode(const ForwardDial& value);
 bool decode(const Json& value, ForwardProtocol* out, std::string* error);
 Json encode(ForwardProtocol value);
 
-bool decode(const Json& value, ForwardRole* out, std::string* error);
-Json encode(ForwardRole value);
-
 bool decode(const Json& value, ForwardRegister* out, std::string* error);
 Json encode(const ForwardRegister& value);
 
@@ -252,12 +282,6 @@ Json encode(const TranscriptSealed& value);
 
 bool decode(const Json& value, TransferAccept* out, std::string* error);
 Json encode(const TransferAccept& value);
-
-bool decode(const Json& value, TransferWarning* out, std::string* error);
-Json encode(const TransferWarning& value);
-
-bool decode(const Json& value, TransferComplete* out, std::string* error);
-Json encode(const TransferComplete& value);
 
 bool decode(const Json& value, Welcome* out, std::string* error);
 Json encode(const Welcome& value);

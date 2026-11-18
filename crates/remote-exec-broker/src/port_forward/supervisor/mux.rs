@@ -16,7 +16,8 @@ use remote_exec_proto::public::{
 };
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    DatagramHeader, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
+    DatagramHeader, ForwardCleanupContext, ForwardDial, ForwardProtocol, ForwardRegister,
+    ForwardRole, ForwardUnconfirmed,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -476,39 +477,34 @@ async fn cleanup_forward(
         )
     };
     let mut unconfirmed = Vec::new();
-    for (side, role, endpoint, result) in [
-        (
-            listen,
-            "listen",
-            &registration.listen_endpoint,
-            listen_result,
-        ),
-        (
-            connect,
-            "connect",
-            &registration.connect_endpoint,
-            connect_result,
-        ),
+    for (side, role, result) in [
+        (listen, ForwardRole::Listen, listen_result),
+        (connect, ForwardRole::Connect, connect_result),
     ] {
         if let Err(error) = result {
             let roles = if listen.same_owner(connect) {
-                vec!["listen", "connect"]
+                vec![ForwardRole::Listen, ForwardRole::Connect]
             } else {
                 vec![role]
             };
-            unconfirmed.push(serde_json::json!({
-                "side": side.name(), "roles": roles, "endpoint": endpoint, "error": error,
-                "listen_endpoint": registration.listen_endpoint,
-                "connect_endpoint": registration.connect_endpoint,
-            }));
+            unconfirmed.push(ForwardUnconfirmed {
+                side: side.name().into(),
+                roles,
+                error: error.summary(),
+            });
         }
     }
     (!unconfirmed.is_empty()).then(|| {
-        DomainError::new(
+        let mut error = DomainError::new(
             RpcErrorCode::ForwardCleanupUnconfirmed,
             "local forward ended; remote resource release is unconfirmed",
-        )
-        .with_details(serde_json::json!({"unconfirmed": unconfirmed}))
+        );
+        error.forward_cleanup = Some(ForwardCleanupContext {
+            listen_endpoint: registration.listen_endpoint.clone(),
+            connect_endpoint: registration.connect_endpoint.clone(),
+            unconfirmed,
+        });
+        error
     })
 }
 
@@ -543,7 +539,10 @@ async fn cleanup_side(
                 )
                 .with_target(side.name())
                 .with_instance_id(instance_id)
-                .with_details(serde_json::json!({"daemon_id": daemon_id})));
+                .with_extension(
+                    "daemon_id",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(daemon_id),
+                ));
             }
         }
     }

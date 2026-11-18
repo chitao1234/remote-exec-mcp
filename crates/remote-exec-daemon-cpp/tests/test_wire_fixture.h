@@ -16,6 +16,68 @@ template <typename T> std::vector<std::uint8_t> encode_value(const Json& fixture
         return std::vector<std::uint8_t>{0U};
     return remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor);
 }
+// Public aliases are asserted only in test views; production keeps typed facts.
+inline Json project(Json value) {
+    if (value.is_array()) {
+        for (auto& child : value)
+            child = project(std::move(child));
+        return value;
+    }
+    if (!value.is_object())
+        return value;
+    for (auto& child : value)
+        child = project(std::move(child));
+    if (!value.contains("code") || !value.contains("message"))
+        return value;
+    Json& details = value["details"];
+    if (!details.is_object())
+        details = Json::object();
+    if (value.contains("system")) {
+        const auto& system = value["system"];
+        details["system_error"] = system.at("kind");
+        if (system.contains("os_code"))
+            details["os_code"] = system["os_code"];
+        if (system.contains("endpoint")) {
+            details["endpoint"] = system["endpoint"];
+            if (system.at("kind") == "address_in_use")
+                details["address_in_use"] = system["endpoint"];
+        }
+    }
+    if (value.contains("quota")) {
+        const auto& quota = value["quota"];
+        details["limit"] = quota.at("scope");
+        details["resource"] = quota.at("resource");
+        if (quota.contains("same_owner_sessions"))
+            details["same_owner_sessions"] = quota["same_owner_sessions"];
+    }
+    if (value.contains("transfer")) {
+        const auto& transfer = value["transfer"];
+        const auto& outcome = transfer.at("outcome");
+        if (outcome.at("kind") == "snapshot") {
+            const auto& partial = outcome.at("value");
+            details["partial"] = partial;
+            for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
+                     {"entries", "entries_copied"},
+                     {"files", "files_copied"},
+                     {"directories", "directories_copied"},
+                     {"bytes", "bytes_copied"},
+                     {"destination_state", "destination_state"},
+                     {"committed_roots", "committed_paths"}
+                 })
+                details[pair.second] = partial.at(pair.first);
+        } else {
+            details["destination_outcome"] = "unconfirmed";
+            details["destination_may_have_changed"] = true;
+        }
+        if (transfer.contains("cleanup_error"))
+            details["cleanup_error"] = transfer["cleanup_error"];
+    }
+    value.erase("system");
+    value.erase("quota");
+    value.erase("transfer");
+    return value;
+}
+
 template <typename T> Json json_value(const std::vector<std::uint8_t>& body) {
     T value;
     std::string error;
@@ -26,7 +88,7 @@ template <typename T> Json json_value(const std::vector<std::uint8_t>& body) {
             &error
         ))
         throw std::runtime_error("invalid typed test response: " + error);
-    return remote_exec::wire::encode(value);
+    return project(remote_exec::wire::encode(value));
 }
 #define TEST_WIRE_FIXTURE_TYPES(X)                                                                 \
     X(Error, Error)                                                                                \

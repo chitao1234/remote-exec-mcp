@@ -79,11 +79,9 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
     } catch (const SessionLimitError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " rejected: " + ex.what());
         ExecRpcOutcome outcome = catalog_error("exec_session_limit_exceeded", ex.what());
-        outcome.error.details.set("limit", remote_exec::id_tlv::ExtensionValue::string("daemon"));
-        outcome.error.details.set(
-            "resource",
-            remote_exec::id_tlv::ExtensionValue::string("sessions")
-        );
+        outcome.error.quota.has = true;
+        outcome.error.quota.value.scope = "daemon";
+        outcome.error.quota.value.resource = "sessions";
         return outcome;
     } catch (const SandboxError& ex) {
         log_message(LOG_WARN, "exec_service", std::string(route) + " denied: " + ex.what());
@@ -421,14 +419,9 @@ void ExecService::admit_starts() {
             starts_.erase(starts_.begin() + index);
             auto error =
                 catalog_error("exec_session_limit_exceeded", "too many open exec sessions");
-            error.error.details.set(
-                "limit",
-                remote_exec::id_tlv::ExtensionValue::string(owner_full ? "broker" : "daemon")
-            );
-            error.error.details.set(
-                "resource",
-                remote_exec::id_tlv::ExtensionValue::string("sessions")
-            );
+            error.error.quota.has = true;
+            error.error.quota.value.scope = owner_full ? "broker" : "daemon";
+            error.error.quota.value.resource = "sessions";
             work->done(error);
             continue;
         }
