@@ -893,8 +893,12 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
     update_output_interest(session);
 }
 void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
-    if (session->output->discarded())
+    if (session->output->discarded()) {
+        // Output abandonment stops capture, but a later exit/cleanup event
+        // must still advance the authoritative source retirement.
+        maybe_complete(session);
         return;
+    }
 #ifndef _WIN32
     if (!session->output_eof && !session->capture) {
         const auto batch = std::make_shared<ExecCaptureBatch>();
