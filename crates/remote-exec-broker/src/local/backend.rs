@@ -133,6 +133,9 @@ impl LocalDaemonClient {
     }
 
     pub(crate) async fn shutdown(&self) {
+        // This host ends with the broker. Wake its retained-owner cleanup rather
+        // than leaving local processes on the daemon's reconnect retention TTL.
+        self.state.cancel_shutdown();
         self.loopback.cancel.cancel();
         self.loopback.cleanup.close();
         self.loopback.link.close();
@@ -151,6 +154,9 @@ impl LocalDaemonClient {
             let _ = task.await;
         }
         self.loopback.link.wait_closed().await;
+        // The server has now registered owner expiry and stopped request-task
+        // admission. Drain its source retirements, including physical readers.
+        self.state.join_background_tasks().await;
     }
 
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
@@ -228,6 +234,81 @@ mod tests {
     use remote_exec_proto::rpc::RpcErrorCode;
 
     use super::DaemonClientError;
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn shutdown_retires_local_sources_and_joins_capture_with_handles_retained() {
+        use std::time::Duration;
+
+        use remote_exec_proto::rpc::ExecStartRequest;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config: crate::config::LocalTargetConfig =
+            toml::from_str("default_workdir = \".\"").unwrap();
+        config.default_workdir = root.path().to_path_buf();
+        config.exec_replay.dir = root.path().join("replay");
+        config.pty = remote_exec_host::PtyMode::None;
+        #[cfg(unix)]
+        let (shell, cmd) = ("/bin/sh", "printf ready; exec sleep 30");
+        #[cfg(windows)]
+        let (shell, cmd) = ("cmd.exe", "echo ready & ping -n 31 127.0.0.1 >nul");
+        config.default_shell = Some(shell.into());
+        let client = super::LocalDaemonClient::new("local-shutdown", &config, None, false)
+            .await
+            .unwrap();
+        let retained_client = client.clone();
+        let retained_state = client.state.clone();
+        let link = client.daemon_link();
+        let pending = link
+            .start_exec(
+                &ExecStartRequest {
+                    cmd: cmd.into(),
+                    workdir: None,
+                    shell: None,
+                    tty: false,
+                    login: Some(false),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let session_id = pending.response().daemon_session_id.clone();
+        let mut stream = pending.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::exec_stream::ExecEvent::Output { text, .. } = stream
+                    .recv()
+                    .await
+                    .expect("local source should stay attached until readiness")
+                {
+                    if text.contains("ready") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let output = retained_state.session_output(&session_id).await.unwrap();
+        let replay = output.session_dir().to_path_buf();
+        assert!(!output.state().finished());
+        assert!(output.attachment_count() > 0);
+        assert!(replay.exists());
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .unwrap();
+        // Keep the client, host state, output and subscription alive. Shutdown
+        // must retire the source itself; neither Drop nor runtime teardown joins
+        // the process reader/exit waiter on behalf of this owner.
+        assert!(retained_state.session_output(&session_id).await.is_none());
+        assert!(output.exit_status().is_some());
+        assert_eq!(output.attachment_count(), 0);
+        assert!(output.attach().is_none());
+        assert!(!replay.exists());
+        assert!(retained_state.shutdown_token().is_cancelled());
+        retained_client.shutdown().await;
+    }
 
     #[test]
     fn host_internal_errors_preserve_the_structured_error() {
