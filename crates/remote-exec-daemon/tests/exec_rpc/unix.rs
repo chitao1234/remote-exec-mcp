@@ -6,17 +6,22 @@ const EXPECTED_ENV_OVERLAY_OUTPUT: &str = "dumb|1|cat|cat|1|C|en_US.UTF-8|";
 const ENV_OVERLAY_COMMAND: &str = "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$CODEX_CI\" \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"";
 
 fn env_overlay_environment() -> ProcessEnvironment {
-    process_environment_with(&[
-        ("TERM", "rainbow-terminal"),
-        ("NO_COLOR", "0"),
-        ("PAGER", "less"),
-        ("GIT_PAGER", "more"),
-        ("CODEX_CI", "0"),
-        (
-            "REMOTE_EXEC_TEST_LOCALE_OUTPUT",
-            "fr_FR.UTF-8\nen_US.UTF-8\n",
-        ),
-    ])
+    terminal_environment_with(&[(
+        "REMOTE_EXEC_TEST_LOCALE_OUTPUT",
+        "fr_FR.UTF-8\nen_US.UTF-8\n",
+    )])
+}
+
+pub(super) fn configured_shell_case() -> common::ConfiguredShellCase {
+    common::ConfiguredShellCase {
+        shell: TEST_SHELL,
+        environment: process_environment_with(&[("SHELL", "/definitely/missing-shell")]),
+        command: "printf default-ready",
+    }
+}
+
+pub(super) fn long_running_command() -> ExecStartRequest {
+    unix_start_request("sleep 30", false, Some(1))
 }
 
 fn pty_size_output_matches(output: &str, rows: u16, cols: u16) -> bool {
@@ -83,44 +88,6 @@ async fn exec_start_returns_a_live_session_for_long_running_tty_processes() {
 }
 
 #[tokio::test]
-async fn exec_policy_is_advertised_without_delaying_control_acknowledgements() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config(
-        DEFAULT_TEST_TARGET,
-        "[yield_time.exec_command]\ndefault_ms = 3000\nmax_ms = 3000\nmin_ms = 3000\n",
-    )
-    .await;
-    let info = fixture.metadata().await;
-    assert_eq!(info.exec_yield_policy.exec_command.default_ms, 3000);
-    assert_eq!(info.exec_yield_policy.exec_command.min_ms, 3000);
-    assert_eq!(info.exec_yield_policy.exec_command.max_ms, 3000);
-    let ack: remote_exec_proto::rpc::ExecControlResponse = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        fixture.rpc(
-            "/v1/exec/start",
-            &unix_start_request("sleep 2", false, Some(1)),
-        ),
-    )
-    .await
-    .expect("control ACK must not wait for process completion or configured yield");
-    assert!(!ack.daemon_session_id.is_empty());
-    let write: remote_exec_proto::rpc::ExecControlResponse = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        fixture.rpc(
-            "/v1/exec/write",
-            &ExecWriteRequest {
-                daemon_session_id: ack.daemon_session_id.clone(),
-                chars: String::new(),
-                collect_wait_ms: None,
-                pty_size: None,
-            },
-        ),
-    )
-    .await
-    .expect("write ACK must not poll for output");
-    assert_eq!(write.daemon_session_id, ack.daemon_session_id);
-}
-
-#[tokio::test]
 async fn exec_start_includes_session_limit_warning_when_threshold_crossed() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
@@ -181,35 +148,6 @@ async fn exec_start_uses_login_shell_by_default_when_login_is_omitted() {
 
     assert_eq!(response.exit_code, Some(0), "{response:#?}");
     assert!(response.output.contains("from_profile"), "{response:#?}");
-}
-
-#[tokio::test]
-async fn exec_start_uses_configured_default_shell_when_shell_is_omitted() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config_and_process_environment(
-        DEFAULT_TEST_TARGET,
-        &format!(
-            "default_shell = {}",
-            toml::Value::String(TEST_SHELL.to_string())
-        ),
-        process_environment_with(&[("SHELL", "/definitely/missing-shell")]),
-    )
-    .await;
-
-    let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf default-ready",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                Some(false),
-            ),
-        )
-        .await;
-
-    assert_eq!(response.exit_code, Some(0));
-    assert_eq!(response.output, "default-ready");
 }
 
 #[cfg(target_os = "macos")]

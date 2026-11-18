@@ -9,16 +9,23 @@ const WINDOWS_PIPE_MODE_STDOUT_STDERR_CMD: &str =
     "echo stdout-1&echo stderr-1>&2&echo stdout-2&echo stderr-2>&2";
 
 fn env_overlay_environment() -> ProcessEnvironment {
-    process_environment_with(&[
-        ("TERM", "rainbow-terminal"),
-        ("NO_COLOR", "0"),
-        ("PAGER", "less"),
-        ("GIT_PAGER", "more"),
-        ("CODEX_CI", "0"),
+    terminal_environment_with(&[
         ("LANG", "fr_FR.UTF-8"),
         ("LC_CTYPE", "fr_FR.UTF-8"),
         ("LC_ALL", "fr_FR.UTF-8"),
     ])
+}
+
+pub(super) fn configured_shell_case() -> common::ConfiguredShellCase {
+    common::ConfiguredShellCase {
+        shell: WINDOWS_CMD_SHELL,
+        environment: process_environment_with(&[("PATH", ""), ("COMSPEC", "missing-cmd.exe")]),
+        command: "echo default-ready",
+    }
+}
+
+pub(super) fn long_running_command() -> ExecStartRequest {
+    windows_cmd_start_request("ping -n 31 127.0.0.1 >nul", false, Some(1))
 }
 
 #[tokio::test]
@@ -45,29 +52,6 @@ async fn exec_start_allows_login_requests_on_windows_when_enabled() {
             .to_ascii_lowercase()
             .contains("windows-ready")
     );
-}
-
-#[tokio::test]
-async fn exec_policy_is_advertised_without_delaying_control_acknowledgements() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config(
-        DEFAULT_TEST_TARGET,
-        "[yield_time.exec_command]\ndefault_ms = 3000\nmax_ms = 3000\nmin_ms = 3000\n",
-    )
-    .await;
-    let info = fixture.metadata().await;
-    assert_eq!(info.exec_yield_policy.exec_command.default_ms, 3000);
-    assert_eq!(info.exec_yield_policy.exec_command.min_ms, 3000);
-    assert_eq!(info.exec_yield_policy.exec_command.max_ms, 3000);
-    let ack: remote_exec_proto::rpc::ExecControlResponse = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        fixture.rpc(
-            "/v1/exec/start",
-            &windows_cmd_start_request("ping -n 4 127.0.0.1 >nul", false, Some(1)),
-        ),
-    )
-    .await
-    .expect("control ACK must not wait for process completion or configured yield");
-    assert!(!ack.daemon_session_id.is_empty());
 }
 
 #[tokio::test]
@@ -139,37 +123,6 @@ async fn exec_start_rejects_login_requests_on_windows_when_disabled_by_config() 
         .await;
 
     assert_eq!(err.wire_code(), "login_shell_disabled");
-}
-
-#[tokio::test]
-async fn exec_start_uses_configured_default_shell_when_shell_is_omitted() {
-    let fixture = support::spawn::spawn_daemon_with_extra_config_and_process_environment(
-        DEFAULT_TEST_TARGET,
-        r#"default_shell = "cmd.exe""#,
-        process_environment_with(&[("PATH", ""), ("COMSPEC", "missing-cmd.exe")]),
-    )
-    .await;
-
-    let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "echo windows-ready",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                None,
-            ),
-        )
-        .await;
-
-    assert_eq!(response.exit_code, Some(0));
-    assert!(
-        response
-            .output
-            .to_ascii_lowercase()
-            .contains("windows-ready")
-    );
 }
 
 #[tokio::test]

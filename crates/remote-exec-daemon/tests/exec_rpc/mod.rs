@@ -564,6 +564,20 @@ async fn assert_windows_git_bash_command_quoting(
     );
 }
 
+fn terminal_environment_with(locale: &[(&str, &str)]) -> ProcessEnvironment {
+    let mut environment = process_environment_with(&[
+        ("TERM", "rainbow-terminal"),
+        ("NO_COLOR", "0"),
+        ("PAGER", "less"),
+        ("GIT_PAGER", "more"),
+        ("CODEX_CI", "0"),
+    ]);
+    for (key, value) in locale {
+        environment.set_var(key, Some(OsString::from(value)));
+    }
+    environment
+}
+
 fn process_environment_with(pairs: &[(&str, &str)]) -> ProcessEnvironment {
     let mut environment = ProcessEnvironment::capture_current();
     for (key, value) in pairs {
@@ -622,3 +636,6 @@ async fn write_and_collect_session_output(
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(any(unix, windows))]
+mod common;
