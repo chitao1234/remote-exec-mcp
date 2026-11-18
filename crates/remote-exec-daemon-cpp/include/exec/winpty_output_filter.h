@@ -1,8 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <set>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -24,62 +23,59 @@ public:
 
 private:
     struct Cell {
-        Cell() : continuation(false), explicit_space(false), has_text(false), width(0U) {}
-
-        std::string text;
+        Cell() : size(0U), width(0U), continuation(false) {}
+        char text[4];
+        unsigned char size;
+        unsigned char width;
         bool continuation;
-        bool explicit_space;
-        bool has_text;
-        unsigned int width;
     };
 
     struct Line {
-        Line() : touched(false) {}
-
+        Line()
+            : touched(false), closed(false), pending(false), first_changed(0U), last_changed(0U) {}
         std::vector<Cell> cells;
         bool touched;
-    };
-
-    struct PendingRow {
-        PendingRow() : first_pending_at_ms(0U), last_changed_at_ms(0U) {}
-
-        std::uint64_t first_pending_at_ms;
-        std::uint64_t last_changed_at_ms;
+        bool closed;
+        bool pending;
+        std::uint64_t first_changed;
+        std::uint64_t last_changed;
     };
 
     void emit_control(unsigned char byte);
     void emit_printable_codepoint(unsigned int codepoint, const std::string& utf8);
-    void emit_explicit_space();
-    void write_cell_text(const std::string& text, unsigned int width, bool explicit_space);
+    void write_cell_text(const std::string& text, unsigned int width);
     void dispatch_csi(char action);
-    void set_cursor_col(int col);
-    void clear_line_from_cursor(int mode);
-    void clear_screen_from_cursor(int mode);
-    void touch_row(std::size_t row);
-    Line& ensure_line(std::size_t row);
-    void clear_cells_range(Line* line, int start_col, int end_col);
-    std::string serialize_row(std::size_t row) const;
+    void clear_line_from_cursor(unsigned int mode);
+    void clear_screen_from_cursor(unsigned int mode);
+    Line& ensure_line(std::uint64_t row);
+    void clear_cells_range(Line* line, std::size_t start_col, std::size_t end_col);
+    void emit_row(std::size_t index);
     void queue_touched_rows(std::uint64_t now_ms);
-    bool pending_row_due(const PendingRow& pending, std::uint64_t now_ms) const;
-    std::string emit_rows(const std::vector<std::size_t>& rows);
-    std::string emit_touched_rows();
-    std::string emit_due_rows(std::uint64_t now_ms);
-    std::string emit_all_pending_rows();
+    void emit_pending_rows(std::uint64_t now_ms, bool all);
+    std::string take_emitted();
 
-    std::vector<Line> lines_;
-    std::vector<std::size_t> touched_rows_;
-    std::map<std::size_t, PendingRow> pending_rows_;
-    std::set<std::size_t> closed_rows_;
+    std::deque<Line> lines_;
+    std::uint64_t base_row_;
+    std::string emitted_;
 
     TerminalScanner scanner_;
-    int current_row_;
-    int current_col_;
+    std::uint64_t current_row_;
+    std::size_t current_col_;
     bool has_open_row_;
-    std::size_t open_row_;
+    std::uint64_t open_row_;
     std::string open_row_text_;
     unsigned long debounce_ms_;
     unsigned long max_hold_ms_;
-    bool debounce_enabled_;
+#ifdef REMOTE_EXEC_CPP_TESTING
+public:
+    std::size_t retained_rows_for_test() const { return lines_.size(); }
+    std::size_t retained_cells_for_test() const {
+        std::size_t count = 0U;
+        for (const auto& line : lines_)
+            count += line.cells.size();
+        return count;
+    }
+#endif
 };
 
 #ifdef REMOTE_EXEC_CPP_TESTING

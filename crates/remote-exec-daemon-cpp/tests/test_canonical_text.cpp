@@ -3,8 +3,10 @@
 #include "core/text_utils.h"
 #include "test_assert.h"
 #include "test_contract_fixtures.h"
+#include "test_winpty_output_filter.h"
 
 int main() {
+    winpty_filter_test::run();
     const Json& cases = test_contract::canonicalization_cases().at("cases");
     for (Json::const_iterator it = cases.begin(); it != cases.end(); ++it) {
         CanonicalTextFilter filter;

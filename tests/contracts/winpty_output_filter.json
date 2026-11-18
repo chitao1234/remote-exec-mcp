@@ -1,0 +1,39 @@
+{
+  "cases": [
+    {
+      "name": "wide overwrite",
+      "input": "你好吗\b!\r\n",
+      "expected": "你好!\n"
+    },
+    {
+      "name": "reset preserves pending log",
+      "input": "before\r\n\u001b[1;1H\u001b[2Jafter\r\n",
+      "expected": "before\nafter\n"
+    },
+    {
+      "name": "erase distant cells",
+      "input": "text\u001b[2147483647C\u001b[1K\rreplacement\r\n",
+      "expected": "replacement\n"
+    },
+    {
+      "name": "row and column overflow ignored",
+      "input": "before\u001b[999999999999999999999999999999B\u001b[999999999999999999999999999999Gafter\r\n",
+      "expected": "beforeafter\n"
+    },
+    {
+      "name": "redraw retained row",
+      "input": "one\r\ntwo\r\n\u001b[1A\rnew\u001b[K\r\n",
+      "expected": "one\nnew\n"
+    },
+    {
+      "name": "control cancellation",
+      "input": "before\u001b[123\u0018after\r\n",
+      "expected": "beforeafter\n"
+    },
+    {
+      "name": "string controls require proper terminators",
+      "input": "before\u001bPpayload\\hidden\u001b\\after\u001b]title\u0007!\r\n",
+      "expected": "beforeafter!\n"
+    }
+  ]
+}

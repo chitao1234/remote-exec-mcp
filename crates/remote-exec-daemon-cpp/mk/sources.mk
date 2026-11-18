@@ -387,7 +387,9 @@ WINDOWS_MUX_CONNECTION_TEST_SRCS = \
 
 HOST_CANONICAL_TEXT_SRCS = \
 	$(SOURCE_PREFIX)tests/test_canonical_text.cpp \
-	$(SOURCE_PREFIX)src/core/text_utils.cpp
+	$(SOURCE_PREFIX)src/core/text_utils.cpp \
+	$(SOURCE_PREFIX)src/exec/winpty_output_filter.cpp \
+	$(PLATFORM_SRCS)
 
 WINDOWS_CANONICAL_TEXT_TEST_SRCS = $(HOST_CANONICAL_TEXT_SRCS)
 

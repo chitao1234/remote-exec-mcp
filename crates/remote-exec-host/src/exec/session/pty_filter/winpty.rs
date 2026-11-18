@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -6,26 +6,31 @@ use super::{TerminalOutputFilter, TerminalOutputResult};
 
 const WINPTY_OUTPUT_DEBOUNCE_MS: u64 = 150;
 const WINPTY_OUTPUT_MAX_HOLD_MS: u64 = 500;
+// These are the agent's actual console scrape/revisit bounds, not the requested
+// PTY geometry: an application can resize its console window independently.
+const REVISIT_ROWS: usize = 3000;
+const MAX_CONSOLE_COLUMNS: usize = 2500;
+const MAX_CSI_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 struct Cell {
-    text: String,
+    glyph: Option<char>,
     continuation: bool,
-    explicit_space: bool,
-    has_text: bool,
-    width: usize,
+    width: u8,
 }
 
 #[derive(Debug, Default)]
 struct Line {
     cells: Vec<Cell>,
     touched: bool,
+    closed: bool,
+    pending: Option<PendingRow>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PendingRow {
-    first_pending_at_ms: Option<u64>,
-    last_changed_at_ms: Option<u64>,
+    first_changed: u64,
+    last_changed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,23 +39,24 @@ enum RendererState {
     Escape,
     EscapeIntermediate,
     Csi,
+    CsiDiscard,
     OscString,
+    OscEscape,
     IgnoreString,
+    IgnoreEscape,
 }
 
 #[derive(Debug)]
 pub(super) struct WinptyOutputFilter {
-    lines: Vec<Line>,
-    touched_rows: Vec<usize>,
-    pending_rows: BTreeMap<usize, PendingRow>,
-    closed_rows: BTreeSet<usize>,
+    lines: VecDeque<Line>,
+    base_row: u64,
     state: RendererState,
     csi_buffer: String,
-    current_row: i32,
-    current_col: i32,
-    has_open_row: bool,
-    open_row: usize,
-    open_row_text: String,
+    current_row: u64,
+    current_col: usize,
+    open_row: Option<(u64, String)>,
+    // Emitted while parsing a large batch, before an old pending row is evicted.
+    emitted: String,
     debounce_ms: u64,
     max_hold_ms: u64,
 }
@@ -68,20 +74,13 @@ impl TerminalOutputFilter for WinptyOutputFilter {
 
     fn next_flush_delay(&self) -> Option<std::time::Duration> {
         let now = monotonic_ms();
-        self.pending_rows
-            .values()
+        self.lines
+            .iter()
+            .filter_map(|line| line.pending.as_ref())
             .map(|pending| {
-                let debounce = pending
-                    .last_changed_at_ms
-                    .unwrap_or(now)
-                    .saturating_add(self.debounce_ms);
+                let debounce = pending.last_changed.saturating_add(self.debounce_ms);
                 let due = if self.max_hold_ms > 0 {
-                    debounce.min(
-                        pending
-                            .first_pending_at_ms
-                            .unwrap_or(now)
-                            .saturating_add(self.max_hold_ms),
-                    )
+                    debounce.min(pending.first_changed.saturating_add(self.max_hold_ms))
                 } else {
                     debounce
                 };
@@ -95,24 +94,25 @@ impl TerminalOutputFilter for WinptyOutputFilter {
     }
 
     fn drain_pending(&mut self) -> String {
-        self.drain_pending_rows()
+        self.state = RendererState::Ground;
+        self.csi_buffer.clear();
+        self.emit_selected(|line| line.touched || line.pending.is_some());
+        self.open_row = None;
+        std::mem::take(&mut self.emitted)
     }
 }
 
 impl WinptyOutputFilter {
     fn new(debounce_ms: u64, max_hold_ms: u64) -> Self {
         Self {
-            lines: Vec::new(),
-            touched_rows: Vec::new(),
-            pending_rows: BTreeMap::new(),
-            closed_rows: BTreeSet::new(),
+            lines: VecDeque::new(),
+            base_row: 0,
             state: RendererState::Ground,
             csi_buffer: String::new(),
             current_row: 0,
             current_col: 0,
-            has_open_row: false,
-            open_row: 0,
-            open_row_text: String::new(),
+            open_row: None,
+            emitted: String::new(),
             debounce_ms,
             max_hold_ms,
         }
@@ -123,45 +123,42 @@ impl WinptyOutputFilter {
         for ch in chunk.chars() {
             self.process_char(ch, &mut response);
         }
-
-        let output = self.flush_now(now_ms);
-
-        TerminalOutputResult { output, response }
-    }
-
-    fn flush_due_at(&mut self, now_ms: u64) -> String {
-        self.flush_now(now_ms)
-    }
-
-    fn flush_now(&mut self, now_ms: u64) -> String {
-        if self.debounce_enabled() {
-            self.queue_touched_rows(now_ms);
-            self.emit_due_rows(now_ms)
-        } else {
-            self.emit_touched_rows()
+        TerminalOutputResult {
+            output: self.flush_due_at(now_ms),
+            response,
         }
     }
 
-    fn drain_pending_rows(&mut self) -> String {
-        self.state = RendererState::Ground;
-        self.csi_buffer.clear();
-
-        let output = if self.debounce_enabled() {
-            self.emit_all_pending_rows()
-        } else {
-            self.emit_touched_rows()
-        };
-        self.has_open_row = false;
-        self.open_row_text.clear();
-
-        output
-    }
-
-    fn debounce_enabled(&self) -> bool {
-        self.debounce_ms > 0
+    fn flush_due_at(&mut self, now_ms: u64) -> String {
+        for line in &mut self.lines {
+            if line.touched {
+                let pending = line.pending.get_or_insert(PendingRow {
+                    first_changed: now_ms,
+                    last_changed: now_ms,
+                });
+                pending.last_changed = now_ms;
+                line.touched = false;
+            }
+        }
+        let debounce = self.debounce_ms;
+        let hold = self.max_hold_ms;
+        self.emit_selected(|line| {
+            line.pending.as_ref().is_some_and(|pending| {
+                debounce == 0
+                    || now_ms.saturating_sub(pending.last_changed) >= debounce
+                    || (hold > 0 && now_ms.saturating_sub(pending.first_changed) >= hold)
+            })
+        });
+        std::mem::take(&mut self.emitted)
     }
 
     fn process_char(&mut self, ch: char, response: &mut String) {
+        // CAN/SUB cancel an incomplete sequence instead of becoming parameters.
+        if matches!(ch, '\x18' | '\x1a') {
+            self.state = RendererState::Ground;
+            self.csi_buffer.clear();
+            return;
+        }
         match self.state {
             RendererState::Ground => {
                 if ch == '\x1b' {
@@ -193,28 +190,49 @@ impl WinptyOutputFilter {
                     self.state = RendererState::Ground;
                 }
             }
-            RendererState::Csi => {
+            RendererState::Csi | RendererState::CsiDiscard => {
                 if ch == '\x1b' {
                     self.state = RendererState::Escape;
                     self.csi_buffer.clear();
                 } else if ('@'..='~').contains(&ch) {
-                    self.dispatch_csi(ch, response);
+                    if self.state == RendererState::Csi {
+                        self.dispatch_csi(ch, response);
+                    }
                     self.state = RendererState::Ground;
                     self.csi_buffer.clear();
-                } else if ('0'..='?').contains(&ch) || ch == ';' {
-                    self.csi_buffer.push(ch);
+                } else if (' '..='?').contains(&ch) && self.state == RendererState::Csi {
+                    if self.csi_buffer.len() < MAX_CSI_BYTES {
+                        self.csi_buffer.push(ch);
+                    } else {
+                        self.csi_buffer.clear();
+                        self.state = RendererState::CsiDiscard;
+                    }
                 }
             }
             RendererState::OscString => {
                 if ch == '\x07' {
                     self.state = RendererState::Ground;
                 } else if ch == '\x1b' {
-                    self.state = RendererState::IgnoreString;
+                    self.state = RendererState::OscEscape;
+                }
+            }
+            RendererState::OscEscape => {
+                if ch == '\\' || ch == '\x07' {
+                    self.state = RendererState::Ground;
+                } else if ch != '\x1b' {
+                    self.state = RendererState::OscString;
                 }
             }
             RendererState::IgnoreString => {
-                if ch == '\\' || ch == '\x07' {
+                if ch == '\x1b' {
+                    self.state = RendererState::IgnoreEscape;
+                }
+            }
+            RendererState::IgnoreEscape => {
+                if ch == '\\' {
                     self.state = RendererState::Ground;
+                } else if ch != '\x1b' {
+                    self.state = RendererState::IgnoreString;
                 }
             }
         }
@@ -222,146 +240,96 @@ impl WinptyOutputFilter {
 
     fn emit_control(&mut self, ch: char) {
         match ch {
-            '\r' => {
-                self.current_col = 0;
-            }
+            '\r' => self.current_col = 0,
             '\n' => {
-                if self.has_open_row && self.open_row == self.normalized_current_row() {
-                    self.open_row_text.clear();
+                if let Some((row, text)) = &mut self.open_row {
+                    if *row == self.current_row {
+                        text.clear();
+                    }
                 }
-
-                let row = self.normalized_current_row();
-                self.ensure_line(row);
-                self.closed_rows.insert(row);
-                self.touch_row(row);
-                self.current_row += 1;
+                let row = self.current_row;
+                let line = self.ensure_line(row);
+                line.closed = true;
+                line.touched = true;
+                self.current_row = self.current_row.saturating_add(1);
                 self.current_col = 0;
             }
-            '\t' => loop {
-                self.emit_explicit_space();
-                if self.current_col % 8 == 0 {
-                    break;
-                }
-            },
-            '\x08' => {
-                if self.current_col > 0 {
-                    self.current_col -= 1;
+            '\t' => {
+                let count = 8 - self.current_col % 8;
+                for _ in 0..count {
+                    self.emit_printable_char(' ');
                 }
             }
+            '\x08' => self.current_col = self.current_col.saturating_sub(1),
             _ => {}
         }
     }
 
     fn emit_printable_char(&mut self, ch: char) {
-        if ch == ' ' {
-            self.emit_explicit_space();
+        let width = display_width_for_codepoint(ch as u32).max(1);
+        let col = self.current_col;
+        if col.saturating_add(width) > MAX_CONSOLE_COLUMNS {
             return;
         }
-
-        self.write_cell_text(
-            ch.to_string(),
-            display_width_for_codepoint(ch as u32),
-            false,
-        );
-    }
-
-    fn emit_explicit_space(&mut self) {
-        self.write_cell_text(" ".to_string(), 1, true);
-    }
-
-    fn write_cell_text(&mut self, text: String, width: usize, explicit_space: bool) {
-        if self.current_row < 0 {
-            self.current_row = 0;
-        }
-        if self.current_col < 0 {
-            self.current_col = 0;
-        }
-
-        let row = self.normalized_current_row();
-        let current_col = self.current_col as usize;
-        let effective_width = width.max(1);
+        let row = self.current_row;
         let line = self.ensure_line(row);
-        clear_cells_range(line, current_col, current_col + effective_width);
-
-        if line.cells.len() < current_col + effective_width {
-            line.cells
-                .resize(current_col + effective_width, Cell::default());
+        clear_cells_range(line, col, col + width);
+        line.cells
+            .resize_with(line.cells.len().max(col + width), Cell::default);
+        line.cells[col] = Cell {
+            glyph: Some(ch),
+            continuation: false,
+            width: width as u8,
+        };
+        for offset in 1..width {
+            line.cells[col + offset] = Cell {
+                continuation: true,
+                ..Cell::default()
+            };
         }
-
-        let cell = &mut line.cells[current_col];
-        cell.text = text;
-        cell.continuation = false;
-        cell.explicit_space = explicit_space;
-        cell.has_text = true;
-        cell.width = effective_width;
-
-        for offset in 1..effective_width {
-            let trailing = &mut line.cells[current_col + offset];
-            trailing.text.clear();
-            trailing.continuation = true;
-            trailing.explicit_space = false;
-            trailing.has_text = false;
-            trailing.width = 0;
-        }
-
-        self.touch_row(row);
-        self.current_col += effective_width as i32;
+        line.touched = true;
+        self.current_col += width;
     }
 
     fn dispatch_csi(&mut self, action: char, response: &mut String) {
-        let mut params = self.csi_buffer.as_str();
-        let private_mode = params.strip_prefix('?').is_some();
-        if private_mode {
-            params = &params[1..];
-        }
-
-        let parsed = parse_csi_params(params);
-        let first = parsed
-            .first()
-            .copied()
-            .filter(|value| *value != 0)
-            .unwrap_or(1);
-
+        let Some(parsed) = parse_csi_params(
+            self.csi_buffer
+                .strip_prefix('?')
+                .unwrap_or(&self.csi_buffer),
+        ) else {
+            return;
+        };
+        let first = parsed.first().copied().filter(|v| *v != 0).unwrap_or(1);
         match action {
             'A' => {
-                self.current_row = (self.current_row - first as i32).max(0);
+                self.current_row = self
+                    .current_row
+                    .saturating_sub(first as u64)
+                    .max(self.base_row)
             }
-            'B' => {
-                self.current_row += first as i32;
+            // The agent cannot address more than its console scrape buffer.
+            // Ignore impossible coordinates rather than allocating blank history.
+            'B' if first <= REVISIT_ROWS => {
+                self.current_row = self.current_row.saturating_add(first as u64)
             }
             'C' => {
-                self.current_col += first as i32;
+                self.current_col = self
+                    .current_col
+                    .saturating_add(first)
+                    .min(MAX_CONSOLE_COLUMNS)
             }
-            'D' => {
-                self.current_col = (self.current_col - first as i32).max(0);
-            }
-            'G' => {
-                self.set_cursor_col(if first == 0 { 0 } else { first as i32 - 1 });
-            }
+            'D' => self.current_col = self.current_col.saturating_sub(first),
+            'G' if first <= MAX_CONSOLE_COLUMNS => self.current_col = first - 1,
             'H' | 'f' => {
-                let row = parsed
-                    .first()
-                    .copied()
-                    .filter(|value| *value != 0)
-                    .unwrap_or(1)
-                    - 1;
-                let col = parsed
-                    .get(1)
-                    .copied()
-                    .filter(|value| *value != 0)
-                    .unwrap_or(1)
-                    - 1;
-                self.current_row = row as i32;
-                self.set_cursor_col(col as i32);
+                let row = first - 1;
+                let col = parsed.get(1).copied().filter(|v| *v != 0).unwrap_or(1) - 1;
+                if row < REVISIT_ROWS && col < MAX_CONSOLE_COLUMNS {
+                    self.current_row = (row as u64).max(self.base_row);
+                    self.current_col = col;
+                }
             }
-            'J' => {
-                self.clear_screen_from_cursor(parsed.first().copied().unwrap_or(0) as i32);
-            }
-            'K' => {
-                self.clear_line_from_cursor(parsed.first().copied().unwrap_or(0) as i32);
-            }
-            'm' => {}
-            'h' | 'l' => {}
+            'J' => self.clear_screen(parsed.first().copied().unwrap_or(0)),
+            'K' => self.clear_line(parsed.first().copied().unwrap_or(0)),
             'n' => match parsed.first().copied() {
                 Some(5) => response.push_str("\x1b[0n"),
                 Some(6) => response.push_str("\x1b[1;1R"),
@@ -371,248 +339,119 @@ impl WinptyOutputFilter {
         }
     }
 
-    fn set_cursor_col(&mut self, col: i32) {
-        self.current_col = col.max(0);
+    fn clear_line(&mut self, mode: usize) {
+        let Some(index) = self
+            .current_row
+            .checked_sub(self.base_row)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return;
+        };
+        let Some(line) = self.lines.get_mut(index) else {
+            return;
+        };
+        match mode {
+            2 => line.cells.clear(),
+            1 => clear_cells_range(line, 0, self.current_col.saturating_add(1)),
+            _ => clear_cells_range(line, self.current_col, line.cells.len()),
+        }
+        line.touched = true;
     }
 
-    fn clear_line_from_cursor(&mut self, mode: i32) {
-        if self.current_row < 0 {
-            self.current_row = 0;
-        }
-
-        let row = self.normalized_current_row();
-        let current_col = self.current_col.max(0) as usize;
-        {
-            let line = self.ensure_line(row);
-            if mode == 2 {
-                line.cells.clear();
-            } else if mode == 1 {
-                clear_cells_range(line, 0, current_col + 1);
-            } else {
-                let end = line.cells.len();
-                clear_cells_range(line, current_col, end);
-            }
-        }
-        self.touch_row(row);
-    }
-
-    fn clear_screen_from_cursor(&mut self, mode: i32) {
+    fn clear_screen(&mut self, mode: usize) {
         if mode == 2 {
+            // Reset starts a new virtual coordinate epoch. Preserve already
+            // accepted pending output before releasing the old renderer state.
+            self.emit_selected(|line| line.touched || line.pending.is_some());
             self.lines.clear();
-            self.touched_rows.clear();
-            self.pending_rows.clear();
-            self.closed_rows.clear();
+            self.base_row = 0;
             self.current_row = 0;
             self.current_col = 0;
-            self.has_open_row = false;
-            self.open_row_text.clear();
+            self.open_row = None;
             return;
         }
-
-        if self.current_row < 0 {
-            self.current_row = 0;
-        }
-        self.clear_line_from_cursor(if mode == 1 { 1 } else { 0 });
-        if mode == 0 {
-            let start = self.current_row.saturating_add(1) as usize;
-            for row in start..self.lines.len() {
-                self.lines[row].cells.clear();
-                self.touch_row(row);
-            }
-        } else if mode == 1 {
-            for row in 0..self.normalized_current_row() {
-                self.lines[row].cells.clear();
-                self.touch_row(row);
+        self.clear_line(if mode == 1 { 1 } else { 0 });
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            let row = self.base_row + index as u64;
+            if (mode == 0 && row > self.current_row) || (mode == 1 && row < self.current_row) {
+                line.cells.clear();
+                line.touched = true;
             }
         }
     }
 
-    fn touch_row(&mut self, row: usize) {
-        if row >= self.lines.len() {
-            self.lines.resize_with(row + 1, Line::default);
+    fn ensure_line(&mut self, row: u64) -> &mut Line {
+        if row >= self.base_row.saturating_add(REVISIT_ROWS as u64) {
+            let base = row - (REVISIT_ROWS as u64 - 1);
+            while self.base_row < base && !self.lines.is_empty() {
+                if self.lines[0].touched || self.lines[0].pending.is_some() {
+                    self.emit_row(0);
+                }
+                self.lines.pop_front();
+                self.base_row += 1;
+            }
+            self.base_row = base;
         }
-        if !self.lines[row].touched {
-            self.lines[row].touched = true;
-            self.touched_rows.push(row);
+        let index = (row - self.base_row) as usize;
+        self.lines
+            .resize_with(self.lines.len().max(index + 1), Line::default);
+        &mut self.lines[index]
+    }
+
+    fn emit_selected(&mut self, select: impl Fn(&Line) -> bool) {
+        for index in 0..self.lines.len() {
+            if select(&self.lines[index]) {
+                self.emit_row(index);
+            }
         }
     }
 
-    fn ensure_line(&mut self, row: usize) -> &mut Line {
-        if row >= self.lines.len() {
-            self.lines.resize_with(row + 1, Line::default);
-        }
-        &mut self.lines[row]
-    }
-
-    fn serialize_row(&self, row: usize) -> String {
-        let Some(line) = self.lines.get(row) else {
-            return String::new();
-        };
-
-        let mut out = String::new();
+    fn emit_row(&mut self, index: usize) {
+        let line = &mut self.lines[index];
+        let mut current = String::new();
         for cell in &line.cells {
-            if cell.continuation {
-                continue;
-            }
-            if cell.has_text {
-                out.push_str(&cell.text);
-            } else if cell.explicit_space {
-                out.push(' ');
+            if let Some(ch) = cell.glyph {
+                current.push(ch);
             }
         }
-
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out
-    }
-
-    fn queue_touched_rows(&mut self, now_ms: u64) {
-        if self.touched_rows.is_empty() {
-            return;
-        }
-
-        self.touched_rows.sort_unstable();
-        self.touched_rows.dedup();
-
-        for row in self.touched_rows.drain(..) {
-            if row >= self.lines.len() {
-                continue;
-            }
-
-            let pending = self.pending_rows.entry(row).or_default();
-            pending.first_pending_at_ms.get_or_insert(now_ms);
-            pending.last_changed_at_ms = Some(now_ms);
-            self.lines[row].touched = false;
-        }
-    }
-
-    fn pending_row_due(&self, pending: &PendingRow, now_ms: u64) -> bool {
-        if !self.debounce_enabled() {
-            return true;
-        }
-
-        let Some(first_pending_at_ms) = pending.first_pending_at_ms else {
-            return true;
-        };
-        let Some(last_changed_at_ms) = pending.last_changed_at_ms else {
-            return true;
-        };
-
-        now_ms.saturating_sub(last_changed_at_ms) >= self.debounce_ms
-            || (self.max_hold_ms > 0
-                && now_ms.saturating_sub(first_pending_at_ms) >= self.max_hold_ms)
-    }
-
-    fn emit_rows(&mut self, rows: &[usize]) -> String {
-        let mut output = String::new();
-
-        for &row in rows {
-            if row >= self.lines.len() {
-                continue;
-            }
-
-            let current = self.serialize_row(row);
-            if self.closed_rows.remove(&row) {
-                if self.has_open_row {
-                    if self.open_row == row && current == self.open_row_text {
-                        output.push('\n');
-                    } else {
-                        output.push('\n');
-                        output.push_str(&current);
-                        output.push('\n');
-                    }
-                } else {
-                    output.push_str(&current);
-                    output.push('\n');
-                }
-
-                self.has_open_row = false;
-                self.open_row_text.clear();
-                self.lines[row].touched = false;
-                continue;
-            }
-
-            if !line_has_nonspace_char(&current) {
-                if self.has_open_row && self.open_row == row {
-                    output.push('\n');
-                    self.has_open_row = false;
-                    self.open_row_text.clear();
-                }
-                self.lines[row].touched = false;
-                continue;
-            }
-
-            if self.has_open_row && self.open_row == row {
-                if current != self.open_row_text {
-                    output.push('\n');
-                    output.push_str(&current);
-                    self.open_row_text = current;
+        current.truncate(current.trim_end_matches(' ').len());
+        let row = self.base_row + index as u64;
+        if line.closed {
+            if let Some((open, text)) = &self.open_row {
+                self.emitted.push('\n');
+                if *open != row || *text != current {
+                    self.emitted.push_str(&current);
+                    self.emitted.push('\n');
                 }
             } else {
-                if self.has_open_row {
-                    output.push('\n');
-                }
-                output.push_str(&current);
-                self.has_open_row = true;
-                self.open_row = row;
-                self.open_row_text = current;
+                self.emitted.push_str(&current);
+                self.emitted.push('\n');
             }
-
-            self.lines[row].touched = false;
+            self.open_row = None;
+        } else if line_has_nonspace_char(&current) {
+            if let Some((open, text)) = &mut self.open_row {
+                if *open == row {
+                    if *text != current {
+                        self.emitted.push('\n');
+                        self.emitted.push_str(&current);
+                        *text = current;
+                    }
+                } else {
+                    self.emitted.push('\n');
+                    self.emitted.push_str(&current);
+                    self.open_row = Some((row, current));
+                }
+            } else {
+                self.emitted.push_str(&current);
+                self.open_row = Some((row, current));
+            }
+        } else if self.open_row.as_ref().is_some_and(|(open, _)| *open == row) {
+            self.emitted.push('\n');
+            self.open_row = None;
         }
-
-        output
-    }
-
-    fn emit_touched_rows(&mut self) -> String {
-        if self.touched_rows.is_empty() {
-            return String::new();
-        }
-
-        self.touched_rows.sort_unstable();
-        self.touched_rows.dedup();
-        let rows = std::mem::take(&mut self.touched_rows);
-        self.emit_rows(&rows)
-    }
-
-    fn emit_due_rows(&mut self, now_ms: u64) -> String {
-        if self.pending_rows.is_empty() {
-            return String::new();
-        }
-
-        let due_rows = self
-            .pending_rows
-            .iter()
-            .filter_map(|(&row, pending)| self.pending_row_due(pending, now_ms).then_some(row))
-            .collect::<Vec<_>>();
-        if due_rows.is_empty() {
-            return String::new();
-        }
-
-        let output = self.emit_rows(&due_rows);
-        for row in due_rows {
-            self.pending_rows.remove(&row);
-        }
-        output
-    }
-
-    fn emit_all_pending_rows(&mut self) -> String {
-        if !self.touched_rows.is_empty() {
-            self.queue_touched_rows(monotonic_ms());
-        }
-        if self.pending_rows.is_empty() {
-            return String::new();
-        }
-
-        let rows = self.pending_rows.keys().copied().collect::<Vec<_>>();
-        let output = self.emit_rows(&rows);
-        self.pending_rows.clear();
-        output
-    }
-
-    fn normalized_current_row(&self) -> usize {
-        self.current_row.max(0) as usize
+        line.touched = false;
+        line.closed = false;
+        line.pending = None;
     }
 }
 
@@ -625,22 +464,19 @@ fn is_c0_control(ch: char) -> bool {
     matches!(ch, '\0'..='\x1f' | '\x7f')
 }
 
-fn parse_csi_params(raw: &str) -> Vec<usize> {
+fn parse_csi_params(raw: &str) -> Option<Vec<usize>> {
     if raw.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-
     raw.split(';')
         .map(|token| {
-            let digits = token
-                .chars()
-                .take_while(|ch| ch.is_ascii_digit())
-                .collect::<String>();
-            if digits.is_empty() {
-                0
-            } else {
-                digits.parse().unwrap_or(0)
-            }
+            token
+                .bytes()
+                .try_fold(0u32, |value, byte| {
+                    byte.is_ascii_digit().then_some(())?;
+                    value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
+                })
+                .map(|value| value as usize)
         })
         .collect()
 }
@@ -689,67 +525,22 @@ fn line_has_nonspace_char(text: &str) -> bool {
 }
 
 fn clear_cells_range(line: &mut Line, start_col: usize, end_col: usize) {
-    if end_col <= start_col {
+    let mut start = start_col;
+    let mut end = end_col.min(line.cells.len());
+    if start >= end {
         return;
     }
-
-    let mut clear_start = start_col;
-    let mut clear_end = end_col;
-    if line.cells.len() < clear_end {
-        line.cells.resize(clear_end, Cell::default());
+    while start > 0 && line.cells[start].continuation {
+        start -= 1;
     }
-
-    while clear_start > 0 && clear_start < line.cells.len() && line.cells[clear_start].continuation
-    {
-        clear_start -= 1;
+    let mut col = start;
+    while col < end {
+        end = end
+            .max(col + usize::from(line.cells[col].width))
+            .min(line.cells.len());
+        col += 1;
     }
-
-    loop {
-        let mut expanded = false;
-        if line.cells.len() < clear_end {
-            line.cells.resize(clear_end, Cell::default());
-        }
-
-        let scan_end = clear_end.min(line.cells.len());
-        let mut col = clear_start;
-        while col < scan_end {
-            let cell = &line.cells[col];
-            if cell.continuation {
-                let mut lead = col;
-                while lead > 0 && line.cells[lead].continuation {
-                    lead -= 1;
-                }
-                if lead < clear_start {
-                    clear_start = lead;
-                    expanded = true;
-                }
-                let lead_cell = &line.cells[lead];
-                let cell_end = lead + lead_cell.width.max(1);
-                if cell_end > clear_end {
-                    clear_end = cell_end;
-                    expanded = true;
-                }
-            } else if cell.has_text && cell.width > 1 {
-                let cell_end = col + cell.width;
-                if cell_end > clear_end {
-                    clear_end = cell_end;
-                    expanded = true;
-                }
-            }
-            col += 1;
-        }
-
-        if !expanded {
-            break;
-        }
-    }
-
-    if line.cells.len() < clear_end {
-        line.cells.resize(clear_end, Cell::default());
-    }
-    for col in clear_start..clear_end {
-        line.cells[col] = Cell::default();
-    }
+    line.cells[start..end].fill(Cell::default());
 }
 
 #[cfg(test)]
@@ -757,6 +548,90 @@ mod tests {
     use crate::exec::session::pty_filter::TerminalOutputFilter;
 
     use super::WinptyOutputFilter;
+
+    #[test]
+    fn shared_winpty_rendering_contracts() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../tests/contracts/winpty_output_filter.json"
+        ))
+        .unwrap();
+        for case in fixtures["cases"].as_array().unwrap() {
+            let input = case["input"].as_str().unwrap();
+            for split in (0..=input.len()).filter(|&split| input.is_char_boundary(split)) {
+                let mut filter = WinptyOutputFilter::default();
+                let mut actual = filter.filter_chunk_at(&input[..split], 1000).output;
+                actual.push_str(&filter.filter_chunk_at(&input[split..], 1000).output);
+                actual.push_str(&filter.drain_pending());
+                assert_eq!(
+                    actual,
+                    case["expected"].as_str().unwrap(),
+                    "{} split={split}",
+                    case["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_batch_releases_history_after_publishing_pending_rows() {
+        for debounce in [0, 100] {
+            let mut filter = WinptyOutputFilter::new(debounce, 500);
+            let input: String = (0..super::REVISIT_ROWS * 3 + 7)
+                .map(|row| format!("row-{row}\r\n"))
+                .collect();
+            let mut actual = filter.filter_chunk_at(&input, 1000).output;
+            actual.push_str(&filter.drain_pending());
+            assert_eq!(actual, input.replace("\r\n", "\n"));
+            assert_eq!(filter.lines.len(), super::REVISIT_ROWS);
+            assert!(
+                filter
+                    .lines
+                    .iter()
+                    .map(|line| line.cells.len())
+                    .sum::<usize>()
+                    < 30000
+            );
+            assert_eq!(
+                filter
+                    .filter_chunk_at("\x1b[1A\rnew\x1b[K\r\n", 2000)
+                    .output
+                    + &filter.drain_pending(),
+                "new\n"
+            );
+        }
+    }
+
+    #[test]
+    fn long_stream_remains_bounded_and_keeps_output_order() {
+        let mut filter = WinptyOutputFilter::new(100, 500);
+        let mut actual = String::new();
+        let mut expected = String::new();
+        for row in 0..super::REVISIT_ROWS * 3 {
+            actual.push_str(&filter.filter_chunk_at("x\r\n", row as u64).output);
+            expected.push_str("x\n");
+            assert!(filter.lines.len() <= super::REVISIT_ROWS);
+        }
+        actual.push_str(&filter.drain_pending());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn overlong_csi_is_discarded_until_its_final_byte() {
+        let mut filter = WinptyOutputFilter::default();
+        assert_eq!(filter.filter_chunk_at("before\x1b[", 1000).output, "");
+        for _ in 0..1000 {
+            assert_eq!(filter.filter_chunk_at(&"9".repeat(97), 1000).output, "");
+            assert!(filter.csi_buffer.len() <= super::MAX_CSI_BYTES);
+        }
+        assert_eq!(filter.filter_chunk_at("Gafter\r\n", 1000).output, "");
+        assert_eq!(filter.drain_pending(), "beforeafter\n");
+        assert!(
+            filter
+                .lines
+                .iter()
+                .all(|line| line.cells.len() <= super::MAX_CONSOLE_COLUMNS)
+        );
+    }
 
     #[test]
     fn winpty_output_filter_strips_control_sequences() {
