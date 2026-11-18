@@ -1268,6 +1268,11 @@ where
             }
         };
 
+        // Outgoing requests/notifications have no peer response to preserve once
+        // the service ends. Join their aborted sends before draining responses:
+        // a backpressured send may otherwise keep the transport writer locked.
+        send_task_set.shutdown().await;
+
         // Drain in-flight handler responses before closing the transport.
         // When stdin EOF or cancellation arrives, spawned handler tasks may still
         // be finishing. We need to:
@@ -1305,6 +1310,10 @@ where
             }
         }
 
+        // The drain deadline can expire with a send still holding the writer.
+        // Abort AND join it before close() tries to acquire the same lock; merely
+        // dropping the JoinSet after close would deadlock on a blocked peer.
+        response_send_tasks.shutdown().await;
         let sink_close_result = transport.close().await;
         if let Err(e) = sink_close_result {
             tracing::error!(%e, "fail to close sink");
