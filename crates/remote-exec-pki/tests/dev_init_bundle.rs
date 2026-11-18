@@ -163,6 +163,95 @@ fn writes_dev_init_bundle_with_expected_paths() {
     assert!(out_dir.join("certs-manifest.json").exists());
 }
 
+#[test]
+fn partial_bundle_rewrite_reports_written_paths_and_preserves_unwritten_material() {
+    let spec = DevInitSpec {
+        broker_id: None,
+        ca_common_name: "remote-exec-ca".to_string(),
+        broker_common_name: "remote-exec-broker".to_string(),
+        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+    };
+    let initial = build_dev_init_bundle(&spec).expect("initial bundle");
+    let replacement = build_dev_init_bundle(&spec).expect("replacement bundle");
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tempdir.path();
+    let manifest = write_dev_init_bundle(&spec, &initial, out_dir, false).expect("initial write");
+    let manifest_path = out_dir.join("certs-manifest.json");
+    let original_manifest = std::fs::read(&manifest_path).expect("original manifest");
+
+    // A real temp-path conflict fails after three successful replacements. It
+    // must leave the old key available and stop before later bundle members.
+    let conflict = out_dir.join("broker.key.tmp");
+    std::fs::create_dir(&conflict).expect("block replacement key write");
+    let error = write_dev_init_bundle(&spec, &replacement, out_dir, true)
+        .expect_err("a key temp-path conflict must fail the bundle");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "previously written paths: {}, {}, {}",
+            manifest.ca.cert_pem.display(),
+            manifest.ca.key_pem.display(),
+            manifest.broker.cert_pem.display()
+        )
+    );
+    assert!(format!("{error:#}").contains(&conflict.display().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(&manifest.ca.cert_pem).expect("replaced CA certificate"),
+        replacement.ca.cert_pem
+    );
+    assert_eq!(
+        std::fs::read_to_string(&manifest.ca.key_pem).expect("replaced CA key"),
+        replacement.ca.key_pem.as_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&manifest.broker.cert_pem).expect("replaced broker certificate"),
+        replacement.broker.cert_pem
+    );
+    assert_eq!(
+        std::fs::read_to_string(&manifest.broker.key_pem).expect("preserved broker key"),
+        initial.broker.key_pem.as_str()
+    );
+    let daemon = &manifest.daemons["builder-a"];
+    assert_eq!(
+        std::fs::read_to_string(daemon.cert_pem()).expect("preserved daemon certificate"),
+        initial.daemons["builder-a"].cert_pem
+    );
+    assert_eq!(
+        std::fs::read_to_string(daemon.key_pem()).expect("preserved daemon key"),
+        initial.daemons["builder-a"].key_pem.as_str()
+    );
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("preserved manifest"),
+        original_manifest
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for key in [&manifest.ca.key_pem, &manifest.broker.key_pem] {
+            assert_eq!(
+                std::fs::metadata(key)
+                    .expect("private key metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    std::fs::remove_dir(conflict).expect("remove injected conflict");
+    write_dev_init_bundle(&spec, &replacement, out_dir, true).expect("retry complete bundle");
+    assert_eq!(
+        std::fs::read_to_string(&manifest.broker.key_pem).expect("retried broker key"),
+        replacement.broker.key_pem.as_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(daemon.key_pem()).expect("retried daemon key"),
+        replacement.daemons["builder-a"].key_pem.as_str()
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn force_rewrite_of_ca_pair_does_not_delete_destination_before_replace() {

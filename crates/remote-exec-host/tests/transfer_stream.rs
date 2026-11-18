@@ -120,6 +120,31 @@ async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
     assert_eq!(std::fs::read(destination).unwrap(), b"half");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn destination_write_failure_never_commits_a_file_or_publishes_success() {
+    // /dev/full opens normally and rejects writes with ENOSPC. Using the
+    // device exercises the real File::write failure without filling a disk.
+    let destination = std::path::Path::new("/dev/full");
+    let (accept, writer) = prepare_import(&context(), request(destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    let error = writer.write_data(b"full".to_vec()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(partial(&error).entries, 0);
+    assert_eq!(partial(&error).files, 0);
+    assert_eq!(partial(&error).bytes, 0);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(writer.end_entry().await.unwrap_err(), error);
+    assert_eq!(writer.finish().await.unwrap_err(), error);
+}
+
 #[tokio::test]
 async fn finish_failure_returns_its_snapshot_without_a_second_abort() {
     let temp = tempfile::tempdir().unwrap();
@@ -383,6 +408,63 @@ async fn directory_permissions_are_finalized_before_a_root_is_committed() {
     assert_eq!(std::fs::read(destination.join("child")).unwrap(), b"done");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_finalize_failure_retains_earlier_commits_and_completed_file_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let mut open = request(&destination, 2);
+    open.roots[1].kind = RootKind::Directory;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+
+    writer
+        .begin_root(1, accept.root_plan[1].clone())
+        .await
+        .unwrap();
+    let mut directory = file(0);
+    directory.root_index = 1;
+    directory.kind = EntryKind::Directory;
+    writer.begin_entry(directory.clone()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let mut child = file(4);
+    child.root_index = 1;
+    child.rel_path = "child".into();
+    writer.begin_entry(child).await.unwrap();
+    writer.write_data(b"kept".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+
+    directory.rel_path = "removed-before-finalize".into();
+    directory.mode = Some(0o555);
+    writer.begin_entry(directory).await.unwrap();
+    writer.end_entry().await.unwrap();
+    // Directory modes are applied at root commit. Removing an accepted empty
+    // directory forces a real metadata failure without permission assumptions.
+    let first = destination.join("root-0");
+    let second = destination.join("root-1");
+    std::fs::remove_dir(second.join("removed-before-finalize")).unwrap();
+    let error = writer.finish().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(partial(&error).files, 2);
+    assert_eq!(partial(&error).directories, 0);
+    assert_eq!(partial(&error).entries, 2);
+    assert_eq!(partial(&error).bytes, 8);
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+    assert_eq!(
+        partial(&error).committed_roots,
+        vec![first.display().to_string()]
+    );
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(first).unwrap(), b"done");
+    assert_eq!(std::fs::read(second.join("child")).unwrap(), b"kept");
+}
+
 #[tokio::test]
 async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
     for budget in [1, 32 * 1024] {
@@ -479,6 +561,41 @@ async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_han
         .await
         .unwrap();
     // On Windows this also verifies that the producer closed its open file.
+    temp.close().unwrap();
+}
+
+#[tokio::test]
+async fn disappearing_export_source_reports_failure_without_a_success_terminal() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::write(&source, b"prepared but not yet streamed").unwrap();
+    let prepared = prepare_export(
+        &context(),
+        vec![source.display().to_string()],
+        TransferSymlinkMode::Preserve,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    std::fs::remove_file(&source).unwrap();
+    let mut stream = stream_export(prepared, vec!["source".into()], TransferCompression::None);
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap(),
+        ExportEvent::RootStart { root_index: 0, .. }
+    ));
+    let error = match stream.recv().await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("a removed source must fail before streaming an entry"),
+    };
+    assert_eq!(error.code(), RpcErrorCode::TransferSourceMissing);
+    assert!(stream.recv().await.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.stop())
+        .await
+        .unwrap();
     temp.close().unwrap();
 }
 
