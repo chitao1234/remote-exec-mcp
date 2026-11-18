@@ -288,7 +288,7 @@ async fn local_relay_routes_patch_and_image_to_backing_remote() {
             }),
         )
         .await;
-    assert_eq!(image.structured_content["target"], "local");
+    assert_eq!(image.structured_content, serde_json::Value::Null);
     assert_eq!(image.raw_content[0]["type"], "input_image");
     fixture.shutdown().await;
 }
