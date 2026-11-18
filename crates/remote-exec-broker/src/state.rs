@@ -466,7 +466,7 @@ impl BrokerState {
     pub(crate) async fn patch_apply(
         &self,
         name: &str,
-        req: &PatchApplyRequest,
+        req: PatchApplyRequest,
     ) -> anyhow::Result<PatchApplyResponse> {
         let target = self.verified_target(name)?;
         let info = target.info();
@@ -1026,7 +1026,7 @@ impl BrokerState {
     pub(crate) async fn file_write(
         &self,
         name: &str,
-        req: &FileWriteRequest,
+        req: FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
         let target = self.file_tool_target(name)?;
         self.normalize_target_result(name, target.file_write(req).await)
@@ -1035,7 +1035,7 @@ impl BrokerState {
     pub(crate) async fn file_edit(
         &self,
         name: &str,
-        req: &FileEditRequest,
+        req: FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
         let target = self.file_tool_target(name)?;
         self.normalize_target_result(name, target.file_edit(req).await)

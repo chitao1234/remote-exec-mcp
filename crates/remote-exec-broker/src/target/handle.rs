@@ -145,14 +145,14 @@ impl<'a> VerifiedTarget<'a> {
     }
     pub(crate) async fn patch_apply(
         &self,
-        req: &PatchApplyRequest,
+        req: PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
         if self.handle.local_info.is_some() {
             self.handle.backend.patch_apply(req).await
         } else {
             self.link
                 .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::PatchApply>(
-                    req,
+                    &req,
                     self.request_timeout(),
                 )
                 .await
@@ -184,26 +184,26 @@ impl<'a> VerifiedTarget<'a> {
     }
     pub(crate) async fn file_write(
         &self,
-        req: &FileWriteRequest,
+        req: FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
         if self.handle.local_info.is_some() {
             self.handle.backend.file_write(req).await
         } else {
             self.link
-                .file_write_with_timeout(req, self.request_timeout())
+                .file_write_with_timeout(&req, self.request_timeout())
                 .await
         }
     }
     pub(crate) async fn file_edit(
         &self,
-        req: &FileEditRequest,
+        req: FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
         if self.handle.local_info.is_some() {
             self.handle.backend.file_edit(req).await
         } else {
             self.link
                 .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileEdit>(
-                    req,
+                    &req,
                     self.request_timeout(),
                 )
                 .await

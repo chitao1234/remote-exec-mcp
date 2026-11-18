@@ -120,9 +120,10 @@ async fn write_stdin_inner(
             ),
         )
     })?;
-    let chars = input.chars.clone().unwrap_or_default();
+    let chars = input.chars.unwrap_or_default();
+    let had_input = !chars.is_empty();
     let mut warnings = Vec::new();
-    if !chars.is_empty() || input.pty_size.is_some() {
+    if had_input || input.pty_size.is_some() {
         if view.status() != ExecViewStatus::Running || view.is_closing() {
             return Err(DomainError::new(
                 RpcErrorCode::StdinClosed,
@@ -134,7 +135,7 @@ async fn write_stdin_inner(
             .write_exec_session(
                 &input.session_id,
                 input.target.as_deref(),
-                chars.clone(),
+                chars,
                 input.pty_size,
             )
             .await?;
@@ -144,10 +145,10 @@ async fn write_stdin_inner(
     }
     let acknowledged_at = Instant::now();
     if view.status() == ExecViewStatus::Running
-        && (!chars.is_empty() || view.received() <= view.delivered())
+        && (had_input || view.received() <= view.delivered())
     {
         let policy = state.exec_yield_policy(&view.target).await?;
-        let bucket = if chars.is_empty() {
+        let bucket = if !had_input {
             policy.write_stdin_poll
         } else {
             policy.write_stdin_input
@@ -155,7 +156,7 @@ async fn write_stdin_inner(
         let deadline = acknowledged_at
             + std::time::Duration::from_millis(bucket.resolve_ms(input.yield_time_ms));
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if chars.is_empty() {
+        if !had_input {
             view.wait_for_change(view.delivered(), remaining).await;
         } else {
             view.wait_until_finished(remaining).await;

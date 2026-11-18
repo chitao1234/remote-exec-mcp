@@ -60,7 +60,7 @@ pub async fn write(
     let response = state
         .file_write(
             &input.target,
-            &FileWriteRequest {
+            FileWriteRequest {
                 path: input.file_path.clone(),
                 content: input.content,
                 max_bytes: state.tools.file.max_read_bytes,
@@ -95,7 +95,7 @@ pub async fn edit(state: &crate::BrokerState, input: EditInput) -> anyhow::Resul
     let response = state
         .file_edit(
             &input.target,
-            &FileEditRequest {
+            FileEditRequest {
                 path: input.file_path.clone(),
                 old_string: input.old_string,
                 new_string: input.new_string,

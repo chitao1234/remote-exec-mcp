@@ -10,7 +10,7 @@ pub async fn forward_patch(
     workdir: Option<String>,
 ) -> anyhow::Result<String> {
     let response = state
-        .patch_apply(target_name, &PatchApplyRequest { patch, workdir })
+        .patch_apply(target_name, PatchApplyRequest { patch, workdir })
         .await?;
     log_patch_audit(target_name, &response);
     Ok(response.output)

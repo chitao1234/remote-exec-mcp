@@ -171,9 +171,9 @@ impl LocalDaemonClient {
 
     pub async fn patch_apply(
         &self,
-        req: &PatchApplyRequest,
+        req: PatchApplyRequest,
     ) -> Result<PatchApplyResponse, DaemonClientError> {
-        remote_exec_host::patch::apply_patch_local(self.state.clone(), req.clone())
+        remote_exec_host::patch::apply_patch_local(self.state.clone(), req)
             .await
             .map_err(map_host_rpc_error)
     }
@@ -199,18 +199,18 @@ impl LocalDaemonClient {
 
     pub async fn file_write(
         &self,
-        req: &FileWriteRequest,
+        req: FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
-        remote_exec_host::file::write_file_local(self.state.clone(), req.clone())
+        remote_exec_host::file::write_file_local(self.state.clone(), req)
             .await
             .map_err(map_local_file_error)
     }
 
     pub async fn file_edit(
         &self,
-        req: &FileEditRequest,
+        req: FileEditRequest,
     ) -> Result<FileEditResponse, DaemonClientError> {
-        remote_exec_host::file::edit_file_local(self.state.clone(), req.clone())
+        remote_exec_host::file::edit_file_local(self.state.clone(), req)
             .await
             .map_err(map_local_file_error)
     }

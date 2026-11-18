@@ -80,10 +80,9 @@ impl RemoteExecClient {
     {
         let arguments = serde_json::to_value(arguments)
             .with_context(|| format!("serializing arguments for `{name}`"))?;
-        let arguments = arguments
-            .as_object()
-            .cloned()
-            .with_context(|| format!("tool `{name}` arguments must serialize to a JSON object"))?;
+        let serde_json::Value::Object(arguments) = arguments else {
+            anyhow::bail!("tool `{name}` arguments must serialize to a JSON object");
+        };
 
         let result = match &self.transport {
             ClientTransport::Direct(client) => client.call_tool(name, arguments).await,

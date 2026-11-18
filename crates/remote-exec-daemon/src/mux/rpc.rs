@@ -45,7 +45,7 @@ pub(crate) async fn handle_frame(
     };
     let timeout = request_timeout;
     let dispatch = dispatch(
-        &state, operation, &body, &ownership, &broker_id, &cancel, minor,
+        &state, operation, body, &ownership, &broker_id, &cancel, minor,
     );
     tokio::pin!(dispatch);
     let mut probe = [0u8; 1];
@@ -105,7 +105,7 @@ pub(crate) async fn handle_frame(
 async fn dispatch(
     state: &Arc<AppState>,
     operation: RpcOperation,
-    body: &[u8],
+    body: Vec<u8>,
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
     cancel: &CancellationToken,
@@ -119,7 +119,8 @@ async fn dispatch(
     }
     match operation {
         RpcOperation::ExecWrite => {
-            let request = decode::<rpc::ExecWrite>(body, minor)?;
+            let request = decode::<rpc::ExecWrite>(&body, minor)?;
+            drop(body);
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_write_for_owner(
                 state.clone(),
@@ -131,7 +132,8 @@ async fn dispatch(
             encode::<rpc::ExecWrite>(response, minor)
         }
         RpcOperation::ExecStop => {
-            let request = decode::<rpc::ExecStop>(body, minor)?;
+            let request = decode::<rpc::ExecStop>(&body, minor)?;
+            drop(body);
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_stop_for_owner(
                 state.clone(),
@@ -143,14 +145,16 @@ async fn dispatch(
             encode::<rpc::ExecStop>(response, minor)
         }
         RpcOperation::PatchApply => {
-            let request = decode::<rpc::PatchApply>(body, minor)?;
+            let request = decode::<rpc::PatchApply>(&body, minor)?;
+            drop(body);
             encode::<rpc::PatchApply>(
                 remote_exec_host::patch::apply_patch_local(state.clone(), request).await?,
                 minor,
             )
         }
         RpcOperation::ImageRead => {
-            let request = decode::<rpc::ImageRead>(body, minor)?;
+            let request = decode::<rpc::ImageRead>(&body, minor)?;
+            drop(body);
             message_codec::encode_owned::<<rpc::ImageRead as Rpc>::ResponseMessage>(
                 remote_exec_host::image::read_image_local(state.clone(), request).await?,
                 minor,
@@ -158,7 +162,8 @@ async fn dispatch(
             .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::FileEdit => {
-            let request = decode::<rpc::FileEdit>(body, minor)?;
+            let request = decode::<rpc::FileEdit>(&body, minor)?;
+            drop(body);
             encode::<rpc::FileEdit>(
                 remote_exec_host::file::edit_file_local(state.clone(), request).await?,
                 minor,
