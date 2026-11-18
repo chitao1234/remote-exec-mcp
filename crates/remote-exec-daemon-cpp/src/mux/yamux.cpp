@@ -9,7 +9,6 @@ namespace mux {
 
 namespace {
 
-const std::size_t YAMUX_INPUT_CHUNK = 64U * 1024U;
 const std::size_t YAMUX_DEFAULT_MAX_OUTPUT = 8U * 1024U * 1024U;
 
 void write_u32_be(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
@@ -112,18 +111,11 @@ Connection::Connection(Mode mode, Config config)
     }
 }
 
-void Connection::on_input(const std::uint8_t* data, std::size_t len) {
-    if (failed_ || data == nullptr || len == 0U) {
+void Connection::on_input(OwnedBytes data) {
+    if (failed_ || data.empty())
         return;
-    }
-
-    std::size_t offset = 0U;
-    while (offset < len && !failed_) {
-        const std::size_t chunk = std::min(len - offset, YAMUX_INPUT_CHUNK);
-        input_.insert(input_.end(), data + offset, data + offset + chunk);
-        offset += chunk;
-        process_input();
-    }
+    input_.append(std::move(data));
+    process_input();
 }
 
 std::vector<Event> Connection::take_events() {
@@ -132,20 +124,40 @@ std::vector<Event> Connection::take_events() {
     return events;
 }
 
-std::vector<std::uint8_t> Connection::take_output() {
+void Connection::discard_output() {
+    output_.clear();
+    output_bytes_ = 0U;
+    pending_updates_.clear();
+}
+
+std::deque<OutputFrame> Connection::take_output_frames() {
     for (const auto& pending : pending_updates_) {
         FrameHeader header;
         header.type = FrameType::WindowUpdate;
         header.stream_id = pending.first;
         header.length = pending.second;
         const auto encoded = encode_frame_header(header);
-        output_.insert(output_.end(), encoded.begin(), encoded.end());
+        OutputFrame frame;
+        std::copy(encoded.begin(), encoded.end(), frame.header.begin());
+        output_.push_back(std::move(frame));
     }
     pending_updates_.clear();
-    std::vector<std::uint8_t> output;
+    std::deque<OutputFrame> output;
     output.swap(output_);
+    output_bytes_ = 0U;
     return output;
 }
+#ifdef REMOTE_EXEC_CPP_TESTING
+std::vector<std::uint8_t> Connection::take_output() {
+    std::vector<std::uint8_t> output;
+    for (auto& frame : take_output_frames()) {
+        output.insert(output.end(), frame.header.begin(), frame.header.end());
+        const auto body = frame.body.flatten();
+        output.insert(output.end(), body.begin(), body.end());
+    }
+    return output;
+}
+#endif
 
 bool Connection::open_stream(std::uint32_t* stream_id) {
     if (stream_id == nullptr || closed_ || failed_) {
@@ -168,7 +180,7 @@ bool Connection::open_stream(std::uint32_t* stream_id) {
             static_cast<std::uint16_t>(FrameFlag::Syn),
             id,
             0U,
-            nullptr
+            OwnedBytes()
         )) {
         return false;
     }
@@ -177,7 +189,7 @@ bool Connection::open_stream(std::uint32_t* stream_id) {
     return true;
 }
 
-bool Connection::write_stream(std::uint32_t stream_id, const std::uint8_t* data, std::size_t len) {
+bool Connection::write_stream(std::uint32_t stream_id, OwnedBytes& data, std::size_t len) {
     if (failed_) {
         return false;
     }
@@ -188,7 +200,7 @@ bool Connection::write_stream(std::uint32_t stream_id, const std::uint8_t* data,
     if (len == 0U) {
         return true;
     }
-    if (data == nullptr) {
+    if (len > data.size()) {
         return false;
     }
     if (len > stream->send_window) {
@@ -203,7 +215,6 @@ bool Connection::write_stream(std::uint32_t stream_id, const std::uint8_t* data,
     }
 
     std::size_t remaining = len;
-    const std::uint8_t* cursor = data;
     while (remaining > 0U) {
         const std::size_t chunk =
             std::min(remaining, static_cast<std::size_t>(config_.max_frame_data));
@@ -212,16 +223,25 @@ bool Connection::write_stream(std::uint32_t stream_id, const std::uint8_t* data,
                 0U,
                 stream_id,
                 static_cast<std::uint32_t>(chunk),
-                cursor
+                data.slice(0U, chunk)
             )) {
             return false;
         }
         stream->send_window -= static_cast<std::uint32_t>(chunk);
-        cursor += chunk;
+        data.consume(chunk);
         remaining -= chunk;
     }
     return true;
 }
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+bool Connection::write_stream(std::uint32_t stream_id, const std::uint8_t* bytes, std::size_t len) {
+    if (!bytes && len)
+        return false;
+    auto owned = OwnedBytes::copy(ByteView(bytes, len));
+    return write_stream(stream_id, owned, len);
+}
+#endif
 
 bool Connection::finish_stream(std::uint32_t stream_id) {
     if (failed_) {
@@ -236,7 +256,7 @@ bool Connection::finish_stream(std::uint32_t stream_id) {
             static_cast<std::uint16_t>(FrameFlag::Fin),
             stream_id,
             0U,
-            nullptr
+            OwnedBytes()
         )) {
         return false;
     }
@@ -259,7 +279,7 @@ bool Connection::reset_stream(std::uint32_t stream_id) {
             static_cast<std::uint16_t>(FrameFlag::Rst),
             stream_id,
             0U,
-            nullptr
+            OwnedBytes()
         )) {
         return false;
     }
@@ -292,7 +312,7 @@ bool Connection::consume_stream(std::uint32_t stream_id, std::size_t len) {
             return false;
         }
         stream->recv_window += delta;
-        return queue_frame(FrameType::WindowUpdate, 0U, stream_id, delta, nullptr);
+        return queue_frame(FrameType::WindowUpdate, 0U, stream_id, delta, OwnedBytes());
     }
     return true;
 }
@@ -306,7 +326,7 @@ bool Connection::ping(std::uint32_t value) {
         static_cast<std::uint16_t>(FrameFlag::Syn),
         0U,
         value,
-        nullptr
+        OwnedBytes()
     );
 }
 
@@ -376,7 +396,7 @@ bool Connection::accept_syn(const FrameHeader& header) {
             static_cast<std::uint16_t>(FrameFlag::Rst),
             header.stream_id,
             0U,
-            nullptr
+            OwnedBytes()
         );
     }
     if (create_stream(header.stream_id) == nullptr) {
@@ -413,46 +433,34 @@ bool Connection::valid_peer_stream_id(std::uint32_t stream_id) const {
 }
 
 void Connection::process_input() {
-    std::size_t consumed = 0U;
-    while (!failed_ && input_.size() - consumed >= YAMUX_HEADER_LEN) {
-        const std::uint8_t* frame_data = input_.data() + consumed;
-        const std::size_t available = input_.size() - consumed;
+    while (!failed_ && input_.size() >= YAMUX_HEADER_LEN) {
+        std::uint8_t bytes[YAMUX_HEADER_LEN];
+        input_.copy_to(bytes, sizeof(bytes));
         FrameHeader header;
-        const HeaderDecodeResult result =
-            decode_frame_header(frame_data, available, &header, config_.max_frame_data);
-        if (result == HeaderDecodeResult::Truncated) {
-            break;
-        }
+        const auto result =
+            decode_frame_header(bytes, sizeof(bytes), &header, config_.max_frame_data);
         if (result != HeaderDecodeResult::Ok) {
             fail(header_decode_message(result));
             return;
         }
-
-        const std::size_t payload_len =
+        const auto payload_len =
             header.type == FrameType::Data ? static_cast<std::size_t>(header.length) : 0U;
-        const std::size_t frame_len = YAMUX_HEADER_LEN + payload_len;
-        if (available < frame_len) {
+        const auto frame_len = YAMUX_HEADER_LEN + payload_len;
+        if (input_.size() < frame_len) {
+            input_.begin_assembly(frame_len);
             break;
         }
-
-        if (!handle_frame(header, frame_data + YAMUX_HEADER_LEN)) {
+        auto frame = input_.take(frame_len);
+        auto payload = frame.slice(YAMUX_HEADER_LEN, payload_len);
+        if (!handle_frame(header, std::move(payload)))
             return;
-        }
-        consumed += frame_len;
-    }
-
-    if (consumed > 0U) {
-        input_.erase(
-            input_.begin(),
-            input_.begin() + static_cast<std::vector<std::uint8_t>::difference_type>(consumed)
-        );
     }
 }
 
-bool Connection::handle_frame(const FrameHeader& header, const std::uint8_t* payload) {
+bool Connection::handle_frame(const FrameHeader& header, OwnedBytes payload) {
     switch (header.type) {
     case FrameType::Data:
-        return handle_data(header, payload);
+        return handle_data(header, std::move(payload));
     case FrameType::WindowUpdate:
         return handle_window_update(header);
     case FrameType::Ping:
@@ -464,7 +472,7 @@ bool Connection::handle_frame(const FrameHeader& header, const std::uint8_t* pay
     return false;
 }
 
-bool Connection::handle_data(const FrameHeader& header, const std::uint8_t* payload) {
+bool Connection::handle_data(const FrameHeader& header, OwnedBytes payload) {
     if (header.stream_id == 0U) {
         fail("data frame with zero stream id");
         return false;
@@ -498,7 +506,7 @@ bool Connection::handle_data(const FrameHeader& header, const std::uint8_t* payl
         }
         stream->recv_window -= header.length;
         stream->unconsumed += header.length;
-        emit_data(header.stream_id, payload, header.length);
+        emit_data(header.stream_id, std::move(payload));
     }
 
     if (has_frame_flag(header.flags, FrameFlag::Fin)) {
@@ -559,7 +567,7 @@ bool Connection::handle_ping(const FrameHeader& header) {
             static_cast<std::uint16_t>(FrameFlag::Ack),
             0U,
             header.length,
-            nullptr
+            OwnedBytes()
         );
     }
     fail("ping frame without SYN or ACK");
@@ -597,7 +605,7 @@ bool Connection::queue_frame(
     std::uint16_t flags,
     std::uint32_t stream_id,
     std::uint32_t length,
-    const std::uint8_t* payload
+    OwnedBytes payload
 ) {
     if (failed_) {
         return false;
@@ -632,10 +640,11 @@ bool Connection::queue_frame(
     header.stream_id = stream_id;
     header.length = length;
     const std::vector<std::uint8_t> encoded = encode_frame_header(header);
-    output_.insert(output_.end(), encoded.begin(), encoded.end());
-    if (payload_len > 0U) {
-        output_.insert(output_.end(), payload, payload + payload_len);
-    }
+    OutputFrame frame;
+    std::copy(encoded.begin(), encoded.end(), frame.header.begin());
+    frame.body = std::move(payload);
+    output_bytes_ += YAMUX_HEADER_LEN + payload_len;
+    output_.push_back(std::move(frame));
     return true;
 }
 
@@ -645,7 +654,7 @@ bool Connection::send_ack(std::uint32_t stream_id) {
         static_cast<std::uint16_t>(FrameFlag::Ack),
         stream_id,
         0U,
-        nullptr
+        OwnedBytes()
     );
 }
 
@@ -653,22 +662,22 @@ void Connection::emit(EventType type, std::uint32_t stream_id) {
     Event event;
     event.type = type;
     event.stream_id = stream_id;
-    events_.push_back(event);
+    events_.push_back(std::move(event));
 }
 
-void Connection::emit_data(std::uint32_t stream_id, const std::uint8_t* data, std::size_t len) {
+void Connection::emit_data(std::uint32_t stream_id, OwnedBytes data) {
     Event event;
     event.type = EventType::StreamData;
     event.stream_id = stream_id;
-    event.data.assign(data, data + len);
-    events_.push_back(event);
+    event.data = std::move(data);
+    events_.push_back(std::move(event));
 }
 
 void Connection::emit_ping(EventType type, std::uint32_t value) {
     Event event;
     event.type = type;
     event.ping_value = value;
-    events_.push_back(event);
+    events_.push_back(std::move(event));
 }
 
 void Connection::fail(const std::string& message) {
@@ -679,13 +688,12 @@ void Connection::fail(const std::string& message) {
     closed_ = true;
     last_error_ = message;
     input_.clear();
-    output_.clear();
-    pending_updates_.clear();
+    discard_output();
 
     Event event;
     event.type = EventType::Error;
     event.message = message;
-    events_.push_back(event);
+    events_.push_back(std::move(event));
 }
 
 } // namespace mux

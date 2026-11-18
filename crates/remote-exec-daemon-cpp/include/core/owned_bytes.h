@@ -23,14 +23,14 @@ struct ByteView {
 class OwnedBytes {
 public:
     OwnedBytes() = default;
-    explicit OwnedBytes(std::vector<std::uint8_t> bytes) {
+    explicit OwnedBytes(std::vector<std::uint8_t>&& bytes) {
         if (bytes.empty())
             return;
         const auto storage = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
         parts_.push_back(Part{storage, storage->data(), storage->size(), storage->capacity()});
         size_ = storage->size();
     }
-    explicit OwnedBytes(std::string bytes) {
+    explicit OwnedBytes(std::string&& bytes) {
         if (bytes.empty())
             return;
         const auto storage = std::make_shared<const std::string>(std::move(bytes));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/id_tlv_store.h"
+#include "core/owned_bytes.h"
 #include "generated/wire_types.h"
 #include <atomic>
 #include <cstddef>
@@ -122,6 +123,20 @@ public:
             std::vector<TranscriptRotation>* rotations,
             std::string* error
         );
+        bool append(
+            const std::string& id,
+            std::uint64_t from_offset,
+            ByteView bytes,
+            std::vector<TranscriptRotation>* rotations,
+            std::string* error
+        );
+        bool append(
+            const std::string& id,
+            std::uint64_t from_offset,
+            const OwnedBytes& bytes,
+            std::vector<TranscriptRotation>* rotations,
+            std::string* error
+        );
         bool record_gap(
             const std::string& id,
             std::uint64_t from_offset,
@@ -223,9 +238,10 @@ private:
     bool append_locked(
         Entry& entry,
         std::uint64_t from_offset,
-        const std::string& bytes,
+        ByteView bytes,
         std::vector<TranscriptRotation>* rotations,
-        std::string* error
+        std::string* error,
+        const OwnedBytes* fragments = nullptr
     );
     bool record_gap_locked(
         Entry& entry,

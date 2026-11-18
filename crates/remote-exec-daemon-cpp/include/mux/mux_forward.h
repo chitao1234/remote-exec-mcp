@@ -11,6 +11,8 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
+#include "core/owned_bytes.h"
+#include "core/stream.h"
 #include "generated/wire_types.h"
 #include "mux/mux_ownership.h"
 #include "platform/socket.h"
@@ -60,13 +62,13 @@ public:
 
 private:
     typedef std::tuple<std::string, std::string, bool> Key;
+    void request_sweep();
     void schedule_sweep();
     void sweep_expired(EventLoop::TimerKey fired);
     void expire_detached_locked(std::uint64_t now_ms);
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;
     std::uint64_t detached_retention_ms_;
-    std::uint64_t sweep_interval_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;
     std::map<Key, std::shared_ptr<MuxForwardRole>> entries_;
@@ -83,7 +85,7 @@ public:
         EventLoop* loop;
         BlockingPool* pool;
         std::function<bool(std::uint32_t*)> open_stream;
-        std::function<void(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
+        std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send;
         std::function<void(std::uint32_t)> reset;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::shared_ptr<MuxForwardRegistry> registry;
@@ -110,9 +112,10 @@ public:
 
     // Hands an inbound ForwardDial stream to the connect side.
     void on_dial(std::uint32_t stream_id, const remote_exec::wire::ForwardDial& dial);
-    void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
+    void on_stream_writable(std::uint32_t stream_id);
     bool owns_stream(std::uint32_t stream_id) const;
     void close();
 

@@ -1,6 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <deque>
+
+#include "core/owned_bytes.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -69,11 +73,17 @@ enum class EventType {
 struct Event {
     EventType type;
     std::uint32_t stream_id;
-    std::vector<std::uint8_t> data;
+    OwnedBytes data;
     std::string message;
     std::uint32_t ping_value;
 
     Event();
+};
+
+struct OutputFrame {
+    std::array<std::uint8_t, YAMUX_HEADER_LEN> header;
+    OwnedBytes body;
+    std::size_t wire_size() const { return header.size() + body.size(); }
 };
 
 struct Config {
@@ -86,7 +96,7 @@ struct Config {
 };
 
 // Sans-I/O yamux connection state machine. Callers feed inbound bytes with
-// on_input() and drain encoded bytes with take_output(). No sockets, threads,
+// on_input() and drain owned frames with take_output_frames(). No sockets, threads,
 // or timers are involved.
 class Connection {
 public:
@@ -95,13 +105,26 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    void on_input(const std::uint8_t* data, std::size_t len);
+    void on_input(OwnedBytes data);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    void on_input(const std::uint8_t* data, std::size_t len) {
+        on_input(OwnedBytes::copy(ByteView(data, len)));
+    }
+#endif
 
     std::vector<Event> take_events();
+    std::deque<OutputFrame> take_output_frames();
+#ifdef REMOTE_EXEC_CPP_TESTING
+    // Fixture peers flatten their output; production keeps headers and payloads owned.
     std::vector<std::uint8_t> take_output();
+#endif
     std::size_t output_bytes() const {
-        return output_.size() + pending_updates_.size() * YAMUX_HEADER_LEN;
+        return output_bytes_ + pending_updates_.size() * YAMUX_HEADER_LEN;
     }
+    std::size_t output_overhead_bytes() const {
+        return (output_.size() + pending_updates_.size()) * YAMUX_HEADER_LEN;
+    }
+    void discard_output();
     bool write_open(std::uint32_t stream_id) const;
 
     // Allocates a locally initiated stream. The stream is usable immediately;
@@ -110,7 +133,10 @@ public:
 
     // Queues as much of data as the peer send window allows. Returns true only
     // when the whole buffer was accepted.
+    bool write_stream(std::uint32_t stream_id, OwnedBytes& data, std::size_t len);
+#ifdef REMOTE_EXEC_CPP_TESTING
     bool write_stream(std::uint32_t stream_id, const std::uint8_t* data, std::size_t len);
+#endif
 
     bool finish_stream(std::uint32_t stream_id);
     bool reset_stream(std::uint32_t stream_id);
@@ -151,8 +177,8 @@ private:
     bool valid_peer_stream_id(std::uint32_t stream_id) const;
 
     void process_input();
-    bool handle_frame(const FrameHeader& header, const std::uint8_t* payload);
-    bool handle_data(const FrameHeader& header, const std::uint8_t* payload);
+    bool handle_frame(const FrameHeader& header, OwnedBytes payload);
+    bool handle_data(const FrameHeader& header, OwnedBytes payload);
     bool handle_window_update(const FrameHeader& header);
     bool handle_ping(const FrameHeader& header);
     bool handle_go_away(const FrameHeader& header);
@@ -165,12 +191,12 @@ private:
         std::uint16_t flags,
         std::uint32_t stream_id,
         std::uint32_t length,
-        const std::uint8_t* payload
+        OwnedBytes payload = OwnedBytes()
     );
     bool send_ack(std::uint32_t stream_id);
 
     void emit(EventType type, std::uint32_t stream_id);
-    void emit_data(std::uint32_t stream_id, const std::uint8_t* data, std::size_t len);
+    void emit_data(std::uint32_t stream_id, OwnedBytes data);
     void emit_ping(EventType type, std::uint32_t value);
     void fail(const std::string& message);
 
@@ -181,9 +207,10 @@ private:
     std::string last_error_;
     std::uint32_t next_stream_id_;
     std::map<std::uint32_t, StreamState> streams_;
-    std::vector<std::uint8_t> input_;
+    OwnedByteQueue input_;
     std::vector<Event> events_;
-    std::vector<std::uint8_t> output_;
+    std::deque<OutputFrame> output_;
+    std::size_t output_bytes_ = 0U;
     std::map<std::uint32_t, std::uint32_t> pending_updates_;
 };
 

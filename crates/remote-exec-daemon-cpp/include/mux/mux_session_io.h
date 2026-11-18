@@ -21,19 +21,6 @@ inline bool message_allowed(remote_exec::contract::MessageKind kind, std::uint16
     return remote_exec::contract::message_kind_since_minor(kind) <= minor;
 }
 
-inline remote_exec::mux::EnvelopeStatus decode_protocol_envelope(
-    const std::vector<std::uint8_t>& input,
-    std::uint16_t minor,
-    remote_exec::contract::MessageKind* kind,
-    std::vector<std::uint8_t>* body,
-    std::size_t* consumed
-) {
-    const auto status = remote_exec::mux::decode_envelope_status(input, kind, body, consumed);
-    return status == remote_exec::mux::EnvelopeStatus::Ok && !message_allowed(*kind, minor)
-               ? remote_exec::mux::EnvelopeStatus::Invalid
-               : status;
-}
-
 // A message's kind and encoded payload are committed together. Runtime callers
 // cannot attach an arbitrary payload to a kind; bootstrap and raw data have
 // explicit factories because they do not use the ordinary TLV payload codec.
@@ -48,49 +35,67 @@ public:
             remote_exec::contract::MessageTraits<Kind>::kTlv,
             "bootstrap and raw data require their dedicated message codec"
         );
-        return EncodedMessage(Kind, remote_exec::id_tlv::encode(value, minor));
+        using Payload = typename remote_exec::contract::MessageTraits<Kind>::Payload;
+        std::string error;
+        if (!remote_exec::id_tlv::Codec<Payload>::check(value, minor, &error))
+            throw std::invalid_argument(error);
+        const auto length = remote_exec::id_tlv::Codec<Payload>::size(value, minor);
+        auto bytes = remote_exec::mux::encode_envelope_prefix(Kind, length);
+        const auto prefix = bytes.size();
+        if (!prefix)
+            throw std::length_error("message exceeds the envelope limit");
+        bytes.reserve(prefix + length);
+        remote_exec::id_tlv::Codec<Payload>::write(&bytes, value, minor);
+        return EncodedMessage(Kind, OwnedBytes(std::move(bytes)), prefix);
     }
-
-    static EncodedMessage raw_data(std::vector<std::uint8_t> body) {
-        return EncodedMessage(remote_exec::contract::MessageKind::RawData, std::move(body));
-    }
-
-    static std::vector<std::uint8_t> raw_data_envelope(
-        const std::vector<std::uint8_t>& body,
+    template <remote_exec::contract::MessageKind Kind>
+    static EncodedMessage owned(
+        typename remote_exec::contract::MessageTraits<Kind>::Payload&& value,
         std::uint16_t minor
     ) {
-        return envelope(remote_exec::contract::MessageKind::RawData, body, minor);
+        return from_body(Kind, remote_exec::id_tlv::encode_owned(std::move(value), minor));
     }
-
+    static EncodedMessage raw_data(std::vector<std::uint8_t>&& body) {
+        return from_body(remote_exec::contract::MessageKind::RawData, OwnedBytes(std::move(body)));
+    }
+    static EncodedMessage raw_data(std::string&& body) {
+        return from_body(remote_exec::contract::MessageKind::RawData, OwnedBytes(std::move(body)));
+    }
+    static OwnedBytes raw_data_envelope(std::vector<std::uint8_t>&& body, std::uint16_t minor) {
+        return raw_data(std::move(body)).take_envelope(minor);
+    }
     static EncodedMessage welcome(const remote_exec::wire::Welcome& value) {
-        return EncodedMessage(
+        return from_body(
             remote_exec::contract::MessageKind::Welcome,
-            remote_exec::mux::handshake_codec::encode_welcome(value)
+            OwnedBytes(remote_exec::mux::handshake_codec::encode_welcome(value))
         );
     }
-
+    static EncodedMessage from_body(remote_exec::contract::MessageKind kind, OwnedBytes body) {
+        auto prefix = remote_exec::mux::encode_envelope_prefix(kind, body.size());
+        const auto length = prefix.size();
+        if (!length)
+            throw std::length_error("message exceeds the envelope limit");
+        OwnedBytes frame(std::move(prefix));
+        frame.append(std::move(body));
+        return EncodedMessage(kind, std::move(frame), length);
+    }
     remote_exec::contract::MessageKind kind() const { return kind_; }
-    const std::vector<std::uint8_t>& body() const { return body_; }
-    std::vector<std::uint8_t> envelope(std::uint16_t minor) const {
-        return envelope(kind_, body_, minor);
-    }
-
-private:
-    EncodedMessage(remote_exec::contract::MessageKind kind, std::vector<std::uint8_t> body)
-        : kind_(kind), body_(std::move(body)) {}
-
-    static std::vector<std::uint8_t> envelope(
-        remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body,
-        std::uint16_t minor
-    ) {
-        if (!message_allowed(kind, minor))
+    OwnedBytes take_envelope(std::uint16_t minor) {
+        if (!message_allowed(kind_, minor))
             throw std::invalid_argument("message kind requires a newer protocol minor");
-        return remote_exec::mux::encode_envelope(kind, body);
+        return std::move(frame_);
     }
-
+#ifdef REMOTE_EXEC_CPP_TESTING
+    std::vector<std::uint8_t> body() const {
+        return frame_.slice(prefix_, frame_.size() - prefix_).flatten();
+    }
+#endif
+private:
+    EncodedMessage(remote_exec::contract::MessageKind kind, OwnedBytes frame, std::size_t prefix)
+        : kind_(kind), frame_(std::move(frame)), prefix_(prefix) {}
     remote_exec::contract::MessageKind kind_;
-    std::vector<std::uint8_t> body_;
+    OwnedBytes frame_;
+    std::size_t prefix_;
 };
 
 template <remote_exec::contract::MessageKind Kind>
@@ -136,12 +141,44 @@ bool decode_message(
     return decode_message<Kind>(body, value, minor, error);
 }
 
-inline std::string bytes_to_string(const std::vector<std::uint8_t>& bytes) {
-    return std::string(bytes.begin(), bytes.end());
+template <remote_exec::contract::MessageKind Kind>
+bool decode_message(
+    const OwnedBytes& body,
+    typename remote_exec::contract::MessageTraits<Kind>::Payload* value,
+    std::uint16_t minor,
+    std::string* error
+) {
+    if (!message_allowed(Kind, minor))
+        return remote_exec::id_tlv::invalid(error, "message kind requires a newer protocol minor");
+    using Payload = typename remote_exec::contract::MessageTraits<Kind>::Payload;
+    if (!body.contiguous()) {
+        const auto bytes = body.flatten();
+        return decode_message<Kind>(bytes, value, minor, error);
+    }
+    Payload decoded;
+    const auto view = body.front();
+    if (!remote_exec::id_tlv::Codec<Payload>::read(
+            remote_exec::id_tlv::View{view.data, view.size},
+            &decoded,
+            minor,
+            error
+        ))
+        return false;
+    *value = std::move(decoded);
+    return true;
 }
 
-inline std::vector<std::uint8_t> string_to_bytes(const std::string& value) {
-    return std::vector<std::uint8_t>(value.begin(), value.end());
+template <remote_exec::contract::MessageKind Kind>
+bool decode_message(
+    remote_exec::contract::MessageKind received,
+    const OwnedBytes& body,
+    typename remote_exec::contract::MessageTraits<Kind>::Payload* value,
+    std::uint16_t minor,
+    std::string* error
+) {
+    if (received != Kind)
+        return remote_exec::id_tlv::invalid(error, "unexpected message kind");
+    return decode_message<Kind>(body, value, minor, error);
 }
 
 } // namespace mux_session_detail

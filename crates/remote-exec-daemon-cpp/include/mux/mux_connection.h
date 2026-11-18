@@ -43,11 +43,7 @@ public:
 
     // Session-facing output. Queues bytes and optionally FIN; flushes as much as
     // the peer window and socket allow.
-    MuxSendResult send_stream(
-        std::uint32_t stream_id,
-        const std::vector<std::uint8_t>& bytes,
-        bool finish
-    );
+    MuxSendResult send_stream(std::uint32_t stream_id, OwnedBytes& bytes, bool finish);
     void reset_stream(std::uint32_t stream_id);
 
     // Allocates a locally initiated stream and flushes its SYN.
@@ -61,7 +57,7 @@ public:
         std::size_t bytes = 0U;
         if (found != pending_.end())
             for (const auto& chunk : found->second.chunks)
-                bytes += chunk.size;
+                bytes += chunk.retained_size();
         return bytes;
     }
 #endif
@@ -70,30 +66,33 @@ public:
     MuxConnection& operator=(const MuxConnection&) = delete;
 
 private:
-    struct PendingChunk {
-        PendingChunk(const std::uint8_t* source, std::size_t length)
-            : data(new std::uint8_t[length]), size(length), offset(0U) {
-            std::copy(source, source + length, data.get());
+    struct RetainedBytes {
+        std::size_t bytes = 0U;
+    };
+    struct RetainedCharge {
+        RetainedCharge(std::shared_ptr<RetainedBytes> owner, std::size_t bytes)
+            : owner(std::move(owner)), bytes(bytes) {
+            this->owner->bytes += bytes;
         }
-        std::unique_ptr<std::uint8_t[]> data;
-        std::size_t size;
-        std::size_t offset;
+        ~RetainedCharge() { owner->bytes -= bytes; }
+        std::shared_ptr<RetainedBytes> owner;
+        std::size_t bytes;
     };
     struct Outbound {
-        Outbound() : chunks(), retained(0U), headers(0U), finish(false) {}
-        std::deque<PendingChunk> chunks;
-        std::size_t retained;
-        std::size_t headers;
-        bool finish;
+        std::deque<OwnedBytes> chunks;
+        std::size_t headers = 0U;
+        bool finish = false;
     };
-
     struct NetworkChunk {
-        explicit NetworkChunk(std::vector<std::uint8_t> value)
-            : data(std::move(value)), offset(0U), attempt(0U), wait(0) {}
-        std::vector<std::uint8_t> data;
-        std::size_t offset;
-        std::size_t attempt;
-        int wait;
+        explicit NetworkChunk(remote_exec::mux::OutputFrame value)
+            : header(value.header), body(std::move(value.body)), size(header.size() + body.size()) {
+        }
+        std::array<std::uint8_t, remote_exec::mux::YAMUX_HEADER_LEN> header;
+        OwnedBytes body;
+        std::size_t size;
+        std::size_t header_offset = 0U;
+        std::size_t attempt = 0U;
+        int wait = 0;
     };
     void on_events(int bits);
     void start_session();
@@ -125,7 +124,8 @@ private:
     std::shared_ptr<MuxConnectionLease> lease_;
     std::deque<NetworkChunk> output_;
     std::size_t network_bytes_;
-    std::size_t application_bytes_;
+    std::shared_ptr<RetainedBytes> retained_;
+    std::size_t application_headers_ = 0U;
     std::uint32_t next_outbound_;
     std::set<std::uint32_t> blocked_senders_;
     std::set<std::uint32_t> writable_notifications_;
@@ -134,7 +134,7 @@ private:
     std::uint32_t next_sender_ = 0U;
     bool pump_posted_;
     int ready_events_;
-    char read_buffer_[16U * 1024U];
+    std::vector<std::uint8_t> read_buffer_;
     std::map<std::uint32_t, Outbound> pending_;
     bool started_;
     bool closed_;

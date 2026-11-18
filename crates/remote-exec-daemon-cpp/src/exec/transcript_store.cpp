@@ -416,9 +416,10 @@ bool TranscriptStore::open_session_locked(
 bool TranscriptStore::append_locked(
     Entry& entry,
     std::uint64_t from_offset,
-    const std::string& bytes,
+    ByteView bytes,
     std::vector<TranscriptRotation>* rotations,
-    std::string* error
+    std::string* error,
+    const OwnedBytes* fragments
 ) {
     if (!entry.initialized || from_offset > entry.total_bytes) {
         if (error)
@@ -432,8 +433,9 @@ bool TranscriptStore::append_locked(
             *error = "failed to retry transcript mapping checkpoint";
         return false;
     }
-    const auto skip = std::min<std::uint64_t>(entry.total_bytes - from_offset, bytes.size());
-    if (skip == bytes.size())
+    const auto length = fragments ? fragments->size() : bytes.size;
+    const auto skip = std::min<std::uint64_t>(entry.total_bytes - from_offset, length);
+    if (skip == length)
         return true;
     if (entry.seal) {
         if (error)
@@ -447,11 +449,24 @@ bool TranscriptStore::append_locked(
             *error = "failed to open transcript for append";
         return false;
     }
-    const auto written =
-        std::fwrite(bytes.data() + skip, 1U, bytes.size() - skip, entry.output.get());
-    entry.total_bytes += written;
-    if (written != bytes.size() - skip)
-        entry.io_error = "failed to append transcript output";
+    std::size_t skipped = static_cast<std::size_t>(skip);
+    const auto write_part = [&](ByteView part) {
+        if (!entry.io_error.empty())
+            return;
+        const auto consumed = std::min(skipped, part.size);
+        skipped -= consumed;
+        if (consumed == part.size)
+            return;
+        const auto written =
+            std::fwrite(part.data + consumed, 1U, part.size - consumed, entry.output.get());
+        entry.total_bytes += written;
+        if (written != part.size - consumed)
+            entry.io_error = "failed to append transcript output";
+    };
+    if (fragments)
+        fragments->for_each(write_part);
+    else
+        write_part(bytes);
     if (!flush(entry, error))
         return false;
     entry.last_touched_ms = platform::monotonic_ms();
@@ -1014,10 +1029,42 @@ bool TranscriptStore::Locked::append(
     std::vector<TranscriptRotation>* rotations,
     std::string* error
 ) {
+    return append(
+        id,
+        from,
+        ByteView(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()),
+        rotations,
+        error
+    );
+}
+bool TranscriptStore::Locked::append(
+    const std::string& id,
+    std::uint64_t from,
+    ByteView bytes,
+    std::vector<TranscriptRotation>* rotations,
+    std::string* error
+) {
     if (id != entry_.id)
         throw std::logic_error("transcript operation crossed archive ownership");
     std::vector<TranscriptRotation> changed;
     const bool ok = store_.append_locked(entry_, from, bytes, &changed, error);
+    rotations_.insert(rotations_.end(), changed.begin(), changed.end());
+    if (rotations)
+        rotations->insert(rotations->end(), changed.begin(), changed.end());
+    reconcile();
+    return ok;
+}
+bool TranscriptStore::Locked::append(
+    const std::string& id,
+    std::uint64_t from,
+    const OwnedBytes& bytes,
+    std::vector<TranscriptRotation>* rotations,
+    std::string* error
+) {
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    std::vector<TranscriptRotation> changed;
+    const bool ok = store_.append_locked(entry_, from, ByteView(), &changed, error, &bytes);
     rotations_.insert(rotations_.end(), changed.begin(), changed.end());
     if (rotations)
         rotations->insert(rotations->end(), changed.begin(), changed.end());

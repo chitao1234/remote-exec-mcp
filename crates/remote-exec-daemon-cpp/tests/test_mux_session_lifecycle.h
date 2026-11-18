@@ -31,16 +31,17 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
                 destroyed->set_value(std::this_thread::get_id());
             };
             std::string candidate;
-            options.send =
-                [&candidate](std::uint32_t, const std::vector<std::uint8_t>& bytes, bool) {
-                    MessageKind kind;
-                    std::vector<std::uint8_t> body;
-                    std::size_t consumed;
-                    TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-                    if (kind == MessageKind::Welcome)
-                        candidate = decode_welcome(body).connection_id;
-                    return MuxSendResult::Accepted;
-                };
+            options.send = [&candidate](std::uint32_t, OwnedBytes& owned, bool) {
+                const auto bytes = owned.flatten();
+                owned.clear();
+                MessageKind kind;
+                std::vector<std::uint8_t> body;
+                std::size_t consumed;
+                TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
+                if (kind == MessageKind::Welcome)
+                    candidate = decode_welcome(body).connection_id;
+                return MuxSendResult::Accepted;
+            };
             session = std::make_shared<MuxSession>(options);
             session->on_stream_opened(1U);
             session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));

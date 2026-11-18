@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -112,22 +113,26 @@ struct MuxForwardRole {
     }
 };
 
+struct ForwardPendingSend {
+    OwnedBytes bytes;
+    bool finish;
+};
 struct ForwardStreamOwner {
     virtual ~ForwardStreamOwner() {}
     virtual std::shared_ptr<MuxForwardRole> role_owner() const = 0;
+    std::deque<ForwardPendingSend> pending_send;
 };
 
 struct ForwardTcpRelay : ForwardStreamOwner {
     ForwardTcpRelay()
-        : stream_id(0U), to_socket_offset(0U), socket_read_eof(false), mux_eof(false),
-          send_shutdown(false), closed(false) {}
+        : stream_id(0U), socket_read_eof(false), mux_eof(false), send_shutdown(false),
+          closed(false) {}
 
     std::shared_ptr<MuxForwardRole> entry;
     std::shared_ptr<MuxForwardRole> role_owner() const override { return entry; }
     std::uint32_t stream_id;
     std::shared_ptr<Stream> socket;
-    std::vector<std::uint8_t> to_socket;
-    std::size_t to_socket_offset;
+    OwnedBytes to_socket;
     bool socket_read_eof;
     bool mux_eof;
     bool send_shutdown;
@@ -147,10 +152,10 @@ struct ForwardUdpRelay : ForwardStreamOwner {
     std::uint32_t stream_id;
     SocketAddress destination;
     bool closed;
-    std::vector<std::uint8_t> input;
+    remote_exec::mux::EnvelopeReader input;
     std::string pending_peer;
     std::uint32_t pending_length;
-    std::deque<std::pair<std::string, std::vector<std::uint8_t>>> pending_datagrams;
+    std::deque<std::pair<std::string, OwnedBytes>> pending_datagrams;
     std::size_t pending_bytes;
     std::map<std::string, std::shared_ptr<ForwardUdpPeer>> peers;
 };
@@ -172,9 +177,6 @@ MuxForwardRegistry::MuxForwardRegistry(
     std::uint64_t detached_retention_ms
 )
     : ownership_(ownership), loop_(loop), detached_retention_ms_(detached_retention_ms),
-      sweep_interval_ms_(
-          std::max<std::uint64_t>(1U, std::min<std::uint64_t>(detached_retention_ms, 1000U))
-      ),
       stopping_(false) {
 }
 MuxForwardRegistry::~MuxForwardRegistry() {
@@ -182,6 +184,12 @@ MuxForwardRegistry::~MuxForwardRegistry() {
 }
 void MuxForwardRegistry::set_self(const std::weak_ptr<MuxForwardRegistry>& self) {
     self_ = self;
+    request_sweep();
+}
+void MuxForwardRegistry::request_sweep() {
+    // Registry changes can originate on any connection shard. Only the
+    // registry loop recomputes and replaces its one expiry registration.
+    const auto self = self_;
     if (loop_)
         loop_->post([self]() {
             if (const auto registry = self.lock())
@@ -218,6 +226,7 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
         };
         role->listen_endpoint = registration.listen_endpoint;
         role->phase = MuxForwardRole::Phase::Preparing;
+        request_sweep();
         return role;
     }
     if (stopping_) {
@@ -259,6 +268,7 @@ void MuxForwardRegistry::detached(const std::shared_ptr<MuxForwardRole>& role) {
         role->detached_at_ms = platform::monotonic_ms();
         role->phase = MuxForwardRole::Phase::Detached;
     }
+    request_sweep();
 }
 void MuxForwardRegistry::erase(const std::shared_ptr<MuxForwardRole>& role) {
     BasicLockGuard lock(mutex_);
@@ -270,6 +280,7 @@ void MuxForwardRegistry::erase(const std::shared_ptr<MuxForwardRole>& role) {
     role->listener.reset();
     role->udp_socket.reset();
     role->quota.reset();
+    request_sweep();
 }
 void MuxForwardRegistry::remove(
     const std::string& broker,
@@ -297,6 +308,7 @@ void MuxForwardRegistry::remove(
                 ++it;
             }
         }
+        request_sweep();
     }
     if (removers.empty()) {
         done();
@@ -362,14 +374,25 @@ void MuxForwardRegistry::schedule_sweep() {
     BasicLockGuard lock(mutex_);
     if (stopping_)
         return;
+    sweep_timer_.cancel();
+    std::uint64_t deadline = std::numeric_limits<std::uint64_t>::max();
+    bool found = false;
+    for (const auto& item : entries_) {
+        const auto& role = item.second;
+        if (role->phase != MuxForwardRole::Phase::Detached)
+            continue;
+        const auto remaining = std::numeric_limits<std::uint64_t>::max() - role->detached_at_ms;
+        const auto expires = role->detached_at_ms + std::min(remaining, detached_retention_ms_);
+        deadline = std::min(deadline, expires);
+        found = true;
+    }
+    if (!found)
+        return;
     const auto weak = self_;
-    sweep_timer_ = loop_->add_timer(
-        platform::monotonic_ms() + sweep_interval_ms_,
-        [weak](EventLoop::TimerKey fired) {
-            if (const auto self = weak.lock())
-                self->sweep_expired(fired);
-        }
-    );
+    sweep_timer_ = loop_->add_timer(deadline, [weak](EventLoop::TimerKey fired) {
+        if (const auto self = weak.lock())
+            self->sweep_expired(fired);
+    });
 }
 void MuxForwardRegistry::sweep_expired(EventLoop::TimerKey fired) {
     {
@@ -469,21 +492,33 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
     void on_dial(std::uint32_t stream_id, const ForwardDial& dial);
-    void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
     void close();
 
-    bool send_bytes(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
-    bool send_envelope(
+    MuxSendResult flush_send(
         std::uint32_t stream_id,
-        const mux_session_detail::EncodedMessage& message,
+        const std::shared_ptr<ForwardStreamOwner>& relay
+    );
+    MuxSendResult queue_send(
+        std::uint32_t stream_id,
+        const std::shared_ptr<ForwardStreamOwner>& relay,
+        OwnedBytes bytes,
         bool finish
     );
-    bool send_datagram(
+    void on_stream_writable(std::uint32_t stream_id);
+    void udp_update_interest(const std::shared_ptr<UdpRelay>& relay);
+    MuxSendResult send_envelope(
         std::uint32_t stream_id,
+        const std::shared_ptr<ForwardStreamOwner>& relay,
+        mux_session_detail::EncodedMessage message,
+        bool finish
+    );
+    MuxSendResult send_datagram(
+        const std::shared_ptr<UdpRelay>& relay,
         const std::string& peer,
-        const std::vector<std::uint8_t>& data
+        std::vector<std::uint8_t> data
     );
     std::size_t queued_bytes(std::uint32_t stream_id) const;
     bool queued_within_limit(std::uint32_t stream_id, std::size_t extra) const;
@@ -492,10 +527,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     void accept_ready(const std::shared_ptr<ForwardEntry>& entry);
     void tcp_events(std::uint32_t stream_id, int bits);
     void tcp_socket_readable(const std::shared_ptr<TcpRelay>& relay);
-    void tcp_mux_data(
-        const std::shared_ptr<TcpRelay>& relay,
-        const std::vector<std::uint8_t>& data
-    );
+    void tcp_mux_data(const std::shared_ptr<TcpRelay>& relay, OwnedBytes data);
     void tcp_pump_to_socket(const std::shared_ptr<TcpRelay>& relay);
     void tcp_update_interest(const std::shared_ptr<TcpRelay>& relay);
     void tcp_finish(const std::shared_ptr<TcpRelay>& relay);
@@ -532,14 +564,11 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     );
     void udp_listen_ready(std::uint32_t stream_id);
     void udp_events(std::uint32_t stream_id, int bits);
-    void udp_stream_data(
-        const std::shared_ptr<UdpRelay>& relay,
-        const std::vector<std::uint8_t>& data
-    );
+    void udp_stream_data(const std::shared_ptr<UdpRelay>& relay, OwnedBytes data);
     void udp_handle_datagram(
         const std::shared_ptr<UdpRelay>& relay,
         const std::string& peer,
-        const std::vector<std::uint8_t>& data
+        OwnedBytes data
     );
     void begin_udp_connect(const std::shared_ptr<ForwardEntry>& entry, std::uint32_t stream_id);
     void finish_udp_resolve(
@@ -583,33 +612,80 @@ MuxForwardManager::Impl::~Impl() {
     close();
 }
 
-bool MuxForwardManager::Impl::send_bytes(
+MuxSendResult MuxForwardManager::Impl::flush_send(
     std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& bytes,
-    bool finish
+    const std::shared_ptr<ForwardStreamOwner>& relay
 ) {
-    if (closed_ || !options_.send) {
-        return false;
+    if (closed_ || !options_.send)
+        return MuxSendResult::Closed;
+    while (!relay->pending_send.empty()) {
+        auto& next = relay->pending_send.front();
+        const auto result = options_.send(stream_id, next.bytes, next.finish);
+        if (result != MuxSendResult::Accepted)
+            return result;
+        relay->pending_send.pop_front();
     }
-    options_.send(stream_id, bytes, finish);
-    return true;
+    return MuxSendResult::Accepted;
 }
 
-bool MuxForwardManager::Impl::send_envelope(
+MuxSendResult MuxForwardManager::Impl::queue_send(
     std::uint32_t stream_id,
-    const mux_session_detail::EncodedMessage& message,
+    const std::shared_ptr<ForwardStreamOwner>& relay,
+    OwnedBytes bytes,
     bool finish
 ) {
-    if (!mux_session_detail::message_allowed(message.kind(), protocol_minor_)) {
-        reset_stream(stream_id);
-        return false;
+    std::size_t pending_bytes = 0U;
+    for (const auto& pending : relay->pending_send)
+        pending_bytes += pending.bytes.size();
+    if (!queued_within_limit(stream_id, pending_bytes + bytes.size()))
+        return MuxSendResult::Closed;
+    relay->pending_send.push_back({std::move(bytes), finish});
+    return flush_send(stream_id, relay);
+}
+
+MuxSendResult MuxForwardManager::Impl::send_envelope(
+    std::uint32_t stream_id,
+    const std::shared_ptr<ForwardStreamOwner>& relay,
+    mux_session_detail::EncodedMessage message,
+    bool finish
+) {
+    if (!mux_session_detail::message_allowed(message.kind(), protocol_minor_))
+        return MuxSendResult::Closed;
+    auto encoded = message.take_envelope(protocol_minor_);
+    if (encoded.empty())
+        return MuxSendResult::Closed;
+    return queue_send(stream_id, relay, std::move(encoded), finish);
+}
+
+void MuxForwardManager::Impl::on_stream_writable(std::uint32_t stream_id) {
+    if (closed_)
+        return;
+    if (const auto relay = find_tcp_relay(stream_id)) {
+        const auto result = flush_send(stream_id, relay);
+        if (result == MuxSendResult::Closed) {
+            close_tcp_relay(relay, true);
+            return;
+        }
+        tcp_update_interest(relay);
+        tcp_finish(relay);
+    } else if (const auto relay = find_udp_relay(stream_id)) {
+        if (flush_send(stream_id, relay) == MuxSendResult::Closed) {
+            close_udp_relay(relay, true);
+            return;
+        }
+        udp_update_interest(relay);
     }
-    const std::vector<std::uint8_t> encoded = message.envelope(protocol_minor_);
-    if (encoded.empty()) {
-        reset_stream(stream_id);
-        return false;
-    }
-    return send_bytes(stream_id, encoded, finish);
+}
+
+void MuxForwardManager::Impl::udp_update_interest(const std::shared_ptr<UdpRelay>& relay) {
+    if (!relay || relay->closed || !options_.loop)
+        return;
+    const int interest = relay->pending_send.empty() ? IO_READ : 0;
+    if (relay->entry->role == ForwardRole::Listen && relay->entry->udp_socket.valid())
+        options_.loop->set_interest(relay->entry->udp_socket.get(), interest);
+    for (const auto& peer : relay->peers)
+        if (peer.second->socket.valid())
+            options_.loop->set_interest(peer.second->socket.get(), interest);
 }
 
 std::size_t MuxForwardManager::Impl::queued_bytes(std::uint32_t stream_id) const {
@@ -639,35 +715,31 @@ void MuxForwardManager::Impl::reset_stream(std::uint32_t stream_id) {
     }
 }
 
-bool MuxForwardManager::Impl::send_datagram(
-    std::uint32_t stream_id,
+MuxSendResult MuxForwardManager::Impl::send_datagram(
+    const std::shared_ptr<UdpRelay>& relay,
     const std::string& peer,
-    const std::vector<std::uint8_t>& data
+    std::vector<std::uint8_t> data
 ) {
+    const auto stream_id = relay->stream_id;
     if (!mux_session_detail::message_allowed(MessageKind::DatagramHeader, protocol_minor_)
         || !mux_session_detail::message_allowed(MessageKind::RawData, protocol_minor_)) {
-        reset_stream(stream_id);
-        return false;
+        return MuxSendResult::Closed;
     }
     remote_exec::wire::DatagramHeader header;
     header.peer = peer;
     header.length = static_cast<std::uint32_t>(data.size());
-    std::vector<std::uint8_t> encoded_header =
+    auto encoded_header =
         mux_session_detail::encode_message<MessageKind::DatagramHeader>(header, protocol_minor_)
-            .envelope(protocol_minor_);
-    std::vector<std::uint8_t> encoded_data =
-        mux_session_detail::EncodedMessage::raw_data_envelope(data, protocol_minor_);
+            .take_envelope(protocol_minor_);
+    auto encoded_data =
+        mux_session_detail::EncodedMessage::raw_data_envelope(std::move(data), protocol_minor_);
     if (encoded_header.empty() || encoded_data.empty()) {
-        return false;
+        return MuxSendResult::Closed;
     }
-    const std::size_t total = encoded_header.size() + encoded_data.size();
-    if (!queued_within_limit(stream_id, total)) {
-        reset_stream(stream_id);
-        close_udp_relay(find_udp_relay(stream_id), false);
-        return false;
-    }
-    encoded_header.insert(encoded_header.end(), encoded_data.begin(), encoded_data.end());
-    return send_bytes(stream_id, encoded_header, false);
+    encoded_header.append(std::move(encoded_data));
+    const auto result = queue_send(stream_id, relay, std::move(encoded_header), false);
+    udp_update_interest(relay);
+    return result;
 }
 
 void MuxForwardManager::set_owner(
@@ -1179,47 +1251,38 @@ bool MuxForwardManager::Impl::register_udp_listener(
 
     entry->udp_socket.reset(raw);
 
-    remote_exec::wire::ForwardAccept accept;
-    accept.forward_id = entry->forward_id;
-    accept.stream_seq = 0U;
-    accept.peer = std::string();
-    const auto message =
-        mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
-    if (!send_envelope(stream_id, message, false)) {
-        entry->udp_socket.reset();
-
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                "unable to send forward accept"
-            );
-        }
-        return false;
-    }
-    if (closed_) {
-        entry->udp_socket.reset();
-
-        if (error != nullptr) {
-            *error =
-                forward_error_message("opening udp listener", endpoint, "mux connection closed");
-        }
-        return false;
-    }
-
     std::shared_ptr<UdpRelay> relay(new UdpRelay());
     relay->entry = entry;
     relay->stream_id = stream_id;
     entry->udp[stream_id] = relay;
     streams_[stream_id] = relay;
 
+    remote_exec::wire::ForwardAccept accept;
+    accept.forward_id = entry->forward_id;
+    accept.stream_seq = 0U;
+    accept.peer = std::string();
+    auto message =
+        mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
+    if (send_envelope(stream_id, relay, std::move(message), false) == MuxSendResult::Closed) {
+        close_udp_relay(relay, true);
+        if (error)
+            *error = forward_error_message(
+                "opening udp listener",
+                endpoint,
+                "unable to send forward accept"
+            );
+        return false;
+    }
+
     std::weak_ptr<Impl> weak = shared_from_this();
-    if (options_.loop == nullptr || !options_.loop->add(raw, IO_READ, [weak, stream_id](int bits) {
-            std::shared_ptr<Impl> self = weak.lock();
-            if (self) {
-                self->udp_events(stream_id, bits);
-            }
-        })) {
+    if (options_.loop == nullptr
+        || !options_.loop
+                ->add(raw, relay->pending_send.empty() ? IO_READ : 0, [weak, stream_id](int bits) {
+                    std::shared_ptr<Impl> self = weak.lock();
+                    if (self) {
+                        self->udp_events(stream_id, bits);
+                    }
+                })) {
         relay->entry->udp.erase(stream_id);
         streams_.erase(stream_id);
         entry->udp_socket.reset();
@@ -1320,11 +1383,12 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
         accept.stream_seq = entry->next_stream_seq++;
         accept.peer =
             printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
-        const auto message =
+        auto message =
             mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
-        if (!send_envelope(stream_id, message, false)) {
+        if (send_envelope(stream_id, relay, std::move(message), false) == MuxSendResult::Closed)
             close_tcp_relay(relay, true);
-        }
+        else
+            tcp_update_interest(relay);
     }
 }
 
@@ -1372,7 +1436,8 @@ void MuxForwardManager::Impl::tcp_events(std::uint32_t stream_id, int bits) {
 }
 
 void MuxForwardManager::Impl::tcp_socket_readable(const std::shared_ptr<TcpRelay>& relay) {
-    if (!relay || relay->closed || !relay->socket || relay->socket_read_eof) {
+    if (!relay || relay->closed || !relay->socket || relay->socket_read_eof
+        || !relay->pending_send.empty()) {
         return;
     }
     char buffer[FORWARD_READ_CHUNK];
@@ -1391,12 +1456,18 @@ void MuxForwardManager::Impl::tcp_socket_readable(const std::shared_ptr<TcpRelay
                 close_tcp_relay(relay, false);
                 return;
             }
-            const std::vector<std::uint8_t> data(
+            std::vector<std::uint8_t> data(
                 reinterpret_cast<std::uint8_t*>(buffer),
                 reinterpret_cast<std::uint8_t*>(buffer) + result.bytes
             );
-            if (!send_bytes(relay->stream_id, data, false)) {
-                close_tcp_relay(relay, false);
+            const auto sent =
+                queue_send(relay->stream_id, relay, OwnedBytes(std::move(data)), false);
+            if (sent == MuxSendResult::Closed) {
+                close_tcp_relay(relay, true);
+                return;
+            }
+            if (sent == MuxSendResult::Backpressured) {
+                tcp_update_interest(relay);
                 return;
             }
             if (relay->closed) {
@@ -1422,7 +1493,7 @@ void MuxForwardManager::Impl::tcp_socket_readable(const std::shared_ptr<TcpRelay
 
 void MuxForwardManager::Impl::tcp_mux_data(
     const std::shared_ptr<TcpRelay>& relay,
-    const std::vector<std::uint8_t>& data
+    OwnedBytes data
 ) {
     if (!relay || relay->closed || relay->mux_eof) {
         return;
@@ -1434,14 +1505,14 @@ void MuxForwardManager::Impl::tcp_mux_data(
             close_tcp_relay(relay, false);
             return;
         }
-        const std::size_t queued = relay->to_socket.size() - relay->to_socket_offset;
+        const std::size_t queued = relay->to_socket.size();
         if (data.size() > static_cast<std::size_t>(limit)
             || queued > static_cast<std::size_t>(limit) - data.size()) {
             reset_stream(relay->stream_id);
             close_tcp_relay(relay, false);
             return;
         }
-        relay->to_socket.insert(relay->to_socket.end(), data.begin(), data.end());
+        relay->to_socket.append(std::move(data));
         return;
     }
 
@@ -1451,32 +1522,31 @@ void MuxForwardManager::Impl::tcp_mux_data(
         close_tcp_relay(relay, false);
         return;
     }
-    const std::size_t queued = relay->to_socket.size() - relay->to_socket_offset;
+    const std::size_t queued = relay->to_socket.size();
     if (data.size() > static_cast<std::size_t>(limit)
         || queued > static_cast<std::size_t>(limit) - data.size()) {
         reset_stream(relay->stream_id);
         close_tcp_relay(relay, false);
         return;
     }
-    relay->to_socket.insert(relay->to_socket.end(), data.begin(), data.end());
+    relay->to_socket.append(std::move(data));
     tcp_update_interest(relay);
     tcp_pump_to_socket(relay);
 }
 
 void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>& relay) {
-    if (!relay || relay->closed || !relay->socket || !relay->socket) {
+    if (!relay || relay->closed || !relay->socket) {
         return;
     }
-    while (relay->to_socket_offset < relay->to_socket.size()) {
-        const WriteResult result = relay->socket->write(
-            reinterpret_cast<const char*>(relay->to_socket.data() + relay->to_socket_offset),
-            relay->to_socket.size() - relay->to_socket_offset
-        );
+    while (!relay->to_socket.empty()) {
+        const auto part = relay->to_socket.front();
+        const WriteResult result =
+            relay->socket->write(reinterpret_cast<const char*>(part.data), part.size);
         if (result.status == IoStatus::Ok) {
             if (result.bytes == 0U) {
                 break;
             }
-            relay->to_socket_offset += result.bytes;
+            relay->to_socket.consume(result.bytes);
             continue;
         }
         if (result.status == IoStatus::WouldBlock) {
@@ -1489,7 +1559,6 @@ void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>
     }
 
     relay->to_socket.clear();
-    relay->to_socket_offset = 0U;
     if (relay->mux_eof && !relay->send_shutdown) {
         shutdown_port_forward_send(relay->socket->native_fd());
         relay->send_shutdown = true;
@@ -1499,14 +1568,14 @@ void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>
 }
 
 void MuxForwardManager::Impl::tcp_update_interest(const std::shared_ptr<TcpRelay>& relay) {
-    if (!relay || relay->closed || !relay->socket || !relay->socket || options_.loop == nullptr) {
+    if (!relay || relay->closed || !relay->socket || options_.loop == nullptr) {
         return;
     }
     int interest = 0;
-    if (!relay->socket_read_eof) {
+    if (!relay->socket_read_eof && relay->pending_send.empty()) {
         interest |= IO_READ;
     }
-    if (relay->to_socket_offset < relay->to_socket.size()) {
+    if (!relay->to_socket.empty()) {
         interest |= IO_WRITE;
     }
     options_.loop->set_interest(relay->socket->native_fd(), interest);
@@ -1516,15 +1585,16 @@ void MuxForwardManager::Impl::tcp_send_fin(const std::shared_ptr<TcpRelay>& rela
     if (!relay || relay->closed) {
         return;
     }
-    send_bytes(relay->stream_id, std::vector<std::uint8_t>(), true);
+    if (queue_send(relay->stream_id, relay, OwnedBytes(), true) == MuxSendResult::Closed)
+        close_tcp_relay(relay, true);
 }
 
 void MuxForwardManager::Impl::tcp_finish(const std::shared_ptr<TcpRelay>& relay) {
     if (!relay || relay->closed) {
         return;
     }
-    if (relay->socket_read_eof && relay->mux_eof
-        && relay->to_socket_offset >= relay->to_socket.size()) {
+    if (relay->socket_read_eof && relay->mux_eof && relay->to_socket.empty()
+        && relay->pending_send.empty()) {
         close_tcp_relay(relay, false);
     }
 }
@@ -1537,6 +1607,7 @@ void MuxForwardManager::Impl::close_tcp_relay(
         return;
     }
     relay->closed = true;
+    relay->pending_send.clear();
     const std::uint32_t stream_id = relay->stream_id;
     if (relay->socket) {
         if (options_.loop != nullptr) {
@@ -1685,21 +1756,18 @@ void MuxForwardManager::Impl::on_dial(std::uint32_t stream_id, const ForwardDial
     }
 }
 
-void MuxForwardManager::Impl::on_stream_data(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& data
-) {
+void MuxForwardManager::Impl::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
     if (closed_) {
         return;
     }
     const std::shared_ptr<TcpRelay> tcp = find_tcp_relay(stream_id);
     if (tcp) {
-        tcp_mux_data(tcp, data);
+        tcp_mux_data(tcp, std::move(data));
         return;
     }
     const std::shared_ptr<UdpRelay> udp = find_udp_relay(stream_id);
     if (udp) {
-        udp_stream_data(udp, data);
+        udp_stream_data(udp, std::move(data));
         return;
     }
     reset_stream(stream_id);
@@ -1755,7 +1823,7 @@ void MuxForwardManager::Impl::udp_events(std::uint32_t stream_id, int bits) {
 void MuxForwardManager::Impl::udp_listen_ready(std::uint32_t stream_id) {
     const std::shared_ptr<UdpRelay> relay = find_udp_relay(stream_id);
     if (!relay || relay->closed || relay->entry->role != ForwardRole::Listen || !relay->entry
-        || !relay->entry->udp_socket.valid()) {
+        || !relay->entry->udp_socket.valid() || !relay->pending_send.empty()) {
         return;
     }
     char buffer[FORWARD_UDP_BUFFER];
@@ -1778,19 +1846,23 @@ void MuxForwardManager::Impl::udp_listen_ready(std::uint32_t stream_id) {
         }
         const std::string peer =
             printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
-        const std::vector<std::uint8_t> data(
+        std::vector<std::uint8_t> data(
             reinterpret_cast<std::uint8_t*>(buffer),
             reinterpret_cast<std::uint8_t*>(buffer) + received
         );
-        if (!send_datagram(stream_id, peer, data)) {
+        const auto sent = send_datagram(relay, peer, std::move(data));
+        if (sent == MuxSendResult::Closed) {
+            close_udp_relay(relay, true);
             return;
         }
+        if (sent == MuxSendResult::Backpressured)
+            return;
     }
 }
 
 void MuxForwardManager::Impl::udp_stream_data(
     const std::shared_ptr<UdpRelay>& relay,
-    const std::vector<std::uint8_t>& data
+    OwnedBytes data
 ) {
     if (!relay || relay->closed) {
         return;
@@ -1802,20 +1874,17 @@ void MuxForwardManager::Impl::udp_stream_data(
         close_udp_relay(relay, false);
         return;
     }
-    relay->input.insert(relay->input.end(), data.begin(), data.end());
+    if (!relay->input.append(std::move(data))) {
+        reset_stream(relay->stream_id);
+        close_udp_relay(relay, false);
+        return;
+    }
 
     for (;;) {
-        MessageKind kind = MessageKind::Error;
-        std::vector<std::uint8_t> body;
-        std::size_t consumed = 0U;
-        const remote_exec::mux::EnvelopeStatus status =
-            mux_session_detail::decode_protocol_envelope(
-                relay->input,
-                protocol_minor_,
-                &kind,
-                &body,
-                &consumed
-            );
+        remote_exec::mux::Envelope message;
+        const auto status = relay->input.next(protocol_minor_, &message);
+        const auto kind = message.kind;
+        auto& body = message.body;
         if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
             return;
         }
@@ -1824,10 +1893,6 @@ void MuxForwardManager::Impl::udp_stream_data(
             close_udp_relay(relay, false);
             return;
         }
-        relay->input.erase(
-            relay->input.begin(),
-            relay->input.begin() + static_cast<std::ptrdiff_t>(consumed)
-        );
 
         if (kind == MessageKind::DatagramHeader) {
             remote_exec::wire::DatagramHeader header;
@@ -1850,7 +1915,7 @@ void MuxForwardManager::Impl::udp_stream_data(
             }
             const std::string peer = relay->pending_peer;
             relay->pending_peer.clear();
-            udp_handle_datagram(relay, peer, body);
+            udp_handle_datagram(relay, peer, std::move(body));
         } else if (kind == MessageKind::Error) {
             close_udp_relay(relay, false);
             return;
@@ -1868,18 +1933,20 @@ void MuxForwardManager::Impl::udp_stream_data(
 void MuxForwardManager::Impl::udp_handle_datagram(
     const std::shared_ptr<UdpRelay>& relay,
     const std::string& peer,
-    const std::vector<std::uint8_t>& data
+    OwnedBytes data
 ) {
     if (!relay || relay->closed) {
         return;
     }
+    data.make_contiguous();
+    const auto view = data.front();
     if (relay->entry->role == ForwardRole::Listen) {
         if (!relay->entry || !relay->entry->udp_socket.valid()) {
             return;
         }
         try {
             const SocketAddress address = parse_port_forward_peer(peer);
-            const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(data.data());
+            const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(view.data);
             (void)send_port_forward_datagram(
                 relay->entry->udp_socket.get(),
                 payload,
@@ -1910,7 +1977,7 @@ void MuxForwardManager::Impl::udp_handle_datagram(
             close_udp_relay(relay, false);
             return;
         }
-        relay->pending_datagrams.push_back(std::make_pair(peer, data));
+        relay->pending_datagrams.push_back(std::make_pair(peer, std::move(data)));
         relay->pending_bytes += queued_cost;
         return;
     }
@@ -1918,7 +1985,7 @@ void MuxForwardManager::Impl::udp_handle_datagram(
     if (!socket || !socket->socket.valid()) {
         return;
     }
-    const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(data.data());
+    const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(view.data);
     (void)send_port_forward_datagram(
         socket->socket.get(),
         payload,
@@ -1996,21 +2063,15 @@ void MuxForwardManager::Impl::finish_udp_resolve(
     }
     relay->destination = *destination;
 
-    if (!relay->input.empty()) {
-        const std::vector<std::uint8_t> buffered = relay->input;
-        relay->input.clear();
-        udp_stream_data(relay, buffered);
-    }
-
     if (!relay->pending_datagrams.empty()) {
-        std::deque<std::pair<std::string, std::vector<std::uint8_t>>> pending;
+        std::deque<std::pair<std::string, OwnedBytes>> pending;
         pending.swap(relay->pending_datagrams);
         relay->pending_bytes = 0U;
         for (std::size_t i = 0; i < pending.size(); ++i) {
             if (relay->closed) {
                 return;
             }
-            udp_handle_datagram(relay, pending[i].first, pending[i].second);
+            udp_handle_datagram(relay, pending[i].first, std::move(pending[i].second));
         }
     }
 }
@@ -2059,12 +2120,14 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
 
     std::weak_ptr<Impl> weak = shared_from_this();
     const std::uint32_t stream_id = relay->stream_id;
-    if (options_.loop == nullptr || !options_.loop->add(raw, IO_READ, [weak, stream_id, peer](int) {
-            std::shared_ptr<Impl> self = weak.lock();
-            if (self) {
-                self->udp_peer_ready(stream_id, peer);
-            }
-        })) {
+    if (options_.loop == nullptr
+        || !options_.loop
+                ->add(raw, relay->pending_send.empty() ? IO_READ : 0, [weak, stream_id, peer](int) {
+                    std::shared_ptr<Impl> self = weak.lock();
+                    if (self) {
+                        self->udp_peer_ready(stream_id, peer);
+                    }
+                })) {
         if (options_.loop != nullptr) {
             options_.loop->remove(raw);
         }
@@ -2077,7 +2140,8 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
 
 void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std::string& peer) {
     const std::shared_ptr<UdpRelay> relay = find_udp_relay(stream_id);
-    if (!relay || relay->closed || relay->entry->role == ForwardRole::Listen) {
+    if (!relay || relay->closed || relay->entry->role == ForwardRole::Listen
+        || !relay->pending_send.empty()) {
         return;
     }
     std::map<std::string, std::shared_ptr<UdpPeer>>::iterator it = relay->peers.find(peer);
@@ -2107,14 +2171,18 @@ void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std:
             relay->peers.erase(peer);
             return;
         }
-        const std::vector<std::uint8_t> data(
+        std::vector<std::uint8_t> data(
             reinterpret_cast<std::uint8_t*>(buffer),
             reinterpret_cast<std::uint8_t*>(buffer) + received
         );
         socket->last_used = platform::monotonic_ms();
-        if (!send_datagram(stream_id, peer, data)) {
+        const auto sent = send_datagram(relay, peer, std::move(data));
+        if (sent == MuxSendResult::Closed) {
+            close_udp_relay(relay, true);
             return;
         }
+        if (sent == MuxSendResult::Backpressured)
+            return;
     }
 }
 
@@ -2126,6 +2194,7 @@ void MuxForwardManager::Impl::close_udp_relay(
         return;
     }
     relay->closed = true;
+    relay->pending_send.clear();
     const std::uint32_t stream_id = relay->stream_id;
     for (std::map<std::string, std::shared_ptr<UdpPeer>>::const_iterator it = relay->peers.begin();
          it != relay->peers.end();
@@ -2199,11 +2268,12 @@ void MuxForwardManager::on_dial(
     impl_->on_dial(stream_id, dial);
 }
 
-void MuxForwardManager::on_stream_data(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& data
-) {
-    impl_->on_stream_data(stream_id, data);
+void MuxForwardManager::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
+    impl_->on_stream_data(stream_id, std::move(data));
+}
+
+void MuxForwardManager::on_stream_writable(std::uint32_t stream_id) {
+    impl_->on_stream_writable(stream_id);
 }
 
 void MuxForwardManager::on_stream_closed(std::uint32_t stream_id) {

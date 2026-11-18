@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -519,7 +520,32 @@ private:
 #endif
 
 inline path unique_test_root(const std::string& name) {
-    return temp_directory_path() / (name + "-" + std::to_string(current_process_id()));
+    static std::atomic<unsigned long> sequence(0UL);
+    const path temporary = temp_directory_path();
+    const std::string prefix = name + "-" + std::to_string(current_process_id()) + "-";
+    // Claim the directory atomically. PIDs can be reused between test runs,
+    // and the same test may need multiple roots within one process.
+    for (;;) {
+        const path candidate =
+            temporary
+            / (prefix + std::to_string(sequence.fetch_add(1UL, std::memory_order_relaxed)));
+#ifdef _WIN32
+        const remote_exec_win32::NativeString native = native_from_utf8(candidate.string());
+        if (remote_exec_win32::create_directory_native(native.c_str())) {
+            return candidate;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            throw_last_error(remote_exec_win32::native_api_name("CreateDirectory"), candidate);
+        }
+#else
+        if (::mkdir(candidate.c_str(), 0700) == 0) {
+            return candidate;
+        }
+        if (errno != EEXIST) {
+            throw_errno("mkdir", candidate, errno);
+        }
+#endif
+    }
 }
 
 } // namespace test_fs

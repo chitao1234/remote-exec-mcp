@@ -23,7 +23,7 @@ namespace {
 
 template <remote_exec::contract::MessageKind Kind>
 typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
-    const std::vector<std::uint8_t>& body,
+    const OwnedBytes& body,
     std::uint16_t minor
 ) {
     typename remote_exec::contract::MessageTraits<Kind>::Payload value;
@@ -55,16 +55,15 @@ void add_partial(
 
 struct TransferFrame {
     remote_exec::contract::MessageKind kind;
-    std::vector<std::uint8_t> bytes;
+    OwnedBytes bytes;
     bool terminal;
 };
-TransferFrame frame(const EncodedMessage& message, std::uint16_t minor, bool terminal) {
-    return {message.kind(), message.envelope(minor), terminal};
+TransferFrame frame(EncodedMessage message, std::uint16_t minor, bool terminal) {
+    return {message.kind(), message.take_envelope(minor), terminal};
 }
 struct TransferResult {
     enum class Kind { Progress, Ready, Accepted, Output, Terminal, Failed, PeerError };
     Kind kind = Kind::Progress;
-    std::vector<std::uint8_t> leftover;
     std::unique_ptr<TransferFrame> output;
 };
 class TransferBackend;
@@ -271,22 +270,19 @@ struct TransferExportState {
     std::uint32_t stream_id;
     Phase phase = Phase::AwaitAccept;
     std::shared_ptr<TransferBackend> backend;
-    std::vector<std::uint8_t> input;
+    remote_exec::mux::EnvelopeReader input;
     bool peer_fin = false;
     std::unique_ptr<TransferFrame> pending;
 };
 struct TransferImportState {
     std::uint32_t stream_id;
     std::shared_ptr<TransferBackend> backend;
-    std::vector<std::uint8_t> input;
+    remote_exec::mux::EnvelopeReader input;
     bool peer_fin = false;
     std::unique_ptr<TransferFrame> pending;
 };
 
-void MuxSession::dispatch_transfer_export(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& body
-) {
+void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBytes& body) {
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.config
         || !options_.metadata) {
         send_error(
@@ -354,18 +350,13 @@ void MuxSession::dispatch_transfer_export(
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = result->output
-                             ? std::unique_ptr<TransferFrame>(new TransferFrame(*result->output))
-                             : nullptr;
+        state->pending = std::move(result->output);
         owner->pump_export(stream_id);
     };
     backend->submit(work);
 }
 
-void MuxSession::dispatch_transfer_import(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& body
-) {
+void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBytes& body) {
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.config) {
         auto error = error_value(TransferRpcCode::Internal, "mux transfer runtime is unavailable");
         error.kind = "unavailable";
@@ -432,20 +423,14 @@ void MuxSession::dispatch_transfer_import(
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = result->output
-                             ? std::unique_ptr<TransferFrame>(new TransferFrame(*result->output))
-                             : nullptr;
+        state->pending = std::move(result->output);
         owner->pump_import(stream_id);
     };
     state->backend->submit(work);
 }
 
-void MuxSession::handle_transfer_data(
-    std::uint32_t id,
-    const std::vector<std::uint8_t>& data,
-    bool exporting
-) {
-    std::vector<std::uint8_t>* input = nullptr;
+void MuxSession::handle_transfer_data(std::uint32_t id, OwnedBytes data, bool exporting) {
+    remote_exec::mux::EnvelopeReader* input = nullptr;
     if (exporting) {
         const auto found = transfer_exports_.find(id);
         if (found != transfer_exports_.end())
@@ -464,7 +449,7 @@ void MuxSession::handle_transfer_data(
             options_.reset(id);
         return;
     }
-    input->insert(input->end(), data.begin(), data.end());
+    input->append(std::move(data));
     if (exporting)
         pump_export(id);
     else
@@ -581,9 +566,7 @@ void MuxSession::pump_export(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = result->output
-                             ? std::unique_ptr<TransferFrame>(new TransferFrame(*result->output))
-                             : nullptr;
+        state->pending = std::move(result->output);
         owner->pump_export(id);
     };
     state->backend->submit(work);
@@ -594,38 +577,32 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
     if (found == transfer_exports_.end())
         return;
     const auto state = found->second;
-    const auto batch = std::make_shared<std::vector<std::uint8_t>>();
-    batch->swap(state->input);
-    const bool awaiting = state->phase == TransferExportState::Phase::AwaitAccept;
+    const auto batch = std::make_shared<std::vector<remote_exec::mux::Envelope>>();
+    remote_exec::mux::EnvelopeStatus status = remote_exec::mux::EnvelopeStatus::Ok;
+    while (batch->size() < 32U) {
+        remote_exec::mux::Envelope message;
+        status = state->input.next(protocol_minor_, &message);
+        if (status != remote_exec::mux::EnvelopeStatus::Ok)
+            break;
+        batch->push_back(std::move(message));
+    }
     const bool eof = state->peer_fin;
+    if (batch->empty() && status == remote_exec::mux::EnvelopeStatus::Truncated && !eof)
+        return;
+    const bool malformed = status == remote_exec::mux::EnvelopeStatus::Invalid;
+    const bool incomplete = eof && !state->input.empty();
+    const bool awaiting = state->phase == TransferExportState::Phase::AwaitAccept;
     const auto work = std::make_shared<TransferWork>();
-    work->run = [batch, awaiting, eof](TransferBackend& backend, TransferResult& result) {
-        std::size_t offset = 0U;
+    work->run = [batch,
+                 awaiting,
+                 malformed,
+                 incomplete](TransferBackend& backend, TransferResult& result) {
         bool needs_accept = awaiting;
-        while (offset < batch->size()) {
+        for (const auto& message : *batch) {
             if (backend.stop->stopped())
                 throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
-            std::vector<std::uint8_t> remaining(
-                batch->begin() + static_cast<std::ptrdiff_t>(offset),
-                batch->end()
-            );
-            remote_exec::contract::MessageKind kind;
-            std::vector<std::uint8_t> body;
-            std::size_t consumed;
-            const auto status =
-                decode_protocol_envelope(remaining, backend.minor, &kind, &body, &consumed);
-            if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
-                if (eof)
-                    throw TransferFailure(
-                        TransferRpcCode::BadRequest,
-                        "transfer export stream closed during a frame"
-                    );
-                result.leftover.swap(remaining);
-                break;
-            }
-            if (status != remote_exec::mux::EnvelopeStatus::Ok)
-                throw TransferFailure(TransferRpcCode::BadRequest, "invalid transfer envelope");
-            offset += consumed;
+            const auto kind = message.kind;
+            const auto& body = message.body;
             if (kind == remote_exec::contract::MessageKind::Error) {
                 (void)decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
                 result.kind = TransferResult::Kind::PeerError;
@@ -651,6 +628,11 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
             needs_accept = false;
             result.kind = TransferResult::Kind::Accepted;
         }
+        if (malformed || incomplete)
+            throw TransferFailure(
+                TransferRpcCode::BadRequest,
+                "invalid or truncated transfer envelope"
+            );
     };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferExportState> weak_state = state;
@@ -668,13 +650,8 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
         }
         if (result->kind == TransferResult::Kind::Accepted)
             state->phase = TransferExportState::Phase::Streaming;
-        state->input.insert(state->input.begin(), result->leftover.begin(), result->leftover.end());
         if (result->output)
-            state->pending.reset(new TransferFrame(*result->output));
-        // A partial frame waits for new input, never repeatedly requeues itself.
-        if (!result->leftover.empty() && state->input.size() == result->leftover.size()
-            && !state->peer_fin)
-            return;
+            state->pending = std::move(result->output);
         owner->pump_export(id);
     };
     state->backend->submit(work);
@@ -707,36 +684,32 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
     if (found == transfer_imports_.end())
         return;
     const auto state = found->second;
-    const auto batch = std::make_shared<std::vector<std::uint8_t>>();
-    batch->swap(state->input);
+    const auto batch = std::make_shared<std::vector<remote_exec::mux::Envelope>>();
+    remote_exec::mux::EnvelopeStatus status = remote_exec::mux::EnvelopeStatus::Ok;
+    while (batch->size() < 32U) {
+        remote_exec::mux::Envelope message;
+        status = state->input.next(protocol_minor_, &message);
+        if (status != remote_exec::mux::EnvelopeStatus::Ok)
+            break;
+        batch->push_back(std::move(message));
+    }
     const bool eof = state->peer_fin;
+    if (batch->empty() && status == remote_exec::mux::EnvelopeStatus::Truncated && !eof)
+        return;
+    const bool malformed = status == remote_exec::mux::EnvelopeStatus::Invalid;
+    const bool trailing = !state->input.empty();
+    const bool incomplete = eof && status == remote_exec::mux::EnvelopeStatus::Truncated;
     const auto work = std::make_shared<TransferWork>();
-    work->run = [batch, eof](TransferBackend& backend, TransferResult& result) {
-        std::size_t offset = 0U;
-        for (;;) {
+    work->run = [batch,
+                 malformed,
+                 incomplete,
+                 trailing](TransferBackend& backend, TransferResult& result) {
+        for (std::size_t index = 0U; index < batch->size(); ++index) {
             if (backend.stop->stopped())
                 throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
-            std::vector<std::uint8_t> remaining(
-                batch->begin() + static_cast<std::ptrdiff_t>(offset),
-                batch->end()
-            );
-            remote_exec::contract::MessageKind kind;
-            std::vector<std::uint8_t> body;
-            std::size_t consumed;
-            const auto status =
-                decode_protocol_envelope(remaining, backend.minor, &kind, &body, &consumed);
-            if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
-                if (eof)
-                    throw TransferFailure(
-                        TransferRpcCode::BadRequest,
-                        "transfer import stream closed before completion"
-                    );
-                result.leftover.swap(remaining);
-                break;
-            }
-            if (status != remote_exec::mux::EnvelopeStatus::Ok)
-                throw TransferFailure(TransferRpcCode::BadRequest, "invalid transfer envelope");
-            offset += consumed;
+            const auto& message = (*batch)[index];
+            const auto kind = message.kind;
+            const auto& body = message.body;
             if (kind == remote_exec::contract::MessageKind::RootStart) {
                 const auto root =
                     decode_body<remote_exec::contract::MessageKind::RootStart>(body, backend.minor);
@@ -757,7 +730,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     body,
                     backend.minor
                 );
-                if (offset != batch->size())
+                if (index + 1U != batch->size() || trailing)
                     throw TransferFailure(
                         TransferRpcCode::BadRequest,
                         "transfer data follows completion"
@@ -772,7 +745,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     backend.minor,
                     true
                 )));
-                break;
+                return;
             } else if (kind == remote_exec::contract::MessageKind::Error) {
                 auto error =
                     decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
@@ -783,13 +756,18 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     backend.minor,
                     true
                 )));
-                break;
+                return;
             } else
                 throw TransferFailure(
                     TransferRpcCode::BadRequest,
                     "unexpected transfer import message"
                 );
         }
+        if (malformed || incomplete)
+            throw TransferFailure(
+                TransferRpcCode::BadRequest,
+                "transfer import stream ended during a frame or before completion"
+            );
     };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferImportState> weak_state = state;
@@ -801,12 +779,8 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->input.insert(state->input.begin(), result->leftover.begin(), result->leftover.end());
         if (result->output)
-            state->pending.reset(new TransferFrame(*result->output));
-        if (!result->leftover.empty() && state->input.size() == result->leftover.size()
-            && !state->peer_fin)
-            return;
+            state->pending = std::move(result->output);
         owner->pump_import(id);
     };
     state->backend->submit(work);

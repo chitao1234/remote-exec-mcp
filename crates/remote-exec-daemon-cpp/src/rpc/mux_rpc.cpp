@@ -52,7 +52,7 @@ MuxRpc::MuxRpc(
 
 MuxRpc::Result MuxRpc::dispatch(
     remote_exec::contract::MessageKind request_kind,
-    const std::vector<std::uint8_t>& body,
+    const OwnedBytes& body,
     std::uint16_t minor
 ) const {
     if (request_kind == remote_exec::contract::MessageKind::FileReadRequest) {
@@ -254,12 +254,15 @@ MuxRpc::Result MuxRpc::image_read(
 
         remote_exec::wire::ImageReadResponse response;
         response.mime_type = std::move(image.mime_type);
-        response.bytes.assign(image.bytes.begin(), image.bytes.end());
+        response.bytes = std::move(image.bytes);
         if (request.detail.has) {
             response.detail.has = true;
             response.detail.value = request.detail.value;
         }
-        return Result::success<remote_exec::contract::RpcOperation::ImageRead>(response, minor);
+        return Result::success_owned<remote_exec::contract::RpcOperation::ImageRead>(
+            std::move(response),
+            minor
+        );
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what(), minor);
     } catch (const ImageFailure& failure) {

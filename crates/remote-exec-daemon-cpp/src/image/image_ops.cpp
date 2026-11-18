@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
@@ -33,7 +34,10 @@ ImageFailure internal_image_failure(const std::string& message) {
     return ImageFailure(ImageRpcCode::Internal, message);
 }
 
-std::string read_binary_file_bytes(const PathAuthority& authority, const std::string& path) {
+std::vector<std::uint8_t> read_binary_file_bytes(
+    const PathAuthority& authority,
+    const std::string& path
+) {
     errno = 0;
     ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
@@ -46,17 +50,19 @@ std::string read_binary_file_bytes(const PathAuthority& authority, const std::st
         }
         throw internal_image_failure("unable to read image at `" + path + "`");
     }
-    std::string bytes;
-    char buffer[8192];
-    while (true) {
-        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, sizeof(buffer));
-        if (received > 0U) {
-            bytes.append(buffer, received);
-        }
-        if (received < sizeof(buffer)) {
-            if (std::ferror(input.get()) != 0) {
+    std::vector<std::uint8_t> bytes;
+    for (;;) {
+        const auto before = bytes.size();
+        bytes.resize(before + 8192U);
+        const auto received = stdio_retry::fread_some(
+            input.get(),
+            reinterpret_cast<char*>(bytes.data() + before),
+            8192U
+        );
+        bytes.resize(before + received);
+        if (received < 8192U) {
+            if (std::ferror(input.get()) != 0)
                 throw internal_image_failure("unable to read image at `" + path + "`");
-            }
             break;
         }
     }
@@ -82,7 +88,7 @@ void require_regular_image_file(const PathAuthority& authority, const std::strin
     );
 }
 
-std::string image_mime_type(const std::string& path, const std::string& bytes) {
+std::string image_mime_type(const std::string& path, const std::vector<std::uint8_t>& bytes) {
     if (bytes.size() >= 8 && std::memcmp(bytes.data(), "\x89PNG\r\n\x1A\n", 8) == 0) {
         return "image/png";
     }
@@ -104,9 +110,9 @@ std::string image_mime_type(const std::string& path, const std::string& bytes) {
 
 ImageReadResult read_image_original(const PathAuthority& authority, const std::string& path) {
     require_regular_image_file(authority, path);
-    const std::string bytes = read_binary_file_bytes(authority, path);
+    auto bytes = read_binary_file_bytes(authority, path);
     ImageReadResult result;
     result.mime_type = image_mime_type(path, bytes);
-    result.bytes = bytes;
+    result.bytes = std::move(bytes);
     return result;
 }

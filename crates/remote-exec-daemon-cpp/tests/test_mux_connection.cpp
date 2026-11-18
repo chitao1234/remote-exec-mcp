@@ -104,9 +104,58 @@ void test_typed_message_binding() {
     TEST_ASSERT(decoded_failure.code == failure.code);
 }
 
+void test_message_factories_reject_unsendable_payloads() {
+    using namespace remote_exec::contract;
+    using namespace mux_session_detail;
+    const auto limit = static_cast<std::size_t>(limits::kMaxEnvelopeBytes);
+    {
+        remote_exec::wire::ExecOutputChunk chunk;
+        chunk.text.assign(limit, 'x');
+        bool rejected = false;
+        try {
+            (void)EncodedMessage::typed<MessageKind::ExecOutputChunk>(chunk, 0U);
+        } catch (const std::length_error&) {
+            rejected = true;
+        }
+        TEST_ASSERT(rejected);
+    }
+    {
+        bool rejected = false;
+        try {
+            (void)EncodedMessage::raw_data(std::vector<std::uint8_t>(limit, 0xa5U));
+        } catch (const std::length_error&) {
+            rejected = true;
+        }
+        TEST_ASSERT(rejected);
+    }
+    auto largest = EncodedMessage::raw_data(std::vector<std::uint8_t>(limit - 1U, 0xa5U));
+    TEST_ASSERT(largest.take_envelope(0U).size() > limit);
+    auto empty = EncodedMessage::raw_data(std::vector<std::uint8_t>());
+    TEST_ASSERT(!empty.take_envelope(0U).empty());
+}
+
 using namespace test_mux_peer;
 
 namespace {
+
+MuxSendResult send_owned(
+    const std::shared_ptr<MuxConnection>& connection,
+    std::uint32_t id,
+    std::vector<std::uint8_t> bytes,
+    bool finish
+) {
+    OwnedBytes owned(std::move(bytes));
+    const auto before = owned.front().data;
+    const auto size = owned.size();
+    const auto result = connection->send_stream(id, owned, finish);
+    if (result == MuxSendResult::Accepted)
+        TEST_ASSERT(owned.empty());
+    else {
+        TEST_ASSERT(owned.size() == size);
+        TEST_ASSERT(owned.front().data == before);
+    }
+    return result;
+}
 
 class RetryDirectionStream : public Stream {
 public:
@@ -127,9 +176,12 @@ public:
             write_cross = true;
             waiting = true;
             original.assign(data, size);
+            original_pointer = data;
+            original_length = size;
             return WriteResult(IoStatus::WouldBlock, 0U);
         }
         if (waiting) {
+            TEST_ASSERT(data == original_pointer && size == original_length);
             TEST_ASSERT(original == std::string(data, size));
             waiting = false;
             ++retries;
@@ -146,6 +198,8 @@ public:
     unsigned writes;
     unsigned retries;
     std::string original;
+    const char* original_pointer = nullptr;
+    std::size_t original_length = 0U;
 };
 
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
@@ -339,7 +393,7 @@ void test_consumed_source_chunks_release_real_storage() {
         std::uint32_t id;
         TEST_ASSERT(connection->open_stream(&id));
         ids.push_back(id);
-        TEST_ASSERT(connection->send_stream(id, payload, false) == MuxSendResult::Accepted);
+        TEST_ASSERT(send_owned(connection, id, payload, false) == MuxSendResult::Accepted);
         remote_exec::mux::FrameHeader update;
         update.type = remote_exec::mux::FrameType::WindowUpdate;
         update.stream_id = id;
@@ -375,11 +429,11 @@ void test_consumed_source_chunks_release_real_storage() {
     on_loop(loop, [&]() {
         for (const auto id : ids) {
             // Each stream is stopped one byte before its large batch ends.
-            // Storage is one actual chunk, not a megabyte vector prefix.
-            TEST_ASSERT(connection->retained_for_testing(id) == 16384U);
-            TEST_ASSERT(connection->queued_stream_bytes(id) == 16384U);
+            // The final byte shares the original allocation until it is sent.
+            TEST_ASSERT(connection->retained_for_testing(id) == length);
+            TEST_ASSERT(connection->queued_stream_bytes(id) == 1U);
         }
-        TEST_ASSERT(connection->buffered_for_testing() >= 16U * 16384U);
+        TEST_ASSERT(connection->buffered_for_testing() >= 16U * length);
     });
     credit.clear();
     for (const auto id : ids) {
@@ -421,13 +475,13 @@ void test_driver_retry_budget_and_fair_pump() {
     TEST_ASSERT(connection->open_stream(&first));
     TEST_ASSERT(connection->open_stream(&second));
     const std::vector<std::uint8_t> payload(1024U * 1024U, 'x');
-    TEST_ASSERT(connection->send_stream(first, payload, false) == MuxSendResult::Accepted);
-    TEST_ASSERT(connection->send_stream(second, payload, false) == MuxSendResult::Accepted);
+    TEST_ASSERT(send_owned(connection, first, payload, false) == MuxSendResult::Accepted);
+    TEST_ASSERT(send_owned(connection, second, payload, false) == MuxSendResult::Accepted);
     std::thread worker([&loop]() { loop.run(); });
     on_loop(loop, [&]() {
         TEST_ASSERT(transport->waiting);
         TEST_ASSERT(
-            connection->send_stream(second, string_bytes("late"), false) == MuxSendResult::Accepted
+            send_owned(connection, second, string_bytes("late"), false) == MuxSendResult::Accepted
         );
         TEST_ASSERT(connection->buffered_for_testing() < 32U * 1024U * 1024U);
     });
@@ -467,7 +521,7 @@ void test_driver_retry_budget_and_fair_pump() {
     for (unsigned i = 0U; i < 40U; ++i) {
         std::uint32_t id;
         TEST_ASSERT(budget_connection->open_stream(&id));
-        const auto result = budget_connection->send_stream(id, payload, false);
+        const auto result = send_owned(budget_connection, id, payload, false);
         if (result == MuxSendResult::Accepted)
             ++accepted;
         else {
@@ -480,9 +534,9 @@ void test_driver_retry_budget_and_fair_pump() {
     TEST_ASSERT(!budget_connection->closed());
     std::uint32_t ending;
     TEST_ASSERT(budget_connection->open_stream(&ending));
-    TEST_ASSERT(budget_connection->send_stream(ending, {}, true) == MuxSendResult::Accepted);
+    TEST_ASSERT(send_owned(budget_connection, ending, {}, true) == MuxSendResult::Accepted);
     TEST_ASSERT(
-        budget_connection->send_stream(ending, string_bytes("after FIN"), false)
+        send_owned(budget_connection, ending, string_bytes("after FIN"), false)
         == MuxSendResult::Closed
     );
     const auto marker = std::make_shared<std::promise<void>>();
@@ -651,6 +705,19 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     for (const auto fd : {old_fd, first_fd, stale_fd, rejected_fd})
         close_socket(fd);
     test_fs::remove_all(root);
+}
+
+void test_unique_test_roots_do_not_reuse_existing_files() {
+    const auto first = test_fs::unique_test_root("cpp-unique-test-root");
+    test_fs::write_file_bytes(first / "existing.txt", "previous test output");
+    const auto second = test_fs::unique_test_root("cpp-unique-test-root");
+    TEST_ASSERT(first != second);
+    TEST_ASSERT(test_fs::is_directory(first));
+    TEST_ASSERT(test_fs::is_directory(second));
+    TEST_ASSERT(test_fs::read_file_bytes(first / "existing.txt") == "previous test output");
+    TEST_ASSERT(!test_fs::exists(second / "existing.txt"));
+    test_fs::remove_all(first);
+    test_fs::remove_all(second);
 }
 
 void test_handshake_control_and_metadata() {
@@ -2686,25 +2753,24 @@ bool relay_streams(
     for (;;) {
         std::vector<Event> events;
         while (!pending->empty()) {
-            events.push_back(pending->front());
+            events.push_back(std::move(pending->front()));
             pending->pop_front();
         }
         std::vector<Event> fresh = client.take_events();
         for (std::size_t index = 0U; index < fresh.size(); ++index) {
-            events.push_back(fresh[index]);
+            events.push_back(std::move(fresh[index]));
         }
         for (std::size_t index = 0U; index < events.size(); ++index) {
-            const Event& event = events[index];
+            Event& event = events[index];
             if (event.type == EventType::StreamData) {
                 last_activity = platform::monotonic_ms();
+                const auto received_bytes = event.data.size();
                 if (event.stream_id == accepted && dialed_write_open) {
-                    TEST_ASSERT(client.write_stream(dialed, event.data.data(), event.data.size()));
-                    (void)client.consume_stream(accepted, event.data.size());
+                    TEST_ASSERT(client.write_stream(dialed, event.data, event.data.size()));
+                    (void)client.consume_stream(accepted, received_bytes);
                 } else if (event.stream_id == dialed && accepted_write_open) {
-                    TEST_ASSERT(
-                        client.write_stream(accepted, event.data.data(), event.data.size())
-                    );
-                    (void)client.consume_stream(dialed, event.data.size());
+                    TEST_ASSERT(client.write_stream(accepted, event.data, event.data.size()));
+                    (void)client.consume_stream(dialed, received_bytes);
                 } else {
                     (void)client.consume_stream(event.stream_id, event.data.size());
                 }
@@ -2852,8 +2918,9 @@ bool run_tcp_forward_interop(
     );
 
     std::atomic<bool> stop(false);
-    std::thread relay([&client, fd, &pending, opened, dialed, &stop]() {
-        relay_streams(client, fd, &pending, opened.stream_id, dialed, &stop, 10000UL);
+    const auto accepted_stream = opened.stream_id;
+    std::thread relay([&client, fd, &pending, accepted_stream, dialed, &stop]() {
+        relay_streams(client, fd, &pending, accepted_stream, dialed, &stop, 10000UL);
     });
 
     const char payload[] = "cpp-reverse-hello";
@@ -2951,8 +3018,9 @@ bool run_udp_forward_interop(
     );
 
     std::atomic<bool> stop(false);
-    std::thread relay([&client, fd, &pending, opened, dialed, &stop]() {
-        relay_streams(client, fd, &pending, opened.stream_id, dialed, &stop, 10000UL);
+    const auto accepted_stream = opened.stream_id;
+    std::thread relay([&client, fd, &pending, accepted_stream, dialed, &stop]() {
+        relay_streams(client, fd, &pending, accepted_stream, dialed, &stop, 10000UL);
     });
 
     const SOCKET first = connect_endpoint_socket(bound, SOCK_DGRAM, IPPROTO_UDP);
@@ -4092,6 +4160,7 @@ void test_transcript_quota_details_over_mux() {
 #ifndef _WIN32
 #include "test_exec_abandon.h"
 #endif
+#include "test_forward_backpressure.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
 #include "test_mux_transcript_lifecycle.h"
@@ -4118,9 +4187,13 @@ int main(int argc, char** argv) {
         );
         return 2;
     }
+    test_unique_test_roots_do_not_reuse_existing_files();
     test_typed_message_binding();
+    test_message_factories_reject_unsendable_payloads();
     run_tls_peer_policy_tests();
     test_ownership_quotas();
+    test_forward_connection_budget_preserves_tcp_bytes_and_fin();
+    test_forward_connection_budget_preserves_udp_datagram();
     test_forward_registry_sweep_expiry();
     test_forward_role_retirement_across_loops();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS

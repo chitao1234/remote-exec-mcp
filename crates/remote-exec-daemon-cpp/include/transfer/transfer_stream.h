@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/owned_bytes.h"
 #include "generated/wire_types.h"
 #include "runtime/route_context.h"
 #include "transfer/transfer_types.h"
@@ -161,6 +162,8 @@ public:
     void begin_root(std::uint32_t root_index, const std::string& name);
     void begin_entry(const remote_exec::wire::EntryStart& entry);
     void data(const std::vector<std::uint8_t>& bytes);
+    void data(const OwnedBytes& bytes);
+    void data(ByteView bytes);
     void end_entry();
     remote_exec::wire::TransferComplete finish();
     remote_exec::wire::TransferComplete abort();

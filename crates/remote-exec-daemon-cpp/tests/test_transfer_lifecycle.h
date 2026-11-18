@@ -48,28 +48,29 @@ public:
             options.loop = &loop;
             options.activate = [&](const std::string&) { return lease; };
             options.reset = [&](std::uint32_t) { ++resets; };
-            options.send =
-                [&](std::uint32_t id, const std::vector<std::uint8_t>& bytes, bool finish) {
-                    MessageKind kind;
-                    std::vector<std::uint8_t> body;
-                    std::size_t consumed;
-                    TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-                    if (block_data && kind == MessageKind::RawData) {
-                        ++blocked_attempts;
-                        backpressured.store(true);
-                        changed.broadcast();
-                        return MuxSendResult::Backpressured;
-                    }
-                    if (id == 1U) {
-                        if (kind == MessageKind::Welcome)
-                            candidate = decode_welcome(body).connection_id;
-                    } else {
-                        BasicLockGuard lock(mutex);
-                        replies[id].push_back({kind, body, finish});
-                        changed.broadcast();
-                    }
-                    return MuxSendResult::Accepted;
-                };
+            options.send = [&](std::uint32_t id, OwnedBytes& owned, bool finish) {
+                const auto bytes = owned.flatten();
+                MessageKind kind;
+                std::vector<std::uint8_t> body;
+                std::size_t consumed;
+                TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
+                if (block_data && kind == MessageKind::RawData) {
+                    ++blocked_attempts;
+                    backpressured.store(true);
+                    changed.broadcast();
+                    return MuxSendResult::Backpressured;
+                }
+                owned.clear();
+                if (id == 1U) {
+                    if (kind == MessageKind::Welcome)
+                        candidate = decode_welcome(body).connection_id;
+                } else {
+                    BasicLockGuard lock(mutex);
+                    replies[id].push_back({kind, body, finish});
+                    changed.broadcast();
+                }
+                return MuxSendResult::Accepted;
+            };
             session = std::make_shared<MuxSession>(options);
             session->on_stream_opened(1U);
             session->on_stream_data(

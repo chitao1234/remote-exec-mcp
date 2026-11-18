@@ -121,7 +121,7 @@ bool wait_event(
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();
              ++it) {
             if (it->type == type && it->stream_id == stream_id) {
-                *result = *it;
+                *result = std::move(*it);
                 pending_events.erase(it);
                 return true;
             }
@@ -129,7 +129,7 @@ bool wait_event(
         std::vector<Event> events = client.take_events();
         if (!events.empty()) {
             for (std::size_t index = 0U; index < events.size(); ++index) {
-                pending_events.push_back(events[index]);
+                pending_events.push_back(std::move(events[index]));
             }
             continue;
         }
@@ -353,7 +353,9 @@ bool read_buffered(
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
             if (it->type == EventType::StreamData && it->stream_id == stream_id) {
                 (void)client.consume_stream(stream_id, it->data.size());
-                pending->insert(pending->end(), it->data.begin(), it->data.end());
+                it->data.for_each([&](ByteView bytes) {
+                    pending->insert(pending->end(), bytes.data, bytes.data + bytes.size);
+                });
                 it = pending_events.erase(it);
             } else {
                 ++it;
@@ -399,9 +401,11 @@ bool read_buffered(
         for (std::size_t i = 0U; i < events.size(); ++i) {
             if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
                 (void)client.consume_stream(stream_id, events[i].data.size());
-                pending->insert(pending->end(), events[i].data.begin(), events[i].data.end());
+                events[i].data.for_each([&](ByteView bytes) {
+                    pending->insert(pending->end(), bytes.data, bytes.data + bytes.size);
+                });
             } else {
-                pending_events.push_back(events[i]);
+                pending_events.push_back(std::move(events[i]));
             }
         }
     }
@@ -618,7 +622,7 @@ bool next_event(
     for (;;) {
         for (std::deque<Event>::iterator it = pending->begin(); it != pending->end(); ++it) {
             if (it->type == type && (any_stream || it->stream_id == stream_id)) {
-                *result = *it;
+                *result = std::move(*it);
                 pending->erase(it);
                 return true;
             }
@@ -629,7 +633,7 @@ bool next_event(
         }
         std::vector<Event> events = client.take_events();
         for (std::size_t index = 0U; index < events.size(); ++index) {
-            pending->push_back(events[index]);
+            pending->push_back(std::move(events[index]));
         }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {

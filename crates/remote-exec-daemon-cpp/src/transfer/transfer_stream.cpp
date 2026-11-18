@@ -1334,6 +1334,23 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
 }
 
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
+    data(ByteView(bytes.data(), bytes.size()));
+}
+void ImportWriter::data(const OwnedBytes& bytes) {
+    // Reject the whole logical message before writing its first fragment.
+    check_active();
+    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr
+        || bytes.size() > current_size_ - current_written_)
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer data exceeds its file entry");
+    if (bytes_ > plan_.limits.max_archive_bytes
+        || bytes.size() > plan_.limits.max_archive_bytes - bytes_)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer archive byte limit exceeded"
+        );
+    bytes.for_each([this](ByteView part) { data(part); });
+}
+void ImportWriter::data(ByteView bytes) {
     check_active();
     if (entry_phase_ != EntryPhase::File || current_file_ == nullptr) {
         throw TransferFailure(
@@ -1341,25 +1358,25 @@ void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
             "transfer data arrived without a file entry"
         );
     }
-    if (bytes.size() > current_size_ - current_written_) {
+    if (bytes.size > current_size_ - current_written_) {
         throw TransferFailure(
             TransferRpcCode::BadRequest,
             "transfer entry received more bytes than declared"
         );
     }
     if (bytes_ > plan_.limits.max_archive_bytes
-        || bytes.size() > plan_.limits.max_archive_bytes - bytes_) {
+        || bytes.size > plan_.limits.max_archive_bytes - bytes_) {
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
             "transfer exceeds transfer_limits.max_archive_bytes"
         );
     }
     std::size_t offset = 0U;
-    while (offset < bytes.size()) {
+    while (offset < bytes.size) {
         check_active();
         errno = 0;
         const std::size_t accepted =
-            std::fwrite(&bytes[offset], 1U, bytes.size() - offset, current_file_);
+            std::fwrite(bytes.data + offset, 1U, bytes.size - offset, current_file_);
         current_written_ += static_cast<std::uint64_t>(accepted);
         bytes_ += static_cast<std::uint64_t>(accepted);
         offset += accepted;

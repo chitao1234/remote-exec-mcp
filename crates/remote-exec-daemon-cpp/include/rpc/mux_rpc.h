@@ -37,7 +37,22 @@ public:
             );
         }
 
+        template <remote_exec::contract::RpcOperation Operation>
+        static Result success_owned(
+            typename remote_exec::contract::RpcTraits<Operation>::Response&& value,
+            std::uint16_t minor
+        ) {
+            return Result(
+                mux_session_detail::EncodedMessage::owned<
+                    remote_exec::contract::RpcTraits<Operation>::kResponseKind>(
+                    std::move(value),
+                    minor
+                )
+            );
+        }
+
         const mux_session_detail::EncodedMessage& message() const { return message_; }
+        mux_session_detail::EncodedMessage take_message() { return std::move(message_); }
 
     private:
         explicit Result(mux_session_detail::EncodedMessage message)
@@ -50,9 +65,18 @@ public:
 
     Result dispatch(
         remote_exec::contract::MessageKind request_kind,
-        const std::vector<std::uint8_t>& body,
+        const OwnedBytes& body,
         std::uint16_t minor
     ) const;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    Result dispatch(
+        remote_exec::contract::MessageKind kind,
+        const std::vector<std::uint8_t>& bytes,
+        std::uint16_t minor
+    ) const {
+        return dispatch(kind, OwnedBytes(std::vector<std::uint8_t>(bytes)), minor);
+    }
+#endif
     remote_exec::wire::TargetInfoResponse target_info(bool supports_transcript_sink) const;
 
     const PathResolutionContext& paths() const { return paths_; }

@@ -200,7 +200,7 @@ void test_handshake_and_bidirectional_data() {
     TEST_ASSERT(events.size() == 1U);
     TEST_ASSERT(events[0].type == EventType::StreamData);
     TEST_ASSERT(events[0].stream_id == stream_id);
-    TEST_ASSERT(events[0].data == string_bytes(request));
+    TEST_ASSERT(events[0].data.flatten() == string_bytes(request));
     TEST_ASSERT(server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW - request.size());
     TEST_ASSERT(server.consume_stream(stream_id, request.size()));
 
@@ -214,7 +214,7 @@ void test_handshake_and_bidirectional_data() {
     events = client.take_events();
     TEST_ASSERT(events.size() == 1U);
     TEST_ASSERT(events[0].type == EventType::StreamData);
-    TEST_ASSERT(events[0].data == string_bytes(response));
+    TEST_ASSERT(events[0].data.flatten() == string_bytes(response));
     TEST_ASSERT(client.consume_stream(stream_id, response.size()));
 
     const std::vector<std::uint8_t> bulk(YAMUX_INITIAL_WINDOW / 2U, 'x');
@@ -472,7 +472,7 @@ void test_max_streams() {
     events = server.take_events();
     TEST_ASSERT(find_event(events, EventType::StreamData, 1U) != nullptr);
     TEST_ASSERT(find_event(events, EventType::Ping, 0U) != nullptr);
-    TEST_ASSERT(find_event(events, EventType::StreamData, 1U)->data == payload);
+    TEST_ASSERT(find_event(events, EventType::StreamData, 1U)->data.flatten() == payload);
     const auto pong = server.take_output();
     FrameHeader pong_header;
     TEST_ASSERT(
@@ -686,6 +686,134 @@ void test_envelope_every_byte_boundary() {
     }
 }
 
+void test_yamux_receive_moves_owned_payload_and_survives_next_input() {
+    const std::vector<std::uint8_t> payload(1024U, 'v');
+    auto header = make_header(YAMUX_VERSION, 0U, FLAG_SYN, 1U, payload.size());
+    auto wire = header;
+    wire.insert(wire.end(), payload.begin(), payload.end());
+    const auto address = wire.data();
+    Connection server(Mode::Server);
+    server.on_input(OwnedBytes(std::move(wire)));
+    auto events = server.take_events();
+    Event* output = nullptr;
+    for (auto& event : events)
+        if (event.type == EventType::StreamData)
+            output = &event;
+    TEST_ASSERT(output && output->data.front().data == address + YAMUX_HEADER_LEN);
+    server.on_input(OwnedBytes(make_header(YAMUX_VERSION, 2U, FLAG_SYN, 0U, 42U)));
+    TEST_ASSERT(output->data.flatten() == payload);
+    for (std::size_t cut = 0U; cut < header.size() + payload.size(); ++cut) {
+        auto encoded = header;
+        encoded.insert(encoded.end(), payload.begin(), payload.end());
+        Connection split(Mode::Server);
+        split.on_input(
+            OwnedBytes(std::vector<std::uint8_t>(encoded.begin(), encoded.begin() + cut))
+        );
+        split.on_input(OwnedBytes(std::vector<std::uint8_t>(encoded.begin() + cut, encoded.end())));
+        auto produced = split.take_events();
+        const auto found = find_event(produced, EventType::StreamData, 1U);
+        TEST_ASSERT(found && found->data.flatten() == payload && !split.failed());
+    }
+}
+
+void test_owned_frames_keep_payload_storage_until_the_last_slice() {
+    Connection connection(Mode::Client);
+    std::uint32_t id;
+    TEST_ASSERT(connection.open_stream(&id));
+    connection.take_output_frames();
+    std::vector<std::uint8_t> source(65536U, 's');
+    const auto address = source.data();
+    OwnedBytes bytes(std::move(source));
+    TEST_ASSERT(bytes.front().data == address);
+    bool released = false;
+    struct Release {
+        explicit Release(bool* value) : released(value) {}
+        ~Release() { *released = true; }
+        bool* released;
+    };
+    bytes.retain(std::make_shared<Release>(&released));
+    TEST_ASSERT(connection.write_stream(id, bytes, 16384U));
+    TEST_ASSERT(bytes.front().data == address + 16384U);
+    auto frames = connection.take_output_frames();
+    TEST_ASSERT(frames.size() == 1U);
+    TEST_ASSERT(frames.front().body.front().data == address);
+    TEST_ASSERT(frames.front().body.size() == 16384U);
+    bytes.clear();
+    TEST_ASSERT(!released);
+    auto last = frames.front().body.slice(16383U, 1U);
+    frames.clear();
+    TEST_ASSERT(!released);
+    TEST_ASSERT(last.front().data == address + 16383U && last.front().data[0] == 's');
+    last.clear();
+    TEST_ASSERT(released);
+}
+
+void test_tiny_reads_use_one_frame_assembly() {
+    using remote_exec::contract::MessageKind;
+    const std::vector<std::uint8_t> payload(65536U, 0x5aU);
+    const auto encoded = encode_envelope(MessageKind::RawData, payload);
+    EnvelopeReader reader;
+    Envelope message;
+    for (std::size_t offset = 0U; offset < encoded.size(); ++offset) {
+        TEST_ASSERT(reader.append(OwnedBytes(std::vector<std::uint8_t>(1U, encoded[offset]))));
+        const auto status = reader.next(0U, &message);
+        TEST_ASSERT(
+            status
+            == (offset + 1U == encoded.size() ? EnvelopeStatus::Ok : EnvelopeStatus::Truncated)
+        );
+    }
+    TEST_ASSERT(message.body.contiguous());
+    TEST_ASSERT(message.body.flatten() == payload);
+    // The same stream-private ingress rule applies when business work delays
+    // parsing: tiny reads form blocks, not one shared-owner node per byte.
+    EnvelopeReader queued;
+    for (const auto byte : encoded)
+        TEST_ASSERT(queued.append(OwnedBytes(std::vector<std::uint8_t>(1U, byte))));
+    TEST_ASSERT(queued.next(0U, &message) == EnvelopeStatus::Ok);
+    std::size_t fragments = 0U;
+    message.body.for_each([&](ByteView) { ++fragments; });
+    TEST_ASSERT(fragments <= 6U);
+    TEST_ASSERT(message.body.flatten() == payload);
+}
+
+void test_stream_reader_preserves_partial_frames_and_owned_body() {
+    using remote_exec::contract::MessageKind;
+    const std::vector<std::uint8_t> payload(257U, 0xa5U);
+    const auto encoded = encode_envelope(MessageKind::RawData, payload);
+    for (std::size_t cut = 0U; cut < encoded.size(); ++cut) {
+        EnvelopeReader reader;
+        Envelope message;
+        TEST_ASSERT(reader.append(
+            OwnedBytes(std::vector<std::uint8_t>(encoded.begin(), encoded.begin() + cut))
+        ));
+        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Truncated);
+        TEST_ASSERT(reader.size() == cut);
+        auto rest = std::vector<std::uint8_t>(encoded.begin() + cut, encoded.end());
+        rest.insert(rest.end(), encoded.begin(), encoded.begin() + 3U);
+        TEST_ASSERT(reader.append(OwnedBytes(std::move(rest))));
+        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
+        TEST_ASSERT(message.kind == MessageKind::RawData && message.body.flatten() == payload);
+        TEST_ASSERT(reader.size() == 3U);
+        const auto saved = message.body.front().data;
+        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Truncated);
+        TEST_ASSERT(reader.append(
+            OwnedBytes(std::vector<std::uint8_t>(encoded.begin() + 3U, encoded.end()))
+        ));
+        TEST_ASSERT(message.body.front().data == saved && message.body.flatten() == payload);
+        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
+        TEST_ASSERT(message.body.flatten() == payload && reader.empty());
+    }
+    EnvelopeReader reader;
+    auto input = encoded;
+    const auto address = input.data();
+    TEST_ASSERT(reader.append(OwnedBytes(std::move(input))));
+    Envelope message;
+    TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
+    TEST_ASSERT(message.body.front().data == address + encoded.size() - payload.size());
+    reader.clear();
+    TEST_ASSERT(message.body.flatten() == payload);
+}
+
 void test_noncanonical_and_overflowed_lengths() {
     for (const auto& bytes : std::vector<std::vector<std::uint8_t>>{
              {0x81U, 0x00U, 0x01U},
@@ -705,6 +833,10 @@ void test_noncanonical_and_overflowed_lengths() {
 } // namespace
 
 int main() {
+    test_yamux_receive_moves_owned_payload_and_survives_next_input();
+    test_owned_frames_keep_payload_storage_until_the_last_slice();
+    test_tiny_reads_use_one_frame_assembly();
+    test_stream_reader_preserves_partial_frames_and_owned_body();
     test_header_round_trip();
     test_header_rejects();
     test_handshake_and_bidirectional_data();

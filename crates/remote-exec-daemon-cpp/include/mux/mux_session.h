@@ -11,11 +11,13 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
+#include "core/owned_bytes.h"
 #include "core/stream.h"
 #include "exec/exec_replay_log.h"
 #include "exec/transcript_store.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
+#include "mux/envelope.h"
 #include "mux/mux_ownership.h"
 #include "runtime/app_state.h"
 
@@ -57,7 +59,7 @@ public:
         BlockingPool* pool;
         EventLoop* loop;
         std::uint64_t connection_id;
-        std::function<MuxSendResult(std::uint32_t, const std::vector<std::uint8_t>&, bool)> send;
+        std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send;
         std::function<void(std::uint32_t)> reset;
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
@@ -76,7 +78,8 @@ public:
     ~MuxSession();
 
     void on_stream_opened(std::uint32_t stream_id);
-    void on_stream_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_t> data);
+    void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
@@ -96,7 +99,7 @@ private:
             : input(), handled(false), startup(), registering_forward(),
               registering_role(remote_exec::wire::ForwardRole::Listen) {}
 
-        std::vector<std::uint8_t> input;
+        remote_exec::mux::EnvelopeReader input;
         bool handled;
         std::shared_ptr<ExecStartup> startup;
         std::shared_ptr<ExecRequestInterest> interest;
@@ -105,15 +108,15 @@ private:
     };
 
     void process_handshake_stream();
-    bool handle_hello(const std::vector<std::uint8_t>& body);
-    bool handle_activate(const std::vector<std::uint8_t>& body);
-    void handle_forward_register(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
-    void handle_forward_remove(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    bool handle_hello(const OwnedBytes& body);
+    bool handle_activate(const OwnedBytes& body);
+    void handle_forward_register(std::uint32_t stream_id, const OwnedBytes& body);
+    void handle_forward_remove(std::uint32_t stream_id, const OwnedBytes& body);
     void process_request_stream(std::uint32_t stream_id);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
+        OwnedBytes body
     );
     void on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
     void on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
@@ -123,18 +126,15 @@ private:
     void dispatch_request(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
+        OwnedBytes body
     );
-    void dispatch_transcript_open(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
-    void handle_transcript_sink_data(
-        std::uint32_t stream_id,
-        const std::vector<std::uint8_t>& data
-    );
+    void dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body);
+    void handle_transcript_sink_data(std::uint32_t stream_id, OwnedBytes data);
     void process_transcript_sink(std::uint32_t stream_id);
     void submit_transcript(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
+        OwnedBytes body
     );
     void fail_transcript(
         std::uint32_t stream_id,
@@ -150,16 +150,16 @@ private:
     void process_transfer_import_input(std::uint32_t stream_id);
     void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
-    void dispatch_exec_open(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body);
     void dispatch_exec_attach(std::uint32_t stream_id, const remote_exec::wire::ExecResume& attach);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);
     void process_exec_attach_input(std::uint32_t stream_id);
     void pump_exec_progress(const std::shared_ptr<ExecAttachState>& state);
     void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
-    void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
+    void handle_exec_attach_data(std::uint32_t stream_id, OwnedBytes data);
     void drop_exec_attach(std::uint32_t stream_id);
-    void dispatch_exec_write(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void dispatch_exec_write(std::uint32_t stream_id, const OwnedBytes& body);
     void dispatch_exec(
         std::uint32_t stream_id,
         const remote_exec::wire::ExecStartRequest* start,
@@ -168,15 +168,11 @@ private:
     void dispatch_exec_control(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
+        const OwnedBytes& body
     );
-    void dispatch_transfer_export(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
-    void dispatch_transfer_import(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
-    void handle_transfer_data(
-        std::uint32_t stream_id,
-        const std::vector<std::uint8_t>& data,
-        bool export_role
-    );
+    void dispatch_transfer_export(std::uint32_t stream_id, const OwnedBytes& body);
+    void dispatch_transfer_import(std::uint32_t stream_id, const OwnedBytes& body);
+    void handle_transfer_data(std::uint32_t stream_id, OwnedBytes data, bool export_role);
     void pump_export(std::uint32_t stream_id);
     void pump_import(std::uint32_t stream_id);
     void drop_transfer(std::uint32_t stream_id);
@@ -190,7 +186,7 @@ private:
     void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
     void send_stream(
         std::uint32_t stream_id,
-        const mux_session_detail::EncodedMessage& message,
+        mux_session_detail::EncodedMessage message,
         bool finish
     );
     void request_close();
@@ -204,7 +200,7 @@ private:
     std::uint16_t protocol_minor_;
     std::string candidate_id_;
     std::uint32_t handshake_stream_id_;
-    std::vector<std::uint8_t> handshake_input_;
+    remote_exec::mux::EnvelopeReader handshake_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;

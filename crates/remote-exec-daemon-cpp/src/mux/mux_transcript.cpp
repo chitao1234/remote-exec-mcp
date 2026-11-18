@@ -16,22 +16,22 @@ namespace {
 using remote_exec::contract::MessageKind;
 
 struct TranscriptFrame {
-    std::vector<std::uint8_t> bytes;
+    OwnedBytes bytes;
     bool finish;
 };
 
 struct TranscriptJob {
     MessageKind kind;
     std::uint16_t minor;
-    std::vector<std::uint8_t> body;
+    OwnedBytes body;
     std::uint64_t append_from = 0U;
     std::deque<TranscriptFrame> output;
 
-    void frame(const EncodedMessage& message, bool finish = false) {
-        const auto encoded = message.envelope(minor);
+    void frame(EncodedMessage message, bool finish = false) {
+        auto encoded = message.take_envelope(minor);
         if (encoded.empty())
             throw std::runtime_error("transcript result exceeds the envelope limit");
-        output.push_back({encoded, finish});
+        output.push_back({std::move(encoded), finish});
     }
     template <MessageKind Kind>
     void typed(
@@ -66,7 +66,7 @@ struct TranscriptJob {
 struct TranscriptSinkState {
     enum class Stage { Reading, Queued, Running, Sending };
     std::string session_id;
-    std::vector<std::uint8_t> input;
+    remote_exec::mux::EnvelopeReader input;
     std::shared_ptr<remote_exec::wire::TranscriptAppendHeader> append;
     std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<TranscriptJob> job;
@@ -74,10 +74,7 @@ struct TranscriptSinkState {
     bool peer_fin_received = false;
 };
 
-void MuxSession::dispatch_transcript_open(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& body
-) {
+void MuxSession::dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body) {
     streams_.erase(stream_id);
     if (!options_.transcript_store || !options_.pool || !options_.loop) {
         send_error(
@@ -105,14 +102,10 @@ void MuxSession::dispatch_transcript_open(
         return;
     }
     state->session_id = open.public_session_id;
-    submit_transcript(stream_id, MessageKind::TranscriptOpen, body);
+    submit_transcript(stream_id, MessageKind::TranscriptOpen, std::move(body));
 }
 
-void MuxSession::submit_transcript(
-    std::uint32_t stream_id,
-    MessageKind kind,
-    const std::vector<std::uint8_t>& body
-) {
+void MuxSession::submit_transcript(std::uint32_t stream_id, MessageKind kind, OwnedBytes body) {
     const auto found = transcript_sinks_.find(stream_id);
     if (found == transcript_sinks_.end())
         return;
@@ -121,7 +114,7 @@ void MuxSession::submit_transcript(
         state->job = std::make_shared<TranscriptJob>();
         state->job->kind = kind;
         state->job->minor = protocol_minor_;
-        state->job->body = body;
+        state->job->body = std::move(body);
         if (state->append) {
             state->job->append_from = state->append->from_offset;
             state->append.reset();
@@ -251,13 +244,7 @@ void MuxSession::submit_transcript(
                                     return;
                                 }
                             }
-                            if (!locked.append(
-                                    id,
-                                    job->append_from,
-                                    bytes_to_string(job->body),
-                                    nullptr,
-                                    &error
-                                )) {
+                            if (!locked.append(id, job->append_from, job->body, nullptr, &error)) {
                                 if (ownership) {
                                     std::uint64_t after = total;
                                     (void)locked.offsets(id, &earliest, &after, nullptr);
@@ -350,7 +337,7 @@ void MuxSession::submit_transcript(
                                 }
                                 value.length = bytes.size();
                                 job->typed<MessageKind::TranscriptReadResult>(value);
-                                job->frame(EncodedMessage::raw_data(string_to_bytes(bytes)));
+                                job->frame(EncodedMessage::raw_data(std::move(bytes)));
                                 return;
                             } else if (job->kind == MessageKind::TranscriptSeal) {
                                 remote_exec::wire::TranscriptSeal seal;
@@ -432,11 +419,7 @@ void MuxSession::submit_transcript(
                         self->options_.reset(stream_id);
                     return;
                 }
-                self->submit_transcript(
-                    stream_id,
-                    found->second->job->kind,
-                    found->second->job->body
-                );
+                self->submit_transcript(stream_id, found->second->job->kind, OwnedBytes());
             });
         });
     }
@@ -459,10 +442,7 @@ void MuxSession::fail_transcript(
     process_transcript_sink(stream_id);
 }
 
-void MuxSession::handle_transcript_sink_data(
-    std::uint32_t stream_id,
-    const std::vector<std::uint8_t>& data
-) {
+void MuxSession::handle_transcript_sink_data(std::uint32_t stream_id, OwnedBytes data) {
     const auto found = transcript_sinks_.find(stream_id);
     if (found == transcript_sinks_.end())
         return;
@@ -474,7 +454,7 @@ void MuxSession::handle_transcript_sink_data(
             options_.reset(stream_id);
         return;
     }
-    state->input.insert(state->input.end(), data.begin(), data.end());
+    state->input.append(std::move(data));
     process_transcript_sink(stream_id);
 }
 
@@ -492,7 +472,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
         return;
     if (state->stage == TranscriptSinkState::Stage::Sending) {
         while (!state->job->output.empty()) {
-            const auto& frame = state->job->output.front();
+            auto& frame = state->job->output.front();
             const auto accepted = options_.send
                                       ? options_.send(stream_id, frame.bytes, frame.finish)
                                       : MuxSendResult::Closed;
@@ -534,11 +514,10 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
     // Header and payload are the only two envelopes consumed without yielding
     // to a worker/result. Never parse an unlimited batch in a loop callback.
     for (unsigned int n = 0; n < 2U; ++n) {
-        MessageKind kind = MessageKind::Error;
-        std::vector<std::uint8_t> body;
-        std::size_t consumed = 0U;
-        const auto status =
-            decode_protocol_envelope(state->input, protocol_minor_, &kind, &body, &consumed);
+        remote_exec::mux::Envelope message;
+        const auto status = state->input.next(protocol_minor_, &message);
+        const auto kind = message.kind;
+        auto& body = message.body;
         if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
             if (state->peer_fin_received)
                 fail_transcript(
@@ -560,10 +539,6 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
             );
             return;
         }
-        state->input.erase(
-            state->input.begin(),
-            state->input.begin() + static_cast<std::ptrdiff_t>(consumed)
-        );
         if (state->append) {
             if (kind != MessageKind::RawData || body.size() != state->append->length) {
                 fail_transcript(
@@ -575,11 +550,11 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 );
                 return;
             }
-            submit_transcript(stream_id, kind, body);
+            submit_transcript(stream_id, kind, std::move(body));
             return;
         }
         if (kind != MessageKind::TranscriptAppendHeader) {
-            submit_transcript(stream_id, kind, body);
+            submit_transcript(stream_id, kind, std::move(body));
             return;
         }
         auto header = std::make_shared<remote_exec::wire::TranscriptAppendHeader>();
