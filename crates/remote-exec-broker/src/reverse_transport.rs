@@ -103,14 +103,30 @@ impl ReverseTransportManager {
         broker_id: &str,
         bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
     ) -> anyhow::Result<Option<Self>> {
+        if !config.targets.values().any(|target| target.is_reverse()) {
+            return Ok(None);
+        }
+        let listener_config = config
+            .reverse
+            .as_ref()
+            .context("reverse listener configuration is missing")?;
+        let listener = TcpListener::bind(listener_config.listen).await?;
+        Self::start_on_listener(config, broker_id, bindings, listener)
+            .await
+            .map(Some)
+    }
+
+    async fn start_on_listener(
+        config: &BrokerConfig,
+        broker_id: &str,
+        bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
+        listener: TcpListener,
+    ) -> anyhow::Result<Self> {
         let reverse_targets = config
             .targets
             .iter()
             .filter(|(_, target)| target.is_reverse())
             .collect::<Vec<_>>();
-        if reverse_targets.is_empty() {
-            return Ok(None);
-        }
         let listener_config = config
             .reverse
             .as_ref()
@@ -141,8 +157,8 @@ impl ReverseTransportManager {
             _lifetime: Arc::new(ReverseLifetime(inner.cancel.clone())),
             inner,
         };
-        manager.spawn_acceptor(listener_config).await?;
-        Ok(Some(manager))
+        manager.spawn_acceptor(listener_config, listener).await?;
+        Ok(manager)
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -197,8 +213,11 @@ impl ReverseTransportManager {
             })
     }
 
-    async fn spawn_acceptor(&self, config: ReverseListenerConfig) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(config.listen).await?;
+    async fn spawn_acceptor(
+        &self,
+        config: ReverseListenerConfig,
+        listener: TcpListener,
+    ) -> anyhow::Result<()> {
         let local_addr = listener.local_addr()?;
         tracing::info!(
             listen = %local_addr,
@@ -369,7 +388,7 @@ async fn accept_reverse_connection(
 async fn accept_reverse_io(
     inner: Arc<ReverseTransportInner>,
     mut io: BoxIo,
-    authenticated_principal: Option<(String, String)>,
+    _authenticated_principal: Option<(String, String)>,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
     let registration = read_registration(&mut io).await?;
@@ -378,7 +397,7 @@ async fn accept_reverse_io(
         .get(&registration.target)
         .context("reverse connection registered an unknown target")?;
     #[cfg(feature = "broker-tls")]
-    if let Some((authenticated_target, daemon_principal)) = &authenticated_principal {
+    if let Some((authenticated_target, daemon_principal)) = &_authenticated_principal {
         anyhow::ensure!(
             authenticated_target == &registration.target,
             "reverse TLS client certificate identity does not match registered target"
@@ -514,9 +533,8 @@ mod tests {
     async fn one_live_reverse_transport_exhausts_admission_and_shutdown_joins_it() {
         use remote_exec_proto::generated::contract::{MIN_PROTOCOL_MINOR, MessageKind};
         use remote_exec_proto::wire_contract::{Activate, Activated, InstanceId, Welcome};
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = reserved.local_addr().unwrap();
-        drop(reserved);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let config: BrokerConfig = toml::from_str(&format!(
             "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nregistration_timeout_ms = 1000\nmax_connections = 1\n[targets.reverse-target]\nbase_url = \"reverse://\"\n"
         )).unwrap();
@@ -524,10 +542,10 @@ mod tests {
             "reverse-target".into(),
             crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target"),
         )]);
-        let manager = ReverseTransportManager::start(&config, "broker", &bindings)
-            .await
-            .unwrap()
-            .unwrap();
+        let manager =
+            ReverseTransportManager::start_on_listener(&config, "broker", &bindings, listener)
+                .await
+                .unwrap();
         let mut peer = TcpStream::connect(addr).await.unwrap();
         let (_, registration) = registration_wire();
         peer.write_all(&registration).await.unwrap();
