@@ -23,8 +23,9 @@
 
 namespace {
 
-const unsigned long EXIT_DRAIN_IDLE_MS = 250UL;
-const unsigned long RETIREMENT_RETRY_MS = 250UL;
+const unsigned long POST_EXIT_CLEANUP_DELAY_MS = 250UL;
+const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
+const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
 
 std::atomic<unsigned long> g_next_session_id(1UL);
@@ -178,6 +179,7 @@ struct ExecRetirementWork {
     enum class Phase { Waiting, Deleting, Retry };
     Phase phase = Phase::Waiting;
     EventLoop::Timer retry;
+    unsigned long retry_delay_ms = RETIREMENT_MIN_RETRY_MS;
     std::vector<std::function<void(bool)>> done;
 };
 struct ExecSession {
@@ -931,7 +933,7 @@ void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session)
             session->process_exit = std::make_shared<const remote_exec::wire::ProcessExit>(result);
             if (!session->output_eof && !session->output->discarded())
                 session->drain_timer = session_loop_->add_timer(
-                    platform::monotonic_ms() + EXIT_DRAIN_IDLE_MS,
+                    platform::monotonic_ms() + POST_EXIT_CLEANUP_DELAY_MS,
                     [this, session](EventLoop::TimerKey fired) {
                         if (session->drain_timer.consume(fired))
                             cleanup_process(session);
@@ -1109,12 +1111,14 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
             if (!removed) {
                 work->phase = ExecRetirementWork::Phase::Retry;
                 work->retry = session_loop_->add_timer(
-                    platform::monotonic_ms() + RETIREMENT_RETRY_MS,
+                    platform::monotonic_ms() + work->retry_delay_ms,
                     [this, session, work](EventLoop::TimerKey fired) {
                         if (work->retry.consume(fired))
                             finish_retirement(session);
                     }
                 );
+                work->retry_delay_ms =
+                    std::min(work->retry_delay_ms * 2UL, RETIREMENT_MAX_RETRY_MS);
                 return;
             }
             {
