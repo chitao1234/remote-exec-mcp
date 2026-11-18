@@ -51,6 +51,40 @@ async fn load_http_config_error(dir: &tempfile::TempDir, extra: &str) -> String 
 }
 
 #[tokio::test]
+async fn bundled_daemon_example_loads_with_its_documented_tls_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut example: toml::Value =
+        toml::from_str(include_str!("../../../../configs/daemon.example.toml")).unwrap();
+    example["default_workdir"] = neutral_workdir(&dir);
+    // load may persist an identity, so it must only see this temporary copy.
+    let result = load_config(&dir, toml::to_string(&example).unwrap()).await;
+    #[cfg(feature = "tls")]
+    {
+        let config = result.expect("the maintained daemon example should validate");
+        assert!(matches!(config.transport, DaemonTransport::Tls));
+        assert!(matches!(
+            config.connection_mode,
+            super::DaemonConnectionMode::Listen
+        ));
+        let tls = config
+            .tls
+            .as_ref()
+            .expect("the example supplies mTLS credentials");
+        assert!(!tls.cert_pem.as_os_str().is_empty());
+        assert!(!tls.key_pem.as_os_str().is_empty());
+        assert!(!tls.ca_pem.as_os_str().is_empty());
+    }
+    #[cfg(not(feature = "tls"))]
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains(crate::tls::FEATURE_REQUIRED_MESSAGE),
+        "the mTLS example requires a TLS-enabled daemon build"
+    );
+}
+
+#[tokio::test]
 async fn daemon_id_is_optional_and_must_not_be_empty() {
     let dir = tempfile::tempdir().unwrap();
     let config = load_http_config_with_extra(&dir, "daemon_id = \"daemon-a\"\n")

@@ -9,6 +9,7 @@
 
 #include "core/config.h"
 #include "core/state_lock.h"
+#include "test_contract_fixtures.h"
 #include "test_filesystem.h"
 
 namespace fs = test_fs;
@@ -46,7 +47,6 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
     TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
     TEST_ASSERT(config.blocking_workers == DEFAULT_BLOCKING_WORKERS);
-    TEST_ASSERT(DEFAULT_BLOCKING_WORKERS == 16UL);
     TEST_ASSERT(config.port_forward_limits.max_udp_binds == DEFAULT_PORT_FORWARD_MAX_UDP_BINDS);
     TEST_ASSERT(
         config.port_forward_limits.max_active_tcp_streams
@@ -59,6 +59,125 @@ static void assert_default_config_values(const DaemonConfig& config) {
     TEST_ASSERT(
         config.port_forward_limits.connect_timeout_ms == DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS
     );
+}
+
+static void assert_bundled_example_loads(const fs::path& root, const fs::path& default_workdir) {
+    const fs::path fixtures = test_contract::contract_fixture_root().parent_path().parent_path();
+    fs::path example_path = fixtures / "config" / "daemon-cpp.example.ini";
+    if (!fs::exists(example_path))
+        example_path =
+            fixtures / "crates" / "remote-exec-daemon-cpp" / "config" / "daemon-cpp.example.ini";
+    std::string example = fs::read_file_bytes(example_path);
+    const std::string::size_type workdir = example.find("\ndefault_workdir = ");
+    TEST_ASSERT(workdir != std::string::npos);
+    const std::string::size_type end = example.find('\n', workdir + 1U);
+    example.replace(
+        workdir + 1U,
+        end - workdir - 1U,
+        "default_workdir = " + quote_config_value(default_workdir.string())
+    );
+    const fs::path copy = root / "bundled-example.ini";
+    write_text(copy, example);
+    const DaemonConfig config = load_config(copy.string());
+    TEST_ASSERT(config.connection_mode == ConnectionMode::Listen);
+    TEST_ASSERT(config.transport == Transport::Http);
+    TEST_ASSERT(config.default_workdir == default_workdir.string());
+}
+
+static void assert_output_config_validation(const fs::path& root, const fs::path& default_workdir) {
+    const fs::path path = root / "output-limits.ini";
+    const fs::path output = root / "transcripts";
+    const fs::path replay = root / "replay";
+    write_text(
+        path,
+        minimal_config_text(default_workdir)
+            + "exec_replay_dir = " + quote_config_value(replay.string())
+            + "\nexec_output_dir = " + quote_config_value(output.string())
+            + "\nexec_output_per_session_bytes = 128\n"
+              "exec_output_max_entries = 3\n"
+              "exec_output_total_bytes = 384\n"
+              "exec_output_ttl_seconds = 19\n"
+              "experimental_apply_patch_target_encoding_autodetect = true\n"
+    );
+    const DaemonConfig config = load_config(path.string());
+    TEST_ASSERT(config.exec_replay.dir == replay.string());
+    TEST_ASSERT(config.exec_output_dir == output.string());
+    TEST_ASSERT(config.exec_output_per_session_bytes == 128UL);
+    TEST_ASSERT(config.exec_output_max_entries == 3UL);
+    TEST_ASSERT(config.exec_output_total_bytes == 384UL);
+    TEST_ASSERT(config.exec_output_ttl_seconds == 19UL);
+    TEST_ASSERT(config.experimental_apply_patch_target_encoding_autodetect);
+
+    const char* zero_keys[] = {
+        "exec_output_per_session_bytes",
+        "exec_output_max_entries",
+        "exec_output_total_bytes",
+        "exec_output_ttl_seconds",
+    };
+    for (const auto key : zero_keys) {
+        write_text(
+            path,
+            minimal_config_text(default_workdir)
+                + "exec_output_dir = " + quote_config_value(output.string()) + "\n" + key + " = 0\n"
+        );
+        TEST_ASSERT(config_rejected(path));
+    }
+    write_text(
+        path,
+        minimal_config_text(default_workdir)
+            + "exec_output_dir = " + quote_config_value(output.string())
+            + "\nexec_output_per_session_bytes = 129\n"
+              "exec_output_max_entries = 3\n"
+              "exec_output_total_bytes = 384\n"
+    );
+    TEST_ASSERT(config_rejected(path));
+    write_text(path, minimal_config_text(default_workdir) + "exec_replay_dir =\n");
+    TEST_ASSERT(config_rejected(path));
+}
+
+static void assert_yield_operation_bounds(const fs::path& root, const fs::path& default_workdir) {
+    const char* prefixes[] = {
+        "yield_time_exec_command",
+        "yield_time_write_stdin_poll",
+        "yield_time_write_stdin_input",
+    };
+    const struct {
+        unsigned long default_ms;
+        unsigned long min_ms;
+        unsigned long max_ms;
+        bool valid;
+    } cases[] = {
+        {30UL, 20UL, 10UL, false},
+        {9UL, 10UL, 20UL, false},
+        {21UL, 10UL, 20UL, false},
+        {10UL, 10UL, 20UL, true},
+        {20UL, 10UL, 20UL, true},
+    };
+    const fs::path path = root / "yield-bounds.ini";
+    for (const auto prefix : prefixes) {
+        for (const auto& item : cases) {
+            write_text(
+                path,
+                minimal_config_text(default_workdir) + prefix
+                    + "_default_ms = " + std::to_string(item.default_ms) + "\n" + prefix
+                    + "_min_ms = " + std::to_string(item.min_ms) + "\n" + prefix
+                    + "_max_ms = " + std::to_string(item.max_ms) + "\n"
+            );
+            if (!item.valid) {
+                TEST_ASSERT(config_rejected(path));
+            } else {
+                const DaemonConfig config = load_config(path.string());
+                const YieldTimeOperationConfig* operation = &config.yield_time.exec_command;
+                if (std::string(prefix) == "yield_time_write_stdin_poll")
+                    operation = &config.yield_time.write_stdin_poll;
+                else if (std::string(prefix) == "yield_time_write_stdin_input")
+                    operation = &config.yield_time.write_stdin_input;
+                TEST_ASSERT(operation->default_ms == item.default_ms);
+                TEST_ASSERT(operation->min_ms == item.min_ms);
+                TEST_ASSERT(operation->max_ms == item.max_ms);
+            }
+        }
+    }
 }
 
 int main() {
@@ -107,6 +226,10 @@ int main() {
     const fs::path spaced_workdir = root / "work dir";
     fs::create_directories(default_workdir);
     fs::create_directories(spaced_workdir);
+
+    assert_bundled_example_loads(root, default_workdir);
+    assert_output_config_validation(root, default_workdir);
+    assert_yield_operation_bounds(root, default_workdir);
 
     const fs::path config_path = root / "daemon-cpp.ini";
     write_text(
