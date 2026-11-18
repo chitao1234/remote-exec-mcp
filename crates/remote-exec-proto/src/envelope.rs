@@ -26,7 +26,7 @@ pub fn encode_frame(kind: MessageKind, body: &[u8]) -> Result<Vec<u8>, EnvelopeE
 /// The small prefix is independent of the owned message payload.
 pub fn encode_header(kind: MessageKind, body_len: usize) -> Result<Vec<u8>, EnvelopeError> {
     let total = body_len.checked_add(1).ok_or(EnvelopeError::TooLarge)?;
-    if total as u64 > limits::MAX_ENVELOPE_BYTES {
+    if total as u64 > kind.max_envelope_bytes() {
         return Err(EnvelopeError::TooLarge);
     }
     let mut out = Vec::with_capacity(11);
@@ -38,11 +38,15 @@ pub fn encode_header(kind: MessageKind, body_len: usize) -> Result<Vec<u8>, Enve
 /// Decode one frame. Returns the kind, the body, and the bytes consumed.
 pub fn decode_frame(bytes: &[u8]) -> Result<(MessageKind, &[u8], usize), EnvelopeError> {
     let (length, prefix) = decode_length(bytes)?;
+    let kind = MessageKind::from_id(*bytes.get(prefix).ok_or(EnvelopeError::Truncated)?)
+        .ok_or(EnvelopeError::InvalidKind)?;
+    if length as u64 > kind.max_envelope_bytes() {
+        return Err(EnvelopeError::TooLarge);
+    }
     let end = prefix.checked_add(length).ok_or(EnvelopeError::TooLarge)?;
     if bytes.len() < end {
         return Err(EnvelopeError::Truncated);
     }
-    let kind = MessageKind::from_id(bytes[prefix]).ok_or(EnvelopeError::InvalidKind)?;
     Ok((kind, &bytes[prefix + 1..end], end))
 }
 
@@ -72,7 +76,7 @@ pub fn decode_length(bytes: &[u8]) -> Result<(usize, usize), EnvelopeError> {
             if index > 0 && byte == 0 {
                 return Err(EnvelopeError::InvalidVarint);
             }
-            if value == 0 || value > limits::MAX_ENVELOPE_BYTES {
+            if value == 0 || value > limits::MAX_MESSAGE_BYTES {
                 return Err(EnvelopeError::TooLarge);
             }
             let length = usize::try_from(value).map_err(|_| EnvelopeError::TooLarge)?;
@@ -117,5 +121,30 @@ mod tests {
             Err(EnvelopeError::InvalidKind)
         );
         assert_eq!(decode_frame(&[0x00]), Err(EnvelopeError::TooLarge));
+    }
+
+    #[test]
+    fn image_envelope_allowance_does_not_expand_other_message_types() {
+        let large_body = 20 * 1024 * 1024;
+        let header = super::encode_header(MessageKind::ImageReadResponse, large_body).unwrap();
+        assert_eq!(super::decode_length(&header).unwrap().0, large_body + 1);
+        assert_eq!(decode_frame(&header), Err(EnvelopeError::Truncated));
+        for kind in [
+            MessageKind::RawData,
+            MessageKind::PatchApplyRequest,
+            MessageKind::FileReadResponse,
+        ] {
+            assert_eq!(
+                super::encode_header(kind, large_body),
+                Err(EnvelopeError::TooLarge)
+            );
+            let mut wrong_kind = header.clone();
+            *wrong_kind.last_mut().unwrap() = kind.id();
+            assert_eq!(decode_frame(&wrong_kind), Err(EnvelopeError::TooLarge));
+        }
+        assert_eq!(
+            super::encode_header(MessageKind::ImageReadResponse, 32 * 1024 * 1024),
+            Err(EnvelopeError::TooLarge)
+        );
     }
 }

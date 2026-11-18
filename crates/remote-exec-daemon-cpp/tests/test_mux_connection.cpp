@@ -4160,10 +4160,13 @@ void test_transcript_quota_details_over_mux() {
 #ifndef _WIN32
 #include "test_exec_abandon.h"
 #endif
+#include "test_file_limits.h"
 #include "test_forward_backpressure.h"
+#include "test_image_limits.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
 #include "test_mux_transcript_lifecycle.h"
+#include "test_rpc_backpressure.h"
 #include "test_transfer_lifecycle.h"
 
 int main(int argc, char** argv) {
@@ -4205,6 +4208,9 @@ int main(int argc, char** argv) {
     test_pool_preserves_admitted_cleanup_when_full_and_stopping();
     test_mux_transcript_lifecycle();
     run_transfer_lifecycle_tests();
+    run_file_limit_tests();
+    run_image_limit_tests();
+    run_rpc_backpressure_tests();
     test_consumed_source_chunks_release_real_storage();
     test_driver_retry_budget_and_fair_pump();
     test_candidate_commit_fences_queued_rpc_without_renewing_owner();

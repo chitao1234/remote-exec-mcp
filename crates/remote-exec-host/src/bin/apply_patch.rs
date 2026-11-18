@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use remote_exec_host::{
     HostPortForwardLimits, HostRuntimeConfig, ProcessEnvironment, PtyMode, YieldTimeConfig,
-    build_runtime_state, patch::PatchApplyFailure,
+    build_runtime_state,
+    patch::{MAX_PATCH_INPUT_BYTES, PatchApplyFailure},
 };
 use remote_exec_proto::rpc::PatchApplyRequest;
 use remote_exec_proto::transfer::TransferLimits;
@@ -62,10 +63,18 @@ async fn run(args: Vec<OsString>) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let mut patch = String::new();
+    let mut patch = Vec::new();
     io::stdin()
-        .read_to_string(&mut patch)
+        .take(MAX_PATCH_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut patch)
         .map_err(|error| anyhow::anyhow!("reading patch from standard input: {error}"))?;
+    if patch.len() > MAX_PATCH_INPUT_BYTES {
+        return Err(
+            anyhow::anyhow!("patch input exceeds the {MAX_PATCH_INPUT_BYTES}-byte limit").into(),
+        );
+    }
+    let patch = String::from_utf8(patch)
+        .map_err(|error| anyhow::anyhow!("decoding patch from standard input: {error}"))?;
 
     let workdir = env::current_dir().map_err(anyhow::Error::from)?;
     let state = Arc::new(build_runtime_state(local_config(workdir))?);

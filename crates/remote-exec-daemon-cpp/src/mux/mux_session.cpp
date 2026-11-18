@@ -403,6 +403,7 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
+    replies_.erase(stream_id);
     cancel_rpc_timer(stream_id);
     cancel_forward_request(stream_id);
     switch (stream_role(stream_id)) {
@@ -463,6 +464,7 @@ void MuxSession::on_connection_closed() {
         if (request.second.interest)
             request.second.interest->cancel();
     streams_.clear();
+    replies_.clear();
     handshake_input_.clear();
     if (forward_) {
         forward_->close();
@@ -1118,6 +1120,8 @@ void MuxSession::begin_exec_output(const std::shared_ptr<ExecAttachState>& state
 void MuxSession::on_stream_writable(std::uint32_t stream_id) {
     if (closed_)
         return;
+    if (!flush_replies(stream_id))
+        return;
     switch (stream_role(stream_id)) {
     case StreamRole::Export:
     case StreamRole::Import:
@@ -1142,6 +1146,10 @@ void MuxSession::on_stream_writable(std::uint32_t stream_id) {
 }
 
 void MuxSession::flush_exec_output(const std::shared_ptr<ExecAttachState>& state) {
+    // A blocked ExecOpened still owns the first bytes on this stream. Only a
+    // writable notification retries it; source output must not overtake it.
+    if (replies_.count(state->stream_id))
+        return;
     while (!state->pending.empty()) {
         auto& frame = state->pending.front();
         const bool terminal = frame.kind == remote_exec::contract::MessageKind::ExecTerminal
@@ -1679,19 +1687,41 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
         }
         return;
     }
-    if (options_.send) {
-        const auto accepted = options_.send(stream_id, encoded, finish);
-        // These one-shot response producers have no continuation to retain a
-        // rejected batch; fail this stream explicitly instead of dropping data.
-        if (accepted == MuxSendResult::Backpressured && options_.reset) {
-            const std::weak_ptr<MuxSession> weak = shared_from_this();
-            options_.loop->post([weak, stream_id]() {
-                if (const auto self = weak.lock())
-                    if (!self->closed_ && self->options_.reset)
-                        self->options_.reset(stream_id);
-            });
+    if (!options_.send)
+        return;
+    auto found = replies_.find(stream_id);
+    if (found != replies_.end()) {
+        if (!found->second.back().finish)
+            found->second.push_back({std::move(encoded), finish});
+        return;
+    }
+    if (options_.send(stream_id, encoded, finish) == MuxSendResult::Backpressured)
+        replies_[stream_id].push_back({std::move(encoded), finish});
+}
+
+bool MuxSession::flush_replies(std::uint32_t stream_id) {
+    const auto found = replies_.find(stream_id);
+    if (found == replies_.end())
+        return true;
+    auto& replies = found->second;
+    while (!replies.empty()) {
+        auto& reply = replies.front();
+        const auto result = options_.send(stream_id, reply.bytes, reply.finish);
+        if (result == MuxSendResult::Backpressured)
+            return false;
+        if (result == MuxSendResult::Closed) {
+            replies_.erase(found);
+            return false;
+        }
+        const bool finish = reply.finish;
+        replies.pop_front();
+        if (finish) {
+            replies_.erase(found);
+            return false;
         }
     }
+    replies_.erase(found);
+    return true;
 }
 
 void MuxSession::request_close() {

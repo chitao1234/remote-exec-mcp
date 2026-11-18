@@ -80,6 +80,9 @@ const remote_exec::contract::ErrorSpec* image_spec(ImageRpcCode code) {
     case ImageRpcCode::DecodeFailed:
         variant = "ImageDecodeFailed";
         break;
+    case ImageRpcCode::LimitExceeded:
+        variant = "ImageLimitExceeded";
+        break;
     case ImageRpcCode::Internal:
         variant = "Internal";
         break;

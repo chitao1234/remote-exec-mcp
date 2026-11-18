@@ -209,6 +209,8 @@ Edit:
 Set `workdir` when using a relative path. Use the returned image content for
 inspection, and use `remote_exec_command` on the same target to convert an
 unsupported format when necessary.
+If `image_limit_exceeded` is returned, resize or crop the image, or recompress it
+on that target, then read the resulting file. `detail` does not bypass limits.
 
 ### `remote_transfer_files`
 

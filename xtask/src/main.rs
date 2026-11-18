@@ -63,6 +63,8 @@ struct MessageSpec {
     payload: Option<String>,
     #[serde(default)]
     encoding: MessageEncoding,
+    #[serde(default)]
+    max_envelope_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -218,6 +220,11 @@ fn validate(contract: &Contract) -> Result<()> {
         if !valid_ident(&message.name) {
             bail!("invalid message name `{}`", message.name);
         }
+        if let Some(limit) = message.max_envelope_bytes {
+            if limit == 0 {
+                bail!("invalid envelope limit for {}", message.name);
+            }
+        }
         if message.id == 0 {
             bail!("message `{}` has id 0", message.name);
         }
@@ -235,6 +242,16 @@ fn validate(contract: &Contract) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn max_message_bytes(contract: &Contract) -> u64 {
+    contract
+        .message
+        .iter()
+        .filter_map(|message| message.max_envelope_bytes)
+        .chain(contract.limits.get("max_envelope_bytes").copied())
+        .max()
+        .unwrap_or(1)
 }
 
 fn render_rust(contract: &Contract) -> String {
@@ -262,6 +279,10 @@ fn render_rust(contract: &Contract) -> String {
             upper_snake(name)
         ));
     }
+    out.push_str(&format!(
+        "    pub const MAX_MESSAGE_BYTES: u64 = {};\n",
+        max_message_bytes(contract)
+    ));
     out.push_str("}\n\n");
 
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n");
@@ -271,6 +292,16 @@ fn render_rust(contract: &Contract) -> String {
     }
     out.push_str("}\n\n");
     out.push_str("impl MessageKind {\n");
+    out.push_str("    pub fn max_envelope_bytes(self) -> u64 {\n        match self {\n");
+    for message in &contract.message {
+        if let Some(limit) = message.max_envelope_bytes {
+            out.push_str(&format!(
+                "            Self::{} => {},\n",
+                message.name, limit
+            ));
+        }
+    }
+    out.push_str("            _ => limits::MAX_ENVELOPE_BYTES,\n        }\n    }\n\n");
     out.push_str("    pub fn id(self) -> u8 {\n        match self {\n");
     for message in &contract.message {
         out.push_str(&format!(
@@ -416,12 +447,26 @@ fn render_cpp(contract: &Contract) -> String {
         ));
     }
     out.push_str("}  // namespace limits\n\n");
+    out.push_str(&format!(
+        "constexpr std::uint64_t kMaxMessageBytes = {}ULL;\n\n",
+        max_message_bytes(contract)
+    ));
 
     out.push_str("enum class MessageKind {\n");
     for message in &contract.message {
         out.push_str(&format!("    {},\n", message.name));
     }
     out.push_str("};\n\n");
+    out.push_str("inline std::uint64_t message_max_envelope_bytes(MessageKind kind) {\n    switch (kind) {\n");
+    for message in &contract.message {
+        if let Some(limit) = message.max_envelope_bytes {
+            out.push_str(&format!(
+                "        case MessageKind::{}: return {}ULL;\n",
+                message.name, limit
+            ));
+        }
+    }
+    out.push_str("        default: break;\n    }\n    return limits::kMaxEnvelopeBytes;\n}\n\n");
     out.push_str("inline std::uint8_t message_kind_id(MessageKind kind) {\n");
     out.push_str("    switch (kind) {\n");
     for message in &contract.message {

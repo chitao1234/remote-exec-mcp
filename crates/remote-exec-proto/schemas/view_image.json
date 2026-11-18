@@ -11,6 +11,7 @@
       "default": null
     },
     "path": {
+      "description": "Image path. The endpoint returns PNG/JPEG/WebP bytes unchanged and\nrejects images that exceed its image-specific size or dimension limits.",
       "type": "string"
     },
     "target": {

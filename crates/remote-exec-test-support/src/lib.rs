@@ -1,4 +1,5 @@
 pub mod certs;
+pub mod images;
 pub mod process;
 pub mod store_fixture;
 pub mod test_helpers;

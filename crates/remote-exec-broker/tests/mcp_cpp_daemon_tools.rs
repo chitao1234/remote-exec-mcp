@@ -19,6 +19,49 @@ yield_time_write_stdin_input_min_ms = 1\n";
 
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn patch_size_errors_preserve_completed_paths_and_allow_large_file_deletion() {
+    let fixture = CppDaemonBrokerFixture::spawn().await;
+    let oversized = fixture.daemon_workdir().join("oversized.txt");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let rejected = fixture.client.call_tool("apply_patch", &serde_json::json!({
+        "target": CPP_TARGET,
+        "input": "*** Begin Patch\n*** Add File: first.txt\n+kept\n*** Update File: oversized.txt\n@@\n-old\n+new\n*** End Patch\n",
+    })).await.unwrap();
+    assert_tool_error(&rejected, "patch_limit_exceeded");
+    assert_eq!(
+        rejected.structured_content["error"]["details"]["updated_paths"],
+        serde_json::json!(["A first.txt"])
+    );
+    assert!(rejected.text_output.contains("A first.txt"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.daemon_workdir().join("first.txt")).unwrap(),
+        "kept\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&oversized).unwrap().len(),
+        16 * 1024 * 1024 + 1
+    );
+    let deleted = fixture
+        .client
+        .call_tool(
+            "apply_patch",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "input": "*** Begin Patch\n*** Delete File: oversized.txt\n*** End Patch\n",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&deleted, "apply_patch");
+    assert!(!oversized.exists());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn public_tools_smoke_against_real_cpp_daemon() {
     let fixture =
         CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await;
@@ -840,5 +883,73 @@ async fn mux_cpp_daemon_streams_running_exec_output() {
         transcript.len(),
         std::fs::metadata(&output_path)
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn view_image_cpp_keeps_large_and_exact_limit_images_in_one_content_block() {
+    use remote_exec_test_support::images::{large_png, png_at_file_size};
+
+    let fixture = CppDaemonBrokerFixture::spawn().await;
+    let path = fixture.daemon_workdir().join("large.png");
+    for original in [large_png().to_vec(), png_at_file_size(20 * 1024 * 1024)] {
+        std::fs::write(&path, &original).unwrap();
+        let result = fixture
+            .client
+            .call_tool(
+                "view_image",
+                &serde_json::json!({
+                    "target": CPP_TARGET,
+                    "path": path.display().to_string(),
+                    "detail": "original",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_tool_ok(&result, "view_image");
+        assert!(result.text_output.is_empty());
+        assert!(result.structured_content.is_null());
+        support::assert_single_png_content(&result.raw_content, &original);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn view_image_cpp_reports_image_limits_without_publishing_an_image() {
+    use remote_exec_test_support::images::{blank_png, png_at_file_size};
+
+    let fixture = CppDaemonBrokerFixture::spawn().await;
+    let path = fixture.daemon_workdir().join("limited.png");
+    for original in [
+        png_at_file_size(20 * 1024 * 1024 + 1),
+        blank_png(8001, 1),
+        blank_png(4096, 4097),
+    ] {
+        std::fs::write(&path, original).unwrap();
+        let result = fixture
+            .client
+            .call_tool(
+                "view_image",
+                &serde_json::json!({
+                    "target": CPP_TARGET,
+                    "path": path.display().to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_tool_error(&result, "image_limit_exceeded");
+        assert_eq!(
+            result.structured_content["error"]["kind"],
+            "resource_exhausted"
+        );
+        assert!(
+            result
+                .raw_content
+                .iter()
+                .all(|content| content["type"] == "text")
+        );
+    }
     fixture.shutdown().await;
 }

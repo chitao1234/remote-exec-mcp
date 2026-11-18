@@ -34,6 +34,23 @@ pub mod test_helpers {
 )]
 pub use spawners::spawn_broker_with_plain_mux_stub_daemon;
 
+/// A view_image result publishes one image, without a duplicate text/data URL.
+pub fn assert_single_png_content(content: &[serde_json::Value], expected: &[u8]) {
+    use base64::Engine;
+
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["type"], "input_image");
+    let encoded = content[0]["image_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("data:image/png;base64,")
+        .expect("PNG data URL");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert!(decoded == expected, "image bytes were changed in transit");
+}
+
 pub fn assert_correlated_tool_error(
     error: &str,
     tool: &str,

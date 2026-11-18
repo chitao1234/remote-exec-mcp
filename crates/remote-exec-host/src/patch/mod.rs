@@ -6,7 +6,7 @@ mod verify;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode};
 
@@ -18,6 +18,9 @@ use crate::{
 
 const LF: &str = "\n";
 const CRLF: &str = "\r\n";
+
+pub const MAX_PATCH_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PATCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct PatchApplyFailure {
@@ -31,7 +34,19 @@ pub async fn apply_patch_local(
 ) -> Result<PatchApplyResponse, HostRpcError> {
     apply_patch_local_detailed(state, req)
         .await
-        .map_err(|failure| failure.error)
+        .map_err(|failure| {
+            if failure.updated_paths.is_empty() {
+                return failure.error;
+            }
+            let mut error = failure
+                .error
+                .with_details(serde_json::json!({"updated_paths": failure.updated_paths}));
+            error
+                .message
+                .push_str("\nPartial success. Updated the following files:\n");
+            error.message.push_str(&failure.updated_paths.join("\n"));
+            error
+        })
 }
 
 pub async fn apply_patch_local_detailed(
@@ -43,6 +58,14 @@ pub async fn apply_patch_local_detailed(
             RpcErrorCode::PatchDisabled,
             "apply_patch is disabled by daemon config",
         )));
+    }
+    if req.patch.len() > MAX_PATCH_INPUT_BYTES {
+        return Err(PatchApplyFailure::without_updates(
+            PatchError::limit_exceeded(format!(
+                "patch input exceeds the {MAX_PATCH_INPUT_BYTES}-byte limit"
+            ))
+            .into(),
+        ));
     }
     tracing::info!(
         target = %state.config.target,
@@ -248,8 +271,9 @@ async fn read_patch_text(
     path: &crate::host_path::ResolvedHostPath,
 ) -> Result<crate::text_file::TextFile, PatchError> {
     let mut file = authority.open_read(path).await?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await?;
+    enforce_patch_file_bytes(path.path(), file.metadata().await?.len())?;
+    let bytes = crate::bounded_read::read_up_to(&mut file, MAX_PATCH_FILE_BYTES + 1).await?;
+    enforce_patch_file_bytes(path.path(), bytes.len() as u64)?;
     Ok(crate::text_file::TextFile::from_bytes(
         bytes,
         state
@@ -263,10 +287,23 @@ async fn write_patch_file(
     path: &crate::host_path::ResolvedHostPath,
     create_parent: bool,
     content: &[u8],
-) -> Result<(), std::io::Error> {
+) -> Result<(), PatchError> {
+    // Reject the final encoded bytes before opening a target for truncation.
+    enforce_patch_file_bytes(path.path(), content.len() as u64)?;
     let mut file = authority.open_write(path, create_parent).await?;
     file.write_all(content).await?;
-    file.flush().await
+    file.flush().await?;
+    Ok(())
+}
+
+fn enforce_patch_file_bytes(path: &Path, bytes: u64) -> Result<(), PatchError> {
+    if bytes > MAX_PATCH_FILE_BYTES {
+        return Err(PatchError::limit_exceeded(format!(
+            "patch file `{}` exceeds the {MAX_PATCH_FILE_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn detect_line_ending(text: &str) -> &'static str {

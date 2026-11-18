@@ -130,10 +130,21 @@ int run(int argc, char* argv[]) {
         throw std::runtime_error("unexpected argument; run `apply_patch --help` for usage");
     }
 
-    const std::string patch(
-        (std::istreambuf_iterator<char>(std::cin)),
-        std::istreambuf_iterator<char>()
-    );
+    std::string patch;
+    char buffer[8192];
+    while (std::cin) {
+        const auto wanted =
+            std::min<std::size_t>(sizeof(buffer), PATCH_MAX_INPUT_BYTES - patch.size() + 1U);
+        std::cin.read(buffer, static_cast<std::streamsize>(wanted));
+        const auto received = static_cast<std::size_t>(std::cin.gcount());
+        if (received > PATCH_MAX_INPUT_BYTES - patch.size()) {
+            throw PatchLimitError("patch input exceeds the 4 MiB limit");
+        }
+        patch.append(buffer, received);
+    }
+    if (std::cin.bad()) {
+        throw std::runtime_error("unable to read patch from standard input");
+    }
     const PatchApplyResult result = apply_patch(".", patch);
     write_stdout(result.output);
     return 0;

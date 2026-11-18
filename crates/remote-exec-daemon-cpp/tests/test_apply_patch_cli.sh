@@ -78,3 +78,18 @@ grep -F 'A created-before-error.txt' "$test_root/partial.stdout"
 grep -F 'failed to add `blocked/child-after-error.txt`:' "$test_root/partial.stderr"
 test "$(cat "$test_root/created-before-error.txt")" = 'created'
 test "$(cat "$test_root/blocked")" = 'not a directory'
+
+# CLI admission must stop after the input budget, before parsing or applying
+# any action, rather than reading an arbitrarily large stdin until EOF.
+dd if=/dev/zero of="$test_root/oversized.patch" bs=1048576 count=4 2>/dev/null
+printf 'x' >> "$test_root/oversized.patch"
+set +e
+(
+    cd "$test_root"
+    "$apply_patch_binary" < "$test_root/oversized.patch" > "$test_root/limit.stdout" 2> "$test_root/limit.stderr"
+)
+limit_status=$?
+set -e
+test "$limit_status" -eq 1
+test ! -s "$test_root/limit.stdout"
+grep -F 'patch input exceeds the 4 MiB limit' "$test_root/limit.stderr"

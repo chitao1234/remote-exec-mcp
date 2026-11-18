@@ -5,7 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use image::{GenericImageView, ImageFormat};
+use remote_exec_proto::generated::{contract::MessageKind, messages::rpc};
 use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
+use remote_exec_test_support::images::{blank_png, large_png, png_at_file_size};
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 async fn write_png(path: &Path, width: u32, height: u32) {
@@ -73,6 +75,126 @@ async fn image_read_preserves_large_passthrough_bytes_by_default() {
     assert_eq!(mime, "image/webp");
     assert_eq!(returned, original);
     assert_eq!(response.detail, None);
+}
+
+#[tokio::test]
+async fn image_read_round_trips_real_large_png_and_exact_image_byte_limit() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    // Use typed responses here: converting a 20 MiB binary fixture through a
+    // JSON array would amplify test memory without exercising production I/O.
+    for original in [large_png().to_vec(), png_at_file_size(20 * 1024 * 1024)] {
+        assert!(original.len() > 8 * 1024 * 1024);
+        tokio::fs::write(fixture.workdir.join("large.png"), &original)
+            .await
+            .unwrap();
+        let mut stream = mux
+            .write_request(
+                MessageKind::ImageReadRequest,
+                &ImageReadRequest {
+                    path: "large.png".into(),
+                    workdir: None,
+                    detail: Some("original".into()),
+                },
+            )
+            .await;
+        let response = remote_exec_mux::read_response_tlv::<rpc::ImageRead>(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(response.mime_type, "image/png");
+        assert_eq!(response.detail.as_deref(), Some("original"));
+        assert!(response.bytes.0 == original, "original image bytes changed");
+    }
+    drop(mux);
+}
+
+#[tokio::test]
+async fn image_read_rejects_one_byte_above_image_limit_and_stays_usable() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("oversized.png");
+    tokio::fs::write(&path, large_png()).await.unwrap();
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap()
+        .set_len(20 * 1024 * 1024 + 1)
+        .await
+        .unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/image/read",
+            &ImageReadRequest {
+                path: "oversized.png".into(),
+                workdir: None,
+                detail: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "image_limit_exceeded");
+    assert!(error.message.contains("20971520"));
+    tokio::fs::write(&path, blank_png(2, 2)).await.unwrap();
+    let response = fixture
+        .rpc::<_, ImageReadResponse>(
+            "/v1/image/read",
+            &ImageReadRequest {
+                path: "oversized.png".into(),
+                workdir: None,
+                detail: None,
+            },
+        )
+        .await;
+    assert_eq!(response.mime_type, "image/png");
+}
+
+#[tokio::test]
+async fn small_encoded_images_still_enforce_dimension_and_total_pixel_limits() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    for (width, height) in [(8001, 1), (4096, 4097)] {
+        let original = blank_png(width, height);
+        assert!(original.len() < 1024 * 1024);
+        tokio::fs::write(fixture.workdir.join("dimensions.png"), original)
+            .await
+            .unwrap();
+        let error = fixture
+            .rpc_error(
+                "/v1/image/read",
+                &ImageReadRequest {
+                    path: "dimensions.png".into(),
+                    workdir: None,
+                    detail: Some("original".into()),
+                },
+            )
+            .await;
+        assert_eq!(error.wire_code(), "image_limit_exceeded");
+    }
+}
+
+#[tokio::test]
+async fn image_conversion_has_a_separate_source_byte_budget() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("oversized.bmp");
+    write_image(&path, 2, 2, ImageFormat::Bmp).await;
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .await
+        .unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/image/read",
+            &ImageReadRequest {
+                path: "oversized.bmp".into(),
+                workdir: None,
+                detail: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "image_limit_exceeded");
+    assert!(error.message.contains("16777216"));
 }
 
 #[tokio::test]

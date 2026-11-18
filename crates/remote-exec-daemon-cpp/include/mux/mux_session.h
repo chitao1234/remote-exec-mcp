@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -189,6 +190,7 @@ private:
         mux_session_detail::EncodedMessage message,
         bool finish
     );
+    bool flush_replies(std::uint32_t stream_id);
     void request_close();
     mux_session_detail::EncodedMessage welcome_message() const;
 
@@ -203,6 +205,13 @@ private:
     remote_exec::mux::EnvelopeReader handshake_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
+    // An egress queue, independent of whether the producer has retired its
+    // request handler or transferred the stream to exec output.
+    struct Reply {
+        OwnedBytes bytes;
+        bool finish;
+    };
+    std::map<std::uint32_t, std::deque<Reply>> replies_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;

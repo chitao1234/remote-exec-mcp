@@ -194,7 +194,7 @@ mod tests {
             broker_id: "broker-a".into(),
         };
         let mut encoded = encode_hello(&hello).unwrap();
-        encoded[8] = 2;
+        encoded[8] ^= 1;
         assert!(matches!(
             decode_hello(&encoded),
             Err(HandshakeCodecError::UnsupportedMajor)

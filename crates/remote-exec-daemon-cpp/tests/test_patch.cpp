@@ -100,8 +100,93 @@ static void assert_multibyte_utf8_detection() {
 }
 #endif
 
+static void assert_patch_size_limits(const fs::path& root) {
+    const std::string prefix = "*** Begin Patch\n*** Add File: exact-input.txt\n+";
+    const std::string suffix = "\n*** End Patch\n";
+    const std::string exact_input =
+        prefix + std::string(PATCH_MAX_INPUT_BYTES - prefix.size() - suffix.size(), 'a') + suffix;
+    TEST_ASSERT(exact_input.size() == PATCH_MAX_INPUT_BYTES);
+    TEST_ASSERT(apply_patch(root.string(), exact_input).updated_paths.size() == 1U);
+
+    bool limited = false;
+    try {
+        apply_patch(root.string(), exact_input + "\n");
+    } catch (const PatchLimitError&) {
+        limited = true;
+    }
+    TEST_ASSERT(limited);
+
+    const auto boundary = root / "file-at-limit.txt";
+    std::string contents = "old\n" + std::string(PATCH_MAX_FILE_BYTES - 5U, 'x') + "\n";
+    write_text(boundary, contents);
+    const auto exact_update = apply_patch(
+        root.string(),
+        "*** Begin Patch\n*** Update File: file-at-limit.txt\n@@\n-old\n+new\n*** End Patch\n"
+    );
+    TEST_ASSERT(exact_update.updated_paths.size() == 1U);
+    contents.replace(0U, 3U, "new");
+    TEST_ASSERT(read_text(boundary) == contents);
+    // The original file fits, but the result does not. It must be rejected
+    // before opening/truncating that file, including a move's destination.
+    limited = false;
+    try {
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Update File: file-at-limit.txt\n@@\n-new\n+new\n+extra\n*** End "
+            "Patch\n"
+        );
+    } catch (const PatchLimitError&) {
+        limited = true;
+    }
+    TEST_ASSERT(limited);
+    TEST_ASSERT(read_text(boundary) == contents);
+    const auto destination = root / "move-limit-destination.txt";
+    write_text(destination, "keep destination\n");
+    limited = false;
+    try {
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Update File: file-at-limit.txt\n"
+            "*** Move to: move-limit-destination.txt\n@@\n-new\n+new\n+extra\n*** End Patch\n"
+        );
+    } catch (const PatchLimitError&) {
+        limited = true;
+    }
+    TEST_ASSERT(limited);
+    TEST_ASSERT(read_text(boundary) == contents);
+    TEST_ASSERT(read_text(destination) == "keep destination\n");
+
+    const auto oversized = root / "file-over-limit.txt";
+    contents.push_back('!');
+    write_text(oversized, contents);
+    limited = false;
+    try {
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Add File: before-limit.txt\n+kept\n"
+            "*** Update File: file-over-limit.txt\n@@\n-new\n+changed\n*** End Patch\n"
+        );
+    } catch (const PatchApplyPartialError& error) {
+        limited = error.limit_exceeded();
+        TEST_ASSERT(error.updated_paths() == std::vector<std::string>({"A before-limit.txt"}));
+    }
+    TEST_ASSERT(limited);
+    TEST_ASSERT(read_text(root / "before-limit.txt") == "kept\n");
+    TEST_ASSERT(read_text(oversized) == contents);
+    TEST_ASSERT(
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Delete File: file-over-limit.txt\n*** End Patch\n"
+        )
+            .updated_paths.size()
+        == 1U
+    );
+    TEST_ASSERT(!fs::exists(oversized));
+}
+
 int main() {
     const fs::path root = make_test_root();
+    assert_patch_size_limits(root);
 
     write_text(root / "hello.txt", "hello\n");
     const std::string update_patch = "*** Begin Patch\n"

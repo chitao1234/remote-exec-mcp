@@ -5,7 +5,7 @@
 
 [protocol]
 magic = "REXIDTLV"
-major = 1
+major = 2
 min_minor = 0
 max_minor = 0
 
@@ -254,6 +254,11 @@ wire = "image_decode_failed"
 kind = "invalid_input"
 
 [[error]]
+variant = "ImageLimitExceeded"
+wire = "image_limit_exceeded"
+kind = "resource_exhausted"
+
+[[error]]
 variant = "ImageDisabled"
 wire = "image_disabled"
 kind = "unsupported"
@@ -307,6 +312,11 @@ kind = "invalid_input"
 variant = "PatchFailed"
 wire = "patch_failed"
 kind = "invalid_input"
+
+[[error]]
+variant = "PatchLimitExceeded"
+wire = "patch_limit_exceeded"
+kind = "resource_exhausted"
 
 [[error]]
 variant = "FileMissing"
@@ -539,6 +549,7 @@ payload = "rpc::ImageReadRequest"
 
 [[message]]
 name = "ImageReadResponse"
+max_envelope_bytes = 33554432
 id = 41
 payload = "rpc::ImageReadResponse"
 

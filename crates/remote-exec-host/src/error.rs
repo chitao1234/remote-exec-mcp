@@ -123,6 +123,7 @@ define_domain_error!(
         missing => Missing => RpcErrorCode::ImageMissing,
         not_file => NotFile => RpcErrorCode::ImageNotFile,
         decode_failed => DecodeFailed => RpcErrorCode::ImageDecodeFailed,
+        limit_exceeded => LimitExceeded => RpcErrorCode::ImageLimitExceeded,
         internal => Internal => RpcErrorCode::Internal,
     }
 );
@@ -134,6 +135,7 @@ define_domain_error!(
     {
         sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
         failed => Failed => RpcErrorCode::PatchFailed,
+        limit_exceeded => LimitExceeded => RpcErrorCode::PatchLimitExceeded,
         internal => Internal => RpcErrorCode::Internal,
     }
 );

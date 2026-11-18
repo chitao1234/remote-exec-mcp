@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
+image = { workspace = true }
 remote-exec-mux = { path = "../remote-exec-mux" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "input": {
+      "description": "Patch text. Earlier successful operations remain applied after a later\noperation fails, including when that endpoint rejects an oversized file.",
       "type": "string"
     },
     "target": {

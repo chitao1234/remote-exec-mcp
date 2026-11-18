@@ -26,6 +26,7 @@ enum class ImageRpcCode {
     Missing,
     NotFile,
     DecodeFailed,
+    LimitExceeded,
     Internal,
 };
 

@@ -1,10 +1,19 @@
 #pragma once
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 class PathAuthority;
+
+const std::size_t PATCH_MAX_INPUT_BYTES = 4U * 1024U * 1024U;
+const std::size_t PATCH_MAX_FILE_BYTES = 16U * 1024U * 1024U;
+
+class PatchLimitError : public std::runtime_error {
+public:
+    explicit PatchLimitError(const std::string& message) : std::runtime_error(message) {}
+};
 
 struct PatchApplyResult {
     std::string output;
@@ -16,14 +25,18 @@ class PatchApplyPartialError : public std::runtime_error {
 public:
     PatchApplyPartialError(
         const std::string& message,
-        const std::vector<std::string>& updated_paths
+        const std::vector<std::string>& updated_paths,
+        bool limit_exceeded = false
     )
-        : std::runtime_error(message), updated_paths_(updated_paths) {}
+        : std::runtime_error(message), updated_paths_(updated_paths),
+          limit_exceeded_(limit_exceeded) {}
 
     const std::vector<std::string>& updated_paths() const { return updated_paths_; }
+    bool limit_exceeded() const { return limit_exceeded_; }
 
 private:
     std::vector<std::string> updated_paths_;
+    bool limit_exceeded_;
 };
 
 // Options that change how patch targets are read and written.

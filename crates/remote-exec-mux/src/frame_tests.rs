@@ -314,8 +314,13 @@ fn buffered_and_async_decoders_reject_the_same_invalid_frames() {
             },
             EnvelopeError::InvalidVarint,
         ),
-        // 8 MiB + 1 length, rejected before attempting to read a body.
-        (vec![0x81, 0x80, 0x80, 0x04], EnvelopeError::TooLarge),
+        // Ordinary 8 MiB + 1 is rejected once its kind is known.
+        (
+            vec![0x81, 0x80, 0x80, 0x04, MessageKind::RawData.id()],
+            EnvelopeError::TooLarge,
+        ),
+        // The absolute 32 MiB + 1 cap is rejected from the prefix alone.
+        (vec![0x81, 0x80, 0x80, 0x10], EnvelopeError::TooLarge),
         (vec![1, 0xfe], EnvelopeError::InvalidKind),
     ];
     for (bytes, expected) in cases {
@@ -506,6 +511,51 @@ fn invalid_outbound_length_never_enters_the_send_queue() {
     assert_eq!(
         io.output(),
         encode_frame(MessageKind::ExecProgress, b"{}").unwrap()
+    );
+}
+
+#[test]
+fn image_length_is_checked_after_kind_and_before_allocating_a_body() {
+    use super::FrameRead;
+    let header = remote_exec_proto::envelope::encode_header(
+        MessageKind::ImageReadResponse,
+        20 * 1024 * 1024,
+    )
+    .unwrap();
+    let io = ControlledIo::default();
+    let mut reader = FramedRead::new(io.clone());
+    // A length alone cannot authorize the large image allocation. Cancellation
+    // here must retain the prefix and still leave the body unallocated.
+    io.feed(&header[..header.len() - 1]);
+    cancel_pending(read_frame(&mut reader));
+    assert_eq!(reader.receive.body.capacity(), 0);
+    io.feed(&[MessageKind::FileReadResponse.id()]);
+    assert!(matches!(
+        ready(read_frame(&mut reader)),
+        Err(FrameError::TooLarge)
+    ));
+    assert_eq!(reader.receive.body.capacity(), 0);
+    assert_eq!(FrameRead::protocol_minor(&reader), 0);
+}
+
+#[tokio::test]
+async fn image_frames_larger_than_the_ordinary_limit_survive_cancelled_reads() {
+    let payload = vec![0xa5; 9 * 1024 * 1024];
+    let wire = encode_frame(MessageKind::ImageReadResponse, &payload).unwrap();
+    let io = ControlledIo::default();
+    let mut reader = FramedRead::new(io.clone());
+    for part in wire.chunks(128 * 1024) {
+        io.feed(part);
+        if part.as_ptr_range().end == wire.as_ptr_range().end {
+            break;
+        }
+        cancel_pending(read_frame(&mut reader));
+    }
+    // The reader voluntarily yields for scheduling fairness even with input
+    // ready. Use the runtime so that self-wakes are polled to completion.
+    assert_eq!(
+        read_frame(&mut reader).await.unwrap(),
+        (MessageKind::ImageReadResponse, payload)
     );
 }
 

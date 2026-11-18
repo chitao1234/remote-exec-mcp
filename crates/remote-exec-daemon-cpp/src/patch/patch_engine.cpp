@@ -261,7 +261,17 @@ std::string system_error_detail() {
 #endif
 }
 
+void enforce_patch_file_size(const std::string& path, std::uint64_t length) {
+    if (length > PATCH_MAX_FILE_BYTES) {
+        throw PatchLimitError("patch file `" + path + "` exceeds the 16 MiB per-file limit");
+    }
+}
+
 std::string read_text_file(const PathAuthority& authority, const std::string& path) {
+    path_utils::PathMetadata metadata;
+    if (authority.stat(path, &metadata)) {
+        enforce_patch_file_size(path, metadata.size);
+    }
     ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
         throw std::runtime_error("unable to read " + path + ": " + system_error_detail());
@@ -269,11 +279,14 @@ std::string read_text_file(const PathAuthority& authority, const std::string& pa
     std::string text;
     char buffer[8192];
     while (true) {
-        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, sizeof(buffer));
+        const std::size_t remaining = PATCH_MAX_FILE_BYTES - text.size();
+        const std::size_t wanted = std::min<std::size_t>(sizeof(buffer), remaining + 1U);
+        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, wanted);
         if (received > 0U) {
+            enforce_patch_file_size(path, text.size() + received);
             text.append(buffer, received);
         }
-        if (received < sizeof(buffer)) {
+        if (received < wanted) {
             if (std::ferror(input.get()) != 0) {
                 throw std::runtime_error("unable to read " + path + ": " + system_error_detail());
             }
@@ -288,6 +301,9 @@ void write_text_file(
     const std::string& path,
     const std::string& content
 ) {
+    // Check the actual encoded bytes before opening a writable handle: opening
+    // an existing destination may truncate it.
+    enforce_patch_file_size(path, content.size());
     ScopedFile output = authority.open_write(path, true);
     if (!output.valid()) {
         throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
@@ -1083,6 +1099,8 @@ std::vector<PlannedAction> plan_patch_action(
                 plan_update_action(root, action, authority, options, &overlay, auth_cache)
             );
         }
+    } catch (const PatchLimitError& error) {
+        throw PatchLimitError(action_failure_message(action, error.what()));
     } catch (const SandboxError& error) {
         throw SandboxError(action_failure_message(action, error.what()));
     } catch (const std::exception& error) {
@@ -1133,6 +1151,12 @@ std::vector<std::string> execute_planned_actions(
                 remove_file_required(authority, action.source_path);
             }
             summary.push_back("M " + action.summary_path);
+        } catch (const PatchLimitError& error) {
+            const std::string message = action_failure_message(action, error.what());
+            if (summary.empty()) {
+                throw PatchLimitError(message);
+            }
+            throw PatchApplyPartialError(message, summary, true);
         } catch (const std::exception& error) {
             const std::string message = action_failure_message(action, error.what());
             if (summary.empty()) {
@@ -1169,6 +1193,9 @@ PatchApplyResult apply_patch_with_options(
     const std::string& windows_posix_root,
     const PatchApplyOptions& options
 ) {
+    if (patch_text.size() > PATCH_MAX_INPUT_BYTES) {
+        throw PatchLimitError("patch input exceeds the 4 MiB limit");
+    }
     // The CLI has no sandbox, so it uses the same authority with an allow-all
     // policy. The daemon passes its real authority.
     PathResolutionContext context(root, windows_posix_root, nullptr);
@@ -1192,6 +1219,15 @@ PatchApplyResult apply_patch_with_options(
             const std::vector<std::string> updated =
                 execute_planned_actions(resolved_authority, planned);
             summary.insert(summary.end(), updated.begin(), updated.end());
+        } catch (const PatchLimitError& error) {
+            if (summary.empty()) {
+                throw;
+            }
+            throw PatchApplyPartialError(error.what(), summary, true);
+        } catch (const PatchApplyPartialError& error) {
+            summary
+                .insert(summary.end(), error.updated_paths().begin(), error.updated_paths().end());
+            throw PatchApplyPartialError(error.what(), summary, error.limit_exceeded());
         } catch (const std::exception& error) {
             if (summary.empty()) {
                 throw;

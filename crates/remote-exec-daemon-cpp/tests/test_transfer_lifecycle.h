@@ -30,6 +30,7 @@ public:
     std::atomic<unsigned> blocked_attempts{0U};
     std::atomic<unsigned> resets{0U};
     std::string candidate;
+    std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send_filter;
 
     explicit TransferHarness(std::size_t queue = 8U) : pool(1U, queue) {
         test_fs::create_directories(root);
@@ -49,6 +50,11 @@ public:
             options.activate = [&](const std::string&) { return lease; };
             options.reset = [&](std::uint32_t) { ++resets; };
             options.send = [&](std::uint32_t id, OwnedBytes& owned, bool finish) {
+                if (send_filter) {
+                    const auto filtered = send_filter(id, owned, finish);
+                    if (filtered != MuxSendResult::Accepted)
+                        return filtered;
+                }
                 const auto bytes = owned.flatten();
                 MessageKind kind;
                 std::vector<std::uint8_t> body;

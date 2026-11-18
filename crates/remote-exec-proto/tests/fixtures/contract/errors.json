@@ -229,6 +229,12 @@
       "wire": "image_decode_failed"
     },
     {
+      "kind": "resource_exhausted",
+      "retryable": false,
+      "variant": "ImageLimitExceeded",
+      "wire": "image_limit_exceeded"
+    },
+    {
       "kind": "unsupported",
       "retryable": false,
       "variant": "ImageDisabled",
@@ -293,6 +299,12 @@
       "retryable": false,
       "variant": "PatchFailed",
       "wire": "patch_failed"
+    },
+    {
+      "kind": "resource_exhausted",
+      "retryable": false,
+      "variant": "PatchLimitExceeded",
+      "wire": "patch_limit_exceeded"
     },
     {
       "kind": "not_found",

@@ -38,7 +38,13 @@ std::string system_error_detail() {
 #endif
 }
 
-std::string read_file_bytes(const PathAuthority& authority, const std::string& path) {
+void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes);
+
+std::string read_file_bytes(
+    const PathAuthority& authority,
+    const std::string& path,
+    std::uint64_t max_bytes
+) {
     ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
         throw FileFailure(
@@ -50,11 +56,17 @@ std::string read_file_bytes(const PathAuthority& authority, const std::string& p
     std::string bytes;
     char buffer[8192];
     while (true) {
-        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, sizeof(buffer));
+        const std::uint64_t remaining = max_bytes - static_cast<std::uint64_t>(bytes.size());
+        // Read at most one byte beyond the budget to distinguish an exact-size
+        // file from one that grew after its metadata was checked.
+        const std::size_t wanted =
+            remaining < sizeof(buffer) ? static_cast<std::size_t>(remaining) + 1U : sizeof(buffer);
+        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, wanted);
         if (received > 0U) {
+            enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()) + received, max_bytes);
             bytes.append(buffer, received);
         }
-        if (received < sizeof(buffer)) {
+        if (received < wanted) {
             if (std::ferror(input.get()) != 0) {
                 throw FileFailure(
                     FileRpcCode::ReadFailed,
@@ -95,7 +107,7 @@ void write_file_bytes(
     }
 }
 
-void require_regular_file(const std::string& path) {
+void require_regular_file(const std::string& path, std::uint64_t max_bytes) {
     path_utils::PathMetadata metadata;
     if (!path_utils::path_metadata(path, &metadata)) {
         throw FileFailure(FileRpcCode::Missing, "unable to locate file `" + path + "`");
@@ -103,6 +115,7 @@ void require_regular_file(const std::string& path) {
     if (!metadata.is_regular_file) {
         throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
     }
+    enforce_max_bytes(path, metadata.size, max_bytes);
 }
 
 void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes) {
@@ -160,10 +173,9 @@ std::string read_and_check(
 ) {
     const PathAuthority authority(paths);
     const std::string path = authority.resolve(raw_path, access);
-    require_regular_file(path);
+    require_regular_file(path, max_bytes);
 
-    const std::string bytes = read_file_bytes(authority, path);
-    enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()), max_bytes);
+    const std::string bytes = read_file_bytes(authority, path, max_bytes);
     (void)settings;
     return bytes;
 }
@@ -366,12 +378,13 @@ FileWriteOutcome write_file_text(
     // An existing file keeps its detected encoding; a new file is written as
     // UTF-8.
     const std::string content =
-        exists ? encode_text(
-                     decode_text(read_file_bytes(authority, path), settings, path),
-                     request.content,
-                     path
-                 )
-               : request.content;
+        exists
+            ? encode_text(
+                  decode_text(read_file_bytes(authority, path, request.max_bytes), settings, path),
+                  request.content,
+                  path
+              )
+            : request.content;
     write_file_bytes(authority, path, content, true);
 
     const std::uint64_t line_count = count_lines(request.content);
@@ -401,10 +414,9 @@ FileEditOutcome edit_file_text(
 
     const PathAuthority authority(paths);
     const std::string path = authority.resolve(request.path, SANDBOX_WRITE);
-    require_regular_file(path);
+    require_regular_file(path, request.max_bytes);
 
-    const std::string bytes = read_file_bytes(authority, path);
-    enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()), request.max_bytes);
+    const std::string bytes = read_file_bytes(authority, path, request.max_bytes);
 
     const TextFile file = decode_text(bytes, settings, path);
     const std::size_t matches = count_occurrences(file.text(), request.old_string);

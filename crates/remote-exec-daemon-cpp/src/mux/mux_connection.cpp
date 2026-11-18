@@ -29,10 +29,10 @@ remote_exec::mux::Config connection_config() {
     config.max_output_bytes = CONTROL_RESERVE;
     return config;
 }
-// Responses are bounded by the envelope limit, so a larger per-stream queue
-// means the peer is not reading and the stream should be reset.
-const std::size_t MAX_STREAM_QUEUED_BYTES =
-    static_cast<std::size_t>(remote_exec::contract::limits::kMaxEnvelopeBytes) * 2U;
+// A valid image response can exceed the ordinary RPC envelope limit. Stream
+// queues share the same connection budget instead of imposing another message
+// size limit below the image allowance.
+const std::size_t MAX_STREAM_QUEUED_BYTES = DATA_BUDGET;
 
 } // namespace
 
@@ -605,6 +605,17 @@ MuxSendResult MuxConnection::send_stream(std::uint32_t stream_id, OwnedBytes& by
             queued += chunk.size();
     const auto headers = ((bytes.size() + DATA_CHUNK - 1U) / DATA_CHUNK + (finish ? 1U : 0U))
                          * remote_exec::mux::YAMUX_HEADER_LEN;
+    if (bytes.retained_size() > DATA_BUDGET || headers > DATA_BUDGET - bytes.retained_size()) {
+        // No writable event can admit this allocation even on an empty link.
+        // Reset later: session callbacks can still own an active handler stack.
+        const std::weak_ptr<MuxConnection> weak = shared_from_this();
+        loop_->post([weak, stream_id]() {
+            if (const auto self = weak.lock())
+                if (!self->closed_)
+                    self->reset_stream(stream_id);
+        });
+        return MuxSendResult::Closed;
+    }
     if (queued > MAX_STREAM_QUEUED_BYTES || bytes.size() > MAX_STREAM_QUEUED_BYTES - queued
         || bytes.retained_size() + headers
                > DATA_BUDGET - std::min(DATA_BUDGET, buffered_bytes())) {

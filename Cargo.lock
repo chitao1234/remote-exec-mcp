@@ -1822,6 +1822,7 @@ name = "remote-exec-test-support"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "image",
  "rcgen",
  "remote-exec-mux",
  "remote-exec-pki",

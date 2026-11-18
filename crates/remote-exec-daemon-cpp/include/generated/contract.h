@@ -11,7 +11,7 @@ namespace remote_exec {
 namespace contract {
 
 constexpr char kProtocolMagic[] = "REXIDTLV";
-constexpr std::uint16_t kProtocolMajor = 1;
+constexpr std::uint16_t kProtocolMajor = 2;
 constexpr std::uint16_t kMinProtocolMinor = 0;
 constexpr std::uint16_t kMaxProtocolMinor = 0;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
@@ -33,6 +33,8 @@ constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;
 constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
 } // namespace limits
+
+constexpr std::uint64_t kMaxMessageBytes = 33554432ULL;
 
 enum class MessageKind {
     Hello,
@@ -90,6 +92,16 @@ enum class MessageKind {
     Activate,
     Activated,
 };
+
+inline std::uint64_t message_max_envelope_bytes(MessageKind kind) {
+    switch (kind) {
+    case MessageKind::ImageReadResponse:
+        return 33554432ULL;
+    default:
+        break;
+    }
+    return limits::kMaxEnvelopeBytes;
+}
 
 inline std::uint8_t message_kind_id(MessageKind kind) {
     switch (kind) {
@@ -686,6 +698,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"ImageMissing", "image_missing", ErrorKind::NotFound, false},
     {"ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},
     {"ImageDecodeFailed", "image_decode_failed", ErrorKind::InvalidInput, false},
+    {"ImageLimitExceeded", "image_limit_exceeded", ErrorKind::ResourceExhausted, false},
     {"ImageDisabled", "image_disabled", ErrorKind::Unsupported, false},
     {"TransferPathNotAbsolute", "transfer_path_not_absolute", ErrorKind::InvalidInput, false},
     {"TransferDestinationExists", "transfer_destination_exists", ErrorKind::Conflict, false},
@@ -703,6 +716,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"TransferLimitExceeded", "transfer_limit_exceeded", ErrorKind::ResourceExhausted, false},
     {"TransferFailed", "transfer_failed", ErrorKind::InvalidInput, false},
     {"PatchFailed", "patch_failed", ErrorKind::InvalidInput, false},
+    {"PatchLimitExceeded", "patch_limit_exceeded", ErrorKind::ResourceExhausted, false},
     {"FileMissing", "file_missing", ErrorKind::NotFound, false},
     {"FileNotFile", "file_not_file", ErrorKind::InvalidInput, false},
     {"FileDecodeFailed", "file_decode_failed", ErrorKind::InvalidInput, false},

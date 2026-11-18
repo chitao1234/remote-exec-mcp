@@ -7,6 +7,82 @@ use support::encoded_bytes;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
+async fn patch_input_limit_accepts_an_exact_fit_and_rejects_before_actions() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let limit = remote_exec_host::patch::MAX_PATCH_INPUT_BYTES;
+    let header = "*** Begin Patch\n*** Add File: exact.txt\n+";
+    let footer = "\n*** End Patch\n";
+    let contents = "x".repeat(limit - header.len() - footer.len());
+    let patch = format!("{header}{contents}{footer}");
+    assert_eq!(patch.len(), limit);
+    let response = fixture
+        .rpc::<_, PatchApplyResponse>(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch,
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(response.updated_paths, ["A exact.txt"]);
+    assert_eq!(
+        tokio::fs::read_to_string(fixture.workdir.join("exact.txt"))
+            .await
+            .unwrap(),
+        format!("{contents}\n")
+    );
+
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: rejected.txt\n+{}\n*** End Patch\n",
+        "x".repeat(limit)
+    );
+    let error = fixture
+        .rpc_error(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch,
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "patch_limit_exceeded");
+    assert!(!fixture.workdir.join("rejected.txt").exists());
+}
+
+#[tokio::test]
+async fn patch_file_limit_checks_encoded_output_before_truncating_an_exact_fit_source() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("exact.txt");
+    let original = format!("header\n{}\n", "x".repeat(16 * 1024 * 1024 - 8));
+    tokio::fs::write(&path, &original).await.unwrap();
+
+    let response = fixture
+        .rpc::<_, PatchApplyResponse>(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: "*** Begin Patch\n*** Update File: exact.txt\n@@\n-header\n+HEADER\n*** End Patch\n".into(),
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(response.updated_paths, ["M exact.txt"]);
+    let expected = original.replacen("header", "HEADER", 1);
+    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
+
+    let error = fixture
+        .rpc_error(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: "*** Begin Patch\n*** Update File: exact.txt\n@@\n-HEADER\n+HEADER grows\n*** End Patch\n".into(),
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "patch_limit_exceeded");
+    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
+}
+
+#[tokio::test]
 async fn disabled_apply_patch_rejects_before_touching_the_filesystem() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,

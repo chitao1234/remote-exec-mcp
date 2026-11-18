@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct ApplyPatchInput {
     pub target: String,
+    /// Patch text. Earlier successful operations remain applied after a later
+    /// operation fails, including when that endpoint rejects an oversized file.
     pub input: String,
     #[serde(default)]
     pub workdir: Option<String>,
@@ -14,6 +16,8 @@ pub struct ApplyPatchInput {
 #[serde(deny_unknown_fields)]
 pub struct ViewImageInput {
     pub target: String,
+    /// Image path. The endpoint returns PNG/JPEG/WebP bytes unchanged and
+    /// rejects images that exceed its image-specific size or dimension limits.
     pub path: String,
     #[serde(default)]
     pub workdir: Option<String>,

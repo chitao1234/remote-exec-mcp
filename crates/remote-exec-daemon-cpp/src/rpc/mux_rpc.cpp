@@ -17,7 +17,12 @@
 
 namespace {
 
-MuxRpc::Result make_error(const char* wire, const std::string& message, std::uint16_t minor) {
+MuxRpc::Result make_error(
+    const char* wire,
+    const std::string& message,
+    std::uint16_t minor,
+    const std::vector<std::string>& updated_paths = {}
+) {
     remote_exec::wire::Error error;
     const remote_exec::contract::ErrorSpec* spec = remote_exec::contract::error_spec_by_wire(wire);
     if (spec == nullptr) {
@@ -27,6 +32,12 @@ MuxRpc::Result make_error(const char* wire, const std::string& message, std::uin
     error.code = spec->wire;
     error.message = message;
     error.retryable = spec->retryable;
+    if (!updated_paths.empty()) {
+        std::vector<remote_exec::id_tlv::ExtensionValue> paths;
+        for (const auto& path : updated_paths)
+            paths.push_back(remote_exec::id_tlv::ExtensionValue::string(path));
+        error.details.set("updated_paths", remote_exec::id_tlv::ExtensionValue::array(paths));
+    }
     return MuxRpc::Result::failure(error, minor);
 }
 
@@ -302,6 +313,19 @@ MuxRpc::Result MuxRpc::patch_apply(
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what(), minor);
+    } catch (const PatchApplyPartialError& error) {
+        std::string message = error.what();
+        message += "\nPartial success. Updated the following files:\n";
+        for (const auto& path : error.updated_paths())
+            message += path + "\n";
+        return make_error(
+            error.limit_exceeded() ? "patch_limit_exceeded" : "patch_failed",
+            message,
+            minor,
+            error.updated_paths()
+        );
+    } catch (const PatchLimitError& error) {
+        return make_error("patch_limit_exceeded", error.what(), minor);
     } catch (const std::exception& error) {
         return make_error("patch_failed", error.what(), minor);
     }

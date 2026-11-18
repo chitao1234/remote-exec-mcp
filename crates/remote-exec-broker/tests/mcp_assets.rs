@@ -327,6 +327,59 @@ async fn apply_patch_local_target_preserves_earlier_updates_after_later_failure(
 }
 
 #[tokio::test]
+async fn apply_patch_size_failure_keeps_earlier_updates_and_allows_a_later_delete() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let workdir = fixture.local_workdir();
+    let oversized = workdir.join("oversized.txt");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+
+    let rejected = fixture
+        .raw_tool_result(
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": concat!(
+                    "*** Begin Patch\n",
+                    "*** Add File: first.txt\n+kept\n",
+                    "*** Update File: oversized.txt\n@@\n-old\n+new\n",
+                    "*** End Patch\n",
+                ),
+            }),
+        )
+        .await;
+    assert!(rejected.is_error);
+    assert!(rejected.text_output.contains("patch_limit_exceeded"));
+    assert_eq!(
+        rejected.structured_content["error"]["details"]["updated_paths"],
+        serde_json::json!(["A first.txt"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("first.txt")).unwrap(),
+        "kept\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&oversized).unwrap().len(),
+        16 * 1024 * 1024 + 1
+    );
+
+    let deleted = fixture
+        .call_tool(
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": "*** Begin Patch\n*** Delete File: oversized.txt\n*** End Patch\n",
+            }),
+        )
+        .await;
+    assert!(deleted.text_output.contains("D oversized.txt"));
+    assert!(!oversized.exists());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn apply_patch_local_target_can_autodetect_existing_target_encoding_when_enabled() {
     let fixture =
         support::spawners::spawn_broker_with_local_target_apply_patch_encoding_autodetect().await;
@@ -602,5 +655,69 @@ async fn list_targets_reads_connection_snapshot_without_network_requests() {
         assert!(listed.structured_content["targets"][0]["daemon_info"].is_object());
     }
     assert_eq!(fixture.target_info_call_count().await, metadata_before);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn view_image_local_keeps_large_and_exact_limit_images_in_one_content_block() {
+    use remote_exec_test_support::images::{large_png, png_at_file_size};
+
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let path = fixture.local_workdir().join("large.png");
+    for original in [large_png().to_vec(), png_at_file_size(20 * 1024 * 1024)] {
+        std::fs::write(&path, &original).unwrap();
+        let result = fixture
+            .call_tool(
+                "view_image",
+                serde_json::json!({
+                    "target": "local",
+                    "path": path.display().to_string(),
+                    "detail": "original",
+                }),
+            )
+            .await;
+        assert!(result.text_output.is_empty());
+        assert!(result.structured_content.is_null());
+        support::assert_single_png_content(&result.raw_content, &original);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn view_image_local_reports_image_limits_without_publishing_an_image() {
+    use remote_exec_test_support::images::{blank_png, png_at_file_size};
+
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let path = fixture.local_workdir().join("limited.png");
+    for original in [
+        png_at_file_size(20 * 1024 * 1024 + 1),
+        blank_png(8001, 1),
+        blank_png(4096, 4097),
+    ] {
+        std::fs::write(&path, original).unwrap();
+        let result = fixture
+            .call_tool_error_result(
+                "view_image",
+                serde_json::json!({
+                    "target": "local",
+                    "path": path.display().to_string(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            result.structured_content["error"]["code"],
+            "image_limit_exceeded"
+        );
+        assert_eq!(
+            result.structured_content["error"]["kind"],
+            "resource_exhausted"
+        );
+        assert!(
+            result
+                .raw_content
+                .iter()
+                .all(|content| content["type"] == "text")
+        );
+    }
     fixture.shutdown().await;
 }

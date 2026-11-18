@@ -1,12 +1,9 @@
 use std::fmt::Display;
-use std::io::Cursor;
-use std::io::ErrorKind;
+use std::io::{Cursor, ErrorKind, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::webp::WebPEncoder;
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
 
 use crate::AppState;
@@ -14,6 +11,12 @@ use crate::error::ImageError;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
 use tokio::io::AsyncReadExt;
+
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIMENSION: u32 = 8000;
+const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub async fn read_image_local(
     state: Arc<AppState>,
@@ -44,15 +47,38 @@ pub async fn read_image_local(
         )));
     }
 
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    check_bytes(path, metadata.len(), MAX_IMAGE_BYTES)?;
     let mut file = authority
         .open_read(&resolved_path)
         .await
         .map_err(|err| read_error(path, err))?;
-    file.read_to_end(&mut bytes)
+    let metadata = file.metadata().await.map_err(|err| read_error(path, err))?;
+    check_bytes(path, metadata.len(), MAX_IMAGE_BYTES)?;
+    let mut bytes = crate::bounded_read::read_up_to(&mut file, 32)
         .await
         .map_err(|err| read_error(path, err))?;
-    let (format, rendered_bytes) = render_image_bytes(path, bytes)?;
+    let format = source_format(path, &bytes)?;
+    let limit = if passthrough_format(format) {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_SOURCE_BYTES
+    };
+    check_bytes(path, metadata.len(), limit)?;
+    bytes.reserve_exact((metadata.len() as usize).saturating_sub(bytes.len()));
+    // Metadata is only an early rejection. The actual read has its own budget
+    // so a growing file cannot turn this into an unbounded allocation.
+    let mut remaining = (&mut file).take(limit + 1 - bytes.len() as u64);
+    remaining
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| read_error(path, err))?;
+    check_bytes(path, bytes.len() as u64, limit)?;
+    let (format, mut rendered_bytes) = render_image_bytes(path, bytes, format)?;
+    // A growing source or encoder can cross a geometric allocation boundary.
+    // Compact only that oversized backing; ordinary reads keep their allocation.
+    if rendered_bytes.capacity() > MAX_IMAGE_BYTES as usize {
+        rendered_bytes.shrink_to_fit();
+    }
     let mime_type = image_mime(format)?;
     tracing::info!(
         target = %state.config.target,
@@ -76,19 +102,21 @@ fn passthrough_format(format: ImageFormat) -> bool {
     )
 }
 
-fn output_format_for_processed_image(format: ImageFormat) -> ImageFormat {
-    match format {
-        ImageFormat::Jpeg => ImageFormat::Jpeg,
-        ImageFormat::WebP => ImageFormat::WebP,
-        _ => ImageFormat::Png,
-    }
-}
-
 fn process_error(path: &Path, err: impl Display) -> ImageError {
     ImageError::decode_failed(format!(
         "unable to process image at `{}`: {err}",
         path.display()
     ))
+}
+
+fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
+    match err {
+        image::ImageError::Limits(_) => ImageError::limit_exceeded(format!(
+            "image `{}` exceeds image decode limits: {err}",
+            path.display()
+        )),
+        _ => process_error(path, err),
+    }
 }
 
 fn metadata_error(path: &Path, err: std::io::Error) -> ImageError {
@@ -112,44 +140,109 @@ fn read_error(path: &Path, err: std::io::Error) -> ImageError {
     ))
 }
 
-fn encode_processed_image(
-    image: &DynamicImage,
-    format: ImageFormat,
-) -> Result<Vec<u8>, image::ImageError> {
-    let mut out = Cursor::new(Vec::new());
-    match format {
-        ImageFormat::Png => image.write_to(&mut out, ImageFormat::Png)?,
-        ImageFormat::Jpeg => {
-            image.write_with_encoder(JpegEncoder::new_with_quality(&mut out, 85))?
-        }
-        ImageFormat::WebP => image.write_with_encoder(WebPEncoder::new_lossless(&mut out))?,
-        other => unreachable!("unexpected processed image format: {other:?}"),
+fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
+    if bytes > limit {
+        return Err(ImageError::limit_exceeded(format!(
+            "image `{}` exceeds its {limit}-byte image limit",
+            path.display()
+        )));
     }
-    Ok(out.into_inner())
+    Ok(())
 }
 
-fn render_image_bytes(path: &Path, bytes: Vec<u8>) -> Result<(ImageFormat, Vec<u8>), ImageError> {
-    let source_format = match image::guess_format(&bytes) {
-        Ok(format) => format,
-        Err(err) => match ImageFormat::from_path(path) {
-            Ok(ImageFormat::Tga) => ImageFormat::Tga,
-            _ => return Err(process_error(path, err)),
-        },
-    };
-    if passthrough_format(source_format) {
-        return Ok((source_format, bytes));
-    }
+struct ImageOutput {
+    bytes: Cursor<Vec<u8>>,
+    exceeded: bool,
+}
 
-    let image = image::load_from_memory_with_format(&bytes, source_format)
-        .map_err(|err| process_error(path, err))?;
-    let output_format = output_format_for_processed_image(source_format);
-    let rendered_bytes = encode_processed_image(&image, output_format).map_err(|err| {
+impl Write for ImageOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > MAX_IMAGE_BYTES.saturating_sub(self.bytes.position()) {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "encoded image exceeds image byte limit",
+            ));
+        }
+        self.bytes.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for ImageOutput {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.bytes.seek(position)
+    }
+}
+
+fn encode_processed_image(path: &Path, image: &DynamicImage) -> Result<Vec<u8>, ImageError> {
+    let mut out = ImageOutput {
+        bytes: Cursor::new(Vec::new()),
+        exceeded: false,
+    };
+    let result = image.write_to(&mut out, ImageFormat::Png);
+    if out.exceeded {
+        return Err(ImageError::limit_exceeded(format!(
+            "encoded image `{}` exceeds {MAX_IMAGE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    result.map_err(|err| {
         ImageError::internal(format!(
             "unable to encode image at `{}`: {err}",
             path.display()
         ))
     })?;
-    Ok((output_format, rendered_bytes))
+    Ok(out.bytes.into_inner())
+}
+
+fn source_format(path: &Path, bytes: &[u8]) -> Result<ImageFormat, ImageError> {
+    Ok(match image::guess_format(bytes) {
+        Ok(format) => format,
+        Err(err) => match ImageFormat::from_path(path) {
+            Ok(ImageFormat::Tga) => ImageFormat::Tga,
+            _ => return Err(process_error(path, err)),
+        },
+    })
+}
+
+fn render_image_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+    source_format: ImageFormat,
+) -> Result<(ImageFormat, Vec<u8>), ImageError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), source_format);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| decode_error(path, err))?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(process_error(path, "empty image dimensions"));
+    }
+    if width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+        || decoder.total_bytes() > MAX_DECODE_BYTES
+    {
+        return Err(ImageError::limit_exceeded(format!(
+            "image `{}` dimensions {width}x{height} exceed image limits ({MAX_DIMENSION} per side, {MAX_PIXELS} pixels)",
+            path.display()
+        )));
+    }
+    if passthrough_format(source_format) {
+        drop(decoder);
+        return Ok((source_format, bytes));
+    }
+
+    let image = DynamicImage::from_decoder(decoder).map_err(|err| decode_error(path, err))?;
+    let rendered_bytes = encode_processed_image(path, &image)?;
+    Ok((ImageFormat::Png, rendered_bytes))
 }
 
 fn image_mime(format: ImageFormat) -> Result<&'static str, ImageError> {
@@ -166,4 +259,26 @@ fn image_mime(format: ImageFormat) -> Result<&'static str, ImageError> {
     };
 
     Ok(mime)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Seek, SeekFrom, Write};
+
+    use super::{ImageOutput, MAX_IMAGE_BYTES};
+
+    #[test]
+    fn image_encoding_budget_checks_seeked_writes_before_growing_the_output() {
+        let mut output = ImageOutput {
+            bytes: Cursor::new(Vec::new()),
+            exceeded: false,
+        };
+        output.seek(SeekFrom::Start(MAX_IMAGE_BYTES)).unwrap();
+        assert!(output.write_all(b"x").is_err());
+        assert!(output.exceeded);
+        assert!(output.bytes.get_ref().is_empty());
+        output.seek(SeekFrom::Start(0)).unwrap();
+        output.write_all(b"ok").unwrap();
+        assert_eq!(output.bytes.into_inner(), b"ok");
+    }
 }

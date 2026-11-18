@@ -144,11 +144,12 @@ impl ReceiveState {
         &mut self,
         io: &mut R,
         cx: &mut Context<'_>,
+        minor: u16,
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
         if self.failed {
             return Poll::Ready(Err(FrameError::Unusable));
         }
-        let result = self.poll_inner(io, cx);
+        let result = self.poll_inner(io, cx, minor);
         if matches!(result, Poll::Ready(Err(_))) {
             self.failed = true;
         }
@@ -159,6 +160,7 @@ impl ReceiveState {
         &mut self,
         io: &mut R,
         cx: &mut Context<'_>,
+        minor: u16,
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
         let mut budget = 64;
         let mut bytes_budget = 256 * 1024;
@@ -183,7 +185,6 @@ impl ReceiveState {
             match decode_length(&self.prefix[..self.prefix_len]) {
                 Ok((length, _)) => {
                     self.length = Some(length);
-                    self.body.resize(length - 1, 0);
                 }
                 Err(EnvelopeError::Truncated) => continue,
                 Err(error) => {
@@ -204,6 +205,15 @@ impl ReceiveState {
                 return Poll::Ready(Err(FrameError::Truncated));
             }
             self.kind = Some(MessageKind::from_id(kind[0]).ok_or(FrameError::InvalidKind)?);
+            let kind = self.kind.unwrap();
+            if kind.since_minor() > minor {
+                return Poll::Ready(Err(FrameError::UnsupportedMinor { kind, minor }));
+            }
+            let length = self.length.unwrap();
+            if length as u64 > kind.max_envelope_bytes() {
+                return Poll::Ready(Err(FrameError::TooLarge));
+            }
+            self.body.resize(length - 1, 0);
         }
         while self.received < self.body.len() {
             if budget == 0 || bytes_budget == 0 {
@@ -473,7 +483,8 @@ macro_rules! frame_read_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
                 let this = self.get_mut();
-                let (kind, body) = ready!(this.receive.poll(&mut this.inner, cx))?;
+                let (kind, body) =
+                    ready!(this.receive.poll(&mut this.inner, cx, this.protocol_minor))?;
                 if kind.since_minor() > this.protocol_minor {
                     this.receive.failed = true;
                     return Poll::Ready(Err(FrameError::UnsupportedMinor {

@@ -2,7 +2,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
@@ -298,8 +298,12 @@ async fn read_text_file_with_max_bytes(
         .open_read(resolved)
         .await
         .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
+    enforce_max_bytes(path, metadata.len(), max_bytes)?;
+    let bytes = crate::bounded_read::read_up_to(&mut file, max_bytes.saturating_add(1))
         .await
         .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
     enforce_max_bytes(path, bytes.len() as u64, max_bytes)?;

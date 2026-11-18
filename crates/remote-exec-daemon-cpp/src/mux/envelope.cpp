@@ -58,7 +58,7 @@ void write_varint(std::vector<std::uint8_t>* output, std::uint64_t value) {
 } // namespace
 
 bool EnvelopeReader::append(OwnedBytes bytes) {
-    const auto limit = static_cast<std::size_t>(contract::limits::kMaxEnvelopeBytes) + 10U;
+    const auto limit = static_cast<std::size_t>(contract::kMaxMessageBytes) + 10U;
     if (input_.size() > limit || bytes.size() > limit - input_.size())
         return false;
     input_.append(std::move(bytes));
@@ -77,17 +77,20 @@ EnvelopeStatus EnvelopeReader::next(std::uint16_t minor, Envelope* message) {
             return EnvelopeStatus::Invalid;
         length |= static_cast<std::uint64_t>(byte & 0x7fU) << (offset * 7U);
         if (!(byte & 0x80U)) {
-            if ((offset && byte == 0U) || !length || length > contract::limits::kMaxEnvelopeBytes)
+            if ((offset && byte == 0U) || !length || length > contract::kMaxMessageBytes)
                 return EnvelopeStatus::Invalid;
             const auto header = offset + 1U;
+            if (available <= header)
+                return EnvelopeStatus::Truncated;
+            contract::MessageKind kind;
+            if (!contract::message_kind_from_id(prefix[header], &kind)
+                || contract::message_kind_since_minor(kind) > minor
+                || length > contract::message_max_envelope_bytes(kind))
+                return EnvelopeStatus::Invalid;
             if (length > input_.size() - header) {
                 input_.begin_assembly(header + static_cast<std::size_t>(length));
                 return EnvelopeStatus::Truncated;
             }
-            contract::MessageKind kind;
-            if (!contract::message_kind_from_id(prefix[header], &kind)
-                || contract::message_kind_since_minor(kind) > minor)
-                return EnvelopeStatus::Invalid;
             message->kind = kind;
             auto frame = input_.take(header + static_cast<std::size_t>(length));
             message->body = frame.slice(header + 1U, static_cast<std::size_t>(length) - 1U);
@@ -118,15 +121,14 @@ EnvelopeStatus decode_envelope_status(
     if (varint == VarintStatus::Invalid) {
         return EnvelopeStatus::Invalid;
     }
-    if (length == 0U || length > static_cast<std::uint64_t>(contract::limits::kMaxEnvelopeBytes)) {
+    if (length == 0U || length > contract::kMaxMessageBytes) {
         return EnvelopeStatus::Invalid;
     }
     if (length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() - prefix)) {
         return EnvelopeStatus::Invalid;
     }
 
-    const std::size_t end = prefix + static_cast<std::size_t>(length);
-    if (input.size() < end) {
+    if (input.size() <= prefix) {
         return EnvelopeStatus::Truncated;
     }
 
@@ -134,6 +136,11 @@ EnvelopeStatus decode_envelope_status(
     if (!contract::message_kind_from_id(input[prefix], &parsed)) {
         return EnvelopeStatus::Invalid;
     }
+    if (length > contract::message_max_envelope_bytes(parsed))
+        return EnvelopeStatus::Invalid;
+    const std::size_t end = prefix + static_cast<std::size_t>(length);
+    if (input.size() < end)
+        return EnvelopeStatus::Truncated;
 
     body->assign(
         input.begin() + static_cast<std::ptrdiff_t>(prefix + 1U),
@@ -154,7 +161,7 @@ bool decode_envelope(
 }
 
 std::vector<std::uint8_t> encode_envelope_prefix(contract::MessageKind kind, std::size_t length) {
-    if (length >= static_cast<std::size_t>(contract::limits::kMaxEnvelopeBytes))
+    if (length >= contract::message_max_envelope_bytes(kind))
         return {};
     std::vector<std::uint8_t> output;
     output.reserve(11U);
@@ -168,7 +175,7 @@ std::vector<std::uint8_t> encode_envelope(
     const std::vector<std::uint8_t>& body
 ) {
     const std::uint64_t total = static_cast<std::uint64_t>(body.size()) + 1U;
-    if (total > static_cast<std::uint64_t>(contract::limits::kMaxEnvelopeBytes)) {
+    if (total > contract::message_max_envelope_bytes(kind)) {
         return std::vector<std::uint8_t>();
     }
 

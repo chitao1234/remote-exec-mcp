@@ -134,6 +134,25 @@ async fn read_write_and_edit_enforce_existing_file_size_limit() {
         )
         .await;
     assert_eq!(edit.wire_code(), "file_too_large");
+    assert_eq!(
+        tokio::fs::read_to_string(fixture.workdir.join("large.txt"))
+            .await
+            .unwrap(),
+        "0123456789\n"
+    );
+    let exact = fixture
+        .rpc::<_, FileReadResponse>(
+            "/v1/file/read",
+            &FileReadRequest {
+                path: "large.txt".to_string(),
+                offset: None,
+                limit: 10,
+                max_bytes: 11,
+            },
+        )
+        .await;
+    assert!(exact.output.contains("0123456789"));
+    assert!(exact.eof);
 }
 
 #[tokio::test]
