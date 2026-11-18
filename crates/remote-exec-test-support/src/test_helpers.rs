@@ -4,6 +4,21 @@ use std::time::Duration;
 pub const DEFAULT_TEST_TARGET: &str = "builder-a";
 pub const XP_TEST_TARGET: &str = "builder-xp";
 
+/// Bound an entire test operation, including all of its I/O and retry waits.
+#[track_caller]
+pub fn within<T>(
+    timeout: Duration,
+    context: &str,
+    operation: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(timeout, operation)
+            .await
+            .unwrap_or_else(|_| panic!("{context} did not finish within {timeout:?} ({caller})"))
+    }
+}
+
 pub fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
@@ -90,6 +105,27 @@ where
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn operation_deadline_cancels_stalled_work_and_reports_its_context() {
+        let (cancelled, observed) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(within(
+            Duration::from_millis(20),
+            "stalled relay scenario",
+            async move {
+                let _cancelled_when_dropped = cancelled;
+                std::future::pending::<()>().await;
+            },
+        ));
+        let panic = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("scenario guard must end stalled I/O")
+            .expect_err("a stalled scenario must fail");
+        let message = panic.into_panic();
+        let message = message.downcast_ref::<String>().unwrap();
+        assert!(message.contains("stalled relay scenario"), "{message}");
+        assert!(observed.await.is_err(), "timed-out work must be dropped");
+    }
 
     #[tokio::test]
     async fn readiness_deadline_cancels_a_probe_that_never_completes() {

@@ -354,7 +354,7 @@ mod tests {
     use remote_exec_mux::read_frame;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::{ForwardRemove, ForwardRemoveAck};
-    use remote_exec_test_support::wire_fixture::write_json;
+    use remote_exec_test_support::{test_helpers::within, wire_fixture::write_json};
 
     fn work(id: &str, record: Arc<ForwardRecordPermit>) -> CleanupWork {
         CleanupWork {
@@ -395,141 +395,171 @@ mod tests {
 
     #[tokio::test]
     async fn caller_drop_and_duplicate_submit_keep_one_cleanup_without_idle_pin() {
-        let (link, _peer, mut inbound, _gate) = peer_link().await;
-        link.initialize_metadata("test", None, None).unwrap();
-        let slot = DaemonLinkSlot::default();
-        let cancel = CancellationToken::new();
-        let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
-        let task = tokio::spawn(worker.run());
-        let record = ForwardRecordPermit::test_permit();
-        let retained = Arc::downgrade(&record);
-        drop(handle.submit(work("one", record.clone())));
-        let mut first = handle.submit(work("one", record.clone()));
-        let mut second = handle.submit(work("one", record.clone()));
-        drop(record);
-        assert!(retained.upgrade().is_some());
-        slot.install(link.clone());
-        let mut stream = inbound.recv().await.unwrap();
-        let (kind, body) = read_frame(&mut stream).await.unwrap();
-        assert_eq!(kind, MessageKind::ForwardRemove);
-        assert_eq!(
-            remote_exec_test_support::wire_fixture::decode::<ForwardRemove>(&body)
-                .unwrap()
-                .forward_id,
-            "one"
-        );
-        assert!(
-            link.is_idle(),
-            "unconfirmed cleanup must not defer normal link rotation"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), inbound.recv())
-                .await
-                .is_err()
-        );
-        acknowledge(&mut stream, "one").await;
-        completion(&mut first).await.unwrap();
-        completion(&mut second).await.unwrap();
-        assert!(retained.upgrade().is_none());
-        cancel.cancel();
-        task.await.unwrap();
+        within(
+            Duration::from_secs(10),
+            "caller_drop_and_duplicate_submit_keep_one_cleanup_without_idle_pin",
+            async {
+                let (link, _peer, mut inbound, _gate) = peer_link().await;
+                link.initialize_metadata("test", None, None).unwrap();
+                let slot = DaemonLinkSlot::default();
+                let cancel = CancellationToken::new();
+                let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+                let task = tokio::spawn(worker.run());
+                let record = ForwardRecordPermit::test_permit();
+                let retained = Arc::downgrade(&record);
+                drop(handle.submit(work("one", record.clone())));
+                let mut first = handle.submit(work("one", record.clone()));
+                let mut second = handle.submit(work("one", record.clone()));
+                drop(record);
+                assert!(retained.upgrade().is_some());
+                slot.install(link.clone());
+                let mut stream = inbound.recv().await.unwrap();
+                let (kind, body) = read_frame(&mut stream).await.unwrap();
+                assert_eq!(kind, MessageKind::ForwardRemove);
+                assert_eq!(
+                    remote_exec_test_support::wire_fixture::decode::<ForwardRemove>(&body)
+                        .unwrap()
+                        .forward_id,
+                    "one"
+                );
+                assert!(
+                    link.is_idle(),
+                    "unconfirmed cleanup must not defer normal link rotation"
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), inbound.recv())
+                        .await
+                        .is_err()
+                );
+                acknowledge(&mut stream, "one").await;
+                completion(&mut first).await.unwrap();
+                completion(&mut second).await.unwrap();
+                assert!(retained.upgrade().is_none());
+                cancel.cancel();
+                task.await.unwrap();
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn stalled_remove_does_not_block_other_cleanup() {
-        let (link, _peer, mut inbound, _gate) = peer_link().await;
-        link.initialize_metadata("test", None, None).unwrap();
-        let cancel = CancellationToken::new();
-        let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
-        let mut stalled = handle.submit(work("stalled", ForwardRecordPermit::test_permit()));
-        let mut sibling = handle.submit(work("sibling", ForwardRecordPermit::test_permit()));
-        let task = tokio::spawn(worker.run());
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let mut stream = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let (_, body) = read_frame(&mut stream).await.unwrap();
-            let removal: ForwardRemove =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            if removal.forward_id == "sibling" {
-                acknowledge(&mut stream, "sibling").await;
-            } else {
-                held.push(stream);
-            }
-        }
-        completion(&mut sibling).await.unwrap();
-        assert!(stalled.borrow().is_none());
-        cancel.cancel();
-        task.await.unwrap();
-        let error = completion(&mut stalled).await.unwrap_err();
-        assert_eq!(error.code.as_str(), "forward_cleanup_unconfirmed");
+        within(
+            Duration::from_secs(10),
+            "stalled_remove_does_not_block_other_cleanup",
+            async {
+                let (link, _peer, mut inbound, _gate) = peer_link().await;
+                link.initialize_metadata("test", None, None).unwrap();
+                let cancel = CancellationToken::new();
+                let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
+                let mut stalled =
+                    handle.submit(work("stalled", ForwardRecordPermit::test_permit()));
+                let mut sibling =
+                    handle.submit(work("sibling", ForwardRecordPermit::test_permit()));
+                let task = tokio::spawn(worker.run());
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    let mut stream = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let (_, body) = read_frame(&mut stream).await.unwrap();
+                    let removal: ForwardRemove =
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    if removal.forward_id == "sibling" {
+                        acknowledge(&mut stream, "sibling").await;
+                    } else {
+                        held.push(stream);
+                    }
+                }
+                completion(&mut sibling).await.unwrap();
+                assert!(stalled.borrow().is_none());
+                cancel.cancel();
+                task.await.unwrap();
+                let error = completion(&mut stalled).await.unwrap_err();
+                assert_eq!(error.code.as_str(), "forward_cleanup_unconfirmed");
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn principal_mismatch_waits_but_verified_new_instance_releases_old_work() {
-        let (link, _peer, mut inbound, _gate) = peer_link().await;
-        link.initialize_metadata("test", None, None).unwrap();
-        let slot = DaemonLinkSlot::default();
-        let cancel = CancellationToken::new();
-        let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
-        let record = ForwardRecordPermit::test_permit();
-        let retained = Arc::downgrade(&record);
-        let mut foreign = work("foreign", record);
-        foreign.daemon_id = "another-daemon".into();
-        let mut foreign_done = handle.submit(foreign);
-        let mut retired = work("retired", ForwardRecordPermit::test_permit());
-        retired.daemon_instance_id = "old-instance".into();
-        let mut retired_done = handle.submit(retired);
-        let task = tokio::spawn(worker.run());
-        slot.install(link);
-        completion(&mut retired_done).await.unwrap();
-        assert!(foreign_done.borrow().is_none());
-        assert!(retained.upgrade().is_some());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), inbound.recv())
-                .await
-                .is_err()
-        );
-        cancel.cancel();
-        task.await.unwrap();
-        assert!(completion(&mut foreign_done).await.is_err());
-        assert!(retained.upgrade().is_none());
-        let mut after_owner =
-            handle.submit(work("after-owner", ForwardRecordPermit::test_permit()));
-        assert!(completion(&mut after_owner).await.is_err());
+        within(
+            Duration::from_secs(10),
+            "principal_mismatch_waits_but_verified_new_instance_releases_old_work",
+            async {
+                let (link, _peer, mut inbound, _gate) = peer_link().await;
+                link.initialize_metadata("test", None, None).unwrap();
+                let slot = DaemonLinkSlot::default();
+                let cancel = CancellationToken::new();
+                let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+                let record = ForwardRecordPermit::test_permit();
+                let retained = Arc::downgrade(&record);
+                let mut foreign = work("foreign", record);
+                foreign.daemon_id = "another-daemon".into();
+                let mut foreign_done = handle.submit(foreign);
+                let mut retired = work("retired", ForwardRecordPermit::test_permit());
+                retired.daemon_instance_id = "old-instance".into();
+                let mut retired_done = handle.submit(retired);
+                let task = tokio::spawn(worker.run());
+                slot.install(link);
+                completion(&mut retired_done).await.unwrap();
+                assert!(foreign_done.borrow().is_none());
+                assert!(retained.upgrade().is_some());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), inbound.recv())
+                        .await
+                        .is_err()
+                );
+                cancel.cancel();
+                task.await.unwrap();
+                assert!(completion(&mut foreign_done).await.is_err());
+                assert!(retained.upgrade().is_none());
+                let mut after_owner =
+                    handle.submit(work("after-owner", ForwardRecordPermit::test_permit()));
+                assert!(completion(&mut after_owner).await.is_err());
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn malformed_ack_retries_with_backoff_then_recovers() {
-        let (link, _peer, mut inbound, _gate) = peer_link().await;
-        link.initialize_metadata("test", None, None).unwrap();
-        let cancel = CancellationToken::new();
-        let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
-        let mut done = handle.submit(work("recover", ForwardRecordPermit::test_permit()));
-        let task = tokio::spawn(worker.run());
-        let mut first = inbound.recv().await.unwrap();
-        read_frame(&mut first).await.unwrap();
-        acknowledge(&mut first, "wrong-id").await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), inbound.recv())
-                .await
-                .is_err()
-        );
-        assert!(
-            done.borrow().is_none(),
-            "a failed attempt does not abandon target ownership"
-        );
-        let mut retry = tokio::time::timeout(Duration::from_secs(2), inbound.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        read_frame(&mut retry).await.unwrap();
-        acknowledge(&mut retry, "recover").await;
-        completion(&mut done).await.unwrap();
-        cancel.cancel();
-        task.await.unwrap();
+        within(
+            Duration::from_secs(10),
+            "malformed_ack_retries_with_backoff_then_recovers",
+            async {
+                let (link, _peer, mut inbound, _gate) = peer_link().await;
+                link.initialize_metadata("test", None, None).unwrap();
+                let cancel = CancellationToken::new();
+                let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
+                let mut done = handle.submit(work("recover", ForwardRecordPermit::test_permit()));
+                let task = tokio::spawn(worker.run());
+                let mut first = inbound.recv().await.unwrap();
+                read_frame(&mut first).await.unwrap();
+                acknowledge(&mut first, "wrong-id").await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), inbound.recv())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    done.borrow().is_none(),
+                    "a failed attempt does not abandon target ownership"
+                );
+                let mut retry = tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                read_frame(&mut retry).await.unwrap();
+                acknowledge(&mut retry, "recover").await;
+                completion(&mut done).await.unwrap();
+                cancel.cancel();
+                task.await.unwrap();
+            },
+        )
+        .await;
     }
 
     #[test]
