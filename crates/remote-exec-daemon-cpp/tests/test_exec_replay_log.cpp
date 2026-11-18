@@ -14,7 +14,7 @@
 #include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
 #include "exec/transcript_store.h"
-#include "generated/wire_tlv.h"
+#include "generated/store_layouts.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
 
@@ -27,7 +27,7 @@ test_fs::path make_root(const std::string& name) {
     return root;
 }
 
-const char disk_magic[8] = {'R', 'E', 'X', 'T', 'R', 'S', 'C', 0};
+namespace disk_layout = remote_exec::store_layouts::cpp_transcript;
 remote_exec::id_tlv::store::Record read_disk_record(
     const test_fs::path& path,
     std::uint16_t* minor = nullptr
@@ -37,7 +37,14 @@ remote_exec::id_tlv::store::Record read_disk_record(
     remote_exec::id_tlv::View body;
     std::string error;
     TEST_ASSERT(
-        remote_exec::id_tlv::store::decode_file(bytes, disk_magic, 1U, &found_minor, &body, &error)
+        remote_exec::id_tlv::store::decode_file(
+            bytes,
+            disk_layout::MAGIC,
+            disk_layout::MAJOR,
+            &found_minor,
+            &body,
+            &error
+        )
     );
     remote_exec::id_tlv::store::Record fields;
     TEST_ASSERT(fields.read(body, &error));
@@ -303,24 +310,29 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     const std::vector<std::uint8_t> future{0U, 255U, 128U, 7U};
     fields.set_raw(901U, future);
     std::vector<std::uint8_t> seal_bytes;
-    TEST_ASSERT(fields.get(4U, &seal_bytes, &error));
+    TEST_ASSERT(fields.get(disk_layout::Root::SEAL, &seal_bytes, &error));
     remote_exec::id_tlv::store::Record saved_seal;
     TEST_ASSERT(
         saved_seal.read(remote_exec::id_tlv::View{seal_bytes.data(), seal_bytes.size()}, &error)
     );
     saved_seal.set_raw(902U, future);
     seal_bytes = saved_seal.bytes();
-    fields.set_raw(4U, seal_bytes);
+    fields.set_raw(disk_layout::Root::SEAL, seal_bytes);
     std::vector<std::vector<std::uint8_t>> gaps;
-    TEST_ASSERT(fields.get(7U, &gaps, &error) && gaps.size() == 1U);
+    TEST_ASSERT(fields.get(disk_layout::Root::GAPS, &gaps, &error) && gaps.size() == 1U);
     remote_exec::id_tlv::store::Record gap;
     TEST_ASSERT(gap.read(remote_exec::id_tlv::View{gaps[0].data(), gaps[0].size()}, &error));
     gap.set_raw(903U, future);
     gaps[0] = gap.bytes();
-    fields.set_raw(7U, remote_exec::id_tlv::encode(gaps, 0U));
+    fields.set_raw(disk_layout::Root::GAPS, remote_exec::id_tlv::encode(gaps, 0U));
     test_fs::write_file_bytes(
         path,
-        remote_exec::id_tlv::store::encode_file(disk_magic, 1U, 9U, fields.bytes())
+        remote_exec::id_tlv::store::encode_file(
+            disk_layout::MAGIC,
+            disk_layout::MAJOR,
+            9U,
+            fields.bytes()
+        )
     );
     {
         TranscriptStore store(config);
@@ -338,8 +350,8 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     TEST_ASSERT(minor == 9U);
     std::vector<std::uint8_t> saved;
     TEST_ASSERT(fields.get(901U, &saved, &error) && saved == future);
-    TEST_ASSERT(fields.get(4U, &saved, &error) && saved == seal_bytes);
-    TEST_ASSERT(fields.get(7U, &gaps, &error) && gaps.size() == 1U);
+    TEST_ASSERT(fields.get(disk_layout::Root::SEAL, &saved, &error) && saved == seal_bytes);
+    TEST_ASSERT(fields.get(disk_layout::Root::GAPS, &gaps, &error) && gaps.size() == 1U);
     TEST_ASSERT(gap.read(remote_exec::id_tlv::View{gaps[0].data(), gaps[0].size()}, &error));
     TEST_ASSERT(gap.get(903U, &saved, &error) && saved == future);
 }
@@ -402,17 +414,18 @@ void test_transcript_control_characters_survive_metadata_reopen() {
         TEST_ASSERT(store.append(id, 8U, "END", nullptr, &error));
         TEST_ASSERT(store.seal(id, seal, &error));
     }
-    const auto metadata =
-        read_disk_record(test_fs::path(path.substr(0U, path.size() - 4U) + ".tlv"));
-    std::string saved_id, saved_reason;
-    std::vector<std::vector<std::uint8_t>> saved_gaps;
-    TEST_ASSERT(metadata.get(1U, &saved_id, &error) && saved_id == id);
-    TEST_ASSERT(metadata.get(7U, &saved_gaps, &error) && saved_gaps.size() == 1U);
-    remote_exec::id_tlv::store::Record gap;
+    disk_layout::Root metadata;
+    std::uint16_t minor;
     TEST_ASSERT(
-        gap.read(remote_exec::id_tlv::View{saved_gaps[0].data(), saved_gaps[0].size()}, &error)
+        disk_layout::Root::decode_file(
+            test_fs::read_file_bytes(test_fs::path(path.substr(0U, path.size() - 4U) + ".tlv")),
+            &minor,
+            &metadata,
+            &error
+        )
     );
-    TEST_ASSERT(gap.get(3U, &saved_reason, &error) && saved_reason == reason);
+    TEST_ASSERT(metadata.id == id);
+    TEST_ASSERT(metadata.gaps.size() == 1U && metadata.gaps[0].reason == reason);
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;

@@ -5,16 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use remote_exec_proto::id_tlv::{
-    store::{self, Record},
-    value::{self, Binary},
-};
+use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
+use remote_exec_proto::id_tlv::store::{self, Record};
 use remote_exec_proto::wire_contract::{BrokerCompletion, SourceOutcome, TranscriptSeal};
 
 // Rust-private archive metadata uses Unix timestamps; C++ has a distinct magic
 // because its retained timestamps and filesystem representation differ.
-const METADATA_MAGIC: &[u8; 8] = b"REXTRSR\0";
-const METADATA_MAJOR: u16 = 1;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -295,7 +291,7 @@ impl TranscriptStore {
                         created_at_ms: now,
                         last_touched_ms: now,
                         gaps: Vec::new(),
-                        schema_minor: 0,
+                        schema_minor: layout::CURRENT_MINOR,
                         persistent_fields: Record::default(),
                         output: None,
                         removed: false,
@@ -1102,87 +1098,52 @@ fn compact_entry(dir: &Path, entry: &mut Entry, target: u64) -> std::io::Result<
     Ok(before.saturating_sub(retained_bytes(entry)))
 }
 
-// Entry IDs: 1 identity, 2 total logical bytes, 3 retained base, 4 seal,
-// 5 creation time, 6 last touch, 7 gap records. Gap IDs: 1 from, 2 to, 3 reason.
-// The .log path is derived locally; output bytes never enter the metadata codec.
+// Runtime adapters keep path/mapping semantics local. The generated layout
+// owns field IDs, presence, gap encoding and unknown/immutable raw preservation.
 fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
-    let mut fields = entry.persistent_fields.clone();
-    fields.set(1, &entry.id)?;
-    fields.set(2, &entry.total_bytes)?;
-    fields.set(3, &entry.earliest_offset)?;
-    if let Some(seal) = &entry.seal {
-        fields.set(4, seal)?;
-    } else {
-        fields.remove(4);
-    }
-    fields.set(5, &entry.created_at_ms)?;
-    fields.set(6, &entry.last_touched_ms)?;
     let gaps = entry
         .gaps
         .iter()
-        .map(|gap| {
-            let mut fields = gap.persistent_fields.clone();
-            fields.set(1, &gap.from_offset)?;
-            fields.set(2, &gap.to_offset)?;
-            fields.set(
-                3,
-                &match gap.reason {
-                    TranscriptGapReason::TranscriptTrim => 1u8,
-                    TranscriptGapReason::ReplayOverflow => 2u8,
-                    TranscriptGapReason::SinkOutage => 3u8,
-                },
-            )?;
-            Ok(Binary(fields.encode()?))
+        .map(|gap| layout::GapRef {
+            from_offset: gap.from_offset,
+            to_offset: gap.to_offset,
+            reason: match gap.reason {
+                TranscriptGapReason::TranscriptTrim => layout::GapReason::TranscriptTrim,
+                TranscriptGapReason::ReplayOverflow => layout::GapReason::ReplayOverflow,
+                TranscriptGapReason::SinkOutage => layout::GapReason::SinkOutage,
+            },
+            persistent_fields: &gap.persistent_fields,
         })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    fields.set_raw(7, value::encode(&gaps, 0).map_err(std::io::Error::other)?);
-    store::encode_file(
-        METADATA_MAGIC,
-        METADATA_MAJOR,
-        entry.schema_minor,
-        &fields.encode()?,
-    )
+        .collect::<Vec<_>>();
+    layout::RootRef {
+        id: &entry.id,
+        total_bytes: entry.total_bytes,
+        earliest_offset: entry.earliest_offset,
+        seal: entry.seal.as_ref(),
+        created_at_ms: entry.created_at_ms,
+        last_touched_ms: entry.last_touched_ms,
+        gaps: &gaps,
+        persistent_fields: &entry.persistent_fields,
+    }
+    .encode_file(entry.schema_minor)
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
-    let (schema_minor, body) = store::decode_file(bytes, METADATA_MAGIC, METADATA_MAJOR)?;
-    let fields = Record::decode(body)?;
-    let id: String = fields.required(1)?;
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+    let (schema_minor, record) = layout::Root::decode_file(bytes)?;
+    if record.id.is_empty()
+        || record.id.contains(['/', '\\'])
+        || record.id == "."
+        || record.id == ".."
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid transcript metadata ID",
         ));
     }
-    let mut gaps = Vec::new();
-    for gap in fields.required::<Vec<Binary>>(7)? {
-        let fields = Record::decode(&gap.0)?;
-        let reason = match fields.required::<u8>(3)? {
-            1 => TranscriptGapReason::TranscriptTrim,
-            2 => TranscriptGapReason::ReplayOverflow,
-            3 => TranscriptGapReason::SinkOutage,
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "unknown transcript gap reason",
-                ));
-            }
-        };
-        let mut gap = TranscriptGap {
-            from_offset: fields.required(1)?,
-            to_offset: fields.required(2)?,
-            reason,
-            persistent_fields: fields,
-        };
-        for id in 1..=3 {
-            gap.persistent_fields.remove(id);
-        }
-        gaps.push(gap);
-    }
-    let total_bytes = fields.required(2)?;
-    let earliest_offset = fields.required(3)?;
-    let mut end = earliest_offset;
-    for gap in &gaps {
-        if gap.from_offset < end || gap.to_offset <= gap.from_offset || gap.to_offset > total_bytes
+    let mut end = record.earliest_offset;
+    for gap in &record.gaps {
+        if gap.from_offset < end
+            || gap.to_offset <= gap.from_offset
+            || gap.to_offset > record.total_bytes
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1191,32 +1152,42 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         }
         end = gap.to_offset;
     }
-    if earliest_offset > total_bytes {
+    if record.earliest_offset > record.total_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid transcript retained base",
         ));
     }
-    let mut entry = Entry {
-        path: dir.join(format!("session-{id}.log")),
-        id,
-        total_bytes,
-        earliest_offset,
-        seal: fields.optional(4)?,
-        created_at_ms: fields.required(5)?,
-        last_touched_ms: fields.required(6)?,
+    let gaps = record
+        .gaps
+        .into_iter()
+        .map(|gap| TranscriptGap {
+            from_offset: gap.from_offset,
+            to_offset: gap.to_offset,
+            reason: match gap.reason {
+                layout::GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
+                layout::GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
+                layout::GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
+            },
+            persistent_fields: gap.persistent_fields,
+        })
+        .collect();
+    Ok(Entry {
+        path: dir.join(format!("session-{}.log", record.id)),
+        id: record.id,
+        total_bytes: record.total_bytes,
+        earliest_offset: record.earliest_offset,
+        seal: record.seal,
+        created_at_ms: record.created_at_ms,
+        last_touched_ms: record.last_touched_ms,
         gaps,
         schema_minor,
-        persistent_fields: fields,
+        persistent_fields: record.persistent_fields,
         output: None,
         removed: false,
         checkpoint_pending: false,
         pending_append_end: None,
-    };
-    for id in [1, 2, 3, 5, 6, 7] {
-        entry.persistent_fields.remove(id);
-    }
-    Ok(entry)
+    })
 }
 
 fn checkpoint_entry(dir: &Path, entry: &mut Entry) -> std::io::Result<()> {
@@ -1334,6 +1305,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore};
+    use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
     use std::time::Duration;
 
     #[tokio::test]
@@ -1355,22 +1327,23 @@ mod tests {
         archive.seal("future", &completed_seal(11)).await.unwrap();
         let path = super::metadata_path(root.path(), "future");
         let bytes = std::fs::read(&path).unwrap();
-        let (_, body) = store::decode_file(&bytes, super::METADATA_MAGIC, 1).unwrap();
+        let (_, body) = store::decode_file(&bytes, layout::MAGIC, layout::MAJOR).unwrap();
         let mut fields = Record::decode(body).unwrap();
         let future = vec![0, 255, 128, 7];
         fields.set_raw(901, future.clone());
-        let mut seal = Record::decode(&fields.required::<Binary>(4).unwrap().0).unwrap();
+        let mut seal =
+            Record::decode(&fields.required::<Binary>(layout::Root::SEAL).unwrap().0).unwrap();
         seal.set_raw(902, future.clone());
         let seal_bytes = seal.encode().unwrap();
-        fields.set_raw(4, seal_bytes.clone());
-        let mut gaps: Vec<Binary> = fields.required(7).unwrap();
+        fields.set_raw(layout::Root::SEAL, seal_bytes.clone());
+        let mut gaps: Vec<Binary> = fields.required(layout::Root::GAPS).unwrap();
         let mut gap = Record::decode(&gaps[0].0).unwrap();
         gap.set_raw(903, future.clone());
         gaps[0] = Binary(gap.encode().unwrap());
-        fields.set_raw(7, value::encode(&gaps, 0).unwrap());
+        fields.set_raw(layout::Root::GAPS, value::encode(&gaps, 0).unwrap());
         std::fs::write(
             &path,
-            store::encode_file(super::METADATA_MAGIC, 1, 9, &fields.encode().unwrap()).unwrap(),
+            store::encode_file(layout::MAGIC, layout::MAJOR, 9, &fields.encode().unwrap()).unwrap(),
         )
         .unwrap();
         drop(archive);
@@ -1379,12 +1352,15 @@ mod tests {
         assert_eq!(opened.seal, Some(completed_seal(11)));
         assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
         let bytes = std::fs::read(&path).unwrap();
-        let (minor, body) = store::decode_file(&bytes, super::METADATA_MAGIC, 1).unwrap();
+        let (minor, body) = store::decode_file(&bytes, layout::MAGIC, layout::MAJOR).unwrap();
         assert_eq!(minor, 9);
         let fields = Record::decode(body).unwrap();
         assert_eq!(fields.required::<Binary>(901).unwrap().0, future);
-        assert_eq!(fields.required::<Binary>(4).unwrap().0, seal_bytes);
-        let gaps: Vec<Binary> = fields.required(7).unwrap();
+        assert_eq!(
+            fields.required::<Binary>(layout::Root::SEAL).unwrap().0,
+            seal_bytes
+        );
+        let gaps: Vec<Binary> = fields.required(layout::Root::GAPS).unwrap();
         assert_eq!(
             Record::decode(&gaps[0].0)
                 .unwrap()

@@ -1,22 +1,32 @@
 //! Read-only inspection of private store records for behavioral tests.
 use remote_exec_proto::generated::store_layouts::broker_sessions::{DeliveryKind, Root};
-use remote_exec_proto::id_tlv::store::{self, Record};
-use remote_exec_proto::wire_contract::TranscriptSeal;
+use remote_exec_proto::generated::store_layouts::{cpp_transcript, rust_transcript};
+use remote_exec_proto::id_tlv::store;
 
 pub fn transcript_metadata(path: &std::path::Path) -> anyhow::Result<serde_json::Value> {
     let bytes = store::read_file(path)?;
-    let magic = if bytes.starts_with(b"REXTRSC\0") {
-        b"REXTRSC\0"
+    let (id, total_bytes, earliest_offset, seal) = if bytes.starts_with(cpp_transcript::MAGIC) {
+        let (_, metadata) = cpp_transcript::Root::decode_file(&bytes)?;
+        (
+            metadata.id,
+            metadata.total_bytes,
+            metadata.earliest_offset,
+            metadata.seal,
+        )
     } else {
-        b"REXTRSR\0"
+        let (_, metadata) = rust_transcript::Root::decode_file(&bytes)?;
+        (
+            metadata.id,
+            metadata.total_bytes,
+            metadata.earliest_offset,
+            metadata.seal,
+        )
     };
-    let (_, body) = store::decode_file(&bytes, magic, 1)?;
-    let fields = Record::decode(body)?;
     Ok(serde_json::json!({
-        "id": fields.required::<String>(1)?,
-        "total_bytes": fields.required::<u64>(2)?,
-        "earliest_offset": fields.required::<u64>(3)?,
-        "seal": fields.optional::<TranscriptSeal>(4)?,
+        "id": id,
+        "total_bytes": total_bytes,
+        "earliest_offset": earliest_offset,
+        "seal": seal,
     }))
 }
 

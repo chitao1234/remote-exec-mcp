@@ -191,10 +191,7 @@ public:
 
 private:
     struct Entry {
-        Entry()
-            : id(), path(), total_bytes(0U), earliest_offset(0U), seal(), created_at_ms(0U),
-              last_touched_ms(0U), gaps(), retired(false), retained(0U), touched(0U),
-              inactive(false), initialized(false), checkpoint_pending(false) {}
+        Entry();
 
         std::string id;
         std::string path;
@@ -204,7 +201,7 @@ private:
         std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
-        std::uint16_t schema_minor = 0U;
+        std::uint16_t schema_minor;
         remote_exec::id_tlv::store::Record persistent_fields;
         BasicMutex mutex;
         ScopedFile output;

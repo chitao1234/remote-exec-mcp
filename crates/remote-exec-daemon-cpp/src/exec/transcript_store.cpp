@@ -15,7 +15,7 @@
 
 #include "core/logging.h"
 #include "core/utf8_text.h"
-#include "generated/wire_tlv.h"
+#include "generated/store_layouts.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 
@@ -25,8 +25,7 @@ const std::string LOG_SUFFIX(".log");
 const std::string METADATA_SUFFIX(".tlv");
 // C++ timestamps are monotonic, so this is deliberately a distinct private
 // schema from Rust transcript sidecars. It is independent of the wire version.
-const char METADATA_MAGIC[8] = {'R', 'E', 'X', 'T', 'R', 'S', 'C', 0};
-const std::uint16_t METADATA_MAJOR = 1U;
+namespace layout = remote_exec::store_layouts::cpp_transcript;
 
 // Own only a file successfully opened by this operation. The stream is
 // declared after this guard, so Windows closes it before removing the path.
@@ -196,6 +195,12 @@ bool recover_utf8_tail(
 }
 
 } // namespace
+
+TranscriptStore::Entry::Entry()
+    : id(), path(), total_bytes(0U), earliest_offset(0U), seal(), created_at_ms(0U),
+      last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR), retired(false),
+      retained(0U), touched(0U), inactive(false), initialized(false), checkpoint_pending(false) {
+}
 
 TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
     if (!config_.dir.empty())
@@ -656,56 +661,39 @@ void TranscriptStore::load_existing() {
             throw std::runtime_error("failed to read transcript metadata `" + path + "`");
         const auto holder = std::make_shared<Entry>();
         Entry& entry = *holder;
-        remote_exec::id_tlv::View body;
+        layout::Root saved;
         std::string error;
-        if (!remote_exec::id_tlv::store::decode_file(
-                bytes,
-                METADATA_MAGIC,
-                METADATA_MAJOR,
-                &entry.schema_minor,
-                &body,
-                &error
-            )
-            || !entry.persistent_fields.read(body, &error))
+        if (!layout::Root::decode_file(bytes, &entry.schema_minor, &saved, &error))
             throw std::runtime_error(error + " in `" + path + "`");
-        const auto& fields = entry.persistent_fields;
-        if (!fields.get(1U, &entry.id, &error) || entry.id.empty()
-            || !fields.get(2U, &entry.total_bytes, &error)
-            || !fields.get(3U, &entry.earliest_offset, &error)
-            || !fields.get(5U, &entry.created_at_ms, &error)
-            || !fields.get(6U, &entry.last_touched_ms, &error))
-            throw std::runtime_error("invalid transcript metadata: " + error);
+        if (saved.id.empty())
+            throw std::runtime_error("invalid transcript metadata: empty ID");
+        entry.id = std::move(saved.id);
+        entry.total_bytes = saved.total_bytes;
+        entry.earliest_offset = saved.earliest_offset;
+        entry.created_at_ms = saved.created_at_ms;
+        entry.last_touched_ms = saved.last_touched_ms;
+        entry.persistent_fields = std::move(saved.persistent_fields);
         entry.path = session_path(config_, entry.id);
         if (metadata_path(config_, entry.id) != path)
             throw std::runtime_error("transcript metadata ID does not match its filename");
-        if (fields.has(4U)) {
-            remote_exec::wire::TranscriptSeal seal;
-            if (!fields.get(4U, &seal, &error))
-                throw std::runtime_error("invalid transcript seal: " + error);
-            entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(seal);
-        }
-        std::vector<std::vector<std::uint8_t>> gaps;
-        if (!fields.get(7U, &gaps, &error))
-            throw std::runtime_error("invalid transcript gaps: " + error);
+        if (saved.seal.has)
+            entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(
+                std::move(saved.seal.value)
+            );
         std::uint64_t previous = entry.earliest_offset;
-        for (const auto& bytes : gaps) {
+        entry.gaps.reserve(saved.gaps.size());
+        for (auto& saved_gap : saved.gaps) {
+            if (saved_gap.from_offset < previous || saved_gap.to_offset <= saved_gap.from_offset
+                || saved_gap.to_offset > entry.total_bytes)
+                throw std::runtime_error("invalid transcript gap mapping");
+            previous = saved_gap.to_offset;
             TranscriptGap gap;
-            if (!gap.persistent_fields
-                     .read(remote_exec::id_tlv::View{bytes.data(), bytes.size()}, &error)
-                || !gap.persistent_fields.get(1U, &gap.from_offset, &error)
-                || !gap.persistent_fields.get(2U, &gap.to_offset, &error)
-                || !gap.persistent_fields.get(3U, &gap.reason, &error) || gap.from_offset < previous
-                || gap.to_offset <= gap.from_offset || gap.to_offset > entry.total_bytes)
-                throw std::runtime_error("invalid transcript gap mapping: " + error);
-            previous = gap.to_offset;
-            for (std::uint32_t id = 1U; id <= 3U; ++id)
-                gap.persistent_fields.remove(id);
+            gap.from_offset = saved_gap.from_offset;
+            gap.to_offset = saved_gap.to_offset;
+            gap.reason = std::move(saved_gap.reason);
+            gap.persistent_fields = std::move(saved_gap.persistent_fields);
             entry.gaps.push_back(std::move(gap));
         }
-        // Preserve unknown fields and the immutable seal, not a second copy
-        // of the known identity, offsets and complete gap list.
-        for (const auto id : {1U, 2U, 3U, 5U, 6U, 7U})
-            entry.persistent_fields.remove(id);
         std::uint64_t file_size = 0U;
         path_utils::PathMetadata file_metadata;
         if (!path_utils::path_metadata(entry.path, &file_metadata)
@@ -815,34 +803,26 @@ bool TranscriptStore::persist(Entry& entry) const {
     entry.checkpoint_pending = true;
     std::string bytes;
     try {
-        // Explicit IDs: 1 identity, 2 total logical bytes, 3 retained base,
-        // 4 seal, 5 creation time, 6 last touch, 7 gap records. Gaps use
-        // 1 from, 2 to, 3 reason. Paths derive from the native config directory.
-        auto fields = entry.persistent_fields;
-        fields.set(1U, entry.id);
-        fields.set(2U, entry.total_bytes);
-        fields.set(3U, entry.earliest_offset);
-        if (entry.seal)
-            fields.set(4U, *entry.seal);
-        else
-            fields.remove(4U);
-        fields.set(5U, entry.created_at_ms);
-        fields.set(6U, entry.last_touched_ms);
-        std::vector<std::vector<std::uint8_t>> gaps;
-        for (const auto& gap : entry.gaps) {
-            auto fields = gap.persistent_fields;
-            fields.set(1U, gap.from_offset);
-            fields.set(2U, gap.to_offset);
-            fields.set(3U, gap.reason);
-            gaps.push_back(fields.bytes());
-        }
-        fields.set_raw(7U, remote_exec::id_tlv::encode(gaps, 0U));
-        bytes = remote_exec::id_tlv::store::encode_file(
-            METADATA_MAGIC,
-            METADATA_MAJOR,
-            entry.schema_minor,
-            fields.bytes()
-        );
+        // Borrow known values from the operation owner. Generated code owns
+        // the disk layout and keeps only unknown fields plus immutable raw seal.
+        std::vector<layout::GapRef> gaps;
+        gaps.reserve(entry.gaps.size());
+        for (const auto& gap : entry.gaps)
+            gaps.push_back(
+                layout::GapRef{gap.from_offset, gap.to_offset, gap.reason, gap.persistent_fields}
+            );
+        bytes =
+            layout::RootRef{
+                entry.id,
+                entry.total_bytes,
+                entry.earliest_offset,
+                entry.seal.get(),
+                entry.created_at_ms,
+                entry.last_touched_ms,
+                gaps,
+                entry.persistent_fields
+            }
+                .encode_file(entry.schema_minor);
     } catch (const std::exception& error) {
         // Encoding and I/O failures share the existing checkpoint rollback.
         log_message(
