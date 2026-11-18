@@ -433,7 +433,7 @@ impl From<Error> for crate::wire_contract::Error {
     fn from(error: Error) -> Self {
         Self {
             kind: error.kind.as_str().into(),
-            code: error.code.to_string(),
+            code: error.code.0.into_owned(),
             message: error.message,
             details: error.details,
             retryable: error.retryable,
