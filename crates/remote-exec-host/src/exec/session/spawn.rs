@@ -46,7 +46,7 @@ type CaptureReader = super::reader::OutputReader;
 #[cfg(not(any(unix, windows)))]
 type CaptureReader = Box<dyn Read + Send>;
 
-const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
+const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnCommand {
@@ -441,7 +441,10 @@ where
     let cancel = reader.cancellation();
     #[cfg(any(unix, windows))]
     return Ok(spawn_capture_task(async move {
-        let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
+        // Allocate when the task first runs; the suspended future only owns the
+        // buffer handle. Its fixed allocation also stays stable during Windows
+        // OVERLAPPED reads and their cancellation completion.
+        let mut buffer = vec![0u8; PIPE_OUTPUT_READ_BUFFER_SIZE].into_boxed_slice();
         loop {
             #[cfg(windows)]
             let read = reader.read(&mut buffer).await;

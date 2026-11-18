@@ -24,7 +24,7 @@ use crate::exec::replay_log::{ReplayLog, ReplayRead};
 
 use super::pty_filter::TerminalOutputState;
 
-pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 64;
+pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 16;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
 const CAPTURE_BATCH_BYTES: usize = 256 * 1024;
 
