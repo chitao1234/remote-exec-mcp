@@ -48,3 +48,28 @@ async fn broker_serves_tools_over_streamable_http() {
     );
     assert_eq!(started.structured_content["output"], "ready");
 }
+
+#[tokio::test]
+async fn stateless_http_serves_tools_with_sse_intervals_disabled() {
+    let fixture = support::spawners::spawn_streamable_http_broker_with_stub_daemon_and_mcp_config(
+        "stateful = false\nsse_keep_alive_ms = 0\nsse_retry_ms = 0\n",
+    )
+    .await;
+    // Independent clients must both work without a stateful MCP session.
+    for _ in 0..2 {
+        let client = RemoteExecClient::connect(Connection::StreamableHttp {
+            url: fixture.url.clone(),
+        })
+        .await
+        .unwrap();
+        let targets = client
+            .call_tool("list_targets", &ListTargetsInput::default())
+            .await
+            .unwrap();
+        assert!(!targets.is_error, "{}", targets.text_output);
+        assert_eq!(
+            targets.structured_content["targets"][0]["name"],
+            DEFAULT_TEST_TARGET
+        );
+    }
+}

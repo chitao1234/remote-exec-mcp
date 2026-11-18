@@ -2,7 +2,7 @@ mod support;
 
 use remote_exec_broker::{Connection, RemoteExecClient};
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
-use rmcp::model::PaginatedRequestParams;
+use rmcp::model::{CallToolRequestParams, ErrorCode, PaginatedRequestParams};
 
 fn toml_path(path: &std::path::Path) -> String {
     toml::Value::String(path.display().to_string()).to_string()
@@ -85,6 +85,68 @@ async fn hidden_file_tools_are_listed_when_enabled() {
             .and_then(|annotations| annotations.read_only_hint),
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn each_file_tool_can_be_enabled_without_exposing_the_others() {
+    for enabled in ["read", "write", "edit"] {
+        let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(&format!(
+            "[tools.file]\n{enabled} = true\n"
+        ))
+        .await;
+        let path = fixture.local_workdir().join("sample.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        let tools = fixture.client.list_all_tools().await.unwrap();
+        let file_tools = tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .filter(|name| matches!(*name, "remote_read" | "remote_write" | "remote_edit"))
+            .collect::<Vec<_>>();
+        assert_eq!(file_tools, [format!("remote_{enabled}")]);
+
+        for (tool, arguments) in [
+            (
+                "read",
+                serde_json::json!({"target":"local", "file_path":"sample.txt"}),
+            ),
+            (
+                "write",
+                serde_json::json!({"target":"local", "file_path":"sample.txt", "content":"written\n"}),
+            ),
+            (
+                "edit",
+                serde_json::json!({"target":"local", "file_path":"sample.txt", "old_string":"before", "new_string":"after"}),
+            ),
+        ] {
+            let result = fixture
+                .client
+                .call_tool(
+                    CallToolRequestParams::new(format!("remote_{tool}"))
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )
+                .await;
+            if tool == enabled {
+                let result = result.expect("the enabled file tool must be callable");
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+            } else {
+                let rmcp::service::ServiceError::McpError(error) =
+                    result.expect_err("an unadvertised file tool must not be callable")
+                else {
+                    panic!("a disabled tool must return an MCP routing error");
+                };
+                assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+                assert_eq!(error.message, "tool not found");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            match enabled {
+                "write" => "written\n",
+                "edit" => "after\n",
+                _ => "before\n",
+            }
+        );
+    }
 }
 
 #[tokio::test]
