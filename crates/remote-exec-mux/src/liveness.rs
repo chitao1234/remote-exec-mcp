@@ -120,30 +120,31 @@ pub async fn supervise_liveness(
 mod tests {
     use super::*;
 
-    fn fast_probes() -> LivenessConfig {
-        LivenessConfig {
-            interval_ms: 10,
-            timeout_ms: 20,
-            missed_pongs: 1,
-        }
-    }
-
     #[tokio::test]
     async fn a_blackholed_peer_is_closed_without_a_business_request() {
         let (socket, _blackhole) = tokio::io::duplex(1024);
         let (client, _inbound, mut state) =
             crate::start_client(Box::new(socket), Default::default());
         let stop = CancellationToken::new();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            supervise_liveness(&client, fast_probes(), &stop),
-        )
+        tokio::time::timeout(Duration::from_secs(5), async {
+            supervise_liveness(
+                &client,
+                LivenessConfig {
+                    interval_ms: 25,
+                    timeout_ms: 100,
+                    missed_pongs: 1,
+                },
+                &stop,
+            )
+            .await;
+            state
+                .wait_for(|state| matches!(state, MuxState::Closed(_)))
+                .await
+                .unwrap();
+            client.wait_closed().await;
+        })
         .await
-        .unwrap();
-        state
-            .wait_for(|state| matches!(state, MuxState::Closed(_)))
-            .await
-            .unwrap();
+        .expect("blackholed peer and driver must close within the scenario deadline");
     }
 
     #[tokio::test]
@@ -151,17 +152,52 @@ mod tests {
         let (socket, peer) = tokio::io::duplex(1024);
         let (client, _inbound, _) = crate::start_client(Box::new(socket), Default::default());
         let (server, _server_inbound, _) = crate::start_server(Box::new(peer), Default::default());
-        let stop = CancellationToken::new();
-        let work = supervise_liveness(&client, fast_probes(), &stop);
-        tokio::pin!(work);
-        tokio::select! {
-            _ = &mut work => panic!("healthy idle connection was closed"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
-        }
-        assert!(!client.is_closed());
-        stop.cancel();
-        work.await;
-        client.close();
-        server.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Acknowledging probes from both sides settles their startup RTT
+            // exchange before measuring traffic caused by the supervisor.
+            let (client_ready, server_ready) = tokio::join!(
+                client.ping(Duration::from_secs(3)),
+                server.ping(Duration::from_secs(3)),
+            );
+            client_ready.unwrap();
+            server_ready.unwrap();
+            let before = client.read_bytes();
+            let stop = CancellationToken::new();
+            let work = supervise_liveness(
+                &client,
+                LivenessConfig {
+                    interval_ms: 25,
+                    timeout_ms: 3000,
+                    missed_pongs: 1,
+                },
+                &stop,
+            );
+            tokio::pin!(work);
+            // No business streams are opened, and automatic RTT probes are ten
+            // seconds apart. Each extra 12-byte frame is a supervisor Pong; the
+            // fourth proves that three previous probes completed successfully.
+            let answered = remote_exec_test_support::test_helpers::poll_until_ready(
+                Duration::from_secs(4),
+                Duration::from_millis(5),
+                || async { client.read_bytes() >= before + 4 * 12 },
+                || client.is_closed(),
+            );
+            tokio::select! {
+                _ = &mut work => panic!("healthy idle connection was closed"),
+                observed = answered => assert_eq!(
+                    observed,
+                    remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready,
+                    "the actual supervisor must complete repeated native probes",
+                ),
+            }
+            assert!(!client.is_closed());
+            stop.cancel();
+            work.await;
+            client.close();
+            server.close();
+            tokio::join!(client.wait_closed(), server.wait_closed());
+        })
+        .await
+        .expect("idle liveness scenario must finish within its deadline");
     }
 }
