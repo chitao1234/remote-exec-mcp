@@ -2,9 +2,11 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "core/id_tlv.h"
 #include "generated/contract.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
@@ -66,6 +68,58 @@ bool hex_decode(const std::string& text, std::vector<std::uint8_t>* out) {
             return false;
         }
         out->push_back(static_cast<std::uint8_t>((high << 4U) | low));
+    }
+    return true;
+}
+
+bool check_id_tlv_vectors(const std::string& path) {
+    std::ifstream input(path.c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string name;
+        if (!(fields >> name) || name[0] == '#')
+            continue;
+        std::string hex;
+        std::string encoded_text;
+        while (fields >> hex) {
+            if (hex == "-")
+                continue;
+            encoded_text += hex;
+        }
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(encoded_text, &bytes)) {
+            std::fprintf(stderr, "ID-TLV vector %s has invalid hex\n", name.c_str());
+            return false;
+        }
+        remote_exec::id_tlv::Reader reader(bytes.data(), bytes.size());
+        remote_exec::id_tlv::Writer writer;
+        remote_exec::id_tlv::Field field;
+        bool malformed = false;
+        for (;;) {
+            const auto result = reader.next(&field);
+            if (result == remote_exec::id_tlv::Result::End)
+                break;
+            if (result == remote_exec::id_tlv::Result::Invalid) {
+                malformed = true;
+                break;
+            }
+            if (!writer.field(field.id, field.payload, field.length))
+                return false;
+        }
+        const bool expected_invalid = name.compare(0U, 8U, "invalid_") == 0;
+        if (malformed != expected_invalid || (!malformed && writer.bytes() != bytes)) {
+            std::fprintf(
+                stderr,
+                "ID-TLV vector %s failed (malformed=%d expected_invalid=%d)\n",
+                name.c_str(),
+                malformed ? 1 : 0,
+                expected_invalid ? 1 : 0
+            );
+            return false;
+        }
     }
     return true;
 }
@@ -273,6 +327,7 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const std::string wire = dir + "/wire";
     bool ok = true;
+    ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;
     ok = check<Error>(wire + "/error.json") && ok;
     ok = check<Hello>(wire + "/hello.json") && ok;

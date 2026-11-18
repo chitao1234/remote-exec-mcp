@@ -1,0 +1,12 @@
+# Shared canonical ID-TLV field sequences; each line is one complete body.
+empty -
+single 01 01 07
+two 01 01 07 02 02 68 69
+nested 03 03 01 01 2a
+zero_length 04 00
+max_u32_id ff ff ff ff 0f 00
+invalid_zero_id 00 00
+invalid_u32_id_overflow 80 80 80 80 10 00
+invalid_overlong_id 81 00 00
+invalid_truncated_length 01 80
+invalid_truncated_payload 01 02 07
