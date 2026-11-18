@@ -2,6 +2,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/utf8_text.h"
 #include <atomic>
 #include <cstddef>
 #include <future>
@@ -156,7 +157,38 @@ void test_utf8_trim_never_splits_a_character() {
 
     const ExecReplayLog::ReadResult partial = log.read(1U, 1U);
     TEST_ASSERT(partial.from_offset == 1U);
-    TEST_ASSERT(partial.bytes == "\xc3");
+    TEST_ASSERT(partial.bytes == "\xc3\xa9");
+}
+
+void test_replay_chunk_boundaries_preserve_unicode() {
+    const auto root = make_root("cpp-replay-chunk-utf8");
+    ExecReplayLog log((root / "session").string(), 100000U);
+    const std::string text = "a\xc3\xa9\xf0\x9f\x99\x82\xe4\xb8\xadtail";
+    TEST_ASSERT(log.append(text));
+    for (std::size_t limit = 1U; limit <= 5U; ++limit) {
+        std::string received;
+        std::uint64_t offset = 0U;
+        while (offset < text.size()) {
+            const auto read = log.read(offset, limit);
+            TEST_ASSERT(read.from_offset == offset);
+            TEST_ASSERT(!read.bytes.empty());
+            TEST_ASSERT(
+                utf8_text::valid(
+                    reinterpret_cast<const std::uint8_t*>(read.bytes.data()),
+                    read.bytes.size()
+                )
+            );
+            received += read.bytes;
+            offset += read.bytes.size();
+        }
+        TEST_ASSERT(received == text);
+    }
+    const auto prefix = log.total_bytes();
+    TEST_ASSERT(log.append(std::string(65535U, 'x') + "\xc3\xa9\xf0\x9f\x99\x82"));
+    const auto first = log.read(prefix, 65536U);
+    TEST_ASSERT(first.bytes == std::string(65535U, 'x'));
+    const auto second = log.read(prefix + first.bytes.size(), 65536U);
+    TEST_ASSERT(second.bytes == "\xc3\xa9\xf0\x9f\x99\x82");
 }
 
 void test_finish_publishes_terminal_without_a_disk_shadow() {
@@ -693,6 +725,7 @@ int main() {
     test_large_appends_keep_a_small_private_file();
     test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
+    test_replay_chunk_boundaries_preserve_unicode();
     test_finish_publishes_terminal_without_a_disk_shadow();
     test_finish_records_a_signal();
     test_retention_floor_blocks_ack_trim();

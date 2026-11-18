@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, mpsc::Receiver, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::canonical::TextSanitizer;
-use crate::exec::replay_log::ReplayLog;
+use crate::exec::replay_log::{ReplayLog, ReplayRead};
 
 use super::pty_filter::TerminalOutputState;
 
@@ -606,7 +606,7 @@ impl SessionOutput {
         let _ = self.inner.exit.send_replace(Some(exit));
     }
 
-    pub async fn read(&self, from_offset: u64, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    pub async fn read(&self, from_offset: u64, max_bytes: usize) -> std::io::Result<ReplayRead> {
         self.inner
             .replay
             .lock()
@@ -739,6 +739,7 @@ async fn run_pump(
     mut failures: tokio::sync::mpsc::Receiver<DomainError>,
 ) {
     let mut exit_rx = output.subscribe_exit();
+    let mut ready_chunks = Vec::new();
     loop {
         let flush_delay = terminal
             .as_ref()
@@ -758,8 +759,8 @@ async fn run_pump(
                     // Drain only data already available. Interactive output never
                     // waits for a timer or for the batch to fill. One last reader
                     // chunk can cross the target; the queue itself stays bounded.
-                    let chunk = ready_capture_batch(chunk, &mut receiver);
-                    let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, &chunk).await;
+                    let chunk = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
+                    let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, chunk).await;
                     if !output.capture_text(&text).await { return; }
                 }
                 None => break,
@@ -838,11 +839,25 @@ async fn run_pump(
     }
 }
 
-fn ready_capture_batch(mut first: String, receiver: &mut Receiver<String>) -> String {
-    while first.len() < CAPTURE_BATCH_BYTES {
+fn ready_capture_batch(
+    mut first: String,
+    receiver: &mut Receiver<String>,
+    ready: &mut Vec<String>,
+) -> String {
+    let mut size = first.len();
+    while size < CAPTURE_BATCH_BYTES {
         match receiver.try_recv() {
-            Ok(next) => first.push_str(&next),
+            Ok(next) => {
+                size += next.len();
+                ready.push(next);
+            }
             Err(_) => break,
+        }
+    }
+    if !ready.is_empty() {
+        first.reserve(size - first.len());
+        for next in ready.drain(..) {
+            first.push_str(&next);
         }
     }
     first
@@ -853,10 +868,10 @@ async fn filter_chunk(
     sanitizer: &mut Option<TextSanitizer>,
     writer: &SessionWriter,
     output: &SessionOutput,
-    chunk: &str,
+    chunk: String,
 ) -> String {
     if let Some(terminal) = terminal.as_mut() {
-        let result = terminal.filter_chunk(chunk);
+        let result = terminal.filter_chunk(&chunk);
         if let Err(error) = writer
             .write(
                 &result.response,
@@ -871,9 +886,9 @@ async fn filter_chunk(
         return result.output;
     }
     if let Some(sanitizer) = sanitizer.as_mut() {
-        return sanitizer.push(chunk);
+        return sanitizer.push(&chunk);
     }
-    chunk.to_string()
+    chunk
 }
 
 #[cfg(unix)]
@@ -964,6 +979,42 @@ mod tests {
     #[cfg(windows)]
     use super::SessionExit;
     use super::{SessionWriter, start_output_pump};
+
+    #[tokio::test]
+    async fn a_reader_waiting_for_replay_uses_the_actual_trimmed_offset() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(64);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+        );
+        sender.send("abcdefgh".into()).await.unwrap();
+        output.report_exit(crate::exec::session::SessionExit::Exited(0));
+        drop(sender);
+        output.join_capture().await;
+
+        let mut replay = output.inner.replay.lock().await;
+        let mut waiting = Box::pin(output.read(0, 64));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Trimming can win after a tail observes state and queues this read.
+        replay.trim_to_offset(4).await.unwrap();
+        drop(replay);
+        let read = waiting.await.unwrap();
+        assert_eq!(read.from_offset, 4);
+        assert_eq!(read.text, "efgh");
+        output.cleanup().await.unwrap();
+    }
 
     #[tokio::test]
     async fn append_failure_becomes_a_terminal_capture_error() {
@@ -1073,7 +1124,7 @@ mod tests {
 
         let state = output.state();
         assert_eq!(state.total_bytes, 4);
-        assert_eq!(output.read(0, 64).await.unwrap(), b"red\n");
+        assert_eq!(output.read(0, 64).await.unwrap().text.as_bytes(), b"red\n");
         assert_eq!(state.exit_code(), Some(0));
         assert_eq!(
             std::fs::read(root.path().join("daemon/instance/session/output.log")).unwrap()[..4],
@@ -1146,7 +1197,10 @@ mod tests {
         let state = output.state();
         assert_eq!(state.total_bytes, 16);
         assert_eq!(state.earliest_offset, 8);
-        assert_eq!(output.read(0, 64).await.unwrap(), b"ijklmnop");
+        assert_eq!(
+            output.read(0, 64).await.unwrap().text.as_bytes(),
+            b"ijklmnop"
+        );
     }
 
     #[tokio::test]
@@ -1210,7 +1264,7 @@ mod tests {
         output.acknowledge(6).await;
         let state = output.state();
         assert_eq!(state.earliest_offset, 6);
-        assert_eq!(output.read(0, 64).await.unwrap(), b"world");
+        assert_eq!(output.read(0, 64).await.unwrap().text.as_bytes(), b"world");
     }
 
     #[tokio::test]

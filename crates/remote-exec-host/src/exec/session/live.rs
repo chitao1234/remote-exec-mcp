@@ -114,15 +114,17 @@ impl LiveSession {
             }
             let available = state.total_bytes - self.read_offset;
             let max_bytes = available.min(READ_CHUNK_BYTES as u64) as usize;
-            let bytes = self.output.read(self.read_offset, max_bytes).await?;
-            if bytes.is_empty() {
+            let read = self.output.read(self.read_offset, max_bytes).await?;
+            self.read_offset = read.from_offset;
+            if read.text.is_empty() {
                 break;
             }
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => output.push_str(text),
-                Err(_) => output.push_str(&String::from_utf8_lossy(&bytes)),
+            self.read_offset += read.text.len() as u64;
+            if output.is_empty() {
+                output = read.text;
+            } else {
+                output.push_str(&read.text);
             }
-            self.read_offset += bytes.len() as u64;
         }
         Ok(output)
     }

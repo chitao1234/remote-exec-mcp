@@ -275,10 +275,25 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
         return result;
     }
     result.from_offset = from;
-    const std::uint64_t available = std::min<std::uint64_t>(total_bytes_.load() - from, max_bytes);
+    const auto lookahead =
+        max_bytes > std::numeric_limits<std::size_t>::max() - 3U ? max_bytes : max_bytes + 3U;
+    const std::uint64_t available = std::min<std::uint64_t>(total_bytes_.load() - from, lookahead);
     result.bytes.resize(static_cast<std::size_t>(available));
-    if (!read_at(from, &result.bytes[0], result.bytes.size()))
+    if (!read_at(from, &result.bytes[0], result.bytes.size())) {
         result.bytes.clear();
+        return result;
+    }
+    auto end = std::min(max_bytes, result.bytes.size());
+    while (end > 0U && end < result.bytes.size()
+           && utf8_text::is_continuation_byte(static_cast<unsigned char>(result.bytes[end])))
+        --end;
+    if (end == 0U) {
+        end = 1U;
+        while (end < result.bytes.size()
+               && utf8_text::is_continuation_byte(static_cast<unsigned char>(result.bytes[end])))
+            ++end;
+    }
+    result.bytes.resize(end);
     return result;
 }
 

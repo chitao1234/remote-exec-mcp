@@ -18,6 +18,14 @@ pub struct ReplayLog {
     capacity: u64,
 }
 
+/// One immutable replay range. The offset is selected while holding the replay
+/// owner, so a waiting reader cannot label newer, trimmed data with an old cursor.
+#[derive(Debug)]
+pub struct ReplayRead {
+    pub from_offset: u64,
+    pub text: String,
+}
+
 impl ReplayLog {
     pub async fn open(
         root: &Path,
@@ -161,12 +169,40 @@ impl ReplayLog {
         Ok(())
     }
 
-    pub async fn read(&mut self, from_offset: u64, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    /// Read complete characters up to the requested chunk size. A chunk smaller
+    /// than its first character returns that one character to guarantee progress.
+    pub async fn read(
+        &mut self,
+        from_offset: u64,
+        max_bytes: usize,
+    ) -> std::io::Result<ReplayRead> {
         let from = from_offset.max(self.earliest_offset).min(self.total_bytes);
-        let available = (self.total_bytes - from).min(max_bytes as u64) as usize;
+        let available = if max_bytes == 0 {
+            0
+        } else {
+            (self.total_bytes - from).min(max_bytes.saturating_add(3) as u64) as usize
+        };
         let mut buffer = vec![0u8; available];
         self.read_at(from, &mut buffer).await?;
-        Ok(buffer)
+        let mut end = max_bytes.min(buffer.len());
+        while end > 0 && end < buffer.len() && buffer[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        if end == 0 && max_bytes > 0 && !buffer.is_empty() {
+            end = 1;
+            while end < buffer.len() && buffer[end] & 0xC0 == 0x80 {
+                end += 1;
+            }
+        }
+        buffer.truncate(end);
+        // Converting the owned allocation validates once without copying it.
+        // Incomplete text at the physical end is corruption, not a chunk split.
+        let text = String::from_utf8(buffer)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(ReplayRead {
+            from_offset: from,
+            text,
+        })
     }
 
     pub async fn finish_capture(&mut self) -> std::io::Result<()> {
@@ -202,15 +238,15 @@ impl ReplayLog {
         }
         let start = offset.saturating_sub(3).max(self.earliest_offset);
         let len = (offset - start + 1) as usize;
-        let mut buffer = vec![0u8; len];
-        self.read_at(start, &mut buffer).await?;
+        let mut buffer = [0u8; 4];
+        self.read_at(start, &mut buffer[..len]).await?;
         for back in 0..=3u64 {
             let candidate = offset - back;
             if candidate <= self.earliest_offset {
                 break;
             }
             let index = (candidate - start) as usize;
-            if index >= buffer.len() || buffer[index] & 0xC0 != 0x80 {
+            if index >= len || buffer[index] & 0xC0 != 0x80 {
                 return Ok(candidate);
             }
         }
@@ -279,6 +315,8 @@ pub fn cleanup_other_instances_blocking(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
     use super::{ReplayLog, cleanup_other_instances};
 
     #[tokio::test]
@@ -308,7 +346,7 @@ mod tests {
         log.append("hello").await.unwrap();
         log.append(" world").await.unwrap();
         assert_eq!(log.total_bytes(), 11);
-        assert_eq!(log.read(6, 16).await.unwrap(), b"world");
+        assert_eq!(log.read(6, 16).await.unwrap().text.as_bytes(), b"world");
     }
 
     #[tokio::test]
@@ -321,7 +359,61 @@ mod tests {
         log.append("defgh").await.unwrap();
         assert!(log.earliest_offset() > 0);
         assert!(log.total_bytes() - log.earliest_offset() <= 5);
-        assert_eq!(log.read(0, 64).await.unwrap(), b"defgh");
+        let read = log.read(0, 64).await.unwrap();
+        assert_eq!(read.from_offset, 3);
+        assert_eq!(read.text, "defgh");
+    }
+
+    #[tokio::test]
+    async fn chunk_limits_preserve_characters_and_absolute_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 100_000)
+            .await
+            .unwrap();
+        let text = "aé🙂中tail";
+        log.append(text).await.unwrap();
+        for limit in [1, 2, 3, 4, 5, 64 * 1024] {
+            let mut offset = 0;
+            let mut received = String::new();
+            while offset < text.len() as u64 {
+                let read = log.read(offset, limit).await.unwrap();
+                assert_eq!(read.from_offset, offset);
+                assert!(!read.text.is_empty());
+                assert!(read.text.len() <= limit.max(4));
+                offset += read.text.len() as u64;
+                received.push_str(&read.text);
+            }
+            assert_eq!(received, text);
+        }
+        let prefix = log.total_bytes();
+        let text = format!("{}é🙂中tail", "x".repeat(65_535));
+        log.append(&text).await.unwrap();
+        let first = log.read(prefix, 64 * 1024).await.unwrap();
+        assert_eq!(first.text.len(), 65_535);
+        let second = log
+            .read(prefix + first.text.len() as u64, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(second.text, "é🙂中tail");
+    }
+
+    #[tokio::test]
+    async fn invalid_text_after_a_valid_prefix_is_a_read_error() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, damaged) in [
+            ("interior", b"valid\xfftail".as_slice()),
+            ("end", b"valid\xe2"),
+        ] {
+            let mut log = ReplayLog::open(root.path(), "daemon", "instance", id, 1024)
+                .await
+                .unwrap();
+            log.append(&"x".repeat(damaged.len())).await.unwrap();
+            let file = log.file_mut().unwrap();
+            file.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+            file.write_all(damaged).await.unwrap();
+            let error = log.read(0, 64).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test]
@@ -333,7 +425,10 @@ mod tests {
         log.append("aé").await.unwrap();
         log.trim_to_offset(2).await.unwrap();
         assert_eq!(log.earliest_offset(), 1);
-        assert_eq!(log.read(0, 16).await.unwrap(), "é".as_bytes());
+        assert_eq!(
+            log.read(0, 16).await.unwrap().text.as_bytes(),
+            "é".as_bytes()
+        );
     }
 
     #[tokio::test]
@@ -343,7 +438,7 @@ mod tests {
             .await
             .unwrap();
         log.append("abcd").await.unwrap();
-        assert_eq!(log.read(0, 4).await.unwrap(), b"abcd");
+        assert_eq!(log.read(0, 4).await.unwrap().text.as_bytes(), b"abcd");
         log.file = Some(tokio::fs::File::from_std(
             std::fs::File::open(log.session_dir().join("output.log")).unwrap(),
         ));
@@ -370,8 +465,8 @@ mod tests {
             let start = log.earliest_offset() as usize;
             assert!(produced.is_char_boundary(start));
             assert_eq!(
-                log.read(0, usize::MAX).await.unwrap(),
-                produced.as_bytes()[start..]
+                log.read(0, usize::MAX).await.unwrap().text.as_bytes(),
+                &produced.as_bytes()[start..]
             );
             assert!(log.total_bytes() - log.earliest_offset() <= 20);
         }
@@ -384,7 +479,7 @@ mod tests {
             tokio::fs::metadata(&path).await.unwrap().ino()
         };
         log.trim_to_offset(log.total_bytes()).await.unwrap();
-        assert!(log.read(0, 100).await.unwrap().is_empty());
+        assert!(log.read(0, 100).await.unwrap().text.is_empty());
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
         #[cfg(unix)]
         {
@@ -394,7 +489,11 @@ mod tests {
         assert!(!path.with_extension("log.tmp").exists());
         log.append("after-ack").await.unwrap();
         assert_eq!(
-            log.read(produced.len() as u64, 100).await.unwrap(),
+            log.read(produced.len() as u64, 100)
+                .await
+                .unwrap()
+                .text
+                .as_bytes(),
             b"after-ack"
         );
     }
@@ -416,7 +515,10 @@ mod tests {
             log.append(&text).await.unwrap();
             let start = log.earliest_offset() as usize;
             assert!(text.is_char_boundary(start));
-            assert_eq!(log.read(0, 100).await.unwrap(), text.as_bytes()[start..]);
+            assert_eq!(
+                log.read(0, 100).await.unwrap().text.as_bytes(),
+                &text.as_bytes()[start..]
+            );
             assert!(log.total_bytes() - log.earliest_offset() <= window + 3);
         }
     }
@@ -429,7 +531,7 @@ mod tests {
             .unwrap();
         for _ in 0..100 {
             log.append(&"x".repeat(65_536)).await.unwrap();
-            assert_eq!(log.read(0, 100).await.unwrap(), b"xxxxxxxx");
+            assert_eq!(log.read(0, 100).await.unwrap().text.as_bytes(), b"xxxxxxxx");
             log.trim_to_offset(log.total_bytes()).await.unwrap();
         }
         assert!(

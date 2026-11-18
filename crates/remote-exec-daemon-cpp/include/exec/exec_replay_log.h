@@ -71,6 +71,8 @@ public:
         std::string bytes;
         std::uint64_t from_offset;
     };
+    // Ends at a UTF-8 boundary. A limit smaller than the first character
+    // returns that character so a reader can always advance.
     ReadResult read(std::uint64_t from_offset, std::size_t max_bytes) const;
 
     const std::string& session_dir() const { return session_dir_; }

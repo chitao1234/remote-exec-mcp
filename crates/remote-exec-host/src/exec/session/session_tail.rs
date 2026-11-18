@@ -97,8 +97,8 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             next = state.earliest_offset;
         }
         if next < state.total_bytes {
-            let bytes = match output.read(next, TAIL_CHUNK_BYTES).await {
-                Ok(bytes) => bytes,
+            let read = match output.read(next, TAIL_CHUNK_BYTES).await {
+                Ok(read) => read,
                 Err(error) => {
                     let error = output
                         .report_capture_failure(
@@ -110,39 +110,27 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                     return;
                 }
             };
-            let valid = match std::str::from_utf8(&bytes) {
-                Ok(_) => bytes.len(),
-                Err(error) => error.valid_up_to(),
-            };
-            if bytes.is_empty() && next < output.state().earliest_offset {
-                // An ACK can trim while this tail waits for the replay mutex.
+            if next < read.from_offset {
+                if !send_gap(&sender, next, read.from_offset).await {
+                    return;
+                }
+                next = read.from_offset;
+            }
+            if read.text.is_empty() {
                 continue;
             }
-            if valid == 0 {
-                let error = output
-                    .report_capture_failure(
-                        RpcErrorCode::FileReadFailed,
-                        "exec replay output is truncated or contains invalid text",
-                    )
-                    .await;
-                send_read_failure(&sender, &output, error).await;
-                return;
-            }
-            let text = match std::str::from_utf8(&bytes[..valid]) {
-                Ok(text) => text.to_string(),
-                Err(_) => return,
-            };
+            let through = read.from_offset + read.text.len() as u64;
             if sender
                 .send(SessionEvent::Output {
-                    from_offset: next,
-                    text,
+                    from_offset: read.from_offset,
+                    text: read.text,
                 })
                 .await
                 .is_err()
             {
                 return;
             }
-            next += valid as u64;
+            next = through;
             continue;
         }
         if let Some(terminal) = state.terminal {
@@ -214,7 +202,10 @@ mod tests {
         // total_bytes includes a write accepted by Tokio's file buffer. Read
         // through that same handle to finish its pending OS write before
         // truncating; otherwise a late write could undo the injected fault.
-        assert_eq!(output.read(0, 64).await.unwrap(), b"persisted");
+        assert_eq!(
+            output.read(0, 64).await.unwrap().text.as_bytes(),
+            b"persisted"
+        );
         std::fs::OpenOptions::new()
             .write(true)
             .open(output.session_dir().join("output.log"))
