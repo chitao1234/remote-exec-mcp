@@ -142,7 +142,7 @@ ExecPumpResult compute_exec_pump(
         frame(encode_message<remote_exec::contract::MessageKind::ExecGap>(gap, minor), cursor);
     }
     if (cursor < result.snapshot.total_bytes) {
-        auto read = output->read(cursor, 64U * 1024U);
+        auto read = output->read(cursor, 256U * 1024U);
         if (read.bytes.empty())
             throw std::runtime_error("exec replay read made no progress");
         remote_exec::wire::ExecOutputChunk chunk;

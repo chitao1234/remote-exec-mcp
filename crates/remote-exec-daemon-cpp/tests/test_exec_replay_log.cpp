@@ -162,7 +162,7 @@ void test_utf8_trim_never_splits_a_character() {
 
 void test_replay_chunk_boundaries_preserve_unicode() {
     const auto root = make_root("cpp-replay-chunk-utf8");
-    ExecReplayLog log((root / "session").string(), 100000U);
+    ExecReplayLog log((root / "session").string(), 512U * 1024U);
     const std::string text = "a\xc3\xa9\xf0\x9f\x99\x82\xe4\xb8\xadtail";
     TEST_ASSERT(log.append(text));
     for (std::size_t limit = 1U; limit <= 5U; ++limit) {
@@ -183,12 +183,17 @@ void test_replay_chunk_boundaries_preserve_unicode() {
         }
         TEST_ASSERT(received == text);
     }
-    const auto prefix = log.total_bytes();
-    TEST_ASSERT(log.append(std::string(65535U, 'x') + "\xc3\xa9\xf0\x9f\x99\x82"));
-    const auto first = log.read(prefix, 65536U);
-    TEST_ASSERT(first.bytes == std::string(65535U, 'x'));
-    const auto second = log.read(prefix + first.bytes.size(), 65536U);
-    TEST_ASSERT(second.bytes == "\xc3\xa9\xf0\x9f\x99\x82");
+    for (const auto limit : {64U * 1024U, 256U * 1024U}) {
+        const auto prefix = log.total_bytes();
+        const std::string complete(limit - 1U, 'x');
+        TEST_ASSERT(log.append(complete + "\xc3\xa9\xf0\x9f\x99\x82"));
+        const auto first = log.read(prefix, limit);
+        TEST_ASSERT(first.from_offset == prefix);
+        TEST_ASSERT(first.bytes == complete);
+        const auto second = log.read(prefix + first.bytes.size(), limit);
+        TEST_ASSERT(second.from_offset == prefix + complete.size());
+        TEST_ASSERT(second.bytes == "\xc3\xa9\xf0\x9f\x99\x82");
+    }
 }
 
 void test_finish_publishes_terminal_without_a_disk_shadow() {

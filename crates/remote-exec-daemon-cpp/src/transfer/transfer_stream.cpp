@@ -191,7 +191,7 @@ struct DestinationNames {
 
 namespace {
 
-const std::size_t EXPORT_CHUNK_BYTES = 64U * 1024U;
+const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
 
 void check_stop(const std::shared_ptr<StopSignal>& stop) {
     if (stop && stop->stopped()) {
@@ -823,8 +823,9 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 const std::size_t wanted = static_cast<std::size_t>(
                     std::min<std::uint64_t>(entry_remaining_, EXPORT_CHUNK_BYTES)
                 );
-                std::vector<char> buffer(wanted);
-                const std::size_t received = stdio_retry::fread_some(file_, &buffer[0], wanted);
+                std::vector<std::uint8_t> buffer(wanted);
+                const std::size_t received =
+                    stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
                 if (received == 0U) {
                     *error = "unable to read transfer source file `" + entry_path_ + "`";
                     return false;
@@ -838,10 +839,8 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 bytes_ += static_cast<std::uint64_t>(received);
                 entry_remaining_ -= static_cast<std::uint64_t>(received);
                 step->kind = ExportStep::Data;
-                step->data.assign(
-                    reinterpret_cast<const std::uint8_t*>(&buffer[0]),
-                    reinterpret_cast<const std::uint8_t*>(&buffer[0]) + received
-                );
+                buffer.resize(received);
+                step->data = std::move(buffer);
                 return true;
             }
             if (file_ != nullptr) {

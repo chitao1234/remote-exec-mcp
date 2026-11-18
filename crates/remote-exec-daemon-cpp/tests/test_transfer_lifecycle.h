@@ -277,7 +277,8 @@ void test_transfer_queued_work_checks_connection_lease() {
 
 void test_transfer_export_backpressure_waits_for_writable_without_timer() {
     TransferHarness fixture;
-    const std::string contents(256U * 1024U, 'e');
+    const std::string contents =
+        std::string(256U * 1024U, 'a') + std::string(256U * 1024U, 'b') + "tail-after-chunks";
     const auto source = fixture.root / "source";
     test_fs::write_file_bytes(source, contents);
     remote_exec::wire::ExportOpen open;

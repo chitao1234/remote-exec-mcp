@@ -40,7 +40,7 @@ const unsigned short DEFAULT_PTY_COLS = 120;
 // Grace period for cooperative shutdown before escalating from SIGTERM to SIGKILL.
 const int TERMINATE_GRACE_MS = 50;
 const unsigned long PTY_READ_POLL_INTERVAL_MS = 25UL;
-const std::size_t PROCESS_OUTPUT_READ_BUFFER_SIZE = 4U * 1024U;
+const std::size_t PROCESS_OUTPUT_READ_BUFFER_SIZE = 16U * 1024U;
 using posix_fd::UniqueFd;
 
 struct PosixPipePair {
