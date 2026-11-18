@@ -10,9 +10,9 @@ use remote_exec_test_support::certs::TestCerts;
 use rmcp::{RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::blocking_child_process::BlockingChildProcess;
-use crate::support::fixture::{DummyClientHandler, ToolResult, mcp_tool_name};
-use crate::support::test_helpers::{DEFAULT_TEST_TARGET, toml_string};
+use super::blocking_child_process::BlockingChildProcess;
+use super::fixture::{DummyClientHandler, ToolResult, mcp_tool_name};
+use super::test_helpers::{DEFAULT_TEST_TARGET, toml_string};
 
 pub const BROKER_ID: &str = "00000000-0000-4000-8000-0000000000a1";
 pub const DAEMON_ID: &str = "00000000-0000-4000-8000-0000000000b2";

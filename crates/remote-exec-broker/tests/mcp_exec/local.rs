@@ -58,6 +58,7 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
         polled.structured_content["session_command"],
         serde_json::Value::String(LOCAL_LONG_RUNNING_CMD.to_string())
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -87,6 +88,7 @@ min_ms = 3000
     assert!(result.structured_content["session_id"].is_null());
     assert_eq!(result.structured_content["exit_code"], 0);
     assert!(result.text_output.contains("ready"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -124,6 +126,7 @@ async fn exec_command_local_pipe_mode_preserves_stdout_stderr_order() {
             .replace("\r\n", "\n"),
         "stdout-1\nstderr-1\nstdout-2\nstderr-2\n"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -187,6 +190,7 @@ async fn exec_output_is_archived_and_reports_offsets() {
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("first"), "transcript: {transcript}");
     assert!(transcript.contains("second"), "transcript: {transcript}");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -256,6 +260,7 @@ async fn streamed_output_preserves_pipe_order_and_never_repeats() {
             "{marker} repeated in {collected}"
         );
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -289,14 +294,18 @@ async fn broker_previews_pushed_output_and_keeps_the_full_transcript() {
         assert_eq!(std::fs::read(path).unwrap(), vec![b'a'; bytes]);
         assert_eq!(result.structured_content["next_offset"], bytes);
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn input_waits_for_its_budget_and_empty_poll_returns_available_push_output() {
-    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        "[local.yield_time.write_stdin_poll]\ndefault_ms = 30000\nmin_ms = 30000\nmax_ms = 30000\n",
+    )
+    .await;
     let started = fixture.call_tool("exec_command", serde_json::json!({
-        "target": "local", "cmd": "read line; printf 'received:%s' \"$line\"; sleep 0.9; printf later; sleep 2",
+        "target": "local", "cmd": "read line; printf 'received:%s' \"$line\"; while [ ! -f release-output ]; do sleep 0.02; done; printf later; read finish",
         "shell": "/bin/sh", "login": false, "tty": true, "yield_time_ms": 250
     })).await;
     let id = started.structured_content["session_id"].as_str().unwrap();
@@ -315,21 +324,44 @@ async fn input_waits_for_its_budget_and_empty_poll_returns_available_push_output
             .contains("received:ping")
     );
     assert!(written.structured_content["session_id"].is_string());
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    let began = std::time::Instant::now();
-    let polled = fixture
-        .call_tool(
+    let delivered = written.structured_content["next_offset"].as_u64().unwrap();
+    tokio::fs::write(fixture.local_workdir().join("release-output"), b"release")
+        .await
+        .unwrap();
+    // The private session checkpoint proves the pushed bytes reached the
+    // broker without consuming them through a caller fetch.
+    support::exec_observation::wait_for_session_record(
+        &fixture,
+        id,
+        |record| record["captured_through"].as_u64().unwrap_or(0) >= delivered + 5,
+        "the gated second output must be captured before polling",
+    )
+    .await;
+    let polled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.call_tool(
             "write_stdin",
-            serde_json::json!({"session_id": id, "chars": "", "yield_time_ms": 5000}),
-        )
-        .await;
-    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+            serde_json::json!({"session_id": id, "chars": "", "yield_time_ms": 30000}),
+        ),
+    )
+    .await;
+    let polled = polled.expect("available pushed output must bypass the 30s poll wait");
     assert!(
         polled.structured_content["output"]
             .as_str()
             .unwrap()
             .contains("later")
     );
+    let finished = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({
+                "session_id": id, "chars": "done\n", "yield_time_ms": 5000,
+            }),
+        )
+        .await;
+    assert_eq!(finished.structured_content["exit_code"], 0);
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -340,36 +372,64 @@ async fn broker_applies_default_and_maximum_output_wait_policy() {
     )
     .await;
     for (requested, minimum) in [(None, 250), (Some(10000), 350)] {
-        let mut input = serde_json::json!({"target": "local", "cmd": "sleep 2", "shell": "/bin/sh", "login": false});
+        let mut input = serde_json::json!({"target": "local", "cmd": "read release", "shell": "/bin/sh", "login": false, "tty": true});
         if let Some(requested) = requested {
             input["yield_time_ms"] = requested.into();
         }
         let began = std::time::Instant::now();
-        let result = fixture.call_tool("exec_command", input).await;
-        assert!(began.elapsed() >= std::time::Duration::from_millis(minimum));
-        assert!(began.elapsed() < std::time::Duration::from_millis(1500));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.call_tool("exec_command", input),
+        )
+        .await
+        .expect("the configured maximum must cap the requested 10s wait");
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(minimum),
+            "requested {requested:?}, elapsed {:?}, {}",
+            began.elapsed(),
+            result.text_output
+        );
         assert_eq!(result.structured_content["status"], "running");
+        let finished = fixture.call_tool("write_stdin", serde_json::json!({
+            "session_id": result.structured_content["session_id"], "chars": "release\n", "yield_time_ms": 5000,
+        })).await;
+        assert_eq!(finished.structured_content["exit_code"], 0);
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn control_error_after_exit_keeps_unfetched_terminal_output() {
     let fixture = support::spawners::spawn_broker_with_local_target().await;
-    let started = fixture.call_tool("exec_command", serde_json::json!({"target": "local", "cmd": "sleep 0.5; printf final; exit 7", "shell": "/bin/sh", "login": false, "yield_time_ms": 250})).await;
+    let started = fixture.call_tool("exec_command", serde_json::json!({"target": "local", "cmd": "while [ ! -f release-exit ]; do sleep 0.02; done; printf final; exit 7", "shell": "/bin/sh", "login": false, "yield_time_ms": 250})).await;
     let id = started.structured_content["session_id"].as_str().unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    tokio::fs::write(fixture.local_workdir().join("release-exit"), b"release")
+        .await
+        .unwrap();
+    support::exec_observation::wait_for_session_record(
+        &fixture,
+        id,
+        |record| record["completion"]["kind"] == "captured",
+        "process terminal must be published before rejected input",
+    )
+    .await;
     let error = fixture
-        .call_tool_error(
+        .call_tool_error_result(
             "write_stdin",
             serde_json::json!({"session_id": id, "chars": "unwritable"}),
         )
         .await;
-    assert!(error.contains("stdin_closed"), "{error}");
+    assert_eq!(
+        error.structured_content["error"]["code"], "stdin_closed",
+        "{}",
+        error.text_output
+    );
     let tail = fixture
         .call_tool("write_stdin", serde_json::json!({"session_id": id}))
         .await;
     assert_eq!(tail.structured_content["output"], "final");
     assert_eq!(tail.structured_content["exit_code"], 7);
     assert!(tail.structured_content["session_id"].is_null());
+    fixture.shutdown().await;
 }

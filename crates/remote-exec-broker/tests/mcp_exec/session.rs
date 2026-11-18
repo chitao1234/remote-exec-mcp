@@ -48,6 +48,7 @@ async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_
         result.structured_content["session_command"],
         serde_json::Value::String("printf ready; sleep 2".to_string())
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -95,6 +96,7 @@ async fn write_stdin_forwards_pty_size_to_daemon_session() {
             cols: 101
         })
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -137,6 +139,7 @@ async fn write_stdin_uses_generated_daemon_session_id_from_stub() {
         .await
         .expect("write request");
     assert_eq!(forwarded.daemon_session_id, daemon_session_id);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -179,6 +182,7 @@ async fn write_stdin_wraps_stub_stale_daemon_session_as_unknown_process_id() {
         Some(DEFAULT_TEST_TARGET),
         &format!("write_stdin failed: Unknown process id {public_session_id}"),
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -202,6 +206,7 @@ async fn write_stdin_wraps_unknown_public_session_as_unknown_process_id() {
         None,
         "write_stdin failed: Unknown process id sess_missing",
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -244,6 +249,7 @@ async fn write_stdin_wraps_daemon_unknown_session_as_unknown_process_id() {
             started.structured_content["session_id"].as_str().unwrap()
         ),
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -295,6 +301,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
         )
         .await;
     assert_eq!(second.structured_content["target"], DEFAULT_TEST_TARGET);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -317,9 +324,10 @@ async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
     assert_eq!(started.structured_content["output"], "ready");
     let id = started.structured_content["session_id"].as_str().unwrap();
     let before = fixture.last_exec_write_request().await;
-    let began = std::time::Instant::now();
-    let polled = fixture.call_tool("write_stdin", serde_json::json!({"session_id": id, "yield_time_ms": 5000, "pty_size": {"rows": 40, "cols": 100}})).await;
-    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    let polled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.call_tool("write_stdin", serde_json::json!({"session_id": id, "yield_time_ms": 30000, "pty_size": {"rows": 40, "cols": 100}})),
+    ).await.expect("the completed control must not wait for the 30s output budget");
     assert!(before.is_none());
     let wire = serde_json::to_value(fixture.last_exec_write_request().await.unwrap()).unwrap();
     assert!(wire.get("yield_time_ms").is_none());
@@ -330,6 +338,7 @@ async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
             .unwrap()
             .contains("poll output")
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -344,7 +353,7 @@ async fn initial_output_setup_timeout_fails_before_publication_and_next_start_re
         .cancellable_tool_call(
             "exec_command",
             serde_json::json!({
-                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 300,
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 30000,
             }),
         )
         .await;
@@ -394,6 +403,7 @@ async fn initial_output_setup_timeout_fails_before_publication_and_next_start_re
         .await;
     assert_eq!(recovered.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -442,6 +452,7 @@ async fn mcp_cancelled_new_exec_reclaims_the_session_without_restart() {
         .await;
     assert_eq!(result.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -484,6 +495,7 @@ async fn mcp_cancelled_poll_keeps_existing_session_and_its_output() {
         finished.structured_content
     );
     assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -517,6 +529,7 @@ async fn unavailable_transcript_fails_before_spawn_and_recovers_without_restart(
         .await;
     assert_eq!(next.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -571,6 +584,7 @@ async fn mcp_cancelled_start_response_wait_drops_provisional_stream_promptly() {
         )
         .await;
     assert_eq!(next.structured_content["output"], "ready");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -623,6 +637,7 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
         )
         .await;
     assert_eq!(next.structured_content["output"], "ready");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -658,4 +673,5 @@ async fn unusable_sink_does_not_evict_a_live_mapping_at_broker_capacity() {
         .await;
     assert_eq!(original.structured_content["status"], "running");
     assert_eq!(original.structured_content["session_id"], id);
+    fixture.shutdown().await;
 }

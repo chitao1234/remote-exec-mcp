@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 pub struct TlsClientConfig {
     pub cert_pem: PathBuf,
     pub key_pem: PathBuf,
@@ -20,6 +21,7 @@ pub struct TlsClientConfig {
 }
 
 impl TlsClientConfig {
+    #[cfg(feature = "tls")]
     pub fn from_certs(certs: &super::certs::TestCerts, server_name: impl Into<String>) -> Self {
         Self {
             cert_pem: certs.client_cert.clone(),

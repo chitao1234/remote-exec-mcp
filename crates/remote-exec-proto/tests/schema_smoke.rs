@@ -3,7 +3,7 @@ use std::path::Path;
 #[test]
 fn generated_tool_schemas_are_standalone_objects() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-    let mut count = 0;
+    let mut names = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(&dir).expect("schemas directory") {
         let path = entry.expect("schema entry").path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -22,7 +22,25 @@ fn generated_tool_schemas_are_standalone_objects() {
             "{} must not contain $defs",
             path.display()
         );
-        count += 1;
+        names.insert(path.file_stem().unwrap().to_str().unwrap().to_owned());
     }
-    assert!(count >= 10, "expected all tool schemas, found {count}");
+    let expected = [
+        "apply_patch",
+        "edit",
+        "exec_command",
+        "forward_ports",
+        "list_targets",
+        "read",
+        "transfer_files",
+        "view_image",
+        "write",
+        "write_stdin",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        names, expected,
+        "maintained MCP schema inventory must match"
+    );
 }
