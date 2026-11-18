@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
@@ -10,7 +10,7 @@ use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8, UTF_16BE, UTF_1
 #[derive(Debug, Clone)]
 pub(crate) struct TextFile {
     pub(crate) text: String,
-    encoding: TextEncoding,
+    pub(crate) encoding: TextEncoding,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +41,7 @@ pub(crate) enum TextFileError {
 }
 
 impl TextFile {
+    #[cfg(test)]
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match &self.encoding {
             TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
@@ -76,7 +77,25 @@ impl TextFile {
                     )));
                 }
 
-                if encode_text_for_encoding(encoding, &text)?.as_slice() != content_bytes {
+                let descriptor = TextEncoding::Detected {
+                    encoding,
+                    bom: Vec::new(),
+                };
+                let mut encoder = descriptor.encoder();
+                let mut remaining = text.as_str();
+                let mut compared = 0;
+                loop {
+                    let (read, bytes) = encoder.next(remaining, true)?;
+                    if content_bytes.get(compared..compared + bytes.len()) != Some(bytes) {
+                        break;
+                    }
+                    compared += bytes.len();
+                    remaining = &remaining[read..];
+                    if remaining.is_empty() && bytes.is_empty() {
+                        break;
+                    }
+                }
+                if !remaining.is_empty() || compared != content_bytes.len() {
                     return Err(TextFileError::Decode(format!(
                         "detected {} content did not round-trip cleanly",
                         encoding.name()
@@ -97,6 +116,51 @@ impl TextFile {
 }
 
 impl TextEncoding {
+    pub(crate) fn encoder(&self) -> TextEncoder {
+        let encoding = match self {
+            Self::Utf8 => UTF_8,
+            Self::Detected { encoding, .. } => *encoding,
+        };
+        TextEncoder {
+            kind: if encoding == UTF_8 {
+                EncoderKind::Utf8
+            } else if encoding == UTF_16LE || encoding == UTF_16BE {
+                EncoderKind::Utf16(encoding == UTF_16LE)
+            } else {
+                EncoderKind::Legacy(encoding.new_encoder())
+            },
+            scratch: vec![0; if encoding == UTF_8 { 0 } else { 32 * 1024 }].into_boxed_slice(),
+            finished: false,
+        }
+    }
+
+    /// Preflight only text introduced by the caller. Retained source text is
+    /// encoded as it is written and can still fail after truncation.
+    pub(crate) fn validate_new_text(&self, text: &str) -> Result<(), TextFileError> {
+        self.validate_new_texts(std::iter::once(text))
+    }
+
+    pub(crate) fn validate_new_texts<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), TextFileError> {
+        if self.is_utf8() {
+            return Ok(());
+        }
+        let mut encoder = self.encoder();
+        for mut text in texts {
+            while !text.is_empty() {
+                let (read, _) = encoder.next(text, false)?;
+                text = &text[read..];
+            }
+        }
+        loop {
+            let (_, bytes) = encoder.next("", true)?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+        }
+    }
     pub(crate) fn decoder(&self) -> encoding_rs::Decoder {
         match self {
             Self::Utf8 => UTF_8.new_decoder_without_bom_handling(),
@@ -111,6 +175,7 @@ impl TextEncoding {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn encode_content(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match self {
             Self::Utf8 => Ok(text.as_bytes().to_vec()),
@@ -120,6 +185,145 @@ impl TextEncoding {
 
     pub(crate) fn is_utf8(&self) -> bool {
         matches!(self, Self::Utf8)
+    }
+}
+
+enum EncoderKind {
+    Utf8,
+    Utf16(bool),
+    Legacy(encoding_rs::Encoder),
+}
+
+/// One encoder lives across all result spans, including legacy shift state.
+pub(crate) struct TextEncoder {
+    kind: EncoderKind,
+    scratch: Box<[u8]>,
+    finished: bool,
+}
+
+impl TextEncoder {
+    fn next<'a>(
+        &'a mut self,
+        text: &'a str,
+        last: bool,
+    ) -> Result<(usize, &'a [u8]), TextFileError> {
+        if self.finished {
+            debug_assert!(text.is_empty());
+            return Ok((0, &[]));
+        }
+        match &mut self.kind {
+            EncoderKind::Utf8 => {
+                self.finished = last;
+                Ok((text.len(), text.as_bytes()))
+            }
+            EncoderKind::Utf16(little_endian) => {
+                let mut read = 0;
+                let mut written = 0;
+                for ch in text.chars() {
+                    let count = ch.len_utf16() * 2;
+                    if count > self.scratch.len() - written {
+                        break;
+                    }
+                    for unit in ch.encode_utf16(&mut [0; 2]) {
+                        let bytes = if *little_endian {
+                            unit.to_le_bytes()
+                        } else {
+                            unit.to_be_bytes()
+                        };
+                        self.scratch[written..written + 2].copy_from_slice(&bytes);
+                        written += 2;
+                    }
+                    read += ch.len_utf8();
+                }
+                self.finished = last && read == text.len();
+                Ok((read, &self.scratch[..written]))
+            }
+            EncoderKind::Legacy(encoder) => {
+                let (result, read, written) =
+                    encoder.encode_from_utf8_without_replacement(text, &mut self.scratch, last);
+                if let EncoderResult::Unmappable(ch) = result {
+                    return Err(TextFileError::Encode(format!(
+                        "updated text character {ch:?} cannot be represented in detected {} encoding",
+                        encoder.encoding().name()
+                    )));
+                }
+                self.finished = last && result == EncoderResult::InputEmpty;
+                Ok((read, &self.scratch[..written]))
+            }
+        }
+    }
+}
+
+/// The file owns accepted writes; conversion holds one bounded scratch buffer.
+/// No complete updated document or encoded-document copy is retained.
+pub(crate) struct TextWriter<W> {
+    writer: BufWriter<W>,
+    encoder: TextEncoder,
+    written: u64,
+    limit: Option<u64>,
+}
+
+impl<W: AsyncWrite + Unpin> TextWriter<W> {
+    pub(crate) async fn new(
+        writer: W,
+        encoding: &TextEncoding,
+        limit: Option<u64>,
+    ) -> Result<Self, TextFileError> {
+        let mut output = Self {
+            writer: BufWriter::with_capacity(32 * 1024, writer),
+            encoder: encoding.encoder(),
+            written: 0,
+            limit,
+        };
+        Self::write_bytes(
+            &mut output.writer,
+            &mut output.written,
+            output.limit,
+            encoding.bom(),
+        )
+        .await?;
+        Ok(output)
+    }
+
+    async fn write_bytes(
+        writer: &mut BufWriter<W>,
+        written: &mut u64,
+        limit: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<(), TextFileError> {
+        let next = written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| TextFileError::TooLarge(limit.unwrap_or(u64::MAX)))?;
+        if let Some(limit) = limit.filter(|limit| next > *limit) {
+            return Err(TextFileError::TooLarge(limit));
+        }
+        writer.write_all(bytes).await.map_err(TextFileError::Io)?;
+        *written = next;
+        Ok(())
+    }
+
+    pub(crate) async fn write(&mut self, mut text: &str) -> Result<(), TextFileError> {
+        while !text.is_empty() {
+            let (read, bytes) = self.encoder.next(text, false)?;
+            Self::write_bytes(&mut self.writer, &mut self.written, self.limit, bytes).await?;
+            text = &text[read..];
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<(), TextFileError> {
+        loop {
+            let (_, bytes) = self.encoder.next("", true)?;
+            if bytes.is_empty() {
+                break;
+            }
+            Self::write_bytes(&mut self.writer, &mut self.written, self.limit, bytes).await?;
+        }
+        self.flush().await.map_err(TextFileError::Io)
+    }
+
+    pub(crate) async fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush().await
     }
 }
 
@@ -417,6 +621,7 @@ fn looks_like_text(text: &str) -> bool {
     suspicious_controls == 0 || suspicious_controls * 20 <= char_count.max(1)
 }
 
+#[cfg(test)]
 fn encode_text_for_encoding(
     encoding: &'static Encoding,
     text: &str,
@@ -450,7 +655,7 @@ fn encode_text_for_encoding(
 
 #[cfg(test)]
 mod tests {
-    use encoding_rs::{BIG5, EUC_KR, GBK, ISO_2022_JP, SHIFT_JIS};
+    use encoding_rs::{BIG5, EUC_KR, GBK, ISO_2022_JP, SHIFT_JIS, UTF_16BE, UTF_16LE};
     use tokio::io::AsyncReadExt;
 
     use super::{
@@ -628,5 +833,79 @@ mod tests {
                 encoding.name()
             );
         }
+    }
+    #[tokio::test]
+    async fn result_writer_keeps_state_across_spans_and_flushes_once() {
+        for encoding in [ISO_2022_JP, SHIFT_JIS, UTF_16LE, UTF_16BE] {
+            let descriptor = TextEncoding::Detected {
+                encoding,
+                bom: vec![],
+            };
+            let text = "価格日本語ascii価格".repeat(5000);
+            let mut bytes = Vec::new();
+            let mut writer = super::TextWriter::new(&mut bytes, &descriptor, None)
+                .await
+                .unwrap();
+            for piece in text.split_inclusive('語') {
+                writer.write(piece).await.unwrap();
+            }
+            writer.finish().await.unwrap();
+            assert_eq!(
+                bytes,
+                encode_text_for_encoding(encoding, &text).unwrap(),
+                "{}",
+                encoding.name()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn result_writer_counts_bom_and_final_shift_bytes_under_the_existing_limit() {
+        let descriptor = TextEncoding::Detected {
+            encoding: UTF_16LE,
+            bom: vec![0xff, 0xfe],
+        };
+        let mut bytes = Vec::new();
+        let mut writer = super::TextWriter::new(&mut bytes, &descriptor, Some(4))
+            .await
+            .unwrap();
+        writer.write("a").await.unwrap();
+        assert!(matches!(
+            writer.write("b").await,
+            Err(TextFileError::TooLarge(4))
+        ));
+        writer.flush().await.unwrap();
+        drop(writer);
+        assert_eq!(bytes, [0xff, 0xfe, b'a', 0]);
+
+        let descriptor = TextEncoding::Detected {
+            encoding: ISO_2022_JP,
+            bom: vec![],
+        };
+        let expected = encode_text_for_encoding(ISO_2022_JP, "価格").unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            super::TextWriter::new(&mut bytes, &descriptor, Some(expected.len() as u64 - 1))
+                .await
+                .unwrap();
+        writer.write("価格").await.unwrap();
+        assert!(matches!(
+            writer.finish().await,
+            Err(TextFileError::TooLarge(_))
+        ));
+        assert!(bytes.len() < expected.len());
+    }
+
+    #[test]
+    fn new_text_preflight_is_strict_without_materializing_the_encoded_result() {
+        let descriptor = TextEncoding::Detected {
+            encoding: SHIFT_JIS,
+            bom: vec![],
+        };
+        descriptor.validate_new_texts(["価格", "日本語"]).unwrap();
+        assert!(matches!(
+            descriptor.validate_new_text("🙂"),
+            Err(TextFileError::Encode(_))
+        ));
     }
 }

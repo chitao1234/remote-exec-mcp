@@ -35,7 +35,7 @@ enum class PatchKind {
 
 // Ranges borrow the request or one owned source file throughout this action.
 // No per-line strings or file-sized line-offset arrays are materialized.
-enum class LineSelection { All, Old, New };
+enum class LineSelection { All, Old, New, Added };
 
 struct LineView {
     LineView() = default;
@@ -72,6 +72,8 @@ public:
             if (length && source_[end - 1U] == '\r')
                 --length;
             auto content = begin;
+            if (selection_ == LineSelection::Added && (!length || source_[content] != '+'))
+                continue;
             if (selection_ != LineSelection::All && length) {
                 const auto prefix = source_[content];
                 if (prefix != ' ' && prefix != (selection_ == LineSelection::Old ? '-' : '+'))
@@ -749,6 +751,13 @@ void write_sequence(
         throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
 }
 
+void validate_introduced(const LineRange& range, const DetectedTextEncoding& encoding) {
+    LineCursor cursor(range.source, range.begin, range.end, LineSelection::Added);
+    LineView line;
+    while (cursor.next(&line))
+        validate_new_text(encoding, line.data, line.size);
+}
+
 void require_metadata_or_missing(
     const PathAuthority& authority,
     const std::string& path,
@@ -803,9 +812,18 @@ void execute_action(
         ensure_writable_file_target(authority, source);
         DetectedTextEncoding encoding;
         if (options.allow_encoding_autodetect && file_exists(authority, source)) {
-            auto existing = TextFile::from_bytes(read_text_file(authority, source), true);
-            encoding = existing.encoding();
+            ScopedFile existing = authority.open_read(source);
+            if (!existing.valid())
+                throw std::runtime_error("unable to read " + source + ": " + system_error_detail());
+            try {
+                encoding = detect_file_encoding(existing.get(), true, PATCH_MAX_FILE_BYTES);
+            } catch (const TextFileError& error) {
+                if (error.kind() == TextFileError::TOO_LARGE)
+                    throw PatchLimitError(error.what());
+                throw;
+            }
         }
+        validate_introduced(action.lines, encoding);
         write_sequence(authority, source, LineSequence(action.lines), LineEndingKind::Lf, encoding);
         return;
     }
@@ -825,6 +843,8 @@ void execute_action(
     std::size_t cursor = 0U;
     for (const auto& chunk : action.chunks)
         apply_update_chunk(&lines, &cursor, chunk);
+    for (const auto& chunk : action.chunks)
+        validate_introduced(chunk.new_lines, current.encoding());
     write_sequence(
         authority,
         destination,

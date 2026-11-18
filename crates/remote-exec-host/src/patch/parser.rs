@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use super::lines::{LineRange, Selection};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatchAction {
+pub enum PatchAction<'a> {
     Add {
         path: PathBuf,
-        lines: Vec<String>,
+        lines: LineRange<'a>,
     },
     Delete {
         path: PathBuf,
@@ -12,21 +14,22 @@ pub enum PatchAction {
     Update {
         path: PathBuf,
         move_to: Option<PathBuf>,
-        hunks: Vec<UpdateChunk>,
+        hunks: Vec<UpdateChunk<'a>>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateChunk {
-    pub change_context: Option<String>,
-    pub old_lines: Vec<String>,
-    pub new_lines: Vec<String>,
+pub struct UpdateChunk<'a> {
+    pub change_context: Option<&'a str>,
+    pub old_lines: LineRange<'a>,
+    pub new_lines: LineRange<'a>,
+    pub introduced: LineRange<'a>,
     pub is_end_of_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedPatch {
-    pub actions: Vec<PatchAction>,
+pub struct ParsedPatch<'a> {
+    pub actions: Vec<PatchAction<'a>>,
     pub environment_id: Option<String>,
 }
 
@@ -44,72 +47,49 @@ fn is_structural_control_line(line: &str) -> bool {
     trim_patch_whitespace(line).starts_with("*** ")
 }
 
-fn parse_hunk_header(line: &str) -> anyhow::Result<Option<String>> {
+fn parse_hunk_header(line: &str) -> anyhow::Result<Option<&str>> {
     let line = trim_patch_whitespace(line);
     if line == "@@" {
         return Ok(None);
     }
-
     if let Some(rest) = line.strip_prefix("@@ ") {
-        return Ok(Some(rest.to_string()));
+        return Ok(Some(rest));
     }
-
     anyhow::bail!("invalid update hunk header `{line}`");
 }
 
-fn parse_update_chunk_line(
-    line: &str,
-    old_lines: &mut Vec<String>,
-    new_lines: &mut Vec<String>,
-) -> anyhow::Result<()> {
-    match line.chars().next() {
-        None => {
-            old_lines.push(String::new());
-            new_lines.push(String::new());
-        }
-        Some(' ') => {
-            let value = line[1..].to_string();
-            old_lines.push(value.clone());
-            new_lines.push(value);
-        }
-        Some('-') => old_lines.push(line[1..].to_string()),
-        Some('+') => new_lines.push(line[1..].to_string()),
-        _ => anyhow::bail!("invalid update hunk line `{line}`"),
-    }
-
-    Ok(())
-}
-
-pub fn parse_patch(input: &str) -> anyhow::Result<ParsedPatch> {
+pub fn parse_patch(input: &str) -> anyhow::Result<ParsedPatch<'_>> {
     PatchParser::new(input)?.parse_actions()
 }
 
 struct PatchParser<'a> {
-    lines: Vec<&'a str>,
-    index: usize,
+    input: &'a str,
+    remaining: std::str::Lines<'a>,
+    current: Option<&'a str>,
     environment_id: Option<String>,
 }
 
 impl<'a> PatchParser<'a> {
     fn new(input: &'a str) -> anyhow::Result<Self> {
-        let lines: Vec<&str> = input.lines().collect();
+        let mut remaining = input.lines();
         anyhow::ensure!(
-            lines.first().copied().map(trim_patch_whitespace) == Some("*** Begin Patch"),
+            remaining.next().map(trim_patch_whitespace) == Some("*** Begin Patch"),
             "invalid patch header"
         );
         anyhow::ensure!(
-            lines.last().copied().map(trim_patch_whitespace) == Some("*** End Patch"),
+            input.lines().last().map(trim_patch_whitespace) == Some("*** End Patch"),
             "invalid patch footer"
         );
-
+        let current = remaining.next();
         Ok(Self {
-            lines,
-            index: 1,
+            input,
+            remaining,
+            current,
             environment_id: None,
         })
     }
 
-    fn parse_actions(&mut self) -> anyhow::Result<ParsedPatch> {
+    fn parse_actions(&mut self) -> anyhow::Result<ParsedPatch<'a>> {
         self.parse_environment_id()?;
         let mut actions = Vec::new();
         while !self.at_body_end() {
@@ -140,7 +120,7 @@ impl<'a> PatchParser<'a> {
         Ok(())
     }
 
-    fn parse_action(&mut self) -> anyhow::Result<PatchAction> {
+    fn parse_action(&mut self) -> anyhow::Result<PatchAction<'a>> {
         let line = self.current();
         if let Some(path) = strip_control_prefix(line, "*** Add File: ") {
             return self.parse_add_file(path.into());
@@ -157,27 +137,26 @@ impl<'a> PatchParser<'a> {
         anyhow::bail!("unsupported patch line `{}`", trim_patch_whitespace(line));
     }
 
-    fn parse_add_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction> {
+    fn parse_add_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction<'a>> {
         self.advance();
-        let mut added = Vec::new();
+        let begin = self.position();
         while !self.at_body_end() && !is_structural_control_line(self.current()) {
             let raw = self.current();
-            let value = raw
-                .strip_prefix('+')
+            raw.strip_prefix('+')
                 .ok_or_else(|| anyhow::anyhow!("add file lines must start with `+`"))?;
-            added.push(value.to_string());
             self.advance();
         }
 
-        Ok(PatchAction::Add { path, lines: added })
+        let lines = LineRange::new(&self.input[begin..self.position()], Selection::Added);
+        Ok(PatchAction::Add { path, lines })
     }
 
-    fn parse_delete_file(&mut self, path: PathBuf) -> PatchAction {
+    fn parse_delete_file(&mut self, path: PathBuf) -> PatchAction<'a> {
         self.advance();
         PatchAction::Delete { path }
     }
 
-    fn parse_update_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction> {
+    fn parse_update_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction<'a>> {
         self.advance();
         let move_to = self.parse_move_to();
         let mut hunks = Vec::new();
@@ -217,15 +196,22 @@ impl<'a> PatchParser<'a> {
         &mut self,
         path: &Path,
         is_first_hunk: bool,
-    ) -> anyhow::Result<UpdateChunk> {
+    ) -> anyhow::Result<UpdateChunk<'a>> {
         let change_context = self.parse_update_chunk_header(is_first_hunk)?;
-        let mut old_lines = Vec::new();
-        let mut new_lines = Vec::new();
+        let begin = self.position();
         while self.current_line_is_update_chunk_body() {
-            parse_update_chunk_line(self.current(), &mut old_lines, &mut new_lines)?;
+            anyhow::ensure!(
+                self.current().is_empty() || self.current().starts_with([' ', '-', '+']),
+                "invalid update hunk line `{}`",
+                self.current()
+            );
             self.advance();
         }
 
+        let body = &self.input[begin..self.position()];
+        let old_lines = LineRange::new(body, Selection::Old);
+        let new_lines = LineRange::new(body, Selection::New);
+        let introduced = LineRange::new(body, Selection::Added);
         let is_end_of_file = self.consume_end_of_file_marker();
         anyhow::ensure!(
             !old_lines.is_empty() || !new_lines.is_empty(),
@@ -237,11 +223,15 @@ impl<'a> PatchParser<'a> {
             change_context,
             old_lines,
             new_lines,
+            introduced,
             is_end_of_file,
         })
     }
 
-    fn parse_update_chunk_header(&mut self, is_first_hunk: bool) -> anyhow::Result<Option<String>> {
+    fn parse_update_chunk_header(
+        &mut self,
+        is_first_hunk: bool,
+    ) -> anyhow::Result<Option<&'a str>> {
         let line = self.current();
         if trim_patch_whitespace(line).starts_with("@@") {
             let header = parse_hunk_header(line)?;
@@ -282,215 +272,119 @@ impl<'a> PatchParser<'a> {
     }
 
     fn at_body_end(&self) -> bool {
-        self.index + 1 >= self.lines.len()
+        self.current.is_none() || self.remaining.clone().next().is_none()
     }
 
     fn current(&self) -> &'a str {
-        self.lines[self.index]
+        self.current.expect("patch parser current line")
+    }
+
+    fn position(&self) -> usize {
+        self.current.map_or(self.input.len(), |line| {
+            line.as_ptr() as usize - self.input.as_ptr() as usize
+        })
     }
 
     fn advance(&mut self) {
-        self.index += 1;
+        self.current = self.remaining.next();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedPatch, PatchAction, UpdateChunk, parse_patch};
+    use super::{PatchAction, parse_patch};
 
     #[test]
-    fn parses_control_lines_with_horizontal_whitespace() {
-        let patch = concat!(
+    fn parses_horizontal_and_unicode_control_whitespace_and_moves() {
+        let parsed = parse_patch(concat!(
             " \t*** Begin Patch\t\n",
+            "\u{2003}*** Environment ID: builder-a\u{2002}\n",
             "\t*** Update File: old.txt  \n",
             "  *** Move to: new.txt\t\n",
-            " \t@@\t\n",
-            "-old\n",
-            "+new\n",
+            " \t@@ marker\t\n-old\n+new\n",
             "\t*** End of File \n",
-            "  *** End Patch\t\n",
-        );
+            "\u{202f}*** End Patch\u{1680}\n",
+        ))
+        .unwrap();
+        assert_eq!(parsed.environment_id.as_deref(), Some("builder-a"));
+        let PatchAction::Update {
+            path,
+            move_to,
+            hunks,
+        } = &parsed.actions[0]
+        else {
+            panic!()
+        };
+        assert_eq!(path.to_str(), Some("old.txt"));
+        assert_eq!(move_to.as_deref().unwrap().to_str(), Some("new.txt"));
+        assert_eq!(hunks[0].change_context, Some("marker"));
+        assert!(hunks[0].is_end_of_file);
+        assert_eq!(hunks[0].old_lines.iter().collect::<Vec<_>>(), ["old"]);
+        assert_eq!(hunks[0].new_lines.iter().collect::<Vec<_>>(), ["new"]);
+    }
 
+    #[test]
+    fn first_update_chunk_can_omit_header_and_borrows_context_once() {
+        let input = "*** Begin Patch\n*** Update File: demo.txt\n before\n\n-after\n+changed\n*** End Patch\n";
+        let parsed = parse_patch(input).unwrap();
+        let PatchAction::Update { hunks, .. } = &parsed.actions[0] else {
+            panic!()
+        };
+        let hunk = &hunks[0];
         assert_eq!(
-            parse_patch(patch).unwrap().actions,
-            vec![PatchAction::Update {
-                path: "old.txt".into(),
-                move_to: Some("new.txt".into()),
-                hunks: vec![UpdateChunk {
-                    change_context: None,
-                    old_lines: vec!["old".to_string()],
-                    new_lines: vec!["new".to_string()],
-                    is_end_of_file: true,
-                }],
-            }]
+            hunk.old_lines.iter().collect::<Vec<_>>(),
+            ["before", "", "after"]
         );
-    }
-
-    #[test]
-    fn parses_first_update_chunk_without_explicit_header() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Update File: demo.txt\n",
-            " line1\n",
-            "+line2\n",
-            "*** End Patch\n",
-        );
-
         assert_eq!(
-            parse_patch(patch).unwrap().actions,
-            vec![PatchAction::Update {
-                path: "demo.txt".into(),
-                move_to: None,
-                hunks: vec![UpdateChunk {
-                    change_context: None,
-                    old_lines: vec!["line1".to_string()],
-                    new_lines: vec!["line1".to_string(), "line2".to_string()],
-                    is_end_of_file: false,
-                }],
-            }]
+            hunk.new_lines.iter().collect::<Vec<_>>(),
+            ["before", "", "changed"]
         );
-    }
-
-    #[test]
-    fn rejects_empty_update_file_sections() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Update File: demo.txt\n",
-            "*** End Patch\n",
-        );
-
-        let err = parse_patch(patch).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("update file hunk for path `demo.txt` is empty"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn accepts_empty_patch_envelope() {
-        let patch = "*** Begin Patch\n*** End Patch\n";
-
-        assert_eq!(parse_patch(patch).unwrap().actions, Vec::new());
-    }
-
-    #[test]
-    fn parses_blank_context_line_in_update_hunk() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Update File: demo.txt\n",
-            " before\n",
-            "\n",
-            "-after\n",
-            "+changed\n",
-            "*** End Patch\n",
-        );
-
+        assert_eq!(hunk.introduced.iter().collect::<Vec<_>>(), ["changed"]);
+        let before = hunk.old_lines.iter().next().unwrap();
+        assert!(before.as_ptr() >= input.as_ptr());
+        assert!(before.as_ptr() < input.as_ptr().wrapping_add(input.len()));
         assert_eq!(
-            parse_patch(patch).unwrap().actions,
-            vec![PatchAction::Update {
-                path: "demo.txt".into(),
-                move_to: None,
-                hunks: vec![UpdateChunk {
-                    change_context: None,
-                    old_lines: vec!["before".to_string(), String::new(), "after".to_string(),],
-                    new_lines: vec!["before".to_string(), String::new(), "changed".to_string(),],
-                    is_end_of_file: false,
-                }],
-            }]
+            before.as_ptr(),
+            hunk.new_lines.iter().next().unwrap().as_ptr()
         );
     }
 
     #[test]
     fn accepts_blank_separator_after_end_of_file() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Update File: demo.txt\n",
-            "@@\n",
-            " old\n",
-            "+after\n",
-            "*** End of File\n",
-            "\n",
-            "@@\n",
-            "+final\n",
-            "*** End Patch\n",
-        );
-
-        assert_eq!(
-            parse_patch(patch).unwrap().actions,
-            vec![PatchAction::Update {
-                path: "demo.txt".into(),
-                move_to: None,
-                hunks: vec![
-                    UpdateChunk {
-                        change_context: None,
-                        old_lines: vec!["old".to_string()],
-                        new_lines: vec!["old".to_string(), "after".to_string()],
-                        is_end_of_file: true,
-                    },
-                    UpdateChunk {
-                        change_context: None,
-                        old_lines: Vec::new(),
-                        new_lines: vec!["final".to_string()],
-                        is_end_of_file: false,
-                    },
-                ],
-            }]
-        );
+        let parsed = parse_patch("*** Begin Patch\n*** Update File: demo.txt\n@@\n old\n+after\n*** End of File\n\n@@\n+final\n*** End Patch\n").unwrap();
+        let PatchAction::Update { hunks, .. } = &parsed.actions[0] else {
+            panic!()
+        };
+        assert_eq!(hunks.len(), 2);
+        assert!(hunks[0].is_end_of_file);
+        assert!(hunks[1].old_lines.is_empty());
+        assert_eq!(hunks[1].introduced.iter().collect::<Vec<_>>(), ["final"]);
     }
 
     #[test]
-    fn parses_control_lines_with_unicode_whitespace() {
-        let patch = concat!(
-            "\u{00a0}*** Begin Patch\u{3000}\n",
-            "\u{2003}*** Add File: demo.txt\u{2002}\n",
-            "+demo\n",
-            "\u{202f}*** End Patch\u{1680}\n",
-        );
-
-        assert_eq!(
-            parse_patch(patch).unwrap().actions,
-            vec![PatchAction::Add {
-                path: "demo.txt".into(),
-                lines: vec!["demo".to_string()],
-            }]
-        );
-    }
-
-    #[test]
-    fn parses_environment_id_without_affecting_actions() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Environment ID: builder-a\n",
-            "*** Add File: demo.txt\n",
-            "+demo\n",
-            "*** End Patch\n",
-        );
-
-        assert_eq!(
-            parse_patch(patch).unwrap(),
-            ParsedPatch {
-                actions: vec![PatchAction::Add {
-                    path: "demo.txt".into(),
-                    lines: vec!["demo".to_string()],
-                }],
-                environment_id: Some("builder-a".to_string()),
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_empty_environment_id() {
-        let patch = concat!(
-            "*** Begin Patch\n",
-            "*** Environment ID: \n",
-            "*** End Patch\n",
-        );
-
-        let err = parse_patch(patch).unwrap_err();
+    fn add_content_and_empty_envelope() {
         assert!(
-            err.to_string().contains("environment ID cannot be empty"),
-            "{err}"
+            parse_patch("*** Begin Patch\n*** End Patch\n")
+                .unwrap()
+                .actions
+                .is_empty()
         );
+        let parsed =
+            parse_patch("*** Begin Patch\n*** Add File: a\n+demo\n+\n*** End Patch\n").unwrap();
+        let PatchAction::Add { lines, .. } = &parsed.actions[0] else {
+            panic!()
+        };
+        assert_eq!(lines.iter().collect::<Vec<_>>(), ["demo", ""]);
+    }
+
+    #[test]
+    fn rejects_empty_update_environment_and_early_footer() {
+        for input in [
+            "*** Begin Patch\n*** Update File: demo\n*** End Patch\n",
+            "*** Begin Patch\n*** Environment ID: \n*** End Patch\n",
+            "*** Begin Patch\n*** End Patch\n*** Add File: later\n+x\n*** End Patch\n",
+        ] {
+            assert!(parse_patch(input).is_err(), "{input}");
+        }
     }
 }

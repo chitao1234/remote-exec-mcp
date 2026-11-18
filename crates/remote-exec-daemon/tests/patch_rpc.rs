@@ -1461,3 +1461,43 @@ async fn later_sandbox_denial_preserves_earlier_updates() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn patch_preflights_only_introduced_text_before_modifying_a_legacy_target() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("preflight.txt");
+    let source = encoded_bytes(SHIFT_JIS, "価格を更新します。\n次の行です。\n");
+    tokio::fs::write(&path, &source).await.unwrap();
+    let error = fixture.rpc_error("/v1/patch/apply", &PatchApplyRequest {
+        patch: "*** Begin Patch\n*** Update File: preflight.txt\n@@\n-価格を更新します。\n+価格🙂\n*** End Patch\n".into(),
+        workdir: None,
+    }).await;
+    assert_eq!(error.wire_code(), "patch_failed");
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), source);
+}
+
+#[tokio::test]
+async fn non_utf8_patch_size_failure_may_leave_the_actual_written_prefix() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("encoded-limit.txt");
+    let source = utf16le_bom_bytes(&format!("head\n{}\n", "a".repeat(8 * 1024 * 1024 - 7)));
+    assert_eq!(source.len(), 16 * 1024 * 1024);
+    tokio::fs::write(&path, &source).await.unwrap();
+    let error = fixture.rpc_error("/v1/patch/apply", &PatchApplyRequest {
+        patch: "*** Begin Patch\n*** Update File: encoded-limit.txt\n@@\n-head\n+HEAD\n+extra\n*** End Patch\n".into(),
+        workdir: None,
+    }).await;
+    assert_eq!(error.wire_code(), "patch_limit_exceeded");
+    let actual = tokio::fs::read(&path).await.unwrap();
+    assert!(actual.starts_with(&utf16le_bom_bytes("HEAD\nextra\n")));
+    assert!(actual.len() <= 16 * 1024 * 1024);
+    assert_ne!(actual, source);
+}

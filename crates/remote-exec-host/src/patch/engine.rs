@@ -1,274 +1,168 @@
-use super::matcher;
-use super::parser::UpdateChunk;
+use super::{
+    lines::{LineRange, LineSequence, Selection},
+    matcher,
+    parser::UpdateChunk,
+};
 use crate::error::PatchError;
 
-pub fn apply_hunks(
-    current: &str,
-    hunks: &[UpdateChunk],
-    line_ending: &str,
-) -> Result<String, PatchError> {
-    let original_lines = split_current_lines(current);
-    let replacements = plan_replacements(&original_lines, hunks)?;
-    let mut lines = original_lines;
-
-    for replacement in replacements.into_iter().rev() {
-        lines.splice(replacement.start..replacement.end, replacement.new_lines);
-    }
-
-    Ok(lines.join(line_ending))
-}
-
-#[derive(Debug, Clone)]
-struct PlannedReplacement {
-    start: usize,
-    end: usize,
-    new_lines: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct ResolvedSegments {
-    old_lines: Vec<String>,
-    new_lines: Vec<String>,
-}
-
-fn plan_replacements(
-    original_lines: &[String],
-    hunks: &[UpdateChunk],
-) -> Result<Vec<PlannedReplacement>, PatchError> {
-    let mut replacements = Vec::with_capacity(hunks.len());
-    let mut working_lines = original_lines.to_vec();
+pub(super) fn apply_sequence<'a>(
+    current: &'a str,
+    hunks: &[UpdateChunk<'a>],
+) -> Result<LineSequence<'a>, PatchError> {
+    let mut lines = LineSequence::new(LineRange::new(current, Selection::Source));
     let mut search_start = 0;
-    let mut line_offset = 0isize;
-
     for hunk in hunks {
-        let start = resolve_hunk_start(&working_lines, hunk, search_start)?;
-        let segments = resolve_segments(&working_lines, hunk, start)?;
-        let start_idx = resolve_replacement_start(&working_lines, hunk, start, &segments)?;
-        let original_start = translate_to_original_index(start_idx, line_offset)?;
-        let end_idx = start_idx + segments.old_lines.len();
-
-        replacements.push(PlannedReplacement {
-            start: original_start,
-            end: original_start + segments.old_lines.len(),
-            new_lines: segments.new_lines.clone(),
-        });
-
-        working_lines.splice(start_idx..end_idx, segments.new_lines.clone());
-        line_offset += segments.new_lines.len() as isize - segments.old_lines.len() as isize;
-        search_start = next_search_start(start_idx, &segments.old_lines, &segments.new_lines, hunk)
-            .min(working_lines.len());
-    }
-
-    Ok(replacements)
-}
-
-fn split_current_lines(current: &str) -> Vec<String> {
-    if current.is_empty() {
-        Vec::new()
-    } else {
-        current
-            .split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
-            .collect()
-    }
-}
-
-fn resolve_hunk_start(
-    lines: &[String],
-    hunk: &UpdateChunk,
-    search_start: usize,
-) -> Result<usize, PatchError> {
-    match hunk.change_context.as_ref() {
-        Some(ctx) => {
-            let search_start = search_start.min(lines.len());
-
-            let found =
-                matcher::seek_sequence(lines, std::slice::from_ref(ctx), search_start, false);
-            found.ok_or_else(|| PatchError::failed(format!("context line `{ctx}` not found")))
-        }
-        None => Ok(search_start.min(lines.len())),
-    }
-}
-
-fn resolve_segments(
-    lines: &[String],
-    hunk: &UpdateChunk,
-    start: usize,
-) -> Result<ResolvedSegments, PatchError> {
-    let initial = ResolvedSegments {
-        old_lines: hunk.old_lines.clone(),
-        new_lines: hunk.new_lines.clone(),
-    };
-
-    if initial.old_lines.is_empty() {
-        return Ok(initial);
-    }
-
-    if seek_hunk_sequence(lines, &initial.old_lines, start, hunk.is_end_of_file).is_some() {
-        return Ok(initial);
-    }
-
-    if hunk.is_end_of_file {
-        if let Some(retry) = strip_trailing_empty_sentinel(&initial) {
-            if retry.old_lines.is_empty()
-                || seek_hunk_sequence(lines, &retry.old_lines, start, true).is_some()
-            {
-                return Ok(retry);
-            }
-        }
-    }
-
-    Err(PatchError::failed(format!(
-        "failed to find hunk lines `{}`",
-        initial.old_lines.join("\n")
-    )))
-}
-
-fn strip_trailing_empty_sentinel(segments: &ResolvedSegments) -> Option<ResolvedSegments> {
-    (segments.old_lines.len() > 1
-        && matches!(segments.old_lines.last(), Some(last) if last.is_empty()))
-    .then(|| ResolvedSegments {
-        old_lines: segments.old_lines[..segments.old_lines.len() - 1].to_vec(),
-        new_lines: strip_optional_trailing_empty(&segments.new_lines),
-    })
-}
-
-fn strip_optional_trailing_empty(lines: &[String]) -> Vec<String> {
-    if matches!(lines.last(), Some(last) if last.is_empty()) {
-        lines[..lines.len() - 1].to_vec()
-    } else {
-        lines.to_vec()
-    }
-}
-
-fn resolve_replacement_start(
-    lines: &[String],
-    hunk: &UpdateChunk,
-    start: usize,
-    segments: &ResolvedSegments,
-) -> Result<usize, PatchError> {
-    if segments.old_lines.is_empty() {
-        return Ok(if !hunk.is_end_of_file && hunk.change_context.is_some() {
-            start.min(lines.len())
+        let start = match hunk.change_context {
+            Some(context) => matcher::seek_lines(
+                lines.iter(),
+                lines.len(),
+                std::iter::once(context),
+                1,
+                search_start,
+                false,
+            )
+            .ok_or_else(|| PatchError::failed(format!("context line `{context}` not found")))?,
+            None => search_start.min(lines.len()),
+        };
+        let mut old = hunk.old_lines.clone();
+        let mut new = hunk.new_lines.clone();
+        let found = if old.is_empty() {
+            None
         } else {
-            eof_insert_index(lines)
-        });
-    }
-
-    seek_hunk_sequence(lines, &segments.old_lines, start, hunk.is_end_of_file).ok_or_else(|| {
-        PatchError::failed(format!(
-            "failed to find hunk lines `{}`",
-            segments.old_lines.join("\n")
-        ))
-    })
-}
-
-fn seek_hunk_sequence(
-    lines: &[String],
-    pattern: &[String],
-    start: usize,
-    is_end_of_file: bool,
-) -> Option<usize> {
-    if !is_end_of_file {
-        return matcher::seek_sequence(lines, pattern, start, false);
-    }
-
-    for (eof_start, search_len) in exact_eof_match_candidates(lines, pattern) {
-        if start > eof_start {
-            continue;
-        }
-
-        if let Some(idx) = matcher::seek_sequence(&lines[..search_len], pattern, eof_start, true)
-            .filter(|&idx| idx == eof_start)
-        {
-            return Some(idx);
-        }
-    }
-
-    None
-}
-
-fn exact_eof_match_candidates(lines: &[String], pattern: &[String]) -> Vec<(usize, usize)> {
-    let mut candidates = Vec::with_capacity(2);
-    let content_len = logical_content_len(lines);
-
-    if let Some(start) = content_len.checked_sub(pattern.len()) {
-        candidates.push((start, content_len));
-    }
-
-    if has_trailing_eof_sentinel(lines) && pattern.len() > 1 && has_trailing_eof_sentinel(pattern) {
-        if let Some(start) = lines.len().checked_sub(pattern.len()) {
-            if !candidates.contains(&(start, lines.len())) {
-                candidates.push((start, lines.len()));
+            seek(&lines, &old, start, hunk.is_end_of_file)
+        };
+        let found = match found {
+            Some(found) => Some(found),
+            None if !old.is_empty()
+                && hunk.is_end_of_file
+                && old.len() > 1
+                && old.has_sentinel() =>
+            {
+                old = old.slice(0, old.len() - 1);
+                if new.has_sentinel() {
+                    new = new.slice(0, new.len() - 1);
+                }
+                seek(&lines, &old, start, true)
             }
+            None => None,
+        };
+        let index = if old.is_empty() {
+            if hunk.change_context.is_some() && !hunk.is_end_of_file {
+                start
+            } else {
+                lines.len() - usize::from(lines.has_sentinel())
+            }
+        } else {
+            found.ok_or_else(|| {
+                PatchError::failed(format!(
+                    "failed to find hunk lines `{}`",
+                    old.iter().collect::<Vec<_>>().join("\n")
+                ))
+            })?
+        };
+        let next = index
+            + new.len()
+            + usize::from(old.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file);
+        lines.replace(index, old.len(), new);
+        search_start = next.min(lines.len());
+    }
+    Ok(lines)
+}
+
+fn seek(
+    lines: &LineSequence<'_>,
+    pattern: &LineRange<'_>,
+    start: usize,
+    eof: bool,
+) -> Option<usize> {
+    if !eof {
+        return matcher::seek_lines(
+            lines.iter(),
+            lines.len(),
+            pattern.iter(),
+            pattern.len(),
+            start,
+            false,
+        );
+    }
+    let content_len = lines.len() - usize::from(lines.has_sentinel());
+    let candidates = [
+        Some(content_len),
+        (lines.has_sentinel() && pattern.len() > 1 && pattern.has_sentinel())
+            .then_some(lines.len()),
+    ];
+    for count in candidates.into_iter().flatten() {
+        let Some(index) = count
+            .checked_sub(pattern.len())
+            .filter(|index| start <= *index)
+        else {
+            continue;
+        };
+        if matcher::seek_lines(
+            lines.iter().take(count),
+            count,
+            pattern.iter(),
+            pattern.len(),
+            index,
+            true,
+        ) == Some(index)
+        {
+            return Some(index);
         }
     }
-
-    candidates
-}
-
-fn has_trailing_eof_sentinel(lines: &[String]) -> bool {
-    matches!(lines.last(), Some(last) if last.is_empty())
-}
-
-fn logical_content_len(lines: &[String]) -> usize {
-    if has_trailing_eof_sentinel(lines) {
-        lines.len().saturating_sub(1)
-    } else {
-        lines.len()
-    }
-}
-
-fn eof_insert_index(lines: &[String]) -> usize {
-    match lines.last() {
-        Some(last) if last.is_empty() => lines.len().saturating_sub(1),
-        _ => lines.len(),
-    }
-}
-
-fn translate_to_original_index(
-    current_index: usize,
-    line_offset: isize,
-) -> Result<usize, PatchError> {
-    let original_index = current_index as isize - line_offset;
-    if original_index < 0 {
-        return Err(PatchError::failed(
-            "planned replacement index became negative",
-        ));
-    }
-    Ok(original_index as usize)
-}
-
-fn next_search_start(
-    start_idx: usize,
-    old_lines: &[String],
-    new_lines: &[String],
-    hunk: &UpdateChunk,
-) -> usize {
-    if old_lines.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file {
-        start_idx + new_lines.len() + 1
-    } else {
-        start_idx + new_lines.len()
-    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::apply_hunks;
+    use super::apply_sequence;
+    use crate::patch::lines::{LineRange, Selection};
     use crate::patch::parser::UpdateChunk;
 
-    fn chunk(
-        change_context: Option<&str>,
-        old_lines: &[&str],
-        new_lines: &[&str],
-        is_end_of_file: bool,
-    ) -> UpdateChunk {
-        UpdateChunk {
-            change_context: change_context.map(str::to_string),
-            old_lines: old_lines.iter().map(|line| (*line).to_string()).collect(),
-            new_lines: new_lines.iter().map(|line| (*line).to_string()).collect(),
-            is_end_of_file,
-        }
+    type Chunk<'a> = (Option<&'a str>, Vec<String>, Vec<String>, bool);
+    fn chunk<'a>(context: Option<&'a str>, old: &[&str], new: &[&str], eof: bool) -> Chunk<'a> {
+        (
+            context,
+            old.iter().map(|s| (*s).to_owned()).collect(),
+            new.iter().map(|s| (*s).to_owned()).collect(),
+            eof,
+        )
+    }
+    fn apply_hunks(
+        current: &str,
+        chunks: &[Chunk<'_>],
+        ending: &str,
+    ) -> Result<String, crate::error::PatchError> {
+        let bodies = chunks
+            .iter()
+            .map(|(_, old, new, _)| {
+                let encode = |lines: &[String]| {
+                    let mut body = String::new();
+                    for line in lines {
+                        body.push('+');
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                    body
+                };
+                (encode(old), encode(new))
+            })
+            .collect::<Vec<_>>();
+        let hunks = chunks
+            .iter()
+            .zip(&bodies)
+            .map(|((context, _, _, eof), (old, new))| UpdateChunk {
+                change_context: *context,
+                old_lines: LineRange::new(old, Selection::Added),
+                new_lines: LineRange::new(new, Selection::Added),
+                introduced: LineRange::new(new, Selection::Added),
+                is_end_of_file: *eof,
+            })
+            .collect::<Vec<_>>();
+        Ok(apply_sequence(current, &hunks)?
+            .iter()
+            .collect::<Vec<_>>()
+            .join(ending))
     }
 
     #[test]

@@ -149,6 +149,8 @@ reports lost or no longer resolves, inspect saved output before starting again.
 - Treat a syntax error as no change, but treat a later file or hunk failure as
   potentially partial: earlier actions in the same patch may already have
   completed.
+- After a write failure, inspect the affected file before retrying; that action
+  may also have left partial content.
 - Inspect the returned text for the affected paths or failure details.
 
 ### Optional `remote_read`, `remote_write`, and `remote_edit`
@@ -194,7 +196,7 @@ Edit:
 - Use `offset` and `limit` for small pages from a large text file;
   a successful page need not report the file's total line count.
 - Expect `remote_write` to create or overwrite the file.
-- After a failed or cancelled write, inspect the destination before retrying;
+- After a failed or cancelled write or edit, inspect the destination before retrying;
   it may contain only part of the replacement content.
 - Set `replace_all: true` only when every match should change; otherwise,
   `remote_edit` rejects multiple matches.

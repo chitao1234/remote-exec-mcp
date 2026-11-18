@@ -1,4 +1,5 @@
 mod engine;
+mod lines;
 mod matcher;
 pub mod parser;
 mod verify;
@@ -6,7 +7,8 @@ mod verify;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use crate::text_file::{TextEncoding, TextFileError, TextWriter};
+use lines::{LineRange, LineSequence};
 
 use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode};
 
@@ -121,7 +123,7 @@ struct ExecuteActionsFailure {
 async fn execute_actions(
     state: &Arc<AppState>,
     cwd: &Path,
-    actions: Vec<parser::PatchAction>,
+    actions: Vec<parser::PatchAction<'_>>,
 ) -> Result<Vec<String>, ExecuteActionsFailure> {
     let mut summary = Vec::with_capacity(actions.len());
     let mut auth_cache = PathAuthorizationCache::default();
@@ -144,7 +146,7 @@ async fn execute_actions(
     Ok(summary)
 }
 
-fn action_description(action: &parser::PatchAction) -> String {
+fn action_description(action: &parser::PatchAction<'_>) -> String {
     match action {
         parser::PatchAction::Add { path, .. } => format!("add `{}`", path.display()),
         parser::PatchAction::Delete { path } => format!("delete `{}`", path.display()),
@@ -161,7 +163,7 @@ async fn execute_action(
     state: &Arc<AppState>,
     cwd: &Path,
     auth_cache: &mut PathAuthorizationCache,
-    action: parser::PatchAction,
+    action: parser::PatchAction<'_>,
 ) -> Result<String, PatchError> {
     match action {
         parser::PatchAction::Add { path, lines } => {
@@ -181,28 +183,44 @@ async fn add_file(
     cwd: &Path,
     auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
-    lines: Vec<String>,
+    lines: LineRange<'_>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
     let resolved_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
-    let text = ensure_trailing_newline(lines.join("\n"), LF);
-    let content = match authority.stat(&resolved_path).await {
+    let encoding = match authority.stat(&resolved_path).await {
         Ok(metadata) if metadata.is_file() => {
-            let existing = read_patch_text(state, &authority, &resolved_path).await?;
-            existing.encode(&text)?
+            enforce_patch_file_bytes(path, metadata.len())?;
+            let mut original = authority.open_read(&resolved_path).await?;
+            crate::text_file::probe_file_encoding(
+                &mut original,
+                state
+                    .config
+                    .experimental_apply_patch_target_encoding_autodetect,
+                MAX_PATCH_FILE_BYTES,
+                None,
+            )
+            .await?
         }
         Ok(_) => {
             return Err(PatchError::failed(format!(
                 "`{summary_path}` is not a file"
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => text.into_bytes(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextEncoding::Utf8,
         Err(error) => return Err(error.into()),
     };
-
-    write_patch_file(&authority, &resolved_path, true, &content).await?;
+    encoding.validate_new_texts(lines.iter())?;
+    write_patch_sequence(
+        &authority,
+        &resolved_path,
+        true,
+        &LineSequence::new(lines),
+        LF,
+        &encoding,
+    )
+    .await?;
     Ok(format!("A {summary_path}"))
 }
 
@@ -226,18 +244,17 @@ async fn update_file(
     auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
     move_to: Option<std::path::PathBuf>,
-    hunks: Vec<parser::UpdateChunk>,
+    hunks: Vec<parser::UpdateChunk<'_>>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
     let resolved_source_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let source_path = resolved_source_path.path().to_path_buf();
     let current = read_patch_text(state, &authority, &resolved_source_path).await?;
     let line_ending = detect_line_ending(&current.text);
-    let text = ensure_trailing_newline(
-        engine::apply_hunks(&current.text, &hunks, line_ending)?,
-        line_ending,
-    );
-    let content = current.encode(&text)?;
+    let lines = engine::apply_sequence(&current.text, &hunks)?;
+    current
+        .encoding
+        .validate_new_texts(hunks.iter().flat_map(|hunk| hunk.introduced.iter()))?;
 
     let resolved_destination_path = match move_to.as_ref() {
         Some(destination) => verify::resolve_patch_path(&authority, auth_cache, cwd, destination)?,
@@ -249,18 +266,38 @@ async fn update_file(
     let summary_path = verify::display_relative(cwd, &destination_path);
 
     if !remove_source {
-        write_patch_file(&authority, &resolved_destination_path, false, &content).await?;
+        write_patch_sequence(
+            &authority,
+            &resolved_destination_path,
+            false,
+            &lines,
+            line_ending,
+            &current.encoding,
+        )
+        .await?;
         return Ok(format!("M {summary_path}"));
     }
 
-    if content == current.encode(&current.text)? {
+    if lines
+        .pieces(line_ending)
+        .flat_map(str::bytes)
+        .eq(current.text.bytes())
+    {
         authority
             .rename(&resolved_source_path, &resolved_destination_path)
             .await?;
         return Ok(format!("M {summary_path}"));
     }
 
-    write_patch_file(&authority, &resolved_destination_path, true, &content).await?;
+    write_patch_sequence(
+        &authority,
+        &resolved_destination_path,
+        true,
+        &lines,
+        line_ending,
+        &current.encoding,
+    )
+    .await?;
     authority.remove(&resolved_source_path).await?;
     Ok(format!("M {summary_path}"))
 }
@@ -282,18 +319,34 @@ async fn read_patch_text(
     )?)
 }
 
-async fn write_patch_file(
+async fn write_patch_sequence(
     authority: &PathAuthority<'_>,
     path: &crate::host_path::ResolvedHostPath,
     create_parent: bool,
-    content: &[u8],
+    lines: &LineSequence<'_>,
+    ending: &'static str,
+    encoding: &TextEncoding,
 ) -> Result<(), PatchError> {
-    // Reject the final encoded bytes before opening a target for truncation.
-    enforce_patch_file_bytes(path.path(), content.len() as u64)?;
-    let mut file = authority.open_write(path, create_parent).await?;
-    file.write_all(content).await?;
-    file.flush().await?;
-    Ok(())
+    if encoding.is_utf8() {
+        enforce_patch_file_bytes(path.path(), lines.utf8_len(ending).unwrap_or(u64::MAX))?;
+    }
+    let file = authority.open_write(path, create_parent).await?;
+    let map_error = |error| match error {
+        TextFileError::TooLarge(_) => PatchError::limit_exceeded(format!(
+            "patch file `{}` exceeds the {MAX_PATCH_FILE_BYTES}-byte limit",
+            path.path().display()
+        )),
+        error => PatchError::from(error),
+    };
+    // Only introduced text was preflighted. Late retained-source conversion,
+    // final encoder flush, byte limits and I/O can fail after this open.
+    let mut writer = TextWriter::new(file, encoding, Some(MAX_PATCH_FILE_BYTES))
+        .await
+        .map_err(map_error)?;
+    for piece in lines.pieces(ending) {
+        writer.write(piece).await.map_err(map_error)?;
+    }
+    writer.finish().await.map_err(map_error)
 }
 
 fn enforce_patch_file_bytes(path: &Path, bytes: u64) -> Result<(), PatchError> {
@@ -320,11 +373,4 @@ fn detect_line_ending(text: &str) -> &'static str {
     }
 
     LF
-}
-
-pub(super) fn ensure_trailing_newline(mut text: String, line_ending: &str) -> String {
-    if !text.ends_with('\n') {
-        text.push_str(line_ending);
-    }
-    text
 }

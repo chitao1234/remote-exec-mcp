@@ -751,6 +751,14 @@ FileEditOutcome edit_file_text(
     }
 
     const auto encoding = file.encoding();
+    try {
+        validate_new_text(encoding, request.new_string.data(), request.new_string.size());
+    } catch (const TextFileError& error) {
+        throw FileFailure(
+            FileRpcCode::WriteFailed,
+            "unable to encode updated text for file `" + path + "`: " + error.what()
+        );
+    }
     auto original = file.take_text();
     std::uint64_t line_count = 0U;
     bool tail_has_content = false;

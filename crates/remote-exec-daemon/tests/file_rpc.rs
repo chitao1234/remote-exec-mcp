@@ -357,6 +357,42 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         .await;
     assert_eq!(edit.wire_code(), "file_write_failed");
     assert!(edit.message.contains("unable to encode updated text"));
+    assert_eq!(
+        tokio::fs::read(&path).await.unwrap(),
+        encoded_bytes(SHIFT_JIS, "価格\n")
+    );
+}
+
+#[tokio::test]
+async fn edit_expands_from_borrowed_pieces_without_applying_the_read_limit_to_the_result() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("expansion.txt");
+    tokio::fs::write(&path, "a".repeat(4096)).await.unwrap();
+    let replacement = "b".repeat(2048);
+    let edited = fixture
+        .rpc::<_, FileEditResponse>(
+            "/v1/file/edit",
+            &FileEditRequest {
+                path: "expansion.txt".into(),
+                old_string: "a".into(),
+                new_string: replacement.clone(),
+                replace_all: true,
+                max_bytes: 4096,
+            },
+        )
+        .await;
+    assert_eq!(edited.replacements, 4096);
+    assert_eq!(edited.line_count, 1);
+    assert_eq!(
+        tokio::fs::metadata(&path).await.unwrap().len(),
+        8 * 1024 * 1024
+    );
+    let mut file = tokio::fs::File::open(&path).await.unwrap();
+    let mut prefix = [0; 32];
+    tokio::io::AsyncReadExt::read_exact(&mut file, &mut prefix)
+        .await
+        .unwrap();
+    assert_eq!(&prefix, &[b'b'; 32]);
 }
 
 #[tokio::test]

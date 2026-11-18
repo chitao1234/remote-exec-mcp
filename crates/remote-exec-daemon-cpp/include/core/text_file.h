@@ -87,6 +87,10 @@ void encode_text_span(
     const std::function<void(const char*, std::size_t)>& sink
 );
 
+// Check only caller-introduced text before opening an edit/patch destination.
+// Actual source re-encoding and encoded byte limits remain incremental.
+void validate_new_text(const DetectedTextEncoding& encoding, const char* text, std::size_t size);
+
 // Scan the same descriptor with bounded buffers and rewind it for its caller.
 // Legacy detection samples the same 1 MiB prefix as the in-memory detector;
 // decoded-text and exact round-trip checks cover the complete file.

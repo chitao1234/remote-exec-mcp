@@ -803,6 +803,22 @@ int main() {
 
     PatchApplyOptions autodetect_options;
     autodetect_options.allow_encoding_autodetect = true;
+    const auto before_unrepresentable = fs::read_file_bytes(sjis_path);
+    bool new_text_rejected = false;
+    try {
+        apply_patch_with_options(
+            root.string(),
+            "*** Begin Patch\n*** Update File: legacy-sjis.txt\n@@\n"
+            "-価格を反映します。\n+価格\xf0\x9f\x99\x82\n*** End Patch\n",
+            nullptr,
+            std::string(),
+            autodetect_options
+        );
+    } catch (const std::exception&) {
+        new_text_rejected = true;
+    }
+    TEST_ASSERT(new_text_rejected);
+    TEST_ASSERT(fs::read_file_bytes(sjis_path) == before_unrepresentable);
     PatchApplyResult legacy_result = apply_patch_with_options(
         root.string(),
         legacy_patch,

@@ -2,7 +2,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
@@ -15,7 +15,7 @@ use crate::host_path::ResolvedHostPath;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
 use crate::text_file::{
-    TextEncoding, TextFile, TextFileError, TextFileErrorKind, probe_file_encoding,
+    TextFile, TextFileError, TextFileErrorKind, TextWriter, probe_file_encoding,
 };
 
 pub async fn read_file_local(
@@ -392,14 +392,11 @@ pub async fn write_file_local(
 }
 
 pub struct FileWriteStream {
-    file: tokio::fs::File,
+    file: TextWriter<tokio::fs::File>,
     path: PathBuf,
-    encoding: TextEncoding,
     carry: Vec<u8>,
     received: u64,
     expected: u64,
-    encoded: u64,
-    max_bytes: u64,
     lines: u64,
     last_newline: bool,
     created: bool,
@@ -433,7 +430,7 @@ pub async fn open_file_write_cancellable(
     let resolved = resolve_file_path(&authority, &path, SandboxAccess::Write)?;
     let target = ensure_writable_file_target(&authority, &resolved, max_bytes).await?;
     let encoding = if target.created {
-        TextEncoding::Utf8
+        crate::text_file::TextEncoding::Utf8
     } else {
         let mut original = authority
             .open_read(&resolved)
@@ -456,23 +453,19 @@ pub async fn open_file_write_cancellable(
             "file write preparation was cancelled",
         ));
     }
-    let mut file = authority
+    let file = authority
         .open_write(&resolved, false)
         .await
         .map_err(|err| write_error(&path, err))?;
-    file.write_all(encoding.bom())
+    let file = TextWriter::new(file, &encoding, Some(max_bytes))
         .await
-        .map_err(|err| write_error(&path, err))?;
-    let encoded = encoding.bom().len() as u64;
+        .map_err(|err| text_write_encoding_error(&path, err))?;
     Ok(FileWriteStream {
         file,
         path,
-        encoding,
         carry: Vec::new(),
         received: 0,
         expected: content_bytes,
-        encoded,
-        max_bytes,
         lines: 0,
         last_newline: false,
         created: target.created,
@@ -522,54 +515,23 @@ impl FileWriteStream {
         };
         self.carry.extend_from_slice(&bytes[valid..]);
         let text = std::str::from_utf8(&bytes[..valid]).expect("validated UTF-8");
-        if self.encoding.is_utf8() {
-            enforce_max_bytes(
-                &self.path,
-                self.encoded.saturating_add(valid as u64),
-                self.max_bytes,
-            )?;
-            self.file
-                .write_all(text.as_bytes())
-                .await
-                .map_err(|err| write_error(&self.path, err))?;
-            self.encoded += valid as u64;
-        } else {
-            let mut start = 0;
-            while start < text.len() {
-                let mut end = (start + 32 * 1024).min(text.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let encoded = self
-                    .encoding
-                    .encode_content(&text[start..end])
-                    .map_err(|err| text_write_encoding_error(&self.path, err))?;
-                enforce_max_bytes(
-                    &self.path,
-                    self.encoded.saturating_add(encoded.len() as u64),
-                    self.max_bytes,
-                )?;
-                self.file
-                    .write_all(&encoded)
-                    .await
-                    .map_err(|err| write_error(&self.path, err))?;
-                self.encoded += encoded.len() as u64;
-                start = end;
-            }
-        }
+        self.file
+            .write(text)
+            .await
+            .map_err(|err| text_write_encoding_error(&self.path, err))?;
         Ok(())
     }
 
-    pub async fn finish(mut self) -> Result<FileWriteResponse, FileError> {
+    pub async fn finish(self) -> Result<FileWriteResponse, FileError> {
         if self.received != self.expected || !self.carry.is_empty() {
             return Err(FileError::invalid_request(
                 "file write input is truncated or ends in incomplete UTF-8",
             ));
         }
         self.file
-            .flush()
+            .finish()
             .await
-            .map_err(|err| write_error(&self.path, err))?;
+            .map_err(|err| text_write_encoding_error(&self.path, err))?;
         Ok(FileWriteResponse {
             created: self.created,
             line_count: self.lines + u64::from(self.received > 0 && !self.last_newline),
@@ -637,18 +599,51 @@ pub async fn edit_file_local(
         _ => {}
     }
 
-    let updated = if req.replace_all {
-        text.text.replace(&req.old_string, &req.new_string)
-    } else {
-        text.text.replacen(&req.old_string, &req.new_string, 1)
-    };
-    let content = text
-        .encode(&updated)
+    text.encoding
+        .validate_new_text(&req.new_string)
         .map_err(|err| text_write_encoding_error(path, err))?;
-    write_all(&authority, &resolved_path, false, &content)
+    let file = authority
+        .open_write(&resolved_path, false)
         .await
         .map_err(|err| write_error(path, err))?;
-    let line_count = count_lines(&updated);
+    // The source remains one owner; expansion is written directly from slices
+    // and the caller's replacement, not assembled as an updated document.
+    let mut output = TextWriter::new(file, &text.encoding, None)
+        .await
+        .map_err(|err| text_write_encoding_error(path, err))?;
+    let mut line_count = 0u64;
+    let mut has_tail = false;
+    let mut at = 0;
+    for (position, _) in text.text.match_indices(&req.old_string) {
+        for piece in [&text.text[at..position], &req.new_string] {
+            line_count += piece.bytes().filter(|byte| *byte == b'\n').count() as u64;
+            if !piece.is_empty() {
+                has_tail = !piece.ends_with('\n');
+            }
+            output
+                .write(piece)
+                .await
+                .map_err(|err| text_write_encoding_error(path, err))?;
+        }
+        at = position + req.old_string.len();
+        if !req.replace_all {
+            break;
+        }
+    }
+    let tail = &text.text[at..];
+    line_count += tail.bytes().filter(|byte| *byte == b'\n').count() as u64;
+    if !tail.is_empty() {
+        has_tail = !tail.ends_with('\n');
+    }
+    output
+        .write(tail)
+        .await
+        .map_err(|err| text_write_encoding_error(path, err))?;
+    output
+        .finish()
+        .await
+        .map_err(|err| text_write_encoding_error(path, err))?;
+    line_count += u64::from(has_tail);
     tracing::info!(
         target = %state.config.target,
         path = %path.display(),
@@ -673,17 +668,6 @@ fn resolve_file_path(
     access: SandboxAccess,
 ) -> Result<ResolvedHostPath, FileError> {
     authority.resolve(raw, access).map_err(FileError::from)
-}
-
-async fn write_all(
-    authority: &PathAuthority<'_>,
-    path: &ResolvedHostPath,
-    create_parent: bool,
-    content: &[u8],
-) -> std::io::Result<()> {
-    let mut file = authority.open_write(path, create_parent).await?;
-    file.write_all(content).await?;
-    file.flush().await
 }
 
 async fn ensure_writable_file_target(
@@ -745,6 +729,7 @@ fn normalize_offset(offset: Option<u64>) -> u64 {
     }
 }
 
+#[cfg(test)]
 fn count_lines(text: &str) -> u64 {
     text.lines().count() as u64
 }
@@ -785,6 +770,12 @@ fn text_read_error(path: &Path, err: TextFileError) -> FileError {
 }
 
 fn text_write_encoding_error(path: &Path, err: TextFileError) -> FileError {
+    if matches!(err, TextFileError::TooLarge(_)) {
+        return FileError::too_large(format!("file `{}`: {err}", path.display()));
+    }
+    if let TextFileError::Io(err) = err {
+        return write_error(path, err);
+    }
     FileError::write_failed(format!(
         "unable to encode updated text for file `{}`: {err}",
         path.display()

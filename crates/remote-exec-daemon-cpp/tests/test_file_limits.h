@@ -177,6 +177,22 @@ inline void run_file_limit_tests() {
     }
     TEST_ASSERT(encode_rejected);
     unrepresentable.reset();
+
+    // An edit has its complete replacement already: reject an unrepresentable
+    // new string before opening the target, without re-encoding the source.
+    test_fs::write_file_bytes(file, rewritten);
+    edit.old_string = "価格";
+    edit.new_string = "価格\xf0\x9f\x99\x82";
+    edit.replace_all = true;
+    edit.max_bytes = 128U;
+    bool edit_rejected = false;
+    try {
+        edit_file_text(paths, autodetect, edit);
+    } catch (const FileFailure& error) {
+        edit_rejected = error.code == FileRpcCode::WriteFailed;
+    }
+    TEST_ASSERT(edit_rejected);
+    TEST_ASSERT(test_fs::read_file_bytes(file) == rewritten);
 #endif
 
     // Split UTF-8 input is validated and encoded incrementally.

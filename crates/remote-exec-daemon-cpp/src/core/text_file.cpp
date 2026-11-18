@@ -457,3 +457,10 @@ void encode_text_span(
         offset = end;
     }
 }
+
+void validate_new_text(const DetectedTextEncoding& encoding, const char* text, std::size_t size) {
+    if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(text), size))
+        throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
+    if (encoding.kind_id == ENCODING_LEGACY)
+        encode_text_span(encoding, text, size, [](const char*, std::size_t) {});
+}

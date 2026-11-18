@@ -1,70 +1,65 @@
-pub(crate) fn seek_sequence(
-    lines: &[String],
-    pattern: &[String],
+pub(super) fn seek_lines<'a, 'b>(
+    lines: impl Iterator<Item = &'a str> + Clone,
+    line_count: usize,
+    pattern: impl Iterator<Item = &'b str> + Clone,
+    pattern_count: usize,
     start: usize,
     eof: bool,
 ) -> Option<usize> {
-    if pattern.is_empty() {
-        return Some(start.min(lines.len()));
+    if pattern_count == 0 {
+        return Some(start.min(line_count));
     }
-
-    if pattern.len() > lines.len() {
-        return None;
-    }
-
-    let max_start = lines.len() - pattern.len();
-    let start = start.min(lines.len());
+    let max_start = line_count.checked_sub(pattern_count)?;
+    let start = start.min(line_count);
     if start > max_start {
         return None;
     }
-
-    find_match(lines, pattern, start, max_start, eof, |left, right| {
-        left == right
-    })
-    .or_else(|| {
-        find_match(lines, pattern, start, max_start, eof, |left, right| {
-            left.trim_end() == right.trim_end()
-        })
-    })
-    .or_else(|| {
-        find_match(lines, pattern, start, max_start, eof, |left, right| {
-            left.trim() == right.trim()
-        })
-    })
-    .or_else(|| {
-        find_match(lines, pattern, start, max_start, eof, |left, right| {
-            normalize_unicode(left.trim()) == normalize_unicode(right.trim())
-        })
-    })
+    for mode in 0..4 {
+        let mut scan = lines.clone().skip(start);
+        let mut last = None;
+        for index in start..=max_start {
+            if scan
+                .clone()
+                .zip(pattern.clone())
+                .all(|(left, right)| matches(left, right, mode))
+            {
+                if !eof {
+                    return Some(index);
+                }
+                last = Some(index);
+            }
+            scan.next();
+        }
+        if last.is_some() {
+            return last;
+        }
+    }
+    None
 }
 
-fn find_match<F>(
-    lines: &[String],
-    pattern: &[String],
-    start: usize,
-    max_start: usize,
-    eof: bool,
-    matches: F,
-) -> Option<usize>
-where
-    F: Fn(&str, &str) -> bool,
-{
-    let is_match = |idx| {
-        lines[idx..idx + pattern.len()]
-            .iter()
-            .zip(pattern)
-            .all(|(left, right)| matches(left, right))
-    };
-
-    if eof {
-        (start..=max_start).rev().find(|&idx| is_match(idx))
-    } else {
-        (start..=max_start).find(|&idx| is_match(idx))
+fn matches(left: &str, right: &str, mode: u8) -> bool {
+    match mode {
+        0 => left == right,
+        1 => left.trim_end() == right.trim_end(),
+        2 => left.trim() == right.trim(),
+        _ => left
+            .trim()
+            .chars()
+            .map(normalize_char)
+            .eq(right.trim().chars().map(normalize_char)),
     }
 }
 
-fn normalize_unicode(value: &str) -> String {
-    value.chars().map(normalize_char).collect()
+#[cfg(test)]
+fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
+    seek_lines(
+        lines.iter().map(String::as_str),
+        lines.len(),
+        pattern.iter().map(String::as_str),
+        pattern.len(),
+        start,
+        eof,
+    )
 }
 
 fn normalize_char(ch: char) -> char {
