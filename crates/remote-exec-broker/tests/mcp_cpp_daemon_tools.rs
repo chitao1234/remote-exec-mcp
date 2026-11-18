@@ -35,7 +35,7 @@ async fn patch_size_errors_preserve_completed_paths_and_allow_large_file_deletio
         rejected.structured_content["error"]["details"]["updated_paths"],
         serde_json::json!(["A first.txt"])
     );
-    assert!(rejected.text_output.contains("A first.txt"));
+    assert!(rejected.text_output().contains("A first.txt"));
     assert_eq!(
         std::fs::read_to_string(fixture.daemon_workdir().join("first.txt")).unwrap(),
         "kept\n"
@@ -130,7 +130,7 @@ async fn assert_exec_command_smoke(fixture: &CppDaemonBrokerFixture) {
             .unwrap()
             .contains("cpp-smoke"),
         "unexpected exec output: {}",
-        result.text_output
+        result.text_output()
     );
 
     #[cfg(target_os = "macos")]
@@ -345,7 +345,7 @@ async fn assert_write_stdin_smoke(fixture: &CppDaemonBrokerFixture, supports_pty
             )
             .await
             .unwrap();
-        assert!(unsupported.is_error, "{}", unsupported.text_output);
+        assert!(unsupported.is_error, "{}", unsupported.text_output());
         assert_eq!(
             unsupported.structured_content["error"]["code"],
             "tty_unsupported"
@@ -434,10 +434,10 @@ async fn assert_apply_patch_smoke(fixture: &CppDaemonBrokerFixture) {
     assert_tool_ok(&result, "apply_patch");
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Success. Updated the following files:"),
         "unexpected apply_patch output: {}",
-        result.text_output
+        result.text_output()
     );
     assert_eq!(
         std::fs::read_to_string(fixture.daemon_workdir().join("patched-via-public-tool.txt"))
@@ -569,7 +569,7 @@ async fn assert_transfer_files_smoke(fixture: &CppDaemonBrokerFixture) {
 }
 
 fn assert_tool_ok(result: &ToolResponse, tool: &str) {
-    assert!(!result.is_error, "{tool} failed: {}", result.text_output);
+    assert!(!result.is_error, "{tool} failed: {}", result.text_output());
 }
 
 const CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG: &str = "[tools.file]\n\
@@ -595,11 +595,12 @@ async fn file_tool(
 }
 
 fn assert_tool_error(result: &ToolResponse, code: &str) {
-    assert!(result.is_error, "expected {code}: {}", result.text_output);
+    assert!(result.is_error, "expected {code}: {}", result.text_output());
     assert_eq!(
-        result.structured_content["error"]["code"], code,
+        result.structured_content["error"]["code"],
+        code,
         "{}",
-        result.text_output
+        result.text_output()
     );
 }
 
@@ -633,9 +634,9 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
     .await;
     assert_tool_ok(&write, "write");
     assert!(
-        write.text_output.contains("created"),
+        write.text_output().contains("created"),
         "{}",
-        write.text_output
+        write.text_output()
     );
 
     let read = file_tool(
@@ -648,9 +649,9 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
     .await;
     assert_tool_ok(&read, "read");
     assert!(
-        read.text_output.contains("1: alpha") && read.text_output.contains("2: beta"),
+        read.text_output().contains("1: alpha") && read.text_output().contains("2: beta"),
         "{}",
-        read.text_output
+        read.text_output()
     );
 
     let edit = file_tool(&fixture, "edit", serde_json::json!({
@@ -658,9 +659,9 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
     })).await;
     assert_tool_ok(&edit, "edit");
     assert!(
-        edit.text_output.contains("2 replacements"),
+        edit.text_output().contains("2 replacements"),
         "{}",
-        edit.text_output
+        edit.text_output()
     );
 
     let reread = file_tool(
@@ -673,11 +674,11 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
     .await;
     assert_tool_ok(&reread, "read");
     assert!(
-        reread.text_output.contains("1: gamma")
-            && reread.text_output.contains("3: gamma")
-            && !reread.text_output.contains("alpha"),
+        reread.text_output().contains("1: gamma")
+            && reread.text_output().contains("3: gamma")
+            && !reread.text_output().contains("alpha"),
         "{}",
-        reread.text_output
+        reread.text_output()
     );
     assert_eq!(
         std::fs::read_to_string(fixture.daemon_workdir().join("cpp-file-tool.txt")).unwrap(),
@@ -713,9 +714,9 @@ async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
     )
     .await;
     assert_tool_ok(&read, "large streamed read");
-    assert!(read.text_output.len() > 9 * 1024 * 1024);
-    assert!(read.text_output.starts_with("1: xxx"));
-    assert!(read.text_output.contains("2: streamed-tail-λ"));
+    assert!(read.text_output().len() > 9 * 1024 * 1024);
+    assert!(read.text_output().starts_with("1: xxx"));
+    assert!(read.text_output().contains("2: streamed-tail-λ"));
 
     let edit = file_tool(
         &fixture,
@@ -733,7 +734,7 @@ async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
     )
     .await;
     assert_tool_ok(&tail, "read edited tail");
-    assert!(tail.text_output.contains("2: edited-tail-λ"));
+    assert!(tail.text_output().contains("2: edited-tail-λ"));
     fixture.shutdown().await;
 }
 
@@ -755,8 +756,8 @@ async fn cpp_file_read_limits_the_selected_page_instead_of_the_source_file() {
     )
     .await;
     assert_tool_ok(&result, "small page from large file");
-    assert!(result.text_output.contains("1: first\n2: second\n"));
-    assert!(result.text_output.len() < 1024);
+    assert!(result.text_output().contains("1: first\n2: second\n"));
+    assert!(result.text_output().len() < 1024);
     fixture.shutdown().await;
 }
 
@@ -784,9 +785,9 @@ async fn cpp_legacy_encoding_probe_streams_large_reads_and_preserves_overwrite_e
     )
     .await;
     assert_tool_ok(&read, "page from large Shift_JIS source");
-    assert!(read.text_output.contains("2001: 価格を反映します。"));
-    assert!(read.text_output.contains("2002: 次の行です。"));
-    assert!(read.text_output.len() < 1024);
+    assert!(read.text_output().contains("2001: 価格を反映します。"));
+    assert!(read.text_output().contains("2002: 次の行です。"));
+    assert!(read.text_output().len() < 1024);
     assert_eq!(
         std::fs::metadata(&source).unwrap().len(),
         bytes.len() as u64
@@ -929,9 +930,9 @@ async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
         .await
         .unwrap();
     assert!(
-        result.text_output.contains("reverse-mux-ok"),
+        result.text_output().contains("reverse-mux-ok"),
         "unexpected response: {}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -1030,7 +1031,7 @@ async fn view_image_cpp_keeps_large_and_exact_limit_images_in_one_content_block(
             .await
             .unwrap();
         assert_tool_ok(&result, "view_image");
-        assert!(result.text_output.is_empty());
+        assert!(result.text_output().is_empty());
         assert!(result.structured_content.is_null());
         support::assert_single_png_content(&result.raw_content, &original);
     }

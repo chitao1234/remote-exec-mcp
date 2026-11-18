@@ -103,10 +103,11 @@ pub async fn transfer_files(
         destination_path = %result.resolved_destination.path,
         "transfer completed"
     );
-    Ok(ToolCallOutput::text_and_structured(
+    ToolCallOutput::text_result(
         format_transfer_text(&result),
-        serde_json::to_value(result)?,
-    ))
+        result,
+        !state.disable_structured_content,
+    )
 }
 
 fn format_transfer_text(result: &TransferFilesResult) -> String {

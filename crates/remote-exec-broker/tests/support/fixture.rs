@@ -1,6 +1,6 @@
 use rmcp::{
     ClientHandler, RoleClient,
-    model::{CallToolRequestParams, CallToolResult, ClientInfo, ContentBlock},
+    model::{CallToolRequestParams, CallToolResult, ClientInfo},
     service::RunningService,
 };
 use tempfile::TempDir;
@@ -167,7 +167,7 @@ impl BrokerFixture {
         assert!(
             !result.is_error,
             "expected successful tool call, got {}",
-            result.text_output
+            result.text_output()
         );
         result
     }
@@ -210,7 +210,7 @@ impl BrokerFixture {
         assert!(
             result.is_error,
             "expected tool error, text={}, structured={}, raw={}",
-            result.text_output,
+            result.text_output(),
             result.structured_content,
             serde_json::Value::Array(result.raw_content.clone())
         );
@@ -222,11 +222,11 @@ impl BrokerFixture {
         assert!(
             result.is_error,
             "expected tool error, text={}, structured={}, raw={}",
-            result.text_output,
+            result.text_output(),
             result.structured_content,
             serde_json::Value::Array(result.raw_content.clone())
         );
-        result.text_output
+        result.text_output().into_owned()
     }
 
     pub async fn exec_start_calls(&self) -> usize {
@@ -341,11 +341,13 @@ impl BrokerFixture {
     }
 }
 
-pub struct ToolResult {
-    pub is_error: bool,
-    pub text_output: String,
-    pub structured_content: serde_json::Value,
-    pub raw_content: Vec<serde_json::Value>,
+pub struct ToolResult(remote_exec_broker::ToolResponse);
+
+impl std::ops::Deref for ToolResult {
+    type Target = remote_exec_broker::ToolResponse;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl ToolResult {
@@ -354,20 +356,13 @@ impl ToolResult {
             result.meta.is_none(),
             "tool responses should not populate MCP _meta"
         );
-        let text_output = result
-            .content
-            .iter()
-            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let raw_content = result.content.iter().map(normalize_content).collect();
+        Self(remote_exec_broker::ToolResponse::from_call_tool_result(
+            result,
+        ))
+    }
 
-        Self {
-            is_error: result.is_error.unwrap_or(false),
-            text_output,
-            structured_content: result.structured_content.unwrap_or(serde_json::Value::Null),
-            raw_content,
-        }
+    pub fn into_response(self) -> remote_exec_broker::ToolResponse {
+        self.0
     }
 
     pub fn forward_id(&self) -> String {
@@ -383,24 +378,6 @@ impl ToolResult {
             .expect("forward result should include listen_endpoint")
             .to_string()
     }
-}
-
-fn normalize_content(content: &ContentBlock) -> serde_json::Value {
-    if let Some(text) = content.as_text() {
-        return serde_json::json!({
-            "type": "text",
-            "text": text.text,
-        });
-    }
-
-    if let Some(image) = content.as_image() {
-        return serde_json::json!({
-            "type": "input_image",
-            "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-        });
-    }
-
-    serde_json::to_value(content).unwrap()
 }
 
 #[derive(Debug, Clone, Default)]

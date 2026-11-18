@@ -43,7 +43,7 @@ async fn broker_serves_tools_over_streamable_http() {
     assert!(!started.is_error);
     assert!(
         started
-            .text_output
+            .text_output()
             .contains("Process running with session ID")
     );
     assert_eq!(started.structured_content["output"], "ready");
@@ -67,7 +67,7 @@ async fn stateless_http_serves_tools_with_sse_intervals_disabled() {
             .call_tool("list_targets", &ListTargetsInput::default())
             .await
             .unwrap();
-        assert!(!targets.is_error, "{}", targets.text_output);
+        assert!(!targets.is_error, "{}", targets.text_output());
         assert_eq!(
             targets.structured_content["targets"][0]["name"],
             DEFAULT_TEST_TARGET

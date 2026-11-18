@@ -77,12 +77,7 @@ impl BrokerProcess {
         .await
         .unwrap_or_else(|_| panic!("broker `{name}` did not finish:\n{}", self.logs()))?;
         let result = ToolResult::from_call_tool_result(result);
-        Ok(ToolResponse {
-            is_error: result.is_error,
-            text_output: result.text_output,
-            structured_content: result.structured_content,
-            raw_content: result.raw_content,
-        })
+        Ok(result.into_response())
     }
 
     pub async fn close(&mut self) -> anyhow::Result<()> {

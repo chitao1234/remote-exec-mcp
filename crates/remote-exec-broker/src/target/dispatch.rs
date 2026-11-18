@@ -36,10 +36,10 @@ trait TargetBackendClient: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    fn patch_apply<'a>(
-        &'a self,
+    fn patch_apply(
+        &self,
         req: PatchApplyRequest,
-    ) -> BoxFuture<'a, Result<PatchApplyResponse, DaemonClientError>>;
+    ) -> BoxFuture<'_, Result<PatchApplyResponse, DaemonClientError>>;
 
     fn image_read<'a>(
         &'a self,
@@ -51,15 +51,15 @@ trait TargetBackendClient: Send + Sync {
         req: &'a FileReadRequest,
     ) -> BoxFuture<'a, Result<FileReadResponse, DaemonClientError>>;
 
-    fn file_write<'a>(
-        &'a self,
+    fn file_write(
+        &self,
         req: FileWriteRequest,
-    ) -> BoxFuture<'a, Result<FileWriteResponse, DaemonClientError>>;
+    ) -> BoxFuture<'_, Result<FileWriteResponse, DaemonClientError>>;
 
-    fn file_edit<'a>(
-        &'a self,
+    fn file_edit(
+        &self,
         req: FileEditRequest,
-    ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>>;
+    ) -> BoxFuture<'_, Result<FileEditResponse, DaemonClientError>>;
 
     fn remote_client(&self) -> Option<&DaemonClient> {
         None
@@ -181,10 +181,10 @@ impl TargetBackendClient for DaemonClient {
         Box::pin(DaemonClient::open_transcript_sink(self, public_session_id))
     }
 
-    fn patch_apply<'a>(
-        &'a self,
+    fn patch_apply(
+        &self,
         req: PatchApplyRequest,
-    ) -> BoxFuture<'a, Result<PatchApplyResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<PatchApplyResponse, DaemonClientError>> {
         Box::pin(async move { DaemonClient::patch_apply(self, &req).await })
     }
 
@@ -202,17 +202,17 @@ impl TargetBackendClient for DaemonClient {
         Box::pin(DaemonClient::file_read(self, req))
     }
 
-    fn file_write<'a>(
-        &'a self,
+    fn file_write(
+        &self,
         req: FileWriteRequest,
-    ) -> BoxFuture<'a, Result<FileWriteResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<FileWriteResponse, DaemonClientError>> {
         Box::pin(async move { DaemonClient::file_write(self, &req).await })
     }
 
-    fn file_edit<'a>(
-        &'a self,
+    fn file_edit(
+        &self,
         req: FileEditRequest,
-    ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<FileEditResponse, DaemonClientError>> {
         Box::pin(async move { DaemonClient::file_edit(self, &req).await })
     }
 
@@ -234,10 +234,10 @@ impl TargetBackendClient for LocalDaemonClient {
         Box::pin(LocalDaemonClient::shutdown(self))
     }
 
-    fn patch_apply<'a>(
-        &'a self,
+    fn patch_apply(
+        &self,
         req: PatchApplyRequest,
-    ) -> BoxFuture<'a, Result<PatchApplyResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<PatchApplyResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::patch_apply(self, req))
     }
 
@@ -255,17 +255,17 @@ impl TargetBackendClient for LocalDaemonClient {
         Box::pin(LocalDaemonClient::file_read(self, req))
     }
 
-    fn file_write<'a>(
-        &'a self,
+    fn file_write(
+        &self,
         req: FileWriteRequest,
-    ) -> BoxFuture<'a, Result<FileWriteResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<FileWriteResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::file_write(self, req))
     }
 
-    fn file_edit<'a>(
-        &'a self,
+    fn file_edit(
+        &self,
         req: FileEditRequest,
-    ) -> BoxFuture<'a, Result<FileEditResponse, DaemonClientError>> {
+    ) -> BoxFuture<'_, Result<FileEditResponse, DaemonClientError>> {
         Box::pin(LocalDaemonClient::file_edit(self, req))
     }
 

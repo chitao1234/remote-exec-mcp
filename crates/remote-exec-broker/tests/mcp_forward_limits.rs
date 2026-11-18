@@ -29,7 +29,7 @@ async fn missing_forward_capability_is_unsupported_on_remote_and_relay_local() {
             "action": "open", "listen_side": side, "connect_side": side,
             "forwards": [{ "listen_endpoint": "127.0.0.1:0", "connect_endpoint": "127.0.0.1:9", "protocol": "tcp" }],
         })).await;
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "unsupported");
         assert_eq!(
             result.structured_content["error"]["code"],
@@ -94,7 +94,11 @@ async fn broker_open_limit_returns_resource_exhausted_details() {
             serde_json::to_value(local_forward(echo)).unwrap(),
         )
         .await;
-    assert!(!first.is_error, "first open failed: {}", first.text_output);
+    assert!(
+        !first.is_error,
+        "first open failed: {}",
+        first.text_output()
+    );
 
     let second = fixture
         .raw_call_tool(
@@ -136,7 +140,11 @@ async fn broker_side_pair_limit_returns_resource_exhausted_details() {
             serde_json::to_value(local_forward(echo)).unwrap(),
         )
         .await;
-    assert!(!first.is_error, "first open failed: {}", first.text_output);
+    assert!(
+        !first.is_error,
+        "first open failed: {}",
+        first.text_output()
+    );
 
     let second = fixture
         .raw_call_tool(
@@ -394,7 +402,7 @@ async fn slow_batch_member_keeps_earlier_tcp_forward_running_before_publication(
         rmcp::model::ServerResult::CallToolResult(result) => result,
         _ => panic!("expected call_tool result"),
     });
-    assert!(!result.is_error, "{}", result.text_output);
+    assert!(!result.is_error, "{}", result.text_output());
     let entries = result.structured_content["forwards"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry["phase"] == "ready"));
@@ -464,7 +472,7 @@ async fn udp_datagram_is_forwarded_before_a_slow_batch_is_published() {
         panic!("expected tool result");
     };
     let response = support::fixture::ToolResult::from_call_tool_result(response);
-    assert!(!response.is_error, "{}", response.text_output);
+    assert!(!response.is_error, "{}", response.text_output());
     fixture.call_tool("forward_ports", serde_json::json!({
         "action":"close", "forward_ids":response.structured_content["forwards"].as_array().unwrap()
             .iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
@@ -817,7 +825,7 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
                 message.ends_with(" is reconnecting")
                     && tokio::time::Instant::now() < dispatch_deadline,
                 "new open failed: {}",
-                result.text_output
+                result.text_output()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

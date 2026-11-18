@@ -175,7 +175,7 @@ impl BrokerFixture {
         assert!(
             !result.is_error,
             "expected successful tool call, got {}",
-            result.text_output
+            result.text_output()
         );
         result
     }
@@ -203,7 +203,7 @@ impl BrokerFixture {
             assert!(
                 not_dispatched && tokio::time::Instant::now() < deadline,
                 "tool did not reach its connected setup state: {}",
-                result.text_output
+                result.text_output()
             );
             tokio::time::sleep(MULTI_TARGET_READY_POLL).await;
         }
@@ -214,11 +214,11 @@ impl BrokerFixture {
         assert!(
             result.is_error,
             "expected tool error, text={}, structured={}, raw={}",
-            result.text_output,
+            result.text_output(),
             result.structured_content,
             serde_json::Value::Array(result.raw_content.clone())
         );
-        result.text_output
+        result.text_output().into_owned()
     }
 
     pub async fn open_tcp_forward(

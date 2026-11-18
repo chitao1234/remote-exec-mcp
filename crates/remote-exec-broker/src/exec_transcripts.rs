@@ -407,38 +407,58 @@ impl ExecView {
             running: record.completion.is_none(),
             error,
         };
-        Ok(ExecFetchHandoff {
-            fetch,
+        let receipt = ExecDeliveryReceipt {
+            through: fetch.to_offset,
+            terminal: !fetch.running,
             gap_generation: cache.gap_generation,
             view: self.clone(),
             _gate: gate,
             creation: None,
-        })
+        };
+        Ok(ExecFetchHandoff { fetch, receipt })
     }
 }
 pub(crate) struct ExecFetchHandoff {
     fetch: ExecFetch,
+    receipt: ExecDeliveryReceipt,
+}
+impl ExecFetchHandoff {
+    #[cfg(test)]
+    pub(crate) fn fetch(&self) -> &ExecFetch {
+        &self.fetch
+    }
+    pub(crate) fn into_parts(self) -> (ExecFetch, ExecDeliveryReceipt) {
+        (self.fetch, self.receipt)
+    }
+    pub(crate) fn with_creation(mut self, creation: ExecCreationInterest) -> Self {
+        self.receipt.creation = Some(creation);
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn accept(self) {
+        self.receipt.accept();
+    }
+}
+
+/// The publication boundary retains only delivery metadata and its gate. The
+/// rendered output allocation has already moved into the caller's result.
+pub(crate) struct ExecDeliveryReceipt {
+    through: u64,
+    terminal: bool,
     gap_generation: u64,
     view: Arc<ExecView>,
     _gate: OwnedMutexGuard<()>,
     creation: Option<ExecCreationInterest>,
 }
-impl ExecFetchHandoff {
-    pub(crate) fn fetch(&self) -> &ExecFetch {
-        &self.fetch
-    }
-    pub(crate) fn with_creation(mut self, creation: ExecCreationInterest) -> Self {
-        self.creation = Some(creation);
-        self
-    }
+impl ExecDeliveryReceipt {
     pub(crate) fn accept(mut self) {
         self.view.sessions.publish_delivered(
             &self.view.public_session_id,
-            self.fetch.to_offset,
-            !self.fetch.running,
+            self.through,
+            self.terminal,
         );
         let mut cache = self.view.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.delta.discard_through(self.fetch.to_offset);
+        cache.delta.discard_through(self.through);
         cache.reported_gap = cache.reported_gap.max(self.gap_generation);
         if let Some(creation) = self.creation.take() {
             creation.accept();
@@ -1617,7 +1637,10 @@ async fn relay_stream(
                     continue;
                 }
                 _ = abandon.cancelled(), if !draining => { draining = true; continue; },
-                event = stream.recv(), if !draining && barrier.is_none() && pending.len() < crate::transcript_sink::SINK_QUEUE => event,
+                event = stream.recv(), if !draining && barrier.is_none()
+                    && pending.len() < crate::transcript_sink::SINK_QUEUE
+                    && pending.iter().map(|saved| saved.text.len()).sum::<usize>()
+                        < crate::transcript_sink::SINK_WINDOW_BYTES => event,
             }
         };
         let Some(event) = event else {

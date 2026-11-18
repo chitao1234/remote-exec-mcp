@@ -41,7 +41,7 @@ async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_
 
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Command: printf ready; sleep 2")
     );
     assert_eq!(
@@ -377,7 +377,7 @@ async fn initial_output_setup_timeout_fails_before_publication_and_next_start_re
         panic!("expected tool result");
     };
     let failed = support::fixture::ToolResult::from_call_tool_result(failed);
-    assert!(failed.is_error, "{}", failed.text_output);
+    assert!(failed.is_error, "{}", failed.text_output());
     assert_eq!(
         failed.structured_content["error"]["code"],
         "request_timeout"

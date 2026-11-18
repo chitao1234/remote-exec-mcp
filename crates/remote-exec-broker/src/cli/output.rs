@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
@@ -7,22 +8,20 @@ use crate::ToolResponse;
 
 pub fn emit_response(response: &ToolResponse, json: bool) -> anyhow::Result<()> {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(response).context("serializing CLI response")?
-        );
+        let mut output = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut output, response).context("serializing CLI response")?;
+        writeln!(output).context("writing CLI response")?;
         return Ok(());
     }
 
+    let text = response.text_output();
+    if text.is_empty() {
+        return Ok(());
+    }
     if response.is_error {
-        if !response.text_output.is_empty() {
-            eprintln!("{}", response.text_output);
-        }
-        return Ok(());
-    }
-
-    if !response.text_output.is_empty() {
-        println!("{}", response.text_output);
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
     }
 
     Ok(())
@@ -98,7 +97,6 @@ mod tests {
             std::fs::write(&output, b"existing image").unwrap();
             let response = ToolResponse {
                 is_error: false,
-                text_output: String::new(),
                 structured_content: serde_json::Value::Null,
                 raw_content: image_url
                     .map(|image_url| {

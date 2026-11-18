@@ -20,7 +20,7 @@ use remote_exec_proto::rpc::RpcErrorCode;
 pub struct ToolCallOutput {
     pub content: Vec<ContentBlock>,
     pub structured: Option<serde_json::Value>,
-    exec_handoff: Option<crate::exec_transcripts::ExecFetchHandoff>,
+    exec_handoff: Option<crate::exec_transcripts::ExecDeliveryReceipt>,
     forward_handoff: Option<crate::port_forward::ForwardResultHandoff>,
 }
 
@@ -28,6 +28,21 @@ pub(crate) type ToolCallFuture<'a> =
     Pin<Box<dyn Future<Output = anyhow::Result<ToolCallOutput>> + Send + 'a>>;
 
 impl ToolCallOutput {
+    pub(crate) fn text_result(
+        text: String,
+        result: impl serde::Serialize,
+        include_structured: bool,
+    ) -> anyhow::Result<Self> {
+        if include_structured {
+            Ok(Self::text_and_structured(
+                text,
+                serde_json::to_value(result)?,
+            ))
+        } else {
+            Ok(Self::text(text))
+        }
+    }
+
     pub fn text_and_structured(text: String, structured: serde_json::Value) -> Self {
         Self {
             content: vec![ContentBlock::text(text)],
@@ -57,7 +72,7 @@ impl ToolCallOutput {
 
     pub(crate) fn with_exec_handoff(
         mut self,
-        handoff: crate::exec_transcripts::ExecFetchHandoff,
+        handoff: crate::exec_transcripts::ExecDeliveryReceipt,
     ) -> Self {
         self.exec_handoff = Some(handoff);
         self
@@ -453,6 +468,22 @@ mod tests {
     use super::format_tool_error_without_logging;
     use crate::request_context::RequestContext;
     use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
+
+    #[test]
+    fn disabled_structured_output_does_not_serialize_the_result() {
+        struct NoSerialization;
+        impl serde::Serialize for NoSerialization {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("disabled structured output must not build a DOM");
+            }
+        }
+
+        let output = super::ToolCallOutput::text_result("text".into(), NoSerialization, false)
+            .unwrap()
+            .into_call_tool_result(false);
+        assert_eq!(output.content[0].as_text().unwrap().text, "text");
+        assert!(output.structured_content.is_none());
+    }
 
     fn error_text(result: rmcp::model::CallToolResult) -> String {
         result.content[0]

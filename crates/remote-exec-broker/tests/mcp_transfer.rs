@@ -83,7 +83,7 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
 
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "hello\n");
     assert_eq!(
-        result.text_output,
+        result.text_output(),
         format!(
             "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nDestination state: created\nResolved destination mode: exact\nCommitted paths: {}\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6",
             authorized_path(&source),
@@ -285,7 +285,7 @@ async fn transfer_files_skips_local_special_files_with_warning() {
     );
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Skipped unsupported transfer source entry")
     );
     std::fs::remove_file(&fifo).unwrap();
@@ -417,9 +417,10 @@ async fn transfer_files_rejects_same_local_path_before_mutation() {
         .await;
 
     assert_eq!(
-        error.structured_content["error"]["code"], "bad_request",
+        error.structured_content["error"]["code"],
+        "bad_request",
         "{}",
-        error.text_output
+        error.text_output()
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "same\n");
     fixture.shutdown().await;
@@ -478,9 +479,10 @@ async fn transfer_files_rejects_windows_paths_for_unix_local_endpoints() {
         .await;
 
     assert_eq!(
-        error.structured_content["error"]["code"], "transfer_path_not_absolute",
+        error.structured_content["error"]["code"],
+        "transfer_path_not_absolute",
         "{}",
-        error.text_output
+        error.text_output()
     );
     fixture.shutdown().await;
 }
@@ -525,9 +527,10 @@ allow = {allow}
         .await;
 
     assert_eq!(
-        error.structured_content["error"]["code"], "sandbox_denied",
+        error.structured_content["error"]["code"],
+        "sandbox_denied",
         "{}",
-        error.text_output
+        error.text_output()
     );
     assert_eq!(std::fs::read_to_string(&blocked_source).unwrap(), "hello\n");
     assert!(!allowed_destination.exists());
@@ -571,7 +574,7 @@ async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snap
             transfer_payload(&source, &destination, None, false),
         )
         .await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(
         result.structured_content["error"]["kind"],
         "resource_exhausted"
@@ -597,7 +600,7 @@ async fn transfer_files_rejects_equivalent_local_file_before_truncating_eight_mi
     let input =
         support::transfer::exact_transfer("local", &source, "local", &alias, "merge", false);
     let result = fixture.raw_call_tool("transfer_files", input).await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
         result.structured_content["error"]["details"]["partial"]["destination_state"],
@@ -611,7 +614,7 @@ async fn transfer_files_rejects_equivalent_local_file_before_truncating_eight_mi
             support::transfer::exact_transfer("local", &followed, "local", &source, "merge", false);
         input["symlink_mode"] = "follow".into();
         let result = fixture.raw_call_tool("transfer_files", input).await;
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "conflict");
     }
     assert_eq!(
@@ -645,7 +648,7 @@ async fn transfer_files_rejects_directory_overlap_before_creating_parent_or_prun
             true,
         );
         let result = fixture.raw_call_tool("transfer_files", input).await;
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "conflict");
         assert_eq!(
             result.structured_content["error"]["details"]["partial"]["destination_state"],
@@ -690,7 +693,7 @@ async fn transfer_files_replace_authorizes_denied_descendants_for_prune_and_type
             false,
         );
         let result = fixture.raw_call_tool("transfer_files", input).await;
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(
             result.structured_content["error"]["kind"],
             "permission_denied"
@@ -745,7 +748,7 @@ async fn transfer_files_fail_treats_a_dangling_destination_symlink_as_existing()
             transfer_payload(&source, &destination, Some("fail"), false),
         )
         .await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
         result.structured_content["error"]["details"]["partial"]["destination_state"],
@@ -837,11 +840,11 @@ async fn transfer_files_follow_copies_sibling_aliases_and_rejects_an_ancestor_cy
     );
     input["symlink_mode"] = "follow".into();
     let result = fixture.raw_call_tool("transfer_files", input).await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert!(
-        result.text_output.contains("cycle"),
+        result.text_output().contains("cycle"),
         "{}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -944,15 +947,15 @@ async fn transfer_files_counts_empty_entries_across_roots_and_keeps_limits_priva
     input["destination"]["path"] = root.join("multi").display().to_string().into();
     input["destination_mode"] = "into_directory".into();
     let result = fixture.raw_call_tool("transfer_files", input).await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(
         result.structured_content["error"]["kind"],
         "resource_exhausted"
     );
     assert!(
-        result.text_output.contains("max_entries"),
+        result.text_output().contains("max_entries"),
         "{}",
-        result.text_output
+        result.text_output()
     );
     assert!(result.structured_content["error"]["details"]["partial"].is_object());
     assert_eq!(
@@ -1007,15 +1010,15 @@ async fn transfer_files_counts_preserved_symlinks_as_entries() {
             ),
         )
         .await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(
         result.structured_content["error"]["kind"],
         "resource_exhausted"
     );
     assert!(
-        result.text_output.contains("max_entries"),
+        result.text_output().contains("max_entries"),
         "{}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -1059,15 +1062,15 @@ async fn transfer_files_path_budget_counts_wire_utf8_bytes() {
             ),
         )
         .await;
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(
         result.structured_content["error"]["kind"],
         "resource_exhausted"
     );
     assert!(
-        result.text_output.contains("max_path_bytes"),
+        result.text_output().contains("max_path_bytes"),
         "{}",
-        result.text_output
+        result.text_output()
     );
     assert!(result.structured_content["error"]["details"]["partial"].is_object());
     assert!(!root.join("e/éé").exists());

@@ -134,8 +134,12 @@ async fn open_forwards(
     }
     let entries = state.port_forwards.opened_batch(&ids)?;
     let handoff = state.port_forwards.handoff(&entries).with_batch(interest);
-    let output =
-        finish_forward_ports(ForwardPortsAction::Open, entries)?.with_forward_handoff(handoff);
+    let output = finish_forward_ports(
+        ForwardPortsAction::Open,
+        entries,
+        !state.disable_structured_content,
+    )?
+    .with_forward_handoff(handoff);
 
     tracing::info!(
         tool = "forward_ports",
@@ -173,7 +177,12 @@ async fn list_forwards(
         "port forwards listed"
     );
     let handoff = state.port_forwards.handoff(&entries);
-    Ok(finish_forward_ports(ForwardPortsAction::List, entries)?.with_forward_handoff(handoff))
+    Ok(finish_forward_ports(
+        ForwardPortsAction::List,
+        entries,
+        !state.disable_structured_content,
+    )?
+    .with_forward_handoff(handoff))
 }
 
 async fn close_forwards(
@@ -198,18 +207,21 @@ async fn close_forwards(
         "port forwards closed"
     );
     let handoff = state.port_forwards.handoff(&entries);
-    Ok(finish_forward_ports(ForwardPortsAction::Close, entries)?.with_forward_handoff(handoff))
+    Ok(finish_forward_ports(
+        ForwardPortsAction::Close,
+        entries,
+        !state.disable_structured_content,
+    )?
+    .with_forward_handoff(handoff))
 }
 
 fn finish_forward_ports(
     action: ForwardPortsAction,
     forwards: Vec<ForwardPortEntry>,
+    structured: bool,
 ) -> anyhow::Result<ToolCallOutput> {
     let result = ForwardPortsResult { action, forwards };
-    Ok(ToolCallOutput::text_and_structured(
-        format_forward_ports_text(&result),
-        serde_json::to_value(result)?,
-    ))
+    ToolCallOutput::text_result(format_forward_ports_text(&result), result, structured)
 }
 
 fn format_forward_ports_text(result: &ForwardPortsResult) -> String {

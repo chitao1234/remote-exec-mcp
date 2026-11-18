@@ -38,7 +38,7 @@ async fn polling_captured_output_does_not_require_a_session_metadata_write() {
         .await;
     tokio::fs::remove_dir(&path).await.unwrap();
     tokio::fs::write(path, saved).await.unwrap();
-    assert!(!polled.is_error, "{}", polled.text_output);
+    assert!(!polled.is_error, "{}", polled.text_output());
     assert_eq!(polled.structured_content["status"], "running");
     fixture.finish_exec_session();
     fixture.shutdown().await;
@@ -57,7 +57,7 @@ async fn transcript_open_timeout_keeps_the_endpoint_usable_without_starting_a_pr
     )
     .await
     .expect("a healthy connection must not keep transcript setup waiting forever");
-    assert!(failed.is_error, "{}", failed.text_output);
+    assert!(failed.is_error, "{}", failed.text_output());
     assert_eq!(
         failed.structured_content["error"]["code"],
         "request_timeout"
@@ -273,7 +273,7 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
             failed.structured_content["output"],
             if first_event { "" } else { "kept" }
         );
-        assert!(failed.text_output.contains("replay capture failed"));
+        assert!(failed.text_output().contains("replay capture failed"));
         assert_eq!(
             std::fs::read(failed.structured_content["output_path"].as_str().unwrap()).unwrap(),
             if first_event {
@@ -353,7 +353,7 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
             failed.structured_content["error"]["code"],
             "file_write_failed"
         );
-        assert!(failed.text_output.contains("storage failed"));
+        assert!(failed.text_output().contains("storage failed"));
         let waiting = poll_until_ready(
             Duration::from_secs(1),
             Duration::from_millis(10),

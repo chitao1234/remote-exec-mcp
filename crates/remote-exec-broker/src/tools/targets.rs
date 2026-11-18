@@ -32,10 +32,11 @@ pub async fn list_targets(
         "list targets summarized"
     );
 
-    Ok(ToolCallOutput::text_and_structured(
+    ToolCallOutput::text_result(
         text,
-        serde_json::to_value(ListTargetsResult { targets })?,
-    ))
+        ListTargetsResult { targets },
+        !state.disable_structured_content,
+    )
 }
 
 fn public_daemon_info(

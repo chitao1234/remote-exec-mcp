@@ -941,7 +941,7 @@ listen = "127.0.0.1:0"
                     .call_tool("list_targets", &serde_json::json!({}))
                     .await
                     .unwrap();
-                assert!(!result.is_error, "{}", result.text_output);
+                assert!(!result.is_error, "{}", result.text_output());
                 if result.structured_content["targets"]
                     .as_array()
                     .unwrap()

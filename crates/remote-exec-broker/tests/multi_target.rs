@@ -299,7 +299,7 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
                 )
                 .await
                 .unwrap();
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
                 .as_str()
                 .expect("listen endpoint")
@@ -615,9 +615,9 @@ async fn mux_cluster_runs_exec_and_file_tools() {
                 )
                 .await;
             assert!(
-                result.text_output.contains("mux-cluster-ok"),
+                result.text_output().contains("mux-cluster-ok"),
                 "{}",
-                result.text_output
+                result.text_output()
             );
             cluster.shutdown().await;
         },
@@ -741,7 +741,7 @@ async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capac
                     assert!(
                         entry.is_object(),
                         "failed forward disappeared: {}",
-                        listed.text_output
+                        listed.text_output()
                     );
                     entry["phase"] == "failed"
                 },
@@ -871,7 +871,7 @@ async fn mux_cluster_reconnects_after_daemon_restart() {
                     }),
                 )
                 .await;
-            assert!(first.text_output.contains("mux-before"));
+            assert!(first.text_output().contains("mux-before"));
 
             cluster.daemon_a.restart().await;
 
@@ -889,13 +889,13 @@ async fn mux_cluster_reconnects_after_daemon_restart() {
                         }),
                     )
                     .await;
-                if !result.is_error && result.text_output.contains("mux-after") {
+                if !result.is_error && result.text_output().contains("mux-after") {
                     break;
                 }
                 assert!(
                     started.elapsed() < Duration::from_secs(20),
                     "mux target did not reconnect: {}",
-                    result.text_output
+                    result.text_output()
                 );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -956,9 +956,11 @@ async fn remote_exec_output_streams_into_a_transcript() {
 
             assert_eq!(polled.structured_content["status"], "exited");
             assert_eq!(
-                polled.structured_content["exit_code"], 0,
+                polled.structured_content["exit_code"],
+                0,
                 "last write_stdin response: {:?}\ntext: {}",
-                polled.structured_content, polled.text_output
+                polled.structured_content,
+                polled.text_output()
             );
             let transcript = std::fs::read_to_string(&output_path).unwrap();
             assert!(transcript.contains("first"), "transcript: {transcript}");
@@ -1018,9 +1020,11 @@ async fn exec_stream_reattaches_after_transport_loss() {
             }
 
             assert_eq!(
-                polled.structured_content["exit_code"], 0,
+                polled.structured_content["exit_code"],
+                0,
                 "last write_stdin response: {:?}\ntext: {}",
-                polled.structured_content, polled.text_output
+                polled.structured_content,
+                polled.text_output()
             );
             let transcript = std::fs::read_to_string(&output_path).unwrap();
             assert_eq!(
@@ -1105,7 +1109,7 @@ async fn broker_restart_rebinds_exec_to_the_verified_daemon_after_target_rename(
                     }),
                 )
                 .await;
-            assert!(rejected.is_error && rejected.text_output.contains("does not belong"));
+            assert!(rejected.is_error && rejected.text_output().contains("does not belong"));
             let written = cluster
                 .broker
                 .call_tool(
@@ -1333,9 +1337,10 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
                         )
                         .await;
                     assert_ne!(
-                        result.structured_content["error"]["code"], "unknown_session",
+                        result.structured_content["error"]["code"],
+                        "unknown_session",
                         "{}",
-                        result.text_output
+                        result.text_output()
                     );
                     !result.is_error && result.structured_content["status"] == "lost"
                 },
@@ -1649,7 +1654,7 @@ async fn exec_stream_survives_connection_rotation() {
         assert_eq!(
             polled.structured_content["exit_code"], 0,
             "last write_stdin response: {:?}\ntext: {}",
-            polled.structured_content, polled.text_output
+            polled.structured_content, polled.text_output()
         );
         let transcript = std::fs::read_to_string(&output_path).unwrap();
         assert_eq!(
@@ -1700,7 +1705,7 @@ async fn write_stdin_input_that_completes_reports_the_exit() {
             assert!(
                 !finished.is_error,
                 "write_stdin failed: {}",
-                finished.text_output
+                finished.text_output()
             );
             assert_eq!(finished.structured_content["exit_code"], 0);
             assert!(
@@ -1709,7 +1714,7 @@ async fn write_stdin_input_that_completes_reports_the_exit() {
                     .unwrap_or_default()
                     .contains("got:hello"),
                 "unexpected output: {}",
-                finished.text_output
+                finished.text_output()
             );
             assert!(finished.structured_content["session_id"].is_null());
             cluster.shutdown().await;
@@ -2387,7 +2392,7 @@ async fn invalid_target_does_not_evict_a_live_mapping_at_broker_capacity() {
             )
             .await;
         assert!(invalid.is_error);
-        assert!(invalid.text_output.contains("unknown target"));
+        assert!(invalid.text_output().contains("unknown target"));
         let original = cluster
             .broker
             .call_tool(

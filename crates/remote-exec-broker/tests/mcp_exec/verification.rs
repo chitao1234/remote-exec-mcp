@@ -44,7 +44,7 @@ async fn broker_recovers_from_initial_identity_rejection_without_restart() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "{}",
-            result.text_output
+            result.text_output()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -65,7 +65,7 @@ async fn broker_keeps_healthy_targets_available_when_one_target_is_down() {
             }),
         )
         .await;
-    assert!(healthy.text_output.contains("Success."));
+    assert!(healthy.text_output().contains("Success."));
 
     let dead = fixture
         .call_tool_error(
@@ -97,7 +97,7 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
         1
     );
     assert_eq!(listed.structured_content["targets"][0]["name"], "local");
-    assert!(!listed.text_output.contains("- builder-a:"));
+    assert!(!listed.text_output().contains("- builder-a:"));
 
     let result = fixture
         .call_tool(

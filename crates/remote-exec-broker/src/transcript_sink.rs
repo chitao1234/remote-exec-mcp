@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::target::TargetBackend;
 
 pub(crate) const SINK_QUEUE: usize = 8;
+pub(crate) const SINK_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 
 type SinkReadResult = anyhow::Result<(u64, u64, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
@@ -357,6 +358,10 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
         MessageKind::TranscriptReadResult => {
             let result: TranscriptReadResult =
                 message_codec::decode::<msg::TranscriptReadResult>(&body, minor)?;
+            anyhow::ensure!(
+                result.length <= max_bytes,
+                "transcript read exceeds its requested byte count"
+            );
             let (kind, bytes) = read_frame(stream).await?;
             if kind != MessageKind::RawData || bytes.len() as u64 != result.length {
                 anyhow::bail!("invalid transcript read payload");

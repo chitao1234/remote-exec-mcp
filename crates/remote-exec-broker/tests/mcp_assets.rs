@@ -24,7 +24,7 @@ async fn apply_patch_returns_plain_text_without_structured_output() {
 
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Success. Updated the following files:")
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
@@ -46,7 +46,7 @@ async fn apply_patch_forwards_to_explicitly_enabled_insecure_http_target() {
 
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Success. Updated the following files:")
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
@@ -89,9 +89,9 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
         .call_tool("list_targets", serde_json::json!({}))
         .await;
 
-    assert!(result.text_output.contains("- builder-a: healthy"));
-    assert!(result.text_output.contains("- builder-b: unavailable"));
-    assert!(result.text_output.contains("- local:"));
+    assert!(result.text_output().contains("- builder-a: healthy"));
+    assert!(result.text_output().contains("- builder-b: unavailable"));
+    assert!(result.text_output().contains("- local:"));
     let targets = result.structured_content["targets"].as_array().unwrap();
     let remote: Vec<_> = targets
         .iter()
@@ -147,10 +147,10 @@ async fn list_targets_omits_structured_content_when_broker_disables_it() {
 
     assert!(
         result
-            .text_output
+            .text_output()
             .starts_with("Configured targets:\n- builder-a: healthy")
     );
-    assert!(result.text_output.contains("- local:"));
+    assert!(result.text_output().contains("- local:"));
     assert_eq!(result.structured_content, serde_json::Value::Null);
     fixture.shutdown().await;
 }
@@ -162,10 +162,10 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
         .call_tool("list_targets", serde_json::json!({}))
         .await;
 
-    assert!(result.text_output.contains(
+    assert!(result.text_output().contains(
         "- builder-a: healthy, windows/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=no, forward_ports=no"
     ));
-    assert!(result.text_output.contains("- local:"));
+    assert!(result.text_output().contains("- local:"));
     fixture.shutdown().await;
 }
 
@@ -181,10 +181,10 @@ async fn list_targets_reports_port_forward_support() {
         serde_json::json!(true)
     );
     assert!(
-        result.text_output.contains("forward_ports=yes")
-            && !result.text_output.contains("forward_protocol"),
+        result.text_output().contains("forward_ports=yes")
+            && !result.text_output().contains("forward_protocol"),
         "unexpected text: {}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -212,10 +212,10 @@ async fn list_targets_includes_enabled_local_target() {
     );
     assert!(
         result
-            .text_output
+            .text_output()
             .starts_with("Configured targets:\n- local:"),
         "unexpected text output: {}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -237,7 +237,7 @@ async fn apply_patch_runs_against_enabled_local_target() {
 
     assert!(
         result
-            .text_output
+            .text_output()
             .contains("Success. Updated the following files:")
     );
     assert_eq!(
@@ -272,7 +272,7 @@ async fn local_relay_routes_patch_and_image_to_backing_remote() {
             }),
         )
         .await;
-    assert!(patch.text_output.contains("Success."));
+    assert!(patch.text_output().contains("Success."));
     assert_eq!(
         fixture.last_patch_request().await.unwrap().workdir,
         Some("/relay".to_string())
@@ -320,8 +320,8 @@ async fn apply_patch_local_target_preserves_earlier_updates_after_later_failure(
         .await;
 
     assert!(result.is_error, "expected patch error");
-    assert!(result.text_output.contains(" tool=remote_apply_patch "));
-    assert!(result.text_output.contains(" target=local: "));
+    assert!(result.text_output().contains(" tool=remote_apply_patch "));
+    assert!(result.text_output().contains(" target=local: "));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after\n");
     fixture.shutdown().await;
 }
@@ -351,7 +351,7 @@ async fn apply_patch_size_failure_keeps_earlier_updates_and_allows_a_later_delet
         )
         .await;
     assert!(rejected.is_error);
-    assert!(rejected.text_output.contains("patch_limit_exceeded"));
+    assert!(rejected.text_output().contains("patch_limit_exceeded"));
     assert_eq!(
         rejected.structured_content["error"]["details"]["updated_paths"],
         serde_json::json!(["A first.txt"])
@@ -374,7 +374,7 @@ async fn apply_patch_size_failure_keeps_earlier_updates_and_allows_a_later_delet
             }),
         )
         .await;
-    assert!(deleted.text_output.contains("D oversized.txt"));
+    assert!(deleted.text_output().contains("D oversized.txt"));
     assert!(!oversized.exists());
     fixture.shutdown().await;
 }
@@ -405,7 +405,7 @@ async fn apply_patch_local_target_can_autodetect_existing_target_encoding_when_e
         )
         .await;
 
-    assert!(result.text_output.contains("M utf16.txt"));
+    assert!(result.text_output().contains("M utf16.txt"));
     assert_eq!(
         std::fs::read(path).unwrap(),
         utf16le_bom_bytes("hello local\r\nworld\r\n")
@@ -433,7 +433,7 @@ async fn view_image_returns_one_image_payload() {
         "data:image/png;base64,AAAA"
     );
     assert_eq!(result.raw_content.len(), 1);
-    assert!(result.text_output.is_empty());
+    assert!(result.text_output().is_empty());
     assert_eq!(result.structured_content, serde_json::Value::Null);
     fixture.shutdown().await;
 }
@@ -509,7 +509,7 @@ async fn view_image_returns_text_only_errors_without_input_image_content() {
 
     assert!(result.is_error);
     support::assert_correlated_tool_error(
-        &result.text_output,
+        &result.text_output(),
         "view_image",
         Some(DEFAULT_TEST_TARGET),
         "unable to locate image at `/tmp/chart.png`: No such file or directory (os error 2)",
@@ -518,7 +518,7 @@ async fn view_image_returns_text_only_errors_without_input_image_content() {
         result.raw_content,
         vec![serde_json::json!({
             "type": "text",
-            "text": result.text_output
+            "text": result.text_output()
         })]
     );
     fixture.shutdown().await;
@@ -552,7 +552,7 @@ async fn view_image_invalid_detail_matches_daemon_message() {
         "original"
     );
     support::assert_correlated_tool_error(
-        &result.text_output,
+        &result.text_output(),
         "view_image",
         Some(DEFAULT_TEST_TARGET),
         "view_image.detail only supports `original`; omit `detail` for default resized behavior, got `low`",
@@ -637,7 +637,7 @@ async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_s
         ),
     ] {
         let result = fixture.call_tool_error_result(tool, arguments).await;
-        assert!(result.is_error, "{tool}: {}", result.text_output);
+        assert!(result.is_error, "{tool}: {}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "unsupported");
         assert_eq!(result.structured_content["error"]["code"], code);
     }
@@ -676,7 +676,7 @@ async fn view_image_local_keeps_large_and_exact_limit_images_in_one_content_bloc
                 }),
             )
             .await;
-        assert!(result.text_output.is_empty());
+        assert!(result.text_output().is_empty());
         assert!(result.structured_content.is_null());
         support::assert_single_png_content(&result.raw_content, &original);
     }

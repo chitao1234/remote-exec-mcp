@@ -29,7 +29,7 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
             let echo_addr = spawn_tcp_echo().await;
 
             let open = fixture.open_tcp_forward(&echo_addr.to_string()).await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             assert_eq!(opened["phase"], "ready");
             assert!(opened.get("listen_state").is_none());
@@ -72,7 +72,7 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
             );
 
             let close = fixture.close_forward(opened_forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
             fixture.shutdown().await;
         },
@@ -96,7 +96,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
             assert!(
                 !result.is_error,
                 "list_targets failed: {}",
-                result.text_output
+                result.text_output()
             );
             assert_eq!(result.structured_content["targets"][0]["healthy"], true);
             let version = result.structured_content["targets"][0]["daemon_info"]["daemon_version"]
@@ -156,7 +156,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
                 .call_tool("exec_command", &exec_request("printf history; sleep 1"))
                 .await
                 .unwrap();
-            assert!(!history.is_error, "{}", history.text_output);
+            assert!(!history.is_error, "{}", history.text_output());
             let history_id = history.structured_content["session_id"]
                 .as_str()
                 .expect("history starts running")
@@ -188,7 +188,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
                 )
                 .await
                 .unwrap();
-            assert!(!first.is_error, "first exec failed: {}", first.text_output);
+            assert!(!first.is_error, "first exec failed: {}", first.text_output());
             let first_session_id = first.structured_content["session_id"]
                 .as_str()
                 .unwrap()
@@ -209,7 +209,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
             assert!(
                 !second.is_error,
                 "second exec failed: {}",
-                second.text_output
+                second.text_output()
             );
             let second_session_id = second.structured_content["session_id"]
                 .as_str()
@@ -227,7 +227,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
             assert!(
                 !third.is_error,
                 "daemon should retire its own oldest live session and admit the new exec: {} ({:?})",
-                third.text_output, third.structured_content
+                third.text_output(), third.structured_content
             );
             assert!(
                 third
@@ -247,7 +247,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
             assert!(
                 !history.is_error,
                 "unread finished history was lost: {}",
-                history.text_output
+                history.text_output()
             );
             assert_eq!(history.structured_content["status"], "exited");
             assert_eq!(history.structured_content["exit_code"], 0);
@@ -266,7 +266,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
             assert!(
                 !first_poll.is_error,
                 "daemon-retired session should retain its broker outcome: {}",
-                first_poll.text_output
+                first_poll.text_output()
             );
             assert_ne!(first_poll.structured_content["status"], "running");
             assert!(first_poll.structured_content["session_id"].is_null());
@@ -279,7 +279,7 @@ async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history()
             assert!(
                 !second_poll.is_error,
                 "second poll failed: {}",
-                second_poll.text_output
+                second_poll.text_output()
             );
             assert_eq!(second_poll.structured_content["target"], "builder-cpp");
             fixture.shutdown().await;
@@ -306,7 +306,7 @@ async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
                     ForwardPortProtocol::Udp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let forward_id = open.structured_content["forwards"][0]["forward_id"]
                 .as_str()
                 .unwrap()
@@ -324,7 +324,7 @@ async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
             );
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
             fixture.shutdown().await;
         },
@@ -378,7 +378,7 @@ async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             assert_eq!(opened["phase"], "ready");
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
@@ -396,7 +396,7 @@ async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
             assert_eq!(summary, b"bye:9");
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
             fixture.shutdown().await;
         },
@@ -424,7 +424,7 @@ async fn cpp_mux_tcp_forward_on_the_same_daemon_relays() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -432,7 +432,7 @@ async fn cpp_mux_tcp_forward_on_the_same_daemon_relays() {
             let _stream = connect_tcp_echo(&listen_endpoint, b"same-cpp").await;
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -459,7 +459,7 @@ async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
                     ForwardPortProtocol::Udp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let forward_id = open.structured_content["forwards"][0]["forward_id"]
                 .as_str()
                 .unwrap()
@@ -477,7 +477,7 @@ async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
             );
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
             fixture.shutdown().await;
         },
@@ -509,7 +509,7 @@ async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let forward_id = open.structured_content["forwards"][0]["forward_id"]
                 .as_str()
                 .unwrap()
@@ -536,7 +536,7 @@ async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
             drop(wait_tcp_echo(&listen_endpoint, b"three").await);
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -567,7 +567,7 @@ async fn cpp_mux_udp_forward_reuses_bounded_peer_capacity_with_lru_eviction() {
                     ForwardPortProtocol::Udp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let forward_id = open.structured_content["forwards"][0]["forward_id"]
                 .as_str()
                 .unwrap()
@@ -594,7 +594,7 @@ async fn cpp_mux_udp_forward_reuses_bounded_peer_capacity_with_lru_eviction() {
             }
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -620,7 +620,7 @@ async fn cpp_mux_tcp_forward_recovers_on_the_same_listener_after_link_drop() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -637,7 +637,7 @@ async fn cpp_mux_tcp_forward_recovers_on_the_same_listener_after_link_drop() {
             drop(wait_tcp_echo(&listen_endpoint, b"after-drop").await);
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -663,7 +663,7 @@ async fn cpp_mux_udp_forward_recovers_on_the_same_listener_after_link_drop() {
                     ForwardPortProtocol::Udp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -681,7 +681,7 @@ async fn cpp_mux_udp_forward_recovers_on_the_same_listener_after_link_drop() {
             wait_udp_echo(&after, &listen_endpoint, b"after-drop").await;
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -707,7 +707,7 @@ async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -725,7 +725,7 @@ async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
             drop(wait_tcp_echo(&listen_endpoint, b"fresh").await);
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -751,7 +751,7 @@ async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -803,7 +803,7 @@ async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
             drop(wait_tcp_echo(&listen_endpoint, b"after").await);
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -829,7 +829,7 @@ async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
                     ForwardPortProtocol::Udp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -842,7 +842,7 @@ async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
             wait_udp_echo(&client, &listen_endpoint, b"udp-after").await;
 
             let close = fixture.close_forward(forward_id).await;
-            assert!(!close.is_error, "close failed: {}", close.text_output);
+            assert!(!close.is_error, "close failed: {}", close.text_output());
             fixture.shutdown().await;
         },
     )
@@ -869,7 +869,7 @@ async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!down.is_error, "open failed: {}", down.text_output);
+            assert!(!down.is_error, "open failed: {}", down.text_output());
             let down_id = down.structured_content["forwards"][0]["forward_id"]
                 .as_str()
                 .unwrap()
@@ -887,7 +887,7 @@ async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!healthy.is_error, "open failed: {}", healthy.text_output);
+            assert!(!healthy.is_error, "open failed: {}", healthy.text_output());
             let healthy_listen = healthy.structured_content["forwards"][0]["listen_endpoint"]
                 .as_str()
                 .unwrap()
@@ -961,7 +961,7 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
                     ForwardPortProtocol::Tcp,
                 )
                 .await;
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let opened = &open.structured_content["forwards"][0];
             let forward_id = opened["forward_id"].as_str().unwrap().to_string();
             let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -1134,7 +1134,7 @@ async fn real_cpp_daemon_releases_listener_after_broker_crash() {
                 )
                 .await
                 .unwrap();
-            assert!(!open.is_error, "open failed: {}", open.text_output);
+            assert!(!open.is_error, "open failed: {}", open.text_output());
             let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
                 .as_str()
                 .expect("listen endpoint")
@@ -1167,7 +1167,7 @@ async fn cpp_forward_capability_and_tcp_smoke() {
         assert!(
             !target_info.is_error,
             "list_targets failed: {}",
-            target_info.text_output
+            target_info.text_output()
         );
         assert_eq!(
             target_info.structured_content["targets"][0]["healthy"],
@@ -1186,7 +1186,7 @@ async fn cpp_forward_capability_and_tcp_smoke() {
         let echo_addr = support::spawn_tcp_echo().await;
 
         let open = fixture.open_tcp_forward(&echo_addr.to_string()).await;
-        assert!(!open.is_error, "open failed: {}", open.text_output);
+        assert!(!open.is_error, "open failed: {}", open.text_output());
         let opened = &open.structured_content["forwards"][0];
         let forward_id = opened["forward_id"].as_str().unwrap().to_string();
         let listen_endpoint = opened["listen_endpoint"].as_str().unwrap().to_string();
@@ -1194,7 +1194,7 @@ async fn cpp_forward_capability_and_tcp_smoke() {
         let _stream = connect_tcp_echo(&listen_endpoint, b"cpp-forward").await;
 
         let close = fixture.close_forward(forward_id).await;
-        assert!(!close.is_error, "close failed: {}", close.text_output);
+        assert!(!close.is_error, "close failed: {}", close.text_output());
         assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
         fixture.shutdown().await;
     }).await;

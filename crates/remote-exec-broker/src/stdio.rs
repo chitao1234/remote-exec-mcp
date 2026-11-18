@@ -93,15 +93,16 @@ impl AsyncWrite for Stdout {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let accepted = bytes.len().min(64 * 1024);
         let (completed, pending) = oneshot::channel();
         sender
             .send(WriteRequest {
-                bytes: bytes.to_vec(),
+                bytes: bytes[..accepted].to_vec(),
                 completed,
             })
             .map_err(|_| writer_closed())?;
         self.pending = Some(pending);
-        Poll::Ready(Ok(bytes.len()))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -217,6 +218,31 @@ mod tests {
         next.await.unwrap();
         writer.flush().await.unwrap();
         assert_eq!(*bytes.lock().unwrap(), b"first messagex");
+    }
+
+    #[tokio::test]
+    async fn large_message_handoff_uses_partial_writes_and_flushes_the_whole_message() {
+        struct CountingWriter(Arc<Mutex<(usize, usize)>>);
+        impl Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let mut counts = self.0.lock().unwrap();
+                counts.0 += bytes.len();
+                counts.1 = counts.1.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let mut output = Stdout::new(CountingWriter(counts.clone())).unwrap();
+        let message = vec![b'x'; 1024 * 1024 + 17];
+        output.write_all(&message).await.unwrap();
+        output.shutdown().await.unwrap();
+        let (written, largest) = *counts.lock().unwrap();
+        assert_eq!(written, message.len());
+        assert!(largest <= 64 * 1024);
     }
 
     #[tokio::test]

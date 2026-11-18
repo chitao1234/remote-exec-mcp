@@ -286,8 +286,14 @@ pub(crate) async fn serve(
                     reject_invalid(&mut guard, &mut stream, "invalid transcript read").await;
                     break;
                 };
+                // One TranscriptRead returns one RawData envelope. Select its
+                // sendable range before allocating/reading, not after the read.
+                let max_bytes = read
+                    .max_bytes
+                    .min(MessageKind::RawData.max_envelope_bytes().saturating_sub(1))
+                    as usize;
                 let chunk = match store
-                    .read_chunk(&session_id, read.from_offset, read.max_bytes as usize)
+                    .read_chunk(&session_id, read.from_offset, max_bytes)
                     .await
                 {
                     Ok(chunk) => chunk,

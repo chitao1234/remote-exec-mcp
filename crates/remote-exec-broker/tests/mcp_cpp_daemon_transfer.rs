@@ -93,7 +93,7 @@ async fn transfer_files_replaces_existing_directory_over_cpp_mux() {
 }
 
 fn assert_tool_ok(result: &ToolResponse, tool: &str) {
-    assert!(!result.is_error, "{tool} failed: {}", result.text_output);
+    assert!(!result.is_error, "{tool} failed: {}", result.text_output());
 }
 
 #[cfg(unix)]
@@ -143,7 +143,11 @@ async fn skipped_entry_diagnostics_do_not_hide_a_completed_transfer() {
                 .count(),
             1
         );
-        assert!(result.text_output.contains("additional transfer warnings"));
+        assert!(
+            result
+                .text_output()
+                .contains("additional transfer warnings")
+        );
     }
     fixture.shutdown().await;
 }
@@ -226,7 +230,7 @@ async fn transfer_files_cpp_rejects_equivalent_roots_before_mutation() {
             )
             .await
             .unwrap();
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "conflict");
         assert_eq!(
             result.structured_content["error"]["details"]["partial"]["destination_state"],
@@ -277,7 +281,7 @@ async fn transfer_files_cpp_replace_preserves_denied_descendants() {
             )
             .await
             .unwrap();
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(
             result.structured_content["error"]["kind"],
             "permission_denied"
@@ -347,7 +351,7 @@ async fn transfer_files_cpp_replaces_symlink_leaf_and_fail_preserves_dangling_li
         )
         .await
         .unwrap();
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
         result.structured_content["error"]["details"]["partial"]["destination_state"],
@@ -441,11 +445,11 @@ async fn transfer_files_cpp_follow_copies_sibling_aliases_and_rejects_a_cycle() 
         .call_tool("transfer_files", &input)
         .await
         .unwrap();
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert!(
-        result.text_output.contains("cycle"),
+        result.text_output().contains("cycle"),
         "{}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -585,15 +589,15 @@ async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() 
             )
             .await
             .unwrap();
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(
             result.structured_content["error"]["kind"],
             "resource_exhausted"
         );
         assert!(
-            result.text_output.contains("max_entries"),
+            result.text_output().contains("max_entries"),
             "{}",
-            result.text_output
+            result.text_output()
         );
         let partial = &result.structured_content["error"]["details"]["partial"];
         assert!(partial.is_object(), "{}", result.structured_content);
@@ -670,15 +674,15 @@ async fn transfer_files_cpp_path_budget_applies_at_source_and_destination() {
             )
             .await
             .unwrap();
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(
             result.structured_content["error"]["kind"],
             "resource_exhausted"
         );
         assert!(
-            result.text_output.contains("max_path_bytes"),
+            result.text_output().contains("max_path_bytes"),
             "{}",
-            result.text_output
+            result.text_output()
         );
         assert!(result.structured_content["error"]["details"]["partial"].is_object());
         assert!(!destination.join("long").exists());

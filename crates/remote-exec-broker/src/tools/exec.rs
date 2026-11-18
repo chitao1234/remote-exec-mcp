@@ -61,14 +61,16 @@ pub async fn exec_command(
         .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
         .await;
     let handoff = started.view.prepare_fetch(input.max_output_tokens).await?;
+    let (fetch, receipt) = handoff.with_creation(creation).into_parts();
     let output = push_output(
         input.target,
         input.cmd,
         Some(&started.public_session_id),
-        handoff.fetch(),
+        fetch,
         started.warnings,
+        !state.disable_structured_content,
     )?
-    .with_exec_handoff(handoff.with_creation(creation));
+    .with_exec_handoff(receipt);
     Ok(output)
 }
 
@@ -163,16 +165,18 @@ async fn write_stdin_inner(
         }
     }
     let handoff = view.prepare_fetch(input.max_output_tokens).await?;
-    let running = handoff.fetch().running;
-    let exit_code = handoff.fetch().exit_code;
+    let (fetch, receipt) = handoff.into_parts();
+    let running = fetch.running;
+    let exit_code = fetch.exit_code;
     let output = push_output(
         view.target.clone(),
         view.session_command.clone(),
         Some(&input.session_id),
-        handoff.fetch(),
+        fetch,
         warnings,
+        !state.disable_structured_content,
     )?
-    .with_exec_handoff(handoff);
+    .with_exec_handoff(receipt);
     Ok(WriteStdinCompletion {
         output,
         running,
@@ -184,8 +188,9 @@ fn push_output(
     target: String,
     session_command: String,
     session_id: Option<&str>,
-    fetch: &ExecFetch,
+    fetch: ExecFetch,
     warnings: Vec<ExecWarning>,
+    structured: bool,
 ) -> anyhow::Result<ToolCallOutput> {
     let result = CommandToolResult {
         target,
@@ -197,10 +202,10 @@ fn push_output(
             .then(|| session_id.unwrap_or_default().to_string()),
         session_command: Some(session_command),
         original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
-        output: fetch.text.clone(),
+        output: fetch.text,
         status: fetch.status.wire_value().to_string(),
-        error: fetch.error.clone(),
-        output_path: fetch.output_path.clone(),
+        error: fetch.error,
+        output_path: fetch.output_path,
         next_offset: fetch.to_offset,
         total_bytes: fetch.total_bytes,
         gap: fetch.gap,
@@ -208,10 +213,7 @@ fn push_output(
         warnings,
     };
     let text = prepend_warning_text(format_exec_text(&result), &result.warnings);
-    Ok(ToolCallOutput::text_and_structured(
-        text,
-        serde_json::to_value(result)?,
-    ))
+    ToolCallOutput::text_result(text, result, structured)
 }
 
 fn new_chunk_id() -> String {

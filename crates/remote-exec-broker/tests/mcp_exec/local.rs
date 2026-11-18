@@ -53,7 +53,7 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
         .await;
 
     assert_eq!(polled.structured_content["target"], "local");
-    assert!(polled.text_output.contains("Command:"));
+    assert!(polled.text_output().contains("Command:"));
     assert_eq!(
         polled.structured_content["session_command"],
         serde_json::Value::String(LOCAL_LONG_RUNNING_CMD.to_string())
@@ -87,7 +87,7 @@ min_ms = 3000
 
     assert!(result.structured_content["session_id"].is_null());
     assert_eq!(result.structured_content["exit_code"], 0);
-    assert!(result.text_output.contains("ready"));
+    assert!(result.text_output().contains("ready"));
     fixture.shutdown().await;
 }
 
@@ -387,7 +387,7 @@ async fn broker_applies_default_and_maximum_output_wait_policy() {
             began.elapsed() >= std::time::Duration::from_millis(minimum),
             "requested {requested:?}, elapsed {:?}, {}",
             began.elapsed(),
-            result.text_output
+            result.text_output()
         );
         assert_eq!(result.structured_content["status"], "running");
         let finished = fixture.call_tool("write_stdin", serde_json::json!({
@@ -421,9 +421,10 @@ async fn control_error_after_exit_keeps_unfetched_terminal_output() {
         )
         .await;
     assert_eq!(
-        error.structured_content["error"]["code"], "stdin_closed",
+        error.structured_content["error"]["code"],
+        "stdin_closed",
         "{}",
-        error.text_output
+        error.text_output()
     );
     let tail = fixture
         .call_tool("write_stdin", serde_json::json!({"session_id": id}))

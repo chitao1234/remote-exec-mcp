@@ -50,8 +50,8 @@ async fn assert_reverse_mtls_command(fixture: &support::cpp_daemon::CppReverseBr
         )
         .await
         .unwrap();
-    assert!(!result.is_error, "{}", result.text_output);
-    assert!(result.text_output.contains("reverse-mtls-ok"));
+    assert!(!result.is_error, "{}", result.text_output());
+    assert!(result.text_output().contains("reverse-mtls-ok"));
     assert!(
         fixture.rejecting_peer.attempts.load(Ordering::SeqCst) > 0,
         "TLS failure on the first address must recover on the next candidate"
@@ -81,8 +81,8 @@ async fn cpp_daemon_rsa_mtls_accepts_a_certificate_bound_broker_principal() {
         )
         .await
         .unwrap();
-    assert!(!result.is_error, "{}", result.text_output);
-    assert!(result.text_output.contains("rsa-principal-ok"));
+    assert!(!result.is_error, "{}", result.text_output());
+    assert!(result.text_output().contains("rsa-principal-ok"));
     fixture.shutdown().await;
 }
 
@@ -114,7 +114,7 @@ async fn cpp_daemon_rsa_mtls_rejects_a_hello_with_a_different_broker_principal()
         )
         .await
         .unwrap();
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     fixture.shutdown().await;
 }
 
@@ -143,9 +143,9 @@ async fn rustls_broker_executes_command_through_cpp_openssl_tls_daemon() {
         .unwrap();
 
     assert!(
-        result.text_output.contains("openssl-rustls"),
+        result.text_output().contains("openssl-rustls"),
         "unexpected response: {}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -179,9 +179,9 @@ async fn cpp_daemon_accepts_a_certificate_bound_broker_principal() {
         .await
         .unwrap();
     assert!(
-        result.text_output.contains("principal-ok"),
+        result.text_output().contains("principal-ok"),
         "unexpected response: {}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -223,7 +223,7 @@ async fn cpp_daemon_rejects_an_allowlisted_hello_that_differs_from_the_certifica
     assert!(
         result.is_error,
         "Hello broker id must match the certificate principal: {:?}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }
@@ -257,7 +257,7 @@ async fn cpp_daemon_rejects_a_client_certificate_without_a_broker_principal() {
     assert!(
         result.is_error,
         "a certificate without a broker principal must be rejected: {:?}",
-        result.text_output
+        result.text_output()
     );
     fixture.shutdown().await;
 }

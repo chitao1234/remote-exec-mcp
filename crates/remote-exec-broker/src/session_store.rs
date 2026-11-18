@@ -296,8 +296,11 @@ impl SessionStore {
             return Ok(result);
         }
         let path = self.path.clone();
-        let stored = candidate.clone();
-        tokio::task::spawn_blocking(move || persist_file(&path, &stored)).await??;
+        let mut candidate = tokio::task::spawn_blocking(move || {
+            persist_file(&path, &candidate)?;
+            Ok::<_, anyhow::Error>(candidate)
+        })
+        .await??;
         let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         candidate.next_use_order = candidate.next_use_order.max(authority.next_use_order);
         for (id, record) in &mut candidate.sessions {

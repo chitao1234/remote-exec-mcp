@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -103,30 +104,42 @@ impl RemoteExecClient {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct ToolResponse {
     pub is_error: bool,
-    pub text_output: String,
     pub structured_content: serde_json::Value,
     pub raw_content: Vec<serde_json::Value>,
 }
 
 impl ToolResponse {
-    fn from_call_tool_result(result: CallToolResult) -> Self {
-        let text_output = result
-            .content
-            .iter()
-            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let raw_content = result.content.iter().map(normalize_content).collect();
-
+    pub fn from_call_tool_result(result: CallToolResult) -> Self {
         Self {
             is_error: result.is_error.unwrap_or(false),
-            text_output,
             structured_content: result.structured_content.unwrap_or(serde_json::Value::Null),
-            raw_content,
+            raw_content: result.content.into_iter().map(normalize_content).collect(),
         }
+    }
+
+    /// One canonical content owner; ordinary single-block text is borrowed.
+    pub fn text_output(&self) -> Cow<'_, str> {
+        let mut texts = self.raw_content.iter().filter_map(|content| {
+            (content.get("type")?.as_str()? == "text").then(|| content.get("text")?.as_str())?
+        });
+        let Some(first) = texts.next() else {
+            return Cow::Borrowed("");
+        };
+        let Some(second) = texts.next() else {
+            return Cow::Borrowed(first);
+        };
+        let mut joined = String::with_capacity(first.len() + second.len() + 1);
+        joined.push_str(first);
+        joined.push('\n');
+        joined.push_str(second);
+        for text in texts {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        Cow::Owned(joined)
     }
 
     pub fn first_image_url(&self) -> Option<&str> {
@@ -257,28 +270,40 @@ fn resolve_mcp_tool_name(tool_names: &BTreeSet<String>, name: &str) -> String {
     }
 }
 
-fn normalize_content(content: &ContentBlock) -> serde_json::Value {
-    if let Some(text) = content.as_text() {
-        return serde_json::json!({
-            "type": "text",
-            "text": text.text,
-        });
+impl serde::Serialize for ToolResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut result = serializer.serialize_struct("ToolResponse", 4)?;
+        result.serialize_field("is_error", &self.is_error)?;
+        result.serialize_field("text_output", &self.text_output())?;
+        result.serialize_field("structured_content", &self.structured_content)?;
+        result.serialize_field("raw_content", &self.raw_content)?;
+        result.end()
     }
+}
 
-    if let Some(image) = content.as_image() {
-        return serde_json::json!({
-            "type": "input_image",
-            "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-        });
+fn normalize_content(content: ContentBlock) -> serde_json::Value {
+    match content {
+        ContentBlock::Text(text) => Value::Object(Map::from_iter([
+            ("type".into(), Value::String("text".into())),
+            ("text".into(), Value::String(text.text)),
+        ])),
+        ContentBlock::Image(image) => {
+            let mut url = image.data;
+            url.insert_str(0, &format!("data:{};base64,", image.mime_type));
+            Value::Object(Map::from_iter([
+                ("type".into(), Value::String("input_image".into())),
+                ("image_url".into(), Value::String(url)),
+            ]))
+        }
+        other => serde_json::to_value(other).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "failed to serialize raw MCP content");
+            serde_json::json!({
+                "type": "unsupported_content",
+                "error": err.to_string(),
+            })
+        }),
     }
-
-    serde_json::to_value(content).unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "failed to serialize raw MCP content");
-        serde_json::json!({
-            "type": "unsupported_content",
-            "error": err.to_string(),
-        })
-    })
 }
 
 #[cfg(test)]
@@ -286,6 +311,36 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::resolve_mcp_tool_name;
+
+    #[test]
+    fn text_projection_borrows_the_content_owner_and_preserves_cli_json_fields() {
+        use super::ToolResponse;
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        let response =
+            ToolResponse::from_call_tool_result(CallToolResult::success(vec![ContentBlock::text(
+                "large text",
+            )]));
+        let text = response.text_output();
+        assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(
+            text.as_ptr(),
+            response.raw_content[0]["text"].as_str().unwrap().as_ptr()
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["text_output"], "large text");
+        assert_eq!(json["raw_content"][0]["text"], "large text");
+
+        let response = ToolResponse::from_call_tool_result(CallToolResult::success(vec![
+            ContentBlock::text("one"),
+            ContentBlock::text("two"),
+        ]));
+        assert_eq!(response.text_output(), "one\ntwo");
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["text_output"],
+            "one\ntwo"
+        );
+    }
 
     #[test]
     fn resolves_prefixed_and_legacy_mcp_tool_names() {

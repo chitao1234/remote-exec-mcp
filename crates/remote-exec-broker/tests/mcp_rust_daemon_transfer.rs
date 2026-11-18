@@ -238,7 +238,7 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
         )
         .await;
 
-    assert!(result.is_error, "{}", result.text_output);
+    assert!(result.is_error, "{}", result.text_output());
     assert_eq!(
         result.structured_content["error"]["details"]["destination_state"],
         "partial"

@@ -186,9 +186,9 @@ async fn direct_client_rejects_hidden_file_tools_when_disabled() {
 
     assert!(result.is_error);
     assert!(
-        result.text_output.contains("unknown tool `read`"),
+        result.text_output().contains("unknown tool `read`"),
         "{}",
-        result.text_output
+        result.text_output()
     );
 }
 
@@ -214,7 +214,7 @@ async fn enabled_file_read_formats_line_numbers_and_reminders() {
         .await;
 
     assert_eq!(
-        result.text_output,
+        result.text_output(),
         "1: one\n2: two\n\n(showing lines 1-2; total lines unknown)"
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
@@ -232,7 +232,7 @@ async fn enabled_file_read_formats_line_numbers_and_reminders() {
         .await;
 
     assert_eq!(
-        result.text_output,
+        result.text_output(),
         "(offset out of range, file only has 3 lines)"
     );
     fixture.shutdown().await;
@@ -310,7 +310,7 @@ async fn hidden_file_tools_route_local_relay_to_backing_remote() {
             serde_json::json!({"target": "local", "file_path": "/relay/file.txt"}),
         )
         .await;
-    assert!(result.text_output.contains("hello"));
+    assert!(result.text_output().contains("hello"));
     assert_eq!(
         fixture.last_file_read_request().await.unwrap().path,
         "/relay/file.txt"
@@ -335,7 +335,7 @@ async fn remote_file_tools_reject_targets_without_file_capability() {
                 .await;
         for (tool, arguments) in file_calls(target, "sample.txt") {
             let result = fixture.raw_call_tool(tool, arguments).await;
-            assert!(result.is_error, "{}", result.text_output);
+            assert!(result.is_error, "{}", result.text_output());
             assert_eq!(result.structured_content["error"]["kind"], "unsupported");
             assert_eq!(
                 result.structured_content["error"]["code"],
@@ -377,7 +377,7 @@ async fn exposing_file_tools_does_not_enable_an_unconfigured_local_endpoint() {
     std::fs::write(&path, "original").unwrap();
     for (tool, arguments) in file_calls("local", &path.display().to_string()) {
         let result = fixture.raw_call_tool(tool, arguments).await;
-        assert!(result.is_error, "{}", result.text_output);
+        assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "unsupported");
         assert_eq!(
             result.structured_content["error"]["code"],
@@ -414,7 +414,10 @@ async fn enabled_file_write_creates_and_updates_files() {
         )
         .await;
 
-    assert_eq!(result.text_output, "file created successfully with 2 lines");
+    assert_eq!(
+        result.text_output(),
+        "file created successfully with 2 lines"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.local_workdir().join("created.txt")).unwrap(),
         "alpha\nbeta\n"
@@ -431,7 +434,10 @@ async fn enabled_file_write_creates_and_updates_files() {
         )
         .await;
 
-    assert_eq!(result.text_output, "file updated successfully with 1 lines");
+    assert_eq!(
+        result.text_output(),
+        "file updated successfully with 1 lines"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.local_workdir().join("created.txt")).unwrap(),
         "gamma\n"
@@ -460,9 +466,10 @@ async fn enabled_file_edit_rejects_ambiguous_matches_without_changing_the_file()
         )
         .await;
     assert_eq!(
-        err.structured_content["error"]["code"], "file_old_string_ambiguous",
+        err.structured_content["error"]["code"],
+        "file_old_string_ambiguous",
         "{}",
-        err.text_output
+        err.text_output()
     );
 
     assert_eq!(
@@ -495,7 +502,7 @@ async fn enabled_file_edit_replaces_all_matches() {
         .await;
 
     assert_eq!(
-        result.text_output,
+        result.text_output(),
         "file updated successfully with 1 lines, 2 replacements"
     );
     assert_eq!(
@@ -535,7 +542,7 @@ async fn enabled_read_returns_a_small_range_from_a_large_file() {
         )
         .await;
     assert_eq!(
-        result.text_output,
+        result.text_output(),
         "2: selected\n\n(showing lines 2-2; total lines unknown)"
     );
     assert!(result.structured_content.is_null());

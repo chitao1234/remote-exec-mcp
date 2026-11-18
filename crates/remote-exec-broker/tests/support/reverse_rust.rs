@@ -66,7 +66,7 @@ impl RustReverseBroker {
 
     pub async fn target_healthy(&self) -> bool {
         let result = self.call_tool("list_targets", serde_json::json!({})).await;
-        assert!(!result.is_error, "{}", result.text_output);
+        assert!(!result.is_error, "{}", result.text_output());
         result.structured_content["targets"]
             .as_array()
             .unwrap()
@@ -93,7 +93,7 @@ impl RustReverseBroker {
                 if !result.is_error {
                     return result;
                 }
-                last_error = result.text_output;
+                last_error = result.text_output().into_owned();
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -105,19 +105,20 @@ impl RustReverseBroker {
             )
         });
         assert_eq!(
-            result.structured_content["exit_code"], 0,
+            result.structured_content["exit_code"],
+            0,
             "{}",
-            result.text_output
+            result.text_output()
         );
         assert!(
             result.structured_content["session_id"].is_null(),
             "{}",
-            result.text_output
+            result.text_output()
         );
         assert!(
-            result.text_output.contains(marker),
+            result.text_output().contains(marker),
             "{}",
-            result.text_output
+            result.text_output()
         );
     }
 
