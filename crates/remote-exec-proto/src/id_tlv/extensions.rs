@@ -213,6 +213,28 @@ impl Value for ExtensionValue {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Extensions(BTreeMap<String, ExtensionValue>);
 
+// JSON exists only at explicit public/persistence adapters while those stores
+// are migrated. The binary Value implementation below never calls serde.
+impl serde::Serialize for Extensions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for Extensions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let json = serde_json::Value::deserialize(deserializer)?;
+        Self::from_json_object(&json).map_err(serde::de::Error::custom)
+    }
+}
+impl schemars::JsonSchema for Extensions {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ErrorExtensions".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <serde_json::Value as schemars::JsonSchema>::json_schema(generator)
+    }
+}
+
 impl Extensions {
     pub fn new() -> Self {
         Self::default()

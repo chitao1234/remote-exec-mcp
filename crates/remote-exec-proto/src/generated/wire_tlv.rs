@@ -104,6 +104,345 @@ impl Value for crate::wire_contract::ProcessExit {
         }
     }
 }
+impl Value for crate::wire_contract::Error {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.kind;
+        value.check_minor(_minor)?;
+        let value = &self.code;
+        value.check_minor(_minor)?;
+        let value = &self.message;
+        value.check_minor(_minor)?;
+        if !self.details.is_empty() {
+            let value = &self.details;
+            value.check_minor(_minor)?;
+        }
+        let value = &self.retryable;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.retry_after_ms {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.target {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.instance_id {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.operation {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.request_id {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.kind;
+        length += field_len(1, value, _minor);
+        let value = &self.code;
+        length += field_len(2, value, _minor);
+        let value = &self.message;
+        length += field_len(3, value, _minor);
+        if !self.details.is_empty() {
+            let value = &self.details;
+            length += field_len(4, value, _minor);
+        }
+        let value = &self.retryable;
+        length += field_len(5, value, _minor);
+        if let Some(value) = &self.retry_after_ms {
+            length += field_len(6, value, _minor);
+        }
+        if let Some(value) = &self.target {
+            length += field_len(7, value, _minor);
+        }
+        if let Some(value) = &self.instance_id {
+            length += field_len(8, value, _minor);
+        }
+        if let Some(value) = &self.operation {
+            length += field_len(9, value, _minor);
+        }
+        if let Some(value) = &self.request_id {
+            length += field_len(10, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.kind;
+        field(_output, 1, value, _minor);
+        let value = &self.code;
+        field(_output, 2, value, _minor);
+        let value = &self.message;
+        field(_output, 3, value, _minor);
+        if !self.details.is_empty() {
+            let value = &self.details;
+            field(_output, 4, value, _minor);
+        }
+        let value = &self.retryable;
+        field(_output, 5, value, _minor);
+        if let Some(value) = &self.retry_after_ms {
+            field(_output, 6, value, _minor);
+        }
+        if let Some(value) = &self.target {
+            field(_output, 7, value, _minor);
+        }
+        if let Some(value) = &self.instance_id {
+            field(_output, 8, value, _minor);
+        }
+        if let Some(value) = &self.operation {
+            field(_output, 9, value, _minor);
+        }
+        if let Some(value) = &self.request_id {
+            field(_output, 10, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut kind = None;
+        let mut code = None;
+        let mut message = None;
+        let mut details = None;
+        let mut retryable = None;
+        let mut retry_after_ms = None;
+        let mut target = None;
+        let mut instance_id = None;
+        let mut operation = None;
+        let mut request_id = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if kind.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    kind = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if code.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    code = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if message.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    message = Some(Value::read_value(item.payload, _minor)?);
+                }
+                4 => {
+                    if details.is_some() {
+                        return Err(CodecError::DuplicateField(4));
+                    }
+                    details = Some(Value::read_value(item.payload, _minor)?);
+                }
+                5 => {
+                    if retryable.is_some() {
+                        return Err(CodecError::DuplicateField(5));
+                    }
+                    retryable = Some(Value::read_value(item.payload, _minor)?);
+                }
+                6 => {
+                    if retry_after_ms.is_some() {
+                        return Err(CodecError::DuplicateField(6));
+                    }
+                    retry_after_ms = Some(Value::read_value(item.payload, _minor)?);
+                }
+                7 => {
+                    if target.is_some() {
+                        return Err(CodecError::DuplicateField(7));
+                    }
+                    target = Some(Value::read_value(item.payload, _minor)?);
+                }
+                8 => {
+                    if instance_id.is_some() {
+                        return Err(CodecError::DuplicateField(8));
+                    }
+                    instance_id = Some(Value::read_value(item.payload, _minor)?);
+                }
+                9 => {
+                    if operation.is_some() {
+                        return Err(CodecError::DuplicateField(9));
+                    }
+                    operation = Some(Value::read_value(item.payload, _minor)?);
+                }
+                10 => {
+                    if request_id.is_some() {
+                        return Err(CodecError::DuplicateField(10));
+                    }
+                    request_id = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            kind: kind.ok_or(CodecError::MissingField(1))?,
+            code: code.ok_or(CodecError::MissingField(2))?,
+            message: message.ok_or(CodecError::MissingField(3))?,
+            details: details.unwrap_or_default(),
+            retryable: retryable.ok_or(CodecError::MissingField(5))?,
+            retry_after_ms,
+            target,
+            instance_id,
+            operation,
+            request_id,
+        })
+    }
+}
+impl Value for crate::wire_contract::CaptureFailure {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.error;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.process_exit {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.error;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.process_exit {
+            length += field_len(2, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.error;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.process_exit {
+            field(_output, 2, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut error = None;
+        let mut process_exit = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if error.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    error = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if process_exit.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    process_exit = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            error: error.ok_or(CodecError::MissingField(1))?,
+            process_exit,
+        })
+    }
+}
+impl Value for crate::wire_contract::SourceOutcome {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        match self {
+            Self::Exited(value) => {
+                value.check_minor(_minor)?;
+                Ok(())
+            }
+            Self::CaptureFailed(value) => {
+                value.check_minor(_minor)?;
+                Ok(())
+            }
+        }
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        match self {
+            Self::Exited(value) => field_len(1, value, _minor),
+            Self::CaptureFailed(value) => field_len(2, value, _minor),
+        }
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        match self {
+            Self::Exited(value) => field(_output, 1, value, _minor),
+            Self::CaptureFailed(value) => field(_output, 2, value, _minor),
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(_bytes);
+        let item = reader.next_field()?.ok_or(CodecError::InvalidValue)?;
+        if reader.next_field()?.is_some() {
+            return Err(CodecError::InvalidValue);
+        }
+        let id = u64::from(item.id);
+        match id {
+            1 => Ok(Self::Exited(Value::read_value(item.payload, _minor)?)),
+            2 => Ok(Self::CaptureFailed(Value::read_value(
+                item.payload,
+                _minor,
+            )?)),
+            _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
+impl Value for crate::wire_contract::SourceTerminal {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.final_offset;
+        value.check_minor(_minor)?;
+        let value = &self.outcome;
+        value.check_minor(_minor)?;
+        let value = &self.wall_time_ms;
+        value.check_minor(_minor)?;
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.final_offset;
+        length += field_len(1, value, _minor);
+        let value = &self.outcome;
+        length += field_len(2, value, _minor);
+        let value = &self.wall_time_ms;
+        length += field_len(3, value, _minor);
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.final_offset;
+        field(_output, 1, value, _minor);
+        let value = &self.outcome;
+        field(_output, 2, value, _minor);
+        let value = &self.wall_time_ms;
+        field(_output, 3, value, _minor);
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut final_offset = None;
+        let mut outcome = None;
+        let mut wall_time_ms = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if final_offset.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    final_offset = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if outcome.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    outcome = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if wall_time_ms.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    wall_time_ms = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            final_offset: final_offset.ok_or(CodecError::MissingField(1))?,
+            outcome: outcome.ok_or(CodecError::MissingField(2))?,
+            wall_time_ms: wall_time_ms.ok_or(CodecError::MissingField(3))?,
+        })
+    }
+}
 impl Value for crate::wire_contract::ExecLossReason {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -140,6 +479,114 @@ impl Value for crate::wire_contract::ExecLossReason {
             3 => Ok(Self::ReplayUnavailable),
             4 => Ok(Self::EndpointRemoved),
             5 => Ok(Self::ArchiveUnavailable),
+            _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
+impl Value for crate::wire_contract::ExecSourceLost {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.reason;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.error {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.known_terminal {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.reason;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.error {
+            length += field_len(2, value, _minor);
+        }
+        if let Some(value) = &self.known_terminal {
+            length += field_len(3, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.reason;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.error {
+            field(_output, 2, value, _minor);
+        }
+        if let Some(value) = &self.known_terminal {
+            field(_output, 3, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut reason = None;
+        let mut error = None;
+        let mut known_terminal = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if reason.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    reason = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if error.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    error = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if known_terminal.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    known_terminal = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            reason: reason.ok_or(CodecError::MissingField(1))?,
+            error,
+            known_terminal,
+        })
+    }
+}
+impl Value for crate::wire_contract::BrokerCompletion {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        match self {
+            Self::Captured(value) => {
+                value.check_minor(_minor)?;
+                Ok(())
+            }
+            Self::SourceLost(value) => {
+                value.check_minor(_minor)?;
+                Ok(())
+            }
+        }
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        match self {
+            Self::Captured(value) => field_len(1, value, _minor),
+            Self::SourceLost(value) => field_len(2, value, _minor),
+        }
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        match self {
+            Self::Captured(value) => field(_output, 1, value, _minor),
+            Self::SourceLost(value) => field(_output, 2, value, _minor),
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(_bytes);
+        let item = reader.next_field()?.ok_or(CodecError::InvalidValue)?;
+        if reader.next_field()?.is_some() {
+            return Err(CodecError::InvalidValue);
+        }
+        let id = u64::from(item.id);
+        match id {
+            1 => Ok(Self::Captured(Value::read_value(item.payload, _minor)?)),
+            2 => Ok(Self::SourceLost(Value::read_value(item.payload, _minor)?)),
             _ => Err(CodecError::UnknownVariant(id)),
         }
     }
@@ -940,6 +1387,58 @@ impl Value for crate::wire_contract::ExecPtySize {
         Ok(Self {
             rows: rows.ok_or(CodecError::MissingField(1))?,
             cols: cols.ok_or(CodecError::MissingField(2))?,
+        })
+    }
+}
+impl Value for crate::wire_contract::ExecReadFailure {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.error;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.known_terminal {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.error;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.known_terminal {
+            length += field_len(2, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.error;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.known_terminal {
+            field(_output, 2, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut error = None;
+        let mut known_terminal = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if error.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    error = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if known_terminal.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    known_terminal = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            error: error.ok_or(CodecError::MissingField(1))?,
+            known_terminal,
         })
     }
 }
@@ -2144,6 +2643,75 @@ impl Value for crate::wire_contract::ForwardRegister {
             protocol: protocol.ok_or(CodecError::MissingField(3))?,
             listen_endpoint: listen_endpoint.ok_or(CodecError::MissingField(4))?,
             connect_endpoint: connect_endpoint.ok_or(CodecError::MissingField(5))?,
+        })
+    }
+}
+impl Value for crate::wire_contract::ForwardRegisterAck {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.forward_id;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.listen_endpoint {
+            value.check_minor(_minor)?;
+        }
+        if let Some(value) = &self.error {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.forward_id;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.listen_endpoint {
+            length += field_len(2, value, _minor);
+        }
+        if let Some(value) = &self.error {
+            length += field_len(3, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.forward_id;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.listen_endpoint {
+            field(_output, 2, value, _minor);
+        }
+        if let Some(value) = &self.error {
+            field(_output, 3, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut forward_id = None;
+        let mut listen_endpoint = None;
+        let mut error = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if forward_id.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    forward_id = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if listen_endpoint.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    listen_endpoint = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if error.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    error = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            forward_id: forward_id.ok_or(CodecError::MissingField(1))?,
+            listen_endpoint,
+            error,
         })
     }
 }
@@ -3487,6 +4055,166 @@ impl Value for crate::wire_contract::TranscriptOpen {
         }
         Ok(Self {
             public_session_id: public_session_id.ok_or(CodecError::MissingField(1))?,
+        })
+    }
+}
+impl Value for crate::wire_contract::TranscriptSeal {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.completion;
+        value.check_minor(_minor)?;
+        let value = &self.captured_through;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.close_cause {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.completion;
+        length += field_len(1, value, _minor);
+        let value = &self.captured_through;
+        length += field_len(2, value, _minor);
+        if let Some(value) = &self.close_cause {
+            length += field_len(3, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.completion;
+        field(_output, 1, value, _minor);
+        let value = &self.captured_through;
+        field(_output, 2, value, _minor);
+        if let Some(value) = &self.close_cause {
+            field(_output, 3, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut completion = None;
+        let mut captured_through = None;
+        let mut close_cause = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if completion.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    completion = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if captured_through.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    captured_through = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if close_cause.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    close_cause = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            completion: completion.ok_or(CodecError::MissingField(1))?,
+            captured_through: captured_through.ok_or(CodecError::MissingField(2))?,
+            close_cause,
+        })
+    }
+}
+impl Value for crate::wire_contract::TranscriptOpenResult {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.path;
+        value.check_minor(_minor)?;
+        let value = &self.received_offset;
+        value.check_minor(_minor)?;
+        let value = &self.total_bytes;
+        value.check_minor(_minor)?;
+        let value = &self.earliest_offset;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.seal {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.path;
+        length += field_len(1, value, _minor);
+        let value = &self.received_offset;
+        length += field_len(2, value, _minor);
+        let value = &self.total_bytes;
+        length += field_len(3, value, _minor);
+        let value = &self.earliest_offset;
+        length += field_len(4, value, _minor);
+        if let Some(value) = &self.seal {
+            length += field_len(5, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.path;
+        field(_output, 1, value, _minor);
+        let value = &self.received_offset;
+        field(_output, 2, value, _minor);
+        let value = &self.total_bytes;
+        field(_output, 3, value, _minor);
+        let value = &self.earliest_offset;
+        field(_output, 4, value, _minor);
+        if let Some(value) = &self.seal {
+            field(_output, 5, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut path = None;
+        let mut received_offset = None;
+        let mut total_bytes = None;
+        let mut earliest_offset = None;
+        let mut seal = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if path.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    path = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if received_offset.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    received_offset = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if total_bytes.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    total_bytes = Some(Value::read_value(item.payload, _minor)?);
+                }
+                4 => {
+                    if earliest_offset.is_some() {
+                        return Err(CodecError::DuplicateField(4));
+                    }
+                    earliest_offset = Some(Value::read_value(item.payload, _minor)?);
+                }
+                5 => {
+                    if seal.is_some() {
+                        return Err(CodecError::DuplicateField(5));
+                    }
+                    seal = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            path: path.ok_or(CodecError::MissingField(1))?,
+            received_offset: received_offset.ok_or(CodecError::MissingField(2))?,
+            total_bytes: total_bytes.ok_or(CodecError::MissingField(3))?,
+            earliest_offset: earliest_offset.ok_or(CodecError::MissingField(4))?,
+            seal,
         })
     }
 }

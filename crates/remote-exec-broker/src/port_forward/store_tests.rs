@@ -368,9 +368,9 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
         let error = terminal[0].error.as_ref().unwrap();
         if let Some(original) = original {
             assert_eq!(error.code, original.code);
-            assert_eq!(error.details["source"], "relay");
+            assert_eq!(error.details.to_json()["source"], "relay");
             assert_eq!(
-                error.details["cleanup"]["code"],
+                error.details.to_json()["cleanup"]["code"],
                 "forward_cleanup_unconfirmed"
             );
         } else {

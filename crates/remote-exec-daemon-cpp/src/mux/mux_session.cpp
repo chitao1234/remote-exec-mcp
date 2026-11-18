@@ -13,6 +13,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/id_tlv_extensions_json.h"
 #include "core/json_value.h"
 #include "core/logging.h"
 #include "exec/exec_service.h"
@@ -1707,7 +1708,7 @@ void MuxSession::send_error_with_details(
     error.kind = remote_exec::contract::error_kind_name(kind);
     error.code = code;
     error.message = message;
-    error.details = details;
+    error.details = remote_exec::id_tlv::extension_json::from_json_object(details);
     error.retryable = retryable;
     send_stream(
         remote_exec::contract::MessageKind::Error,

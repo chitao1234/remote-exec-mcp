@@ -437,7 +437,7 @@ mod tests {
         let error = ownership
             .add_transcript_bytes("broker-a", "sess_a", 1)
             .unwrap_err();
-        assert_eq!(error.details["limit"], "broker");
+        assert_eq!(error.details.to_json()["limit"], "broker");
         ownership.release_transcript("sess_a");
         ownership
             .add_transcript_bytes("broker-a", "sess_a", 8)

@@ -446,12 +446,7 @@ impl PortForwardStore {
             let reason = match old {
                 RuntimeState::Closing { reason, .. } => match (reason, cleanup_error) {
                     (FinishReason::Failed(mut original), Some(cleanup)) => {
-                        if !original.details.is_object() {
-                            original.details =
-                                serde_json::json!({"original_details": original.details});
-                        }
-                        original.details["cleanup"] =
-                            serde_json::to_value(cleanup).expect("domain error is serializable");
+                        original.details.insert("cleanup", cleanup.to_extension());
                         FinishReason::Failed(original)
                     }
                     (reason, None) => reason,

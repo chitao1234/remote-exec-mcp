@@ -369,17 +369,19 @@ fn frame_error(side: &str, error: FrameError) -> DomainError {
 }
 
 fn unconfirmed(mut error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
-    let mut details = match error.details {
-        serde_json::Value::Object(details) => details,
-        serde_json::Value::Null => serde_json::Map::new(),
-        original => serde_json::Map::from_iter([("cause_details".into(), original)]),
-    };
-    details.insert("destination_outcome".into(), "unconfirmed".into());
-    details.insert("destination_may_have_changed".into(), true.into());
+    use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+    error
+        .details
+        .insert("destination_outcome", ExtensionValue::string("unconfirmed"));
+    error.details.insert(
+        "destination_may_have_changed",
+        ExtensionValue::boolean(true),
+    );
     if let Some(cleanup_error) = cleanup_error {
-        details.insert("cleanup_error".into(), serde_json::json!(cleanup_error));
+        error
+            .details
+            .insert("cleanup_error", cleanup_error.to_extension());
     }
-    error.details = details.into();
     error
 }
 

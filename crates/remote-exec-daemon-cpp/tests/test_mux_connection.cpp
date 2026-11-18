@@ -2236,8 +2236,7 @@ void test_transfer_roundtrip_over_mux() {
     upstream.code = "source_test_failure";
     upstream.message = "original source failure";
     upstream.retryable = true;
-    upstream.details = Json::object();
-    upstream.details["original"] = "preserved";
+    upstream.details.set("original", remote_exec::id_tlv::ExtensionValue::string("preserved"));
     send_json(
         client,
         client_fd,
@@ -4334,7 +4333,10 @@ void test_exec_global_cap_reports_daemon_details() {
     }
     const auto other = start("sleep 30", owner_b);
     TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
-    TEST_ASSERT(other.error.details.value("limit", std::string()) == "daemon");
+    const auto limit = other.error.details.get("limit");
+    std::string limit_scope;
+    TEST_ASSERT(limit && limit->get(remote_exec::id_tlv::ExtensionKind::String, &limit_scope));
+    TEST_ASSERT(limit_scope == "daemon");
     // Mapping loss on a connected owner can no longer strand its own daemon
     // capacity: daemon admission retires the unattached LRU source itself.
     const auto replacement = start("sleep 30", owner_a);

@@ -105,7 +105,7 @@ pub struct Error {
     pub message: String,
     /// Structured detail for callers and logs.
     #[serde(default)]
-    pub details: serde_json::Value,
+    pub details: crate::id_tlv::extensions::Extensions,
     /// Whether a retry may succeed.
     pub retryable: bool,
     /// Optional retry delay hint.

@@ -80,6 +80,20 @@ inline bool from_json_object(const Json& value, Extensions* out, std::string* er
     *out = std::move(map);
     return true;
 }
+inline ExtensionValue from_json(const Json& value) {
+    ExtensionValue result;
+    std::string error;
+    if (!from_json(value, &result, &error))
+        throw std::invalid_argument(error);
+    return result;
+}
+inline Extensions from_json_object(const Json& value) {
+    Extensions result;
+    std::string error;
+    if (!from_json_object(value, &result, &error))
+        throw std::invalid_argument(error);
+    return result;
+}
 inline Json to_json(const ExtensionValue& value);
 inline Json to_json(const Extensions& values) {
     Json object = Json::object();

@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::generated::contract::ErrorKind;
+use crate::id_tlv::extensions::{ExtensionValue, Extensions};
 use crate::rpc::RpcErrorCode;
 
 /// Stable wire code, or an opaque code that is not in the catalogue.
@@ -48,8 +49,8 @@ pub struct Error {
     /// Human-readable message.
     pub message: String,
     /// Structured detail for callers and logs.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub details: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub details: Extensions,
     /// Whether a retry may succeed.
     pub retryable: bool,
     /// Optional retry delay hint.
@@ -76,7 +77,7 @@ impl Error {
             kind: code.kind(),
             code: DomainCode::known(code),
             message: message.into(),
-            details: serde_json::Value::Null,
+            details: Extensions::new(),
             retryable: code.retryable(),
             retry_after_ms: None,
             target: None,
@@ -102,7 +103,11 @@ impl Error {
             kind: ErrorKind::Internal,
             code: DomainCode::raw(code.clone()),
             message: message.into(),
-            details: serde_json::json!({ "raw_code": code }),
+            details: {
+                let mut details = Extensions::new();
+                details.insert("raw_code", ExtensionValue::string(code));
+                details
+            },
             retryable: false,
             retry_after_ms: None,
             target: None,
@@ -117,18 +122,8 @@ impl Error {
         let code = DomainCode::raw(wire.code.clone());
         let known = RpcErrorCode::from_wire_value(&wire.code);
         if known.is_none() {
-            let details = if wire.details.is_null() {
-                serde_json::json!({ "raw_code": wire.code })
-            } else {
-                let mut details = wire.details.clone();
-                if let serde_json::Value::Object(object) = &mut details {
-                    object.insert(
-                        "raw_code".to_string(),
-                        serde_json::Value::String(wire.code.clone()),
-                    );
-                }
-                details
-            };
+            let mut details = wire.details.clone();
+            details.insert("raw_code", ExtensionValue::string(wire.code.clone()));
             return Self {
                 kind: ErrorKind::Internal,
                 code,
@@ -158,8 +153,45 @@ impl Error {
 
     /// Attach structured details.
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
-        self.details = details;
+        self.details = Extensions::from_json_object(&details).unwrap_or_else(|_| {
+            let mut extensions = Extensions::new();
+            extensions.insert(
+                "original_details",
+                ExtensionValue::from_json(&details)
+                    .expect("error detail nesting must fit its binary representation"),
+            );
+            extensions
+        });
         self
+    }
+
+    /// Binary context for a related cause, preserving future extension kinds.
+    pub fn to_extension(&self) -> ExtensionValue {
+        let mut fields = Extensions::new();
+        fields.insert("kind", ExtensionValue::string(self.kind.as_str()));
+        fields.insert("code", ExtensionValue::string(self.code.as_str()));
+        fields.insert("message", ExtensionValue::string(self.message.clone()));
+        fields.insert("retryable", ExtensionValue::boolean(self.retryable));
+        if !self.details.is_empty() {
+            fields.insert(
+                "details",
+                ExtensionValue::map(&self.details).expect("validated error details"),
+            );
+        }
+        if let Some(delay) = self.retry_after_ms {
+            fields.insert("retry_after_ms", ExtensionValue::uint(u64::from(delay)));
+        }
+        for (key, value) in [
+            ("target", &self.target),
+            ("instance_id", &self.instance_id),
+            ("operation", &self.operation),
+            ("request_id", &self.request_id),
+        ] {
+            if let Some(value) = value {
+                fields.insert(key, ExtensionValue::string(value.clone()));
+            }
+        }
+        ExtensionValue::map(&fields).expect("typed related error fits binary context")
     }
 
     /// Attach the caller-selected target.
@@ -221,7 +253,7 @@ mod tests {
             kind: "invalid_input".to_string(),
             code: code.to_string(),
             message: "boom".to_string(),
-            details,
+            details: crate::id_tlv::extensions::Extensions::from_json_object(&details).unwrap(),
             retryable: true,
             retry_after_ms: Some(25),
             target: Some("builder".to_string()),
@@ -239,7 +271,7 @@ mod tests {
         ));
         assert_eq!(decoded.kind, ErrorKind::InvalidInput);
         assert_eq!(decoded.code.as_str(), "bad_request");
-        assert_eq!(decoded.details, serde_json::json!({"field": "x"}));
+        assert_eq!(decoded.details.to_json(), serde_json::json!({"field": "x"}));
         assert!(decoded.retryable);
         assert_eq!(decoded.retry_after_ms, Some(25));
         assert_eq!(decoded.target.as_deref(), Some("builder"));
@@ -254,7 +286,7 @@ mod tests {
         assert_eq!(decoded.kind, ErrorKind::Internal);
         assert_eq!(decoded.code.as_str(), "mystery");
         assert_eq!(
-            decoded.details,
+            decoded.details.to_json(),
             serde_json::json!({"field": "x", "raw_code": "mystery"})
         );
         assert_eq!(decoded.operation.as_deref(), Some("exec_command"));
@@ -264,6 +296,9 @@ mod tests {
     fn unknown_wire_errors_without_details_keep_raw_code() {
         let decoded = Error::from_wire(&wire_error("mystery", serde_json::Value::Null));
         assert_eq!(decoded.kind, ErrorKind::Internal);
-        assert_eq!(decoded.details, serde_json::json!({"raw_code": "mystery"}));
+        assert_eq!(
+            decoded.details.to_json(),
+            serde_json::json!({"raw_code": "mystery"})
+        );
     }
 }

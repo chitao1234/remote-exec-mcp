@@ -148,7 +148,7 @@ fn rust_field_block(out: &mut String, field: &FieldDef, slot: &FieldSchema, code
 fn rust_nondefault(field: &FieldDef) -> String {
     let name = format!("self.{}", field.name);
     match &field.ty {
-        TypeRef::String | TypeRef::Vec(_) => format!("!{name}.is_empty()"),
+        TypeRef::String | TypeRef::Vec(_) | TypeRef::Extensions => format!("!{name}.is_empty()"),
         TypeRef::Bool => name,
         TypeRef::F64 => format!("{name} != 0.0"),
         _ => format!("{name} != 0"),
@@ -367,7 +367,9 @@ fn cpp_field_block(out: &mut String, field: &FieldDef, slot: &FieldSchema, code:
         out.push_str(&format!("if (value.{}.has) {{\n", field.name));
     } else if slot.presence == Presence::Defaulted {
         let condition = match &field.ty {
-            TypeRef::Vec(_) | TypeRef::String => format!("!value.{}.empty()", field.name),
+            TypeRef::Vec(_) | TypeRef::String | TypeRef::Extensions => {
+                format!("!value.{}.empty()", field.name)
+            }
             TypeRef::Bool => format!("value.{}", field.name),
             _ => format!("value.{} != 0", field.name),
         };

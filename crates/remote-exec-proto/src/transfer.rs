@@ -20,25 +20,31 @@ pub fn with_partial(
     mut error: crate::error::Error,
     partial: &crate::wire_contract::TransferComplete,
 ) -> crate::error::Error {
-    let mut details = match error.details {
-        serde_json::Value::Object(details) => details,
-        serde_json::Value::Null => serde_json::Map::new(),
-        original => serde_json::Map::from_iter([("cause_details".into(), original)]),
-    };
-    details.insert("partial".into(), serde_json::json!(partial));
-    // Existing callers consume these public error fields.
-    details.insert(
-        "destination_state".into(),
-        serde_json::json!(partial.destination_state),
+    use crate::id_tlv::extensions::ExtensionValue;
+    error.details.insert(
+        "partial",
+        ExtensionValue::from_json(&serde_json::json!(partial))
+            .expect("typed transfer partial fits binary error context"),
     );
-    details.insert(
-        "committed_paths".into(),
-        serde_json::json!(partial.committed_roots),
+    // Public compatibility aliases are formed once by the error adapter later.
+    error.details.insert(
+        "destination_state",
+        ExtensionValue::from_json(&serde_json::json!(partial.destination_state)).unwrap(),
     );
-    details.insert("bytes_copied".into(), partial.bytes.into());
-    details.insert("files_copied".into(), partial.files.into());
-    details.insert("directories_copied".into(), partial.directories.into());
-    error.details = details.into();
+    error.details.insert(
+        "committed_paths",
+        ExtensionValue::from_json(&serde_json::json!(partial.committed_roots)).unwrap(),
+    );
+    error
+        .details
+        .insert("bytes_copied", ExtensionValue::uint(partial.bytes));
+    error
+        .details
+        .insert("files_copied", ExtensionValue::uint(partial.files));
+    error.details.insert(
+        "directories_copied",
+        ExtensionValue::uint(partial.directories),
+    );
     error
 }
 

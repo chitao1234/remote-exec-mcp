@@ -103,7 +103,8 @@ async fn result<T>(task: tokio::task::JoinHandle<T>) -> T {
 fn unknown_unavailable() -> DomainError {
     let mut error = DomainError::new(RpcErrorCode::DaemonUnavailable, "endpoint backend paused");
     error.code = remote_exec_proto::error::DomainCode::raw("backend_paused");
-    error.details = serde_json::json!({"operator_detail": 17, "raw_code": "backend_paused"});
+    error = error
+        .with_details(serde_json::json!({"operator_detail": 17, "raw_code": "backend_paused"}));
     error
 }
 
@@ -224,7 +225,10 @@ async fn lost_source_and_silent_abort_return_retryable_unconfirmed_outcome() {
     let error = result(task).await.unwrap_err();
     assert_eq!(error.code.as_str(), "unavailable");
     assert!(error.retryable);
-    assert_eq!(error.details["destination_outcome"], "unconfirmed");
+    assert_eq!(
+        error.details.to_json()["destination_outcome"],
+        "unconfirmed"
+    );
     assert!(error.details.get("bytes_copied").is_none());
     assert!(error.details.get("partial").is_none());
 }
@@ -252,7 +256,10 @@ async fn caller_cancellation_resets_both_streams_despite_outbound_backpressure()
     tokio::task::yield_now().await;
     cancel.cancel();
     let error = result(task).await.unwrap_err();
-    assert_eq!(error.details["destination_outcome"], "unconfirmed");
+    assert_eq!(
+        error.details.to_json()["destination_outcome"],
+        "unconfirmed"
+    );
     assert!(read_frame(&mut source_peer).await.is_err());
     assert!(read_frame(&mut destination_peer).await.is_err());
 }
@@ -283,7 +290,7 @@ async fn caller_cancellation_resets_destination_while_finish_is_running() {
     );
     cancel.cancel();
     assert_eq!(
-        result(task).await.unwrap_err().details["destination_outcome"],
+        result(task).await.unwrap_err().details.to_json()["destination_outcome"],
         "unconfirmed"
     );
     assert!(read_frame(&mut destination_peer).await.is_err());

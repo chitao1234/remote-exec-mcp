@@ -154,8 +154,8 @@ async fn transcript_quota_error_carries_broker_details() {
     assert_eq!(kind, MessageKind::Error);
     let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
     assert_eq!(error.code, "transfer_limit_exceeded");
-    assert_eq!(error.details["limit"], "broker");
-    assert_eq!(error.details["resource"], "transcript_bytes");
+    assert_eq!(error.details.to_json()["limit"], "broker");
+    assert_eq!(error.details.to_json()["resource"], "transcript_bytes");
 
     let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
     assert_eq!(append(&mut stream, 0, b"four").await, 4);

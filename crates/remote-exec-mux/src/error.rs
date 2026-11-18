@@ -68,3 +68,26 @@ pub fn domain_to_wire(error: &DomainError) -> WireError {
 pub fn wire_to_domain(error: &WireError) -> DomainError {
     DomainError::from_wire(error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remote_exec_proto::id_tlv::{
+        extensions::ExtensionValue,
+        value::{decode, encode},
+    };
+
+    #[test]
+    fn opaque_error_context_survives_domain_mapping_and_reencoding() {
+        let mut wire = domain_to_wire(&DomainError::new(
+            remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+            "invalid request",
+        ));
+        let future = ExtensionValue::from_raw(200, &[0, 255, 17]).unwrap();
+        wire.details.insert("future-context", future);
+        let body = encode(&wire, 0).unwrap();
+        let decoded: WireError = decode(&body, 0).unwrap();
+        let mapped = domain_to_wire(&wire_to_domain(&decoded));
+        assert_eq!(encode(&mapped, 0).unwrap(), body);
+    }
+}

@@ -14,6 +14,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/id_tlv_extensions_json.h"
 #include "core/json_value.h"
 #include "core/logging.h"
 #include "core/stream.h"
@@ -437,10 +438,14 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     ack.error.value.code = fallback->wire;
     ack.error.value.message = error.empty() ? "forward registration failed" : error;
     ack.error.value.retryable = fallback->retryable;
-    if (quota)
-        ack.error.value.details = Json{{"limit", "broker"}, {"resource", "forward_streams"}};
-    else if (!details.is_null())
-        ack.error.value.details = details;
+    if (quota) {
+        ack.error.value.details.set("limit", remote_exec::id_tlv::ExtensionValue::string("broker"));
+        ack.error.value.details.set(
+            "resource",
+            remote_exec::id_tlv::ExtensionValue::string("forward_streams")
+        );
+    } else if (!details.is_null())
+        ack.error.value.details = remote_exec::id_tlv::extension_json::from_json_object(details);
     return ack;
 }
 } // namespace

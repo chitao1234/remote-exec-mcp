@@ -290,7 +290,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
     );
     let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
     assert_eq!(error.code, "bad_request");
-    assert_eq!(error.details["partial"]["bytes"], 0);
+    assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
     assert_eq!(
         std::fs::read(destination.join("stale.txt")).unwrap(),
         b"keep until complete"
@@ -365,7 +365,10 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
         assert_eq!(kind, MessageKind::Error);
         let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
         assert_eq!(error.code, "bad_request");
-        assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+        assert_eq!(
+            error.details.to_json()["partial"]["destination_state"],
+            "unchanged"
+        );
         assert!(!destination.exists());
         mux.assert_alive().await;
     }
@@ -385,7 +388,10 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         unknown,
     ] {
         let mut stream = open_single_root_import(&mux, &destination).await;
-        cause.details = serde_json::json!({"origin": "source", "retry_context": 7});
+        cause.details = remote_exec_proto::id_tlv::extensions::Extensions::from_json_object(
+            &serde_json::json!({"origin": "source", "retry_context": 7}),
+        )
+        .unwrap();
         remote_exec_mux::write_error(&mut stream, &cause)
             .await
             .unwrap();
@@ -396,10 +402,13 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         assert_eq!(error.kind, cause.kind.as_str());
         assert_eq!(error.message, cause.message);
         assert_eq!(error.retryable, cause.retryable);
-        assert_eq!(error.details["origin"], "source");
-        assert_eq!(error.details["retry_context"], 7);
-        assert_eq!(error.details["partial"]["bytes"], 0);
-        assert_eq!(error.details["partial"]["destination_state"], "unchanged");
+        assert_eq!(error.details.to_json()["origin"], "source");
+        assert_eq!(error.details.to_json()["retry_context"], 7);
+        assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
+        assert_eq!(
+            error.details.to_json()["partial"]["destination_state"],
+            "unchanged"
+        );
         assert!(!destination.exists());
     }
 }

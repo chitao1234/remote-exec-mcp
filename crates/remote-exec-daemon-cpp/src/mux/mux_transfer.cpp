@@ -10,6 +10,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/id_tlv_extensions_json.h"
 #include "core/logging.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
@@ -40,7 +41,6 @@ remote_exec::wire::Error error_value(TransferRpcCode code, const std::string& me
     error.kind = remote_exec::contract::error_kind_name(transfer_error_kind(code));
     error.code = transfer_error_code_name(code);
     error.message = message;
-    error.details = Json::object();
     return error;
 }
 
@@ -48,15 +48,23 @@ void add_partial(
     remote_exec::wire::Error& error,
     const remote_exec::wire::TransferComplete& partial
 ) {
-    if (!error.details.is_object())
-        error.details = Json::object();
-    error.details["partial"] = remote_exec::wire::encode(partial);
-    error.details["entries_copied"] = partial.entries;
-    error.details["files_copied"] = partial.files;
-    error.details["directories_copied"] = partial.directories;
-    error.details["bytes_copied"] = partial.bytes;
-    error.details["destination_state"] = error.details["partial"]["destination_state"];
-    error.details["committed_paths"] = partial.committed_roots;
+    const Json partial_json = remote_exec::wire::encode(partial);
+    error.details.set("partial", remote_exec::id_tlv::extension_json::from_json(partial_json));
+    error.details.set("entries_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.entries));
+    error.details.set("files_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.files));
+    error.details.set(
+        "directories_copied",
+        remote_exec::id_tlv::ExtensionValue::uint(partial.directories)
+    );
+    error.details.set("bytes_copied", remote_exec::id_tlv::ExtensionValue::uint(partial.bytes));
+    error.details.set(
+        "destination_state",
+        remote_exec::id_tlv::extension_json::from_json(partial_json.at("destination_state"))
+    );
+    error.details.set(
+        "committed_paths",
+        remote_exec::id_tlv::extension_json::from_json(partial_json.at("committed_roots"))
+    );
 }
 
 struct TransferFrame {

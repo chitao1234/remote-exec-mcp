@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/id_tlv_extensions.h"
 #include "core/json_value.h"
 
 namespace remote_exec {
@@ -64,7 +65,7 @@ struct Error {
     // Human-readable message.
     std::string message{};
     // Structured detail for callers and logs.
-    Json details{};
+    remote_exec::id_tlv::Extensions details{};
     // Whether a retry may succeed.
     bool retryable{};
     // Optional retry delay hint.
