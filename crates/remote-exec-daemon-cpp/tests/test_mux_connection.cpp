@@ -48,12 +48,60 @@
 #include "test_commands.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
+#include "test_message_traits.h"
 #include "test_tls_peer_policy.h"
 #include "test_tls_shared_context.h"
 #include "test_wire_fixture.h"
 #include "tls/features.h"
 #include "tls/tls_connection_transport.h"
 #include "transfer/transfer_stream.h"
+
+void test_typed_message_binding() {
+    using namespace remote_exec::contract;
+    using namespace mux_session_detail;
+
+    remote_exec::wire::ExecControlResponse response;
+    response.daemon_session_id = "source";
+    response.daemon_instance_id = "instance";
+    const auto opened = encode_message<MessageKind::ExecOpened>(response, 0U);
+    const auto written = MuxRpc::Result::success<RpcOperation::ExecWrite>(response, 0U);
+    TEST_ASSERT(opened.kind() == MessageKind::ExecOpened);
+    TEST_ASSERT(written.message().kind() == MessageKind::ExecWriteResponse);
+    // These messages intentionally share one payload shape. Its validity must
+    // not make the other message kind acceptable at this receive boundary.
+    TEST_ASSERT(opened.body() == written.message().body());
+    remote_exec::wire::ExecControlResponse decoded;
+    std::string error;
+    TEST_ASSERT(!decode_message<MessageKind::ExecOpened>(
+        written.message().kind(),
+        written.message().body(),
+        &decoded,
+        0U,
+        &error
+    ));
+    TEST_ASSERT(
+        decode_message<MessageKind::ExecOpened>(opened.kind(), opened.body(), &decoded, 0U, &error)
+    );
+    TEST_ASSERT(decoded.daemon_session_id == response.daemon_session_id);
+
+    remote_exec::wire::Error failure;
+    failure.kind = "invalid_input";
+    failure.code = "bad_request";
+    failure.message = "invalid request";
+    const auto failed = MuxRpc::Result::failure(failure, 0U);
+    TEST_ASSERT(failed.message().kind() == MessageKind::Error);
+    remote_exec::wire::Error decoded_failure;
+    TEST_ASSERT(
+        decode_message<MessageKind::Error>(
+            failed.message().kind(),
+            failed.message().body(),
+            &decoded_failure,
+            0U,
+            &error
+        )
+    );
+    TEST_ASSERT(decoded_failure.code == failure.code);
+}
 
 #ifndef _WIN32
 
@@ -4746,6 +4794,7 @@ int main(int argc, char** argv) {
         );
         return 2;
     }
+    test_typed_message_binding();
     run_tls_peer_policy_tests();
     test_ownership_quotas();
     test_forward_registry_sweep_expiry();

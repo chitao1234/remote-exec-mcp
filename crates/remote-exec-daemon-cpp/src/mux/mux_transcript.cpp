@@ -7,7 +7,6 @@
 #include <utility>
 
 #include "core/blocking_pool.h"
-#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
 
@@ -28,14 +27,18 @@ struct TranscriptJob {
     std::uint64_t append_from = 0U;
     std::deque<TranscriptFrame> output;
 
-    void frame(MessageKind kind, const std::vector<std::uint8_t>& body, bool finish = false) {
-        const auto encoded = encode_protocol_envelope(kind, body, minor);
+    void frame(const EncodedMessage& message, bool finish = false) {
+        const auto encoded = message.envelope(minor);
         if (encoded.empty())
             throw std::runtime_error("transcript result exceeds the envelope limit");
         output.push_back({encoded, finish});
     }
-    template <typename T> void typed(MessageKind kind, const T& value, bool finish = false) {
-        frame(kind, remote_exec::id_tlv::encode(value, minor), finish);
+    template <MessageKind Kind>
+    void typed(
+        const typename remote_exec::contract::MessageTraits<Kind>::Payload& value,
+        bool finish = false
+    ) {
+        frame(encode_message<Kind>(value, minor), finish);
     }
     void error(
         const std::string& code,
@@ -54,7 +57,7 @@ struct TranscriptJob {
             error.quota.value.scope = "broker";
             error.quota.value.resource = "transcript_bytes";
         }
-        typed(MessageKind::Error, error, true);
+        typed<MessageKind::Error>(error, true);
     }
 };
 
@@ -90,7 +93,7 @@ void MuxSession::dispatch_transcript_open(
     transcript_sinks_[stream_id] = state;
     remote_exec::wire::TranscriptOpen open;
     std::string error;
-    if (!remote_exec::id_tlv::decode(body, &open, protocol_minor_, &error)
+    if (!decode_message<MessageKind::TranscriptOpen>(body, &open, protocol_minor_, &error)
         || open.public_session_id.empty()) {
         fail_transcript(
             stream_id,
@@ -203,7 +206,7 @@ void MuxSession::submit_transcript(
                                 value.seal.has = true;
                                 value.seal.value = *opened.seal;
                             }
-                            job->typed(MessageKind::TranscriptOpenResult, value);
+                            job->typed<MessageKind::TranscriptOpenResult>(value);
                             return;
                         }
                         if (job->kind == MessageKind::RawData) {
@@ -272,7 +275,8 @@ void MuxSession::submit_transcript(
                         } else {
                             if (job->kind == MessageKind::ExecGap) {
                                 remote_exec::wire::GapInfo gap;
-                                if (!remote_exec::id_tlv::decode(
+                                if (!decode_message<MessageKind::ExecGap>(
+                                        job->kind,
                                         job->body,
                                         &gap,
                                         job->minor,
@@ -311,7 +315,8 @@ void MuxSession::submit_transcript(
                                 }
                             } else if (job->kind == MessageKind::TranscriptRead) {
                                 remote_exec::wire::TranscriptRead read;
-                                if (!remote_exec::id_tlv::decode(
+                                if (!decode_message<MessageKind::TranscriptRead>(
+                                        job->kind,
                                         job->body,
                                         &read,
                                         job->minor,
@@ -344,12 +349,13 @@ void MuxSession::submit_transcript(
                                     return;
                                 }
                                 value.length = bytes.size();
-                                job->typed(MessageKind::TranscriptReadResult, value);
-                                job->frame(MessageKind::RawData, string_to_bytes(bytes));
+                                job->typed<MessageKind::TranscriptReadResult>(value);
+                                job->frame(EncodedMessage::raw_data(string_to_bytes(bytes)));
                                 return;
                             } else if (job->kind == MessageKind::TranscriptSeal) {
                                 remote_exec::wire::TranscriptSeal seal;
-                                if (!remote_exec::id_tlv::decode(
+                                if (!decode_message<MessageKind::TranscriptSeal>(
+                                        job->kind,
                                         job->body,
                                         &seal,
                                         job->minor,
@@ -366,8 +372,7 @@ void MuxSession::submit_transcript(
                                     job->error("internal_error", error);
                                     return;
                                 }
-                                job->typed(
-                                    MessageKind::TranscriptSealed,
+                                job->typed<MessageKind::TranscriptSealed>(
                                     remote_exec::wire::TranscriptSealed(),
                                     true
                                 );
@@ -387,7 +392,7 @@ void MuxSession::submit_transcript(
                             job->error("internal_error", error);
                             return;
                         }
-                        job->typed(MessageKind::TranscriptAck, ack);
+                        job->typed<MessageKind::TranscriptAck>(ack);
                     });
                 if (!ran)
                     return;
@@ -579,7 +584,13 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
         }
         auto header = std::make_shared<remote_exec::wire::TranscriptAppendHeader>();
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, header.get(), protocol_minor_, &error)
+        if (!decode_message<MessageKind::TranscriptAppendHeader>(
+                kind,
+                body,
+                header.get(),
+                protocol_minor_,
+                &error
+            )
             || header->length > remote_exec::contract::limits::kMaxEnvelopeBytes - 1U
             || header->from_offset > UINT64_MAX - header->length) {
             fail_transcript(

@@ -6,7 +6,6 @@
 
 #include "core/common.h"
 #include "core/logging.h"
-#include "generated/wire_tlv.h"
 #include "image/image_ops.h"
 #include "patch/patch_engine.h"
 #include "platform/platform.h"
@@ -18,17 +17,17 @@
 
 namespace {
 
-MuxRpc::Result make_error(const char* wire, const std::string& message) {
-    MuxRpc::Result result;
+MuxRpc::Result make_error(const char* wire, const std::string& message, std::uint16_t minor) {
+    remote_exec::wire::Error error;
     const remote_exec::contract::ErrorSpec* spec = remote_exec::contract::error_spec_by_wire(wire);
     if (spec == nullptr) {
         spec = remote_exec::contract::error_spec_by_wire("internal_error");
     }
-    result.error_kind = spec->kind;
-    result.code = spec->wire;
-    result.message = message;
-    result.retryable = spec->retryable;
-    return result;
+    error.kind = remote_exec::contract::error_kind_name(spec->kind);
+    error.code = spec->wire;
+    error.message = message;
+    error.retryable = spec->retryable;
+    return MuxRpc::Result::failure(error, minor);
 }
 
 } // namespace
@@ -59,44 +58,79 @@ MuxRpc::Result MuxRpc::dispatch(
     if (request_kind == remote_exec::contract::MessageKind::FileReadRequest) {
         remote_exec::wire::FileReadRequest request;
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
-            return make_error("bad_request", error);
+        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
+                remote_exec::contract::RpcOperation::FileRead>::kRequestKind>(
+                request_kind,
+                body,
+                &request,
+                minor,
+                &error
+            )) {
+            return make_error("bad_request", error, minor);
         }
         return file_read(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::FileWriteRequest) {
         remote_exec::wire::FileWriteRequest request;
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
-            return make_error("bad_request", error);
+        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
+                remote_exec::contract::RpcOperation::FileWrite>::kRequestKind>(
+                request_kind,
+                body,
+                &request,
+                minor,
+                &error
+            )) {
+            return make_error("bad_request", error, minor);
         }
         return file_write(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::FileEditRequest) {
         remote_exec::wire::FileEditRequest request;
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
-            return make_error("bad_request", error);
+        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
+                remote_exec::contract::RpcOperation::FileEdit>::kRequestKind>(
+                request_kind,
+                body,
+                &request,
+                minor,
+                &error
+            )) {
+            return make_error("bad_request", error, minor);
         }
         return file_edit(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::ImageReadRequest) {
         remote_exec::wire::ImageReadRequest request;
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
-            return make_error("bad_request", error);
+        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
+                remote_exec::contract::RpcOperation::ImageRead>::kRequestKind>(
+                request_kind,
+                body,
+                &request,
+                minor,
+                &error
+            )) {
+            return make_error("bad_request", error, minor);
         }
         return image_read(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::PatchApplyRequest) {
         remote_exec::wire::PatchApplyRequest request;
         std::string error;
-        if (!remote_exec::id_tlv::decode(body, &request, minor, &error)) {
-            return make_error("bad_request", error);
+        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
+                remote_exec::contract::RpcOperation::PatchApply>::kRequestKind>(
+                request_kind,
+                body,
+                &request,
+                minor,
+                &error
+            )) {
+            return make_error("bad_request", error, minor);
         }
         return patch_apply(request, minor);
     }
-    return make_error("bad_request", "unexpected mux request kind");
+    return make_error("bad_request", "unexpected mux request kind", minor);
 }
 
 remote_exec::wire::TargetInfoResponse MuxRpc::target_info(bool supports_transcript_sink) const {
@@ -147,16 +181,13 @@ MuxRpc::Result MuxRpc::file_read(
         response.lines_returned = outcome.lines_returned;
         response.total_lines = outcome.total_lines;
         response.eof = outcome.eof;
-        Result result;
-        result.ok = true;
-        result.body = remote_exec::id_tlv::encode(response, minor);
-        return result;
+        return Result::success<remote_exec::contract::RpcOperation::FileRead>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what());
+        return make_error("sandbox_denied", error.what(), minor);
     } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what());
+        return make_error(file_error_code_name(failure.code), failure.what(), minor);
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what());
+        return make_error("internal_error", error.what(), minor);
     }
 }
 
@@ -174,16 +205,13 @@ MuxRpc::Result MuxRpc::file_write(
         remote_exec::wire::FileWriteResponse response;
         response.created = outcome.created;
         response.line_count = outcome.line_count;
-        Result result;
-        result.ok = true;
-        result.body = remote_exec::id_tlv::encode(response, minor);
-        return result;
+        return Result::success<remote_exec::contract::RpcOperation::FileWrite>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what());
+        return make_error("sandbox_denied", error.what(), minor);
     } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what());
+        return make_error(file_error_code_name(failure.code), failure.what(), minor);
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what());
+        return make_error("internal_error", error.what(), minor);
     }
 }
 
@@ -203,16 +231,13 @@ MuxRpc::Result MuxRpc::file_edit(
         remote_exec::wire::FileEditResponse response;
         response.replacements = outcome.replacements;
         response.line_count = outcome.line_count;
-        Result result;
-        result.ok = true;
-        result.body = remote_exec::id_tlv::encode(response, minor);
-        return result;
+        return Result::success<remote_exec::contract::RpcOperation::FileEdit>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what());
+        return make_error("sandbox_denied", error.what(), minor);
     } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what());
+        return make_error(file_error_code_name(failure.code), failure.what(), minor);
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what());
+        return make_error("internal_error", error.what(), minor);
     }
 }
 
@@ -234,16 +259,13 @@ MuxRpc::Result MuxRpc::image_read(
             response.detail.has = true;
             response.detail.value = request.detail.value;
         }
-        Result result;
-        result.ok = true;
-        result.body = remote_exec::id_tlv::encode(response, minor);
-        return result;
+        return Result::success<remote_exec::contract::RpcOperation::ImageRead>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what());
+        return make_error("sandbox_denied", error.what(), minor);
     } catch (const ImageFailure& failure) {
-        return make_error(image_error_code_name(failure.code), failure.what());
+        return make_error(image_error_code_name(failure.code), failure.what(), minor);
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what());
+        return make_error("internal_error", error.what(), minor);
     }
 }
 
@@ -252,7 +274,7 @@ MuxRpc::Result MuxRpc::patch_apply(
     std::uint16_t minor
 ) const {
     if (!allow_apply_patch_) {
-        return make_error("patch_disabled", "apply_patch is disabled by daemon config");
+        return make_error("patch_disabled", "apply_patch is disabled by daemon config", minor);
     }
     try {
         const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
@@ -274,13 +296,10 @@ MuxRpc::Result MuxRpc::patch_apply(
             response.environment_id.has = true;
             response.environment_id.value = applied.environment_id;
         }
-        Result result;
-        result.ok = true;
-        result.body = remote_exec::id_tlv::encode(response, minor);
-        return result;
+        return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what());
+        return make_error("sandbox_denied", error.what(), minor);
     } catch (const std::exception& error) {
-        return make_error("patch_failed", error.what());
+        return make_error("patch_failed", error.what(), minor);
     }
 }

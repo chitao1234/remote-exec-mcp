@@ -19,6 +19,10 @@
 #include "mux/mux_ownership.h"
 #include "runtime/app_state.h"
 
+namespace mux_session_detail {
+class EncodedMessage;
+}
+
 class BlockingPool;
 class EventLoop;
 class ExecService;
@@ -146,7 +150,7 @@ private:
     void process_transfer_export_input(std::uint32_t stream_id);
     void drop_transcript_sink(std::uint32_t stream_id);
     void dispatch_exec_open(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
-    void dispatch_exec_attach(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
+    void dispatch_exec_attach(std::uint32_t stream_id, const remote_exec::wire::ExecResume& attach);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);
     void process_exec_attach_input(std::uint32_t stream_id);
@@ -154,10 +158,11 @@ private:
     void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, const std::vector<std::uint8_t>& data);
     void drop_exec_attach(std::uint32_t stream_id);
+    void dispatch_exec_write(std::uint32_t stream_id, const std::vector<std::uint8_t>& body);
     void dispatch_exec(
         std::uint32_t stream_id,
-        remote_exec::contract::MessageKind kind,
-        const std::vector<std::uint8_t>& body
+        const remote_exec::wire::ExecStartRequest* start,
+        const remote_exec::wire::ExecWriteRequest* write
     );
     void dispatch_exec_control(
         std::uint32_t stream_id,
@@ -183,13 +188,12 @@ private:
     );
     void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
     void send_stream(
-        remote_exec::contract::MessageKind kind,
         std::uint32_t stream_id,
-        const std::vector<std::uint8_t>& body,
+        const mux_session_detail::EncodedMessage& message,
         bool finish
     );
     void request_close();
-    std::vector<std::uint8_t> welcome_body() const;
+    mux_session_detail::EncodedMessage welcome_message() const;
 
     Options options_;
     bool closed_;

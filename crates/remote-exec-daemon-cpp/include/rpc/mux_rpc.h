@@ -7,6 +7,7 @@
 #include "core/config.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
+#include "mux/mux_session_io.h"
 #include "runtime/app_state.h"
 #include "runtime/route_context.h"
 
@@ -14,17 +15,35 @@
 // shared wire contract and decoded directly from the frame buffer.
 class MuxRpc {
 public:
-    struct Result {
-        Result()
-            : ok(false), body(), error_kind(remote_exec::contract::ErrorKind::Internal), code(),
-              message(), retryable(false) {}
+    class Result {
+    public:
+        template <remote_exec::contract::RpcOperation Operation>
+        static Result success(
+            const typename remote_exec::contract::RpcTraits<Operation>::Response& value,
+            std::uint16_t minor
+        ) {
+            return Result(
+                mux_session_detail::encode_message<
+                    remote_exec::contract::RpcTraits<Operation>::kResponseKind>(value, minor)
+            );
+        }
 
-        bool ok;
-        std::vector<std::uint8_t> body;
-        remote_exec::contract::ErrorKind error_kind;
-        std::string code;
-        std::string message;
-        bool retryable;
+        static Result failure(const remote_exec::wire::Error& error, std::uint16_t minor) {
+            return Result(
+                mux_session_detail::encode_message<remote_exec::contract::MessageKind::Error>(
+                    error,
+                    minor
+                )
+            );
+        }
+
+        const mux_session_detail::EncodedMessage& message() const { return message_; }
+
+    private:
+        explicit Result(mux_session_detail::EncodedMessage message)
+            : message_(std::move(message)) {}
+
+        mux_session_detail::EncodedMessage message_;
     };
 
     MuxRpc(const DaemonConfig& config, const AppMetadata& metadata, const AppSandboxState& sandbox);

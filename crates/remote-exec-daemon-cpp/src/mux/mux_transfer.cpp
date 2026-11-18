@@ -11,7 +11,6 @@
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/logging.h"
-#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
 #include "rpc/mux_rpc.h"
@@ -22,16 +21,20 @@ using namespace mux_session_detail;
 
 namespace {
 
-template <typename Frame>
-Frame decode_body(const std::vector<std::uint8_t>& body, const char* name, std::uint16_t minor) {
-    Frame frame;
+template <remote_exec::contract::MessageKind Kind>
+typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
+    const std::vector<std::uint8_t>& body,
+    std::uint16_t minor
+) {
+    typename remote_exec::contract::MessageTraits<Kind>::Payload value;
     std::string error;
-    if (!remote_exec::id_tlv::decode(body, &frame, minor, &error))
+    if (!decode_message<Kind>(body, &value, minor, &error))
         throw TransferFailure(
             TransferRpcCode::BadRequest,
-            std::string("invalid ") + name + " body: " + error
+            std::string("invalid ") + remote_exec::contract::message_kind_name(Kind)
+                + " body: " + error
         );
-    return frame;
+    return value;
 }
 
 remote_exec::wire::Error error_value(TransferRpcCode code, const std::string& message) {
@@ -55,13 +58,8 @@ struct TransferFrame {
     std::vector<std::uint8_t> bytes;
     bool terminal;
 };
-TransferFrame frame(
-    remote_exec::contract::MessageKind kind,
-    const std::vector<std::uint8_t>& body,
-    std::uint16_t minor,
-    bool terminal
-) {
-    return {kind, encode_protocol_envelope(kind, body, minor), terminal};
+TransferFrame frame(const EncodedMessage& message, std::uint16_t minor, bool terminal) {
+    return {message.kind(), message.envelope(minor), terminal};
 }
 struct TransferResult {
     enum class Kind { Progress, Ready, Accepted, Output, Terminal, Failed, PeerError };
@@ -256,8 +254,7 @@ private:
         }
         result.kind = TransferResult::Kind::Failed;
         result.output.reset(new TransferFrame(frame(
-            remote_exec::contract::MessageKind::Error,
-            remote_exec::id_tlv::encode(error, minor),
+            encode_message<remote_exec::contract::MessageKind::Error>(error, minor),
             minor,
             true
         )));
@@ -304,7 +301,7 @@ void MuxSession::dispatch_transfer_export(
     }
     remote_exec::wire::ExportOpen open;
     try {
-        open = decode_body<remote_exec::wire::ExportOpen>(body, "ExportOpen", protocol_minor_);
+        open = decode_body<remote_exec::contract::MessageKind::ExportOpen>(body, protocol_minor_);
     } catch (const std::exception& error) {
         send_error(
             stream_id,
@@ -342,8 +339,7 @@ void MuxSession::dispatch_transfer_export(
         roots.compression = remote_exec::wire::TransferCompression::None;
         result.kind = TransferResult::Kind::Ready;
         result.output.reset(new TransferFrame(frame(
-            remote_exec::contract::MessageKind::Roots,
-            remote_exec::id_tlv::encode(roots, backend.minor),
+            encode_message<remote_exec::contract::MessageKind::Roots>(roots, backend.minor),
             backend.minor,
             false
         )));
@@ -384,7 +380,7 @@ void MuxSession::dispatch_transfer_import(
     }
     remote_exec::wire::ImportOpen open;
     try {
-        open = decode_body<remote_exec::wire::ImportOpen>(body, "ImportOpen", protocol_minor_);
+        open = decode_body<remote_exec::contract::MessageKind::ImportOpen>(body, protocol_minor_);
     } catch (const std::exception& failure) {
         auto error = error_value(TransferRpcCode::BadRequest, failure.what());
         remote_exec::wire::TransferComplete partial;
@@ -418,8 +414,10 @@ void MuxSession::dispatch_transfer_import(
         backend.writer.reset(new transfer_stream::ImportWriter(plan));
         result.kind = TransferResult::Kind::Ready;
         result.output.reset(new TransferFrame(frame(
-            remote_exec::contract::MessageKind::TransferAccept,
-            remote_exec::id_tlv::encode(plan.accept, backend.minor),
+            encode_message<remote_exec::contract::MessageKind::TransferAccept>(
+                plan.accept,
+                backend.minor
+            ),
             backend.minor,
             false
         )));
@@ -527,35 +525,35 @@ void MuxSession::pump_export(std::uint32_t id) {
         switch (step.kind) {
         case transfer_stream::ExportStep::RootStart:
             result.output.reset(new TransferFrame(frame(
-                remote_exec::contract::MessageKind::RootStart,
-                remote_exec::id_tlv::encode(step.root_start, backend.minor),
+                encode_message<remote_exec::contract::MessageKind::RootStart>(
+                    step.root_start,
+                    backend.minor
+                ),
                 backend.minor,
                 false
             )));
             break;
         case transfer_stream::ExportStep::EntryStart:
             result.output.reset(new TransferFrame(frame(
-                remote_exec::contract::MessageKind::EntryStart,
-                remote_exec::id_tlv::encode(step.entry_start, backend.minor),
+                encode_message<remote_exec::contract::MessageKind::EntryStart>(
+                    step.entry_start,
+                    backend.minor
+                ),
                 backend.minor,
                 false
             )));
             break;
         case transfer_stream::ExportStep::Data:
-            result.output.reset(new TransferFrame{
-                remote_exec::contract::MessageKind::RawData,
-                encode_protocol_envelope(
-                    remote_exec::contract::MessageKind::RawData,
-                    step.data,
-                    backend.minor
-                ),
-                false
-            });
+            result.output.reset(new TransferFrame(
+                frame(EncodedMessage::raw_data(std::move(step.data)), backend.minor, false)
+            ));
             break;
         case transfer_stream::ExportStep::EntryEnd:
             result.output.reset(new TransferFrame(frame(
-                remote_exec::contract::MessageKind::EntryEnd,
-                remote_exec::id_tlv::encode(remote_exec::wire::EntryEnd(), backend.minor),
+                encode_message<remote_exec::contract::MessageKind::EntryEnd>(
+                    remote_exec::wire::EntryEnd(),
+                    backend.minor
+                ),
                 backend.minor,
                 false
             )));
@@ -563,8 +561,10 @@ void MuxSession::pump_export(std::uint32_t id) {
         case transfer_stream::ExportStep::Complete:
             result.kind = TransferResult::Kind::Terminal;
             result.output.reset(new TransferFrame(frame(
-                remote_exec::contract::MessageKind::TransferComplete,
-                remote_exec::id_tlv::encode(step.complete, backend.minor),
+                encode_message<remote_exec::contract::MessageKind::TransferComplete>(
+                    step.complete,
+                    backend.minor
+                ),
                 backend.minor,
                 true
             )));
@@ -627,7 +627,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
                 throw TransferFailure(TransferRpcCode::BadRequest, "invalid transfer envelope");
             offset += consumed;
             if (kind == remote_exec::contract::MessageKind::Error) {
-                (void)decode_body<remote_exec::wire::Error>(body, "Error", backend.minor);
+                (void)decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
                 result.kind = TransferResult::Kind::PeerError;
                 return;
             }
@@ -636,9 +636,8 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
                     TransferRpcCode::BadRequest,
                     "unexpected transfer export message"
                 );
-            const auto accept = decode_body<remote_exec::wire::TransferAccept>(
+            const auto accept = decode_body<remote_exec::contract::MessageKind::TransferAccept>(
                 body,
-                "TransferAccept",
                 backend.minor
             );
             if (accept.compression != remote_exec::wire::TransferCompression::None)
@@ -740,21 +739,22 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
             offset += consumed;
             if (kind == remote_exec::contract::MessageKind::RootStart) {
                 const auto root =
-                    decode_body<remote_exec::wire::RootStart>(body, "RootStart", backend.minor);
+                    decode_body<remote_exec::contract::MessageKind::RootStart>(body, backend.minor);
                 backend.writer->begin_root(root.root_index, root.name);
             } else if (kind == remote_exec::contract::MessageKind::EntryStart)
                 backend.writer->begin_entry(
-                    decode_body<remote_exec::wire::EntryStart>(body, "EntryStart", backend.minor)
+                    decode_body<remote_exec::contract::MessageKind::EntryStart>(body, backend.minor)
                 );
             else if (kind == remote_exec::contract::MessageKind::RawData)
                 backend.writer->data(body);
             else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
-                (void)decode_body<remote_exec::wire::EntryEnd>(body, "EntryEnd", backend.minor);
+                (
+                    void
+                )decode_body<remote_exec::contract::MessageKind::EntryEnd>(body, backend.minor);
                 backend.writer->end_entry();
             } else if (kind == remote_exec::contract::MessageKind::TransferComplete) {
-                (void)decode_body<remote_exec::wire::TransferComplete>(
+                (void)decode_body<remote_exec::contract::MessageKind::TransferComplete>(
                     body,
-                    "TransferComplete",
                     backend.minor
                 );
                 if (offset != batch->size())
@@ -765,19 +765,21 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                 const auto complete = backend.writer->finish();
                 result.kind = TransferResult::Kind::Terminal;
                 result.output.reset(new TransferFrame(frame(
-                    remote_exec::contract::MessageKind::TransferComplete,
-                    remote_exec::id_tlv::encode(complete, backend.minor),
+                    encode_message<remote_exec::contract::MessageKind::TransferComplete>(
+                        complete,
+                        backend.minor
+                    ),
                     backend.minor,
                     true
                 )));
                 break;
             } else if (kind == remote_exec::contract::MessageKind::Error) {
-                auto error = decode_body<remote_exec::wire::Error>(body, "Error", backend.minor);
+                auto error =
+                    decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
                 add_partial(error, backend.writer->abort());
                 result.kind = TransferResult::Kind::Failed;
                 result.output.reset(new TransferFrame(frame(
-                    remote_exec::contract::MessageKind::Error,
-                    remote_exec::id_tlv::encode(error, backend.minor),
+                    encode_message<remote_exec::contract::MessageKind::Error>(error, backend.minor),
                     backend.minor,
                     true
                 )));

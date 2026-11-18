@@ -17,7 +17,6 @@
 #include "core/logging.h"
 #include "core/stream.h"
 #include "generated/contract.h"
-#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
 #include "platform/platform.h"
@@ -475,8 +474,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool send_bytes(std::uint32_t stream_id, const std::vector<std::uint8_t>& bytes, bool finish);
     bool send_envelope(
         std::uint32_t stream_id,
-        MessageKind kind,
-        const std::vector<std::uint8_t>& body,
+        const mux_session_detail::EncodedMessage& message,
         bool finish
     );
     bool send_datagram(
@@ -596,16 +594,14 @@ bool MuxForwardManager::Impl::send_bytes(
 
 bool MuxForwardManager::Impl::send_envelope(
     std::uint32_t stream_id,
-    MessageKind kind,
-    const std::vector<std::uint8_t>& body,
+    const mux_session_detail::EncodedMessage& message,
     bool finish
 ) {
-    if (!mux_session_detail::message_allowed(kind, protocol_minor_)) {
+    if (!mux_session_detail::message_allowed(message.kind(), protocol_minor_)) {
         reset_stream(stream_id);
         return false;
     }
-    const std::vector<std::uint8_t> encoded =
-        mux_session_detail::encode_protocol_envelope(kind, body, protocol_minor_);
+    const std::vector<std::uint8_t> encoded = message.envelope(protocol_minor_);
     if (encoded.empty()) {
         reset_stream(stream_id);
         return false;
@@ -653,13 +649,11 @@ bool MuxForwardManager::Impl::send_datagram(
     remote_exec::wire::DatagramHeader header;
     header.peer = peer;
     header.length = static_cast<std::uint32_t>(data.size());
-    std::vector<std::uint8_t> encoded_header = mux_session_detail::encode_protocol_envelope(
-        MessageKind::DatagramHeader,
-        remote_exec::id_tlv::encode(header, protocol_minor_),
-        protocol_minor_
-    );
+    std::vector<std::uint8_t> encoded_header =
+        mux_session_detail::encode_message<MessageKind::DatagramHeader>(header, protocol_minor_)
+            .envelope(protocol_minor_);
     std::vector<std::uint8_t> encoded_data =
-        mux_session_detail::encode_protocol_envelope(MessageKind::RawData, data, protocol_minor_);
+        mux_session_detail::EncodedMessage::raw_data_envelope(data, protocol_minor_);
     if (encoded_header.empty() || encoded_data.empty()) {
         return false;
     }
@@ -1186,8 +1180,9 @@ bool MuxForwardManager::Impl::register_udp_listener(
     accept.forward_id = entry->forward_id;
     accept.stream_seq = 0U;
     accept.peer = std::string();
-    const auto accept_body = remote_exec::id_tlv::encode(accept, protocol_minor_);
-    if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_body, false)) {
+    const auto message =
+        mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
+    if (!send_envelope(stream_id, message, false)) {
         entry->udp_socket.reset();
 
         if (error != nullptr) {
@@ -1322,8 +1317,9 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
         accept.stream_seq = entry->next_stream_seq++;
         accept.peer =
             printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
-        const auto accept_body = remote_exec::id_tlv::encode(accept, protocol_minor_);
-        if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_body, false)) {
+        const auto message =
+            mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
+        if (!send_envelope(stream_id, message, false)) {
             close_tcp_relay(relay, true);
         }
     }
@@ -1834,7 +1830,8 @@ void MuxForwardManager::Impl::udp_stream_data(
             remote_exec::wire::DatagramHeader header;
             std::string error;
             if (!relay->pending_peer.empty()
-                || !remote_exec::id_tlv::decode(body, &header, protocol_minor_, &error)
+                || !mux_session_detail::decode_message<
+                    MessageKind::DatagramHeader>(kind, body, &header, protocol_minor_, &error)
                 || header.peer.empty() || header.length > FORWARD_UDP_BUFFER) {
                 reset_stream(relay->stream_id);
                 close_udp_relay(relay, false);
