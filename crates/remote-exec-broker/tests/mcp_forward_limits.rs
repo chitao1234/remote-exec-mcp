@@ -784,6 +784,31 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
+    async fn open_while_rotating(
+        fixture: &support::fixture::BrokerFixture,
+        request: &serde_json::Value,
+    ) -> support::fixture::ToolResult {
+        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let result = fixture
+                .raw_call_tool("forward_ports", request.clone())
+                .await;
+            if !result.is_error {
+                return result;
+            }
+            let message = result.structured_content["error"]["message"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                message.ends_with(" is reconnecting")
+                    && tokio::time::Instant::now() < dispatch_deadline,
+                "new open failed: {}",
+                result.text_output
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     let fixture = support::spawners::spawn_broker_with_local_and_forward_stub_config(
         "connection_rotate_after_ms = 100\n[port_forward_limits]\nmax_open_forwards_total = 1\nmax_forward_records = 2\n",
     ).await;
@@ -793,7 +818,8 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
         "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
         "forwards":[{"listen_endpoint":"127.0.0.1:0","connect_endpoint":"127.0.0.1:9","protocol":"tcp"}]
     });
-    let open = fixture.call_tool("forward_ports", request.clone()).await;
+    // The first dispatch can also race the deliberately short rotation period.
+    let open = open_while_rotating(&fixture, &request).await;
     let id = open.structured_content["forwards"][0]["forward_id"]
         .as_str()
         .unwrap();
@@ -860,25 +886,7 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
         ReadinessWaitOutcome::Ready,
         "unconfirmed remote cleanup must not block connection rotation"
     );
-    let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let next = loop {
-        let result = fixture
-            .raw_call_tool("forward_ports", request.clone())
-            .await;
-        if !result.is_error {
-            break result;
-        }
-        let message = result.structured_content["error"]["message"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            message.ends_with(" is reconnecting")
-                && tokio::time::Instant::now() < dispatch_deadline,
-            "new open failed: {}",
-            result.text_output
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let next = open_while_rotating(&fixture, &request).await;
     let next_id = next.structured_content["forwards"][0]["forward_id"].clone();
     barrier.release();
     tokio::time::timeout(Duration::from_secs(3), stub.wait_removed(id))
