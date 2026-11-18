@@ -1463,11 +1463,28 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let entry = record(&manager, "deadline", ForwardRole::Listen).await;
+        let resources = match &*entry.state() {
+            ForwardState::Open(open) => open.resources.clone(),
+            _ => panic!("accepted listener must be open"),
+        };
+        let listener = {
+            let workers = resources.workers.lock().await;
+            let Some(RetainedListener::Tcp(listener)) = &workers.listener else {
+                panic!("accepted TCP listener must own its socket");
+            };
+            assert_eq!(listener.local_addr().unwrap().to_string(), endpoint);
+            Arc::downgrade(listener)
+        };
         manager.release_all().await;
         tokio::time::timeout(Duration::from_millis(500), entry.closed.cancelled())
             .await
             .expect("detached expiry must not wait for a periodic sweep");
-        assert!(std::net::TcpListener::bind(endpoint).is_ok());
+        // Another test can claim the ephemeral port as soon as our socket is
+        // closed. Check the exact owned socket instead of racing a fresh bind.
+        assert!(
+            listener.upgrade().is_none(),
+            "closed must release the physical listener"
+        );
         assert!(
             manager
                 .register(registration("replacement", ForwardRole::Connect))
