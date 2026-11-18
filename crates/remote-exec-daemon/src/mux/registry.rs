@@ -277,12 +277,14 @@ impl MuxRegistry {
         let sessions = async {
             let ids = state.exec_session_ids_for_owner(&owner.token).await;
             futures_util::future::join_all(ids.into_iter().map(|id| async move {
+                let mut backoff = Duration::from_millis(100);
                 loop {
                     match state.evict_exec_session(&id).await {
                         Ok(_) => break,
                         Err(error) => {
                             tracing::error!(%error, session_id = %id, "expired broker session cleanup failed; retrying");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
                         }
                     }
                 }

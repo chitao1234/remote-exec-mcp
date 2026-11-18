@@ -46,6 +46,13 @@ pub(crate) struct ForwardRegistry {
     entries: Mutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
     detached_retention: std::time::Duration,
     jobs: StdMutex<JoinSet<()>>,
+    maintenance_changed: Arc<Notify>,
+}
+
+impl Drop for ForwardRegistry {
+    fn drop(&mut self) {
+        self.maintenance_changed.notify_one();
+    }
 }
 
 struct ForwardReservation {
@@ -191,17 +198,48 @@ impl ForwardRegistry {
             entries: Mutex::new(HashMap::new()),
             detached_retention,
             jobs: StdMutex::new(JoinSet::new()),
+            maintenance_changed: Arc::new(Notify::new()),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&registry);
+            let changed = registry.maintenance_changed.clone();
             handle.spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     let Some(registry) = weak.upgrade() else {
                         break;
                     };
-                    registry.sweep_expired().await;
-                    registry.reap_jobs();
+                    let deadline = registry.sweep_expired().await;
+                    drop(registry);
+                    // Poll the JoinSet itself: a notification sent from a job's
+                    // final instruction can precede its actual task completion.
+                    let completed = std::future::poll_fn(|cx| {
+                        let Some(registry) = weak.upgrade() else {
+                            return Poll::Ready(None);
+                        };
+                        let mut jobs = registry.jobs.lock().unwrap_or_else(|p| p.into_inner());
+                        if jobs.is_empty() {
+                            Poll::Pending
+                        } else {
+                            jobs.poll_join_next(cx)
+                        }
+                    });
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = async {
+                            match deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {},
+                        result = completed => {
+                            if let Some(Err(error)) = result {
+                                tracing::error!(%error, "forward lifecycle job stopped unexpectedly");
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -226,6 +264,7 @@ impl ForwardRegistry {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .spawn(future);
+        self.maintenance_changed.notify_one();
     }
 
     async fn finish(&self, entry: &Arc<RetainedForward>) {
@@ -245,6 +284,7 @@ impl ForwardRegistry {
             .take();
         entry.closed.cancel();
         entry.changed.notify_waiters();
+        self.maintenance_changed.notify_one();
     }
 
     fn close_open(self: &Arc<Self>, entry: Arc<RetainedForward>, open: OpenForward) {
@@ -288,11 +328,12 @@ impl ForwardRegistry {
         futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
     }
 
-    async fn sweep_expired(self: &Arc<Self>) {
+    async fn sweep_expired(self: &Arc<Self>) -> Option<std::time::Instant> {
         let entries = self.entries.lock().await;
         let expired_at = std::time::Instant::now()
             .checked_sub(self.detached_retention)
             .unwrap_or_else(std::time::Instant::now);
+        let mut next_deadline: Option<std::time::Instant> = None;
         for entry in entries.values() {
             let mut state = entry.state();
             let expired = matches!(&*state, ForwardState::Open(open)
@@ -307,8 +348,16 @@ impl ForwardRegistry {
                 {
                     self.close_open(entry.clone(), open);
                 }
+            } else if let ForwardState::Open(open) = &*state {
+                if let Some(deadline) = open
+                    .detached_at
+                    .and_then(|at| at.checked_add(self.detached_retention))
+                {
+                    next_deadline = Some(next_deadline.map_or(deadline, |next| deadline.min(next)));
+                }
             }
         }
+        next_deadline
     }
 }
 
@@ -434,6 +483,7 @@ impl ForwardManager {
                             {
                                 open.connection_id = self.connection_id.clone();
                                 open.detached_at = None;
+                                self.registry.maintenance_changed.notify_one();
                                 open.cancel = self.shutdown.child_token();
                                 workers.listener_task = workers.listener.as_ref().map(|listener| {
                                     spawn_listener_task(
@@ -676,6 +726,7 @@ impl ForwardManager {
             }
             retiring
         };
+        self.registry.maintenance_changed.notify_one();
         for (entry, resources) in retiring {
             let mut workers = resources.workers.lock().await;
             let detached = matches!(&*entry.state(), ForwardState::Open(open)
@@ -1399,6 +1450,31 @@ mod lifecycle_tests {
             ))
             .unwrap()
             .clone()
+    }
+
+    #[tokio::test]
+    async fn detached_expiry_wakes_an_idle_registry_at_its_deadline() {
+        let mut manager = manager(1);
+        Arc::get_mut(&mut manager).unwrap().registry =
+            ForwardRegistry::new(Duration::from_millis(20));
+        let endpoint = manager
+            .register(registration("deadline", ForwardRole::Listen))
+            .await
+            .unwrap()
+            .unwrap();
+        let entry = record(&manager, "deadline", ForwardRole::Listen).await;
+        manager.release_all().await;
+        tokio::time::timeout(Duration::from_millis(500), entry.closed.cancelled())
+            .await
+            .expect("detached expiry must not wait for a periodic sweep");
+        assert!(std::net::TcpListener::bind(endpoint).is_ok());
+        assert!(
+            manager
+                .register(registration("replacement", ForwardRole::Connect))
+                .await
+                .is_ok()
+        );
+        manager.remove("replacement").await;
     }
 
     #[tokio::test]
