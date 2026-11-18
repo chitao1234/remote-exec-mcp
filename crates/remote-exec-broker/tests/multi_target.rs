@@ -301,23 +301,16 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
 
             broker.kill().await;
 
-            support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(5))
-                .await;
+            // Holding this bind proves the crashed owner's listener was released
+            // without leaving a free-port race before the replacement broker opens.
+            let released_listener = wait_listener_released(&listen_endpoint).await;
 
             let mut reopened_broker = support::BrokerFixture::spawn(&daemon_a, &daemon_b).await;
             let reopened = reopened_broker
-                .open_tcp_forward(
-                    DEFAULT_TEST_TARGET,
-                    "local",
-                    &listen_endpoint,
-                    "127.0.0.1:9",
-                )
+                .open_tcp_forward(DEFAULT_TEST_TARGET, "local", "127.0.0.1:0", "127.0.0.1:9")
                 .await;
             let reopened_forward_id = reopened.forward_id();
-            assert_eq!(
-                reopened.structured_content["forwards"][0]["listen_endpoint"],
-                listen_endpoint
-            );
+            assert_ne!(reopened.listen_endpoint(), listen_endpoint);
 
             let closed = reopened_broker
                 .call_tool(
@@ -333,6 +326,7 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
             reopened_broker.stop().await;
             daemon_a.stop().await;
             daemon_b.stop().await;
+            drop(released_listener);
         },
     )
     .await;
@@ -723,7 +717,6 @@ async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capac
                 )
                 .await;
             let id = opened.forward_id();
-            let endpoint = opened.listen_endpoint();
             cluster.daemon_a.restart().await;
 
             let finished = remote_exec_test_support::test_helpers::poll_until_ready(
@@ -765,14 +758,15 @@ async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capac
                 assert!(entry["error"]["code"].is_string());
                 assert!(entry["error"]["message"].is_string());
             }
-            // The only record slot held a terminal outcome. A new open may evict that
-            // history, and the old listener must already be available for reuse.
+            // The terminal history must not consume the only live slot. Let the
+            // daemon choose a new port: after restart the released old port may
+            // already belong to another parallel test.
             let next = cluster
                 .broker
                 .open_tcp_forward(
                     DEFAULT_TEST_TARGET,
                     "builder-b",
-                    &endpoint,
+                    "127.0.0.1:0",
                     &echo.to_string(),
                 )
                 .await;
