@@ -410,15 +410,16 @@ async fn transfer_files_rejects_same_local_path_before_mutation() {
     std::fs::write(&path, "same\n").unwrap();
 
     let error = fixture
-        .call_tool_error(
+        .call_tool_error_result(
             "transfer_files",
             transfer_payload(&path, &path, Some("fail"), false),
         )
         .await;
 
-    assert!(
-        error.contains("source and destination must differ"),
-        "{error}"
+    assert_eq!(
+        error.structured_content["error"]["code"], "bad_request",
+        "{}",
+        error.text_output
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "same\n");
     fixture.shutdown().await;
@@ -459,7 +460,7 @@ async fn transfer_files_rejects_windows_paths_for_unix_local_endpoints() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
 
     let error = fixture
-        .call_tool_error(
+        .call_tool_error_result(
             "transfer_files",
             serde_json::json!({
                 "source": {
@@ -476,7 +477,11 @@ async fn transfer_files_rejects_windows_paths_for_unix_local_endpoints() {
         )
         .await;
 
-    assert!(error.contains("is not absolute"), "{error}");
+    assert_eq!(
+        error.structured_content["error"]["code"], "transfer_path_not_absolute",
+        "{}",
+        error.text_output
+    );
     fixture.shutdown().await;
 }
 
@@ -502,7 +507,7 @@ allow = {allow}
     std::fs::write(&blocked_source, "hello\n").unwrap();
 
     let error = fixture
-        .call_tool_error(
+        .call_tool_error_result(
             "transfer_files",
             serde_json::json!({
                 "source": {
@@ -519,7 +524,11 @@ allow = {allow}
         )
         .await;
 
-    assert!(error.contains("read access"), "{error}");
+    assert_eq!(
+        error.structured_content["error"]["code"], "sandbox_denied",
+        "{}",
+        error.text_output
+    );
     assert_eq!(std::fs::read_to_string(&blocked_source).unwrap(), "hello\n");
     assert!(!allowed_destination.exists());
     fixture.shutdown().await;
