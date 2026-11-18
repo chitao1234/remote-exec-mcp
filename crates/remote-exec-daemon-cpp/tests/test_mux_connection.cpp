@@ -3695,13 +3695,7 @@ int run_mux_client(
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = "cpp-mux-interop-client";
-    send_fixture(
-        client,
-        fd,
-        control,
-        MessageKind::Hello,
-        bytes_string(remote_exec::mux::handshake_codec::encode_hello(hello))
-    );
+    send_fixture(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
 
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
