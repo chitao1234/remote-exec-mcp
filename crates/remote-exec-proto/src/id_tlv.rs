@@ -1,5 +1,7 @@
 //! Low-level ID-TLV field framing shared by generated protocol codecs.
 
+pub mod value;
+
 /// Malformed or out-of-bounds ID-TLV data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

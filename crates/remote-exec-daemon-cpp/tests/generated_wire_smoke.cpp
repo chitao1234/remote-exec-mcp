@@ -183,6 +183,93 @@ template <typename T> bool check(const std::string& path) {
     return true;
 }
 
+template <typename T>
+bool check_typed(
+    const std::string& dir,
+    const std::string& name,
+    const std::vector<std::uint8_t>& bytes
+) {
+    T value;
+    std::string error;
+    if (!remote_exec::id_tlv::decode(bytes, &value, 0U, &error))
+        return false;
+    if (remote_exec::id_tlv::encode(value, 0U) != bytes)
+        return false;
+    T expected;
+    if (!remote_exec::wire::decode(read_json(dir + "/wire/" + name + ".json"), &expected, &error))
+        return false;
+    return remote_exec::wire::encode(value) == remote_exec::wire::encode(expected);
+}
+
+bool check_typed_vectors(const std::string& dir) {
+    std::ifstream input((dir + "/typed_tlv_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream parts(line);
+        std::string name;
+        if (!(parts >> name) || name[0] == '#')
+            continue;
+        std::string hex, text;
+        while (parts >> hex)
+            text += hex;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(text, &bytes))
+            return false;
+#define CHECK_TYPED(type, fixture)                                                                 \
+    if (name == fixture) {                                                                         \
+        if (!check_typed<remote_exec::wire::type>(dir, name, bytes))                               \
+            return false;                                                                          \
+        continue;                                                                                  \
+    }
+        CHECK_TYPED(Hello, "hello")
+        CHECK_TYPED(Welcome, "welcome")
+        CHECK_TYPED(Activate, "activate")
+        CHECK_TYPED(Activated, "activated")
+        CHECK_TYPED(ExecOutputChunk, "output_chunk")
+        CHECK_TYPED(ExecOpen, "exec_open_start")
+        CHECK_TYPED(ExecOpen, "exec_open_resume")
+        CHECK_TYPED(ExecRelease, "exec_release_committed")
+        CHECK_TYPED(ExecRelease, "exec_release_abandon")
+        CHECK_TYPED(GapInfo, "transcript_gap")
+        CHECK_TYPED(TranscriptAck, "transcript_gap_ack")
+        CHECK_TYPED(TranscriptReadResult, "transcript_gap_read")
+        CHECK_TYPED(ImportOpen, "import_open")
+        CHECK_TYPED(EntryStart, "entry_start")
+        CHECK_TYPED(EntryStart, "entry_start_symlink")
+        CHECK_TYPED(EntryEnd, "entry_end")
+        CHECK_TYPED(ReplayInfo, "replay_info")
+        CHECK_TYPED(TransferAccept, "transfer_accept")
+#undef CHECK_TYPED
+        return false;
+    }
+    remote_exec::wire::Activate activate;
+    remote_exec::wire::ForwardRole role;
+    remote_exec::wire::ProcessExit process;
+    std::string error;
+    if (remote_exec::id_tlv::decode(std::vector<std::uint8_t>{}, &activate, 0U, &error)
+        || remote_exec::id_tlv::decode(std::vector<std::uint8_t>{1, 0, 1, 0}, &activate, 0U, &error)
+        || remote_exec::id_tlv::decode(std::vector<std::uint8_t>{99}, &role, 0U, &error)
+        || remote_exec::id_tlv::decode(
+            std::vector<std::uint8_t>{1, 1, 0, 2, 1, 0},
+            &process,
+            0U,
+            &error
+        ))
+        return false;
+    remote_exec::wire::ExecControlResponse control;
+    return remote_exec::id_tlv::decode(
+               std::vector<std::uint8_t>{1, 1, 'x', 2, 0, 99, 1, 0},
+               &control,
+               0U,
+               &error
+           )
+           && control.daemon_session_id == "x" && control.warnings.empty()
+           && remote_exec::id_tlv::encode(control, 0U)
+                  == std::vector<std::uint8_t>{1, 1, 'x', 2, 0};
+}
+
 bool check_instance_id_vectors(const std::string& path) {
     const Json cases = read_json(path);
     if (!cases.is_object() || !cases.contains("valid") || !cases["valid"].is_array()
@@ -366,6 +453,7 @@ int main(int argc, char** argv) {
     const std::string wire = dir + "/wire";
     bool ok = true;
     ok = check_handshake_vectors(dir) && ok;
+    ok = check_typed_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;
     ok = check<Error>(wire + "/error.json") && ok;

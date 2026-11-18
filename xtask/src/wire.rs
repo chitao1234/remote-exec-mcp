@@ -24,6 +24,7 @@ const CODECS_CPP_OUT: &str = "crates/remote-exec-daemon-cpp/src/generated/wire_c
 struct Model {
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
+    rust_modules: BTreeMap<String, &'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,9 +138,25 @@ fn collect(root: &Path) -> Result<Model> {
         for item in parsed.items {
             match item {
                 Item::Struct(item) if is_public(&item.vis) => {
+                    model.rust_modules.insert(
+                        item.ident.to_string(),
+                        if file.starts_with(&dir) {
+                            "wire_contract"
+                        } else {
+                            "rpc"
+                        },
+                    );
                     model.structs.push(parse_struct(&item)?);
                 }
                 Item::Enum(item) if is_public(&item.vis) => {
+                    model.rust_modules.insert(
+                        item.ident.to_string(),
+                        if file.starts_with(&dir) {
+                            "wire_contract"
+                        } else {
+                            "rpc"
+                        },
+                    );
                     model.enums.push(parse_enum(&item)?);
                 }
                 _ => {}
