@@ -183,6 +183,7 @@ fn shared_typed_vectors() {
     sample!(Activated, "activated");
     sample!(FileReadComplete, "file_read_complete");
     sample!(FileWriteStart, "file_write_start");
+    sample!(ExecWriteStart, "exec_write_start");
     sample!(ExecOutputChunk, "output_chunk");
     sample!(ExecOpen, "exec_open_start");
     sample!(ExecOpen, "exec_open_resume");
@@ -198,6 +199,27 @@ fn shared_typed_vectors() {
 
     sample!(ReplayInfo, "replay_info");
     sample!(TransferAccept, "transfer_accept");
+}
+
+#[test]
+fn stdin_start_rejects_old_full_text_and_malformed_metadata() {
+    let vectors = include_str!("fixtures/stdin_start_vectors.txt");
+    for line in vectors
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let name = line.split_whitespace().next().unwrap();
+        let bytes = vector_bytes(vectors, name);
+        let result = decode::<ExecWriteStart>(&bytes, 0);
+        if name.starts_with("valid_") {
+            let start = result.unwrap();
+            assert_eq!(start.daemon_session_id, "s");
+            assert_eq!(start.content_bytes, 0);
+            assert_eq!(start.pty_size, None);
+        } else {
+            assert!(result.is_err(), "{name}");
+        }
+    }
 }
 
 #[test]

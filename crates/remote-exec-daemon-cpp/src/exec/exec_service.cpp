@@ -1,4 +1,5 @@
 #include "exec/exec_service.h"
+#include "core/utf8_text.h"
 
 #include "mux/mux_ownership.h"
 #include <algorithm>
@@ -107,9 +108,20 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 } // namespace
 
 struct ExecControlWork {
-    enum class Phase { Queued, Active, WaitingPool, Running };
+    enum class Phase { Queued, Active, WaitingPool, Running, Finished };
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
+    std::function<void(const std::shared_ptr<ExecControlWork>&)> ready;
+    ExecCallback consumed;
+    std::shared_ptr<ExecRpcOutcome> failure;
+    std::weak_ptr<ExecSession> session;
+    std::uint64_t expected = 0U;
+    std::uint64_t received = 0U;
+    std::string carry;
+    bool last_was_cr = false;
+    bool input_finished = false;
+    bool poll_only = false;
+    std::atomic<bool> input_started{false};
     std::shared_ptr<ExecRequestInterest> interest;
     std::shared_ptr<MuxConnectionLease> lease;
     std::size_t offset = 0U;
@@ -532,24 +544,28 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
     session->last_touched.store(make_touch_order());
     return session;
 }
-std::shared_ptr<ExecRequestInterest> ExecService::write_async(
-    const remote_exec::wire::ExecWriteRequest& request,
+std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
+    const remote_exec::wire::ExecWriteStart& request,
     const ExecOwner& owner,
+    const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
     const ExecCallback& done,
     unsigned long timeout_ms,
     const std::shared_ptr<MuxConnectionLease>& lease
 ) {
     const auto interest = std::make_shared<ExecRequestInterest>();
-    if (!request.chars.empty() || request.pty_size.has) {
-        const auto id = request.daemon_session_id;
-        interest->wake = [this, id]() {
-            session_loop_->post([this, id]() {
-                if (const auto session = find_session(id))
+    const auto work = std::make_shared<ExecControlWork>();
+    const std::weak_ptr<ExecControlWork> weak = work;
+    interest->wake = [this, weak]() {
+        session_loop_->post([this, weak]() {
+            if (const auto input = weak.lock()) {
+                if (input->poll_only)
+                    finish_input_async(input);
+                else if (const auto session = input->session.lock())
                     pump_controls(session);
-            });
-        };
-    }
-    session_loop_->post([this, request, owner, done, interest, timeout_ms, lease]() {
+            }
+        });
+    };
+    session_loop_->post([this, request, owner, ready, done, interest, timeout_ms, lease, work]() {
         ExecRpcOutcome result;
         const auto session =
             authorized_session(request.daemon_session_id, owner, &result.error, lease);
@@ -566,33 +582,40 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
             done(catalog_error("unknown_session", "Unknown daemon session"));
             return;
         }
-        // Fetch/activity is independent of stdin and remains valid while a
-        // completed source is retained. It owns no queued control or timer.
-        if (request.chars.empty() && !request.pty_size.has) {
-            session->last_touched.store(make_touch_order());
-            done(acknowledgement(session));
+        work->done = done;
+        work->ready = ready;
+        work->interest = interest;
+        work->lease = lease;
+        work->session = session;
+        work->expected = request.content_bytes;
+        work->poll_only = request.content_bytes == 0U && !request.pty_size.has;
+        try {
+            work->prepared =
+                std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(request));
+        } catch (...) {
+            done(outcome_from_exception("exec/write", std::current_exception()));
+            return;
+        }
+        session->last_touched.store(make_touch_order());
+        // Empty activity remains independent of a blocked input lease. The
+        // stream still has to provide an exact empty input followed by FIN.
+        if (work->poll_only) {
+            auto admitted = std::move(work->ready);
+            admitted(work);
             return;
         }
         if (session->close || session->process_exit) {
             done(catalog_error("unknown_session", "Unknown daemon session"));
             return;
         }
+        if (request.content_bytes && !session->accepts_stdin) {
+            done(catalog_error("stdin_closed", "stdin is closed"));
+            return;
+        }
         if (session->controls.size() >= CONTROL_QUEUE_LIMIT) {
             done(busy_response());
             return;
         }
-        const auto work = std::make_shared<ExecControlWork>();
-        work->done = done;
-        work->interest = interest;
-        work->lease = lease;
-        try {
-            work->prepared =
-                std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(request));
-        } catch (...) {
-            work->done(outcome_from_exception("exec/write", std::current_exception()));
-            return;
-        }
-        session->last_touched.store(make_touch_order());
         const std::weak_ptr<ExecSession> weak = session;
         work->timer = session_loop_->add_timer(
             platform::monotonic_ms() + std::min(timeout_ms, stdin_write_timeout_ms_),
@@ -600,18 +623,127 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
                 if (!work->timer.consume(fired))
                     return;
                 work->interest->cancelled.store(true);
-                if (const auto held = weak.lock()) {
-                    if (!held->controls.empty() && held->controls.front() == work
-                        && work->phase != ExecControlWork::Phase::Queued)
-                        stop_session(held, false, remote_exec::wire::ExecCloseCause::Cancelled);
+                if (const auto held = weak.lock())
                     pump_controls(held);
-                }
             }
         );
         session->controls.push_back(work);
         pump_controls(session);
     });
     return interest;
+}
+
+void ExecService::write_input_async(
+    const std::shared_ptr<ExecControlWork>& work,
+    std::string bytes,
+    const ExecCallback& consumed
+) {
+    const auto incoming = std::make_shared<std::string>(std::move(bytes));
+    session_loop_->post([this, work, incoming, consumed]() {
+        auto bytes = std::move(*incoming);
+        const auto session = work->session.lock();
+        if (!session || session->controls.empty() || session->controls.front() != work)
+            return;
+        if (work->phase != ExecControlWork::Phase::Active || work->consumed
+            || work->input_finished) {
+            work->failure = std::make_shared<ExecRpcOutcome>(
+                catalog_error("bad_request", "exec input is not ready")
+            );
+            work->interest->cancelled.store(true);
+            pump_controls(session);
+            return;
+        }
+        work->consumed = consumed;
+        try {
+            if (bytes.size() > work->expected - work->received)
+                throw std::runtime_error("exec input exceeds its declared length");
+            work->received += bytes.size();
+            if (!work->carry.empty()) {
+                auto combined = std::move(work->carry);
+                combined.append(bytes);
+                bytes = std::move(combined);
+                work->carry.clear();
+            }
+            std::size_t valid = 0U;
+            while (valid < bytes.size()) {
+                const auto lead = static_cast<unsigned char>(bytes[valid]);
+                const auto width = utf8_text::sequence_length(lead);
+                if (!width)
+                    throw std::runtime_error("exec input is not valid UTF-8");
+                for (std::size_t i = 1U; i < width && valid + i < bytes.size(); ++i)
+                    if (!utf8_text::is_valid_sequence_byte(
+                            lead,
+                            i,
+                            static_cast<unsigned char>(bytes[valid + i])
+                        ))
+                        throw std::runtime_error("exec input is not valid UTF-8");
+                if (width > bytes.size() - valid)
+                    break;
+                valid += width;
+            }
+            work->carry.assign(bytes, valid, bytes.size() - valid);
+            auto& chars = work->prepared->chars;
+            chars.clear();
+            chars.reserve(valid);
+            for (std::size_t i = 0U; i < valid; ++i) {
+                const char ch = bytes[i];
+                if (ch == '\n') {
+                    if (!work->last_was_cr)
+                        chars.push_back('\r');
+                    work->last_was_cr = false;
+                } else {
+                    chars.push_back(ch);
+                    work->last_was_cr = ch == '\r';
+                }
+            }
+            pump_controls(session);
+        } catch (const std::exception& error) {
+            work->failure =
+                std::make_shared<ExecRpcOutcome>(catalog_error("bad_request", error.what()));
+            work->interest->cancelled.store(true);
+            pump_controls(session);
+        }
+    });
+}
+void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& work) {
+    session_loop_->post([this, work]() {
+        const auto session = work->session.lock();
+        if (!session) {
+            if (work->phase == ExecControlWork::Phase::Finished)
+                return;
+            work->phase = ExecControlWork::Phase::Finished;
+            auto done = std::move(work->done);
+            work->ready = {};
+            work->consumed = {};
+            done(catalog_error("unknown_session", "Unknown daemon session"));
+            return;
+        }
+        if (work->poll_only) {
+            if (work->phase == ExecControlWork::Phase::Finished)
+                return;
+            work->phase = ExecControlWork::Phase::Finished;
+            const auto available = request_availability(session->owner, work->lease);
+            auto done = std::move(work->done);
+            work->ready = {};
+            done(
+                available.has_error ? available
+                : work->interest->cancelled.load()
+                    ? catalog_error("request_timeout", "exec input was cancelled")
+                    : acknowledgement(session)
+            );
+            return;
+        }
+        if (session->controls.empty() || session->controls.front() != work)
+            return;
+        work->input_finished = true;
+        if (work->received != work->expected || !work->carry.empty()) {
+            work->failure = std::make_shared<ExecRpcOutcome>(
+                catalog_error("bad_request", "exec input is truncated or ends in incomplete UTF-8")
+            );
+            work->interest->cancelled.store(true);
+        }
+        pump_controls(session);
+    });
 }
 void ExecService::finish_control(
     const std::shared_ptr<ExecSession>& session,
@@ -621,49 +753,81 @@ void ExecService::finish_control(
         return;
     const auto work = session->controls.front();
     session->controls.pop_front();
+    work->phase = ExecControlWork::Phase::Finished;
     session_loop_->cancel_timer(work->timer);
-    work->done(result);
+    work->prepared->chars.clear();
+    auto done = std::move(work->done);
+    work->ready = {};
+    work->consumed = {};
+    done(result);
     pump_controls(session);
+    update_output_interest(session);
     maybe_complete(session);
+}
+void ExecService::complete_input_chunk(const std::shared_ptr<ExecSession>& session) {
+    const auto work = session->controls.front();
+    work->prepared->chars.clear();
+    work->offset = 0U;
+    work->phase = ExecControlWork::Phase::Active;
+    if (work->input_finished) {
+        finish_control(session, acknowledgement(session));
+        return;
+    }
+    auto consumed = std::move(work->consumed);
+    work->consumed = ExecCallback();
+    update_output_interest(session);
+    if (consumed)
+        consumed(acknowledgement(session));
 }
 void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
     if (session->controls.empty())
         return;
     const auto work = session->controls.front();
     const auto available = request_availability(session->owner, work->lease);
-    if (work->phase == ExecControlWork::Phase::Running
-        || (work->phase == ExecControlWork::Phase::WaitingPool && !session->close)) {
-        if ((work->interest->cancelled.load() || available.has_error) && !session->close)
+    const bool cancelled = work->interest->cancelled.load() || available.has_error || session->close
+                           || session->process_exit;
+    if (work->phase == ExecControlWork::Phase::Running) {
+        if (cancelled && work->input_started.load() && !session->close)
             stop_session(session, false, remote_exec::wire::ExecCloseCause::Cancelled);
         return;
     }
-    if (work->interest->cancelled.load() || available.has_error || session->close
-        || session->process_exit) {
-        const bool partial = work->phase != ExecControlWork::Phase::Queued;
-        if (partial && !session->close) {
-            session->close = std::make_shared<ExecCloseRequest>();
-            session->close->cause = remote_exec::wire::ExecCloseCause::Cancelled;
-            cleanup_process(session);
-        }
+    if (work->phase == ExecControlWork::Phase::WaitingPool && !cancelled)
+        return;
+    if (cancelled) {
+        if (work->input_started.load() && !session->close)
+            stop_session(session, false, remote_exec::wire::ExecCloseCause::Cancelled);
+        // stop_session can reenter and finish this same control.
+        if (session->controls.empty() || session->controls.front() != work)
+            return;
         finish_control(
             session,
-            available.has_error
+            work->failure ? *work->failure
+            : available.has_error
                 ? available
                 : catalog_error("stdin_write_timeout", "stdin control was cancelled or timed out")
         );
         return;
     }
     try {
-        const auto& spec = *work->prepared;
-        if (!spec.chars.empty() && !session->accepts_stdin)
-            throw StdinClosedError("stdin is closed");
+        auto& spec = *work->prepared;
         if (work->phase == ExecControlWork::Phase::Queued) {
             work->phase = ExecControlWork::Phase::Active;
             if (spec.pty_size.present)
                 session->process->resize_pty(spec.pty_size.rows, spec.pty_size.cols);
+            auto ready = std::move(work->ready);
+            if (ready)
+                ready(work);
+        }
+        if (spec.chars.empty()) {
+            if (work->input_finished)
+                finish_control(session, acknowledgement(session));
+            else if (work->consumed)
+                complete_input_chunk(session);
+            return;
         }
 #ifndef _WIN32
         for (unsigned batch = 0U; batch < 4U && work->offset < spec.chars.size(); ++batch) {
+            work->input_started.store(true);
             const auto count = session->process->write_stdin_some(
                 spec.chars.data() + work->offset,
                 std::min<std::size_t>(65536U, spec.chars.size() - work->offset)
@@ -676,21 +840,17 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
             update_output_interest(session);
             return;
         }
-        finish_control(session, acknowledgement(session));
-        update_output_interest(session);
+        complete_input_chunk(session);
 #else
-        if (spec.chars.empty()) {
-            finish_control(session, acknowledgement(session));
-            return;
-        }
         work->phase = ExecControlWork::Phase::Running;
-        const bool posted = pool_->post([this, session, work, spec]() {
+        const bool posted = pool_->post([this, session, work]() {
             ExecRpcOutcome result = request_availability(session->owner, work->lease);
             try {
                 if (!result.has_error && work->interest->cancelled.load())
                     result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
                 if (!result.has_error) {
-                    session->process->write_stdin(spec.chars);
+                    work->input_started.store(true);
+                    session->process->write_stdin(work->prepared->chars);
                     result = acknowledgement(session);
                 }
             } catch (...) {
@@ -699,9 +859,15 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
             session_loop_->post([this, session, work, result]() {
                 if (session->controls.empty() || session->controls.front() != work)
                     return;
-                if (result.has_error && result.error.code == "stdin_write_timeout")
-                    stop_session(session, false, remote_exec::wire::ExecCloseCause::Cancelled);
-                finish_control(session, result);
+                work->phase = ExecControlWork::Phase::Active;
+                if (result.has_error) {
+                    work->failure = std::make_shared<ExecRpcOutcome>(result);
+                    work->interest->cancelled.store(true);
+                }
+                if (result.has_error || work->interest->cancelled.load())
+                    pump_controls(session);
+                else
+                    complete_input_chunk(session);
             });
         });
         if (!posted) {
@@ -717,7 +883,11 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
         }
 #endif
     } catch (...) {
-        finish_control(session, outcome_from_exception("exec/write", std::current_exception()));
+        work->failure = std::make_shared<ExecRpcOutcome>(
+            outcome_from_exception("exec/write", std::current_exception())
+        );
+        work->interest->cancelled.store(true);
+        pump_controls(session);
     }
 }
 void ExecService::abandon_async(const std::string& id, const std::function<void()>& done) {
@@ -833,7 +1003,8 @@ void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& ses
     if (session->output_fd < 0 || session->output->discarded())
         return;
     int events = (session->output_eof || session->capture) ? 0 : IO_READ;
-    if (!session->controls.empty() && !session->close && !session->process_exit)
+    if (!session->controls.empty() && !session->close && !session->process_exit
+        && !session->controls.front()->prepared->chars.empty())
         events |= IO_WRITE;
     if (session->output_registered)
         session_loop_->set_interest(session->output_fd, events);

@@ -105,7 +105,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
 
     let mut stream = broker_b
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id: daemon_session_id.clone(),
                 chars: String::new(),
@@ -113,15 +113,14 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             },
         )
         .await;
-    let error =
-        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
-            .await
-            .expect_err("broker B must not access broker A's session");
+    let error = read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
+        .await
+        .expect_err("broker B must not access broker A's session");
     assert!(error.to_string().contains("unauthorized"), "{error}");
 
     let mut stream = broker_a
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id,
                 chars: String::new(),
@@ -129,7 +128,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             },
         )
         .await;
-    read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
+    read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
         .await
         .expect("broker A should still access its own session");
 }
@@ -177,7 +176,7 @@ async fn global_session_cap_evicts_same_broker_session() {
 
     let mut stream = mux
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
@@ -186,7 +185,7 @@ async fn global_session_cap_evicts_same_broker_session() {
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
+        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );
@@ -209,7 +208,7 @@ async fn broker_session_quota_evicts_same_broker_session() {
 
     let mut stream = mux
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id: first_session_id,
                 chars: String::new(),
@@ -218,7 +217,7 @@ async fn broker_session_quota_evicts_same_broker_session() {
         )
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteRequest)
+        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
             .await
             .expect_err("the previous same-broker session should have been retired"),
     );

@@ -208,7 +208,7 @@ fn unique_broker_id() -> String {
 fn operation_for_path(path: &str) -> MessageKind {
     match path {
         "/v1/exec/start" => MessageKind::ExecOpen,
-        "/v1/exec/write" => MessageKind::ExecWriteRequest,
+        "/v1/exec/write" => MessageKind::ExecWriteStart,
         "/v1/patch/apply" => MessageKind::PatchApplyRequest,
         "/v1/image/read" => MessageKind::ImageReadRequest,
         "/v1/file/read" => MessageKind::FileReadRequest,

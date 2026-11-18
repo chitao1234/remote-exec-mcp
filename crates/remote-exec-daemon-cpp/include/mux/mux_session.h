@@ -45,6 +45,7 @@ struct TransferExportState;
 struct TransferImportState;
 struct RpcResponseRead;
 struct FileWriteState;
+struct ExecInputState;
 
 class MuxSession : public std::enable_shared_from_this<MuxSession> {
 public:
@@ -109,6 +110,7 @@ private:
         std::shared_ptr<ExecStartup> startup;
         std::shared_ptr<ExecRequestInterest> interest;
         std::shared_ptr<FileWriteState> file_write;
+        std::shared_ptr<ExecInputState> exec_input;
         std::string registering_forward;
         remote_exec::wire::ForwardRole registering_role;
     };
@@ -182,12 +184,19 @@ private:
     void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, OwnedBytes data);
     void drop_exec_attach(std::uint32_t stream_id);
-    void dispatch_exec_write(std::uint32_t stream_id, const OwnedBytes& body);
-    void dispatch_exec(
+    void dispatch_exec_input(
         std::uint32_t stream_id,
-        const remote_exec::wire::ExecStartRequest* start,
-        const remote_exec::wire::ExecWriteRequest* write
+        const OwnedBytes& body,
+        OwnedBytes remaining,
+        std::size_t event_bytes,
+        std::size_t start_credit
     );
+    void append_exec_input(std::uint32_t stream_id, OwnedBytes bytes);
+    void process_exec_input(std::uint32_t stream_id);
+    void close_exec_input(std::uint32_t stream_id);
+    void cancel_exec_input(std::uint32_t stream_id);
+    void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void dispatch_exec(std::uint32_t stream_id, const remote_exec::wire::ExecStartRequest& start);
     void dispatch_exec_control(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,

@@ -46,4 +46,4 @@ ExecStartRequestSpec prepare_exec_start_request(
     const ExecRequestContext& context,
     const remote_exec::wire::ExecStartRequest& request
 );
-ExecWriteRequestSpec prepare_exec_write_request(const remote_exec::wire::ExecWriteRequest& request);
+ExecWriteRequestSpec prepare_exec_write_request(const remote_exec::wire::ExecWriteStart& request);

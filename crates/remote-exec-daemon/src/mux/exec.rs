@@ -20,6 +20,129 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
+/// Metadata waits for the physical input lane before any request payload is
+/// read. The host owns bounded writes and their native completion; this stream
+/// task is registered with the runtime so reset/timeout can finish that work.
+pub(crate) async fn serve_write(
+    mut stream: MuxStream,
+    start: remote_exec_proto::wire_contract::ExecWriteStart,
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+    ownership: crate::ownership::Ownership,
+    broker_id: String,
+    timeout: std::time::Duration,
+) {
+    let mut guard = stream.abort_guard();
+    let started = tokio::time::Instant::now();
+    let response_deadline = started + timeout;
+    let owner = match ownership.exec_owner(&broker_id) {
+        Ok(owner) => owner,
+        Err(error) => {
+            let _ =
+                tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error))
+                    .await;
+            return;
+        }
+    };
+    let deadline = started + timeout.min(std::time::Duration::from_secs(5));
+    let interest = CancellationToken::new();
+    let _request = interest.clone().drop_guard();
+    let preparing = remote_exec_host::exec::prepare_exec_input(
+        state,
+        start,
+        owner,
+        cancel.clone(),
+        interest.clone(),
+        deadline,
+    );
+    let input = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        result = preparing => result,
+    };
+    let mut input = match input {
+        Ok(input) => input,
+        Err(error) => {
+            let _ =
+                tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error))
+                    .await;
+            return;
+        }
+    };
+    let result = loop {
+        let frame = tokio::select! {
+            biased;
+            error = input.cancelled() => break Err(error),
+            frame = remote_exec_mux::read_frame_piece(&mut stream) => frame,
+        };
+        match frame {
+            Ok(piece) if piece.kind == MessageKind::RawData => {
+                let closed = stream.abort_handle();
+                let result = {
+                    let writing = input.write_chunk(&piece.body);
+                    tokio::pin!(writing);
+                    tokio::select! {
+                        biased;
+                        _ = closed.closed() => {
+                            interest.cancel();
+                            writing.await
+                        },
+                        result = &mut writing => result,
+                    }
+                };
+                if let Err(error) = result {
+                    break Err(error);
+                }
+            }
+            Err(remote_exec_mux::FrameError::Eof) => break Ok(()),
+            Ok(_) => {
+                break Err(DomainError::new(
+                    RpcErrorCode::BadRequest,
+                    "unexpected stdin data frame",
+                ));
+            }
+            Err(error) => {
+                break Err(DomainError::new(
+                    RpcErrorCode::BadRequest,
+                    format!("stdin stream failed: {error}"),
+                ));
+            }
+        }
+    };
+    let response = match result {
+        Ok(()) => input.finish().await,
+        Err(error) => {
+            input.abort().await;
+            Err(error)
+        }
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+    match response {
+        Ok(response) => {
+            let sending = async {
+                write_message::<msg::ExecWriteResponse>(&mut stream, &response).await?;
+                guard
+                    .finish_ref(&mut stream)
+                    .await
+                    .map_err(remote_exec_mux::FrameError::Io)
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::timeout_at(response_deadline, sending) => {},
+            }
+        }
+        Err(error) => {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error)) => {},
+            }
+        }
+    }
+}
+
 pub(crate) async fn serve_open(
     stream: MuxStream,
     open: ExecOpen,

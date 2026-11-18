@@ -468,10 +468,10 @@ mod tests {
                 .as_deref()
         };
         assert_eq!(payload("ExecOpened"), payload("ExecWriteResponse"));
-        assert_eq!(contract.rpc.len(), 5);
+        assert_eq!(contract.rpc.len(), 4);
         assert!(!contract.rpc.iter().any(|rpc| matches!(
             rpc.name.as_str(),
-            "ExecOpen" | "ExecRelease" | "FileRead" | "FileWrite"
+            "ExecOpen" | "ExecRelease" | "ExecWrite" | "FileRead" | "FileWrite"
         )));
     }
 
@@ -596,10 +596,10 @@ mod tests {
         let original = contract.rpc[0].clone();
         for (request, response) in [
             ("Missing", "ExecWriteResponse"),
-            ("ExecWriteRequest", "Missing"),
+            ("ExecWriteStart", "Missing"),
             ("Hello", "ExecWriteResponse"),
             ("RawData", "ExecWriteResponse"),
-            ("ExecWriteRequest", "ExecWriteRequest"),
+            ("ExecWriteStart", "ExecWriteStart"),
             ("FileEditRequest", "ExecWriteResponse"),
         ] {
             contract.rpc[0].request = request.into();

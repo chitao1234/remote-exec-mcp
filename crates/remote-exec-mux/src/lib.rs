@@ -1,6 +1,7 @@
 //! Shared yamux transport helpers for the broker and daemons.
 
 pub mod error;
+pub mod exec;
 pub mod file;
 pub mod frame;
 pub mod handshake;

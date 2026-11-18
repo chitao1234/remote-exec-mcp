@@ -2624,11 +2624,11 @@ impl Value for crate::wire_contract::ExecTakeover {
         Ok(Self {})
     }
 }
-impl Value for crate::wire_contract::ExecWriteRequest {
+impl Value for crate::wire_contract::ExecWriteStart {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.daemon_session_id;
         value.check_minor(_minor)?;
-        let value = &self.chars;
+        let value = &self.content_bytes;
         value.check_minor(_minor)?;
         if let Some(value) = &self.pty_size {
             value.check_minor(_minor)?;
@@ -2639,7 +2639,7 @@ impl Value for crate::wire_contract::ExecWriteRequest {
         let mut length = 0;
         let value = &self.daemon_session_id;
         length += field_len(1, value, _minor);
-        let value = &self.chars;
+        let value = &self.content_bytes;
         length += field_len(2, value, _minor);
         if let Some(value) = &self.pty_size {
             length += field_len(3, value, _minor);
@@ -2649,7 +2649,7 @@ impl Value for crate::wire_contract::ExecWriteRequest {
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
         let value = &self.daemon_session_id;
         field(_output, 1, value, _minor);
-        let value = &self.chars;
+        let value = &self.content_bytes;
         field(_output, 2, value, _minor);
         if let Some(value) = &self.pty_size {
             field(_output, 3, value, _minor);
@@ -2657,7 +2657,7 @@ impl Value for crate::wire_contract::ExecWriteRequest {
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut daemon_session_id = None;
-        let mut chars = None;
+        let mut content_bytes = None;
         let mut pty_size = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
@@ -2669,10 +2669,10 @@ impl Value for crate::wire_contract::ExecWriteRequest {
                     daemon_session_id = Some(Value::read_value(item.payload, _minor)?);
                 }
                 2 => {
-                    if chars.is_some() {
+                    if content_bytes.is_some() {
                         return Err(CodecError::DuplicateField(2));
                     }
-                    chars = Some(Value::read_value(item.payload, _minor)?);
+                    content_bytes = Some(Value::read_value(item.payload, _minor)?);
                 }
                 3 => {
                     if pty_size.is_some() {
@@ -2685,7 +2685,7 @@ impl Value for crate::wire_contract::ExecWriteRequest {
         }
         Ok(Self {
             daemon_session_id: daemon_session_id.ok_or(CodecError::MissingField(1))?,
-            chars: chars.ok_or(CodecError::MissingField(2))?,
+            content_bytes: content_bytes.ok_or(CodecError::MissingField(2))?,
             pty_size,
         })
     }

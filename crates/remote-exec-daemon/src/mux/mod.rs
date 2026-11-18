@@ -342,6 +342,21 @@ pub(crate) async fn serve_stream(
                                                 format!("invalid exec release: {error}"))).await; }
                                     }
                                 }
+                                Ok((MessageKind::ExecWriteStart, body)) => {
+                                    match message_codec::decode::<msg::ExecWriteStart>(&body, minor) {
+                                        Ok(start) => {
+                                            let worker_state = state.clone();
+                                            state.spawn_background_task("exec-stdin-stream", async move {
+                                                guard.disarm();
+                                                exec::serve_write(stream, start, worker_state, cancel, ownership, broker_id, request_timeout).await;
+                                                Ok(())
+                                            }).await;
+                                        }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                            &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                format!("invalid exec input: {error}"))).await; }
+                                    }
+                                }
                                 Ok((MessageKind::ExportOpen, body)) => {
                                     match message_codec::decode::<msg::ExportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },

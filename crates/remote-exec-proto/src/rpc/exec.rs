@@ -1,6 +1,16 @@
-pub use crate::wire_contract::{
-    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest,
-};
+pub use crate::wire_contract::{ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning};
+
+/// An in-process finite stdin request. Wire streams carry only ExecWriteStart
+/// metadata followed by RawData; this owned convenience type is not a TLV body.
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema, PartialEq, Eq,
+)]
+pub struct ExecWriteRequest {
+    pub daemon_session_id: String,
+    pub chars: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_size: Option<ExecPtySize>,
+}
 
 use super::WarningCode;
 

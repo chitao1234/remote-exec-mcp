@@ -220,14 +220,14 @@ presence = "required"
 id = 5
 presence = "optional"
 
-[struct.ExecWriteRequest]
-[struct.ExecWriteRequest.fields.daemon_session_id]
+[struct.ExecWriteStart]
+[struct.ExecWriteStart.fields.daemon_session_id]
 id = 1
 presence = "required"
-[struct.ExecWriteRequest.fields.chars]
+[struct.ExecWriteStart.fields.content_bytes]
 id = 2
 presence = "required"
-[struct.ExecWriteRequest.fields.pty_size]
+[struct.ExecWriteStart.fields.pty_size]
 id = 3
 presence = "optional"
 

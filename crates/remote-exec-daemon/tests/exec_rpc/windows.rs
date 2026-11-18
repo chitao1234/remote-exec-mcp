@@ -827,7 +827,7 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
         let slow_poll = tokio::spawn(async move {
             let mut stream = slow_mux
                 .write_request(
-                    MessageKind::ExecWriteRequest,
+                    MessageKind::ExecWriteStart,
                     &ExecWriteRequest {
                         daemon_session_id: slow_session_id,
                         chars: String::new(),
@@ -838,7 +838,7 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
                 .await;
             crate::support::rpc_codec::read_response_json::<
                 remote_exec_proto::rpc::ExecControlResponse,
-            >(&mut stream, MessageKind::ExecWriteRequest)
+            >(&mut stream, MessageKind::ExecWriteStart)
             .await
             .unwrap()
         });
@@ -987,19 +987,15 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
         .await
         .unwrap();
     support::exec::accept_start(&mut started).await;
-    let mut request = mux
-        .write_request(
-            MessageKind::ExecWriteRequest,
-            &remote_exec_proto::rpc::ExecWriteRequest {
-                daemon_session_id: response.daemon_session_id.clone(),
-                chars: "x".repeat(7 * 1024 * 1024),
-                pty_size: None,
-            },
-        )
-        .await;
+    let request = remote_exec_proto::rpc::ExecWriteRequest {
+        daemon_session_id: response.daemon_session_id.clone(),
+        chars: "x".repeat(7 * 1024 * 1024),
+        pty_size: None,
+    };
+    let stream = mux.client.open_stream().await.unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(15),
-        read_response_json::<ExecControlResponse>(&mut request, MessageKind::ExecWriteRequest),
+        remote_exec_mux::exec::exec_write(stream, &request),
     )
     .await
     .expect("the WinPTY input owner must return after its absolute deadline");

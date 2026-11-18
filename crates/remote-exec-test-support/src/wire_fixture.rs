@@ -75,6 +75,13 @@ pub async fn write_json<W: remote_exec_mux::FrameWrite + tokio::io::AsyncWrite, 
             return remote_exec_mux::file::send_file_write(writer, &request).await;
         }
     }
+    if kind == MessageKind::ExecWriteStart {
+        if let Ok(request) = serde_json::from_value::<remote_exec_proto::rpc::ExecWriteRequest>(
+            serde_json::to_value(value).expect("serialize stdin fixture"),
+        ) {
+            return remote_exec_mux::exec::send_exec_write(writer, &request).await;
+        }
+    }
     remote_exec_mux::write_frame(writer, kind, &encode_request(kind, value)).await
 }
 
@@ -109,6 +116,7 @@ pub async fn read_response_json<T: DeserializeOwned>(
     }
     let expected = match request_kind {
         MessageKind::FileWriteStart => MessageKind::FileWriteResponse,
+        MessageKind::ExecWriteStart => MessageKind::ExecWriteResponse,
         MessageKind::ExecOpen => MessageKind::ExecOpened,
         MessageKind::ExecRelease => MessageKind::ExecReleased,
         other => RpcOperation::from_request_kind(other)

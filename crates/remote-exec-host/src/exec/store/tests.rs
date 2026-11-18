@@ -1,5 +1,7 @@
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::task::Poll;
 use std::time::Duration;
 
 use super::{ExecOwner, SessionAdmission, SessionStore};
@@ -559,7 +561,17 @@ async fn control_queue_admission_is_bounded_and_reusable() {
     ));
     permits.pop();
     assert!(store.reserve_control("bounded").await.is_ok());
-    store.evict("bounded").await.unwrap();
+    let retirement = store.evict("bounded");
+    tokio::pin!(retirement);
+    let progress = poll_fn(|cx| Poll::Ready(retirement.as_mut().poll(cx))).await;
+    assert!(progress.is_pending());
+    assert!(
+        !store.is_empty().await,
+        "physical input owners still hold source capacity"
+    );
+    drop(permits);
+    assert!(retirement.await.unwrap());
+    assert!(store.is_empty().await);
 }
 
 #[tokio::test]

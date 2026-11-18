@@ -5,7 +5,7 @@
 
 [protocol]
 magic = "REXIDTLV"
-major = 3
+major = 4
 min_minor = 0
 max_minor = 0
 
@@ -523,9 +523,9 @@ id = 35
 payload = "wire_contract::ExecControlResponse"
 
 [[message]]
-name = "ExecWriteRequest"
+name = "ExecWriteStart"
 id = 36
-payload = "wire_contract::ExecWriteRequest"
+payload = "wire_contract::ExecWriteStart"
 
 [[message]]
 name = "ExecWriteResponse"
@@ -648,11 +648,7 @@ id = 65
 payload = "wire_contract::FileWriteStart"
 
 # One request and one response on an ordinary RPC stream. ExecOpen and
-# ExecRelease and streamed file operations have dedicated stream owners.
-[[rpc]]
-name = "ExecWrite"
-request = "ExecWriteRequest"
-response = "ExecWriteResponse"
+# ExecRelease and streamed file/stdin operations have dedicated stream owners.
 
 [[rpc]]
 name = "ExecStop"

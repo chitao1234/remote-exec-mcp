@@ -14,6 +14,7 @@ use super::session::{LiveSession, SessionOutput};
 type SharedSession = Arc<Mutex<LiveSession>>;
 const DEFAULT_SESSION_LIMIT: usize = 64;
 const WARNING_THRESHOLD_HEADROOM: usize = 4;
+const CONTROL_QUEUE_LIMIT: u32 = 64;
 
 fn session_matches(entry: &SessionEntry, session: &SharedSession) -> bool {
     Arc::ptr_eq(&entry.session, session)
@@ -302,7 +303,7 @@ impl SessionStore {
                 output: output.clone(),
                 owner: reservation.owner.clone(),
                 last_touched_at: Instant::now(),
-                controls: Arc::new(tokio::sync::Semaphore::new(64)),
+                controls: Arc::new(tokio::sync::Semaphore::new(CONTROL_QUEUE_LIMIT as usize)),
                 removed: tokio_util::sync::CancellationToken::new(),
                 retirement: None,
             },
@@ -628,6 +629,8 @@ impl SessionStore {
         if !output.state().finished() {
             return Ok(None);
         }
+        output.request_stop();
+        let _controls = self.drain_controls(session_id).await;
         output.join_capture().await;
         output.cleanup().await?;
         let mut table = self.table();
@@ -659,6 +662,7 @@ impl SessionStore {
         if let Some(output) = self.output(session_id).await {
             output.stop_process().await?;
         }
+        let _controls = self.drain_controls(session_id).await;
         let Some(mut session) = self.lock(session_id).await else {
             return Ok(true);
         };
@@ -670,6 +674,11 @@ impl SessionStore {
         output.cleanup().await?;
         session.retire().await;
         Ok(true)
+    }
+
+    async fn drain_controls(&self, session_id: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let controls = self.table().sessions.get(session_id)?.controls.clone();
+        controls.acquire_many_owned(CONTROL_QUEUE_LIMIT).await.ok()
     }
 
     pub async fn remove(&self, session_id: &str) {

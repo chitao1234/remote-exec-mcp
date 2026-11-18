@@ -29,11 +29,11 @@ pub struct ExecStartRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecWriteRequest {
+pub struct ExecWriteStart {
     /// Daemon-local session identifier.
     pub daemon_session_id: String,
-    /// Bytes to write to stdin.
-    pub chars: String,
+    /// UTF-8 input bytes carried by subsequent RawData frames before FIN.
+    pub content_bytes: u64,
     /// Live TTY resize applied before writing, including resize-only controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_size: Option<ExecPtySize>,

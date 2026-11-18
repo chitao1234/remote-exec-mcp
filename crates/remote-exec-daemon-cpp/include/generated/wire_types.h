@@ -483,11 +483,11 @@ struct ExecStopped {};
 
 struct ExecTakeover {};
 
-struct ExecWriteRequest {
+struct ExecWriteStart {
     // Daemon-local session identifier.
     std::string daemon_session_id{};
-    // Bytes to write to stdin.
-    std::string chars{};
+    // UTF-8 input bytes carried by subsequent RawData frames before FIN.
+    std::uint64_t content_bytes{};
     // Live TTY resize applied before writing, including resize-only controls.
     Optional<ExecPtySize> pty_size{};
 };

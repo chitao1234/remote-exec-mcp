@@ -276,20 +276,21 @@ impl OutputReader {
 
 pub(crate) struct InputWriter {
     pipe: File,
-    serial: Mutex<()>,
+    serial: std::sync::Arc<Mutex<()>>,
 }
 
 impl InputWriter {
     pub(crate) fn from_pipe(pipe: File) -> Self {
         Self {
             pipe,
-            serial: Mutex::new(()),
+            serial: std::sync::Arc::new(Mutex::new(())),
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn write(
         &self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
@@ -299,6 +300,19 @@ impl InputWriter {
             _ = tokio::time::sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "session stdin write timed out")),
             serial = self.serial.lock() => serial,
         };
+        self.write_unserialized(bytes, cancel, deadline).await
+    }
+
+    pub(crate) fn serial(&self) -> std::sync::Arc<Mutex<()>> {
+        self.serial.clone()
+    }
+
+    pub(crate) async fn write_unserialized(
+        &self,
+        mut bytes: &[u8],
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
         while !bytes.is_empty() {
             let mut operation = PipeIo::new(&self.pipe, IoBuffer::Write(bytes))?;
             let count = match operation.start()? {

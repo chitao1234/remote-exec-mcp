@@ -72,7 +72,7 @@ impl super::fixture::DaemonFixture {
     ) -> CollectedExec {
         let operation = match path {
             "/v1/exec/start" => MessageKind::ExecOpen,
-            "/v1/exec/write" => MessageKind::ExecWriteRequest,
+            "/v1/exec/write" => MessageKind::ExecWriteStart,
             _ => panic!("unexpected exec operation: {path}"),
         };
         let mux = self.connect_mux().await;

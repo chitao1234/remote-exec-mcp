@@ -158,9 +158,9 @@ template <> struct MessageTraits<MessageKind::ExecOpened> {
     static constexpr MessageKind kKind = MessageKind::ExecOpened;
     static constexpr bool kTlv = true;
 };
-template <> struct MessageTraits<MessageKind::ExecWriteRequest> {
-    using Payload = wire::ExecWriteRequest;
-    static constexpr MessageKind kKind = MessageKind::ExecWriteRequest;
+template <> struct MessageTraits<MessageKind::ExecWriteStart> {
+    using Payload = wire::ExecWriteStart;
+    static constexpr MessageKind kKind = MessageKind::ExecWriteStart;
     static constexpr bool kTlv = true;
 };
 template <> struct MessageTraits<MessageKind::ExecWriteResponse> {
@@ -280,21 +280,12 @@ template <> struct MessageTraits<MessageKind::FileWriteStart> {
 };
 
 enum class RpcOperation {
-    ExecWrite,
     ExecStop,
     PatchApply,
     ImageRead,
     FileEdit,
 };
 template <RpcOperation Operation> struct RpcTraits;
-template <> struct RpcTraits<RpcOperation::ExecWrite> {
-    using RequestMessage = MessageTraits<MessageKind::ExecWriteRequest>;
-    using ResponseMessage = MessageTraits<MessageKind::ExecWriteResponse>;
-    using Request = RequestMessage::Payload;
-    using Response = ResponseMessage::Payload;
-    static constexpr MessageKind kRequestKind = RequestMessage::kKind;
-    static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
-};
 template <> struct RpcTraits<RpcOperation::ExecStop> {
     using RequestMessage = MessageTraits<MessageKind::ExecStop>;
     using ResponseMessage = MessageTraits<MessageKind::ExecStopped>;
@@ -330,9 +321,6 @@ template <> struct RpcTraits<RpcOperation::FileEdit> {
 
 inline bool rpc_operation_from_request_kind(MessageKind kind, RpcOperation* out) {
     switch (kind) {
-    case MessageKind::ExecWriteRequest:
-        *out = RpcOperation::ExecWrite;
-        return true;
     case MessageKind::ExecStop:
         *out = RpcOperation::ExecStop;
         return true;
@@ -351,8 +339,6 @@ inline bool rpc_operation_from_request_kind(MessageKind kind, RpcOperation* out)
 }
 inline MessageKind rpc_request_kind(RpcOperation operation) {
     switch (operation) {
-    case RpcOperation::ExecWrite:
-        return MessageKind::ExecWriteRequest;
     case RpcOperation::ExecStop:
         return MessageKind::ExecStop;
     case RpcOperation::PatchApply:
@@ -366,8 +352,6 @@ inline MessageKind rpc_request_kind(RpcOperation operation) {
 }
 inline MessageKind rpc_response_kind(RpcOperation operation) {
     switch (operation) {
-    case RpcOperation::ExecWrite:
-        return MessageKind::ExecWriteResponse;
     case RpcOperation::ExecStop:
         return MessageKind::ExecStopped;
     case RpcOperation::PatchApply:

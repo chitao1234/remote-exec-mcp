@@ -95,8 +95,8 @@ pub fn encode_typed_body_json(
         MessageKind::ExecOpened => {
             encode_value::<<message::ExecOpened as Message>::Payload>(fixture, minor)
         }
-        MessageKind::ExecWriteRequest => {
-            encode_value::<<message::ExecWriteRequest as Message>::Payload>(fixture, minor)
+        MessageKind::ExecWriteStart => {
+            encode_value::<<message::ExecWriteStart as Message>::Payload>(fixture, minor)
         }
         MessageKind::ExecWriteResponse => {
             encode_value::<<message::ExecWriteResponse as Message>::Payload>(fixture, minor)
@@ -255,8 +255,8 @@ pub fn decode_typed_body_json(
         MessageKind::ExecOpened => {
             decode_value::<<message::ExecOpened as Message>::Payload>(body, minor)
         }
-        MessageKind::ExecWriteRequest => {
-            decode_value::<<message::ExecWriteRequest as Message>::Payload>(body, minor)
+        MessageKind::ExecWriteStart => {
+            decode_value::<<message::ExecWriteStart as Message>::Payload>(body, minor)
         }
         MessageKind::ExecWriteResponse => {
             decode_value::<<message::ExecWriteResponse as Message>::Payload>(body, minor)

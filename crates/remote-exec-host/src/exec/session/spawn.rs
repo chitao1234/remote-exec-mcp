@@ -295,7 +295,10 @@ pub(super) fn spawn_pty(
     #[cfg(windows)]
     let writer = SessionWriter::WindowsPty(Arc::new(input_writer));
     #[cfg(not(any(unix, windows)))]
-    let writer = SessionWriter::Pty(Arc::new(StdMutex::new(pty.master.take_writer()?)));
+    let writer = SessionWriter::Pty(
+        Arc::new(StdMutex::new(pty.master.take_writer()?)),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
     #[cfg(not(any(unix, windows)))]
     let reader = pty.master.try_clone_reader()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);

@@ -441,6 +441,33 @@ async fn handle_stub_stream(
     if kind == MessageKind::TranscriptOpen {
         return stub_daemon_exec::transcript(stream, state, &body).await;
     }
+    if kind == MessageKind::ExecWriteStart {
+        let start = remote_exec_proto::message_codec::decode::<
+            remote_exec_proto::generated::messages::message::ExecWriteStart,
+        >(&body, stream.protocol_minor())?;
+        let mut chars = Vec::new();
+        loop {
+            match remote_exec_mux::read_frame_piece(stream).await {
+                Ok(piece) if piece.kind == MessageKind::RawData => chars.extend(piece.body),
+                Err(remote_exec_mux::FrameError::Eof) => break,
+                _ => anyhow::bail!("invalid stub stdin stream"),
+            }
+        }
+        anyhow::ensure!(chars.len() as u64 == start.content_bytes);
+        let request = ExecWriteRequest {
+            daemon_session_id: start.daemon_session_id,
+            chars: String::from_utf8(chars)?,
+            pty_size: start.pty_size,
+        };
+        write_stub_result(
+            stream,
+            MessageKind::ExecWriteResponse,
+            stub_daemon_exec::exec_write(state, request).await,
+        )
+        .await?;
+        tokio::io::AsyncWriteExt::shutdown(stream).await?;
+        return Ok(());
+    }
     if kind == MessageKind::FileWriteStart {
         let start = remote_exec_proto::message_codec::decode::<
             remote_exec_proto::generated::messages::message::FileWriteStart,
@@ -479,19 +506,9 @@ async fn handle_stub_stream(
         remote_exec_mux::write_error(stream, &error).await?;
         return Ok(());
     };
-    let response_kind = operation.response_kind();
     match operation {
         remote_exec_mux::RpcOperation::ExecStop => {
             unreachable!("exec control dispatch handled above")
-        }
-        remote_exec_mux::RpcOperation::ExecWrite => {
-            let request: ExecWriteRequest = remote_exec_test_support::wire_fixture::decode(&body)?;
-            write_stub_result(
-                stream,
-                response_kind,
-                stub_daemon_exec::exec_write(state, request).await,
-            )
-            .await?;
         }
         remote_exec_mux::RpcOperation::PatchApply => {
             let request: PatchApplyRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;

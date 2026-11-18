@@ -74,13 +74,22 @@ public:
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
     void evict_owner_async(const ExecOwner& owner, const std::function<void()>& done);
-    std::shared_ptr<ExecRequestInterest> write_async(
-        const remote_exec::wire::ExecWriteRequest& request,
+    // Queues only metadata. ready grants the single physical input owner for
+    // this finite request; the mux loop supplies one bounded block at a time.
+    std::shared_ptr<ExecRequestInterest> open_input_async(
+        const remote_exec::wire::ExecWriteStart& request,
         const ExecOwner& owner,
+        const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     );
+    void write_input_async(
+        const std::shared_ptr<ExecControlWork>& input,
+        std::string bytes,
+        const ExecCallback& consumed
+    );
+    void finish_input_async(const std::shared_ptr<ExecControlWork>& input);
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
     void abandon_async(const std::string& session_id, const std::function<void()>& done);
@@ -126,6 +135,8 @@ private:
     void launch_start(const std::shared_ptr<ExecStartWork>& work);
     void pump_controls(const std::shared_ptr<ExecSession>& session);
     void finish_control(const std::shared_ptr<ExecSession>& session, const ExecRpcOutcome& result);
+    void complete_input_chunk(const std::shared_ptr<ExecSession>& session);
+
     void update_output_interest(const std::shared_ptr<ExecSession>& session);
     void stop_session(
         const std::shared_ptr<ExecSession>& session,

@@ -243,12 +243,12 @@ pub mod message {
     }
     impl TlvMessage for ExecOpened {}
     #[derive(Debug, Clone, Copy)]
-    pub struct ExecWriteRequest;
-    impl Message for ExecWriteRequest {
-        type Payload = crate::wire_contract::ExecWriteRequest;
-        const KIND: MessageKind = MessageKind::ExecWriteRequest;
+    pub struct ExecWriteStart;
+    impl Message for ExecWriteStart {
+        type Payload = crate::wire_contract::ExecWriteStart;
+        const KIND: MessageKind = MessageKind::ExecWriteStart;
     }
-    impl TlvMessage for ExecWriteRequest {}
+    impl TlvMessage for ExecWriteStart {}
     #[derive(Debug, Clone, Copy)]
     pub struct ExecWriteResponse;
     impl Message for ExecWriteResponse {
@@ -414,7 +414,6 @@ pub mod message {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcOperation {
-    ExecWrite,
     ExecStop,
     PatchApply,
     ImageRead,
@@ -423,7 +422,6 @@ pub enum RpcOperation {
 impl RpcOperation {
     pub const fn request_kind(self) -> MessageKind {
         match self {
-            Self::ExecWrite => MessageKind::ExecWriteRequest,
             Self::ExecStop => MessageKind::ExecStop,
             Self::PatchApply => MessageKind::PatchApplyRequest,
             Self::ImageRead => MessageKind::ImageReadRequest,
@@ -432,7 +430,6 @@ impl RpcOperation {
     }
     pub const fn response_kind(self) -> MessageKind {
         match self {
-            Self::ExecWrite => MessageKind::ExecWriteResponse,
             Self::ExecStop => MessageKind::ExecStopped,
             Self::PatchApply => MessageKind::PatchApplyResponse,
             Self::ImageRead => MessageKind::ImageReadResponse,
@@ -441,7 +438,6 @@ impl RpcOperation {
     }
     pub const fn from_request_kind(kind: MessageKind) -> Option<Self> {
         match kind {
-            MessageKind::ExecWriteRequest => Some(Self::ExecWrite),
             MessageKind::ExecStop => Some(Self::ExecStop),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
             MessageKind::ImageReadRequest => Some(Self::ImageRead),
@@ -453,13 +449,6 @@ impl RpcOperation {
 
 pub mod rpc {
     use super::{Rpc, RpcOperation, message};
-    #[derive(Debug, Clone, Copy)]
-    pub struct ExecWrite;
-    impl Rpc for ExecWrite {
-        type RequestMessage = message::ExecWriteRequest;
-        type ResponseMessage = message::ExecWriteResponse;
-        const OPERATION: RpcOperation = RpcOperation::ExecWrite;
-    }
     #[derive(Debug, Clone, Copy)]
     pub struct ExecStop;
     impl Rpc for ExecStop {

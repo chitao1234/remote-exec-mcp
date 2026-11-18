@@ -909,8 +909,9 @@ impl DaemonLink {
             DaemonClientError::Decode(anyhow::anyhow!("unexpected exec frame {}", kind.name()))
         })?;
         let (mut reader, mut writer) = stream.into_split();
-        // Match the 4 MiB nominal replay-tail window with 256 KiB output blocks.
-        let (events, event_rx) = mpsc::channel(16);
+        // The archive owner supplies the pipeline window; this channel only
+        // hands off the next event without building another replay backlog.
+        let (events, event_rx) = mpsc::channel(1);
         let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
             let mut event = Some(first);
@@ -933,8 +934,23 @@ impl DaemonLink {
         request: &remote_exec_proto::rpc::ExecWriteRequest,
         timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
-        self.exec_control::<msg::ExecWriteRequest, msg::ExecWriteResponse>(request, timeout)
-            .await
+        let _busy = RpcInFlight::new(&self.in_flight);
+        tokio::time::timeout(timeout, async {
+            let _activity = StreamActivity::new(self.active_streams.clone());
+            let stream = self
+                .handle
+                .open_stream()
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?
+                .with_protocol_minor(self.protocol_minor);
+            remote_exec_mux::exec::exec_write(stream, request)
+                .await
+                .map_err(map_rpc_error)
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("exec control request timed out"))
+        })?
     }
 
     pub(crate) async fn start_exec(

@@ -78,12 +78,9 @@ ExecStartRequestSpec prepare_exec_start_request(
     return parsed;
 }
 
-ExecWriteRequestSpec prepare_exec_write_request(
-    const remote_exec::wire::ExecWriteRequest& request
-) {
+ExecWriteRequestSpec prepare_exec_write_request(const remote_exec::wire::ExecWriteStart& request) {
     ExecWriteRequestSpec parsed;
     parsed.daemon_session_id = request.daemon_session_id;
-    parsed.chars = request.chars;
     parsed.pty_size = requested_pty_size(request.pty_size.has, request.pty_size.value);
     return parsed;
 }

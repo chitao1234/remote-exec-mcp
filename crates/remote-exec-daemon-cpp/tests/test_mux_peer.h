@@ -13,6 +13,7 @@
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/stream.h"
+#include "exec/exec_service.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
@@ -473,6 +474,104 @@ std::string read_text_file(const test_fs::path& path) {
     return text;
 }
 
+// Internal test input is separate from the streamed wire metadata.
+struct ExecInputRequest : remote_exec::wire::ExecWriteStart {
+    std::string chars;
+};
+
+inline void send_exec_write(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream,
+    const ExecInputRequest& request
+) {
+    remote_exec::wire::ExecWriteStart start = request;
+    start.content_bytes = request.chars.size();
+    send_tlv(client, fd, stream, MessageKind::ExecWriteStart, start);
+    for (std::size_t at = 0U; at < request.chars.size();) {
+        const auto size = std::min<std::size_t>(65536U, request.chars.size() - at);
+        const auto frame = remote_exec::mux::encode_envelope(
+            MessageKind::RawData,
+            std::vector<std::uint8_t>(request.chars.begin() + at, request.chars.begin() + at + size)
+        );
+        for (std::size_t sent = 0U; sent < frame.size();) {
+            const auto credit = client.send_window(stream);
+            if (!credit) {
+                Event writable;
+                TEST_ASSERT(
+                    wait_event(client, fd, EventType::StreamWritable, stream, 3000U, &writable)
+                );
+                continue;
+            }
+            const auto take = std::min<std::size_t>(credit, frame.size() - sent);
+            TEST_ASSERT(client.write_stream(stream, frame.data() + sent, take));
+            sent += take;
+            pump(client, fd);
+        }
+        at += size;
+    }
+    TEST_ASSERT(client.finish_stream(stream));
+    pump(client, fd);
+}
+
+inline void send_exec_control(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream,
+    MessageKind kind,
+    const remote_exec::wire::ExecStartRequest& request
+) {
+    TEST_ASSERT(kind == MessageKind::ExecOpen);
+    send_fixture(
+        client,
+        fd,
+        stream,
+        kind,
+        Json{{"kind", "start"}, {"value", remote_exec::wire::encode(request)}}.dump()
+    );
+}
+inline void send_exec_control(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream,
+    MessageKind kind,
+    const ExecInputRequest& request
+) {
+    TEST_ASSERT(kind == MessageKind::ExecWriteStart);
+    send_exec_write(client, fd, stream, request);
+}
+
+// Physical service tests can feed one request block without inventing a wire
+// message containing chars. The source owns completion until its real write ends.
+inline std::shared_ptr<ExecRequestInterest> write_exec_service(
+    ExecService& exec,
+    const ExecInputRequest& request,
+    const ExecOwner& owner,
+    const ExecCallback& done,
+    unsigned long timeout = DEFAULT_REQUEST_TIMEOUT_MS,
+    const std::shared_ptr<MuxConnectionLease>& lease = {}
+) {
+    remote_exec::wire::ExecWriteStart start = request;
+    start.content_bytes = request.chars.size();
+    const auto bytes = std::make_shared<const std::string>(request.chars);
+    return exec.open_input_async(
+        start,
+        owner,
+        [&exec, bytes](const std::shared_ptr<ExecControlWork>& input) {
+            if (bytes->empty())
+                exec.finish_input_async(input);
+            else
+                exec.write_input_async(input, *bytes, [&exec, input](const ExecRpcOutcome& result) {
+                    if (!result.has_error)
+                        exec.finish_input_async(input);
+                });
+        },
+        done,
+        timeout,
+        lease
+    );
+}
+
 template <typename Request>
 remote_exec::wire::ExecControlResponse exec_control(
     Connection& client,
@@ -483,16 +582,7 @@ remote_exec::wire::ExecControlResponse exec_control(
     std::uint32_t stream = 0U;
     TEST_ASSERT(client.open_stream(&stream));
     pump(client, fd);
-    const auto body_json = remote_exec::wire::encode(request);
-    send_fixture(
-        client,
-        fd,
-        stream,
-        request_kind,
-        (request_kind == MessageKind::ExecOpen ? Json{{"kind", "start"}, {"value", body_json}}
-                                               : body_json)
-            .dump()
-    );
+    send_exec_control(client, fd, stream, request_kind, request);
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
@@ -513,9 +603,6 @@ remote_exec::wire::ExecControlResponse exec_control(
     if (request_kind == MessageKind::ExecOpen) {
         send_fixture(client, fd, stream, MessageKind::ExecTakeover, "{}");
         started_exec_streams[response.daemon_session_id] = stream;
-    } else {
-        TEST_ASSERT(client.finish_stream(stream));
-        pump(client, fd);
     }
     return response;
 }

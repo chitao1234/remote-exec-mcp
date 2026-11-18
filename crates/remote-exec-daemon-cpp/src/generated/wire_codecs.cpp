@@ -2104,30 +2104,30 @@ Json encode(const ExecTakeover& value) {
     return out;
 }
 
-bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
+bool decode(const Json& value, ExecWriteStart* out, std::string* error) {
     if (!value.is_object()) {
-        return fail("ExecWriteRequest must be an object", error);
+        return fail("ExecWriteStart must be an object", error);
     }
     {
         const auto it = value.find("daemon_session_id");
         if (it == value.end()) {
-            return fail("ExecWriteRequest.daemon_session_id is required", error);
+            return fail("ExecWriteStart.daemon_session_id is required", error);
         }
         if (!decode_string(
                 *it,
                 &out->daemon_session_id,
-                "ExecWriteRequest.daemon_session_id",
+                "ExecWriteStart.daemon_session_id",
                 error
             )) {
             return false;
         }
     }
     {
-        const auto it = value.find("chars");
+        const auto it = value.find("content_bytes");
         if (it == value.end()) {
-            return fail("ExecWriteRequest.chars is required", error);
+            return fail("ExecWriteStart.content_bytes is required", error);
         }
-        if (!decode_string(*it, &out->chars, "ExecWriteRequest.chars", error)) {
+        if (!decode_u64(*it, &out->content_bytes, "ExecWriteStart.content_bytes", error)) {
             return false;
         }
     }
@@ -2143,10 +2143,10 @@ bool decode(const Json& value, ExecWriteRequest* out, std::string* error) {
     return true;
 }
 
-Json encode(const ExecWriteRequest& value) {
+Json encode(const ExecWriteStart& value) {
     Json out = Json::object();
     out["daemon_session_id"] = value.daemon_session_id;
-    out["chars"] = value.chars;
+    out["content_bytes"] = value.content_bytes;
     if (value.pty_size.has) {
         out["pty_size"] = encode(value.pty_size.value);
     }

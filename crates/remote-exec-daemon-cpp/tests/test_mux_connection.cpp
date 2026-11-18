@@ -65,21 +65,16 @@ void test_typed_message_binding() {
     response.daemon_session_id = "source";
     response.daemon_instance_id = "instance";
     const auto opened = encode_message<MessageKind::ExecOpened>(response, 0U);
-    const auto written = MuxRpc::Result::success<RpcOperation::ExecWrite>(response, 0U);
+    const auto written = encode_message<MessageKind::ExecWriteResponse>(response, 0U);
     TEST_ASSERT(opened.kind() == MessageKind::ExecOpened);
-    TEST_ASSERT(written.message().kind() == MessageKind::ExecWriteResponse);
+    TEST_ASSERT(written.kind() == MessageKind::ExecWriteResponse);
     // These messages intentionally share one payload shape. Its validity must
     // not make the other message kind acceptable at this receive boundary.
-    TEST_ASSERT(opened.body() == written.message().body());
+    TEST_ASSERT(opened.body() == written.body());
     remote_exec::wire::ExecControlResponse decoded;
     std::string error;
-    TEST_ASSERT(!decode_message<MessageKind::ExecOpened>(
-        written.message().kind(),
-        written.message().body(),
-        &decoded,
-        0U,
-        &error
-    ));
+    TEST_ASSERT(!decode_message<
+                MessageKind::ExecOpened>(written.kind(), written.body(), &decoded, 0U, &error));
     TEST_ASSERT(
         decode_message<MessageKind::ExecOpened>(opened.kind(), opened.body(), &decoded, 0U, &error)
     );
@@ -2214,10 +2209,10 @@ void test_exec_rpc_over_mux() {
         if (cut == 0U) {
             // Another stream may reach the owner before Start's Takeover.
             // Access is authorized by the actual source, without adopting it.
-            remote_exec::wire::ExecWriteRequest touch;
+            ExecInputRequest touch;
             touch.daemon_session_id = response.daemon_session_id;
             TEST_ASSERT(
-                exec_control(client, client_fd, MessageKind::ExecWriteRequest, touch)
+                exec_control(client, client_fd, MessageKind::ExecWriteStart, touch)
                     .daemon_session_id
                 == response.daemon_session_id
             );
@@ -2381,10 +2376,10 @@ void test_exec_rpc_over_mux() {
         platform::sleep_ms(1UL);
     }
     TEST_ASSERT(quick_replay->terminal());
-    remote_exec::wire::ExecWriteRequest completed_touch;
+    ExecInputRequest completed_touch;
     completed_touch.daemon_session_id = quick.daemon_session_id;
     const auto completed_ack =
-        exec_control(client, client_fd, MessageKind::ExecWriteRequest, completed_touch);
+        exec_control(client, client_fd, MessageKind::ExecWriteStart, completed_touch);
     TEST_ASSERT(completed_ack.daemon_session_id == quick.daemon_session_id);
     const CollectedExec quick_output = collect_exec(client, client_fd, quick.daemon_session_id);
     TEST_ASSERT(quick_output.exit_code == 7);
@@ -2431,10 +2426,10 @@ void test_exec_rpc_over_mux() {
                 + " ]; do sleep 0.01; done; printf 'mux-exec-done\\n'";
     const auto background = exec_control(client, client_fd, MessageKind::ExecOpen, start);
     TEST_ASSERT(!exec.find_output(background.daemon_session_id)->terminal());
-    remote_exec::wire::ExecWriteRequest write;
+    ExecInputRequest write;
     write.daemon_session_id = background.daemon_session_id;
     write.chars = "";
-    const auto empty_write = exec_control(client, client_fd, MessageKind::ExecWriteRequest, write);
+    const auto empty_write = exec_control(client, client_fd, MessageKind::ExecWriteStart, write);
     TEST_ASSERT(empty_write.daemon_session_id == background.daemon_session_id);
     TEST_ASSERT(!exec.find_output(background.daemon_session_id)->terminal());
 
@@ -2443,13 +2438,7 @@ void test_exec_rpc_over_mux() {
     std::uint32_t closed_stdin_stream = 0U;
     TEST_ASSERT(client.open_stream(&closed_stdin_stream));
     pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        closed_stdin_stream,
-        MessageKind::ExecWriteRequest,
-        remote_exec::wire::encode(write).dump()
-    );
+    send_exec_write(client, client_fd, closed_stdin_stream, write);
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, closed_stdin_stream, &kind, &body));
@@ -2503,13 +2492,7 @@ void test_exec_rpc_over_mux() {
     std::uint32_t unknown_stream = 0U;
     TEST_ASSERT(client.open_stream(&unknown_stream));
     pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        unknown_stream,
-        MessageKind::ExecWriteRequest,
-        remote_exec::wire::encode(write).dump()
-    );
+    send_exec_write(client, client_fd, unknown_stream, write);
     TEST_ASSERT(read_one(client, client_fd, unknown_stream, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Error);
     const Json unknown = test_wire_fixture::json(kind, body);
@@ -2532,18 +2515,18 @@ void test_exec_rpc_over_mux() {
             platform::sleep_ms(1UL);
     } while (!tty_ready && platform::monotonic_ms() < tty_deadline);
     TEST_ASSERT(tty_ready);
-    remote_exec::wire::ExecWriteRequest tty_write;
+    ExecInputRequest tty_write;
     tty_write.daemon_session_id = tty.daemon_session_id;
     tty_write.chars = "";
     tty_write.pty_size.has = true;
     tty_write.pty_size.value.rows = 30U;
     tty_write.pty_size.value.cols = 90U;
     // Resize with empty input is a control operation in its own right.
-    const auto resized = exec_control(client, client_fd, MessageKind::ExecWriteRequest, tty_write);
+    const auto resized = exec_control(client, client_fd, MessageKind::ExecWriteStart, tty_write);
     TEST_ASSERT(resized.daemon_session_id == tty.daemon_session_id);
     tty_write.pty_size.has = false;
     tty_write.chars = "hello\n";
-    exec_control(client, client_fd, MessageKind::ExecWriteRequest, tty_write);
+    exec_control(client, client_fd, MessageKind::ExecWriteStart, tty_write);
     const CollectedExec tty_output = collect_exec(client, client_fd, tty.daemon_session_id);
     TEST_ASSERT(tty_output.exit_code == 0);
     TEST_ASSERT(tty_output.output.find("LINE:hello") != std::string::npos);
@@ -3615,11 +3598,11 @@ void test_exec_global_cap_reports_daemon_details() {
         return result;
     };
     auto touch = [&exec](const std::string& id, const ExecOwner& owner) {
-        remote_exec::wire::ExecWriteRequest request;
+        ExecInputRequest request;
         request.daemon_session_id = id;
         const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto future = promise->get_future();
-        exec.write_async(request, owner, [promise](const ExecRpcOutcome& outcome) {
+        write_exec_service(exec, request, owner, [promise](const ExecRpcOutcome& outcome) {
             promise->set_value(outcome);
         });
         TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -3737,9 +3720,10 @@ void test_exec_global_cap_reports_daemon_details() {
                 [replies](const ExecRpcOutcome& result) { replies[0]->set_value(result); },
                 lease
             );
-            remote_exec::wire::ExecWriteRequest write;
+            ExecInputRequest write;
             write.daemon_session_id = first.response.daemon_session_id;
-            exec.write_async(
+            write_exec_service(
+                exec,
                 write,
                 owner_a,
                 [replies](const ExecRpcOutcome& result) { replies[1]->set_value(result); },
@@ -3807,18 +3791,18 @@ void test_exec_global_cap_reports_daemon_details() {
     while (!test_fs::exists(ready_file) && platform::monotonic_ms() < ready_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(test_fs::exists(ready_file));
-    remote_exec::wire::ExecWriteRequest write;
+    ExecInputRequest write;
     write.daemon_session_id = tty.response.daemon_session_id;
     write.chars = std::string(1024U * 1024U, 'x');
     const auto written = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto written_ready = written->get_future();
-    exec.write_async(write, owner_b, [written](const ExecRpcOutcome& outcome) {
+    write_exec_service(exec, write, owner_b, [written](const ExecRpcOutcome& outcome) {
         written->set_value(outcome);
     });
     write.chars.clear();
     const auto queued = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto queued_ready = queued->get_future();
-    exec.write_async(write, owner_b, [queued](const ExecRpcOutcome& outcome) {
+    write_exec_service(exec, write, owner_b, [queued](const ExecRpcOutcome& outcome) {
         queued->set_value(outcome);
     });
     const auto unrelated = std::make_shared<std::promise<void>>();
@@ -4161,6 +4145,7 @@ void test_transcript_quota_details_over_mux() {
 #ifndef _WIN32
 #include "test_exec_abandon.h"
 #endif
+#include "test_exec_input_stream.h"
 #include "test_file_limits.h"
 #include "test_file_write_stream.h"
 #include "test_forward_backpressure.h"
@@ -4174,6 +4159,10 @@ void test_transcript_quota_details_over_mux() {
 
 int main(int argc, char** argv) {
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--exec-input") {
+        test_finite_exec_input_over_mux();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
         test_exec_native_lifecycle_over_mux();
         return 0;
@@ -4231,6 +4220,7 @@ int main(int argc, char** argv) {
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_native_lifecycle_over_mux();
+    test_finite_exec_input_over_mux();
 #ifndef _WIN32
     test_exec_rpc_over_mux();
     test_exec_abandon_lifecycle(argv[0]);

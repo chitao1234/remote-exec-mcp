@@ -96,6 +96,9 @@ fn new_live_session_with_terminal_output_state(
 }
 
 impl LiveSession {
+    pub(crate) fn input_writer(&self) -> SessionWriter {
+        self.writer.clone()
+    }
     pub async fn read_available(&mut self) -> anyhow::Result<String> {
         let mut output = String::new();
         loop {

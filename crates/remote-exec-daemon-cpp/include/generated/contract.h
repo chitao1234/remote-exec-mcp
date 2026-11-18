@@ -11,7 +11,7 @@ namespace remote_exec {
 namespace contract {
 
 constexpr char kProtocolMagic[] = "REXIDTLV";
-constexpr std::uint16_t kProtocolMajor = 3;
+constexpr std::uint16_t kProtocolMajor = 4;
 constexpr std::uint16_t kMinProtocolMinor = 0;
 constexpr std::uint16_t kMaxProtocolMinor = 0;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
@@ -67,7 +67,7 @@ enum class MessageKind {
     RawData,
     ExecOpen,
     ExecOpened,
-    ExecWriteRequest,
+    ExecWriteStart,
     ExecWriteResponse,
     PatchApplyRequest,
     PatchApplyResponse,
@@ -165,7 +165,7 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 34;
     case MessageKind::ExecOpened:
         return 35;
-    case MessageKind::ExecWriteRequest:
+    case MessageKind::ExecWriteStart:
         return 36;
     case MessageKind::ExecWriteResponse:
         return 37;
@@ -279,7 +279,7 @@ inline std::uint16_t message_kind_since_minor(MessageKind kind) {
         return 0;
     case MessageKind::ExecOpened:
         return 0;
-    case MessageKind::ExecWriteRequest:
+    case MessageKind::ExecWriteStart:
         return 0;
     case MessageKind::ExecWriteResponse:
         return 0;
@@ -393,8 +393,8 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecOpen";
     case MessageKind::ExecOpened:
         return "ExecOpened";
-    case MessageKind::ExecWriteRequest:
-        return "ExecWriteRequest";
+    case MessageKind::ExecWriteStart:
+        return "ExecWriteStart";
     case MessageKind::ExecWriteResponse:
         return "ExecWriteResponse";
     case MessageKind::PatchApplyRequest:
@@ -538,7 +538,7 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         *out = MessageKind::ExecOpened;
         return true;
     case 36:
-        *out = MessageKind::ExecWriteRequest;
+        *out = MessageKind::ExecWriteStart;
         return true;
     case 37:
         *out = MessageKind::ExecWriteResponse;

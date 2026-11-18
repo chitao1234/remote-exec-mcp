@@ -4043,15 +4043,15 @@ template <> struct Codec<wire::ExecTakeover> {
         return true;
     }
 };
-template <> struct Codec<wire::ExecWriteRequest> {
-    using Type = wire::ExecWriteRequest;
+template <> struct Codec<wire::ExecWriteStart> {
+    using Type = wire::ExecWriteStart;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
         (void)minor;
         (void)value;
         (void)error;
         if (!Codec<std::string>::check(value.daemon_session_id, minor, error))
             return false;
-        if (!Codec<std::string>::check(value.chars, minor, error))
+        if (!Codec<std::uint64_t>::check(value.content_bytes, minor, error))
             return false;
         if (value.pty_size.has) {
             if (!Codec<wire::ExecPtySize>::check(value.pty_size.value, minor, error))
@@ -4064,7 +4064,7 @@ template <> struct Codec<wire::ExecWriteRequest> {
         (void)value;
         std::size_t length = 0U;
         length += field_size(1U, value.daemon_session_id, minor);
-        length += field_size(2U, value.chars, minor);
+        length += field_size(2U, value.content_bytes, minor);
         if (value.pty_size.has) {
             length += field_size(3U, value.pty_size.value, minor);
         }
@@ -4075,7 +4075,7 @@ template <> struct Codec<wire::ExecWriteRequest> {
         (void)value;
         (void)out;
         field(out, 1U, value.daemon_session_id, minor);
-        field(out, 2U, value.chars, minor);
+        field(out, 2U, value.content_bytes, minor);
         if (value.pty_size.has) {
             field(out, 3U, value.pty_size.value, minor);
         }
@@ -4095,7 +4095,7 @@ template <> struct Codec<wire::ExecWriteRequest> {
             switch (item.id) {
             case 1U:
                 if (seen[0])
-                    return invalid(error, "duplicate ExecWriteRequest.daemon_session_id");
+                    return invalid(error, "duplicate ExecWriteStart.daemon_session_id");
                 seen[0] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -4107,11 +4107,11 @@ template <> struct Codec<wire::ExecWriteRequest> {
                 break;
             case 2U:
                 if (seen[1])
-                    return invalid(error, "duplicate ExecWriteRequest.chars");
+                    return invalid(error, "duplicate ExecWriteStart.content_bytes");
                 seen[1] = true;
-                if (!Codec<std::string>::read(
+                if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
-                        &value.chars,
+                        &value.content_bytes,
                         minor,
                         error
                     ))
@@ -4119,7 +4119,7 @@ template <> struct Codec<wire::ExecWriteRequest> {
                 break;
             case 3U:
                 if (seen[2])
-                    return invalid(error, "duplicate ExecWriteRequest.pty_size");
+                    return invalid(error, "duplicate ExecWriteStart.pty_size");
                 seen[2] = true;
                 if (!Codec<wire::ExecPtySize>::read(
                         View{item.payload, item.length},
@@ -4135,9 +4135,9 @@ template <> struct Codec<wire::ExecWriteRequest> {
             }
         }
         if (!seen[0])
-            return invalid(error, "missing ExecWriteRequest.daemon_session_id");
+            return invalid(error, "missing ExecWriteStart.daemon_session_id");
         if (!seen[1])
-            return invalid(error, "missing ExecWriteRequest.chars");
+            return invalid(error, "missing ExecWriteStart.content_bytes");
         *out = std::move(value);
         return true;
     }

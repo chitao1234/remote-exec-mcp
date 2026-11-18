@@ -25,6 +25,9 @@ fn pilot_messages_round_trip() {
     roundtrip::<remote_exec_proto::wire_contract::Activated>(include_str!(
         "fixtures/wire/activated.json"
     ));
+    roundtrip::<remote_exec_proto::wire_contract::ExecWriteStart>(include_str!(
+        "fixtures/wire/exec_write_start.json"
+    ));
     roundtrip::<ExecOutputChunk>(include_str!("fixtures/wire/output_chunk.json"));
     roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal.json"));
     roundtrip::<SourceTerminal>(include_str!("fixtures/wire/exec_terminal_signalled.json"));

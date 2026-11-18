@@ -179,9 +179,9 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
             fixture,
             minor
         );
-    case MessageKind::ExecWriteRequest:
+    case MessageKind::ExecWriteStart:
         return encode_value<
-            remote_exec::contract::MessageTraits<MessageKind::ExecWriteRequest>::Payload>(
+            remote_exec::contract::MessageTraits<MessageKind::ExecWriteStart>::Payload>(
             fixture,
             minor
         );
@@ -480,9 +480,9 @@ inline Json decode_typed_body_json(
             body,
             minor
         );
-    case MessageKind::ExecWriteRequest:
+    case MessageKind::ExecWriteStart:
         return json_value<
-            remote_exec::contract::MessageTraits<MessageKind::ExecWriteRequest>::Payload>(
+            remote_exec::contract::MessageTraits<MessageKind::ExecWriteStart>::Payload>(
             body,
             minor
         );

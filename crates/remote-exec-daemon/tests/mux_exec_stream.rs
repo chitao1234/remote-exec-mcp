@@ -50,6 +50,210 @@ async fn start_detached(
     response
 }
 
+#[tokio::test]
+async fn stdin_metadata_rejection_does_not_wait_for_body_or_fin() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let mut input = mux
+        .write_request(
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
+                daemon_session_id: "missing-source".into(),
+                content_bytes: 1 << 30,
+                pty_size: None,
+            },
+        )
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "unknown_session")
+    );
+    mux.client.ping(Duration::from_secs(2)).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let response = start_detached(&mux, "printf ready; sleep 30", false).await;
+    let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+    replay_info(&mut output).await;
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecOutputChunk
+    );
+    let mut stop = mux
+        .write_request(
+            MessageKind::ExecStop,
+            &ExecStop {
+                daemon_session_id: response.daemon_session_id.clone(),
+                cause: ExecCloseCause::Stopped,
+            },
+        )
+        .await;
+    let _: ExecStopped = read_response_json(&mut stop, MessageKind::ExecStop)
+        .await
+        .unwrap();
+    let (_, exit) = collect_to_exit(&mut output).await;
+    let metadata = ExecWriteStart {
+        daemon_session_id: response.daemon_session_id.clone(),
+        content_bytes: 0,
+        pty_size: None,
+    };
+    let mut poll = mux
+        .write_request(MessageKind::ExecWriteStart, &metadata)
+        .await;
+    remote_exec_mux::write_frame(&mut poll, MessageKind::RawData, &[])
+        .await
+        .unwrap();
+    poll.shutdown().await.unwrap();
+    let _: ExecControlResponse = read_response_json(&mut poll, MessageKind::ExecWriteStart)
+        .await
+        .unwrap();
+
+    let mut late_poll = mux
+        .write_request(MessageKind::ExecWriteStart, &metadata)
+        .await;
+    remote_exec_mux::write_frame(&mut late_poll, MessageKind::RawData, &[])
+        .await
+        .unwrap();
+    release(
+        &mux,
+        &response.daemon_session_id,
+        ExecReleaseMode::Committed(exit.final_offset),
+    )
+    .await;
+    gone(&mux, &response.daemon_session_id).await;
+    late_poll.shutdown().await.unwrap();
+    let error =
+        read_response_json::<ExecControlResponse>(&mut late_poll, MessageKind::ExecWriteStart)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "unknown_session")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let response = start_detached(
+        &mux,
+        "stty -echo; printf ready; read line; printf 'received:<%s>' \"$line\"",
+        true,
+    )
+    .await;
+    let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+    replay_info(&mut output).await;
+    let (kind, body) = read_frame(&mut output).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    assert_eq!(
+        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+            .unwrap()
+            .text,
+        "ready"
+    );
+    let content = "中\r\n".as_bytes();
+    let mut input = mux
+        .write_request(
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
+                daemon_session_id: response.daemon_session_id.clone(),
+                content_bytes: content.len() as u64,
+                pty_size: None,
+            },
+        )
+        .await;
+    for byte in content {
+        remote_exec_mux::write_frame(&mut input, MessageKind::RawData, &[*byte])
+            .await
+            .unwrap();
+    }
+    input.shutdown().await.unwrap();
+    let written: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteStart)
+        .await
+        .unwrap();
+    assert_eq!(written.daemon_session_id, response.daemon_session_id);
+    let (text, exit) = collect_to_exit(&mut output).await;
+    assert_eq!(text, "received:<中>");
+    release(
+        &mux,
+        &response.daemon_session_id,
+        ExecReleaseMode::Committed(exit.final_offset),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdin_rejects_truncated_and_invalid_utf8_after_partial_input_and_recovers() {
+    use tokio::io::AsyncWriteExt;
+    let fixture =
+        spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
+    let mux = fixture.connect_mux().await;
+    for bytes in [vec![b'x'], vec![0xe4]] {
+        let response = start_detached(&mux, "stty -echo; printf ready; sleep 30", true).await;
+        let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+        replay_info(&mut output).await;
+        assert_eq!(
+            read_frame(&mut output).await.unwrap().0,
+            MessageKind::ExecOutputChunk
+        );
+        let mut input = mux
+            .write_request(
+                MessageKind::ExecWriteStart,
+                &ExecWriteStart {
+                    daemon_session_id: response.daemon_session_id.clone(),
+                    content_bytes: 2,
+                    pty_size: None,
+                },
+            )
+            .await;
+        remote_exec_mux::write_frame(&mut input, MessageKind::RawData, &bytes)
+            .await
+            .unwrap();
+        input.shutdown().await.unwrap();
+        let error =
+            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "bad_request")
+        );
+        // The ordinary prefix may already have reached stdin; explicit abandon
+        // also handles the all-incomplete-codepoint case without waiting for EOF.
+        drop(output);
+        release(
+            &mux,
+            &response.daemon_session_id,
+            ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+        )
+        .await;
+        gone(&mux, &response.daemon_session_id).await;
+    }
+    let next = start_detached(&mux, "printf reused", false).await;
+    let mut output = attach(&mux, &next.daemon_session_id, 0).await;
+    let (text, exit) = collect_to_exit(&mut output).await;
+    assert_eq!(text, "reused");
+    release(
+        &mux,
+        &next.daemon_session_id,
+        ExecReleaseMode::Committed(exit.final_offset),
+    )
+    .await;
+}
+
 #[cfg(unix)]
 async fn replay_info(stream: &mut MuxStream) -> ReplayInfo {
     let (kind, _) = read_frame(stream).await.unwrap();
@@ -192,7 +396,7 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
             .unwrap(),
         ),
         (
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             serde_json::to_value(ExecWriteRequest {
                 daemon_session_id: id.clone(),
                 chars: "x".into(),
@@ -239,7 +443,7 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
     );
     let mut input = owner
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id: id.clone(),
                 chars: "x".into(),
@@ -247,7 +451,7 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
             },
         )
         .await;
-    let _: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteRequest)
+    let _: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteStart)
         .await
         .unwrap();
     let (kind, body) = read_frame(&mut resumed).await.unwrap();
@@ -483,7 +687,7 @@ async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
     .unwrap();
     let mut activity = mux
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &remote_exec_proto::rpc::ExecWriteRequest {
                 daemon_session_id: response.daemon_session_id.clone(),
                 chars: String::new(),
@@ -492,7 +696,7 @@ async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
         )
         .await;
     let _: remote_exec_proto::rpc::ExecControlResponse =
-        read_response_json(&mut activity, MessageKind::ExecWriteRequest)
+        read_response_json(&mut activity, MessageKind::ExecWriteStart)
             .await
             .unwrap();
     std::fs::write(gate, b"done").unwrap();
@@ -570,7 +774,7 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     drop(first);
     let mut control = mux
         .write_request(
-            MessageKind::ExecWriteRequest,
+            MessageKind::ExecWriteStart,
             &ExecWriteRequest {
                 daemon_session_id: response.daemon_session_id.clone(),
                 chars: String::new(),
@@ -579,7 +783,7 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
         )
         .await;
     let retained: ExecControlResponse =
-        read_response_json(&mut control, MessageKind::ExecWriteRequest)
+        read_response_json(&mut control, MessageKind::ExecWriteStart)
             .await
             .unwrap();
     assert_eq!(retained.daemon_session_id, response.daemon_session_id);
@@ -805,16 +1009,19 @@ async fn cancelled_stalled_stdin_retains_owned_stop_and_releases_capacity() {
         read_frame(&mut output).await.unwrap().0,
         MessageKind::ExecOutputChunk
     );
-    let input = mux
+    let mut input = mux
         .write_request(
-            MessageKind::ExecWriteRequest,
-            &ExecWriteRequest {
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
                 daemon_session_id: response.daemon_session_id.clone(),
-                chars: "x".repeat(4 * 1024 * 1024),
+                content_bytes: 4 * 1024 * 1024,
                 pty_size: None,
             },
         )
         .await;
+    remote_exec_mux::write_frame(&mut input, MessageKind::RawData, &vec![b'x'; 64 * 1024])
+        .await
+        .unwrap();
     let (kind, body) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut output))
         .await
         .unwrap()

@@ -139,8 +139,8 @@ Json encode(const ExecStopped& value);
 bool decode(const Json& value, ExecTakeover* out, std::string* error);
 Json encode(const ExecTakeover& value);
 
-bool decode(const Json& value, ExecWriteRequest* out, std::string* error);
-Json encode(const ExecWriteRequest& value);
+bool decode(const Json& value, ExecWriteStart* out, std::string* error);
+Json encode(const ExecWriteStart& value);
 
 bool decode(const Json& value, ExecYieldTime* out, std::string* error);
 Json encode(const ExecYieldTime& value);

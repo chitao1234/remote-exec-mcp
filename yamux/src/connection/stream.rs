@@ -122,6 +122,19 @@ struct AbortControl {
 }
 
 impl AbortHandle {
+    /// Observe reset/full closure independently of a borrowed stream half.
+    ///
+    /// Shares the read-side waker slot with `Stream`: only one read or closure
+    /// observer may be polled at a time for this stream.
+    pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut shared = self.0.shared.lock();
+        if matches!(shared.state(), State::Closed) {
+            return Poll::Ready(());
+        }
+        shared.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     pub fn abort(&self) {
         let mut shared = self.0.shared.lock();
         if !matches!(shared.state(), State::Closed) {

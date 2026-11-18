@@ -129,6 +129,37 @@ bool check_id_tlv_vectors(const std::string& path) {
     return true;
 }
 
+bool check_stdin_start_vectors(const std::string& dir) {
+    std::ifstream input((dir + "/stdin_start_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string name, hex, encoded;
+        if (!(fields >> name) || name[0] == '#')
+            continue;
+        while (fields >> hex)
+            encoded += hex;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(encoded, &bytes))
+            return false;
+        remote_exec::wire::ExecWriteStart value;
+        std::string error;
+        const bool valid = remote_exec::id_tlv::decode(
+            bytes,
+            &value,
+            remote_exec::contract::kMaxProtocolMinor,
+            &error
+        );
+        if (valid != (name.compare(0U, 6U, "valid_") == 0))
+            return false;
+        if (valid && (value.daemon_session_id != "s" || value.content_bytes != 0U))
+            return false;
+    }
+    return true;
+}
+
 bool check_handshake_vectors(const std::string& dir) {
     namespace codec = remote_exec::mux::handshake_codec;
     std::ifstream input((dir + "/handshake_vectors.txt").c_str());
@@ -651,6 +682,7 @@ bool check_typed_vectors(const std::string& dir) {
         CHECK_TYPED(Activated, "activated")
         CHECK_TYPED(FileReadComplete, "file_read_complete")
         CHECK_TYPED(FileWriteStart, "file_write_start")
+        CHECK_TYPED(ExecWriteStart, "exec_write_start")
         CHECK_TYPED(ExecOutputChunk, "output_chunk")
         CHECK_TYPED(ExecOpen, "exec_open_start")
         CHECK_TYPED(ExecOpen, "exec_open_resume")
@@ -882,6 +914,7 @@ int main(int argc, char** argv) {
         ok = passed && ok;
     };
     checked("check_handshake_vectors(dir)", check_handshake_vectors(dir));
+    checked("check_stdin_start_vectors(dir)", check_stdin_start_vectors(dir));
     checked("check_hello_bootstrap_range()", check_hello_bootstrap_range());
     checked("check_fixture_dispatch(dir)", check_fixture_dispatch(dir));
     checked("check_typed_vectors(dir)", check_typed_vectors(dir));

@@ -696,7 +696,7 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
     ] {
         let mut request = mux
             .write_request(
-                MessageKind::ExecWriteRequest,
+                MessageKind::ExecWriteStart,
                 &ExecWriteRequest {
                     daemon_session_id: id.clone(),
                     chars: chars.to_string(),
@@ -707,7 +707,7 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             .await;
         let ack: ExecControlResponse = tokio::time::timeout(
             Duration::from_secs(1),
-            read_response_json(&mut request, MessageKind::ExecWriteRequest),
+            read_response_json(&mut request, MessageKind::ExecWriteStart),
         )
         .await
         .expect("write ACK must be immediate")

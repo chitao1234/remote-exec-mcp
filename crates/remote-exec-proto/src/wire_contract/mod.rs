@@ -16,7 +16,7 @@ mod transfer;
 
 pub use error_context::*;
 pub use exec::{
-    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteRequest,
+    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteStart,
     ExecYieldPolicy, ExecYieldTime,
 };
 pub use exec_authority::*;

@@ -118,19 +118,6 @@ async fn dispatch(
         ));
     }
     match operation {
-        RpcOperation::ExecWrite => {
-            let request = decode::<rpc::ExecWrite>(&body, minor)?;
-            drop(body);
-            let owner = ownership.exec_owner(broker_id)?;
-            let response = remote_exec_host::exec::exec_write_for_owner(
-                state.clone(),
-                request,
-                owner,
-                cancel.clone(),
-            )
-            .await?;
-            encode::<rpc::ExecWrite>(response, minor)
-        }
         RpcOperation::ExecStop => {
             let request = decode::<rpc::ExecStop>(&body, minor)?;
             drop(body);

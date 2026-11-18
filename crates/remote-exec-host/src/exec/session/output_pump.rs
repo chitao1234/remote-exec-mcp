@@ -40,13 +40,36 @@ pub(crate) enum SessionWriter {
         Arc<Mutex<()>>,
     ),
     #[cfg(not(any(unix, windows)))]
-    Pty(Arc<StdMutex<Box<dyn Write + Send>>>),
+    Pty(Arc<StdMutex<Box<dyn Write + Send>>>, Arc<Mutex<()>>),
     #[cfg(windows)]
     WindowsPty(Arc<super::reader::InputWriter>),
     Closed,
 }
 
 impl SessionWriter {
+    pub(crate) async fn acquire(
+        &self,
+        deadline: tokio::time::Instant,
+        output: &SessionOutput,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let serial = match self {
+            #[cfg(unix)]
+            Self::UnixPty(_, serial) => serial.clone(),
+            #[cfg(windows)]
+            Self::WindowsPty(writer) => writer.serial(),
+            #[cfg(not(any(unix, windows)))]
+            Self::Pty(_, serial) => serial.clone(),
+            Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+        };
+        tokio::select! {
+            biased;
+            _ = output.control_cancelled() => anyhow::bail!("session is stopping"),
+            result = tokio::time::timeout_at(deadline, serial.lock_owned()) => {
+                result.map_err(|_| anyhow::anyhow!("session stdin write timed out"))
+            }
+        }
+    }
+
     pub(crate) async fn write(
         &self,
         chars: &str,
@@ -56,13 +79,23 @@ impl SessionWriter {
         if chars.is_empty() {
             return Ok(());
         }
+        let _serial = self.acquire(deadline, output).await?;
+        self.write_unserialized(chars, deadline, output).await
+    }
+
+    /// The finite input owner holds acquire() across all of its data blocks.
+    pub(crate) async fn write_unserialized(
+        &self,
+        chars: &str,
+        deadline: tokio::time::Instant,
+        output: &SessionOutput,
+    ) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             match self {
-                Self::UnixPty(fd, serial) => {
+                Self::UnixPty(fd, _) => {
                     let work = async {
-                        let _serial = serial.lock().await;
                         let mut bytes = chars.as_bytes();
                         while !bytes.is_empty() {
                             let mut ready = fd.writable().await?;
@@ -108,7 +141,11 @@ impl SessionWriter {
             match self {
                 Self::WindowsPty(writer) => {
                     let result = writer
-                        .write(chars.as_bytes(), &output.inner.control_cancel, deadline)
+                        .write_unserialized(
+                            chars.as_bytes(),
+                            &output.inner.control_cancel,
+                            deadline,
+                        )
                         .await;
                     if result.as_ref().is_err_and(|error| {
                         matches!(
@@ -133,7 +170,7 @@ impl SessionWriter {
             let (done, result) = tokio::sync::oneshot::channel();
             let worker = spawn_capture_worker("remote-exec-stdin", move || {
                 let result = match writer {
-                    Self::Pty(writer) => writer
+                    Self::Pty(writer, _) => writer
                         .lock()
                         .map_err(|_| anyhow::anyhow!("session stdin mutex poisoned"))
                         .and_then(|mut writer| {

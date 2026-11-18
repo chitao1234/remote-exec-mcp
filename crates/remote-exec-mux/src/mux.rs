@@ -70,6 +70,12 @@ impl StreamAbortHandle {
     pub fn abort(&self) {
         self.0.abort();
     }
+
+    /// Wait for reset/full closure while no stream read is being polled.
+    /// This observer and stream reads share the read-side waker slot.
+    pub async fn closed(&self) {
+        std::future::poll_fn(|cx| self.0.poll_closed(cx)).await
+    }
 }
 
 /// Aborts on cancellation/error; successful business completion consumes it.
