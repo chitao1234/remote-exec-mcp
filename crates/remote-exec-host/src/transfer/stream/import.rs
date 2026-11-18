@@ -2,10 +2,9 @@
 //!
 //! The destination owns root placement, collision checks, and replace cleanup.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use remote_exec_proto::error::Error as DomainError;
@@ -478,6 +477,68 @@ struct Writer {
     destination_paths: DestinationPaths,
     directory_modes: Vec<Vec<(PathBuf, Option<u32>)>>,
     entries_started: u64,
+    decoder: Option<ChunkDecoder>,
+}
+
+// The sequential writer owns both the context and its scratch until the actual
+// file write completes. Each RawData remains an independent compressed frame.
+struct ChunkDecoder {
+    context: zstd::stream::raw::Decoder<'static>,
+    output: Vec<u8>,
+}
+
+impl ChunkDecoder {
+    fn new() -> Result<Self, TransferError> {
+        let mut context = zstd::stream::raw::Decoder::new().map_err(decompression_error)?;
+        context
+            .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(21))
+            .map_err(decompression_error)?;
+        Ok(Self {
+            context,
+            output: Vec::new(),
+        })
+    }
+
+    fn decode(&mut self, bytes: &[u8], limit: usize) -> Result<&[u8], TransferError> {
+        use zstd::stream::raw::Operation;
+
+        self.context.reinit().map_err(decompression_error)?;
+        let capacity = limit + 1;
+        if self.output.len() < capacity {
+            self.output.resize(capacity, 0);
+        }
+        let mut read = 0;
+        let mut written = 0;
+        loop {
+            let status = self
+                .context
+                .run_on_buffers(&bytes[read..], &mut self.output[written..capacity])
+                .map_err(decompression_error)?;
+            read += status.bytes_read;
+            written += status.bytes_written;
+            if written > limit {
+                return Err(TransferError::limit_exceeded(
+                    "decompressed transfer data exceeds its local byte budget",
+                ));
+            }
+            if status.remaining == 0 {
+                if read == bytes.len() {
+                    return Ok(&self.output[..written]);
+                }
+                // Preserve acceptance of concatenated frames while applying one
+                // output budget to the whole RawData message.
+                self.context.reinit().map_err(decompression_error)?;
+            } else if status.bytes_read == 0 && status.bytes_written == 0 {
+                return Err(TransferError::invalid_sequence(
+                    "transfer decompression failed: incomplete frame",
+                ));
+            }
+        }
+    }
+}
+
+fn decompression_error(error: std::io::Error) -> TransferError {
+    TransferError::invalid_sequence(format!("transfer decompression failed: {error}"))
 }
 
 enum CurrentEntry {
@@ -514,6 +575,7 @@ impl Writer {
             destination_paths: DestinationPaths::default(),
             directory_modes: vec![Vec::new(); root_count],
             entries_started: 0,
+            decoder: None,
         }
     }
 
@@ -761,39 +823,18 @@ impl Writer {
             .checked_sub(self.bytes)
             .ok_or_else(|| TransferError::limit_exceeded("transfer byte budget exhausted"))?;
         let data = match self.plan.compression {
-            TransferCompression::None => Cow::Borrowed(bytes),
+            TransferCompression::None => bytes,
             TransferCompression::Zstd => {
                 let limit = entry_remaining
                     .min(total_remaining)
                     .min(remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES as u64);
-                let mut decoder = zstd::stream::read::Decoder::new(bytes).map_err(|error| {
-                    TransferError::invalid_sequence(format!(
-                        "transfer decompression failed: {error}"
-                    ))
-                })?;
-                // encode_all uses a streaming encoder whose default history
-                // window is larger than its 64 KiB payload. Bound that history
-                // to 2 MiB as well as bounding decoded output below.
-                decoder.window_log_max(21).map_err(|error| {
-                    TransferError::invalid_sequence(format!(
-                        "invalid transfer compression window: {error}"
-                    ))
-                })?;
-                let mut data = Vec::with_capacity(limit.min(4096) as usize);
-                decoder
-                    .take(limit + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|error| {
-                        TransferError::invalid_sequence(format!(
-                            "transfer decompression failed: {error}"
-                        ))
-                    })?;
-                if data.len() as u64 > limit {
-                    return Err(TransferError::limit_exceeded(
-                        "decompressed transfer data exceeds its local byte budget",
-                    ));
+                if self.decoder.is_none() {
+                    self.decoder = Some(ChunkDecoder::new()?);
                 }
-                Cow::Owned(data)
+                self.decoder
+                    .as_mut()
+                    .unwrap()
+                    .decode(bytes, limit as usize)?
             }
         };
         if data.len() as u64 > entry_remaining {
@@ -806,7 +847,7 @@ impl Writer {
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        let mut remaining = data.as_ref();
+        let mut remaining = data;
         while !remaining.is_empty() {
             check_cancel(&self.stop)?;
             let written = match current.file.write(remaining) {

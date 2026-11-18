@@ -28,7 +28,7 @@ pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_TRANSFER_MAX_ENTRIES: u64 = 1_000_000;
 pub const DEFAULT_TRANSFER_MAX_PATH_BYTES: u64 = 32_768;
 /// Each compressed RawData message represents at most one exporter chunk.
-pub const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
+pub const TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(default)]

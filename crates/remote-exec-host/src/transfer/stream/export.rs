@@ -227,6 +227,14 @@ fn stream_prepared(
             "destination root plan does not match source roots",
         ));
     }
+    let mut compressor = match compression {
+        TransferCompression::None => None,
+        TransferCompression::Zstd => Some(zstd::bulk::Compressor::new(3).map_err(|error| {
+            TransferError::internal(format!(
+                "unable to initialize transfer compression: {error}"
+            ))
+        })?),
+    };
     for (index, root) in export.prepared.iter().enumerate() {
         send(
             sender,
@@ -244,7 +252,7 @@ fn stream_prepared(
             index as u32,
             &root.path,
             Path::new(""),
-            compression,
+            &mut compressor,
             sender,
             counters,
             &mut visited,
@@ -262,7 +270,7 @@ fn stream_entry(
     root_index: u32,
     current_path: &Path,
     rel_path: &Path,
-    compression: &TransferCompression,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
     sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
     counters: &mut Counters,
     visited: &mut HashSet<PathBuf>,
@@ -301,7 +309,7 @@ fn stream_entry(
                         root_path,
                         root_index,
                         current_path,
-                        compression,
+                        compressor,
                         sender,
                         counters,
                         visited,
@@ -314,7 +322,7 @@ fn stream_entry(
                         root_index,
                         &rel_text,
                         &target,
-                        compression,
+                        compressor,
                         sender,
                         counters,
                     )?;
@@ -355,7 +363,7 @@ fn stream_entry(
             root_path,
             root_index,
             current_path,
-            compression,
+            compressor,
             sender,
             counters,
             visited,
@@ -370,7 +378,7 @@ fn stream_entry(
             root_index,
             &rel_text,
             &metadata,
-            compression,
+            compressor,
             sender,
             counters,
         )?;
@@ -414,7 +422,7 @@ fn stream_directory(
     root_path: &Path,
     root_index: u32,
     directory_path: &Path,
-    compression: &TransferCompression,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
     sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
     counters: &mut Counters,
     visited: &mut HashSet<PathBuf>,
@@ -439,17 +447,8 @@ fn stream_directory(
             continue;
         }
         stream_entry(
-            export,
-            authority,
-            auth_cache,
-            root_path,
-            root_index,
-            &path,
-            child_rel,
-            compression,
-            sender,
-            counters,
-            visited,
+            export, authority, auth_cache, root_path, root_index, &path, child_rel, compressor,
+            sender, counters, visited,
         )?;
     }
     Ok(())
@@ -462,7 +461,7 @@ fn send_file(
     root_index: u32,
     rel_text: &str,
     metadata: &std::fs::Metadata,
-    compression: &TransferCompression,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
     sender: &mpsc::Sender<Result<ExportEvent, TransferError>>,
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
@@ -484,9 +483,10 @@ fn send_file(
     send(sender, ExportEvent::EntryStart(entry))?;
 
     let mut file = std::fs::File::open(path).map_err(|err| map_source_error(path, err))?;
-    let mut buffer = vec![0u8; EXPORT_CHUNK_BYTES];
+    let mut buffer = Vec::new();
     loop {
         check_receiver(sender)?;
+        buffer.resize(EXPORT_CHUNK_BYTES, 0);
         let read = std::io::Read::read(&mut file, &mut buffer)
             .map_err(|err| map_source_error(path, err))?;
         if read == 0 {
@@ -501,23 +501,18 @@ fn send_file(
                 "transfer exceeds transfer_limits.max_archive_bytes",
             ));
         }
-        let chunk = compress_chunk(compression, &buffer[..read])?;
+        let chunk = if let Some(compressor) = compressor {
+            compressor.compress(&buffer[..read]).map_err(|error| {
+                TransferError::internal(format!("transfer compression failed: {error}"))
+            })?
+        } else {
+            buffer.truncate(read);
+            std::mem::take(&mut buffer)
+        };
         send(sender, ExportEvent::Data(chunk))?;
     }
     send(sender, ExportEvent::EntryEnd)?;
     Ok(())
-}
-
-fn compress_chunk(
-    compression: &TransferCompression,
-    bytes: &[u8],
-) -> Result<Vec<u8>, TransferError> {
-    match compression {
-        TransferCompression::None => Ok(bytes.to_vec()),
-        TransferCompression::Zstd => zstd::stream::encode_all(bytes, 3).map_err(|error| {
-            TransferError::internal(format!("transfer compression failed: {error}"))
-        }),
-    }
 }
 
 fn send_entry_dir(

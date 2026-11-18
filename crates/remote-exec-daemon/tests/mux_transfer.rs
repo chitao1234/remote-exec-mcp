@@ -193,7 +193,10 @@ async fn mux_transfer_into_directory_places_each_source_root() {
     let first = root.join("first.txt");
     let second = root.join("second.txt");
     let destination = root.join("bundle");
-    std::fs::write(&first, "first\n").unwrap();
+    let first_bytes: Vec<u8> = (0..3 * remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES + 17)
+        .map(|index| ((index * 73 + index / 257) % 256) as u8)
+        .collect();
+    std::fs::write(&first, &first_bytes).unwrap();
     std::fs::write(&second, "second\n").unwrap();
 
     let complete = run_transfer(
@@ -208,14 +211,15 @@ async fn mux_transfer_into_directory_places_each_source_root() {
     .await;
 
     assert_eq!(
-        std::fs::read_to_string(destination.join("first.txt")).unwrap(),
-        "first\n"
+        std::fs::read(destination.join("first.txt")).unwrap(),
+        first_bytes
     );
     assert_eq!(
         std::fs::read_to_string(destination.join("second.txt")).unwrap(),
         "second\n"
     );
     assert_eq!(complete.files, 2);
+    assert_eq!(complete.bytes, first_bytes.len() as u64 + 7);
 }
 
 #[tokio::test]

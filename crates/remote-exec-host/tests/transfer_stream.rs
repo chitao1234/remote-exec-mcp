@@ -467,7 +467,11 @@ async fn directory_finalize_failure_retains_earlier_commits_and_completed_file_b
 
 #[tokio::test]
 async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
-    for budget in [1, 32 * 1024] {
+    for budget in [
+        1,
+        32 * 1024,
+        remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES as u64 + 1,
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("expansion");
         let mut context = context();
@@ -487,6 +491,54 @@ async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
         assert_eq!(partial(&error).bytes, 0);
         assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
     }
+}
+
+#[tokio::test]
+async fn compressed_payload_rejects_truncation_and_trailing_garbage_before_writing() {
+    let frame = zstd::bulk::compress(b"complete payload", 3).unwrap();
+    let mut trailing = frame.clone();
+    trailing.extend_from_slice(b"invalid trailing frame");
+    for compressed in [frame[..frame.len() - 1].to_vec(), trailing] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("invalid-compression");
+        let mut open = request(&destination, 1);
+        open.compression = TransferCompression::Zstd;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(16)).await.unwrap();
+        let error = writer.write_data(compressed).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert_eq!(partial(&error).bytes, 0);
+        assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn compressed_payload_preserves_concatenated_frames_and_resets_between_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("frames");
+    let mut open = request(&destination, 1);
+    open.compression = TransferCompression::Zstd;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(11)).await.unwrap();
+    let mut first = zstd::bulk::compress(b"first", 3).unwrap();
+    first.extend(zstd::bulk::compress(b" part", 3).unwrap());
+    writer.write_data(first).await.unwrap();
+    writer
+        .write_data(zstd::bulk::compress(b"!", 3).unwrap())
+        .await
+        .unwrap();
+    writer.end_entry().await.unwrap();
+    assert_eq!(writer.finish().await.unwrap().bytes, 11);
+    assert_eq!(std::fs::read(destination).unwrap(), b"first part!");
 }
 
 #[tokio::test]
