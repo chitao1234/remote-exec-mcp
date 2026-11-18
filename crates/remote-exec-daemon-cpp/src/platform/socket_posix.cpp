@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -292,6 +293,13 @@ int socket_error_option(SOCKET socket, int* socket_error) {
     socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
     return posix_eintr::retry<int>([&]() {
         return getsockopt(socket, SOL_SOCKET, SO_ERROR, socket_error, &socket_error_len);
+    });
+}
+
+int set_socket_nodelay(SOCKET socket) {
+    const int yes = 1;
+    return posix_eintr::retry<int>([&]() {
+        return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     });
 }
 

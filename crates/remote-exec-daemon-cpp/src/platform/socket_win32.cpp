@@ -475,6 +475,17 @@ int socket_error_option(SOCKET socket, int* socket_error) {
 #endif
 }
 
+int set_socket_nodelay(SOCKET socket) {
+    const int yes = 1;
+    return setsockopt(
+        socket,
+        IPPROTO_TCP,
+        TCP_NODELAY,
+        reinterpret_cast<const char*>(&yes),
+        sizeof(yes)
+    );
+}
+
 int set_socket_reuseaddr(SOCKET socket) {
     // Do not use SO_REUSEADDR on Windows: it lets a second socket bind and
     // steal traffic from a live listener. Prefer exclusive address use where

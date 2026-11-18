@@ -46,27 +46,8 @@ inline void connected_pair(SOCKET sockets[2]) {
     TEST_ASSERT(server.valid());
     // Protocol tests deliberately write one-byte fragments. Disable TCP's
     // small-write delay so the transport choice adds no per-fragment sleep.
-    const int enabled = 1;
-    TEST_ASSERT(
-        setsockopt(
-            client.get(),
-            IPPROTO_TCP,
-            TCP_NODELAY,
-            reinterpret_cast<const char*>(&enabled),
-            sizeof(enabled)
-        )
-        == 0
-    );
-    TEST_ASSERT(
-        setsockopt(
-            server.get(),
-            IPPROTO_TCP,
-            TCP_NODELAY,
-            reinterpret_cast<const char*>(&enabled),
-            sizeof(enabled)
-        )
-        == 0
-    );
+    TEST_ASSERT(set_socket_nodelay(client.get()) == 0);
+    TEST_ASSERT(set_socket_nodelay(server.get()) == 0);
     sockets[0] = server.release();
     sockets[1] = client.release();
 #else

@@ -111,6 +111,7 @@ int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned lon
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms);
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms);
 int socket_error_option(SOCKET socket, int* socket_error);
+int set_socket_nodelay(SOCKET socket);
 int set_socket_reuseaddr(SOCKET socket);
 int set_socket_ipv6_only(SOCKET socket);
 int bind_socket(SOCKET socket, const sockaddr* address, socklen_t address_len);

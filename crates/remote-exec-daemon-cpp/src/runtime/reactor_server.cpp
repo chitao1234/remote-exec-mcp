@@ -40,6 +40,12 @@ const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
 const std::size_t MAX_REVERSE_REGISTRATION_BYTES =
     remote_exec::contract::limits::kMaxReverseRegistrationBytes;
 
+bool prepare_mux_socket(SOCKET socket) {
+    // Bulk fragments share the connection with short control/result frames.
+    // Sending a message tail must not wait for an ACK of the preceding data.
+    return socket_set_nonblocking(socket, true) && set_socket_nodelay(socket) == 0;
+}
+
 bool split_host_port(const std::string& address, std::string* host, std::string* service) {
     if (host == nullptr || service == nullptr || address.empty()) {
         return false;
@@ -279,7 +285,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         while (!finished && next_address < addresses.size()) {
             const SocketAddress& address = addresses[next_address++];
             socket.reset(create_socket_cloexec(address.family, address.socktype, address.protocol));
-            if (!socket.valid() || !socket_set_nonblocking(socket.get(), true)) {
+            if (!socket.valid() || !prepare_mux_socket(socket.get())) {
                 socket.reset();
                 continue;
             }
@@ -967,7 +973,7 @@ void ReactorServer::accept_ready() {
             return;
         }
 
-        if (!socket_set_nonblocking(accepted, true)) {
+        if (!prepare_mux_socket(accepted)) {
             close_socket(accepted);
             continue;
         }
