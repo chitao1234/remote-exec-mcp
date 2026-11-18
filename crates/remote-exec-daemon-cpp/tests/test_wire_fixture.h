@@ -5,16 +5,18 @@
 // they never fall back to a default-constructed valid request.
 #include "generated/wire_codecs.h"
 #include "generated/wire_tlv.h"
+#include "mux/handshake_codec.h"
 
 namespace test_wire_fixture {
 using remote_exec::contract::MessageKind;
 
-template <typename T> std::vector<std::uint8_t> encode_value(const Json& fixture) {
+template <typename T>
+std::vector<std::uint8_t> encode_value(const Json& fixture, std::uint16_t minor) {
     T value;
     std::string error;
     if (!remote_exec::wire::decode(fixture, &value, &error))
         return std::vector<std::uint8_t>{0U};
-    return remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor);
+    return remote_exec::id_tlv::encode(value, minor);
 }
 // Public aliases are asserted only in test views; production keeps typed facts.
 inline Json project(Json value) {
@@ -78,97 +80,55 @@ inline Json project(Json value) {
     return value;
 }
 
-template <typename T> Json json_value(const std::vector<std::uint8_t>& body) {
+template <typename T> Json json_value(const std::vector<std::uint8_t>& body, std::uint16_t minor) {
     T value;
     std::string error;
-    if (!remote_exec::id_tlv::decode(
-            body,
-            &value,
-            remote_exec::contract::kMaxProtocolMinor,
-            &error
-        ))
+    if (!remote_exec::id_tlv::decode(body, &value, minor, &error))
         throw std::runtime_error("invalid typed test response: " + error);
     return project(remote_exec::wire::encode(value));
 }
-#define TEST_WIRE_FIXTURE_TYPES(X)                                                                 \
-    X(Error, Error)                                                                                \
-    X(ExecOutputChunk, ExecOutputChunk)                                                            \
-    X(ExecTerminal, SourceTerminal)                                                                \
-    X(ExecProgress, ExecProgress)                                                                  \
-    X(ReplayInfo, ReplayInfo)                                                                      \
-    X(TranscriptOpen, TranscriptOpen)                                                              \
-    X(TranscriptOpenResult, TranscriptOpenResult)                                                  \
-    X(TranscriptAppendHeader, TranscriptAppendHeader)                                              \
-    X(TranscriptAck, TranscriptAck)                                                                \
-    X(TranscriptRead, TranscriptRead)                                                              \
-    X(TranscriptReadResult, TranscriptReadResult)                                                  \
-    X(TranscriptSeal, TranscriptSeal)                                                              \
-    X(ForwardRegister, ForwardRegister)                                                            \
-    X(ForwardRemove, ForwardRemove)                                                                \
-    X(ForwardAccept, ForwardAccept)                                                                \
-    X(ForwardDial, ForwardDial)                                                                    \
-    X(DatagramHeader, DatagramHeader)                                                              \
-    X(ExportOpen, ExportOpen)                                                                      \
-    X(Roots, Roots)                                                                                \
-    X(ImportOpen, ImportOpen)                                                                      \
-    X(TransferAccept, TransferAccept)                                                              \
-    X(RootStart, RootStart)                                                                        \
-    X(EntryStart, EntryStart)                                                                      \
-    X(EntryEnd, EntryEnd)                                                                          \
-    X(TransferComplete, TransferComplete)                                                          \
-    X(ExecOpen, ExecOpen)                                                                          \
-    X(ExecOpened, ExecControlResponse)                                                             \
-    X(ExecWriteRequest, ExecWriteRequest)                                                          \
-    X(ExecWriteResponse, ExecControlResponse)                                                      \
-    X(PatchApplyRequest, PatchApplyRequest)                                                        \
-    X(PatchApplyResponse, PatchApplyResponse)                                                      \
-    X(ImageReadRequest, ImageReadRequest)                                                          \
-    X(ImageReadResponse, ImageReadResponse)                                                        \
-    X(FileReadRequest, FileReadRequest)                                                            \
-    X(FileReadResponse, FileReadResponse)                                                          \
-    X(FileWriteRequest, FileWriteRequest)                                                          \
-    X(FileWriteResponse, FileWriteResponse)                                                        \
-    X(FileEditRequest, FileEditRequest)                                                            \
-    X(FileEditResponse, FileEditResponse)                                                          \
-    X(ForwardRegisterAck, ForwardRegisterAck)                                                      \
-    X(ForwardRemoveAck, ForwardRemoveAck)                                                          \
-    X(ExecTakeover, ExecTakeover)                                                                  \
-    X(ExecGap, GapInfo)                                                                            \
-    X(ExecStop, ExecStop)                                                                          \
-    X(ExecStopped, ExecStopped)                                                                    \
-    X(ExecReadFailure, ExecReadFailure)                                                            \
-    X(ExecRelease, ExecRelease)                                                                    \
-    X(ExecReleased, ExecReleased)                                                                  \
-    X(TranscriptSealed, TranscriptSealed)                                                          \
-    X(Activate, Activate)                                                                          \
-    X(Activated, Activated)
+} // namespace test_wire_fixture
 
-inline std::vector<std::uint8_t> encode(MessageKind kind, const std::string& fixture) {
-    if (kind == MessageKind::Hello || kind == MessageKind::Welcome || kind == MessageKind::RawData)
+#include "generated/wire_fixture.h"
+
+namespace test_wire_fixture {
+// JSON fixtures always describe values. Hello/Welcome use the live bootstrap
+// wrappers; generated encode_typed_body_json deliberately omits that preface.
+// RawData is the sole case in which fixture is already the payload bytes.
+inline std::vector<std::uint8_t> encode_wire_body(MessageKind kind, const std::string& fixture) {
+    if (kind == MessageKind::RawData)
         return std::vector<std::uint8_t>(fixture.begin(), fixture.end());
     const Json value = Json::parse(fixture, nullptr, false);
     if (value.is_discarded())
         return std::vector<std::uint8_t>{0U};
-    switch (kind) {
-#define TEST_ENCODE(kind, type)                                                                    \
-    case MessageKind::kind:                                                                        \
-        return encode_value<remote_exec::wire::type>(value);
-        TEST_WIRE_FIXTURE_TYPES(TEST_ENCODE)
-#undef TEST_ENCODE
-    default:
-        throw std::logic_error("test fixture has unknown message kind");
+    std::string error;
+    if (kind == MessageKind::Hello) {
+        remote_exec::wire::Hello hello;
+        if (!remote_exec::wire::decode(value, &hello, &error))
+            return std::vector<std::uint8_t>{0U};
+        return remote_exec::mux::handshake_codec::encode_hello(hello);
     }
+    if (kind == MessageKind::Welcome) {
+        remote_exec::wire::Welcome welcome;
+        if (!remote_exec::wire::decode(value, &welcome, &error))
+            return std::vector<std::uint8_t>{0U};
+        return remote_exec::mux::handshake_codec::encode_welcome(welcome);
+    }
+    return encode_typed_body_json(kind, value, remote_exec::contract::kMaxProtocolMinor);
 }
 inline Json json(MessageKind kind, const std::vector<std::uint8_t>& body) {
-    switch (kind) {
-#define TEST_DECODE(kind, type)                                                                    \
-    case MessageKind::kind:                                                                        \
-        return json_value<remote_exec::wire::type>(body);
-        TEST_WIRE_FIXTURE_TYPES(TEST_DECODE)
-#undef TEST_DECODE
-    default:
-        throw std::logic_error("expected a structured business frame");
+    if (kind == MessageKind::Hello) {
+        remote_exec::wire::Hello hello;
+        if (!remote_exec::mux::handshake_codec::decode_hello(body, &hello))
+            throw std::runtime_error("invalid Hello wire fixture");
+        return remote_exec::wire::encode(hello);
     }
+    if (kind == MessageKind::Welcome) {
+        remote_exec::wire::Welcome welcome;
+        if (!remote_exec::mux::handshake_codec::decode_welcome(body, &welcome))
+            throw std::runtime_error("invalid Welcome wire fixture");
+        return remote_exec::wire::encode(welcome);
+    }
+    return decode_typed_body_json(kind, body, remote_exec::contract::kMaxProtocolMinor);
 }
-#undef TEST_WIRE_FIXTURE_TYPES
 } // namespace test_wire_fixture

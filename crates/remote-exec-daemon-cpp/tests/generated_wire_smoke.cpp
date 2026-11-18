@@ -13,6 +13,7 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "test_message_traits.h"
+#include "test_wire_fixture.h"
 
 using remote_exec::contract::MessageKind;
 using remote_exec::wire::EntryEnd;
@@ -176,6 +177,70 @@ bool check_hello_bootstrap_range() {
     return encoded == expected && remote_exec::mux::handshake_codec::decode_hello(encoded, &decoded)
            && decoded.broker_id == hello.broker_id && decoded.min_minor == 2U
            && decoded.max_minor == 7U;
+}
+
+bool check_fixture_dispatch(const std::string& dir) {
+    // Every generated kind reaches the fixture adapter. Missing fields may
+    // deliberately produce malformed TLV; a missing kind mapping must throw.
+    for (unsigned id = 0U; id <= 255U; ++id) {
+        MessageKind kind;
+        if (!remote_exec::contract::message_kind_from_id(static_cast<std::uint8_t>(id), &kind)
+            || kind == MessageKind::RawData)
+            continue;
+        try {
+            test_wire_fixture::encode_typed_body_json(kind, Json::object(), 0U);
+        } catch (const std::logic_error&) {
+            return false;
+        }
+    }
+    for (const auto kind : {MessageKind::Hello, MessageKind::Welcome}) {
+        const Json fixture = read_json(
+            dir + (kind == MessageKind::Hello ? "/wire/hello.json" : "/wire/welcome.json")
+        );
+        const auto typed = test_wire_fixture::encode_typed_body_json(kind, fixture, 0U);
+        const auto wire = test_wire_fixture::encode_wire_body(kind, fixture.dump());
+        const std::uint8_t* body;
+        std::size_t size;
+        if (!remote_exec::mux::handshake_codec::prefaced_body(wire, &body, &size)
+            || size != typed.size() || !std::equal(typed.begin(), typed.end(), body)
+            || test_wire_fixture::decode_typed_body_json(kind, typed, 0U) != fixture
+            || test_wire_fixture::json(kind, wire) != fixture)
+            return false;
+        bool rejected_typed_as_wire = false;
+        bool rejected_wire_as_typed = false;
+        try {
+            test_wire_fixture::json(kind, typed);
+        } catch (const std::runtime_error&) {
+            rejected_typed_as_wire = true;
+        }
+        try {
+            test_wire_fixture::decode_typed_body_json(kind, wire, 0U);
+        } catch (const std::runtime_error&) {
+            rejected_wire_as_typed = true;
+        }
+        if (!rejected_typed_as_wire || !rejected_wire_as_typed)
+            return false;
+    }
+    const Json control = {
+        {"daemon_session_id", "source"},
+        {"daemon_instance_id", "instance"},
+        {"warnings", Json::array()}
+    };
+    if (test_wire_fixture::encode_typed_body_json(MessageKind::ExecOpened, control, 0U)
+        != test_wire_fixture::encode_typed_body_json(MessageKind::ExecWriteResponse, control, 0U))
+        return false;
+    const std::vector<std::uint8_t> raw = {0U, 255U, '"', '\\', '\n'};
+    const std::string raw_fixture(raw.begin(), raw.end());
+    if (test_wire_fixture::encode_wire_body(MessageKind::RawData, raw_fixture) != raw
+        || test_wire_fixture::encode_wire_body(MessageKind::FileReadRequest, "{}")
+               != std::vector<std::uint8_t>{0U})
+        return false;
+    try {
+        test_wire_fixture::decode_typed_body_json(MessageKind::RawData, raw, 0U);
+        return false;
+    } catch (const std::logic_error&) {
+        return true;
+    }
 }
 
 bool check_fixed_error_vectors(const std::string& dir) {
@@ -596,6 +661,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok = check_handshake_vectors(dir) && ok;
     ok = check_hello_bootstrap_range() && ok;
+    ok = check_fixture_dispatch(dir) && ok;
     ok = check_typed_vectors(dir) && ok;
     ok = check_minor_evolution_vectors(dir) && ok;
     ok = check_fixed_error_vectors(dir) && ok;

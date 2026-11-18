@@ -232,7 +232,7 @@ bool wait_event(
 }
 
 std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& body) {
-    return remote_exec::mux::encode_envelope(kind, test_wire_fixture::encode(kind, body));
+    return remote_exec::mux::encode_envelope(kind, test_wire_fixture::encode_wire_body(kind, body));
 }
 
 std::string hello_body(const std::string& broker) {
@@ -240,7 +240,7 @@ std::string hello_body(const std::string& broker) {
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = broker;
-    return bytes_string(remote_exec::mux::handshake_codec::encode_hello(hello));
+    return remote_exec::wire::encode(hello).dump();
 }
 
 remote_exec::wire::Welcome decode_welcome(const std::vector<std::uint8_t>& body) {
