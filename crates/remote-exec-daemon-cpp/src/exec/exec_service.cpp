@@ -113,7 +113,7 @@ struct ExecControlWork {
     std::shared_ptr<MuxConnectionLease> lease;
     std::size_t offset = 0U;
     Phase phase = Phase::Queued;
-    EventLoop::TimerId timer = 0U;
+    EventLoop::Timer timer;
 };
 struct ExecStartWork {
     remote_exec::wire::ExecStartRequest request;
@@ -177,7 +177,7 @@ struct ExecRetirementWork {
     Policy policy = Policy::Committed;
     enum class Phase { Waiting, Deleting, Retry };
     Phase phase = Phase::Waiting;
-    EventLoop::TimerId retry = 0U;
+    EventLoop::Timer retry;
     std::vector<std::function<void(bool)>> done;
 };
 struct ExecSession {
@@ -205,7 +205,7 @@ struct ExecSession {
     std::shared_ptr<const remote_exec::wire::Error> capture_failure;
     int output_fd = -1;
     bool output_registered = false;
-    EventLoop::TimerId drain_timer = 0U;
+    EventLoop::Timer drain_timer;
     std::string decode_carry;
     std::thread exit_waiter;
     std::deque<std::shared_ptr<ExecControlWork>> controls;
@@ -594,7 +594,9 @@ std::shared_ptr<ExecRequestInterest> ExecService::write_async(
         const std::weak_ptr<ExecSession> weak = session;
         work->timer = session_loop_->add_timer(
             platform::monotonic_ms() + std::min(timeout_ms, stdin_write_timeout_ms_),
-            [this, weak, work]() {
+            [this, weak, work](EventLoop::TimerKey fired) {
+                if (!work->timer.consume(fired))
+                    return;
                 work->interest->cancelled.store(true);
                 if (const auto held = weak.lock()) {
                     if (!held->controls.empty() && held->controls.front() == work
@@ -757,7 +759,6 @@ void ExecService::abandon_output(const std::shared_ptr<ExecSession>& session) {
     detach_output(session);
     if (session->drain_timer) {
         session_loop_->cancel_timer(session->drain_timer);
-        session->drain_timer = 0U;
     }
     session->output->mark_discard();
     if (session->reader)
@@ -931,9 +932,9 @@ void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session)
             if (!session->output_eof && !session->output->discarded())
                 session->drain_timer = session_loop_->add_timer(
                     platform::monotonic_ms() + EXIT_DRAIN_IDLE_MS,
-                    [this, session]() {
-                        session->drain_timer = 0U;
-                        cleanup_process(session);
+                    [this, session](EventLoop::TimerKey fired) {
+                        if (session->drain_timer.consume(fired))
+                            cleanup_process(session);
                     }
                 );
             else
@@ -1109,9 +1110,9 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
                 work->phase = ExecRetirementWork::Phase::Retry;
                 work->retry = session_loop_->add_timer(
                     platform::monotonic_ms() + RETIREMENT_RETRY_MS,
-                    [this, session, work]() {
-                        work->retry = 0U;
-                        finish_retirement(session);
+                    [this, session, work](EventLoop::TimerKey fired) {
+                        if (work->retry.consume(fired))
+                            finish_retirement(session);
                     }
                 );
                 return;
@@ -1181,6 +1182,9 @@ void ExecService::cancel_all() {
         sessions_.clear();
     }
     for (const auto& session : sessions) {
+        session->drain_timer.cancel();
+        for (const auto& control : session->controls)
+            control->timer.cancel();
         if (session->retirement && session->retirement->retry)
             session_loop_->cancel_timer(session->retirement->retry);
         if (session->reader)

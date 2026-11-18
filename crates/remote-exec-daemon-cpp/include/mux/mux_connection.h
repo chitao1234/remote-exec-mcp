@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "core/event_loop.h"
 #include "core/stream.h"
 #include "mux/mux_session.h"
 #include "mux/yamux.h"
@@ -137,8 +138,8 @@ private:
     std::map<std::uint32_t, Outbound> pending_;
     bool started_;
     bool closed_;
-    std::uint64_t setup_timer_;
-    std::uint64_t liveness_timer_;
+    EventLoop::Timer setup_timer_;
+    EventLoop::Timer liveness_timer_;
     std::uint32_t ping_sequence_;
     std::uint32_t pending_ping_;
     unsigned long missed_pongs_;

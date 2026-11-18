@@ -61,7 +61,7 @@ public:
 private:
     typedef std::tuple<std::string, std::string, bool> Key;
     void schedule_sweep();
-    void sweep_expired();
+    void sweep_expired(EventLoop::TimerKey fired);
     void expire_detached_locked(std::uint64_t now_ms);
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;
@@ -70,7 +70,7 @@ private:
     std::weak_ptr<MuxForwardRegistry> self_;
     BasicMutex mutex_;
     std::map<Key, std::shared_ptr<MuxForwardRole>> entries_;
-    std::uint64_t sweep_timer_;
+    EventLoop::Timer sweep_timer_;
     bool stopping_;
 };
 

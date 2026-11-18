@@ -19,6 +19,7 @@
 
 #include "core/byte_buffer.h"
 #include "core/event_loop.h"
+#include "core/event_loop_timer_queue.h"
 #include "mux/handshake_codec.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
@@ -249,6 +250,77 @@ void test_shutdown_waits_for_each_shards_owner_cleanup() {
     TEST_ASSERT(returned.load());
 }
 
+void test_timer_cancellation_and_arm_identity() {
+    const auto queue = std::make_shared<EventLoopTimerQueue>();
+    bool cancelled_fired = false;
+    EventLoop::Timer second;
+    auto first = queue->add(0U, [&](EventLoop::TimerKey) { TEST_ASSERT(second.cancel()); });
+    second = queue->add(0U, [&](EventLoop::TimerKey) { cancelled_fired = true; });
+    std::vector<EventLoop::TimerKey> due;
+    queue->collect_due(0U, &due);
+    TEST_ASSERT(due.size() == 2U);
+    for (const auto key : due) {
+        auto callback = queue->claim(key);
+        if (callback)
+            callback(key);
+    }
+    TEST_ASSERT(!cancelled_fired);
+    TEST_ASSERT(!second.cancel());
+
+    // An arm which has already been claimed must not consume its replacement.
+    EventLoop::Timer slot;
+    unsigned consumed = 0U;
+    auto action = [&](EventLoop::TimerKey key) {
+        if (slot.consume(key))
+            ++consumed;
+    };
+    slot = queue->add(0U, action);
+    queue->collect_due(0U, &due);
+    TEST_ASSERT(due.size() == 1U);
+    const auto old_key = due.front();
+    auto old_callback = queue->claim(old_key);
+    slot = queue->add(1U, action);
+    old_callback(old_key);
+    TEST_ASSERT(consumed == 0U && slot);
+    queue->collect_due(1U, &due);
+    const auto new_key = due.front();
+    queue->claim(new_key)(new_key);
+    TEST_ASSERT(consumed == 1U && !slot);
+
+    // Releasing a cancelled callback can cancel another registration. This
+    // destructor must run outside the timer queue's mutex.
+    struct CancelOnDrop {
+        EventLoop::Timer* other;
+        ~CancelOnDrop() { other->cancel(); }
+    };
+    auto other = queue->add(100U, [](EventLoop::TimerKey) {});
+    auto probe = std::make_shared<CancelOnDrop>();
+    probe->other = &other;
+    std::weak_ptr<CancelOnDrop> released = probe;
+    auto timer = queue->add(100U, [probe](EventLoop::TimerKey) {});
+    probe.reset();
+    TEST_ASSERT(timer.cancel());
+    TEST_ASSERT(released.expired() && !other);
+    queue->collect_due(100U, &due);
+    TEST_ASSERT(due.empty());
+}
+
+void test_timer_added_to_an_idle_loop_wakes_it() {
+    EventLoop loop;
+    std::atomic<bool> fired(false);
+    std::thread runner([&]() { loop.run(); });
+    // No periodic timer or posted work can rescue a missing deadline wake.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto timer = loop.add_timer(platform::monotonic_ms() + 10U, [&](EventLoop::TimerKey) {
+        fired.store(true);
+        loop.stop();
+    });
+    const bool woke = test_assert::wait_until_true(fired, 2000U);
+    loop.stop();
+    runner.join();
+    TEST_ASSERT(woke);
+}
+
 void test_event_loop() {
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -269,7 +341,9 @@ void test_event_loop() {
 
     std::thread loop_thread([&]() { loop.run(); });
 
-    loop.add_timer(platform::monotonic_ms() + 20U, [&]() { timer_fired.store(true); });
+    auto timer = loop.add_timer(platform::monotonic_ms() + 20U, [&](EventLoop::TimerKey) {
+        timer_fired.store(true);
+    });
     loop.post([&]() { post_fired.store(true); });
 
     const char byte = 'x';
@@ -294,18 +368,21 @@ void test_event_loop() {
 
         ~LoopCallbackProbe() {
             loop->remove(fd);
-            loop->cancel_timer(0U);
+            timer.cancel();
         }
 
         EventLoop* loop;
         SOCKET fd;
+        EventLoop::Timer timer;
     };
+    EventLoop::Timer doomed_timer;
     {
         EventLoop doomed;
         TEST_ASSERT(doomed.valid());
         std::shared_ptr<LoopCallbackProbe> probe(new LoopCallbackProbe(&doomed, probe_fds[0]));
         TEST_ASSERT(doomed.add(probe_fds[0], IO_READ, [probe](int) {}));
-        doomed.add_timer(platform::monotonic_ms() + 1000U, [probe]() {});
+        doomed_timer =
+            doomed.add_timer(platform::monotonic_ms() + 1000U, [probe](EventLoop::TimerKey) {});
         doomed.post([probe]() {});
     }
     close_socket(probe_fds[0]);
@@ -320,6 +397,8 @@ int main(int argc, char** argv) {
         return 2;
     test_socket_capacity_and_thread_configuration();
     test_byte_buffer();
+    test_timer_cancellation_and_arm_identity();
+    test_timer_added_to_an_idle_loop_wakes_it();
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
     test_shutdown_waits_for_each_shards_owner_cleanup();

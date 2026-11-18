@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/config.h"
+#include "core/event_loop.h"
 #include "core/stream.h"
 #include "exec/transcript_store.h"
 #include "platform/basic_mutex.h"
@@ -90,8 +91,8 @@ private:
     bool finalized_;
     bool reverse_mux_active_;
     bool reverse_mux_connect_in_progress_;
-    std::uint64_t reverse_retry_timer_;
-    std::uint64_t transcript_maintenance_timer_ = 0U;
+    EventLoop::Timer reverse_retry_timer_;
+    EventLoop::Timer transcript_maintenance_timer_;
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
 #ifdef REMOTE_EXEC_CPP_TESTING

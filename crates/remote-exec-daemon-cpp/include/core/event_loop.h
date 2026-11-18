@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <utility>
 
 #include "platform/socket.h"
 
@@ -12,13 +13,46 @@ enum EventInterest {
     IO_WRITE = 2,
 };
 
+struct EventLoopTimerQueue;
+
 // Single-owner readiness loop. Descriptor state (add/remove/interest) is only
 // touched by the loop thread; post(), stop(), and timer cancellation are safe
 // from other threads. Destructors release all callbacks before loop state is
 // torn down, so captured objects may call remove() or cancel_timer() safely.
 class EventLoop {
 public:
-    typedef std::uint64_t TimerId;
+    struct TimerKey {
+        TimerKey() : deadline(0U), id(0U) {}
+        TimerKey(std::uint64_t when, std::uint64_t identity) : deadline(when), id(identity) {}
+        bool operator==(const TimerKey& other) const {
+            return deadline == other.deadline && id == other.id;
+        }
+        std::uint64_t deadline;
+        std::uint64_t id;
+    };
+
+    // One owner holds the current arm. Cancelling prevents a callback which has
+    // not been claimed, including one already listed as due on the loop.
+    class Timer {
+    public:
+        Timer() = default;
+        ~Timer();
+        Timer(Timer&& other) noexcept;
+        Timer& operator=(Timer&& other) noexcept;
+        explicit operator bool() const { return key_.id != 0U; }
+        bool cancel();
+        // A callback consumes only its own arm, never a replacement timer.
+        bool consume(TimerKey fired);
+        Timer(const Timer&) = delete;
+        Timer& operator=(const Timer&) = delete;
+
+    private:
+        friend struct EventLoopTimerQueue;
+        Timer(std::weak_ptr<EventLoopTimerQueue> queue, TimerKey key)
+            : queue_(std::move(queue)), key_(key) {}
+        std::weak_ptr<EventLoopTimerQueue> queue_;
+        TimerKey key_;
+    };
 
     // capacity is the maximum number of watched sockets. Zero selects the
     // backend default; the Windows backend chunks large loops across multiple
@@ -37,8 +71,8 @@ public:
     bool set_interest(SOCKET fd, int interest);
     void remove(SOCKET fd);
     void post(const std::function<void()>& fn);
-    TimerId add_timer(std::uint64_t deadline_ms, const std::function<void()>& fn);
-    void cancel_timer(TimerId id);
+    Timer add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn);
+    bool cancel_timer(Timer& timer) { return timer.cancel(); }
     void run();
     void stop();
 

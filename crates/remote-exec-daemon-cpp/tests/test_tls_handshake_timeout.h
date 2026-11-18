@@ -112,7 +112,8 @@ inline bool stream_operation(
             loop.post([&]() { step(IO_READ | IO_WRITE); });
     };
     TEST_ASSERT(loop.add(stream->native_fd(), IO_READ | IO_WRITE, step));
-    loop.add_timer(platform::monotonic_ms() + 3000U, [&]() { loop.stop(); });
+    auto timer =
+        loop.add_timer(platform::monotonic_ms() + 3000U, [&](EventLoop::TimerKey) { loop.stop(); });
     loop.post([&]() { step(IO_READ | IO_WRITE); });
     loop.run();
     loop.remove(stream->native_fd());
@@ -153,9 +154,9 @@ inline bool native_ping(const std::shared_ptr<Stream>& stream) {
 inline void wait_past_handshake_deadline(RunningServer& running) {
     const auto elapsed = std::make_shared<std::promise<void>>();
     auto delayed = elapsed->get_future();
-    running.server.loop_for_testing(0U)->add_timer(
+    auto timer = running.server.loop_for_testing(0U)->add_timer(
         platform::monotonic_ms() + running.server.config().tls_handshake_timeout_ms * 2U,
-        [elapsed]() { elapsed->set_value(); }
+        [elapsed](EventLoop::TimerKey) { elapsed->set_value(); }
     );
     TEST_ASSERT(delayed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 }

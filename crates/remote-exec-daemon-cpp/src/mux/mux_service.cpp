@@ -152,7 +152,7 @@ void MuxService::close_all() {
         active_.clear();
         listener_connections_.clear();
         reverse_closed_.clear();
-        for (const auto& entry : current_) {
+        for (auto& entry : current_) {
             ownership_->expire_owner(entry.second.owner);
             if (entry.second.lease)
                 entry.second.lease->valid.store(false);
@@ -220,7 +220,6 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
         current.lease = installed;
         current.connection_id = id;
         current.deadline_ms = 0U;
-        current.timer = 0U;
     }
     if (expired)
         evict_owner(expired);
@@ -232,7 +231,8 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
 void MuxService::expire_owner(
     const std::string& principal,
     const std::shared_ptr<MuxBrokerOwner>& owner,
-    std::uint64_t now_ms
+    std::uint64_t now_ms,
+    EventLoop::TimerKey fired
 ) {
     {
         BasicLockGuard lock(mutex_);
@@ -242,6 +242,8 @@ void MuxService::expire_owner(
             || now_ms < found->second.deadline_ms) {
             return;
         }
+        if (fired.id && !found->second.timer.consume(fired))
+            return;
         ownership_->expire_owner(owner);
         if (found->second.timer && !loops_.empty()) {
             loops_[0]->cancel_timer(found->second.timer);
@@ -323,10 +325,12 @@ void MuxService::on_closed(std::uint64_t id) {
             if (!loops_.empty()) {
                 const auto principal = entry.first;
                 const auto owner = current.owner;
-                current.timer =
-                    loops_[0]->add_timer(current.deadline_ms, [this, principal, owner]() {
-                        expire_owner(principal, owner, platform::monotonic_ms());
-                    });
+                current.timer = loops_[0]->add_timer(
+                    current.deadline_ms,
+                    [this, principal, owner](EventLoop::TimerKey fired) {
+                        expire_owner(principal, owner, platform::monotonic_ms(), fired);
+                    }
+                );
             }
         }
     }

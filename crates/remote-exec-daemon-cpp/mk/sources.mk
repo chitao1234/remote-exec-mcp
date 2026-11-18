@@ -187,6 +187,7 @@ SOCKET_WINDOWS_SRCS = \
 
 REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/byte_buffer.cpp \
+	$(SOURCE_PREFIX)src/core/event_loop_timer.cpp \
 	$(SOURCE_PREFIX)src/core/event_loop_posix.cpp \
 	$(SOURCE_PREFIX)src/core/event_loop_win32.cpp \
 	$(SOURCE_PREFIX)src/core/socket_stream.cpp \
@@ -317,6 +318,7 @@ WINDOWS_PATH_AUTHORITY_TEST_SRCS = \
 	$(WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR)
 
 EXEC_REPLAY_RUNTIME_SRCS = \
+	$(SOURCE_PREFIX)src/core/event_loop_timer.cpp \
 	$(SOURCE_PREFIX)src/core/event_loop_posix.cpp \
 	$(SOURCE_PREFIX)src/core/event_loop_win32.cpp \
 	$(SOURCE_PREFIX)src/core/blocking_pool.cpp

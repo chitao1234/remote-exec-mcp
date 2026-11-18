@@ -115,8 +115,9 @@ private:
         remote_exec::contract::MessageKind kind,
         const std::vector<std::uint8_t>& body
     );
-    void on_rpc_timeout(std::uint32_t stream_id);
-    void on_preface_timeout(std::uint32_t stream_id);
+    void on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
+    void on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
+    bool consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey fired);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
     void dispatch_request(
@@ -206,7 +207,7 @@ private:
     std::vector<std::uint8_t> handshake_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
-    std::map<std::uint32_t, EventLoop::TimerId> rpc_timers_;
+    std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
     std::map<std::uint32_t, std::shared_ptr<TransferExportState>> transfer_exports_;

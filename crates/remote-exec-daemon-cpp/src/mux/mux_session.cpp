@@ -246,13 +246,15 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     streams_[stream_id] = StreamState();
     if (options_.loop != nullptr) {
         const std::weak_ptr<MuxSession> weak = shared_from_this();
-        rpc_timers_[stream_id] =
-            options_.loop->add_timer(platform::monotonic_ms() + 10000U, [weak, stream_id]() {
+        rpc_timers_[stream_id] = options_.loop->add_timer(
+            platform::monotonic_ms() + 10000U,
+            [weak, stream_id](EventLoop::TimerKey fired) {
                 const std::shared_ptr<MuxSession> self = weak.lock();
                 if (self) {
-                    self->on_preface_timeout(stream_id);
+                    self->on_preface_timeout(stream_id, fired);
                 }
-            });
+            }
+        );
     }
 }
 
@@ -442,7 +444,7 @@ void MuxSession::on_connection_closed() {
         return;
     closed_ = true;
     if (options_.loop != nullptr) {
-        for (std::map<std::uint32_t, EventLoop::TimerId>::const_iterator it = rpc_timers_.begin();
+        for (std::map<std::uint32_t, EventLoop::Timer>::iterator it = rpc_timers_.begin();
              it != rpc_timers_.end();
              ++it) {
             options_.loop->cancel_timer(it->second);
@@ -656,12 +658,14 @@ void MuxSession::handle_forward_register(
     streams_[stream_id].registering_role = registration.role;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::uint64_t timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
-    rpc_timers_[stream_id] =
-        options_.loop->add_timer(platform::monotonic_ms() + timeout, [weak, stream_id]() {
+    rpc_timers_[stream_id] = options_.loop->add_timer(
+        platform::monotonic_ms() + timeout,
+        [weak, stream_id](EventLoop::TimerKey fired) {
             const auto self = weak.lock();
             if (self)
-                self->on_rpc_timeout(stream_id);
-        });
+                self->on_rpc_timeout(stream_id, fired);
+        }
+    );
     forward_->register_forward_async(
         registration,
         [weak, stream_id](const remote_exec::wire::ForwardRegisterAck& ack) {
@@ -707,12 +711,14 @@ void MuxSession::handle_forward_remove(
     }
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::uint64_t timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
-    rpc_timers_[stream_id] =
-        options_.loop->add_timer(platform::monotonic_ms() + timeout, [weak, stream_id]() {
+    rpc_timers_[stream_id] = options_.loop->add_timer(
+        platform::monotonic_ms() + timeout,
+        [weak, stream_id](EventLoop::TimerKey fired) {
             const auto self = weak.lock();
             if (self)
-                self->on_rpc_timeout(stream_id);
-        });
+                self->on_rpc_timeout(stream_id, fired);
+        }
+    );
     forward_->remove_forward_async(removal.forward_id, [weak, stream_id, removal]() {
         const auto self = weak.lock();
         if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
@@ -943,14 +949,15 @@ void MuxSession::dispatch_typed_rpc(
     const std::uint64_t timeout_ms =
         static_cast<std::uint64_t>(options_.config->request_timeout_ms);
     std::weak_ptr<MuxSession> weak = shared_from_this();
-    const EventLoop::TimerId timer =
-        options_.loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+    rpc_timers_[stream_id] = options_.loop->add_timer(
+        platform::monotonic_ms() + timeout_ms,
+        [weak, stream_id](EventLoop::TimerKey fired) {
             std::shared_ptr<MuxSession> self = weak.lock();
             if (self) {
-                self->on_rpc_timeout(stream_id);
+                self->on_rpc_timeout(stream_id, fired);
             }
-        });
-    rpc_timers_[stream_id] = timer;
+        }
+    );
 
     const auto interest = std::make_shared<ExecRequestInterest>();
     const auto lease = options_.connection_lease;
@@ -994,8 +1001,9 @@ void MuxSession::dispatch_typed_rpc(
     }
 }
 
-void MuxSession::on_preface_timeout(std::uint32_t stream_id) {
-    rpc_timers_.erase(stream_id);
+void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired) {
+    if (!consume_rpc_timer(stream_id, fired))
+        return;
     const auto it = streams_.find(stream_id);
     if (closed_ || it == streams_.end() || it->second.handled) {
         return;
@@ -1006,8 +1014,9 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id) {
     }
 }
 
-void MuxSession::on_rpc_timeout(std::uint32_t stream_id) {
-    rpc_timers_.erase(stream_id);
+void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired) {
+    if (!consume_rpc_timer(stream_id, fired))
+        return;
     const auto starting = exec_attaches_.find(stream_id);
     if (starting != exec_attaches_.end() && starting->second->startup) {
         send_error(
@@ -1036,8 +1045,16 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id) {
     streams_.erase(stream_id);
 }
 
+bool MuxSession::consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey fired) {
+    const auto it = rpc_timers_.find(stream_id);
+    if (it == rpc_timers_.end() || !it->second.consume(fired))
+        return false;
+    rpc_timers_.erase(it);
+    return true;
+}
+
 void MuxSession::cancel_rpc_timer(std::uint32_t stream_id) {
-    std::map<std::uint32_t, EventLoop::TimerId>::iterator it = rpc_timers_.find(stream_id);
+    std::map<std::uint32_t, EventLoop::Timer>::iterator it = rpc_timers_.find(stream_id);
     if (it == rpc_timers_.end()) {
         return;
     }
@@ -1392,13 +1409,15 @@ void MuxSession::dispatch_exec(
     std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
     if (start_request || !write->chars.empty() || write->pty_size.has) {
-        rpc_timers_[stream_id] =
-            loop->add_timer(platform::monotonic_ms() + timeout_ms, [weak, stream_id]() {
+        rpc_timers_[stream_id] = loop->add_timer(
+            platform::monotonic_ms() + timeout_ms,
+            [weak, stream_id](EventLoop::TimerKey fired) {
                 std::shared_ptr<MuxSession> self = weak.lock();
                 if (self) {
-                    self->on_rpc_timeout(stream_id);
+                    self->on_rpc_timeout(stream_id, fired);
                 }
-            });
+            }
+        );
     }
     const auto owning_broker = options_.broker_owner;
     const std::shared_ptr<ExecStartup> startup =
@@ -1588,11 +1607,13 @@ void MuxSession::dispatch_exec_control(
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
     const auto timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
-    rpc_timers_[stream_id] =
-        loop->add_timer(platform::monotonic_ms() + timeout, [weak, stream_id]() {
+    rpc_timers_[stream_id] = loop->add_timer(
+        platform::monotonic_ms() + timeout,
+        [weak, stream_id](EventLoop::TimerKey fired) {
             if (const auto self = weak.lock())
-                self->on_rpc_timeout(stream_id);
-        });
+                self->on_rpc_timeout(stream_id, fired);
+        }
+    );
     const auto done = [weak, loop, stream_id, releasing](const ExecRpcOutcome& outcome) {
         loop->post([weak, stream_id, releasing, outcome]() {
             const auto self = weak.lock();

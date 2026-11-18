@@ -156,7 +156,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     ReverseConn(ReactorServer* server_value, std::uint64_t id_value)
         : server(server_value), id(id_value), socket(), stream(), state(Connecting), candidates(),
           next_candidate(0U), addresses(), next_address(0U), generation(0U),
-          registration_offset(0U), timer(0U), timer_armed(false), finished(false) {}
+          registration_offset(0U), finished(false) {}
 
     ~ReverseConn() {
         // The owning loop may already be mid-destruction. Never call back into
@@ -574,11 +574,11 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         std::weak_ptr<ReverseConn> weak = shared_from_this();
         const auto timeout = state == Handshaking ? server->config_.tls_handshake_timeout_ms
                                                   : REVERSE_REGISTRATION_TIMEOUT_MS;
-        timer =
-            server->loops_[0]->add_timer(platform::monotonic_deadline_after_ms(timeout), [weak]() {
+        timer = server->loops_[0]->add_timer(
+            platform::monotonic_deadline_after_ms(timeout),
+            [weak](EventLoop::TimerKey fired) {
                 std::shared_ptr<ReverseConn> conn = weak.lock();
-                if (conn) {
-                    conn->timer_armed = false;
+                if (conn && conn->timer.consume(fired)) {
                     conn->fail(
                         conn->state == Handshaking
                             ? "reverse TLS handshake timed out"
@@ -586,19 +586,11 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                         false
                     );
                 }
-            });
-        timer_armed = true;
+            }
+        );
     }
 
-    void cancel_timer() {
-        if (!timer_armed) {
-            return;
-        }
-        if (server != nullptr && !server->loops_.empty()) {
-            server->loops_[0]->cancel_timer(timer);
-        }
-        timer_armed = false;
-    }
+    void cancel_timer() { timer.cancel(); }
 
     ReactorServer* server;
     std::uint64_t id;
@@ -613,8 +605,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     std::string registration;
     std::size_t registration_offset;
     std::string ack;
-    EventLoop::TimerId timer;
-    bool timer_armed;
+    EventLoop::Timer timer;
     bool finished;
 };
 
@@ -623,8 +614,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
       mux_rpc_(), mux_(), listener_(), connections_mutex_(), shard_connections_(), next_shard_(0U),
       next_connection_id_(1U), bound_port_(0U), listener_paused_(false), finalized_(false),
-      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), reverse_retry_timer_(0U),
-      next_reverse_id_(1U) {
+      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), next_reverse_id_(1U) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -826,15 +816,17 @@ void ReactorServer::request_stop() {
 }
 
 void ReactorServer::schedule_transcript_maintenance() {
-    if (!transcript_store_ || shutting_down_.load() || transcript_maintenance_timer_ != 0U)
+    if (!transcript_store_ || shutting_down_.load() || transcript_maintenance_timer_)
         return;
     const auto interval = std::max<std::uint64_t>(
         1U,
         std::min<std::uint64_t>(60000U, config_.exec_output_ttl_seconds * 1000U)
     );
-    transcript_maintenance_timer_ =
-        loops_[0]->add_timer(platform::monotonic_ms() + interval, [this]() {
-            transcript_maintenance_timer_ = 0U;
+    transcript_maintenance_timer_ = loops_[0]->add_timer(
+        platform::monotonic_ms() + interval,
+        [this](EventLoop::TimerKey fired) {
+            if (!transcript_maintenance_timer_.consume(fired))
+                return;
             if (shutting_down_.load())
                 return;
             const auto work = mux_->transcript_maintenance();
@@ -844,22 +836,26 @@ void ReactorServer::schedule_transcript_maintenance() {
                     loop->post([this]() { schedule_transcript_maintenance(); });
                 }))
                 schedule_transcript_maintenance();
-        });
+        }
+    );
 }
 
 void ReactorServer::schedule_reverse_connect() {
     if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()
-        || reverse_mux_active_ || reverse_mux_connect_in_progress_ || reverse_retry_timer_ != 0U) {
+        || reverse_mux_active_ || reverse_mux_connect_in_progress_ || reverse_retry_timer_) {
         return;
     }
-    reverse_retry_timer_ =
-        loops_[0]->add_timer(platform::monotonic_ms() + config_.reverse_reconnect_ms, [this]() {
-            reverse_retry_timer_ = 0U;
+    reverse_retry_timer_ = loops_[0]->add_timer(
+        platform::monotonic_ms() + config_.reverse_reconnect_ms,
+        [this](EventLoop::TimerKey fired) {
+            if (!reverse_retry_timer_.consume(fired))
+                return;
             if (!shutting_down_.load() && !reverse_mux_active_
                 && !reverse_mux_connect_in_progress_) {
                 start_reverse_connect();
             }
-        });
+        }
+    );
 }
 
 void ReactorServer::start_reverse_connect() {
@@ -913,9 +909,9 @@ void ReactorServer::stop_loops() {
 }
 
 void ReactorServer::stop_shard(std::size_t shard) {
-    if (shard == 0U && transcript_maintenance_timer_) {
-        loops_[0]->cancel_timer(transcript_maintenance_timer_);
-        transcript_maintenance_timer_ = 0U;
+    if (shard == 0U) {
+        transcript_maintenance_timer_.cancel();
+        reverse_retry_timer_.cancel();
     }
     if (mux_)
         mux_->close_shard(shard);

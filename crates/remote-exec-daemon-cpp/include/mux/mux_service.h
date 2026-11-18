@@ -92,17 +92,18 @@ private:
     std::map<std::uint64_t, std::size_t> listener_connections_;
     std::map<std::uint64_t, std::function<void(bool)>> reverse_closed_;
     struct OwnerConnection {
-        OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U), timer(0U) {}
+        OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U) {}
         std::shared_ptr<MuxBrokerOwner> owner;
         std::shared_ptr<MuxConnectionLease> lease;
         std::uint64_t connection_id;
         std::uint64_t deadline_ms;
-        std::uint64_t timer;
+        EventLoop::Timer timer;
     };
     void expire_owner(
         const std::string& principal,
         const std::shared_ptr<MuxBrokerOwner>& owner,
-        std::uint64_t now_ms
+        std::uint64_t now_ms,
+        EventLoop::TimerKey fired = EventLoop::TimerKey()
     );
     void evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner);
     std::map<std::string, OwnerConnection> current_;

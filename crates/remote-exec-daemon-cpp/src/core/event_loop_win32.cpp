@@ -1,13 +1,13 @@
 #ifdef _WIN32
 
 #include "core/event_loop.h"
+#include "core/event_loop_timer_queue.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <deque>
 #include <map>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -73,15 +73,13 @@ struct EventLoop::Impl {
     };
 
     Impl()
-        : next_timer_id(1), wake_read(INVALID_SOCKET), wake_write(INVALID_SOCKET),
-          stop_requested(false), capacity(4096U) {}
+        : wake_read(INVALID_SOCKET), wake_write(INVALID_SOCKET), stop_requested(false),
+          capacity(4096U) {}
 
     std::map<SOCKET, Entry> fds;
     std::atomic<std::size_t> watched{0U};
     std::deque<std::function<void()>> posted;
-    std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>> timers;
-    std::set<TimerId> cancelled_timers;
-    TimerId next_timer_id;
+    std::shared_ptr<EventLoopTimerQueue> timers{new EventLoopTimerQueue()};
     BasicMutex mutex;
     SOCKET wake_read;
     SOCKET wake_write;
@@ -96,11 +94,9 @@ struct EventLoop::Impl {
         watched.store(0U);
         std::deque<std::function<void()>> detached_posted;
         detached_posted.swap(posted);
-        std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>> detached_timers;
-        detached_timers.swap(timers);
+        timers->close();
         detached_fds.clear();
         detached_posted.clear();
-        detached_timers.clear();
         // Drop anything posted while those callbacks were being destroyed.
         std::deque<std::function<void()>> posted_during_detach;
         posted_during_detach.swap(posted);
@@ -162,6 +158,10 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
 
     impl_->wake_read = accepted;
     impl_->wake_write = connector;
+    impl_->timers->set_wake([this]() {
+        const char byte = 1;
+        (void)send(impl_->wake_write, &byte, 1, 0);
+    });
 }
 
 EventLoop::~EventLoop() {
@@ -227,28 +227,8 @@ void EventLoop::post(const std::function<void()>& fn) {
     }
 }
 
-EventLoop::TimerId EventLoop::add_timer(
-    std::uint64_t deadline_ms,
-    const std::function<void()>& fn
-) {
-    BasicLockGuard lock(impl_->mutex);
-    const TimerId id = impl_->next_timer_id++;
-    impl_->timers[std::make_pair(deadline_ms, id)] = fn;
-    return id;
-}
-
-void EventLoop::cancel_timer(TimerId id) {
-    BasicLockGuard lock(impl_->mutex);
-    impl_->cancelled_timers.insert(id);
-    for (std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>>::iterator it =
-             impl_->timers.begin();
-         it != impl_->timers.end();
-         ++it) {
-        if (it->first.second == id) {
-            impl_->timers.erase(it);
-            return;
-        }
-    }
+EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn) {
+    return impl_->timers->add(deadline_ms, std::move(fn));
 }
 
 void EventLoop::stop() {
@@ -263,7 +243,8 @@ void EventLoop::stop() {
 }
 
 void EventLoop::run() {
-    std::vector<std::function<void()>> due_timers;
+    impl_->timers->set_runner();
+    std::vector<TimerKey> due_timers;
 
     for (;;) {
         {
@@ -273,22 +254,11 @@ void EventLoop::run() {
             }
         }
 
-        due_timers.clear();
-        {
-            BasicLockGuard lock(impl_->mutex);
-            const std::uint64_t now = platform::monotonic_ms();
-            std::map<std::pair<std::uint64_t, TimerId>, std::function<void()>>::iterator it =
-                impl_->timers.begin();
-            while (it != impl_->timers.end() && it->first.first <= now) {
-                const TimerId id = it->first.second;
-                if (impl_->cancelled_timers.erase(id) == 0U) {
-                    due_timers.push_back(it->second);
-                }
-                impl_->timers.erase(it++);
-            }
-        }
-        for (std::size_t i = 0; i < due_timers.size(); ++i) {
-            due_timers[i]();
+        impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
+        for (const auto key : due_timers) {
+            auto callback = impl_->timers->claim(key);
+            if (callback)
+                callback(key);
         }
 
         std::deque<std::function<void()>> posted;
@@ -343,10 +313,9 @@ void EventLoop::run() {
         std::uint64_t wait_ms = 0U;
         bool have_timeout = false;
         {
-            BasicLockGuard lock(impl_->mutex);
-            if (!impl_->timers.empty()) {
+            std::uint64_t deadline;
+            if (impl_->timers->next_deadline(&deadline)) {
                 const std::uint64_t now = platform::monotonic_ms();
-                const std::uint64_t deadline = impl_->timers.begin()->first.first;
                 wait_ms = deadline <= now ? 0U : deadline - now;
                 have_timeout = true;
             }

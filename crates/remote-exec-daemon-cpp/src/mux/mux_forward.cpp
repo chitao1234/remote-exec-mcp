@@ -175,7 +175,7 @@ MuxForwardRegistry::MuxForwardRegistry(
       sweep_interval_ms_(
           std::max<std::uint64_t>(1U, std::min<std::uint64_t>(detached_retention_ms, 1000U))
       ),
-      sweep_timer_(0U), stopping_(false) {
+      stopping_(false) {
 }
 MuxForwardRegistry::~MuxForwardRegistry() {
     shutdown();
@@ -346,7 +346,6 @@ void MuxForwardRegistry::shutdown() {
     stopping_ = true;
     if (loop_ && sweep_timer_)
         loop_->cancel_timer(sweep_timer_);
-    sweep_timer_ = 0U;
     for (const auto& entry : entries_) {
         const auto& role = entry.second;
         if (role->workers == 0U) {
@@ -364,15 +363,19 @@ void MuxForwardRegistry::schedule_sweep() {
     if (stopping_)
         return;
     const auto weak = self_;
-    sweep_timer_ = loop_->add_timer(platform::monotonic_ms() + sweep_interval_ms_, [weak]() {
-        if (const auto self = weak.lock())
-            self->sweep_expired();
-    });
+    sweep_timer_ = loop_->add_timer(
+        platform::monotonic_ms() + sweep_interval_ms_,
+        [weak](EventLoop::TimerKey fired) {
+            if (const auto self = weak.lock())
+                self->sweep_expired(fired);
+        }
+    );
 }
-void MuxForwardRegistry::sweep_expired() {
+void MuxForwardRegistry::sweep_expired(EventLoop::TimerKey fired) {
     {
         BasicLockGuard lock(mutex_);
-        sweep_timer_ = 0U;
+        if (!sweep_timer_.consume(fired))
+            return;
         expire_detached_locked(platform::monotonic_ms());
     }
     schedule_sweep();

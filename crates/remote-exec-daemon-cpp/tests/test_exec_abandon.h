@@ -148,7 +148,10 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         // rendezvous after cleanup's normal drain window still cannot fake EOF.
         std::promise<void> drained;
         auto drain = drained.get_future();
-        loop.add_timer(platform::monotonic_ms() + 350U, [&]() { drained.set_value(); });
+        auto drain_timer =
+            loop.add_timer(platform::monotonic_ms() + 350U, [&](EventLoop::TimerKey) {
+                drained.set_value();
+            });
         TEST_ASSERT(drain.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         TEST_ASSERT(!output->terminal());
         const auto replay_path = test_fs::path(output->session_dir());
