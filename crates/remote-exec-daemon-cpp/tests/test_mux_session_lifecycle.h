@@ -50,14 +50,14 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
                 request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
             );
             session->on_stream_opened(3U);
-            remote_exec::wire::FileWriteRequest request;
+            remote_exec::wire::FileWriteStart request;
             request.path = "cancelled";
-            request.content = "obsolete";
+            request.content_bytes = 8U;
             request.max_bytes = 1024U;
             session->on_stream_data(
                 3U,
                 remote_exec::mux::encode_envelope(
-                    MessageKind::FileWriteRequest,
+                    MessageKind::FileWriteStart,
                     remote_exec::id_tlv::encode(request, remote_exec::contract::kMaxProtocolMinor)
                 )
             );

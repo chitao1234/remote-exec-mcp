@@ -132,7 +132,7 @@ mod tests {
         for kind in [
             MessageKind::RawData,
             MessageKind::PatchApplyRequest,
-            MessageKind::FileReadResponse,
+            MessageKind::FileReadComplete,
         ] {
             assert_eq!(
                 super::encode_header(kind, large_body),

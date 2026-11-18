@@ -138,6 +138,12 @@ inline void write(const test_fs::path& path, const std::vector<std::uint8_t>& by
     test_fs::write_file_bytes(path, std::string(bytes.begin(), bytes.end()));
 }
 
+inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource>& source) {
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(source->length));
+    TEST_ASSERT(std::fread(bytes.data(), 1U, bytes.size(), source->file.get()) == bytes.size());
+    return bytes;
+}
+
 inline void expect_failure(
     const PathAuthority& authority,
     const test_fs::path& path,
@@ -172,7 +178,7 @@ inline void test_format_headers_and_limits() {
           webp_lossless(123U, 456U),
           webp_lossy(123U, 456U)}) {
         write(file, bytes);
-        TEST_ASSERT(read_image_original(authority, file.string()).bytes == bytes);
+        TEST_ASSERT(read_source(read_image_original(authority, file.string()).source) == bytes);
     }
     for (const auto& bytes :
          {png(8001U, 1U),
@@ -209,9 +215,11 @@ inline void test_format_headers_and_limits() {
     auto exact = png(1U, 1U);
     exact.resize(static_cast<std::size_t>(MAX_IMAGE_BYTES), 0x55U);
     write(file, exact);
-    const auto image = read_image_original(authority, file.string());
-    TEST_ASSERT(image.mime_type == "image/png");
-    TEST_ASSERT(image.bytes == exact);
+    {
+        const auto image = read_image_original(authority, file.string());
+        TEST_ASSERT(image.mime_type == "image/png");
+        TEST_ASSERT(read_source(image.source) == exact);
+    }
     exact.push_back(0U);
     expect_failure(authority, file, exact, ImageRpcCode::LimitExceeded);
     test_fs::remove_all(root);
@@ -232,7 +240,7 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
         remote_exec::mux::encode_envelope_prefix(MessageKind::ImageReadResponse, body.size());
     TEST_ASSERT(!header.empty());
     TEST_ASSERT(
-        remote_exec::mux::encode_envelope_prefix(MessageKind::FileReadResponse, body.size()).empty()
+        remote_exec::mux::encode_envelope_prefix(MessageKind::FileEditResponse, body.size()).empty()
     );
 
     EnvelopeReader reader;
@@ -250,7 +258,7 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
     // The same declared length must fail as soon as an ordinary message kind
     // arrives. The reader must not wait for or assemble the promised body.
     auto ordinary = header;
-    ordinary.back() = remote_exec::contract::message_kind_id(MessageKind::FileReadResponse);
+    ordinary.back() = remote_exec::contract::message_kind_id(MessageKind::FileEditResponse);
     EnvelopeReader rejected;
     for (std::size_t index = 0U; index < ordinary.size(); ++index) {
         TEST_ASSERT(rejected.append(OwnedBytes(std::vector<std::uint8_t>{ordinary[index]})));

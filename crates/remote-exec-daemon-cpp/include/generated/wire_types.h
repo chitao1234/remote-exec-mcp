@@ -550,6 +550,12 @@ struct FileEditResponse {
     std::uint64_t line_count{};
 };
 
+struct FileReadComplete {
+    std::uint64_t lines_returned{};
+    Optional<std::uint64_t> total_lines{};
+    bool eof{};
+};
+
 struct FileReadRequest {
     std::string path{};
     Optional<std::uint64_t> offset{};
@@ -560,7 +566,7 @@ struct FileReadRequest {
 struct FileReadResponse {
     std::string output{};
     std::uint64_t lines_returned{};
-    std::uint64_t total_lines{};
+    Optional<std::uint64_t> total_lines{};
     bool eof{};
 };
 
@@ -573,6 +579,12 @@ struct FileWriteRequest {
 struct FileWriteResponse {
     bool created{};
     std::uint64_t line_count{};
+};
+
+struct FileWriteStart {
+    std::string path{};
+    std::uint64_t content_bytes{};
+    std::uint64_t max_bytes{};
 };
 
 // Open a forwarded TCP stream on the listen side.

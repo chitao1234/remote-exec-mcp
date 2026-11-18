@@ -529,7 +529,7 @@ fn image_length_is_checked_after_kind_and_before_allocating_a_body() {
     io.feed(&header[..header.len() - 1]);
     cancel_pending(read_frame(&mut reader));
     assert_eq!(reader.receive.body.capacity(), 0);
-    io.feed(&[MessageKind::FileReadResponse.id()]);
+    io.feed(&[MessageKind::FileReadComplete.id()]);
     assert!(matches!(
         ready(read_frame(&mut reader)),
         Err(FrameError::TooLarge)

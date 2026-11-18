@@ -688,6 +688,80 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
 
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
+    let config = CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG
+        .replace("max_read_bytes = 1048576", "max_read_bytes = 16777216");
+    let fixture = CppDaemonBrokerFixture::spawn_mux_with_broker_config(&config).await;
+    let mut content = "x".repeat(9 * 1024 * 1024);
+    content.push_str("\nstreamed-tail-λ\n");
+    let write = file_tool(
+        &fixture,
+        "write",
+        serde_json::json!({"file_path": "large.txt", "content": content}),
+    )
+    .await;
+    assert_tool_ok(&write, "large streamed write");
+    assert_eq!(
+        std::fs::read_to_string(fixture.daemon_workdir().join("large.txt")).unwrap(),
+        content
+    );
+
+    let read = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({"file_path": "large.txt", "limit": 2}),
+    )
+    .await;
+    assert_tool_ok(&read, "large streamed read");
+    assert!(read.text_output.len() > 9 * 1024 * 1024);
+    assert!(read.text_output.starts_with("1: xxx"));
+    assert!(read.text_output.contains("2: streamed-tail-λ"));
+
+    let edit = file_tool(
+        &fixture,
+        "edit",
+        serde_json::json!({
+            "file_path": "large.txt", "old_string": "streamed-tail-λ", "new_string": "edited-tail-λ",
+        }),
+    )
+    .await;
+    assert_tool_ok(&edit, "edit streamed file");
+    let tail = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({"file_path": "large.txt", "offset": 2, "limit": 1}),
+    )
+    .await;
+    assert_tool_ok(&tail, "read edited tail");
+    assert!(tail.text_output.contains("2: edited-tail-λ"));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_file_read_limits_the_selected_page_instead_of_the_source_file() {
+    use std::io::Write;
+
+    let fixture = file_tools_fixture().await;
+    let path = fixture.daemon_workdir().join("large-log.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"first\nsecond\n").unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    drop(file);
+    let result = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({"file_path": "large-log.txt", "limit": 2}),
+    )
+    .await;
+    assert_tool_ok(&result, "small page from large file");
+    assert!(result.text_output.contains("1: first\n2: second\n"));
+    assert!(result.text_output.len() < 1024);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_file_edit_rejects_ambiguous_matches_without_modifying_the_file() {
     let fixture = file_tools_fixture().await;
     let path = fixture.daemon_workdir().join("ambiguous.txt");

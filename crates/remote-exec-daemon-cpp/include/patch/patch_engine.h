@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "rpc/file_request_utils.h"
+
 class PathAuthority;
 
 const std::size_t PATCH_MAX_INPUT_BYTES = 4U * 1024U * 1024U;
@@ -59,6 +61,15 @@ PatchApplyResult apply_patch(
 PatchApplyResult apply_patch_with_options(
     const std::string& root,
     const std::string& patch_text,
+    const PathAuthority* authority,
+    const std::string& windows_posix_root,
+    const PatchApplyOptions& options
+);
+
+// The caller owns this immutable request span throughout synchronous execution.
+PatchApplyResult apply_patch_view_with_options(
+    const std::string& root,
+    TextView patch_text,
     const PathAuthority* authority,
     const std::string& windows_posix_root,
     const PatchApplyOptions& options

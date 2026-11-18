@@ -284,46 +284,162 @@ async fn partial_management_frame_does_not_block_native_ping_or_other_streams() 
 }
 
 #[tokio::test]
-async fn incomplete_rpc_request_cannot_execute_its_mutation() {
-    use remote_exec_proto::rpc::{FileWriteRequest, FileWriteResponse};
+async fn streamed_write_start_and_data_resume_at_every_byte_boundary_until_fin() {
+    use remote_exec_proto::rpc::FileWriteResponse;
+    use remote_exec_proto::wire_contract::FileWriteStart;
     use tokio::io::AsyncWriteExt;
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
-    for complete in [false, true] {
-        let path = fixture.workdir.join(if complete {
-            "completed.txt"
-        } else {
-            "truncated.txt"
-        });
-        let request = FileWriteRequest {
+    let path = fixture.workdir.join("fragmented.txt");
+    let contents = "a🙂\nb\n";
+    let start = support::mux_client::frame_bytes(
+        MessageKind::FileWriteStart,
+        &FileWriteStart {
             path: path.display().to_string(),
-            content: "complete request only".into(),
-            max_bytes: 100,
-        };
-        let bytes = support::mux_client::frame_bytes(MessageKind::FileWriteRequest, &request);
-        let mut stream = mux.client.open_stream().await.unwrap();
-        stream.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
-        mux.assert_alive().await;
-        assert!(!path.exists(), "an incomplete request must not execute");
-        if complete {
-            stream.write_all(&bytes[bytes.len() - 1..]).await.unwrap();
+            content_bytes: contents.len() as u64,
+            max_bytes: 128,
+        },
+    );
+    let data = remote_exec_proto::envelope::encode_frame(MessageKind::RawData, contents.as_bytes())
+        .unwrap();
+    for (phase, frame) in [start.as_slice(), data.as_slice()].into_iter().enumerate() {
+        for cut in 1..frame.len() {
+            let _ = std::fs::remove_file(&path);
+            let mut stream = mux.client.open_stream().await.unwrap();
+            if phase > 0 {
+                stream.write_all(&start).await.unwrap();
+            }
+            stream.write_all(&frame[..cut]).await.unwrap();
+            mux.assert_alive().await;
+            if phase == 0 {
+                assert!(!path.exists(), "partial Start must not open its file");
+            }
+            // Cancel an in-progress response wait. No successful completion is
+            // allowed before FIN, and its framing state remains resumable.
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(2),
+                    remote_exec_mux::read_frame(&mut stream)
+                )
+                .await
+                .is_err()
+            );
+            stream.write_all(&frame[cut..]).await.unwrap();
+            if phase == 0 {
+                stream.write_all(&data).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(2),
+                    remote_exec_mux::read_frame(&mut stream),
+                )
+                .await
+                .is_err(),
+                "all data without FIN must not publish success"
+            );
+            stream.shutdown().await.unwrap();
             let response: FileWriteResponse =
-                read_response_json(&mut stream, MessageKind::FileWriteRequest)
+                read_response_json(&mut stream, MessageKind::FileWriteStart)
                     .await
                     .unwrap();
             assert!(response.created);
-            assert_eq!(std::fs::read_to_string(path).unwrap(), request.content);
-        } else {
-            stream.shutdown().await.unwrap();
-            assert!(
-                read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteRequest)
-                    .await
-                    .is_err()
-            );
-            assert!(!path.exists());
+            assert_eq!(response.line_count, 2);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         }
     }
-    mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers() {
+    use remote_exec_proto::rpc::{FileWriteRequest, FileWriteResponse};
+    use remote_exec_proto::wire_contract::FileWriteStart;
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-cancelled-writes").await;
+    for cancelled in [false, true] {
+        let path = fixture.workdir.join(if cancelled {
+            "cancelled.txt"
+        } else {
+            "truncated.txt"
+        });
+        let mut stream = mux
+            .write_request(
+                MessageKind::FileWriteStart,
+                &FileWriteStart {
+                    path: path.display().to_string(),
+                    content_bytes: 8,
+                    max_bytes: 128,
+                },
+            )
+            .await;
+        remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, b"part")
+            .await
+            .unwrap();
+        if cancelled {
+            stream.abort_handle().abort();
+        } else {
+            stream.shutdown().await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteStart)
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        drop(stream);
+        mux.assert_alive().await;
+        let request = FileWriteRequest {
+            path: path.display().to_string(),
+            content: "recovered\n".into(),
+            max_bytes: 128,
+        };
+        let mut recovered = mux
+            .write_request(MessageKind::FileWriteStart, &request)
+            .await;
+        let response: FileWriteResponse =
+            read_response_json(&mut recovered, MessageKind::FileWriteStart)
+                .await
+                .unwrap();
+        assert_eq!(response.line_count, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), request.content);
+    }
+}
+
+#[tokio::test]
+async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
+    use remote_exec_proto::rpc::FileWriteResponse;
+    use remote_exec_proto::wire_contract::FileWriteStart;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-split-unicode").await;
+    let mut stream = mux
+        .write_request(
+            MessageKind::FileWriteStart,
+            &FileWriteStart {
+                path: "split.txt".into(),
+                content_bytes: 8,
+                max_bytes: 128,
+            },
+        )
+        .await;
+    for bytes in [b"a\xf0\x9f".as_slice(), b"\x99\x82\nb\n"] {
+        remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, bytes)
+            .await
+            .unwrap();
+    }
+    tokio::io::AsyncWriteExt::shutdown(&mut stream)
+        .await
+        .unwrap();
+    let response: FileWriteResponse = read_response_json(&mut stream, MessageKind::FileWriteStart)
+        .await
+        .unwrap();
+    assert_eq!(response.line_count, 2);
+    assert_eq!(
+        std::fs::read_to_string(fixture.workdir.join("split.txt")).unwrap(),
+        "a🙂\nb\n"
+    );
 }
 
 #[tokio::test]
@@ -339,12 +455,12 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
         max_bytes: 100,
     };
     let mut stream = mux
-        .write_request(MessageKind::FileWriteRequest, &request)
+        .write_request(MessageKind::FileWriteStart, &request)
         .await;
     stream.shutdown().await.unwrap();
     let response: FileWriteResponse = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        read_response_json(&mut stream, MessageKind::FileWriteRequest),
+        read_response_json(&mut stream, MessageKind::FileWriteStart),
     )
     .await
     .expect("half-closing the request must not prevent a response")
@@ -352,4 +468,37 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
     assert!(response.created);
     assert_eq!(std::fs::read_to_string(path).unwrap(), request.content);
     mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn one_large_raw_frame_streams_to_disk_without_waiting_for_its_whole_body() {
+    use remote_exec_proto::{rpc::FileWriteResponse, wire_contract::FileWriteStart};
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-large-write-frame").await;
+    let bytes = vec![b'x'; 8 * 1024 * 1024 - 1];
+    let mut stream = mux
+        .write_request(
+            MessageKind::FileWriteStart,
+            &FileWriteStart {
+                path: "large-frame.txt".into(),
+                content_bytes: bytes.len() as u64,
+                max_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, &bytes)
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let response: FileWriteResponse =
+            read_response_json(&mut stream, MessageKind::FileWriteStart)
+                .await
+                .unwrap();
+        assert_eq!(response.line_count, 1);
+    })
+    .await
+    .expect("a valid large RawData frame must not deadlock the yamux window");
+    assert!(std::fs::read(fixture.workdir.join("large-frame.txt")).unwrap() == bytes);
 }

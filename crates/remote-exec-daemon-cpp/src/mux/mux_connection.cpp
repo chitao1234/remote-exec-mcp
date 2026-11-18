@@ -129,6 +129,14 @@ void MuxConnection::start_session() {
         std::shared_ptr<MuxConnection> self = weak.lock();
         return self ? self->queued_stream_bytes(stream_id) : static_cast<std::size_t>(0U);
     };
+    options.consume = [weak](std::uint32_t stream_id, std::size_t bytes) {
+        if (const auto self = weak.lock()) {
+            if (!self->closed_) {
+                self->core_.consume_stream(stream_id, bytes);
+                self->request_pump();
+            }
+        }
+    };
     options.hello = [weak](const std::string& principal) {
         if (const auto self = weak.lock())
             if (self->service_)
@@ -431,6 +439,9 @@ bool MuxConnection::encode_round() {
         if (!take || (pending.chunks.empty() && !pending.finish)) {
             application_headers_ -= pending.headers;
             pending_.erase(it);
+            // Streaming response producers read their next independent block
+            // only after the previous application block leaves this queue.
+            notify_writable(id);
         }
         scans_left_ = pending_.size();
         return true;
@@ -491,10 +502,12 @@ void MuxConnection::dispatch_events() {
             break;
         case remote_exec::mux::EventType::StreamData: {
             const auto received_size = event.data.size();
+            bool defer_credit = false;
             if (session) {
-                session->on_stream_data(event.stream_id, std::move(event.data));
+                session->on_stream_data(event.stream_id, std::move(event.data), &defer_credit);
             }
-            core_.consume_stream(event.stream_id, received_size);
+            if (!defer_credit)
+                core_.consume_stream(event.stream_id, received_size);
             break;
         }
         case remote_exec::mux::EventType::StreamClosed:

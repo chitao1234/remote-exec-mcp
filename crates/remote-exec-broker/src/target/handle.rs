@@ -178,10 +178,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_read(req).await
         } else {
             self.link
-                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileRead>(
-                    req,
-                    self.request_timeout(),
-                )
+                .file_read_with_timeout(req, self.request_timeout())
                 .await
         }
     }
@@ -193,10 +190,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_write(req).await
         } else {
             self.link
-                .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileWrite>(
-                    req,
-                    self.request_timeout(),
-                )
+                .file_write_with_timeout(req, self.request_timeout())
                 .await
         }
     }

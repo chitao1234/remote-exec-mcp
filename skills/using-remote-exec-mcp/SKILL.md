@@ -191,7 +191,11 @@ Edit:
 - Treat `offset` as one-based; use `0` or omit it to start at line 1.
 - Treat `limit` as a line count.
 - Expect `remote_read` to prefix returned lines with line numbers.
+- Use `offset` and `limit` for small pages from a large UTF-8 log;
+  a successful page need not report the file's total line count.
 - Expect `remote_write` to create or overwrite the file.
+- After a failed or cancelled write, inspect the destination before retrying;
+  it may contain only part of the replacement content.
 - Set `replace_all: true` only when every match should change; otherwise,
   `remote_edit` rejects multiple matches.
 - Use `remote_exec_command`, `remote_apply_patch`, or `remote_transfer_files`

@@ -103,12 +103,13 @@ async fn handshake_and_rpc_round_trip() {
     assert_eq!(welcome.connection_id, "conn-a");
 
     let mut request = client.open_stream().await.unwrap();
-    write_request::<rpc::FileRead>(
+    write_request::<rpc::FileEdit>(
         &mut request,
-        &remote_exec_proto::rpc::FileReadRequest {
+        &remote_exec_proto::rpc::FileEditRequest {
             path: "probe".into(),
-            offset: None,
-            limit: 1,
+            old_string: "old".into(),
+            new_string: "new".into(),
+            replace_all: false,
             max_bytes: 1,
         },
     )
@@ -118,32 +119,30 @@ async fn handshake_and_rpc_round_trip() {
 
     let mut server_request = server_inbound.recv().await.unwrap();
     let (operation, body) = read_request(&mut server_request).await.unwrap();
-    assert_eq!(operation, RpcOperation::FileRead);
+    assert_eq!(operation, RpcOperation::FileEdit);
     assert_eq!(
-        remote_exec_proto::id_tlv::value::decode::<remote_exec_proto::rpc::FileReadRequest>(
+        remote_exec_proto::id_tlv::value::decode::<remote_exec_proto::rpc::FileEditRequest>(
             &body, 0
         )
         .unwrap()
         .path,
         "probe"
     );
-    write_response::<rpc::FileRead>(
+    write_response::<rpc::FileEdit>(
         &mut server_request,
-        &remote_exec_proto::rpc::FileReadResponse {
-            output: "daemon-a".into(),
-            lines_returned: 1,
-            total_lines: 1,
-            eof: true,
+        &remote_exec_proto::rpc::FileEditResponse {
+            replacements: 1,
+            line_count: 7,
         },
     )
     .await
     .unwrap();
 
-    let response: remote_exec_proto::rpc::FileReadResponse =
-        read_response_tlv::<rpc::FileRead>(&mut request)
+    let response: remote_exec_proto::rpc::FileEditResponse =
+        read_response_tlv::<rpc::FileEdit>(&mut request)
             .await
             .unwrap();
-    assert_eq!(response.output, "daemon-a");
+    assert_eq!((response.replacements, response.line_count), (1, 7));
 }
 
 #[tokio::test]
@@ -441,12 +440,13 @@ async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
     let (client, _, _) = start_client(boxed(client_io), Config::default());
     let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
     let mut request = client.open_stream().await.unwrap().with_protocol_minor(7);
-    write_request::<rpc::FileRead>(
+    write_request::<rpc::FileEdit>(
         &mut request,
-        &remote_exec_proto::rpc::FileReadRequest {
+        &remote_exec_proto::rpc::FileEditRequest {
             path: "minor-seven".into(),
-            offset: None,
-            limit: 1,
+            old_string: "old".into(),
+            new_string: "new".into(),
+            replace_all: false,
             max_bytes: 100,
         },
     )
@@ -454,28 +454,26 @@ async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
     .unwrap();
     let mut server_request = incoming.recv().await.unwrap().with_protocol_minor(7);
     let (operation, body) = read_request(&mut server_request).await.unwrap();
-    assert_eq!(operation, RpcOperation::FileRead);
+    assert_eq!(operation, RpcOperation::FileEdit);
     assert_eq!(request.protocol_minor(), 7);
     assert_eq!(server_request.protocol_minor(), 7);
     let decoded =
-        message_codec::decode::<msg::FileReadRequest>(&body, server_request.protocol_minor())
+        message_codec::decode::<msg::FileEditRequest>(&body, server_request.protocol_minor())
             .unwrap();
     assert_eq!(decoded.path, "minor-seven");
-    write_response::<rpc::FileRead>(
+    write_response::<rpc::FileEdit>(
         &mut server_request,
-        &remote_exec_proto::rpc::FileReadResponse {
-            output: decoded.path,
-            lines_returned: 1,
-            total_lines: 1,
-            eof: true,
+        &remote_exec_proto::rpc::FileEditResponse {
+            replacements: 7,
+            line_count: 1,
         },
     )
     .await
     .unwrap();
-    let reply = read_response_tlv::<rpc::FileRead>(&mut request)
+    let reply = read_response_tlv::<rpc::FileEdit>(&mut request)
         .await
         .unwrap();
-    assert_eq!(reply.output, "minor-seven");
+    assert_eq!(reply.replacements, 7);
 }
 
 #[tokio::test]

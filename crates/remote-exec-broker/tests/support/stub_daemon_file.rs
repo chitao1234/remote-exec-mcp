@@ -67,6 +67,43 @@ pub(super) async fn file_write(
     }
 }
 
+// Stubs retain logical requests for assertions. Production destinations consume
+// each data frame directly instead of collecting this test-only buffer.
+pub(super) async fn read_file_write(
+    stream: &mut remote_exec_mux::MuxStream,
+    start: remote_exec_proto::wire_contract::FileWriteStart,
+) -> Result<FileWriteRequest, DomainError> {
+    use remote_exec_proto::generated::contract::MessageKind;
+    use remote_exec_proto::rpc::RpcErrorCode;
+    let invalid = |message: String| DomainError::new(RpcErrorCode::BadRequest, message);
+    let mut content = Vec::new();
+    loop {
+        match remote_exec_mux::read_frame_piece(stream).await {
+            Ok(piece) if piece.kind == MessageKind::RawData => {
+                if piece.body.len() as u64
+                    > start.content_bytes.saturating_sub(content.len() as u64)
+                {
+                    return Err(invalid("file write exceeds declared length".into()));
+                }
+                content.extend_from_slice(&piece.body);
+            }
+            Err(remote_exec_mux::FrameError::Eof) => {
+                if content.len() as u64 != start.content_bytes {
+                    return Err(invalid("file write ended before declared length".into()));
+                }
+                return Ok(FileWriteRequest {
+                    path: start.path,
+                    content: String::from_utf8(content)
+                        .map_err(|error| invalid(error.to_string()))?,
+                    max_bytes: start.max_bytes,
+                });
+            }
+            Ok(_) => return Err(invalid("unexpected file write frame".into())),
+            Err(error) => return Err(invalid(error.to_string())),
+        }
+    }
+}
+
 pub(super) async fn file_edit(
     state: StubDaemonState,
     req: FileEditRequest,

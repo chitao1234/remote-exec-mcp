@@ -22,8 +22,10 @@ inline void run_file_limit_tests() {
     read.has_offset = false;
     read.offset = 0U;
     read.limit = 10U;
-    read.max_bytes = 4U;
-    TEST_ASSERT(read_file_text(paths, settings, read).lines_returned == 1U);
+    read.max_bytes = 128U;
+    const auto initial = read_file_text(paths, settings, read);
+    TEST_ASSERT(initial.lines_returned == 1U);
+    TEST_ASSERT(initial.has_total_lines && initial.total_lines == 1U && initial.eof);
 
     FileEditRequestSpec edit;
     edit.path = read.path;
@@ -41,16 +43,12 @@ inline void run_file_limit_tests() {
     TEST_ASSERT(!write_file_text(paths, settings, write).created);
     TEST_ASSERT(test_fs::read_file_bytes(file) == write.content);
 
-    // Size rejection precedes text decoding and must not modify an existing
-    // file during edit or while preserving its original encoding for write.
     const std::string oversized(5U, static_cast<char>(0xff));
     test_fs::write_file_bytes(file, oversized);
-    for (unsigned action = 0U; action < 3U; ++action) {
+    for (unsigned action = 0U; action < 2U; ++action) {
         bool limited = false;
         try {
             if (action == 0U)
-                read_file_text(paths, settings, read);
-            else if (action == 1U)
                 edit_file_text(paths, settings, edit);
             else
                 write_file_text(paths, settings, write);
@@ -60,5 +58,70 @@ inline void run_file_limit_tests() {
         TEST_ASSERT(limited);
         TEST_ASSERT(test_fs::read_file_bytes(file) == oversized);
     }
+
+    // Skipping a source line does not retain it or apply the formatted-output
+    // budget to its bytes. A selected range stops before validating its suffix.
+    std::string large(32U * 1024U - 1U, 'x');
+    large += "\xf0\x9f\x99\x82\nselected\r\n";
+    large.append(2U * 1024U * 1024U, 'z');
+    large.push_back(static_cast<char>(0xff));
+    test_fs::write_file_bytes(file, large);
+    read.has_offset = true;
+    read.offset = 2U;
+    read.limit = 1U;
+    const auto selected = read_file_text(paths, settings, read);
+    TEST_ASSERT(selected.output == "2: selected\n\n(showing lines 2-2; total lines unknown)");
+    TEST_ASSERT(!selected.has_total_lines && !selected.eof);
+
+    read.offset = 1U;
+    bool limited = false;
+    try {
+        read_file_text(paths, settings, read);
+    } catch (const FileFailure& error) {
+        limited = error.code == FileRpcCode::TooLarge;
+    }
+    TEST_ASSERT(limited);
+
+    test_fs::write_file_bytes(file, "a\r\nb");
+    read.offset = 2U;
+    const auto last = read_file_text(paths, settings, read);
+    TEST_ASSERT(last.output == "2: b\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT(last.has_total_lines && last.total_lines == 2U && last.eof);
+
+    // The UTF-16 decoder retains byte order and surrogate state across the
+    // same native read boundary used for UTF-8.
+    std::string utf16("\xff\xfe", 2U);
+    for (std::size_t i = 0U; i < 16U * 1024U - 2U; ++i) {
+        utf16.push_back('x');
+        utf16.push_back('\0');
+    }
+    utf16.append("\x3d\xd8\x42\xde", 4U);
+    for (const char byte : std::string("\r\nselected\r\n")) {
+        utf16.push_back(byte);
+        utf16.push_back('\0');
+    }
+    test_fs::write_file_bytes(file, utf16);
+    TextDecodeSettings autodetect;
+    autodetect.allow_encoding_autodetect = true;
+    const auto wide = read_file_text(paths, autodetect, read);
+    TEST_ASSERT(wide.output == "2: selected\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT(wide.has_total_lines && wide.total_lines == 2U);
+
+    // Split UTF-8 input is validated and encoded incrementally.
+    test_fs::remove_all(file);
+    auto destination = open_file_write(paths, settings, "bounded.txt", 128U, 8U);
+    destination->write("a\xf0\x9f", 3U);
+    destination->write("\x99\x82\nb\n", 5U);
+    const auto written = destination->finish();
+    TEST_ASSERT(written.created && written.line_count == 2U);
+    TEST_ASSERT(test_fs::read_file_bytes(file) == "a\xf0\x9f\x99\x82\nb\n");
+
+    test_fs::write_file_bytes(file, "aaaa\n");
+    edit.old_string = "a";
+    edit.new_string = "aa";
+    edit.replace_all = true;
+    edit.max_bytes = 128U;
+    TEST_ASSERT(edit_file_text(paths, settings, edit).replacements == 4U);
+    TEST_ASSERT(test_fs::read_file_bytes(file) == "aaaaaaaa\n");
     test_fs::remove_all(root);
 }

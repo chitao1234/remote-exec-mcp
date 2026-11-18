@@ -2,6 +2,7 @@ use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
 /// Yamux connection acceptance and RPC dispatch for the daemon.
 mod exec;
+mod file;
 mod forward;
 mod registry;
 mod rpc;
@@ -357,6 +358,18 @@ pub(crate) async fn serve_stream(
                                         }
                                     }
                                 }
+                                Ok((MessageKind::FileReadRequest, body)) => {
+                                    match message_codec::decode::<msg::FileReadRequest>(&body, minor) {
+                                        Ok(request) => { guard.disarm(); file::serve_read(stream, request, state, cancel, request_timeout).await; }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                    }
+                                }
+                                Ok((MessageKind::FileWriteStart, body)) => {
+                                    match message_codec::decode::<msg::FileWriteStart>(&body, minor) {
+                                        Ok(request) => { guard.disarm(); file::serve_write(stream, request, state, cancel, request_timeout).await; }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                    }
+                                }
                                 Ok((kind, body)) => {
                                     guard.disarm();
                                     rpc::handle_frame(
@@ -384,9 +397,13 @@ pub(crate) async fn serve_stream(
         }
 
         connection_cancel.cancel();
-        requests.abort_all();
-        while requests.join_next().await.is_some() {}
+        // Wake response writers as well as token-aware handlers before joining
+        // them. A peer which stopped reading must not hold shutdown open.
         handle.close();
+        // File destinations must join accepted physical writes on cancellation.
+        // The request handlers observe this same token; aborting their futures
+        // would discard that cleanup before Tokio's blocking I/O completes.
+        while requests.join_next().await.is_some() {}
         registry
             .remove(&hello.broker_id, &connection_id, &state)
             .await;

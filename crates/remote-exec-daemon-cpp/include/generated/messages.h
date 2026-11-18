@@ -193,16 +193,6 @@ template <> struct MessageTraits<MessageKind::FileReadRequest> {
     static constexpr MessageKind kKind = MessageKind::FileReadRequest;
     static constexpr bool kTlv = true;
 };
-template <> struct MessageTraits<MessageKind::FileReadResponse> {
-    using Payload = wire::FileReadResponse;
-    static constexpr MessageKind kKind = MessageKind::FileReadResponse;
-    static constexpr bool kTlv = true;
-};
-template <> struct MessageTraits<MessageKind::FileWriteRequest> {
-    using Payload = wire::FileWriteRequest;
-    static constexpr MessageKind kKind = MessageKind::FileWriteRequest;
-    static constexpr bool kTlv = true;
-};
 template <> struct MessageTraits<MessageKind::FileWriteResponse> {
     using Payload = wire::FileWriteResponse;
     static constexpr MessageKind kKind = MessageKind::FileWriteResponse;
@@ -278,14 +268,22 @@ template <> struct MessageTraits<MessageKind::Activated> {
     static constexpr MessageKind kKind = MessageKind::Activated;
     static constexpr bool kTlv = true;
 };
+template <> struct MessageTraits<MessageKind::FileReadComplete> {
+    using Payload = wire::FileReadComplete;
+    static constexpr MessageKind kKind = MessageKind::FileReadComplete;
+    static constexpr bool kTlv = true;
+};
+template <> struct MessageTraits<MessageKind::FileWriteStart> {
+    using Payload = wire::FileWriteStart;
+    static constexpr MessageKind kKind = MessageKind::FileWriteStart;
+    static constexpr bool kTlv = true;
+};
 
 enum class RpcOperation {
     ExecWrite,
     ExecStop,
     PatchApply,
     ImageRead,
-    FileRead,
-    FileWrite,
     FileEdit,
 };
 template <RpcOperation Operation> struct RpcTraits;
@@ -321,22 +319,6 @@ template <> struct RpcTraits<RpcOperation::ImageRead> {
     static constexpr MessageKind kRequestKind = RequestMessage::kKind;
     static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
 };
-template <> struct RpcTraits<RpcOperation::FileRead> {
-    using RequestMessage = MessageTraits<MessageKind::FileReadRequest>;
-    using ResponseMessage = MessageTraits<MessageKind::FileReadResponse>;
-    using Request = RequestMessage::Payload;
-    using Response = ResponseMessage::Payload;
-    static constexpr MessageKind kRequestKind = RequestMessage::kKind;
-    static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
-};
-template <> struct RpcTraits<RpcOperation::FileWrite> {
-    using RequestMessage = MessageTraits<MessageKind::FileWriteRequest>;
-    using ResponseMessage = MessageTraits<MessageKind::FileWriteResponse>;
-    using Request = RequestMessage::Payload;
-    using Response = ResponseMessage::Payload;
-    static constexpr MessageKind kRequestKind = RequestMessage::kKind;
-    static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
-};
 template <> struct RpcTraits<RpcOperation::FileEdit> {
     using RequestMessage = MessageTraits<MessageKind::FileEditRequest>;
     using ResponseMessage = MessageTraits<MessageKind::FileEditResponse>;
@@ -360,12 +342,6 @@ inline bool rpc_operation_from_request_kind(MessageKind kind, RpcOperation* out)
     case MessageKind::ImageReadRequest:
         *out = RpcOperation::ImageRead;
         return true;
-    case MessageKind::FileReadRequest:
-        *out = RpcOperation::FileRead;
-        return true;
-    case MessageKind::FileWriteRequest:
-        *out = RpcOperation::FileWrite;
-        return true;
     case MessageKind::FileEditRequest:
         *out = RpcOperation::FileEdit;
         return true;
@@ -383,10 +359,6 @@ inline MessageKind rpc_request_kind(RpcOperation operation) {
         return MessageKind::PatchApplyRequest;
     case RpcOperation::ImageRead:
         return MessageKind::ImageReadRequest;
-    case RpcOperation::FileRead:
-        return MessageKind::FileReadRequest;
-    case RpcOperation::FileWrite:
-        return MessageKind::FileWriteRequest;
     case RpcOperation::FileEdit:
         return MessageKind::FileEditRequest;
     }
@@ -402,10 +374,6 @@ inline MessageKind rpc_response_kind(RpcOperation operation) {
         return MessageKind::PatchApplyResponse;
     case RpcOperation::ImageRead:
         return MessageKind::ImageReadResponse;
-    case RpcOperation::FileRead:
-        return MessageKind::FileReadResponse;
-    case RpcOperation::FileWrite:
-        return MessageKind::FileWriteResponse;
     case RpcOperation::FileEdit:
         return MessageKind::FileEditResponse;
     }

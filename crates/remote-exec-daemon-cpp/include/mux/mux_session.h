@@ -20,6 +20,7 @@
 #include "generated/wire_types.h"
 #include "mux/envelope.h"
 #include "mux/mux_ownership.h"
+#include "rpc/mux_rpc.h"
 #include "runtime/app_state.h"
 
 namespace mux_session_detail {
@@ -42,6 +43,8 @@ struct ExecRequestInterest;
 struct TranscriptSinkState;
 struct TransferExportState;
 struct TransferImportState;
+struct RpcResponseRead;
+struct FileWriteState;
 
 class MuxSession : public std::enable_shared_from_this<MuxSession> {
 public:
@@ -64,6 +67,7 @@ public:
         std::function<void(std::uint32_t)> reset;
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
+        std::function<void(std::uint32_t, std::size_t)> consume;
         std::shared_ptr<MuxBrokerOwner> broker_owner;
         std::function<void(const std::string&)> hello;
         std::function<std::shared_ptr<MuxConnectionLease>(const std::string&)> activate;
@@ -80,7 +84,7 @@ public:
 
     void on_stream_opened(std::uint32_t stream_id);
     void on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_t> data);
-    void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
+    void on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* defer_credit = nullptr);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
@@ -104,6 +108,7 @@ private:
         bool handled;
         std::shared_ptr<ExecStartup> startup;
         std::shared_ptr<ExecRequestInterest> interest;
+        std::shared_ptr<FileWriteState> file_write;
         std::string registering_forward;
         remote_exec::wire::ForwardRole registering_role;
     };
@@ -113,7 +118,24 @@ private:
     bool handle_activate(const OwnedBytes& body);
     void handle_forward_register(std::uint32_t stream_id, const OwnedBytes& body);
     void handle_forward_remove(std::uint32_t stream_id, const OwnedBytes& body);
-    void process_request_stream(std::uint32_t stream_id);
+    void process_request_stream(
+        std::uint32_t stream_id,
+        std::size_t event_bytes,
+        bool* defer_credit
+    );
+    void dispatch_file_write(
+        std::uint32_t stream_id,
+        const OwnedBytes& body,
+        OwnedBytes remaining,
+        std::size_t event_bytes,
+        std::size_t start_credit
+    );
+    void process_incremental_file_write(std::uint32_t stream_id);
+    void append_file_write(std::uint32_t stream_id, OwnedBytes bytes);
+    void run_file_write(std::uint32_t stream_id);
+    void close_file_write(std::uint32_t stream_id);
+    void cancel_file_write(std::uint32_t stream_id);
+    void fail_file_write(std::uint32_t stream_id, const remote_exec::wire::Error& error);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -191,6 +213,8 @@ private:
         bool finish
     );
     bool flush_replies(std::uint32_t stream_id);
+    void read_reply(std::uint32_t stream_id);
+    void cancel_replies(std::uint32_t stream_id);
     void request_close();
     mux_session_detail::EncodedMessage welcome_message() const;
 
@@ -208,8 +232,16 @@ private:
     // An egress queue, independent of whether the producer has retired its
     // request handler or transferred the stream to exec output.
     struct Reply {
+        Reply(
+            OwnedBytes value,
+            bool terminal,
+            std::shared_ptr<MuxRpc::Result::Producer> producer = {}
+        )
+            : bytes(std::move(value)), finish(terminal), source(std::move(producer)) {}
         OwnedBytes bytes;
         bool finish;
+        std::shared_ptr<MuxRpc::Result::Producer> source;
+        std::shared_ptr<RpcResponseRead> read;
     };
     std::map<std::uint32_t, std::deque<Reply>> replies_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;

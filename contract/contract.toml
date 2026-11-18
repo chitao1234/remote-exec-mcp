@@ -5,7 +5,7 @@
 
 [protocol]
 magic = "REXIDTLV"
-major = 2
+major = 3
 min_minor = 0
 max_minor = 0
 
@@ -558,15 +558,7 @@ name = "FileReadRequest"
 id = 42
 payload = "rpc::FileReadRequest"
 
-[[message]]
-name = "FileReadResponse"
-id = 43
-payload = "rpc::FileReadResponse"
-
-[[message]]
-name = "FileWriteRequest"
-id = 44
-payload = "rpc::FileWriteRequest"
+# Message ids 43 and 44 belonged to removed single-envelope file read/write.
 
 [[message]]
 name = "FileWriteResponse"
@@ -645,8 +637,18 @@ name = "Activated"
 id = 63
 payload = "wire_contract::Activated"
 
+[[message]]
+name = "FileReadComplete"
+id = 64
+payload = "wire_contract::FileReadComplete"
+
+[[message]]
+name = "FileWriteStart"
+id = 65
+payload = "wire_contract::FileWriteStart"
+
 # One request and one response on an ordinary RPC stream. ExecOpen and
-# ExecRelease have dedicated stream owners and are not ordinary RPCs.
+# ExecRelease and streamed file operations have dedicated stream owners.
 [[rpc]]
 name = "ExecWrite"
 request = "ExecWriteRequest"
@@ -666,16 +668,6 @@ response = "PatchApplyResponse"
 name = "ImageRead"
 request = "ImageReadRequest"
 response = "ImageReadResponse"
-
-[[rpc]]
-name = "FileRead"
-request = "FileReadRequest"
-response = "FileReadResponse"
-
-[[rpc]]
-name = "FileWrite"
-request = "FileWriteRequest"
-response = "FileWriteResponse"
 
 [[rpc]]
 name = "FileEdit"

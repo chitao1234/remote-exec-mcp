@@ -221,18 +221,6 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
             fixture,
             minor
         );
-    case MessageKind::FileReadResponse:
-        return encode_value<
-            remote_exec::contract::MessageTraits<MessageKind::FileReadResponse>::Payload>(
-            fixture,
-            minor
-        );
-    case MessageKind::FileWriteRequest:
-        return encode_value<
-            remote_exec::contract::MessageTraits<MessageKind::FileWriteRequest>::Payload>(
-            fixture,
-            minor
-        );
     case MessageKind::FileWriteResponse:
         return encode_value<
             remote_exec::contract::MessageTraits<MessageKind::FileWriteResponse>::Payload>(
@@ -316,6 +304,18 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
         );
     case MessageKind::Activated:
         return encode_value<remote_exec::contract::MessageTraits<MessageKind::Activated>::Payload>(
+            fixture,
+            minor
+        );
+    case MessageKind::FileReadComplete:
+        return encode_value<
+            remote_exec::contract::MessageTraits<MessageKind::FileReadComplete>::Payload>(
+            fixture,
+            minor
+        );
+    case MessageKind::FileWriteStart:
+        return encode_value<
+            remote_exec::contract::MessageTraits<MessageKind::FileWriteStart>::Payload>(
             fixture,
             minor
         );
@@ -522,18 +522,6 @@ inline Json decode_typed_body_json(
             body,
             minor
         );
-    case MessageKind::FileReadResponse:
-        return json_value<
-            remote_exec::contract::MessageTraits<MessageKind::FileReadResponse>::Payload>(
-            body,
-            minor
-        );
-    case MessageKind::FileWriteRequest:
-        return json_value<
-            remote_exec::contract::MessageTraits<MessageKind::FileWriteRequest>::Payload>(
-            body,
-            minor
-        );
     case MessageKind::FileWriteResponse:
         return json_value<
             remote_exec::contract::MessageTraits<MessageKind::FileWriteResponse>::Payload>(
@@ -613,6 +601,18 @@ inline Json decode_typed_body_json(
         );
     case MessageKind::Activated:
         return json_value<remote_exec::contract::MessageTraits<MessageKind::Activated>::Payload>(
+            body,
+            minor
+        );
+    case MessageKind::FileReadComplete:
+        return json_value<
+            remote_exec::contract::MessageTraits<MessageKind::FileReadComplete>::Payload>(
+            body,
+            minor
+        );
+    case MessageKind::FileWriteStart:
+        return json_value<
+            remote_exec::contract::MessageTraits<MessageKind::FileWriteStart>::Payload>(
             body,
             minor
         );

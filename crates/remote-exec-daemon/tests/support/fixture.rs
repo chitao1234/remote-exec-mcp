@@ -212,7 +212,7 @@ fn operation_for_path(path: &str) -> MessageKind {
         "/v1/patch/apply" => MessageKind::PatchApplyRequest,
         "/v1/image/read" => MessageKind::ImageReadRequest,
         "/v1/file/read" => MessageKind::FileReadRequest,
-        "/v1/file/write" => MessageKind::FileWriteRequest,
+        "/v1/file/write" => MessageKind::FileWriteStart,
         "/v1/file/edit" => MessageKind::FileEditRequest,
         other => panic!("unsupported daemon test RPC path `{other}`"),
     }

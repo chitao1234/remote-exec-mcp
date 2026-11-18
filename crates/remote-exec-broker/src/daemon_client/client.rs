@@ -228,7 +228,7 @@ impl DaemonClient {
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout::<rpc::FileRead>(req, self.request_timeout)
+            .file_read_with_timeout(req, self.request_timeout)
             .await
     }
 
@@ -237,7 +237,7 @@ impl DaemonClient {
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
         self.rpc_link()?
-            .rpc_with_timeout::<rpc::FileWrite>(req, self.request_timeout)
+            .file_write_with_timeout(req, self.request_timeout)
             .await
     }
 

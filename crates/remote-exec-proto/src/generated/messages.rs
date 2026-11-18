@@ -292,20 +292,6 @@ pub mod message {
     }
     impl TlvMessage for FileReadRequest {}
     #[derive(Debug, Clone, Copy)]
-    pub struct FileReadResponse;
-    impl Message for FileReadResponse {
-        type Payload = crate::rpc::FileReadResponse;
-        const KIND: MessageKind = MessageKind::FileReadResponse;
-    }
-    impl TlvMessage for FileReadResponse {}
-    #[derive(Debug, Clone, Copy)]
-    pub struct FileWriteRequest;
-    impl Message for FileWriteRequest {
-        type Payload = crate::rpc::FileWriteRequest;
-        const KIND: MessageKind = MessageKind::FileWriteRequest;
-    }
-    impl TlvMessage for FileWriteRequest {}
-    #[derive(Debug, Clone, Copy)]
     pub struct FileWriteResponse;
     impl Message for FileWriteResponse {
         type Payload = crate::rpc::FileWriteResponse;
@@ -410,6 +396,20 @@ pub mod message {
         const KIND: MessageKind = MessageKind::Activated;
     }
     impl TlvMessage for Activated {}
+    #[derive(Debug, Clone, Copy)]
+    pub struct FileReadComplete;
+    impl Message for FileReadComplete {
+        type Payload = crate::wire_contract::FileReadComplete;
+        const KIND: MessageKind = MessageKind::FileReadComplete;
+    }
+    impl TlvMessage for FileReadComplete {}
+    #[derive(Debug, Clone, Copy)]
+    pub struct FileWriteStart;
+    impl Message for FileWriteStart {
+        type Payload = crate::wire_contract::FileWriteStart;
+        const KIND: MessageKind = MessageKind::FileWriteStart;
+    }
+    impl TlvMessage for FileWriteStart {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,8 +418,6 @@ pub enum RpcOperation {
     ExecStop,
     PatchApply,
     ImageRead,
-    FileRead,
-    FileWrite,
     FileEdit,
 }
 impl RpcOperation {
@@ -429,8 +427,6 @@ impl RpcOperation {
             Self::ExecStop => MessageKind::ExecStop,
             Self::PatchApply => MessageKind::PatchApplyRequest,
             Self::ImageRead => MessageKind::ImageReadRequest,
-            Self::FileRead => MessageKind::FileReadRequest,
-            Self::FileWrite => MessageKind::FileWriteRequest,
             Self::FileEdit => MessageKind::FileEditRequest,
         }
     }
@@ -440,8 +436,6 @@ impl RpcOperation {
             Self::ExecStop => MessageKind::ExecStopped,
             Self::PatchApply => MessageKind::PatchApplyResponse,
             Self::ImageRead => MessageKind::ImageReadResponse,
-            Self::FileRead => MessageKind::FileReadResponse,
-            Self::FileWrite => MessageKind::FileWriteResponse,
             Self::FileEdit => MessageKind::FileEditResponse,
         }
     }
@@ -451,8 +445,6 @@ impl RpcOperation {
             MessageKind::ExecStop => Some(Self::ExecStop),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
             MessageKind::ImageReadRequest => Some(Self::ImageRead),
-            MessageKind::FileReadRequest => Some(Self::FileRead),
-            MessageKind::FileWriteRequest => Some(Self::FileWrite),
             MessageKind::FileEditRequest => Some(Self::FileEdit),
             _ => None,
         }
@@ -488,20 +480,6 @@ pub mod rpc {
         type RequestMessage = message::ImageReadRequest;
         type ResponseMessage = message::ImageReadResponse;
         const OPERATION: RpcOperation = RpcOperation::ImageRead;
-    }
-    #[derive(Debug, Clone, Copy)]
-    pub struct FileRead;
-    impl Rpc for FileRead {
-        type RequestMessage = message::FileReadRequest;
-        type ResponseMessage = message::FileReadResponse;
-        const OPERATION: RpcOperation = RpcOperation::FileRead;
-    }
-    #[derive(Debug, Clone, Copy)]
-    pub struct FileWrite;
-    impl Rpc for FileWrite {
-        type RequestMessage = message::FileWriteRequest;
-        type ResponseMessage = message::FileWriteResponse;
-        const OPERATION: RpcOperation = RpcOperation::FileWrite;
     }
     #[derive(Debug, Clone, Copy)]
     pub struct FileEdit;

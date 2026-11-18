@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -324,7 +325,67 @@ template <typename T> bool check_hot_codec(const T&, const std::vector<std::uint
 }
 
 bool matches(ByteView view, const std::string& value) {
-    return view.size == value.size() && std::equal(view.data, view.data + view.size, value.begin());
+    return view.size == value.size()
+           && (!view.size || std::memcmp(view.data, value.data(), view.size) == 0);
+}
+
+bool check_borrowed_request_views() {
+    using namespace remote_exec;
+    wire::FileEditRequest edit;
+    edit.path = "file.txt";
+    edit.old_string.assign(128U * 1024U, 'a');
+    edit.new_string = "replacement🙂";
+    edit.replace_all = true;
+    edit.max_bytes = 16U * 1024U * 1024U;
+    const auto bytes = id_tlv::encode(edit, 0U);
+    id_tlv::FileEditRequestView view;
+    std::string error;
+    if (!id_tlv::decode_view(ByteView(bytes.data(), bytes.size()), &view, 0U, &error)
+        || !matches(view.path, edit.path) || !matches(view.old_string, edit.old_string)
+        || !matches(view.new_string, edit.new_string) || !view.replace_all
+        || view.max_bytes != edit.max_bytes || view.old_string.data < bytes.data()
+        || view.old_string.data + view.old_string.size > bytes.data() + bytes.size())
+        return false;
+    const auto declared_payload = view.old_string.data;
+    if (*declared_payload != 'a')
+        return false;
+
+    wire::PatchApplyRequest patch;
+    patch.patch = "*** Begin Patch\n*** Add File: file.txt\n+content\n*** End Patch\n";
+    patch.workdir.has = true;
+    patch.workdir.value = "work";
+    const auto patch_bytes = id_tlv::encode(patch, 0U);
+    id_tlv::PatchApplyRequestView patch_view;
+    if (!id_tlv::decode_view(
+            ByteView(patch_bytes.data(), patch_bytes.size()),
+            &patch_view,
+            0U,
+            &error
+        )
+        || !matches(patch_view.patch, patch.patch) || !patch_view.workdir.has
+        || !matches(patch_view.workdir.value, patch.workdir.value)
+        || patch_view.patch.data < patch_bytes.data()
+        || patch_view.patch.data + patch_view.patch.size > patch_bytes.data() + patch_bytes.size())
+        return false;
+    // Independent malformed inputs: invalid UTF-8, a repeated known field,
+    // and an incomplete field must agree with their owning decoders.
+    const std::vector<std::vector<std::uint8_t>> malformed = {
+        {1U, 1U, 0xffU},
+        {1U, 1U, 'x', 1U, 1U, 'y'},
+        {1U, 5U, 'x'},
+    };
+    for (const auto& invalid : malformed) {
+        wire::PatchApplyRequest owned;
+        if (id_tlv::decode(invalid, &owned, 0U, &error)
+            || id_tlv::decode_view(
+                ByteView(invalid.data(), invalid.size()),
+                &patch_view,
+                0U,
+                &error
+            ))
+            return false;
+    }
+    return true;
 }
 
 bool check_hot_codec(
@@ -588,6 +649,8 @@ bool check_typed_vectors(const std::string& dir) {
         CHECK_TYPED(Welcome, "welcome")
         CHECK_TYPED(Activate, "activate")
         CHECK_TYPED(Activated, "activated")
+        CHECK_TYPED(FileReadComplete, "file_read_complete")
+        CHECK_TYPED(FileWriteStart, "file_write_start")
         CHECK_TYPED(ExecOutputChunk, "output_chunk")
         CHECK_TYPED(ExecOpen, "exec_open_start")
         CHECK_TYPED(ExecOpen, "exec_open_resume")
@@ -813,45 +876,138 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const std::string wire = dir + "/wire";
     bool ok = true;
-    ok = check_handshake_vectors(dir) && ok;
-    ok = check_hello_bootstrap_range() && ok;
-    ok = check_fixture_dispatch(dir) && ok;
-    ok = check_typed_vectors(dir) && ok;
-    ok = check_borrowed_vectors(dir) && ok;
-    ok = check_minor_evolution_vectors(dir) && ok;
-    ok = check_fixed_error_vectors(dir) && ok;
-    ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
-    ok = check_integer_boundaries() && ok;
-    ok = check<Error>(wire + "/error.json") && ok;
-    ok = check<Hello>(wire + "/hello.json") && ok;
-    ok = check<Welcome>(wire + "/welcome.json") && ok;
-    ok = check<remote_exec::wire::Activate>(wire + "/activate.json") && ok;
-    ok = check<remote_exec::wire::Activated>(wire + "/activated.json") && ok;
-    ok = check<ExecOutputChunk>(wire + "/output_chunk.json") && ok;
-    ok = check<SourceTerminal>(wire + "/exec_terminal.json") && ok;
-    ok = check<SourceTerminal>(wire + "/exec_terminal_signalled.json") && ok;
-    ok = check<SourceTerminal>(wire + "/exec_terminal_failed.json") && ok;
-    ok = check<remote_exec::wire::ExecOpen>(wire + "/exec_open_start.json") && ok;
-    ok = check<remote_exec::wire::ExecOpen>(wire + "/exec_open_resume.json") && ok;
-    ok = check<remote_exec::wire::ExecRelease>(wire + "/exec_release_committed.json") && ok;
-    ok = check<remote_exec::wire::ExecRelease>(wire + "/exec_release_abandon.json") && ok;
-    ok = check<remote_exec::wire::ExecReadFailure>(wire + "/exec_read_failure.json") && ok;
-    ok = check<TranscriptSeal>(wire + "/transcript_seal_lost.json") && ok;
-    ok = check<ForwardRegister>(wire + "/forward_register.json") && ok;
-    ok = check<ForwardRegister>(wire + "/forward_register_udp.json") && ok;
-    ok = check<TranscriptSeal>(wire + "/transcript_seal.json") && ok;
-    ok = check<remote_exec::wire::GapInfo>(wire + "/transcript_gap.json") && ok;
-    ok = check<remote_exec::wire::TranscriptAck>(wire + "/transcript_gap_ack.json") && ok;
-    ok = check<remote_exec::wire::TranscriptReadResult>(wire + "/transcript_gap_read.json") && ok;
-    ok = check<ImportOpen>(wire + "/import_open.json") && ok;
-    ok = check<EntryStart>(wire + "/entry_start.json") && ok;
-    ok = check<EntryStart>(wire + "/entry_start_symlink.json") && ok;
-    ok = check<EntryEnd>(wire + "/entry_end.json") && ok;
-    ok = check<TranscriptOpenResult>(wire + "/transcript_open_result.json") && ok;
-    ok = check<ReplayInfo>(wire + "/replay_info.json") && ok;
-    ok = check<TransferAccept>(wire + "/transfer_accept.json") && ok;
-    ok = check_instance_id_vectors(wire + "/instance_id_cases.json") && ok;
-    ok = check_errors(dir + "/contract/errors.json") && ok;
-    ok = check_frame_vectors(dir + "/frame/vectors.json") && ok;
+    const auto checked = [&](const char* name, bool passed) {
+        if (!passed)
+            std::fprintf(stderr, "wire codec check failed: %s\n", name);
+        ok = passed && ok;
+    };
+    checked("check_handshake_vectors(dir)", check_handshake_vectors(dir));
+    checked("check_hello_bootstrap_range()", check_hello_bootstrap_range());
+    checked("check_fixture_dispatch(dir)", check_fixture_dispatch(dir));
+    checked("check_typed_vectors(dir)", check_typed_vectors(dir));
+    checked("check_borrowed_vectors(dir)", check_borrowed_vectors(dir));
+    checked("check_borrowed_request_views()", check_borrowed_request_views());
+    checked("check_minor_evolution_vectors(dir)", check_minor_evolution_vectors(dir));
+    checked("check_fixed_error_vectors(dir)", check_fixed_error_vectors(dir));
+    checked(
+        "check_id_tlv_vectors(dir + \"/id_tlv_vectors.txt\")",
+        check_id_tlv_vectors(dir + "/id_tlv_vectors.txt")
+    );
+    checked("check_integer_boundaries()", check_integer_boundaries());
+    checked("check<Error>(wire + \"/error.json\")", check<Error>(wire + "/error.json"));
+    checked("check<Hello>(wire + \"/hello.json\")", check<Hello>(wire + "/hello.json"));
+    checked("check<Welcome>(wire + \"/welcome.json\")", check<Welcome>(wire + "/welcome.json"));
+    checked(
+        "check<remote_exec::wire::Activate>(wire + \"/activate.json\")",
+        check<remote_exec::wire::Activate>(wire + "/activate.json")
+    );
+    checked(
+        "check<remote_exec::wire::Activated>(wire + \"/activated.json\")",
+        check<remote_exec::wire::Activated>(wire + "/activated.json")
+    );
+    checked(
+        "check<ExecOutputChunk>(wire + \"/output_chunk.json\")",
+        check<ExecOutputChunk>(wire + "/output_chunk.json")
+    );
+    checked(
+        "check<SourceTerminal>(wire + \"/exec_terminal.json\")",
+        check<SourceTerminal>(wire + "/exec_terminal.json")
+    );
+    checked(
+        "check<SourceTerminal>(wire + \"/exec_terminal_signalled.json\")",
+        check<SourceTerminal>(wire + "/exec_terminal_signalled.json")
+    );
+    checked(
+        "check<SourceTerminal>(wire + \"/exec_terminal_failed.json\")",
+        check<SourceTerminal>(wire + "/exec_terminal_failed.json")
+    );
+    checked(
+        "check<remote_exec::wire::ExecOpen>(wire + \"/exec_open_start.json\")",
+        check<remote_exec::wire::ExecOpen>(wire + "/exec_open_start.json")
+    );
+    checked(
+        "check<remote_exec::wire::ExecOpen>(wire + \"/exec_open_resume.json\")",
+        check<remote_exec::wire::ExecOpen>(wire + "/exec_open_resume.json")
+    );
+    checked(
+        "check<remote_exec::wire::ExecRelease>(wire + \"/exec_release_committed.json\")",
+        check<remote_exec::wire::ExecRelease>(wire + "/exec_release_committed.json")
+    );
+    checked(
+        "check<remote_exec::wire::ExecRelease>(wire + \"/exec_release_abandon.json\")",
+        check<remote_exec::wire::ExecRelease>(wire + "/exec_release_abandon.json")
+    );
+    checked(
+        "check<remote_exec::wire::ExecReadFailure>(wire + \"/exec_read_failure.json\")",
+        check<remote_exec::wire::ExecReadFailure>(wire + "/exec_read_failure.json")
+    );
+    checked(
+        "check<TranscriptSeal>(wire + \"/transcript_seal_lost.json\")",
+        check<TranscriptSeal>(wire + "/transcript_seal_lost.json")
+    );
+    checked(
+        "check<ForwardRegister>(wire + \"/forward_register.json\")",
+        check<ForwardRegister>(wire + "/forward_register.json")
+    );
+    checked(
+        "check<ForwardRegister>(wire + \"/forward_register_udp.json\")",
+        check<ForwardRegister>(wire + "/forward_register_udp.json")
+    );
+    checked(
+        "check<TranscriptSeal>(wire + \"/transcript_seal.json\")",
+        check<TranscriptSeal>(wire + "/transcript_seal.json")
+    );
+    checked(
+        "check<remote_exec::wire::GapInfo>(wire + \"/transcript_gap.json\")",
+        check<remote_exec::wire::GapInfo>(wire + "/transcript_gap.json")
+    );
+    checked(
+        "check<remote_exec::wire::TranscriptAck>(wire + \"/transcript_gap_ack.json\")",
+        check<remote_exec::wire::TranscriptAck>(wire + "/transcript_gap_ack.json")
+    );
+    checked(
+        "check<remote_exec::wire::TranscriptReadResult>(wire + \"/transcript_gap_read.json\")",
+        check<remote_exec::wire::TranscriptReadResult>(wire + "/transcript_gap_read.json")
+    );
+    checked(
+        "check<ImportOpen>(wire + \"/import_open.json\")",
+        check<ImportOpen>(wire + "/import_open.json")
+    );
+    checked(
+        "check<EntryStart>(wire + \"/entry_start.json\")",
+        check<EntryStart>(wire + "/entry_start.json")
+    );
+    checked(
+        "check<EntryStart>(wire + \"/entry_start_symlink.json\")",
+        check<EntryStart>(wire + "/entry_start_symlink.json")
+    );
+    checked(
+        "check<EntryEnd>(wire + \"/entry_end.json\")",
+        check<EntryEnd>(wire + "/entry_end.json")
+    );
+    checked(
+        "check<TranscriptOpenResult>(wire + \"/transcript_open_result.json\")",
+        check<TranscriptOpenResult>(wire + "/transcript_open_result.json")
+    );
+    checked(
+        "check<ReplayInfo>(wire + \"/replay_info.json\")",
+        check<ReplayInfo>(wire + "/replay_info.json")
+    );
+    checked(
+        "check<TransferAccept>(wire + \"/transfer_accept.json\")",
+        check<TransferAccept>(wire + "/transfer_accept.json")
+    );
+    checked(
+        "check_instance_id_vectors(wire + \"/instance_id_cases.json\")",
+        check_instance_id_vectors(wire + "/instance_id_cases.json")
+    );
+    checked(
+        "check_errors(dir + \"/contract/errors.json\")",
+        check_errors(dir + "/contract/errors.json")
+    );
+    checked(
+        "check_frame_vectors(dir + \"/frame/vectors.json\")",
+        check_frame_vectors(dir + "/frame/vectors.json")
+    );
     return ok ? 0 : 1;
 }

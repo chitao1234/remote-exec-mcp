@@ -157,20 +157,6 @@ async fn dispatch(
             )
             .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))
         }
-        RpcOperation::FileRead => {
-            let request = decode::<rpc::FileRead>(body, minor)?;
-            encode::<rpc::FileRead>(
-                remote_exec_host::file::read_file_local(state.clone(), request).await?,
-                minor,
-            )
-        }
-        RpcOperation::FileWrite => {
-            let request = decode::<rpc::FileWrite>(body, minor)?;
-            encode::<rpc::FileWrite>(
-                remote_exec_host::file::write_file_local(state.clone(), request).await?,
-                minor,
-            )
-        }
         RpcOperation::FileEdit => {
             let request = decode::<rpc::FileEdit>(body, minor)?;
             encode::<rpc::FileEdit>(
@@ -229,7 +215,7 @@ fn encode<R: Rpc>(response: RpcResponse<R>, minor: u16) -> Result<OwnedMessage, 
 mod tests {
     use super::*;
     use remote_exec_proto::generated::contract::MessageKind;
-    use remote_exec_proto::rpc::FileWriteRequest;
+    use remote_exec_proto::wire_contract::FileWriteStart;
     use remote_exec_proto::wire_contract::TranscriptOpen;
 
     #[cfg(unix)]
@@ -315,12 +301,12 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let ownership = crate::ownership::Ownership::new(Default::default());
-        for kind in [MessageKind::FileWriteRequest, MessageKind::TranscriptOpen] {
+        for kind in [MessageKind::FileWriteStart, MessageKind::TranscriptOpen] {
             let mut request = client.open_stream().await.unwrap();
-            let body = if kind == MessageKind::FileWriteRequest {
-                remote_exec_test_support::wire_fixture::encode(&FileWriteRequest {
+            let body = if kind == MessageKind::FileWriteStart {
+                remote_exec_test_support::wire_fixture::encode(&FileWriteStart {
                     path: path.to_string_lossy().into_owned(),
-                    content: "stale connection overwrite".into(),
+                    content_bytes: 26,
                     max_bytes: 1024,
                 })
                 .unwrap()
@@ -335,16 +321,13 @@ mod tests {
                 .unwrap();
             let mut delayed = inbound.recv().await.unwrap();
             let (kind, body) = remote_exec_mux::read_frame(&mut delayed).await.unwrap();
-            if kind == MessageKind::FileWriteRequest {
-                handle_frame(
+            if kind == MessageKind::FileWriteStart {
+                super::super::file::serve_write(
                     delayed,
-                    kind,
-                    body,
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
                     state.clone(),
                     cancel.clone(),
                     Duration::from_secs(1),
-                    ownership.clone(),
-                    "broker".into(),
                 )
                 .await;
             } else {

@@ -181,6 +181,8 @@ fn shared_typed_vectors() {
     sample!(Welcome, "welcome");
     sample!(Activate, "activate");
     sample!(Activated, "activated");
+    sample!(FileReadComplete, "file_read_complete");
+    sample!(FileWriteStart, "file_write_start");
     sample!(ExecOutputChunk, "output_chunk");
     sample!(ExecOpen, "exec_open_start");
     sample!(ExecOpen, "exec_open_resume");

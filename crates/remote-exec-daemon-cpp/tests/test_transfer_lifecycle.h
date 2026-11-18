@@ -31,6 +31,9 @@ public:
     std::atomic<unsigned> resets{0U};
     std::string candidate;
     std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send_filter;
+    std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send_override;
+    std::function<std::size_t(std::uint32_t)> queued_bytes;
+    std::function<void(std::uint32_t, std::size_t)> consumed;
 
     explicit TransferHarness(std::size_t queue = 8U) : pool(1U, queue) {
         test_fs::create_directories(root);
@@ -49,7 +52,16 @@ public:
             options.loop = &loop;
             options.activate = [&](const std::string&) { return lease; };
             options.reset = [&](std::uint32_t) { ++resets; };
+            options.queued_bytes = [&](std::uint32_t id) {
+                return queued_bytes ? queued_bytes(id) : 0U;
+            };
+            options.consume = [&](std::uint32_t id, std::size_t bytes) {
+                if (consumed)
+                    consumed(id, bytes);
+            };
             options.send = [&](std::uint32_t id, OwnedBytes& owned, bool finish) {
+                if (send_override)
+                    return send_override(id, owned, finish);
                 if (send_filter) {
                     const auto filtered = send_filter(id, owned, finish);
                     if (filtered != MuxSendResult::Accepted)

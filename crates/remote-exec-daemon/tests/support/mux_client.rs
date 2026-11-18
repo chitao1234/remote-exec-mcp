@@ -98,13 +98,7 @@ impl TestMux {
             .await
             .unwrap()
             .with_protocol_minor(self.welcome.protocol_minor);
-        remote_exec_mux::write_frame(
-            &mut stream,
-            kind,
-            &super::rpc_codec::encode_request(kind, value),
-        )
-        .await
-        .unwrap();
+        write_json(&mut stream, kind, value).await.unwrap();
         stream
     }
 
@@ -152,9 +146,7 @@ impl TestMux {
         let mut stream = self.write_raw(kind, &[]).await;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            remote_exec_mux::read_response_tlv::<
-                remote_exec_proto::generated::messages::rpc::FileRead,
-            >(&mut stream),
+            remote_exec_mux::file::read_file_response(&mut stream, 1024),
         )
         .await
         .unwrap()

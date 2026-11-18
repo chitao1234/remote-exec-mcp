@@ -179,3 +179,18 @@ pub struct ExecOutputChunk {
     pub from_offset: u64,
     pub text: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileReadComplete {
+    pub lines_returned: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<u64>,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileWriteStart {
+    pub path: String,
+    pub content_bytes: u64,
+    pub max_bytes: u64,
+}

@@ -1,8 +1,8 @@
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
@@ -14,121 +14,514 @@ use crate::error::FileError;
 use crate::host_path::ResolvedHostPath;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
-use crate::text_file::{TextFile, TextFileError, TextFileErrorKind};
+use crate::text_file::{TextEncoding, TextFile, TextFileError, TextFileErrorKind};
 
 pub async fn read_file_local(
     state: Arc<AppState>,
     req: FileReadRequest,
 ) -> Result<FileReadResponse, FileError> {
-    tracing::info!(
-        target = %state.config.target,
-        path = %req.path,
-        offset = req.offset,
-        limit = req.limit,
-        max_bytes = req.max_bytes,
-        "file read received"
-    );
+    let mut source = open_file_read(state, req).await?;
+    let mut output = String::new();
+    while let Some(chunk) = source.next_chunk().await? {
+        output.push_str(&chunk);
+    }
+    let summary = source.completion().expect("completed file read");
+    Ok(FileReadResponse {
+        output,
+        lines_returned: summary.lines_returned,
+        total_lines: summary.total_lines,
+        eof: summary.eof,
+    })
+}
 
-    if req.limit == 0 {
+#[derive(Debug, Clone, Copy)]
+pub struct FileReadSummary {
+    pub lines_returned: u64,
+    pub total_lines: Option<u64>,
+    pub eof: bool,
+}
+
+/// One physical reader and its selection/decoder state. Completed chunks move
+/// to the consumer; the source never retains a whole formatted page.
+pub struct FileReadStream {
+    file: tokio::fs::File,
+    path: PathBuf,
+    input: Box<[u8]>,
+    input_at: usize,
+    input_len: usize,
+    encoding: ReadEncoding,
+    fallback: Option<std::io::Cursor<Vec<u8>>>,
+    selection: ReadSelection,
+    summary: Option<FileReadSummary>,
+}
+
+#[derive(Clone, Copy)]
+enum ReadEncoding {
+    Utf8,
+    Utf16 { little_endian: bool },
+}
+
+pub async fn open_file_read(
+    state: Arc<AppState>,
+    req: FileReadRequest,
+) -> Result<FileReadStream, FileError> {
+    if req.limit == 0 || req.max_bytes == 0 {
         return Err(FileError::invalid_request(
-            "read.limit must be greater than zero",
+            "read.limit and read.max_bytes must be greater than zero",
         ));
     }
-    if req.max_bytes == 0 {
-        return Err(FileError::invalid_request(
-            "read.max_bytes must be greater than zero",
-        ));
-    }
-
     let authority = PathAuthority::for_state(&state);
-    let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Read)?;
-    let path = resolved_path.path();
+    let resolved = resolve_file_path(&authority, &req.path, SandboxAccess::Read)?;
+    let path = resolved.path().to_path_buf();
     let metadata = authority
-        .stat(&resolved_path)
+        .stat(&resolved)
         .await
-        .map_err(|err| metadata_error(path, err))?;
+        .map_err(|err| metadata_error(&path, err))?;
     if !metadata.is_file() {
         return Err(FileError::not_file(format!(
             "file path `{}` is not a file",
             path.display()
         )));
     }
-    if metadata.len() > req.max_bytes {
-        return Err(FileError::too_large(format!(
-            "file `{}` is {} bytes, exceeding max_read_bytes {}",
-            path.display(),
-            metadata.len(),
-            req.max_bytes
-        )));
+    let mut file = authority
+        .open_read(&resolved)
+        .await
+        .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+    let mut input = vec![0; 32 * 1024].into_boxed_slice();
+    let input_len = file
+        .read(&mut input)
+        .await
+        .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+    let autodetect = state
+        .config
+        .experimental_apply_patch_target_encoding_autodetect;
+    let mut input_at = 0;
+    let mut encoding = ReadEncoding::Utf8;
+    let mut fallback = None;
+    if autodetect && input_len >= 2 && matches!(&input[..2], [0xff, 0xfe] | [0xfe, 0xff]) {
+        encoding = ReadEncoding::Utf16 {
+            little_endian: input[0] == 0xff,
+        };
+        input_at = 2;
+    } else if autodetect
+        && std::str::from_utf8(&input[..input_len]).is_err_and(|err| err.error_len().is_some())
+    {
+        // Statistical legacy detection still needs a complete bounded sample.
+        // Native UTF-8 and BOM UTF-16 do not pay this whole-file fallback cost.
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+        let bytes = crate::bounded_read::read_up_to(&mut file, req.max_bytes.saturating_add(1))
+            .await
+            .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+        enforce_max_bytes(&path, bytes.len() as u64, req.max_bytes)?;
+        let decoded =
+            TextFile::from_bytes(bytes, true).map_err(|err| text_read_error(&path, err))?;
+        fallback = Some(std::io::Cursor::new(decoded.text.into_bytes()));
+        input_at = input_len;
+    }
+    Ok(FileReadStream {
+        file,
+        path,
+        input,
+        input_at,
+        input_len,
+        encoding,
+        fallback,
+        selection: ReadSelection::new(req.offset, req.limit, req.max_bytes),
+        summary: None,
+    })
+}
+
+impl FileReadStream {
+    pub fn completion(&self) -> Option<FileReadSummary> {
+        self.summary
     }
 
-    let text =
-        read_text_file_with_max_bytes(&state, &authority, &resolved_path, req.max_bytes).await?;
-    let rendered = render_read_output(&text.text, req.offset, req.limit);
-    tracing::info!(
-        target = %state.config.target,
-        path = %path.display(),
-        lines_returned = rendered.lines_returned,
-        total_lines = rendered.total_lines,
-        eof = rendered.eof,
-        "file read completed"
-    );
+    async fn next_byte(&mut self) -> Result<Option<u8>, FileError> {
+        if let Some(fallback) = &mut self.fallback {
+            let position = fallback.position() as usize;
+            return Ok(fallback
+                .get_ref()
+                .get(position)
+                .copied()
+                .inspect(|_| fallback.set_position(position as u64 + 1)));
+        }
+        if self.input_at == self.input_len {
+            self.input_len = self
+                .file
+                .read(&mut self.input)
+                .await
+                .map_err(|err| text_read_error(&self.path, TextFileError::Io(err)))?;
+            self.input_at = 0;
+            if self.input_len == 0 {
+                return Ok(None);
+            }
+        }
+        let byte = self.input[self.input_at];
+        self.input_at += 1;
+        Ok(Some(byte))
+    }
 
-    Ok(FileReadResponse {
-        output: rendered.output,
-        lines_returned: rendered.lines_returned,
-        total_lines: rendered.total_lines,
-        eof: rendered.eof,
-    })
+    fn invalid_text(&self) -> FileError {
+        FileError::decode_failed(format!(
+            "unable to decode file `{}` as text: invalid or incomplete Unicode",
+            self.path.display()
+        ))
+    }
+
+    async fn next_character(&mut self) -> Result<Option<char>, FileError> {
+        let Some(first) = self.next_byte().await? else {
+            return Ok(None);
+        };
+        if let ReadEncoding::Utf16 { little_endian } = self.encoding {
+            if self.fallback.is_none() {
+                let second = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
+                let unit = if little_endian {
+                    u16::from_le_bytes([first, second])
+                } else {
+                    u16::from_be_bytes([first, second])
+                };
+                let codepoint = if (0xd800..=0xdbff).contains(&unit) {
+                    let a = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
+                    let b = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
+                    let trail = if little_endian {
+                        u16::from_le_bytes([a, b])
+                    } else {
+                        u16::from_be_bytes([a, b])
+                    };
+                    if !(0xdc00..=0xdfff).contains(&trail) {
+                        return Err(self.invalid_text());
+                    }
+                    0x10000 + ((u32::from(unit) - 0xd800) << 10) + u32::from(trail) - 0xdc00
+                } else {
+                    u32::from(unit)
+                };
+                return char::from_u32(codepoint)
+                    .map(Some)
+                    .ok_or_else(|| self.invalid_text());
+            }
+        }
+        if first < 0x80 {
+            return Ok(Some(char::from(first)));
+        }
+        let width = match first {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(self.invalid_text()),
+        };
+        let mut bytes = [0u8; 4];
+        bytes[0] = first;
+        for byte in &mut bytes[1..width] {
+            *byte = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
+        }
+        let text = std::str::from_utf8(&bytes[..width]).map_err(|_| self.invalid_text())?;
+        Ok(text.chars().next())
+    }
+
+    pub async fn next_chunk(&mut self) -> Result<Option<String>, FileError> {
+        if self.summary.is_some() {
+            return Ok(None);
+        }
+        let mut chunk = String::new();
+        while chunk.len() < 32 * 1024 {
+            if self.selection.range_finished() {
+                let eof = self.next_byte().await?.is_none();
+                let summary = self.selection.finish(eof, &mut chunk)?;
+                self.summary = Some(summary);
+                break;
+            }
+            let Some(character) = self.next_character().await? else {
+                let summary = self.selection.finish(true, &mut chunk)?;
+                self.summary = Some(summary);
+                break;
+            };
+            self.selection.push(character, &mut chunk)?;
+        }
+        Ok((!chunk.is_empty()).then_some(chunk))
+    }
+}
+
+struct ReadSelection {
+    start: u64,
+    end: u64,
+    line: u64,
+    active: bool,
+    pending_cr: bool,
+    returned: u64,
+    emitted: u64,
+    max_bytes: u64,
+}
+
+impl ReadSelection {
+    fn new(offset: Option<u64>, limit: u64, max_bytes: u64) -> Self {
+        let start = normalize_offset(offset);
+        Self {
+            start,
+            end: start.saturating_add(limit - 1),
+            line: 1,
+            active: false,
+            pending_cr: false,
+            returned: 0,
+            emitted: 0,
+            max_bytes,
+        }
+    }
+    fn append(&mut self, text: &str, output: &mut String) -> Result<(), FileError> {
+        if text.len() as u64 > self.max_bytes.saturating_sub(self.emitted) {
+            return Err(FileError::too_large(format!(
+                "formatted read exceeds max_read_bytes {}",
+                self.max_bytes
+            )));
+        }
+        self.emitted += text.len() as u64;
+        output.push_str(text);
+        Ok(())
+    }
+    fn range_finished(&self) -> bool {
+        self.line > self.end
+    }
+    fn push(&mut self, ch: char, output: &mut String) -> Result<(), FileError> {
+        let selected = self.line >= self.start && self.line <= self.end;
+        if !self.active {
+            self.active = true;
+            if selected {
+                let separator = if self.returned == 0 { "" } else { "\n" };
+                self.append(&format!("{separator}{}: ", self.line), output)?;
+                self.returned += 1;
+            }
+        }
+        if ch == '\n' {
+            self.pending_cr = false;
+            self.active = false;
+            self.line = self.line.saturating_add(1);
+        } else if selected {
+            if self.pending_cr {
+                self.append("\r", output)?;
+            }
+            self.pending_cr = ch == '\r';
+            if !self.pending_cr {
+                self.append(ch.encode_utf8(&mut [0; 4]), output)?;
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self, eof: bool, output: &mut String) -> Result<FileReadSummary, FileError> {
+        if self.pending_cr {
+            self.append("\r", output)?;
+            self.pending_cr = false;
+        }
+        let total = self.line - 1 + u64::from(self.active);
+        let footer = if self.returned == 0 {
+            if total == 0 {
+                "(file is empty)".into()
+            } else {
+                format!("(offset out of range, file only has {total} lines)")
+            }
+        } else if eof {
+            format!("\n\n(EOF reached, file has {total} lines)")
+        } else {
+            format!(
+                "\n\n(showing lines {}-{}; total lines unknown)",
+                self.start,
+                self.start + self.returned - 1
+            )
+        };
+        self.append(&footer, output)?;
+        Ok(FileReadSummary {
+            lines_returned: self.returned,
+            total_lines: eof.then_some(total),
+            eof,
+        })
+    }
 }
 
 pub async fn write_file_local(
     state: Arc<AppState>,
     req: FileWriteRequest,
 ) -> Result<FileWriteResponse, FileError> {
-    tracing::info!(
-        target = %state.config.target,
-        path = %req.path,
-        content_len = req.content.len(),
-        max_bytes = req.max_bytes,
-        "file write received"
-    );
+    let mut source =
+        open_file_write(state, req.path, req.max_bytes, req.content.len() as u64).await?;
+    for chunk in req.content.as_bytes().chunks(32 * 1024) {
+        source.write_chunk(chunk).await?;
+    }
+    source.finish().await
+}
 
-    if req.max_bytes == 0 {
+pub struct FileWriteStream {
+    file: tokio::fs::File,
+    path: PathBuf,
+    encoding: TextEncoding,
+    carry: Vec<u8>,
+    received: u64,
+    expected: u64,
+    encoded: u64,
+    max_bytes: u64,
+    lines: u64,
+    last_newline: bool,
+    created: bool,
+}
+
+pub async fn open_file_write(
+    state: Arc<AppState>,
+    path: String,
+    max_bytes: u64,
+    content_bytes: u64,
+) -> Result<FileWriteStream, FileError> {
+    open_file_write_cancellable(state, path, max_bytes, content_bytes, None).await
+}
+
+/// Cancellation blocks mutation after asynchronous encoding detection. The
+/// final check deliberately does not promise to interrupt an accepted OS open.
+pub async fn open_file_write_cancellable(
+    state: Arc<AppState>,
+    path: String,
+    max_bytes: u64,
+    content_bytes: u64,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<FileWriteStream, FileError> {
+    if max_bytes == 0 {
         return Err(FileError::invalid_request(
             "write.max_bytes must be greater than zero",
         ));
     }
-
+    enforce_max_bytes(Path::new(&path), content_bytes, max_bytes)?;
     let authority = PathAuthority::for_state(&state);
-    let resolved_path = resolve_file_path(&authority, &req.path, SandboxAccess::Write)?;
-    let path = resolved_path.path();
-    let target = ensure_writable_file_target(&authority, &resolved_path, req.max_bytes).await?;
-    let content = encode_for_existing_file(
-        &state,
-        &authority,
-        &resolved_path,
-        &req.content,
-        !target.created,
-        req.max_bytes,
-    )
-    .await?;
-    write_all(&authority, &resolved_path, false, &content)
+    let resolved = resolve_file_path(&authority, &path, SandboxAccess::Write)?;
+    let target = ensure_writable_file_target(&authority, &resolved, max_bytes).await?;
+    let encoding = if target.created {
+        TextEncoding::Utf8
+    } else {
+        read_text_file_with_max_bytes(&state, &authority, &resolved, max_bytes)
+            .await?
+            .into_encoding()
+    };
+    let path = resolved.path().to_path_buf();
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(FileError::write_failed(
+            "file write preparation was cancelled",
+        ));
+    }
+    let mut file = authority
+        .open_write(&resolved, false)
         .await
-        .map_err(|err| write_error(path, err))?;
-    let line_count = count_lines(&req.content);
-    tracing::info!(
-        target = %state.config.target,
-        path = %path.display(),
-        created = target.created,
-        line_count,
-        "file write completed"
-    );
-
-    Ok(FileWriteResponse {
+        .map_err(|err| write_error(&path, err))?;
+    file.write_all(encoding.bom())
+        .await
+        .map_err(|err| write_error(&path, err))?;
+    let encoded = encoding.bom().len() as u64;
+    Ok(FileWriteStream {
+        file,
+        path,
+        encoding,
+        carry: Vec::new(),
+        received: 0,
+        expected: content_bytes,
+        encoded,
+        max_bytes,
+        lines: 0,
+        last_newline: false,
         created: target.created,
-        line_count,
     })
+}
+
+impl FileWriteStream {
+    /// Join the file's accepted blocking write on cancellation. This publishes
+    /// no successful operation result and cannot roll back a written prefix.
+    pub async fn abort(mut self) -> std::io::Result<()> {
+        self.file.flush().await
+    }
+
+    pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), FileError> {
+        if bytes.len() as u64 > self.expected.saturating_sub(self.received) {
+            return Err(FileError::invalid_request(
+                "file write exceeds its declared input length",
+            ));
+        }
+        self.received += bytes.len() as u64;
+        for &byte in bytes {
+            if byte == b'\n' {
+                self.lines += 1;
+            }
+            self.last_newline = byte == b'\n';
+        }
+        // Keep only a split UTF-8 code point across input blocks. A block does
+        // not require a whole incoming document or an encoded-document copy.
+        let mut combined = Vec::new();
+        let bytes = if self.carry.is_empty() {
+            bytes
+        } else {
+            combined.reserve(self.carry.len() + bytes.len());
+            combined.append(&mut self.carry);
+            combined.extend_from_slice(bytes);
+            &combined
+        };
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(error) => {
+                return Err(text_write_encoding_error(
+                    &self.path,
+                    TextFileError::Encode(error.to_string()),
+                ));
+            }
+        };
+        self.carry.extend_from_slice(&bytes[valid..]);
+        let text = std::str::from_utf8(&bytes[..valid]).expect("validated UTF-8");
+        if self.encoding.is_utf8() {
+            enforce_max_bytes(
+                &self.path,
+                self.encoded.saturating_add(valid as u64),
+                self.max_bytes,
+            )?;
+            self.file
+                .write_all(text.as_bytes())
+                .await
+                .map_err(|err| write_error(&self.path, err))?;
+            self.encoded += valid as u64;
+        } else {
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + 32 * 1024).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let encoded = self
+                    .encoding
+                    .encode_content(&text[start..end])
+                    .map_err(|err| text_write_encoding_error(&self.path, err))?;
+                enforce_max_bytes(
+                    &self.path,
+                    self.encoded.saturating_add(encoded.len() as u64),
+                    self.max_bytes,
+                )?;
+                self.file
+                    .write_all(&encoded)
+                    .await
+                    .map_err(|err| write_error(&self.path, err))?;
+                self.encoded += encoded.len() as u64;
+                start = end;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> Result<FileWriteResponse, FileError> {
+        if self.received != self.expected || !self.carry.is_empty() {
+            return Err(FileError::invalid_request(
+                "file write input is truncated or ends in incomplete UTF-8",
+            ));
+        }
+        self.file
+            .flush()
+            .await
+            .map_err(|err| write_error(&self.path, err))?;
+        Ok(FileWriteResponse {
+            created: self.created,
+            line_count: self.lines + u64::from(self.received > 0 && !self.last_newline),
+        })
+    }
 }
 
 pub async fn edit_file_local(
@@ -217,13 +610,6 @@ pub async fn edit_file_local(
     })
 }
 
-struct RenderedRead {
-    output: String,
-    lines_returned: u64,
-    total_lines: u64,
-    eof: bool,
-}
-
 struct WritableFileTarget {
     created: bool,
 }
@@ -270,23 +656,6 @@ async fn ensure_writable_file_target(
     }
 }
 
-async fn encode_for_existing_file(
-    state: &Arc<AppState>,
-    authority: &PathAuthority<'_>,
-    resolved: &ResolvedHostPath,
-    content: &str,
-    existing: bool,
-    max_bytes: u64,
-) -> Result<Vec<u8>, FileError> {
-    if !existing {
-        return Ok(content.as_bytes().to_vec());
-    }
-
-    let text = read_text_file_with_max_bytes(state, authority, resolved, max_bytes).await?;
-    text.encode(content)
-        .map_err(|err| text_write_encoding_error(resolved.path(), err))
-}
-
 async fn read_text_file_with_max_bytes(
     state: &Arc<AppState>,
     authority: &PathAuthority<'_>,
@@ -314,54 +683,6 @@ async fn read_text_file_with_max_bytes(
             .experimental_apply_patch_target_encoding_autodetect,
     )
     .map_err(|err| text_read_error(path, err))
-}
-
-fn render_read_output(text: &str, offset: Option<u64>, limit: u64) -> RenderedRead {
-    let start = normalize_offset(offset);
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len() as u64;
-
-    if total_lines == 0 {
-        return RenderedRead {
-            output: "(file is empty)".to_string(),
-            lines_returned: 0,
-            total_lines,
-            eof: true,
-        };
-    }
-
-    if start > total_lines {
-        return RenderedRead {
-            output: format!("(offset out of range, file only has {total_lines} lines)"),
-            lines_returned: 0,
-            total_lines,
-            eof: true,
-        };
-    }
-
-    let end = total_lines.min(start.saturating_add(limit).saturating_sub(1));
-    let mut body = String::new();
-    for line_number in start..=end {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        let line = lines[(line_number - 1) as usize];
-        body.push_str(&format!("{line_number}: {line}"));
-    }
-
-    let eof = end == total_lines;
-    let reminder = if eof {
-        format!("EOF reached, file has {total_lines} lines")
-    } else {
-        format!("showing lines {start}-{end} of {total_lines} lines")
-    };
-
-    RenderedRead {
-        output: format!("{body}\n\n({reminder})"),
-        lines_returned: end - start + 1,
-        total_lines,
-        eof,
-    }
 }
 
 fn normalize_offset(offset: Option<u64>) -> u64 {
@@ -420,41 +741,29 @@ fn write_error(path: &Path, err: std::io::Error) -> FileError {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_lines, render_read_output};
+    use super::{ReadSelection, count_lines};
 
     #[test]
-    fn read_offset_zero_is_first_line() {
-        let rendered = render_read_output("a\nb\nc\n", Some(0), 2);
-
+    fn selected_lines_stream_crlf_and_unknown_total() {
+        let mut selection = ReadSelection::new(Some(0), 2, 1024);
+        let mut output = String::new();
+        for ch in "a\r\nb\n".chars() {
+            selection.push(ch, &mut output).unwrap();
+        }
+        assert!(selection.range_finished());
+        let summary = selection.finish(false, &mut output).unwrap();
         assert_eq!(
-            rendered.output,
-            "1: a\n2: b\n\n(showing lines 1-2 of 3 lines)"
+            output,
+            "1: a\n2: b\n\n(showing lines 1-2; total lines unknown)"
         );
-        assert_eq!(rendered.lines_returned, 2);
-        assert_eq!(rendered.total_lines, 3);
-        assert!(!rendered.eof);
+        assert_eq!(summary.total_lines, None);
+        assert_eq!(summary.lines_returned, 2);
     }
 
     #[test]
-    fn read_reports_eof_when_limit_reaches_end() {
-        let rendered = render_read_output("a\nb\n", Some(2), 10);
-
-        assert_eq!(rendered.output, "2: b\n\n(EOF reached, file has 2 lines)");
-        assert_eq!(rendered.lines_returned, 1);
-        assert_eq!(rendered.total_lines, 2);
-        assert!(rendered.eof);
-    }
-
-    #[test]
-    fn empty_file_has_zero_lines() {
-        let rendered = render_read_output("", None, 10);
-
-        assert_eq!(rendered.output, "(file is empty)");
-        assert_eq!(rendered.lines_returned, 0);
-        assert_eq!(rendered.total_lines, 0);
-        assert!(rendered.eof);
+    fn line_count_handles_trailing_newlines() {
+        assert_eq!(count_lines("a\nb\n"), 2);
+        assert_eq!(count_lines("\n\n"), 2);
         assert_eq!(count_lines(""), 0);
-        assert_eq!(count_lines("a\n"), 1);
-        assert_eq!(count_lines("a\n\n"), 2);
     }
 }

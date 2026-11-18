@@ -163,6 +163,9 @@ Json encode(const FileEditRequest& value);
 bool decode(const Json& value, FileEditResponse* out, std::string* error);
 Json encode(const FileEditResponse& value);
 
+bool decode(const Json& value, FileReadComplete* out, std::string* error);
+Json encode(const FileReadComplete& value);
+
 bool decode(const Json& value, FileReadRequest* out, std::string* error);
 Json encode(const FileReadRequest& value);
 
@@ -174,6 +177,9 @@ Json encode(const FileWriteRequest& value);
 
 bool decode(const Json& value, FileWriteResponse* out, std::string* error);
 Json encode(const FileWriteResponse& value);
+
+bool decode(const Json& value, FileWriteStart* out, std::string* error);
+Json encode(const FileWriteStart& value);
 
 bool decode(const Json& value, ForwardAccept* out, std::string* error);
 Json encode(const ForwardAccept& value);

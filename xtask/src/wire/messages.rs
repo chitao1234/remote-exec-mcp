@@ -468,13 +468,11 @@ mod tests {
                 .as_deref()
         };
         assert_eq!(payload("ExecOpened"), payload("ExecWriteResponse"));
-        assert_eq!(contract.rpc.len(), 7);
-        assert!(
-            !contract
-                .rpc
-                .iter()
-                .any(|rpc| matches!(rpc.name.as_str(), "ExecOpen" | "ExecRelease"))
-        );
+        assert_eq!(contract.rpc.len(), 5);
+        assert!(!contract.rpc.iter().any(|rpc| matches!(
+            rpc.name.as_str(),
+            "ExecOpen" | "ExecRelease" | "FileRead" | "FileWrite"
+        )));
     }
 
     #[test]
@@ -483,16 +481,16 @@ mod tests {
         let mut request = contract
             .message
             .iter()
-            .find(|message| message.name == "FileReadRequest")
+            .find(|message| message.name == "FileEditRequest")
             .unwrap()
             .clone();
-        request.name = "FileReadAgainRequest".into();
+        request.name = "FileEditAgainRequest".into();
         request.id = 200;
         contract.message.push(request);
         contract.rpc.push(crate::RpcSpec {
-            name: "FileReadAgain".into(),
-            request: "FileReadAgainRequest".into(),
-            response: "FileReadResponse".into(),
+            name: "FileEditAgain".into(),
+            request: "FileEditAgainRequest".into(),
+            response: "FileEditResponse".into(),
         });
         validate(&contract, &model, &schema).unwrap();
     }
@@ -602,7 +600,7 @@ mod tests {
             ("Hello", "ExecWriteResponse"),
             ("RawData", "ExecWriteResponse"),
             ("ExecWriteRequest", "ExecWriteRequest"),
-            ("FileReadRequest", "ExecWriteResponse"),
+            ("FileEditRequest", "ExecWriteResponse"),
         ] {
             contract.rpc[0].request = request.into();
             contract.rpc[0].response = response.into();

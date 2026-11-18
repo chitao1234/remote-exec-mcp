@@ -61,6 +61,8 @@ disable_structured_content = true
 #edit = false
 #default_read_limit_lines = 2000
 #max_read_limit_lines = 20000
+# Read caps the returned page, including line numbers; a larger UTF-8 source
+# is allowed. Also used for write/edit file-size checks.
 #max_read_bytes = 4194304
 
 # Broker mapping/forward limits are additional local caps. High defaults let

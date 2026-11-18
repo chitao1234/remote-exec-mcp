@@ -23,9 +23,6 @@ pub(super) struct Schema {
 struct StructSchema {
     #[serde(default)]
     since_minor: u16,
-    /// Codec storage policy only; this does not change the wire layout.
-    #[serde(default)]
-    owned_payload: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, FieldSchema>,
 }
@@ -152,24 +149,6 @@ fn validate(schema: &Schema, model: &Model, max_minor: u16) -> Result<()> {
                 );
             }
         }
-        if let Some(payload) = &spec.owned_payload {
-            let selected = item
-                .fields
-                .iter()
-                .find(|field| &field.name == payload)
-                .with_context(|| format!("{}: missing owned_payload {payload}", item.name))?;
-            if item.newtype
-                || selected.optional
-                || !matches!(selected.ty, super::TypeRef::String | super::TypeRef::Blob)
-                || spec.fields[payload].presence != Presence::Required
-                || spec.fields[payload].since_minor != spec.since_minor
-            {
-                bail!(
-                    "{}: owned_payload must be a baseline required string or bytes field of a named struct",
-                    item.name
-                );
-            }
-        }
     }
     for item in &model.enums {
         let spec = schema
@@ -233,7 +212,20 @@ pub(super) fn generate_minor_fixture(root: &Path, check: bool) -> Result<bool> {
         }
     }
     types.push_str("} } // namespace remote_exec::wire\n");
-    let (rust, cpp) = typed::render(&model, &schema, "minor_fixture_types.h")?;
+    let (rust, cpp) = typed::render_with_policy(
+        &model,
+        &schema,
+        "minor_fixture_types.h",
+        |name| match name {
+            "BorrowRecord" => typed::CodecPolicy {
+                owned_payload: Some("text"),
+                rust_view: true,
+                cpp_view: true,
+                ..Default::default()
+            },
+            _ => Default::default(),
+        },
+    )?;
     let outputs = [
         (
             "minor_fixture_types.h",
@@ -309,23 +301,29 @@ mod tests {
     }
 
     #[test]
-    fn owned_payload_requires_a_real_required_text_or_binary_field() {
-        for payload in ["missing", "count", "enabled"] {
-            let mut schema: Schema = toml::from_str(SCHEMA).unwrap();
-            schema.structs.get_mut("Sample").unwrap().owned_payload = Some(payload.into());
-            assert!(validate(&schema, &model(), 0).is_err(), "{payload}");
+    fn codec_storage_policy_is_not_part_of_the_wire_schema() {
+        for policy in ["owned_payload = \"name\"", "borrowed_view = true"] {
+            let schema = SCHEMA.replace("[struct.Sample]", &format!("[struct.Sample]\n{policy}"));
+            assert!(toml::from_str::<Schema>(&schema).is_err());
         }
+    }
+
+    #[test]
+    fn codec_payloads_require_a_baseline_required_text_or_binary_field() {
+        let model = model();
         let mut schema: Schema = toml::from_str(SCHEMA).unwrap();
-        let record = schema.structs.get_mut("Sample").unwrap();
-        record.owned_payload = Some("name".into());
-        validate(&schema, &model(), 0).unwrap();
-        // Baseline is relative to the record's introduction, not always zero.
-        let record = schema.structs.get_mut("Sample").unwrap();
-        record.since_minor = 1;
-        for field in record.fields.values_mut() {
+        let spec = schema.structs.get_mut("Sample").unwrap();
+        for payload in ["missing", "count", "enabled"] {
+            assert!(typed::validate_payload(&model.structs[0], spec, payload).is_err());
+        }
+        typed::validate_payload(&model.structs[0], spec, "name").unwrap();
+        spec.since_minor = 1;
+        for field in spec.fields.values_mut() {
             field.since_minor = 1;
         }
-        validate(&schema, &model(), 1).unwrap();
+        typed::validate_payload(&model.structs[0], spec, "name").unwrap();
+        spec.fields.get_mut("name").unwrap().since_minor = 2;
+        assert!(typed::validate_payload(&model.structs[0], spec, "name").is_err());
     }
 
     #[test]

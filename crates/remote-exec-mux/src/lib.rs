@@ -1,6 +1,7 @@
 //! Shared yamux transport helpers for the broker and daemons.
 
 pub mod error;
+pub mod file;
 pub mod frame;
 pub mod handshake;
 pub mod liveness;
@@ -9,8 +10,8 @@ pub mod rpc;
 
 pub use error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
 pub use frame::{
-    FrameError, FrameRead, FrameWrite, Framed, FramedRead, FramedWrite, flush_frame, read_frame,
-    write_encoded, write_frame, write_message, write_owned_frame,
+    FrameError, FramePiece, FrameRead, FrameWrite, Framed, FramedRead, FramedWrite, flush_frame,
+    read_frame, read_frame_piece, write_encoded, write_frame, write_message, write_owned_frame,
 };
 pub use handshake::{activate, read_hello, read_welcome, write_hello, write_welcome};
 pub use liveness::{LivenessConfig, supervise_liveness};

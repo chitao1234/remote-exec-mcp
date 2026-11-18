@@ -29,10 +29,10 @@ async fn read_file_formats_line_numbers_and_reminders() {
 
     assert_eq!(
         response.output,
-        "1: one\n2: two\n\n(showing lines 1-2 of 3 lines)"
+        "1: one\n2: two\n\n(showing lines 1-2; total lines unknown)"
     );
     assert_eq!(response.lines_returned, 2);
-    assert_eq!(response.total_lines, 3);
+    assert_eq!(response.total_lines, None);
     assert!(!response.eof);
 }
 
@@ -147,7 +147,7 @@ async fn read_write_and_edit_enforce_existing_file_size_limit() {
                 path: "large.txt".to_string(),
                 offset: None,
                 limit: 10,
-                max_bytes: 11,
+                max_bytes: 128,
             },
         )
         .await;
@@ -337,6 +337,12 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
     assert_eq!(write.wire_code(), "file_write_failed");
     assert!(write.message.contains("unable to encode updated text"));
 
+    // Streaming writes may leave an accepted prefix on conversion failure.
+    // Seed the independent edit check with a fresh encoded source.
+    tokio::fs::write(&path, encoded_bytes(SHIFT_JIS, "価格\n"))
+        .await
+        .unwrap();
+
     let edit = fixture
         .rpc_error(
             "/v1/file/edit",
@@ -351,4 +357,96 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         .await;
     assert_eq!(edit.wire_code(), "file_write_failed");
     assert!(edit.message.contains("unable to encode updated text"));
+}
+
+#[tokio::test]
+async fn range_read_skips_large_lines_and_stops_before_unselected_invalid_bytes() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mut source = vec![b'x'; 32 * 1024 - 1];
+    source.extend_from_slice("🙂\nselected\r\n".as_bytes());
+    source.extend(std::iter::repeat_n(b'z', 2 * 1024 * 1024));
+    source.push(0xff);
+    tokio::fs::write(fixture.workdir.join("large.txt"), source)
+        .await
+        .unwrap();
+    let response = fixture
+        .rpc::<_, FileReadResponse>(
+            "/v1/file/read",
+            &FileReadRequest {
+                path: "large.txt".into(),
+                offset: Some(2),
+                limit: 1,
+                max_bytes: 128,
+            },
+        )
+        .await;
+    assert_eq!(
+        response.output,
+        "2: selected\n\n(showing lines 2-2; total lines unknown)"
+    );
+    assert_eq!(response.lines_returned, 1);
+    assert_eq!(response.total_lines, None);
+    assert!(!response.eof);
+}
+
+#[tokio::test]
+async fn range_read_counts_only_when_it_reaches_real_eof() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    for (text, offset, expected, count) in [
+        ("", 1, "(file is empty)", 0),
+        ("a\r\nb", 2, "2: b\n\n(EOF reached, file has 2 lines)", 2),
+        (
+            "a\r\nb\n",
+            99,
+            "(offset out of range, file only has 2 lines)",
+            2,
+        ),
+    ] {
+        tokio::fs::write(fixture.workdir.join("range.txt"), text)
+            .await
+            .unwrap();
+        let response = fixture
+            .rpc::<_, FileReadResponse>(
+                "/v1/file/read",
+                &FileReadRequest {
+                    path: "range.txt".into(),
+                    offset: Some(offset),
+                    limit: 1,
+                    max_bytes: 128,
+                },
+            )
+            .await;
+        assert_eq!(response.output, expected);
+        assert_eq!(response.total_lines, Some(count));
+        assert!(response.eof);
+    }
+}
+
+#[tokio::test]
+async fn range_read_streams_bom_utf16_across_native_read_boundaries() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let text = format!("{}🙂\r\nselected\r\n", "x".repeat(16 * 1024 - 2));
+    tokio::fs::write(fixture.workdir.join("range.txt"), utf16le_bom_bytes(&text))
+        .await
+        .unwrap();
+    let response = fixture
+        .rpc::<_, FileReadResponse>(
+            "/v1/file/read",
+            &FileReadRequest {
+                path: "range.txt".into(),
+                offset: Some(2),
+                limit: 1,
+                max_bytes: 128,
+            },
+        )
+        .await;
+    assert_eq!(
+        response.output,
+        "2: selected\n\n(EOF reached, file has 2 lines)"
+    );
+    assert_eq!(response.total_lines, Some(2));
 }

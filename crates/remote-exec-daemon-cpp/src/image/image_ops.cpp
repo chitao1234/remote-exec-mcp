@@ -43,57 +43,27 @@ void check_image_bytes(const std::string& path, std::uint64_t size) {
         );
 }
 
-std::vector<std::uint8_t> read_binary_file_bytes(
-    const PathAuthority& authority,
-    const std::string& path,
-    std::uint64_t expected_size
-) {
-    errno = 0;
-    ScopedFile input = authority.open_read(path);
-    if (!input.valid()) {
-        const int error_code = errno;
-        if (error_code != 0) {
-            throw internal_image_failure(
-                "unable to read image at `" + path
-                + "`: " + errno_error::message_from_errno(error_code)
-            );
-        }
-        throw internal_image_failure("unable to read image at `" + path + "`");
+// The image path passes its original file through. Dimension checks use only
+// small headers and seeks over metadata; pixel data is read by response jobs.
+class ImageHeader {
+public:
+    ImageHeader(FILE* file, std::uint64_t size) : file_(file), size_(size) {}
+    std::uint64_t size() const { return size_; }
+    bool read(std::uint64_t offset, std::uint8_t* bytes, std::size_t count) {
+        if (offset > size_ || count > size_ - offset)
+            return false;
+        if (position_ != offset && std::fseek(file_, static_cast<long>(offset), SEEK_SET) != 0)
+            return false;
+        const auto received = stdio_retry::fread_some(file_, reinterpret_cast<char*>(bytes), count);
+        position_ = offset + received;
+        return received == count;
     }
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(static_cast<std::size_t>(expected_size));
-    for (;;) {
-        if (bytes.size() == MAX_IMAGE_BYTES) {
-            char extra;
-            if (stdio_retry::fread_some(input.get(), &extra, 1U))
-                check_image_bytes(path, MAX_IMAGE_BYTES + 1U);
-            if (std::ferror(input.get()))
-                throw internal_image_failure("unable to read image at `" + path + "`");
-            break;
-        }
-        const auto before = bytes.size();
-        const auto wanted =
-            static_cast<std::size_t>(std::min<std::uint64_t>(8192U, MAX_IMAGE_BYTES - before));
-        bytes.resize(before + wanted);
-        const auto received = stdio_retry::fread_some(
-            input.get(),
-            reinterpret_cast<char*>(bytes.data() + before),
-            wanted
-        );
-        bytes.resize(before + received);
-        check_image_bytes(path, bytes.size());
-        if (received < wanted) {
-            if (std::ferror(input.get()) != 0)
-                throw internal_image_failure("unable to read image at `" + path + "`");
-            break;
-        }
-    }
-    // Preserve ordinary allocations. Only a source that grew after stat can
-    // carry more than the image budget in spare capacity into the sender.
-    if (bytes.capacity() > MAX_IMAGE_BYTES)
-        bytes.shrink_to_fit();
-    return bytes;
-}
+
+private:
+    FILE* file_;
+    std::uint64_t size_;
+    std::uint64_t position_ = 0U;
+};
 
 std::uint64_t require_regular_image_file(const PathAuthority& authority, const std::string& path) {
     path_utils::PathMetadata metadata;
@@ -142,112 +112,111 @@ void check_dimensions(const std::string& path, std::uint32_t width, std::uint32_
         );
 }
 
-void check_image_dimensions(
-    const std::string& path,
-    const std::string& mime,
-    const std::vector<std::uint8_t>& bytes
-) {
-    if (mime == "image/png") {
-        if (bytes.size() >= 33U && be32(bytes.data() + 8U) == 13U
-            && std::memcmp(bytes.data() + 12U, "IHDR", 4U) == 0) {
-            check_dimensions(path, be32(bytes.data() + 16U), be32(bytes.data() + 20U));
-            return;
-        }
-    } else if (mime == "image/jpeg") {
-        std::size_t offset = 2U;
-        while (offset < bytes.size()) {
-            if (bytes[offset++] != 0xffU)
+std::string inspect_image(const std::string& path, ImageHeader& input) {
+    std::uint8_t header[33] = {};
+    const auto count =
+        static_cast<std::size_t>(std::min<std::uint64_t>(sizeof(header), input.size()));
+    if (!input.read(0U, header, count))
+        throw decode_failed_image("unable to read image header at `" + path + "`");
+    if (count >= 8U && std::memcmp(header, "\x89PNG\r\n\x1A\n", 8U) == 0) {
+        if (count < 33U || be32(header + 8U) != 13U || std::memcmp(header + 12U, "IHDR", 4U))
+            throw decode_failed_image("invalid PNG dimensions at `" + path + "`");
+        check_dimensions(path, be32(header + 16U), be32(header + 20U));
+        return "image/png";
+    }
+    if (count >= 3U && header[0] == 0xffU && header[1] == 0xd8U && header[2] == 0xffU) {
+        std::uint64_t offset = 2U;
+        while (offset < input.size()) {
+            std::uint8_t marker;
+            if (!input.read(offset++, &marker, 1U) || marker != 0xffU)
                 break;
-            while (offset < bytes.size() && bytes[offset] == 0xffU)
-                ++offset;
-            if (offset == bytes.size())
-                break;
-            const auto marker = bytes[offset++];
+            do {
+                if (!input.read(offset++, &marker, 1U))
+                    throw decode_failed_image("truncated JPEG at `" + path + "`");
+            } while (marker == 0xffU);
             if (marker == 0xd9U || marker == 0xdaU)
                 break;
             if (marker == 0x01U || (marker >= 0xd0U && marker <= 0xd7U))
                 continue;
-            if (bytes.size() - offset < 2U)
+            std::uint8_t segment[8];
+            if (!input.read(offset, segment, 2U))
                 break;
-            const auto length = be16(bytes.data() + offset);
-            if (length < 2U || length > bytes.size() - offset)
+            const auto length = be16(segment);
+            if (length < 2U || length > input.size() - offset)
                 break;
             if (marker >= 0xc0U && marker <= 0xcfU && marker != 0xc4U && marker != 0xc8U
                 && marker != 0xccU) {
-                if (length < 8U)
+                if (length < sizeof(segment) || !input.read(offset, segment, sizeof(segment)))
                     break;
-                check_dimensions(
-                    path,
-                    be16(bytes.data() + offset + 5U),
-                    be16(bytes.data() + offset + 3U)
-                );
-                return;
+                check_dimensions(path, be16(segment + 5U), be16(segment + 3U));
+                return "image/jpeg";
             }
             offset += length;
         }
-    } else if (mime == "image/webp") {
-        if (le32(bytes.data() + 4U) > bytes.size() - 8U)
+    } else if (count >= 12U && std::memcmp(header, "RIFF", 4U) == 0
+               && std::memcmp(header + 8U, "WEBP", 4U) == 0) {
+        if (le32(header + 4U) > input.size() - 8U)
             throw decode_failed_image("truncated WebP at `" + path + "`");
-        std::size_t offset = 12U;
-        while (bytes.size() - offset >= 8U) {
-            const auto size = le32(bytes.data() + offset + 4U);
-            if (size > bytes.size() - offset - 8U)
+        std::uint64_t offset = 12U;
+        while (input.size() - offset >= 8U) {
+            std::uint8_t chunk[18];
+            if (!input.read(offset, chunk, 8U))
                 break;
-            const auto data = bytes.data() + offset + 8U;
-            if (std::memcmp(bytes.data() + offset, "VP8X", 4U) == 0 && size >= 10U) {
+            const auto size = le32(chunk + 4U);
+            if (size > input.size() - offset - 8U)
+                break;
+            const auto wanted = std::min<std::size_t>(size, 10U);
+            if (!input.read(offset + 8U, chunk + 8U, wanted))
+                break;
+            const auto data = chunk + 8U;
+            if (std::memcmp(chunk, "VP8X", 4U) == 0 && size >= 10U) {
                 check_dimensions(path, le24(data + 4U) + 1U, le24(data + 7U) + 1U);
-                return;
+                return "image/webp";
             }
-            if (std::memcmp(bytes.data() + offset, "VP8L", 4U) == 0 && size >= 5U
-                && data[0] == 0x2fU) {
+            if (std::memcmp(chunk, "VP8L", 4U) == 0 && size >= 5U && data[0] == 0x2fU) {
                 const auto packed = le32(data + 1U);
                 check_dimensions(path, (packed & 0x3fffU) + 1U, ((packed >> 14U) & 0x3fffU) + 1U);
-                return;
+                return "image/webp";
             }
-            if (std::memcmp(bytes.data() + offset, "VP8 ", 4U) == 0 && size >= 10U
+            if (std::memcmp(chunk, "VP8 ", 4U) == 0 && size >= 10U
                 && std::memcmp(data + 3U, "\x9d\x01\x2a", 3U) == 0) {
                 check_dimensions(
                     path,
                     (data[6] | (data[7] << 8U)) & 0x3fffU,
                     (data[8] | (data[9] << 8U)) & 0x3fffU
                 );
-                return;
+                return "image/webp";
             }
             const auto advance = 8ULL + size + (size & 1U);
-            if (advance > bytes.size() - offset)
+            if (advance > input.size() - offset)
                 break;
-            offset += static_cast<std::size_t>(advance);
+            offset += advance;
         }
     }
     throw decode_failed_image("unable to read image dimensions at `" + path + "`");
 }
 
-std::string image_mime_type(const std::string& path, const std::vector<std::uint8_t>& bytes) {
-    if (bytes.size() >= 8 && std::memcmp(bytes.data(), "\x89PNG\r\n\x1A\n", 8) == 0) {
-        return "image/png";
-    }
-    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xFF
-        && static_cast<unsigned char>(bytes[1]) == 0xD8
-        && static_cast<unsigned char>(bytes[2]) == 0xFF) {
-        return "image/jpeg";
-    }
-    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0
-        && std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
-        return "image/webp";
-    }
-    throw decode_failed_image(
-        "unable to process image at `" + path + "`: unsupported image format"
-    );
-}
-
 } // namespace
 
 ImageReadResult read_image_original(const PathAuthority& authority, const std::string& path) {
-    const auto size = require_regular_image_file(authority, path);
-    auto bytes = read_binary_file_bytes(authority, path, size);
+    (void)require_regular_image_file(authority, path);
+    ScopedFile input = authority.open_read(path);
+    if (!input.valid())
+        throw internal_image_failure("unable to read image at `" + path + "`");
+    // Determine the length of the opened descriptor. Do not reopen the path or
+    // scan the entire file before sending its declared byte range.
+    if (std::fseek(input.get(), 0L, SEEK_END) != 0)
+        throw internal_image_failure("unable to determine image size at `" + path + "`");
+    const auto length = std::ftell(input.get());
+    if (length < 0 || std::fseek(input.get(), 0L, SEEK_SET) != 0)
+        throw internal_image_failure("unable to determine image size at `" + path + "`");
+    check_image_bytes(path, static_cast<std::uint64_t>(length));
+    ImageHeader header(input.get(), static_cast<std::uint64_t>(length));
     ImageReadResult result;
-    result.mime_type = image_mime_type(path, bytes);
-    check_image_dimensions(path, result.mime_type, bytes);
-    result.bytes = std::move(bytes);
+    result.mime_type = inspect_image(path, header);
+    if (std::fseek(input.get(), 0L, SEEK_SET) != 0)
+        throw internal_image_failure("unable to rewind image at `" + path + "`");
+    result.source =
+        std::make_shared<RpcFileSource>(std::move(input), static_cast<std::uint64_t>(length));
     return result;
 }

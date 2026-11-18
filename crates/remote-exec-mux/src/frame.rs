@@ -36,6 +36,13 @@ pub enum FrameError {
     Io(#[from] std::io::Error),
 }
 
+/// A bounded piece of RawData, or one complete metadata message.
+pub struct FramePiece {
+    pub kind: MessageKind,
+    pub body: Vec<u8>,
+    pub end: bool,
+}
+
 /// A stream whose partial frame receive state outlives the waiting future.
 pub trait FrameRead: Unpin {
     fn protocol_minor(&self) -> u16 {
@@ -45,6 +52,18 @@ pub trait FrameRead: Unpin {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>>;
+    fn poll_frame_piece(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<FramePiece, FrameError>> {
+        self.poll_frame(cx).map(|result| {
+            result.map(|(kind, body)| FramePiece {
+                kind,
+                body,
+                end: true,
+            })
+        })
+    }
 }
 
 /// A stream whose queued frame and short-write offset outlive waiting futures.
@@ -76,6 +95,14 @@ pub async fn read_frame<R: FrameRead + ?Sized>(
     reader: &mut R,
 ) -> Result<(MessageKind, Vec<u8>), FrameError> {
     std::future::poll_fn(|cx| Pin::new(&mut *reader).poll_frame(cx)).await
+}
+
+/// Read metadata atomically and RawData in at most 64 KiB owned pieces.
+/// Partial envelope/body state stays with the stream when this waiter is dropped.
+pub async fn read_frame_piece<R: FrameRead + ?Sized>(
+    reader: &mut R,
+) -> Result<FramePiece, FrameError> {
+    std::future::poll_fn(|cx| Pin::new(&mut *reader).poll_frame_piece(cx)).await
 }
 
 /// Resume sending the queued frame, including its flush, without enqueueing it again.
@@ -130,6 +157,7 @@ struct ReceiveState {
     prefix_len: usize,
     body: Vec<u8>,
     received: usize,
+    piece_received: usize,
     length: Option<usize>,
     kind: Option<MessageKind>,
     failed: bool,
@@ -145,11 +173,19 @@ impl ReceiveState {
         io: &mut R,
         cx: &mut Context<'_>,
         minor: u16,
-    ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
+        pieces: bool,
+    ) -> Poll<Result<FramePiece, FrameError>> {
         if self.failed {
             return Poll::Ready(Err(FrameError::Unusable));
         }
-        let result = self.poll_inner(io, cx, minor);
+        // Once a RawData prefix has been delivered in pieces, a complete-frame
+        // read cannot reconstruct the consumed bytes. Reject that API switch
+        // instead of labelling a remaining suffix as a whole message.
+        if !pieces && self.received > self.piece_received {
+            self.failed = true;
+            return Poll::Ready(Err(FrameError::Unusable));
+        }
+        let result = self.poll_inner(io, cx, minor, pieces);
         if matches!(result, Poll::Ready(Err(_))) {
             self.failed = true;
         }
@@ -161,7 +197,8 @@ impl ReceiveState {
         io: &mut R,
         cx: &mut Context<'_>,
         minor: u16,
-    ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
+        pieces: bool,
+    ) -> Poll<Result<FramePiece, FrameError>> {
         let mut budget = 64;
         let mut bytes_budget = 256 * 1024;
         while self.length.is_none() {
@@ -213,29 +250,43 @@ impl ReceiveState {
             if length as u64 > kind.max_envelope_bytes() {
                 return Poll::Ready(Err(FrameError::TooLarge));
             }
-            self.body.resize(length - 1, 0);
         }
-        while self.received < self.body.len() {
+        if self.body.is_empty() {
+            let remaining = self.length.unwrap() - 1 - self.received;
+            let count = if pieces && self.kind == Some(MessageKind::RawData) {
+                remaining.min(64 * 1024)
+            } else {
+                remaining
+            };
+            self.body.resize(count, 0);
+        }
+        while self.piece_received < self.body.len() {
             if budget == 0 || bytes_budget == 0 {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             budget -= 1;
-            let end = self.body.len().min(self.received + bytes_budget);
-            let mut buffer = ReadBuf::new(&mut self.body[self.received..end]);
+            let end = self.body.len().min(self.piece_received + bytes_budget);
+            let mut buffer = ReadBuf::new(&mut self.body[self.piece_received..end]);
             ready!(Pin::new(&mut *io).poll_read(cx, &mut buffer))?;
             if buffer.filled().is_empty() {
                 return Poll::Ready(Err(FrameError::Truncated));
             }
+            self.piece_received += buffer.filled().len();
             self.received += buffer.filled().len();
             bytes_budget -= buffer.filled().len();
         }
-        let kind = self.kind.take().expect("read message kind");
+        let kind = self.kind.expect("read message kind");
         let body = std::mem::take(&mut self.body);
-        self.prefix_len = 0;
-        self.received = 0;
-        self.length = None;
-        Poll::Ready(Ok((kind, body)))
+        self.piece_received = 0;
+        let end = self.received == self.length.unwrap() - 1;
+        if end {
+            self.kind = None;
+            self.prefix_len = 0;
+            self.received = 0;
+            self.length = None;
+        }
+        Poll::Ready(Ok(FramePiece { kind, body, end }))
     }
 }
 
@@ -483,8 +534,14 @@ macro_rules! frame_read_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
                 let this = self.get_mut();
-                let (kind, body) =
-                    ready!(this.receive.poll(&mut this.inner, cx, this.protocol_minor))?;
+                let FramePiece { kind, body, end } =
+                    ready!(
+                        this.receive
+                            .poll(&mut this.inner, cx, this.protocol_minor, false)
+                    )?;
+                if !end {
+                    return Poll::Ready(Err(FrameError::Unusable));
+                }
                 if kind.since_minor() > this.protocol_minor {
                     this.receive.failed = true;
                     return Poll::Ready(Err(FrameError::UnsupportedMinor {
@@ -493,6 +550,14 @@ macro_rules! frame_read_impl {
                     }));
                 }
                 Poll::Ready(Ok((kind, body)))
+            }
+            fn poll_frame_piece(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<FramePiece, FrameError>> {
+                let this = self.get_mut();
+                this.receive
+                    .poll(&mut this.inner, cx, this.protocol_minor, true)
             }
         }
         impl<R: AsyncRead + Unpin> AsyncRead for $name<R> {

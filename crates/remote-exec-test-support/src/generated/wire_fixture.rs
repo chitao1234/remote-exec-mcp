@@ -116,12 +116,6 @@ pub fn encode_typed_body_json(
         MessageKind::FileReadRequest => {
             encode_value::<<message::FileReadRequest as Message>::Payload>(fixture, minor)
         }
-        MessageKind::FileReadResponse => {
-            encode_value::<<message::FileReadResponse as Message>::Payload>(fixture, minor)
-        }
-        MessageKind::FileWriteRequest => {
-            encode_value::<<message::FileWriteRequest as Message>::Payload>(fixture, minor)
-        }
         MessageKind::FileWriteResponse => {
             encode_value::<<message::FileWriteResponse as Message>::Payload>(fixture, minor)
         }
@@ -166,6 +160,12 @@ pub fn encode_typed_body_json(
         }
         MessageKind::Activated => {
             encode_value::<<message::Activated as Message>::Payload>(fixture, minor)
+        }
+        MessageKind::FileReadComplete => {
+            encode_value::<<message::FileReadComplete as Message>::Payload>(fixture, minor)
+        }
+        MessageKind::FileWriteStart => {
+            encode_value::<<message::FileWriteStart as Message>::Payload>(fixture, minor)
         }
     }
 }
@@ -276,12 +276,6 @@ pub fn decode_typed_body_json(
         MessageKind::FileReadRequest => {
             decode_value::<<message::FileReadRequest as Message>::Payload>(body, minor)
         }
-        MessageKind::FileReadResponse => {
-            decode_value::<<message::FileReadResponse as Message>::Payload>(body, minor)
-        }
-        MessageKind::FileWriteRequest => {
-            decode_value::<<message::FileWriteRequest as Message>::Payload>(body, minor)
-        }
         MessageKind::FileWriteResponse => {
             decode_value::<<message::FileWriteResponse as Message>::Payload>(body, minor)
         }
@@ -324,6 +318,12 @@ pub fn decode_typed_body_json(
         }
         MessageKind::Activated => {
             decode_value::<<message::Activated as Message>::Payload>(body, minor)
+        }
+        MessageKind::FileReadComplete => {
+            decode_value::<<message::FileReadComplete as Message>::Payload>(body, minor)
+        }
+        MessageKind::FileWriteStart => {
+            decode_value::<<message::FileWriteStart as Message>::Payload>(body, minor)
         }
     }
 }

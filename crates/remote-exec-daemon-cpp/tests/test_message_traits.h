@@ -31,11 +31,11 @@ static_assert(
     "release has a dedicated stream owner"
 );
 static_assert(
-    std::is_same<RpcTraits<RpcOperation::FileRead>::Request, remote_exec::wire::FileReadRequest>::
+    std::is_same<RpcTraits<RpcOperation::FileEdit>::Request, remote_exec::wire::FileEditRequest>::
             value
         && std::is_same<
-            RpcTraits<RpcOperation::FileRead>::Response,
-            remote_exec::wire::FileReadResponse>::value,
+            RpcTraits<RpcOperation::FileEdit>::Response,
+            remote_exec::wire::FileEditResponse>::value,
     "RPC payload types derive from their messages"
 );
 static_assert(

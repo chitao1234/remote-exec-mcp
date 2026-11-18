@@ -11,7 +11,7 @@ pub(crate) struct TextFile {
 }
 
 #[derive(Debug, Clone)]
-enum TextEncoding {
+pub(crate) enum TextEncoding {
     Utf8,
     Detected {
         encoding: &'static Encoding,
@@ -36,6 +36,9 @@ pub(crate) enum TextFileError {
 }
 
 impl TextFile {
+    pub(crate) fn into_encoding(self) -> TextEncoding {
+        self.encoding
+    }
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match &self.encoding {
             TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
@@ -88,6 +91,26 @@ impl TextFile {
             }
             Err(err) => Err(TextFileError::Decode(err.to_string())),
         }
+    }
+}
+
+impl TextEncoding {
+    pub(crate) fn bom(&self) -> &[u8] {
+        match self {
+            Self::Utf8 => &[],
+            Self::Detected { bom, .. } => bom,
+        }
+    }
+
+    pub(crate) fn encode_content(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
+        match self {
+            Self::Utf8 => Ok(text.as_bytes().to_vec()),
+            Self::Detected { encoding, .. } => encode_text_for_encoding(encoding, text),
+        }
+    }
+
+    pub(crate) fn is_utf8(&self) -> bool {
+        matches!(self, Self::Utf8)
     }
 }
 

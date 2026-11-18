@@ -21,6 +21,34 @@ struct Envelope {
     OwnedBytes body;
 };
 
+struct EnvelopePiece {
+    contract::MessageKind kind = contract::MessageKind::Error;
+    OwnedBytes body;
+    std::uint64_t body_length = 0U;
+    std::size_t wire_bytes = 0U;
+    bool first = false;
+    bool last = false;
+};
+
+// Stream-owned framing for consumers which can process a body incrementally.
+// The same canonical header checks apply as for EnvelopeReader; only already
+// received body bytes are exposed, with no full declared-length allocation.
+class EnvelopePieceReader {
+public:
+    bool append(OwnedBytes bytes);
+    EnvelopeStatus next(std::uint16_t minor, std::size_t max_bytes, EnvelopePiece* piece);
+    bool pending() const { return active_ || !input_.empty(); }
+    std::size_t size() const { return input_.size() + header_bytes_; }
+
+private:
+    OwnedByteQueue input_;
+    contract::MessageKind kind_ = contract::MessageKind::Error;
+    std::uint64_t length_ = 0U;
+    std::uint64_t remaining_ = 0U;
+    std::size_t header_bytes_ = 0U;
+    bool active_ = false;
+};
+
 // One stream owns incomplete input; workers receive only complete messages.
 class EnvelopeReader {
 public:

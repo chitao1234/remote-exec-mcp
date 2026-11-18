@@ -215,7 +215,7 @@ async fn enabled_file_read_formats_line_numbers_and_reminders() {
 
     assert_eq!(
         result.text_output,
-        "1: one\n2: two\n\n(showing lines 1-2 of 3 lines)"
+        "1: one\n2: two\n\n(showing lines 1-2; total lines unknown)"
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
 
@@ -514,4 +514,30 @@ default_read_limit_lines = 2
 max_read_limit_lines = 20
 max_read_bytes = 1048576
 "#
+}
+
+#[tokio::test]
+async fn enabled_read_returns_a_small_range_from_a_large_file() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        hidden_file_tools_config(),
+    )
+    .await;
+    let path = fixture.local_workdir().join("large.txt");
+    let mut source = vec![b'x'; 2 * 1024 * 1024];
+    source.extend_from_slice(b"\nselected\nmore\n");
+    std::fs::write(path, source).unwrap();
+    let result = fixture
+        .call_tool(
+            "read",
+            serde_json::json!({
+                "target":"local", "file_path":"large.txt", "offset":2,"limit":1,
+            }),
+        )
+        .await;
+    assert_eq!(
+        result.text_output,
+        "2: selected\n\n(showing lines 2-2; total lines unknown)"
+    );
+    assert!(result.structured_content.is_null());
+    fixture.shutdown().await;
 }

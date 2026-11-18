@@ -13,7 +13,8 @@ pub struct FileReadRequest {
 pub struct FileReadResponse {
     pub output: String,
     pub lines_returned: u64,
-    pub total_lines: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<u64>,
     pub eof: bool,
 }
 

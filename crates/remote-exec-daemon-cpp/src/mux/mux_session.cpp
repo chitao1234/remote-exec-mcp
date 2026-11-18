@@ -112,6 +112,30 @@ struct ExecAttachState {
     std::shared_ptr<ExecStartup> startup;
 };
 
+struct RpcResponseRead {
+    MuxRpc::Result::Chunk chunk;
+    std::string failure;
+};
+
+// A queued task holds only the handoff slot. Cancellation can release an
+// unclaimed envelope immediately; an accepted worker moves the one owner out.
+struct RpcRequestBody {
+    explicit RpcRequestBody(OwnedBytes value) : bytes(std::move(value)) {}
+    OwnedBytes take() {
+        BasicLockGuard lock(mutex);
+        return std::move(bytes);
+    }
+    void cancel() {
+        OwnedBytes discarded;
+        {
+            BasicLockGuard lock(mutex);
+            discarded = std::move(bytes);
+        }
+    }
+    BasicMutex mutex;
+    OwnedBytes bytes;
+};
+
 ExecPumpResult compute_exec_pump(
     const std::shared_ptr<ExecReplayLog>& output,
     std::uint64_t from_offset,
@@ -274,7 +298,7 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_
     on_stream_data(stream_id, OwnedBytes(std::move(data)));
 }
 
-void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
+void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* defer_credit) {
     if (closed_) {
         return;
     }
@@ -328,6 +352,13 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
     }
 
     StreamState& stream = streams_.find(stream_id)->second;
+    if (stream.file_write) {
+        if (defer_credit)
+            *defer_credit = true;
+        // The write handler keeps its incremental reader, worker and credits.
+        append_file_write(stream_id, std::move(data));
+        return;
+    }
     if (stream.handled && !stream.startup) {
         return;
     }
@@ -344,9 +375,10 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
         streams_.erase(stream_id);
         return;
     }
+    const auto event_bytes = data.size();
     stream.input.append(std::move(data));
     if (!stream.handled)
-        process_request_stream(stream_id);
+        process_request_stream(stream_id, event_bytes, defer_credit);
 }
 
 void MuxSession::on_stream_closed(std::uint32_t stream_id) {
@@ -377,6 +409,10 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         return;
     case StreamRole::Request: {
         const auto it = streams_.find(stream_id);
+        if (it->second.file_write) {
+            close_file_write(stream_id);
+            return;
+        }
         if (it->second.startup) {
             cancel_rpc_timer(stream_id);
             streams_.erase(it);
@@ -403,7 +439,8 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
-    replies_.erase(stream_id);
+    cancel_replies(stream_id);
+    cancel_file_write(stream_id);
     cancel_rpc_timer(stream_id);
     cancel_forward_request(stream_id);
     switch (stream_role(stream_id)) {
@@ -460,11 +497,14 @@ void MuxSession::on_connection_closed() {
     while (!transcript_sinks_.empty()) {
         drop_transcript_sink(transcript_sinks_.begin()->first);
     }
-    for (const auto& request : streams_)
+    for (const auto& request : streams_) {
+        cancel_file_write(request.first);
         if (request.second.interest)
             request.second.interest->cancel();
+    }
     streams_.clear();
-    replies_.clear();
+    while (!replies_.empty())
+        cancel_replies(replies_.begin()->first);
     handshake_input_.clear();
     if (forward_) {
         forward_->close();
@@ -735,7 +775,11 @@ void MuxSession::cancel_forward_request(std::uint32_t stream_id) {
     }
 }
 
-void MuxSession::process_request_stream(std::uint32_t stream_id) {
+void MuxSession::process_request_stream(
+    std::uint32_t stream_id,
+    std::size_t event_bytes,
+    bool* defer_credit
+) {
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
     if (it == streams_.end() || it->second.handled) {
         return;
@@ -790,6 +834,13 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
 
     stream.handled = true;
     auto leftover = stream.input.take_remaining();
+    if (kind == remote_exec::contract::MessageKind::FileWriteStart) {
+        if (defer_credit)
+            *defer_credit = true;
+        const auto start_credit = event_bytes - std::min(event_bytes, leftover.size());
+        dispatch_file_write(stream_id, body, std::move(leftover), event_bytes, start_credit);
+        return;
+    }
     dispatch_request(stream_id, kind, std::move(body));
     // A preface and the next envelope may share a yamux DATA frame. Transfer
     // the suffix to the installed stream handler rather than discarding it.
@@ -822,7 +873,6 @@ bool is_typed_mux_request(remote_exec::contract::MessageKind kind) {
     using remote_exec::contract::MessageKind;
     switch (kind) {
     case MessageKind::FileReadRequest:
-    case MessageKind::FileWriteRequest:
     case MessageKind::FileEditRequest:
     case MessageKind::ImageReadRequest:
     case MessageKind::PatchApplyRequest:
@@ -941,18 +991,27 @@ void MuxSession::dispatch_typed_rpc(
     const auto lease = options_.connection_lease;
     streams_[stream_id].interest = interest;
     const MuxRpc* rpc = options_.mux_rpc;
+    BlockingPool* pool = options_.pool;
     EventLoop* loop = options_.loop;
-    const auto request_body = std::make_shared<const OwnedBytes>(std::move(body));
+    const auto request_body = std::make_shared<RpcRequestBody>(std::move(body));
+    const std::weak_ptr<RpcRequestBody> queued = request_body;
+    interest->wake = [queued]() {
+        if (const auto body = queued.lock())
+            body->cancel();
+    };
     const std::uint16_t minor = protocol_minor_;
     const bool posted = options_.pool->post(
-        [rpc, loop, weak, stream_id, kind, request_body, minor, interest, lease]() {
+        [rpc, pool, loop, weak, stream_id, kind, request_body, minor, interest, lease]() {
             // Worker jobs own values and cancellation interest, never the loop's
             // session. Only the completion posted to that loop may lock it.
             if (interest->cancelled.load() || !lease || !lease->valid.load()
                 || lease->owner->expired.load())
                 return;
-            const auto result =
-                std::make_shared<MuxRpc::Result>(rpc->dispatch(kind, *request_body, minor));
+            auto body = request_body->take();
+            if (interest->cancelled.load())
+                return;
+            const auto result = std::make_shared<MuxRpc::Result>(rpc->dispatch(kind, body, minor));
+            result->defer_cleanup(pool);
             loop->post([weak, stream_id, result, interest, lease]() {
                 const auto self = weak.lock();
                 if (!self || self->closed_ || interest->cancelled.load() || !lease->valid.load())
@@ -960,8 +1019,14 @@ void MuxSession::dispatch_typed_rpc(
                 const auto request = self->streams_.find(stream_id);
                 if (request == self->streams_.end() || request->second.interest != interest)
                     return;
-                self->cancel_rpc_timer(stream_id);
-                self->send_stream(stream_id, result->take_message(), true);
+                const auto source = result->take_producer();
+                if (source) {
+                    self->replies_[stream_id].emplace_back(OwnedBytes(), false, source);
+                    self->flush_replies(stream_id);
+                } else {
+                    self->cancel_rpc_timer(stream_id);
+                    self->send_stream(stream_id, result->take_message(), true);
+                }
                 self->streams_.erase(stream_id);
             });
         }
@@ -995,6 +1060,12 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey
 void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired) {
     if (!consume_rpc_timer(stream_id, fired))
         return;
+    if (replies_.count(stream_id)) {
+        cancel_replies(stream_id);
+        if (options_.reset)
+            options_.reset(stream_id);
+        return;
+    }
     const auto starting = exec_attaches_.find(stream_id);
     if (starting != exec_attaches_.end() && starting->second->startup) {
         send_error(
@@ -1010,7 +1081,17 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
     if (closed_ || streams_.find(stream_id) == streams_.end()) {
         return;
     }
+    if (streams_[stream_id].file_write) {
+        remote_exec::wire::Error error;
+        error.kind = "timeout";
+        error.code = "request_timeout";
+        error.message = "file write exceeded the daemon timeout";
+        error.retryable = true;
+        fail_file_write(stream_id, error);
+        return;
+    }
     cancel_forward_request(stream_id);
+    cancel_file_write(stream_id);
     if (streams_[stream_id].interest)
         streams_[stream_id].interest->cancel();
     send_error(
@@ -1706,22 +1787,118 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
     auto& replies = found->second;
     while (!replies.empty()) {
         auto& reply = replies.front();
+        if (reply.read)
+            return false;
+        if (reply.bytes.empty() && reply.source) {
+            // Only one producer chunk is resident. The connection notifies us
+            // when its previous application chunk has drained into transport.
+            if (options_.queued_bytes && options_.queued_bytes(stream_id))
+                return false;
+            read_reply(stream_id);
+            return false;
+        }
         const auto result = options_.send(stream_id, reply.bytes, reply.finish);
         if (result == MuxSendResult::Backpressured)
             return false;
         if (result == MuxSendResult::Closed) {
+            cancel_rpc_timer(stream_id);
             replies_.erase(found);
             return false;
         }
         const bool finish = reply.finish;
-        replies.pop_front();
         if (finish) {
+            cancel_rpc_timer(stream_id);
             replies_.erase(found);
             return false;
         }
+        if (!reply.source)
+            replies.pop_front();
     }
     replies_.erase(found);
     return true;
+}
+
+void MuxSession::read_reply(std::uint32_t stream_id) {
+    const auto found = replies_.find(stream_id);
+    if (found == replies_.end() || found->second.empty() || !options_.pool || !options_.loop)
+        return;
+    auto& reply = found->second.front();
+    if (!reply.source || reply.read)
+        return;
+    const auto work = std::make_shared<RpcResponseRead>();
+    reply.read = work;
+    const auto source = reply.source;
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    const bool posted = options_.pool->post([weak, source, work, stream_id, loop]() {
+        if (source->cancelled.load())
+            return;
+        try {
+            work->chunk = source->next(64U * 1024U);
+            if (work->chunk.bytes.empty() && !work->chunk.finish)
+                work->failure = "streamed response source made no progress";
+        } catch (const std::exception& error) {
+            work->failure = error.what();
+        } catch (...) {
+            work->failure = "streamed response source failed";
+        }
+        loop->post([weak, work, stream_id]() {
+            const auto self = weak.lock();
+            if (!self || self->closed_)
+                return;
+            const auto found = self->replies_.find(stream_id);
+            if (found == self->replies_.end() || found->second.empty()
+                || found->second.front().read != work)
+                return;
+            if (!work->failure.empty()) {
+                log_message(LOG_WARN, "mux", work->failure);
+                self->cancel_replies(stream_id);
+                self->cancel_rpc_timer(stream_id);
+                if (self->options_.reset)
+                    self->options_.reset(stream_id);
+                return;
+            }
+            auto& reply = found->second.front();
+            reply.read.reset();
+            reply.bytes = std::move(work->chunk.bytes);
+            reply.finish = work->chunk.finish;
+            self->flush_replies(stream_id);
+        });
+    });
+    if (!posted) {
+        if (!options_.pool->accepting()) {
+            cancel_replies(stream_id);
+            cancel_rpc_timer(stream_id);
+            if (options_.reset)
+                options_.reset(stream_id);
+            return;
+        }
+        const std::weak_ptr<RpcResponseRead> pending = work;
+        options_.pool->when_available([weak, pending, stream_id, loop]() {
+            loop->post([weak, pending, stream_id]() {
+                const auto self = weak.lock();
+                const auto work = pending.lock();
+                if (!self || self->closed_ || !work)
+                    return;
+                const auto found = self->replies_.find(stream_id);
+                if (found == self->replies_.end() || found->second.empty()
+                    || found->second.front().read != work)
+                    return;
+                found->second.front().read.reset();
+                self->flush_replies(stream_id);
+            });
+        });
+    }
+}
+
+void MuxSession::cancel_replies(std::uint32_t stream_id) {
+    const auto found = replies_.find(stream_id);
+    if (found == replies_.end())
+        return;
+    for (const auto& reply : found->second)
+        if (reply.source)
+            reply.source->cancelled.store(true);
+    replies_.erase(found);
 }
 
 void MuxSession::request_close() {

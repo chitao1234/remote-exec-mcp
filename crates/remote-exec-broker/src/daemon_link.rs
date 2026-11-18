@@ -165,6 +165,12 @@ impl FrameRead for TrackedMuxStream {
     ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
         Pin::new(&mut self.get_mut().inner).poll_frame(cx)
     }
+    fn poll_frame_piece(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<remote_exec_mux::FramePiece, FrameError>> {
+        Pin::new(&mut self.get_mut().inner).poll_frame_piece(cx)
+    }
 }
 impl FrameWrite for TrackedMuxStream {
     fn protocol_minor(&self) -> u16 {
@@ -1040,6 +1046,59 @@ impl DaemonLink {
         .await
     }
 
+    pub(crate) async fn file_read_with_timeout(
+        &self,
+        request: &remote_exec_proto::rpc::FileReadRequest,
+        timeout: Duration,
+    ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
+        let _busy = RpcInFlight::new(&self.in_flight);
+        tokio::time::timeout(timeout, async {
+            let mut stream = self
+                .handle
+                .open_stream()
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?
+                .with_protocol_minor(self.protocol_minor);
+            let mut abort = stream.abort_guard();
+            write_message::<msg::FileReadRequest>(&mut stream, request)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let result =
+                remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes).await;
+            if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
+                let _ = abort.finish_ref(&mut stream).await;
+            }
+            result.map_err(map_rpc_error)
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("file read RPC timed out"))
+        })?
+    }
+
+    pub(crate) async fn file_write_with_timeout(
+        &self,
+        request: &remote_exec_proto::rpc::FileWriteRequest,
+        timeout: Duration,
+    ) -> Result<remote_exec_proto::rpc::FileWriteResponse, DaemonClientError> {
+        let _busy = RpcInFlight::new(&self.in_flight);
+        tokio::time::timeout(timeout, async {
+            let stream = self
+                .handle
+                .open_stream()
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?
+                .with_protocol_minor(self.protocol_minor);
+            remote_exec_mux::file::file_write(stream, request)
+                .await
+                .map_err(map_rpc_error)
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("file write RPC timed out"))
+        })?
+    }
+
     async fn rpc_decode_with_timeout<R: Rpc, T>(
         &self,
         request: &RpcRequest<R>,
@@ -1568,7 +1627,7 @@ mod tests {
             .unwrap();
         link.activate().await.unwrap();
         let result = link
-            .rpc_with_timeout::<remote_exec_proto::generated::messages::rpc::FileRead>(
+            .file_read_with_timeout(
                 &remote_exec_proto::rpc::FileReadRequest {
                     path: "slow.txt".to_string(),
                     offset: None,

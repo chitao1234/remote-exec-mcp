@@ -136,14 +136,14 @@ async fn typed_response_validation_aborts_bad_bodies_but_preserves_typed_errors(
         } else {
             write_frame(
                 &mut response,
-                RpcOperation::FileRead.response_kind(),
+                RpcOperation::FileEdit.response_kind(),
                 b"invalid-json",
             )
             .await
             .unwrap();
         }
         response.shutdown().await.unwrap();
-        let result = read_response_tlv::<remote_exec_proto::generated::messages::rpc::FileRead>(
+        let result = read_response_tlv::<remote_exec_proto::generated::messages::rpc::FileEdit>(
             &mut request,
         )
         .await;
@@ -465,7 +465,7 @@ async fn cancelling_the_shared_rpc_response_wait_after_request_fin_aborts_the_st
     let mut request = client.open_stream().await.unwrap();
     remote_exec_mux::write_frame(
         &mut request,
-        remote_exec_mux::RpcOperation::FileRead.request_kind(),
+        remote_exec_mux::RpcOperation::FileEdit.request_kind(),
         &[],
     )
     .await
@@ -476,7 +476,7 @@ async fn cancelling_the_shared_rpc_response_wait_after_request_fin_aborts_the_st
     let mut fin = [0; 1];
     assert_eq!(peer.read(&mut fin).await.unwrap(), 0);
     let waiting = tokio::spawn(async move {
-        remote_exec_mux::read_response::<remote_exec_proto::generated::messages::rpc::FileRead>(
+        remote_exec_mux::read_response::<remote_exec_proto::generated::messages::rpc::FileEdit>(
             &mut request,
         )
         .await

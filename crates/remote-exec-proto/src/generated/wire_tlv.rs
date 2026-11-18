@@ -3139,6 +3139,72 @@ impl Value for crate::rpc::FileEditResponse {
         })
     }
 }
+impl Value for crate::wire_contract::FileReadComplete {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.lines_returned;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.total_lines {
+            value.check_minor(_minor)?;
+        }
+        let value = &self.eof;
+        value.check_minor(_minor)?;
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.lines_returned;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.total_lines {
+            length += field_len(2, value, _minor);
+        }
+        let value = &self.eof;
+        length += field_len(3, value, _minor);
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.lines_returned;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.total_lines {
+            field(_output, 2, value, _minor);
+        }
+        let value = &self.eof;
+        field(_output, 3, value, _minor);
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut lines_returned = None;
+        let mut total_lines = None;
+        let mut eof = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if lines_returned.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    lines_returned = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if total_lines.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    total_lines = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if eof.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    eof = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            lines_returned: lines_returned.ok_or(CodecError::MissingField(1))?,
+            total_lines,
+            eof: eof.ok_or(CodecError::MissingField(3))?,
+        })
+    }
+}
 impl Value for crate::rpc::FileReadRequest {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.path;
@@ -3225,8 +3291,9 @@ impl Value for crate::rpc::FileReadResponse {
         value.check_minor(_minor)?;
         let value = &self.lines_returned;
         value.check_minor(_minor)?;
-        let value = &self.total_lines;
-        value.check_minor(_minor)?;
+        if let Some(value) = &self.total_lines {
+            value.check_minor(_minor)?;
+        }
         let value = &self.eof;
         value.check_minor(_minor)?;
         Ok(())
@@ -3237,8 +3304,9 @@ impl Value for crate::rpc::FileReadResponse {
         length += field_len(1, value, _minor);
         let value = &self.lines_returned;
         length += field_len(2, value, _minor);
-        let value = &self.total_lines;
-        length += field_len(3, value, _minor);
+        if let Some(value) = &self.total_lines {
+            length += field_len(3, value, _minor);
+        }
         let value = &self.eof;
         length += field_len(4, value, _minor);
         length
@@ -3248,8 +3316,9 @@ impl Value for crate::rpc::FileReadResponse {
         field(_output, 1, value, _minor);
         let value = &self.lines_returned;
         field(_output, 2, value, _minor);
-        let value = &self.total_lines;
-        field(_output, 3, value, _minor);
+        if let Some(value) = &self.total_lines {
+            field(_output, 3, value, _minor);
+        }
         let value = &self.eof;
         field(_output, 4, value, _minor);
     }
@@ -3291,7 +3360,7 @@ impl Value for crate::rpc::FileReadResponse {
         Ok(Self {
             output: output.ok_or(CodecError::MissingField(1))?,
             lines_returned: lines_returned.ok_or(CodecError::MissingField(2))?,
-            total_lines: total_lines.ok_or(CodecError::MissingField(3))?,
+            total_lines,
             eof: eof.ok_or(CodecError::MissingField(4))?,
         })
     }
@@ -3405,6 +3474,69 @@ impl Value for crate::rpc::FileWriteResponse {
         Ok(Self {
             created: created.ok_or(CodecError::MissingField(1))?,
             line_count: line_count.ok_or(CodecError::MissingField(2))?,
+        })
+    }
+}
+impl Value for crate::wire_contract::FileWriteStart {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.path;
+        value.check_minor(_minor)?;
+        let value = &self.content_bytes;
+        value.check_minor(_minor)?;
+        let value = &self.max_bytes;
+        value.check_minor(_minor)?;
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.path;
+        length += field_len(1, value, _minor);
+        let value = &self.content_bytes;
+        length += field_len(2, value, _minor);
+        let value = &self.max_bytes;
+        length += field_len(3, value, _minor);
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.path;
+        field(_output, 1, value, _minor);
+        let value = &self.content_bytes;
+        field(_output, 2, value, _minor);
+        let value = &self.max_bytes;
+        field(_output, 3, value, _minor);
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut path = None;
+        let mut content_bytes = None;
+        let mut max_bytes = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if path.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    path = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if content_bytes.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    content_bytes = Some(Value::read_value(item.payload, _minor)?);
+                }
+                3 => {
+                    if max_bytes.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    max_bytes = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            path: path.ok_or(CodecError::MissingField(1))?,
+            content_bytes: content_bytes.ok_or(CodecError::MissingField(2))?,
+            max_bytes: max_bytes.ok_or(CodecError::MissingField(3))?,
         })
     }
 }

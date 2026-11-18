@@ -2473,6 +2473,50 @@ Json encode(const FileEditResponse& value) {
     return out;
 }
 
+bool decode(const Json& value, FileReadComplete* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileReadComplete must be an object", error);
+    }
+    {
+        const auto it = value.find("lines_returned");
+        if (it == value.end()) {
+            return fail("FileReadComplete.lines_returned is required", error);
+        }
+        if (!decode_u64(*it, &out->lines_returned, "FileReadComplete.lines_returned", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("total_lines");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(*it, &out->total_lines.value, "FileReadComplete.total_lines", error)) {
+                return false;
+            }
+            out->total_lines.has = true;
+        }
+    }
+    {
+        const auto it = value.find("eof");
+        if (it == value.end()) {
+            return fail("FileReadComplete.eof is required", error);
+        }
+        if (!decode_bool(*it, &out->eof, "FileReadComplete.eof", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileReadComplete& value) {
+    Json out = Json::object();
+    out["lines_returned"] = value.lines_returned;
+    if (value.total_lines.has) {
+        out["total_lines"] = value.total_lines.value;
+    }
+    out["eof"] = value.eof;
+    return out;
+}
+
 bool decode(const Json& value, FileReadRequest* out, std::string* error) {
     if (!value.is_object()) {
         return fail("FileReadRequest must be an object", error);
@@ -2551,11 +2595,11 @@ bool decode(const Json& value, FileReadResponse* out, std::string* error) {
     }
     {
         const auto it = value.find("total_lines");
-        if (it == value.end()) {
-            return fail("FileReadResponse.total_lines is required", error);
-        }
-        if (!decode_u64(*it, &out->total_lines, "FileReadResponse.total_lines", error)) {
-            return false;
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_u64(*it, &out->total_lines.value, "FileReadResponse.total_lines", error)) {
+                return false;
+            }
+            out->total_lines.has = true;
         }
     }
     {
@@ -2574,7 +2618,9 @@ Json encode(const FileReadResponse& value) {
     Json out = Json::object();
     out["output"] = value.output;
     out["lines_returned"] = value.lines_returned;
-    out["total_lines"] = value.total_lines;
+    if (value.total_lines.has) {
+        out["total_lines"] = value.total_lines.value;
+    }
     out["eof"] = value.eof;
     return out;
 }
@@ -2650,6 +2696,48 @@ Json encode(const FileWriteResponse& value) {
     Json out = Json::object();
     out["created"] = value.created;
     out["line_count"] = value.line_count;
+    return out;
+}
+
+bool decode(const Json& value, FileWriteStart* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("FileWriteStart must be an object", error);
+    }
+    {
+        const auto it = value.find("path");
+        if (it == value.end()) {
+            return fail("FileWriteStart.path is required", error);
+        }
+        if (!decode_string(*it, &out->path, "FileWriteStart.path", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("content_bytes");
+        if (it == value.end()) {
+            return fail("FileWriteStart.content_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->content_bytes, "FileWriteStart.content_bytes", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_bytes");
+        if (it == value.end()) {
+            return fail("FileWriteStart.max_bytes is required", error);
+        }
+        if (!decode_u64(*it, &out->max_bytes, "FileWriteStart.max_bytes", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const FileWriteStart& value) {
+    Json out = Json::object();
+    out["path"] = value.path;
+    out["content_bytes"] = value.content_bytes;
+    out["max_bytes"] = value.max_bytes;
     return out;
 }
 

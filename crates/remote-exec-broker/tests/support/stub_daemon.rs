@@ -5,9 +5,9 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecWarning, ExecWriteRequest, FileEditRequest, FileReadRequest,
-    FileWriteRequest, ImageReadRequest, ImageReadResponse, PatchApplyRequest, PatchApplyResponse,
-    RpcErrorCode, TargetCapabilities, TargetInfoResponse,
+    DaemonIdentity, ExecWarning, ExecWriteRequest, FileEditRequest, ImageReadRequest,
+    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorCode, TargetCapabilities,
+    TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -139,7 +139,7 @@ pub(super) fn stub_daemon_state(
             remote_exec_proto::rpc::FileReadResponse {
                 output: "1: hello\n\n(EOF reached, file has 1 lines)".to_string(),
                 lines_returned: 1,
-                total_lines: 1,
+                total_lines: Some(1),
                 eof: true,
             },
         ))),
@@ -441,6 +441,36 @@ async fn handle_stub_stream(
     if kind == MessageKind::TranscriptOpen {
         return stub_daemon_exec::transcript(stream, state, &body).await;
     }
+    if kind == MessageKind::FileWriteStart {
+        let start = remote_exec_proto::message_codec::decode::<
+            remote_exec_proto::generated::messages::message::FileWriteStart,
+        >(&body, stream.protocol_minor())?;
+        let request = stub_daemon_file::read_file_write(stream, start).await;
+        let response = match request {
+            Ok(request) => stub_daemon_file::file_write(state, request).await,
+            Err(error) => Err(error),
+        };
+        match response {
+            Ok(response) => {
+                remote_exec_mux::write_message::<
+                    remote_exec_proto::generated::messages::message::FileWriteResponse,
+                >(stream, &response)
+                .await?
+            }
+            Err(error) => remote_exec_mux::write_error(stream, &error).await?,
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+        return Ok(());
+    }
+    if kind == MessageKind::FileReadRequest {
+        let request = remote_exec_test_support::wire_fixture::decode(&body)?;
+        match stub_daemon_file::file_read(state, request).await {
+            Ok(response) => remote_exec_mux::file::write_file_response(stream, response).await?,
+            Err(error) => remote_exec_mux::write_error(stream, &error).await?,
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+        return Ok(());
+    }
     let Some(operation) = remote_exec_mux::RpcOperation::from_request_kind(kind) else {
         let error = remote_exec_proto::error::Error::new(
             remote_exec_proto::rpc::RpcErrorCode::BadRequest,
@@ -476,22 +506,6 @@ async fn handle_stub_stream(
             write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::ImageRead>(
                 stream,
                 stub_daemon_image::image_read(state, request).await,
-            )
-            .await?;
-        }
-        remote_exec_mux::RpcOperation::FileRead => {
-            let request: FileReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileRead>(
-                stream,
-                stub_daemon_file::file_read(state, request).await,
-            )
-            .await?;
-        }
-        remote_exec_mux::RpcOperation::FileWrite => {
-            let request: FileWriteRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileWrite>(
-                stream,
-                stub_daemon_file::file_write(state, request).await,
             )
             .await?;
         }

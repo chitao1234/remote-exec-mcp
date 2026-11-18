@@ -63,11 +63,18 @@ pub fn encode_request<T: Serialize>(kind: MessageKind, request: &T) -> Vec<u8> {
         .unwrap_or_else(|_| vec![0])
 }
 
-pub async fn write_json<W: remote_exec_mux::FrameWrite + ?Sized, T: Serialize>(
+pub async fn write_json<W: remote_exec_mux::FrameWrite + tokio::io::AsyncWrite, T: Serialize>(
     writer: &mut W,
     kind: MessageKind,
     value: &T,
 ) -> Result<(), remote_exec_mux::FrameError> {
+    if kind == MessageKind::FileWriteStart {
+        if let Ok(request) = serde_json::from_value::<remote_exec_proto::rpc::FileWriteRequest>(
+            serde_json::to_value(value).expect("serialize file write fixture"),
+        ) {
+            return remote_exec_mux::file::send_file_write(writer, &request).await;
+        }
+    }
     remote_exec_mux::write_frame(writer, kind, &encode_request(kind, value)).await
 }
 
@@ -77,6 +84,17 @@ pub async fn read_response_json<T: DeserializeOwned>(
 ) -> Result<T, remote_exec_mux::RpcError> {
     use remote_exec_proto::generated::messages::{RpcOperation, message};
     let guard = stream.abort_guard();
+    if request_kind == MessageKind::FileReadRequest {
+        let response = remote_exec_mux::file::read_file_response(stream, u64::MAX).await;
+        if matches!(&response, Ok(_) | Err(remote_exec_mux::RpcError::Remote(_))) {
+            guard.disarm();
+        }
+        return response.and_then(|response| {
+            serde_json::to_value(response)
+                .and_then(serde_json::from_value)
+                .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))
+        });
+    }
     let (kind, body) = remote_exec_mux::read_frame(stream).await?;
     if kind == MessageKind::Error {
         let wire = remote_exec_proto::message_codec::decode::<message::Error>(
@@ -90,6 +108,7 @@ pub async fn read_response_json<T: DeserializeOwned>(
         ));
     }
     let expected = match request_kind {
+        MessageKind::FileWriteStart => MessageKind::FileWriteResponse,
         MessageKind::ExecOpen => MessageKind::ExecOpened,
         MessageKind::ExecRelease => MessageKind::ExecReleased,
         other => RpcOperation::from_request_kind(other)

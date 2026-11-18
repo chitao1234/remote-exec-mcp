@@ -1,11 +1,14 @@
 #include "rpc/mux_rpc.h"
 
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <utility>
 
+#include "core/blocking_pool.h"
 #include "core/common.h"
 #include "core/logging.h"
+#include "core/stdio_retry.h"
 #include "image/image_ops.h"
 #include "patch/patch_engine.h"
 #include "platform/platform.h"
@@ -16,6 +19,115 @@
 #include "rpc/server_request_utils.h"
 
 namespace {
+
+class FileResponseProducer : public MuxRpc::Result::Producer {
+public:
+    FileResponseProducer(
+        remote_exec::contract::MessageKind kind,
+        std::vector<std::uint8_t> prefix,
+        std::shared_ptr<RpcFileSource> source,
+        std::vector<std::uint8_t> suffix
+    )
+        : source_(std::move(source)), suffix_(std::move(suffix)), remaining_(source_->length) {
+        const auto total = static_cast<std::uint64_t>(prefix.size()) + remaining_ + suffix_.size();
+        if (total >= remote_exec::contract::message_max_envelope_bytes(kind))
+            throw std::length_error("streamed response exceeds the envelope limit");
+        header_ = remote_exec::mux::encode_envelope_prefix(kind, static_cast<std::size_t>(total));
+        header_.insert(header_.end(), prefix.begin(), prefix.end());
+    }
+    MuxRpc::Result::Chunk next(std::size_t max_bytes) override {
+        if (!header_.empty())
+            return {OwnedBytes(std::move(header_)), remaining_ == 0U && suffix_.empty()};
+        if (remaining_) {
+            const auto count =
+                static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, max_bytes));
+            if (!count)
+                throw std::invalid_argument("streamed response read size is zero");
+            std::vector<std::uint8_t> bytes(count);
+            if (stdio_retry::fread_some(
+                    source_->file.get(),
+                    reinterpret_cast<char*>(bytes.data()),
+                    count
+                )
+                != count)
+                throw std::runtime_error("streamed response source ended before its declared size");
+            remaining_ -= count;
+            return {OwnedBytes(std::move(bytes)), remaining_ == 0U && suffix_.empty()};
+        }
+        return {OwnedBytes(std::move(suffix_)), true};
+    }
+
+private:
+    std::shared_ptr<RpcFileSource> source_;
+    std::vector<std::uint8_t> header_;
+    std::vector<std::uint8_t> suffix_;
+    std::uint64_t remaining_;
+};
+
+class TextReadProducer : public MuxRpc::Result::Producer {
+public:
+    TextReadProducer(std::unique_ptr<FileReadStream> source, std::uint16_t minor)
+        : source_(std::move(source)), minor_(minor) {}
+    MuxRpc::Result::Chunk next(std::size_t) override {
+        try {
+            std::string bytes;
+            if (source_->next(&bytes))
+                return {
+                    mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
+                        .take_envelope(minor_),
+                    false
+                };
+            const auto& summary = source_->completion();
+            remote_exec::wire::FileReadComplete response;
+            response.lines_returned = summary.lines_returned;
+            response.total_lines.has = summary.has_total_lines;
+            response.total_lines.value = summary.total_lines;
+            response.eof = summary.eof;
+            return {
+                mux_session_detail::encode_message<
+                    remote_exec::contract::MessageKind::FileReadComplete>(response, minor_)
+                    .take_envelope(minor_),
+                true
+            };
+        } catch (const FileFailure& error) {
+            return failure(file_error_code_name(error.code), error.what());
+        } catch (const std::exception& error) {
+            return failure("internal_error", error.what());
+        }
+    }
+
+private:
+    MuxRpc::Result::Chunk failure(const char* code, const std::string& message) {
+        remote_exec::wire::Error error;
+        const auto spec = rpc_error_spec(code);
+        error.kind = remote_exec::contract::error_kind_name(spec->kind);
+        error.code = spec->wire;
+        error.message = message;
+        error.retryable = spec->retryable;
+        return {
+            mux_session_detail::encode_message<remote_exec::contract::MessageKind::Error>(
+                error,
+                minor_
+            )
+                .take_envelope(minor_),
+            true
+        };
+    }
+    std::unique_ptr<FileReadStream> source_;
+    std::uint16_t minor_;
+};
+
+struct WorkerReleasedProducer {
+    std::shared_ptr<MuxRpc::Result::Producer> source;
+    BlockingPool* pool;
+    ~WorkerReleasedProducer() {
+        const auto held = std::move(source);
+        // The final owner may be a discarded loop callback. Cleanup remains
+        // accepted even when ordinary pool capacity is full or shutdown began.
+        // A false result means all workers have stopped: teardown is quiescent.
+        (void)pool->post_cleanup([held]() {});
+    }
+};
 
 MuxRpc::Result make_error(
     const char* wire,
@@ -43,6 +155,31 @@ MuxRpc::Result make_error(
 
 } // namespace
 
+MuxRpc::Result MuxRpc::Result::streamed(
+    remote_exec::contract::MessageKind kind,
+    std::vector<std::uint8_t> prefix,
+    std::shared_ptr<RpcFileSource> source,
+    std::vector<std::uint8_t> suffix
+) {
+    return produced(
+        std::make_shared<FileResponseProducer>(
+            kind,
+            std::move(prefix),
+            std::move(source),
+            std::move(suffix)
+        )
+    );
+}
+
+void MuxRpc::Result::defer_cleanup(BlockingPool* pool) {
+    if (!producer_ || !pool)
+        return;
+    const auto owner = std::make_shared<WorkerReleasedProducer>();
+    owner->source = std::move(producer_);
+    owner->pool = pool;
+    producer_ = std::shared_ptr<Producer>(owner, owner->source.get());
+}
+
 MuxRpc::MuxRpc(
     const DaemonConfig& config,
     const AppMetadata& metadata,
@@ -69,8 +206,8 @@ MuxRpc::Result MuxRpc::dispatch(
     if (request_kind == remote_exec::contract::MessageKind::FileReadRequest) {
         remote_exec::wire::FileReadRequest request;
         std::string error;
-        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
-                remote_exec::contract::RpcOperation::FileRead>::kRequestKind>(
+        if (!mux_session_detail::decode_message<
+                remote_exec::contract::MessageKind::FileReadRequest>(
                 request_kind,
                 body,
                 &request,
@@ -81,34 +218,15 @@ MuxRpc::Result MuxRpc::dispatch(
         }
         return file_read(request, minor);
     }
-    if (request_kind == remote_exec::contract::MessageKind::FileWriteRequest) {
-        remote_exec::wire::FileWriteRequest request;
-        std::string error;
-        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
-                remote_exec::contract::RpcOperation::FileWrite>::kRequestKind>(
-                request_kind,
-                body,
-                &request,
-                minor,
-                &error
-            )) {
-            return make_error("bad_request", error, minor);
-        }
-        return file_write(request, minor);
-    }
     if (request_kind == remote_exec::contract::MessageKind::FileEditRequest) {
-        remote_exec::wire::FileEditRequest request;
+        remote_exec::id_tlv::FileEditRequestView request;
         std::string error;
-        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
-                remote_exec::contract::RpcOperation::FileEdit>::kRequestKind>(
-                request_kind,
-                body,
-                &request,
-                minor,
-                &error
-            )) {
+        // Borrowed fields never escape this synchronous worker call. Keep any
+        // required flattening allocation alive until the backend returns.
+        auto flattened = body.contiguous() ? OwnedBytes() : OwnedBytes(body.flatten());
+        const auto bytes = body.contiguous() ? body.front() : flattened.front();
+        if (!remote_exec::id_tlv::decode_view(bytes, &request, minor, &error))
             return make_error("bad_request", error, minor);
-        }
         return file_edit(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::ImageReadRequest) {
@@ -127,20 +245,15 @@ MuxRpc::Result MuxRpc::dispatch(
         return image_read(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::PatchApplyRequest) {
-        remote_exec::wire::PatchApplyRequest request;
+        remote_exec::id_tlv::PatchApplyRequestView request;
         std::string error;
-        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
-                remote_exec::contract::RpcOperation::PatchApply>::kRequestKind>(
-                request_kind,
-                body,
-                &request,
-                minor,
-                &error
-            )) {
+        auto flattened = body.contiguous() ? OwnedBytes() : OwnedBytes(body.flatten());
+        const auto bytes = body.contiguous() ? body.front() : flattened.front();
+        if (!remote_exec::id_tlv::decode_view(bytes, &request, minor, &error))
             return make_error("bad_request", error, minor);
-        }
         return patch_apply(request, minor);
     }
+
     return make_error("bad_request", "unexpected mux request kind", minor);
 }
 
@@ -185,14 +298,9 @@ MuxRpc::Result MuxRpc::file_read(
         spec.offset = request.offset.value;
         spec.limit = request.limit;
         spec.max_bytes = request.max_bytes;
-        const FileReadOutcome outcome = read_file_text(paths_, text_decode_, spec);
-
-        remote_exec::wire::FileReadResponse response;
-        response.output = outcome.output;
-        response.lines_returned = outcome.lines_returned;
-        response.total_lines = outcome.total_lines;
-        response.eof = outcome.eof;
-        return Result::success<remote_exec::contract::RpcOperation::FileRead>(response, minor);
+        return Result::produced(
+            std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
+        );
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what(), minor);
     } catch (const FileFailure& failure) {
@@ -202,39 +310,33 @@ MuxRpc::Result MuxRpc::file_read(
     }
 }
 
-MuxRpc::Result MuxRpc::file_write(
-    const remote_exec::wire::FileWriteRequest& request,
-    std::uint16_t minor
+std::unique_ptr<FileWriteStream> MuxRpc::open_file_write(
+    const remote_exec::wire::FileWriteStart& request
 ) const {
-    try {
-        FileWriteRequestSpec spec;
-        spec.path = request.path;
-        spec.content = request.content;
-        spec.max_bytes = request.max_bytes;
-        const FileWriteOutcome outcome = write_file_text(paths_, text_decode_, spec);
-
-        remote_exec::wire::FileWriteResponse response;
-        response.created = outcome.created;
-        response.line_count = outcome.line_count;
-        return Result::success<remote_exec::contract::RpcOperation::FileWrite>(response, minor);
-    } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what(), minor);
-    } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what(), minor);
-    } catch (const std::exception& error) {
-        return make_error("internal_error", error.what(), minor);
-    }
+    return ::open_file_write(
+        paths_,
+        text_decode_,
+        request.path,
+        request.max_bytes,
+        request.content_bytes
+    );
 }
 
 MuxRpc::Result MuxRpc::file_edit(
-    const remote_exec::wire::FileEditRequest& request,
+    const remote_exec::id_tlv::FileEditRequestView& request,
     std::uint16_t minor
 ) const {
     try {
         FileEditRequestSpec spec;
-        spec.path = request.path;
-        spec.old_string = request.old_string;
-        spec.new_string = request.new_string;
+        spec.path.assign(reinterpret_cast<const char*>(request.path.data), request.path.size);
+        spec.old_string = TextView(
+            reinterpret_cast<const char*>(request.old_string.data),
+            request.old_string.size
+        );
+        spec.new_string = TextView(
+            reinterpret_cast<const char*>(request.new_string.data),
+            request.new_string.size
+        );
         spec.replace_all = request.replace_all;
         spec.max_bytes = request.max_bytes;
         const FileEditOutcome outcome = edit_file_text(paths_, text_decode_, spec);
@@ -263,16 +365,28 @@ MuxRpc::Result MuxRpc::image_read(
         const std::string path = authority.resolve_from(base, request.path, SANDBOX_READ);
         ImageReadResult image = read_image_original(authority, path);
 
-        remote_exec::wire::ImageReadResponse response;
-        response.mime_type = std::move(image.mime_type);
-        response.bytes = std::move(image.bytes);
-        if (request.detail.has) {
-            response.detail.has = true;
-            response.detail.value = request.detail.value;
-        }
-        return Result::success_owned<remote_exec::contract::RpcOperation::ImageRead>(
-            std::move(response),
+        remote_exec::wire::ImageReadResponse metadata;
+        metadata.mime_type = std::move(image.mime_type);
+        metadata.detail = request.detail;
+        std::vector<std::uint8_t> prefix;
+        remote_exec::id_tlv::Codec<remote_exec::wire::ImageReadResponse>::write_stream_prefix(
+            &prefix,
+            metadata,
+            image.source->length,
             minor
+        );
+        std::vector<std::uint8_t> suffix;
+        remote_exec::id_tlv::Codec<remote_exec::wire::ImageReadResponse>::write_stream_suffix(
+            &suffix,
+            metadata,
+            image.source->length,
+            minor
+        );
+        return Result::streamed(
+            remote_exec::contract::MessageKind::ImageReadResponse,
+            std::move(prefix),
+            std::move(image.source),
+            std::move(suffix)
         );
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", error.what(), minor);
@@ -284,19 +398,24 @@ MuxRpc::Result MuxRpc::image_read(
 }
 
 MuxRpc::Result MuxRpc::patch_apply(
-    const remote_exec::wire::PatchApplyRequest& request,
+    const remote_exec::id_tlv::PatchApplyRequestView& request,
     std::uint16_t minor
 ) const {
     if (!allow_apply_patch_) {
         return make_error("patch_disabled", "apply_patch is disabled by daemon config", minor);
     }
     try {
-        const std::string workdir = request.workdir.has ? request.workdir.value : std::string();
+        const std::string workdir =
+            request.workdir.has ? std::string(
+                                      reinterpret_cast<const char*>(request.workdir.value.data),
+                                      request.workdir.value.size
+                                  )
+                                : std::string();
         const std::string resolved_workdir = resolve_typed_workdir(paths_, workdir);
         const PathAuthority authority(paths_);
-        const PatchApplyResult applied = apply_patch_with_options(
+        const PatchApplyResult applied = apply_patch_view_with_options(
             resolved_workdir,
-            request.patch,
+            TextView(reinterpret_cast<const char*>(request.patch.data), request.patch.size),
             &authority,
             windows_posix_root_,
             patch_options_

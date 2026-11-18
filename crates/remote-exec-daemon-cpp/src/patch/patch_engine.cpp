@@ -55,45 +55,45 @@ class LineCursor {
 public:
     LineCursor() = default;
     LineCursor(
-        const std::string* source,
+        TextView source,
         std::size_t begin,
         std::size_t end,
         LineSelection selection = LineSelection::All
     )
         : source_(source), next_(begin), end_(end), selection_(selection) {}
     bool next(LineView* line) {
-        while (source_ && next_ < end_) {
+        while (next_ < end_) {
             const auto begin = next_;
-            auto end = source_->find('\n', begin);
+            auto end = source_.find('\n', begin);
             if (end == std::string::npos || end >= end_)
                 end = end_;
             next_ = end < end_ ? end + 1U : end;
             auto length = end - begin;
-            if (length && (*source_)[end - 1U] == '\r')
+            if (length && source_[end - 1U] == '\r')
                 --length;
             auto content = begin;
             if (selection_ != LineSelection::All && length) {
-                const auto prefix = (*source_)[content];
+                const auto prefix = source_[content];
                 if (prefix != ' ' && prefix != (selection_ == LineSelection::Old ? '-' : '+'))
                     continue;
                 ++content;
                 --length;
             }
-            *line = LineView{source_->data() + content, length, begin, next_};
+            *line = LineView{source_.data() + content, length, begin, next_};
             return true;
         }
         return false;
     }
 
 private:
-    const std::string* source_ = nullptr;
+    TextView source_;
     std::size_t next_ = 0U;
     std::size_t end_ = 0U;
     LineSelection selection_ = LineSelection::All;
 };
 
 struct LineRange {
-    const std::string* source = nullptr;
+    TextView source;
     std::size_t begin = 0U;
     std::size_t end = 0U;
     LineSelection selection = LineSelection::All;
@@ -101,12 +101,12 @@ struct LineRange {
     std::size_t bytes = 0U;
     LineRange() = default;
     LineRange(
-        const std::string& text,
+        TextView text,
         std::size_t start,
         std::size_t finish,
         LineSelection mode = LineSelection::All
     )
-        : source(&text), begin(start), end(finish), selection(mode) {
+        : source(text), begin(start), end(finish), selection(mode) {
         auto scan = cursor();
         LineView line;
         while (scan.next(&line)) {
@@ -127,7 +127,7 @@ struct LineRange {
         return line.after;
     }
     LineRange slice(std::size_t start, std::size_t length) const {
-        return LineRange(*source, boundary(start), boundary(start + length), selection);
+        return LineRange(source, boundary(start), boundary(start + length), selection);
     }
 };
 
@@ -462,8 +462,8 @@ static bool is_structural_line(const std::string& line) {
     return starts_with(trim_patch_whitespace(line), "*** ");
 }
 
-ParsedPatch parse_patch(const std::string& patch_text, const std::string& windows_posix_root) {
-    LineCursor input(&patch_text, 0U, patch_text.size());
+ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_root) {
+    LineCursor input(patch_text, 0U, patch_text.size());
     LineView current;
     bool present = input.next(&current);
     if (!present || trim_patch_whitespace(current.str()) != "*** Begin Patch")
@@ -856,6 +856,22 @@ PatchApplyResult apply_patch(
 PatchApplyResult apply_patch_with_options(
     const std::string& root,
     const std::string& patch_text,
+    const PathAuthority* authority,
+    const std::string& windows_posix_root,
+    const PatchApplyOptions& options
+) {
+    return apply_patch_view_with_options(
+        root,
+        TextView(patch_text),
+        authority,
+        windows_posix_root,
+        options
+    );
+}
+
+PatchApplyResult apply_patch_view_with_options(
+    const std::string& root,
+    TextView patch_text,
     const PathAuthority* authority,
     const std::string& windows_posix_root,
     const PatchApplyOptions& options

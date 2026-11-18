@@ -277,6 +277,47 @@ void send_tlv(
     }
 }
 
+// File writes have no intermediate acknowledgement: metadata and data flow
+// under yamux credit, and request FIN commits the declared input range.
+inline void send_file_write(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    const std::string& path,
+    const std::string& content,
+    std::uint64_t max_bytes
+) {
+    remote_exec::wire::FileWriteStart start;
+    start.path = path;
+    start.content_bytes = content.size();
+    start.max_bytes = max_bytes;
+    send_tlv(client, fd, stream_id, MessageKind::FileWriteStart, start);
+    for (std::size_t offset = 0U; offset < content.size();) {
+        const auto count = std::min<std::size_t>(64U * 1024U, content.size() - offset);
+        const auto frame = remote_exec::mux::encode_envelope(
+            MessageKind::RawData,
+            std::vector<std::uint8_t>(content.begin() + offset, content.begin() + offset + count)
+        );
+        for (std::size_t sent = 0U; sent < frame.size();) {
+            const auto available = client.send_window(stream_id);
+            if (!available) {
+                Event writable;
+                TEST_ASSERT(
+                    wait_event(client, fd, EventType::StreamWritable, stream_id, 3000U, &writable)
+                );
+                continue;
+            }
+            const auto take = std::min<std::size_t>(available, frame.size() - sent);
+            TEST_ASSERT(client.write_stream(stream_id, frame.data() + sent, take));
+            sent += take;
+            pump(client, fd);
+        }
+        offset += count;
+    }
+    TEST_ASSERT(client.finish_stream(stream_id));
+    pump(client, fd);
+}
+
 void activate_candidate(
     Connection& client,
     SOCKET fd,

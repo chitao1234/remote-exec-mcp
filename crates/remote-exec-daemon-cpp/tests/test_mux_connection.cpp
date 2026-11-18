@@ -603,11 +603,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
-        remote_exec::wire::FileWriteRequest request;
-        request.path = path;
-        request.content = "obsolete";
-        request.max_bytes = 1024U;
-        send_tlv(client, fd, stream, MessageKind::FileWriteRequest, request);
+        send_file_write(client, fd, stream, path, "obsolete", 1024U);
         native_ping(client, fd, 881U); // Request was admitted while its worker is held.
         return stream;
     };
@@ -862,11 +858,7 @@ void test_handshake_control_and_metadata() {
     std::uint32_t write_stream = 0U;
     TEST_ASSERT(client.open_stream(&write_stream));
     pump(client, client_fd);
-    remote_exec::wire::FileWriteRequest write_request;
-    write_request.path = "mux-file.txt";
-    write_request.content = "alpha\nbeta\n";
-    write_request.max_bytes = 1024U;
-    send_tlv(client, client_fd, write_stream, MessageKind::FileWriteRequest, write_request);
+    send_file_write(client, client_fd, write_stream, "mux-file.txt", "alpha\nbeta\n", 1024U);
     MessageKind write_kind = MessageKind::Error;
     std::vector<std::uint8_t> write_body;
     TEST_ASSERT(read_one(client, client_fd, write_stream, &write_kind, &write_body));
@@ -885,9 +877,16 @@ void test_handshake_control_and_metadata() {
     MessageKind read_kind = MessageKind::Error;
     std::vector<std::uint8_t> read_body;
     TEST_ASSERT(read_one(client, client_fd, read_stream, &read_kind, &read_body));
-    TEST_ASSERT(read_kind == MessageKind::FileReadResponse);
-    const auto read = decode_tlv<remote_exec::wire::FileReadResponse>(read_body);
-    TEST_ASSERT(read.output.find("alpha") != std::string::npos);
+    std::string read_text;
+    for (;;) {
+        if (read_kind != MessageKind::RawData)
+            break;
+        read_text.append(read_body.begin(), read_body.end());
+        TEST_ASSERT(read_one(client, client_fd, read_stream, &read_kind, &read_body));
+    }
+    TEST_ASSERT(read_kind == MessageKind::FileReadComplete);
+    const auto read = decode_tlv<remote_exec::wire::FileReadComplete>(read_body);
+    TEST_ASSERT(read.eof && read_text.find("alpha") != std::string::npos);
 
     std::uint32_t bad_stream = 0U;
     TEST_ASSERT(client.open_stream(&bad_stream));
@@ -1180,12 +1179,12 @@ void test_handshake_control_and_metadata() {
 
     // Every truncated request prefix must fail without dispatching the write,
     // while the next complete request on this same connection still succeeds.
-    remote_exec::wire::FileWriteRequest mutation_request;
+    remote_exec::wire::FileWriteStart mutation_request;
     mutation_request.path = "uncommitted.txt";
-    mutation_request.content = "value";
+    mutation_request.content_bytes = 5U;
     mutation_request.max_bytes = 1024U;
     const auto mutation = remote_exec::mux::encode_envelope(
-        MessageKind::FileWriteRequest,
+        MessageKind::FileWriteStart,
         remote_exec::id_tlv::encode(mutation_request, remote_exec::contract::kMaxProtocolMinor)
     );
     for (std::size_t cut = 0U; cut < mutation.size(); ++cut) {
@@ -1205,6 +1204,8 @@ void test_handshake_control_and_metadata() {
     std::uint32_t completed = 0U;
     TEST_ASSERT(client.open_stream(&completed));
     TEST_ASSERT(client.write_stream(completed, mutation.data(), mutation.size()));
+    const auto mutation_data = request_frame(MessageKind::RawData, "value");
+    TEST_ASSERT(client.write_stream(completed, mutation_data.data(), mutation_data.size()));
     TEST_ASSERT(client.finish_stream(completed));
     pump(client, client_fd);
     MessageKind completion_kind = MessageKind::Error;
@@ -4161,18 +4162,26 @@ void test_transcript_quota_details_over_mux() {
 #include "test_exec_abandon.h"
 #endif
 #include "test_file_limits.h"
+#include "test_file_write_stream.h"
 #include "test_forward_backpressure.h"
 #include "test_image_limits.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
 #include "test_mux_transcript_lifecycle.h"
 #include "test_rpc_backpressure.h"
+#include "test_streamed_response.h"
 #include "test_transfer_lifecycle.h"
 
 int main(int argc, char** argv) {
     NetworkSession network;
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
         test_exec_native_lifecycle_over_mux();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--streamed-response") {
+        run_streamed_response_tests();
+        run_rpc_backpressure_tests();
+        run_file_write_stream_tests();
         return 0;
     }
 #ifndef _WIN32
@@ -4209,8 +4218,10 @@ int main(int argc, char** argv) {
     test_mux_transcript_lifecycle();
     run_transfer_lifecycle_tests();
     run_file_limit_tests();
+    run_file_write_stream_tests();
     run_image_limit_tests();
     run_rpc_backpressure_tests();
+    run_streamed_response_tests();
     test_consumed_source_chunks_release_real_storage();
     test_driver_retry_budget_and_fair_pump();
     test_candidate_commit_fences_queued_rpc_without_renewing_owner();

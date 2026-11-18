@@ -67,7 +67,6 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
     const std::uint8_t* allocation = nullptr;
     TransferHarness fixture;
     const std::string source(512U * 1024U, 'r');
-    test_fs::write_file_bytes(fixture.root / "source", source);
     on_loop(fixture.loop, [&]() {
         fixture.send_filter = [&](std::uint32_t id, OwnedBytes& bytes, bool finish) {
             if (id != 3U)
@@ -88,8 +87,8 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
     });
     fixture.feed(
         3U,
-        MessageKind::FileReadRequest,
-        Json{{"path", "source"}, {"offset", 1U}, {"limit", 2U}, {"max_bytes", source.size()}}
+        MessageKind::PatchApplyRequest,
+        Json{{"patch", "*** Begin Patch\n*** Add File: source\n+" + source + "\n*** End Patch\n"}}
     );
     TEST_ASSERT(test_assert::wait_until_true(blocked, 3000U));
     fixture.drain_work();
@@ -105,9 +104,11 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
         fixture.session->on_stream_writable(3U);
     });
     const auto reply = fixture.reply(3U);
-    TEST_ASSERT(reply.kind == MessageKind::FileReadResponse && reply.finish);
+    TEST_ASSERT(reply.kind == MessageKind::PatchApplyResponse && reply.finish);
     TEST_ASSERT(
-        test_wire_fixture::json(reply.kind, reply.body)["output"].get<std::string>().find(source)
+        test_wire_fixture::json(reply.kind, reply.body)["output"].get<std::string>().find(
+            "A source"
+        )
         != std::string::npos
     );
     on_loop(fixture.loop, [&]() {
@@ -205,9 +206,35 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
     close_socket(sockets[1]);
 }
 
+void test_cancelled_queued_rpc_releases_its_unclaimed_request_body() {
+    TransferHarness fixture;
+    std::weak_ptr<int> retained;
+    {
+        PoolGate gate(fixture.pool, 1U);
+        on_loop(fixture.loop, [&]() {
+            fixture.session->on_stream_opened(3U);
+            const auto marker = std::make_shared<int>(1);
+            retained = marker;
+            OwnedBytes request(request_frame(
+                MessageKind::PatchApplyRequest,
+                Json{{"patch", std::string(128U * 1024U, 'p')}}.dump()
+            ));
+            request.retain(marker);
+            fixture.session->on_stream_data(3U, std::move(request));
+        });
+        TEST_ASSERT(!retained.expired());
+        on_loop(fixture.loop, [&]() { fixture.session->on_stream_reset(3U); });
+        // The worker queue still contains the cancelled task, but its handoff
+        // slot no longer retains the original envelope allocation.
+        TEST_ASSERT(retained.expired());
+    }
+    fixture.drain_work();
+}
+
 void run_rpc_backpressure_tests() {
     test_control_replies_keep_fifo_order_while_backpressured();
     test_rpc_reply_waits_for_writable_and_survives_request_fin();
     test_rpc_reply_reset_and_connection_close_release_pending_ownership();
     test_transport_rejects_an_impossible_allocation_without_a_retry_loop();
+    test_cancelled_queued_rpc_releases_its_unclaimed_request_body();
 }

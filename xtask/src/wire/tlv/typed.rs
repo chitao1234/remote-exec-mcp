@@ -1,6 +1,38 @@
 use super::super::{OrderedItem, TypeRef, cpp_type, order, snake_case};
 use super::*;
 
+/// Generator implementation choices. These never participate in wire schema
+/// validation, version negotiation, or the bytes produced by ordinary codecs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CodecPolicy {
+    pub(super) owned_payload: Option<&'static str>,
+    pub(super) stream_payload: Option<&'static str>,
+    pub(super) rust_view: bool,
+    pub(super) cpp_view: bool,
+}
+
+fn codec_policy(name: &str) -> CodecPolicy {
+    match name {
+        "ImageReadResponse" => CodecPolicy {
+            owned_payload: Some("bytes"),
+            stream_payload: Some("bytes"),
+            rust_view: true,
+            cpp_view: true,
+        },
+        "ExecOutputChunk" => CodecPolicy {
+            owned_payload: Some("text"),
+            rust_view: true,
+            cpp_view: true,
+            ..Default::default()
+        },
+        "FileEditRequest" | "PatchApplyRequest" => CodecPolicy {
+            cpp_view: true,
+            ..Default::default()
+        },
+        _ => CodecPolicy::default(),
+    }
+}
+
 fn blocked_type(ty: &TypeRef, blocked: &BTreeSet<String>) -> bool {
     match ty {
         TypeRef::Json => true,
@@ -45,6 +77,15 @@ pub(super) fn render(
     model: &Model,
     schema: &Schema,
     cpp_types_header: &str,
+) -> Result<(String, String)> {
+    render_with_policy(model, schema, cpp_types_header, codec_policy)
+}
+
+pub(super) fn render_with_policy(
+    model: &Model,
+    schema: &Schema,
+    cpp_types_header: &str,
+    policy: fn(&str) -> CodecPolicy,
 ) -> Result<(String, String)> {
     let items = order(model)?;
     let mut blocked = BTreeSet::new();
@@ -94,9 +135,17 @@ pub(super) fn render(
         );
         match item {
             OrderedItem::Struct(item) => {
+                let policy = policy(name);
+                let spec = &schema.structs[name];
+                for payload in [policy.owned_payload, policy.stream_payload]
+                    .into_iter()
+                    .flatten()
+                {
+                    validate_payload(item, spec, payload)?;
+                }
                 render_rust_struct(&mut rust, item, &schema.structs[name], &path);
-                render_cpp_struct(&mut cpp, item, &schema.structs[name]);
-                if let Some(payload) = &schema.structs[name].owned_payload {
+                render_cpp_struct(&mut cpp, item, spec, policy.stream_payload);
+                if let Some(payload) = policy.owned_payload {
                     render_owned_struct(
                         &mut rust,
                         &mut cpp,
@@ -105,7 +154,9 @@ pub(super) fn render(
                         &path,
                         payload,
                     )?;
-                    render_view_struct(&mut rust, &mut cpp, item, &schema.structs[name], model);
+                }
+                if policy.rust_view || policy.cpp_view {
+                    render_view_struct(&mut rust, &mut cpp, item, spec, model, policy);
                 }
             }
             OrderedItem::Enum(item) => {
@@ -136,6 +187,26 @@ pub(super) fn render(
     Ok((rust, cpp))
 }
 
+pub(super) fn validate_payload(item: &StructDef, spec: &StructSchema, payload: &str) -> Result<()> {
+    let selected = item
+        .fields
+        .iter()
+        .find(|field| field.name == payload)
+        .ok_or_else(|| anyhow::anyhow!("{}: missing codec payload {payload}", item.name))?;
+    if item.newtype
+        || selected.optional
+        || !matches!(selected.ty, TypeRef::String | TypeRef::Blob)
+        || spec.fields[payload].presence != Presence::Required
+        || spec.fields[payload].since_minor != spec.since_minor
+    {
+        bail!(
+            "{}: codec payload must be a baseline required string or bytes of a named struct",
+            item.name
+        );
+    }
+    Ok(())
+}
+
 fn render_owned_struct(
     rust: &mut String,
     cpp: &mut String,
@@ -144,21 +215,6 @@ fn render_owned_struct(
     path: &str,
     payload: &str,
 ) -> Result<()> {
-    let selected = item
-        .fields
-        .iter()
-        .find(|field| field.name == payload)
-        .ok_or_else(|| anyhow::anyhow!("{}: missing owned_payload {payload}", item.name))?;
-    if selected.optional
-        || !matches!(selected.ty, TypeRef::String | TypeRef::Blob)
-        || spec.fields[payload].presence != Presence::Required
-        || spec.fields[payload].since_minor != spec.since_minor
-    {
-        bail!(
-            "{}: owned_payload must be a baseline required string or bytes",
-            item.name
-        );
-    }
     rust.push_str(&format!("impl crate::message_codec::OwnedPayload for {path} {{\nfn into_message_body(self, _minor: u16) -> Result<crate::message_codec::MessageBody, CodecError> {{\nself.check_minor(_minor)?;\nlet mut metadata = Vec::new();\nlet mut chunks = Vec::new();\n"));
     cpp.push_str(&format!("inline OwnedBytes encode_owned(wire::{}&& value, std::uint16_t minor) {{\nstd::string error;\nif (!Codec<wire::{}>::check(value, minor, &error)) throw std::invalid_argument(error);\nstd::vector<std::uint8_t> metadata;\nOwnedBytes body;\n", item.name, item.name));
     for field in sorted_fields(item, spec) {
@@ -233,38 +289,45 @@ fn render_view_struct(
     item: &StructDef,
     spec: &StructSchema,
     model: &Model,
+    policy: CodecPolicy,
 ) {
     let name = format!("{}View", item.name);
-    rust.push_str(&format!("/// A read view borrowing text and binary fields from its complete message.\n#[derive(Debug, PartialEq)]\npub struct {name}<'a> {{\n"));
-    cpp.push_str(&format!(
-        "// All byte views borrow their complete message owner.\nstruct {name} {{\n"
-    ));
-    for field in &item.fields {
-        let rust_type = rust_view_type(&field.ty, model);
-        let rust_type = if field.optional {
-            format!("Option<{rust_type}>")
-        } else {
-            rust_type
-        };
-        rust.push_str(&format!("pub {}: {rust_type},\n", field.name));
-        let cpp_type = if matches!(field.ty, TypeRef::String | TypeRef::Blob) {
-            "ByteView".into()
-        } else {
-            cpp_qualified(&field.ty)
-        };
-        let cpp_type = if field.optional {
-            format!("wire::Optional<{cpp_type}>")
-        } else {
-            cpp_type
-        };
-        cpp.push_str(&format!("{cpp_type} {}{{}};\n", field.name));
+    if policy.rust_view {
+        rust.push_str(&format!("/// A read view borrowing text and binary fields from its complete message.\n#[derive(Debug, PartialEq)]\npub struct {name}<'a> {{\n"));
+        for field in &item.fields {
+            let rust_type = rust_view_type(&field.ty, model);
+            let rust_type = if field.optional {
+                format!("Option<{rust_type}>")
+            } else {
+                rust_type
+            };
+            rust.push_str(&format!("pub {}: {rust_type},\n", field.name));
+        }
+        rust.push_str(&format!("}}\nimpl<'a> {name}<'a> {{\npub fn decode(_bytes: &'a [u8], _minor: u16) -> Result<Self, CodecError> {{\n"));
+        render_rust_read(rust, item, spec, true);
+        rust.push_str("}\n}\n");
     }
-    rust.push_str(&format!("}}\nimpl<'a> {name}<'a> {{\npub fn decode(_bytes: &'a [u8], _minor: u16) -> Result<Self, CodecError> {{\n"));
-    render_rust_read(rust, item, spec, true);
-    rust.push_str("}\n}\n");
-    cpp.push_str(&format!("}};\ninline bool decode_view(ByteView bytes, {name}* out, std::uint16_t minor, std::string* error) {{\nusing Type = {name};\n(void)minor;\n"));
-    render_cpp_read(cpp, item, spec, true);
-    cpp.push_str("}\n");
+    if policy.cpp_view {
+        cpp.push_str(&format!(
+            "// All byte views borrow their complete message owner.\nstruct {name} {{\n"
+        ));
+        for field in &item.fields {
+            let cpp_type = if matches!(field.ty, TypeRef::String | TypeRef::Blob) {
+                "ByteView".into()
+            } else {
+                cpp_qualified(&field.ty)
+            };
+            let cpp_type = if field.optional {
+                format!("wire::Optional<{cpp_type}>")
+            } else {
+                cpp_type
+            };
+            cpp.push_str(&format!("{cpp_type} {}{{}};\n", field.name));
+        }
+        cpp.push_str(&format!("}};\ninline bool decode_view(ByteView bytes, {name}* out, std::uint16_t minor, std::string* error) {{\nusing Type = {name};\n(void)minor;\n"));
+        render_cpp_read(cpp, item, spec, true);
+        cpp.push_str("}\n");
+    }
 }
 
 fn sorted_fields<'a>(item: &'a StructDef, spec: &StructSchema) -> Vec<&'a FieldDef> {
@@ -593,7 +656,12 @@ fn cpp_method(out: &mut String, method: &str, ret: &str, output: bool) {
         out.push_str("(void)error;\n");
     }
 }
-fn render_cpp_struct(out: &mut String, item: &StructDef, spec: &StructSchema) {
+fn render_cpp_struct(
+    out: &mut String,
+    item: &StructDef,
+    spec: &StructSchema,
+    stream_payload: Option<&str>,
+) {
     cpp_start(out, &item.name);
     cpp_method(out, "check", "bool", false);
     minor_check(out, spec.since_minor, true);
@@ -657,7 +725,39 @@ fn render_cpp_struct(out: &mut String, item: &StructDef, spec: &StructSchema) {
     out.push_str("}\n");
     cpp_method(out, "read", "bool", false);
     render_cpp_read(out, item, spec, false);
-    out.push_str("}\n};\n");
+    out.push_str("}\n");
+    if let Some(payload) = stream_payload {
+        // Prefix/suffix retain the normal field order; the runtime supplies
+        // independently owned payload blocks between them.
+        for (method, before) in [
+            ("write_stream_prefix", true),
+            ("write_stream_suffix", false),
+        ] {
+            out.push_str(&format!("static void {method}(std::vector<std::uint8_t>* out, const Type& value, std::uint64_t payload_bytes, std::uint16_t minor) {{\n(void)out; (void)value; (void)payload_bytes; (void)minor;\n"));
+            let mut seen = false;
+            for field in sorted_fields(item, spec) {
+                let slot = &spec.fields[&field.name];
+                if field.name == payload {
+                    if before {
+                        out.push_str(&format!(
+                            "write_uvarint(out, {}U); write_uvarint(out, payload_bytes);\n",
+                            slot.id
+                        ));
+                    }
+                    seen = true;
+                } else if before != seen {
+                    cpp_field_block(
+                        out,
+                        field,
+                        slot,
+                        &format!("field(out, {}U, @VALUE@, minor);", slot.id),
+                    );
+                }
+            }
+            out.push_str("}\n");
+        }
+    }
+    out.push_str("};\n");
 }
 fn render_cpp_read(out: &mut String, item: &StructDef, spec: &StructSchema, borrowed: bool) {
     minor_check(out, spec.since_minor, true);

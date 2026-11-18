@@ -4717,6 +4717,98 @@ template <> struct Codec<wire::FileEditRequest> {
         return true;
     }
 };
+// All byte views borrow their complete message owner.
+struct FileEditRequestView {
+    ByteView path{};
+    ByteView old_string{};
+    ByteView new_string{};
+    bool replace_all{};
+    std::uint64_t max_bytes{};
+};
+inline bool decode_view(
+    ByteView bytes,
+    FileEditRequestView* out,
+    std::uint16_t minor,
+    std::string* error
+) {
+    using Type = FileEditRequestView;
+    (void)minor;
+    Type value;
+    bool seen[5] = {};
+    Reader reader(bytes.data, bytes.size);
+    Field item;
+    for (;;) {
+        const auto result = reader.next(&item);
+        if (result == Result::End)
+            break;
+        if (result == Result::Invalid)
+            return invalid(error, "invalid field framing");
+        switch (item.id) {
+        case 1U:
+            if (seen[0])
+                return invalid(error, "duplicate FileEditRequest.path");
+            seen[0] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.path = ByteView(item.payload, item.length);
+            break;
+        case 2U:
+            if (seen[1])
+                return invalid(error, "duplicate FileEditRequest.old_string");
+            seen[1] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.old_string = ByteView(item.payload, item.length);
+            break;
+        case 3U:
+            if (seen[2])
+                return invalid(error, "duplicate FileEditRequest.new_string");
+            seen[2] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.new_string = ByteView(item.payload, item.length);
+            break;
+        case 4U:
+            if (seen[3])
+                return invalid(error, "duplicate FileEditRequest.replace_all");
+            seen[3] = true;
+            if (!Codec<bool>::read(
+                    View{item.payload, item.length},
+                    &value.replace_all,
+                    minor,
+                    error
+                ))
+                return false;
+            break;
+        case 5U:
+            if (seen[4])
+                return invalid(error, "duplicate FileEditRequest.max_bytes");
+            seen[4] = true;
+            if (!Codec<std::uint64_t>::read(
+                    View{item.payload, item.length},
+                    &value.max_bytes,
+                    minor,
+                    error
+                ))
+                return false;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!seen[0])
+        return invalid(error, "missing FileEditRequest.path");
+    if (!seen[1])
+        return invalid(error, "missing FileEditRequest.old_string");
+    if (!seen[2])
+        return invalid(error, "missing FileEditRequest.new_string");
+    if (!seen[3])
+        return invalid(error, "missing FileEditRequest.replace_all");
+    if (!seen[4])
+        return invalid(error, "missing FileEditRequest.max_bytes");
+    *out = std::move(value);
+    return true;
+}
 template <> struct Codec<wire::FileEditResponse> {
     using Type = wire::FileEditResponse;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -4789,6 +4881,100 @@ template <> struct Codec<wire::FileEditResponse> {
             return invalid(error, "missing FileEditResponse.replacements");
         if (!seen[1])
             return invalid(error, "missing FileEditResponse.line_count");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::FileReadComplete> {
+    using Type = wire::FileReadComplete;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::uint64_t>::check(value.lines_returned, minor, error))
+            return false;
+        if (value.total_lines.has) {
+            if (!Codec<std::uint64_t>::check(value.total_lines.value, minor, error))
+                return false;
+        }
+        if (!Codec<bool>::check(value.eof, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.lines_returned, minor);
+        if (value.total_lines.has) {
+            length += field_size(2U, value.total_lines.value, minor);
+        }
+        length += field_size(3U, value.eof, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.lines_returned, minor);
+        if (value.total_lines.has) {
+            field(out, 2U, value.total_lines.value, minor);
+        }
+        field(out, 3U, value.eof, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate FileReadComplete.lines_returned");
+                seen[0] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.lines_returned,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate FileReadComplete.total_lines");
+                seen[1] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.total_lines.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.total_lines.has = true;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate FileReadComplete.eof");
+                seen[2] = true;
+                if (!Codec<bool>::read(View{item.payload, item.length}, &value.eof, minor, error))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing FileReadComplete.lines_returned");
+        if (!seen[2])
+            return invalid(error, "missing FileReadComplete.eof");
         *out = std::move(value);
         return true;
     }
@@ -4920,8 +5106,10 @@ template <> struct Codec<wire::FileReadResponse> {
             return false;
         if (!Codec<std::uint64_t>::check(value.lines_returned, minor, error))
             return false;
-        if (!Codec<std::uint64_t>::check(value.total_lines, minor, error))
-            return false;
+        if (value.total_lines.has) {
+            if (!Codec<std::uint64_t>::check(value.total_lines.value, minor, error))
+                return false;
+        }
         if (!Codec<bool>::check(value.eof, minor, error))
             return false;
         return true;
@@ -4932,7 +5120,9 @@ template <> struct Codec<wire::FileReadResponse> {
         std::size_t length = 0U;
         length += field_size(1U, value.output, minor);
         length += field_size(2U, value.lines_returned, minor);
-        length += field_size(3U, value.total_lines, minor);
+        if (value.total_lines.has) {
+            length += field_size(3U, value.total_lines.value, minor);
+        }
         length += field_size(4U, value.eof, minor);
         return length;
     }
@@ -4942,7 +5132,9 @@ template <> struct Codec<wire::FileReadResponse> {
         (void)out;
         field(out, 1U, value.output, minor);
         field(out, 2U, value.lines_returned, minor);
-        field(out, 3U, value.total_lines, minor);
+        if (value.total_lines.has) {
+            field(out, 3U, value.total_lines.value, minor);
+        }
         field(out, 4U, value.eof, minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
@@ -4988,11 +5180,12 @@ template <> struct Codec<wire::FileReadResponse> {
                 seen[2] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
-                        &value.total_lines,
+                        &value.total_lines.value,
                         minor,
                         error
                     ))
                     return false;
+                value.total_lines.has = true;
                 break;
             case 4U:
                 if (seen[3])
@@ -5009,8 +5202,6 @@ template <> struct Codec<wire::FileReadResponse> {
             return invalid(error, "missing FileReadResponse.output");
         if (!seen[1])
             return invalid(error, "missing FileReadResponse.lines_returned");
-        if (!seen[2])
-            return invalid(error, "missing FileReadResponse.total_lines");
         if (!seen[3])
             return invalid(error, "missing FileReadResponse.eof");
         *out = std::move(value);
@@ -5183,6 +5374,100 @@ template <> struct Codec<wire::FileWriteResponse> {
             return invalid(error, "missing FileWriteResponse.created");
         if (!seen[1])
             return invalid(error, "missing FileWriteResponse.line_count");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::FileWriteStart> {
+    using Type = wire::FileWriteStart;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.path, minor, error))
+            return false;
+        if (!Codec<std::uint64_t>::check(value.content_bytes, minor, error))
+            return false;
+        if (!Codec<std::uint64_t>::check(value.max_bytes, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.path, minor);
+        length += field_size(2U, value.content_bytes, minor);
+        length += field_size(3U, value.max_bytes, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.path, minor);
+        field(out, 2U, value.content_bytes, minor);
+        field(out, 3U, value.max_bytes, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[3] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate FileWriteStart.path");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.path,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate FileWriteStart.content_bytes");
+                seen[1] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.content_bytes,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 3U:
+                if (seen[2])
+                    return invalid(error, "duplicate FileWriteStart.max_bytes");
+                seen[2] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.max_bytes,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing FileWriteStart.path");
+        if (!seen[1])
+            return invalid(error, "missing FileWriteStart.content_bytes");
+        if (!seen[2])
+            return invalid(error, "missing FileWriteStart.max_bytes");
         *out = std::move(value);
         return true;
     }
@@ -6242,6 +6527,34 @@ template <> struct Codec<wire::ImageReadResponse> {
         *out = std::move(value);
         return true;
     }
+    static void write_stream_prefix(
+        std::vector<std::uint8_t>* out,
+        const Type& value,
+        std::uint64_t payload_bytes,
+        std::uint16_t minor
+    ) {
+        (void)out;
+        (void)value;
+        (void)payload_bytes;
+        (void)minor;
+        if (value.detail.has) {
+            field(out, 2U, value.detail.value, minor);
+        }
+        field(out, 3U, value.mime_type, minor);
+        write_uvarint(out, 4U);
+        write_uvarint(out, payload_bytes);
+    }
+    static void write_stream_suffix(
+        std::vector<std::uint8_t>* out,
+        const Type& value,
+        std::uint64_t payload_bytes,
+        std::uint16_t minor
+    ) {
+        (void)out;
+        (void)value;
+        (void)payload_bytes;
+        (void)minor;
+    }
 };
 inline OwnedBytes encode_owned(wire::ImageReadResponse&& value, std::uint16_t minor) {
     std::string error;
@@ -6926,6 +7239,56 @@ template <> struct Codec<wire::PatchApplyRequest> {
         return true;
     }
 };
+// All byte views borrow their complete message owner.
+struct PatchApplyRequestView {
+    ByteView patch{};
+    wire::Optional<ByteView> workdir{};
+};
+inline bool decode_view(
+    ByteView bytes,
+    PatchApplyRequestView* out,
+    std::uint16_t minor,
+    std::string* error
+) {
+    using Type = PatchApplyRequestView;
+    (void)minor;
+    Type value;
+    bool seen[2] = {};
+    Reader reader(bytes.data, bytes.size);
+    Field item;
+    for (;;) {
+        const auto result = reader.next(&item);
+        if (result == Result::End)
+            break;
+        if (result == Result::Invalid)
+            return invalid(error, "invalid field framing");
+        switch (item.id) {
+        case 1U:
+            if (seen[0])
+                return invalid(error, "duplicate PatchApplyRequest.patch");
+            seen[0] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.patch = ByteView(item.payload, item.length);
+            break;
+        case 2U:
+            if (seen[1])
+                return invalid(error, "duplicate PatchApplyRequest.workdir");
+            seen[1] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.workdir.value = ByteView(item.payload, item.length);
+            value.workdir.has = true;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!seen[0])
+        return invalid(error, "missing PatchApplyRequest.patch");
+    *out = std::move(value);
+    return true;
+}
 template <> struct Codec<wire::PatchApplyResponse> {
     using Type = wire::PatchApplyResponse;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
