@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 
 use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionOutput};
 
-const TAIL_QUEUE: usize = 64;
-const TAIL_CHUNK_BYTES: usize = 64 * 1024;
+// Keep the nominal queued byte window at 4 MiB as replay reads grow.
+const TAIL_QUEUE: usize = 16;
+const TAIL_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -278,6 +279,83 @@ mod tests {
                 remote_exec_proto::wire_contract::ProcessExit::Code(0)
             )
         );
+    }
+
+    #[tokio::test]
+    async fn tail_streams_small_live_output_then_drains_a_large_unicode_backlog() {
+        let root = tempfile::tempdir().unwrap();
+        let log = ReplayLog::open_blocking(
+            root.path(),
+            "daemon",
+            "instance",
+            "session",
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+        let (sender, receiver) = channel(super::super::output_pump::CAPTURE_QUEUE_CHUNKS);
+        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        let mut tail = output.tail(output.attach().unwrap(), 0);
+        assert!(matches!(
+            tail.recv().await,
+            Some(SessionEvent::ReplayInfo(_))
+        ));
+
+        let mut expected = String::from("ready🙂");
+        sender.send(expected.clone()).await.unwrap();
+        // The producer remains open: a short live write must not wait for a
+        // full replay block, another write, or EOF.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), tail.recv())
+                .await
+                .expect("short live output should be delivered"),
+            Some(SessionEvent::Output {
+                from_offset: 0,
+                text: expected.clone(),
+            })
+        );
+        let mut next = expected.len() as u64;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // More than the entire tail queue can hold, with multibyte text
+            // crossing replay-read boundaries. Delay the consumer until capture
+            // finishes to exercise backpressure without relying on sleeps.
+            let chunk = format!("{}🙂中", "x".repeat(32 * 1024 - 1));
+            for _ in 0..192 {
+                sender.send(chunk.clone()).await.unwrap();
+                expected.push_str(&chunk);
+            }
+            output.report_exit(crate::exec::session::SessionExit::Exited(0));
+            drop(sender);
+            output.join_capture().await;
+
+            let mut received = String::from("ready🙂");
+            loop {
+                match tail.recv().await.expect("tail event before terminal") {
+                    SessionEvent::Output { from_offset, text } => {
+                        assert_eq!(from_offset, next);
+                        next += text.len() as u64;
+                        received.push_str(&text);
+                    }
+                    SessionEvent::Terminal(terminal) => {
+                        assert_eq!(
+                            terminal.outcome,
+                            remote_exec_proto::wire_contract::SourceOutcome::Exited(
+                                remote_exec_proto::wire_contract::ProcessExit::Code(0)
+                            )
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected tail event: {other:?}"),
+                }
+            }
+            assert_eq!(received, expected);
+            assert_eq!(next, expected.len() as u64);
+            assert!(tail.recv().await.is_none());
+        })
+        .await
+        .expect("backpressured tail should drain and terminate");
+        drop(tail);
+        output.cleanup().await.unwrap();
     }
 
     #[tokio::test]

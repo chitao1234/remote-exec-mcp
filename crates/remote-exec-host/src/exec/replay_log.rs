@@ -367,12 +367,12 @@ mod tests {
     #[tokio::test]
     async fn chunk_limits_preserve_characters_and_absolute_offsets() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 100_000)
+        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 512 * 1024)
             .await
             .unwrap();
         let text = "aé🙂中tail";
         log.append(text).await.unwrap();
-        for limit in [1, 2, 3, 4, 5, 64 * 1024] {
+        for limit in [1, 2, 3, 4, 5, 64 * 1024, 256 * 1024] {
             let mut offset = 0;
             let mut received = String::new();
             while offset < text.len() as u64 {
@@ -385,16 +385,20 @@ mod tests {
             }
             assert_eq!(received, text);
         }
-        let prefix = log.total_bytes();
-        let text = format!("{}é🙂中tail", "x".repeat(65_535));
-        log.append(&text).await.unwrap();
-        let first = log.read(prefix, 64 * 1024).await.unwrap();
-        assert_eq!(first.text.len(), 65_535);
-        let second = log
-            .read(prefix + first.text.len() as u64, 64 * 1024)
-            .await
-            .unwrap();
-        assert_eq!(second.text, "é🙂中tail");
+        for limit in [64 * 1024, 256 * 1024] {
+            let prefix = log.total_bytes();
+            let text = format!("{}é🙂中tail", "x".repeat(limit - 1));
+            log.append(&text).await.unwrap();
+            let first = log.read(prefix, limit).await.unwrap();
+            assert_eq!(first.from_offset, prefix);
+            assert_eq!(first.text.len(), limit - 1);
+            let second = log
+                .read(prefix + first.text.len() as u64, limit)
+                .await
+                .unwrap();
+            assert_eq!(second.from_offset, prefix + first.text.len() as u64);
+            assert_eq!(second.text, "é🙂中tail");
+        }
     }
 
     #[tokio::test]

@@ -903,7 +903,8 @@ impl DaemonLink {
             DaemonClientError::Decode(anyhow::anyhow!("unexpected exec frame {}", kind.name()))
         })?;
         let (mut reader, mut writer) = stream.into_split();
-        let (events, event_rx) = mpsc::channel(64);
+        // Match the 4 MiB nominal replay-tail window with 256 KiB output blocks.
+        let (events, event_rx) = mpsc::channel(16);
         let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
             let mut event = Some(first);
