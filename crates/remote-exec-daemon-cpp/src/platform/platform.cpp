@@ -3,6 +3,7 @@
 #include <string>
 
 #ifdef _WIN32
+#include "platform/tick_clock.h"
 #include <windows.h>
 #else
 #include <cctype>
@@ -20,7 +21,8 @@ namespace platform {
 
 std::uint64_t monotonic_ms() {
 #ifdef _WIN32
-    return static_cast<std::uint64_t>(GetTickCount());
+    static detail::TickClock32 clock;
+    return clock.sample([]() { return static_cast<std::uint32_t>(GetTickCount()); });
 #else
 #ifdef CLOCK_MONOTONIC
     struct timespec ts;

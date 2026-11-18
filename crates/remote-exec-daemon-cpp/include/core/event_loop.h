@@ -33,6 +33,8 @@ public:
 
     // One owner holds the current arm. Cancelling prevents a callback which has
     // not been claimed, including one already listed as due on the loop.
+    // Access to the same handle is serialized by its owner loop or an external
+    // mutex; the queue synchronizes registrations, not concurrent handle edits.
     class Timer {
     public:
         Timer() = default;
