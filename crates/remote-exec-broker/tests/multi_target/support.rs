@@ -12,6 +12,7 @@ pub(crate) mod shared;
 pub use shared::assert_stream_closed;
 use shared::blocking_child_process::BlockingChildProcess;
 use shared::fixture::mcp_tool_name;
+pub use shared::forward_io;
 use shared::tunnel_drop_proxy::TunnelDropProxy;
 const BROKER_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const BROKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -513,6 +514,10 @@ impl DaemonFixture {
     pub async fn drop_connections(&self) {
         self.proxy.drop_connections().await;
         self.proxy.assert_no_task_panics().await;
+    }
+
+    pub async fn connection_count(&self) -> usize {
+        self.proxy.active_connections.lock().await.len()
     }
 
     pub fn target_config_fragment(&self) -> String {

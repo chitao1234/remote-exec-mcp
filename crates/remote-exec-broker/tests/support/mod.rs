@@ -10,6 +10,7 @@ pub mod certs;
 pub mod cpp_daemon;
 pub mod exec_observation;
 pub mod fixture;
+pub mod forward_io;
 pub mod forward_stub;
 pub mod reverse_peer;
 pub mod reverse_rust;

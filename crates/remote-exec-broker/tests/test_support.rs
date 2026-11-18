@@ -3,6 +3,19 @@
 mod multi_target_support;
 use multi_target_support::shared as support;
 
+#[tokio::test]
+async fn forwarding_recovery_deadline_includes_a_stalled_probe() {
+    let error = support::forward_io::retry_io(
+        std::time::Duration::from_millis(20),
+        "stalled forwarding peer",
+        std::future::pending::<std::io::Result<()>>,
+    )
+    .await
+    .expect_err("a stalled probe must use the recovery deadline");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("stalled forwarding peer"));
+}
+
 mod blocking_child_process {
     use super::support::blocking_child_process::{ordered_send, spawn_writer};
     use std::sync::{Arc, Mutex};
