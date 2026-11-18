@@ -138,7 +138,8 @@ impl BrokerFixture {
         std::fs::write(
             &config_path,
             format!(
-                "{}\n{}\n{}\n[exec_output]\ndir = {}",
+                "state_dir = {}\n{}\n{}\n{}\n[exec_output]\ndir = {}",
+                test_helpers::toml_string(&tempdir.path().join("state").display().to_string()),
                 extra_top_level,
                 daemon_a.target_config_fragment(),
                 daemon_b.target_config_fragment(),
@@ -315,9 +316,11 @@ impl HttpBrokerFixture {
         std::fs::write(
             &config_path,
             format!(
-                "{}\n{}\n[mcp]\ntransport = \"streamable_http\"\nlisten = {}\npath = \"/mcp\"\n",
+                "state_dir = {}\n{}\n{}\n[exec_output]\ndir = {}\n[mcp]\ntransport = \"streamable_http\"\nlisten = {}\npath = \"/mcp\"\n",
+                test_helpers::toml_string(&tempdir.path().join("state").display().to_string()),
                 daemon_a.target_config_fragment(),
                 daemon_b.target_config_fragment(),
+                test_helpers::toml_string(&tempdir.path().join("transcripts").display().to_string()),
                 test_helpers::toml_string("127.0.0.1:0"),
             ),
         )

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister,
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
@@ -127,6 +128,8 @@ pub(crate) async fn serve_stream(
                     "invalid protocol or broker identity".into(),
                 ));
             }
+            let mut control = control.with_protocol_minor(protocol_minor);
+            let minor = protocol_minor;
             // A candidate neither fences an incumbent nor renews its retained owner.
             let observed = registry.current_connection(&hello.broker_id);
             let connection_id = uuid::Uuid::new_v4().to_string();
@@ -143,7 +146,7 @@ pub(crate) async fn serve_stream(
                     "candidate requires Activate before business access".into(),
                 ));
             }
-            let activate: Activate = serde_json::from_slice(&body)?;
+            let activate: Activate = value::decode(&body, minor)?;
             if activate.connection_id != connection_id {
                 return Err(remote_exec_mux::MuxError::Protocol(
                     "activation belongs to another candidate".into(),
@@ -193,7 +196,7 @@ pub(crate) async fn serve_stream(
         // Commit is irreversible. A missing Activated response closes this new
         // transport; it does not resurrect the already fenced incumbent.
         let acknowledge = async {
-            remote_exec_mux::write_json(
+            remote_exec_mux::write_message(
                 &mut control,
                 MessageKind::Activated,
                 &Activated {
@@ -224,6 +227,7 @@ pub(crate) async fn serve_stream(
         let handle = Arc::new(handle);
         let forwards = Arc::new(ForwardManager::new(
             handle.clone(),
+            protocol_minor,
             connection_cancel.clone(),
             connection_id.clone(),
             ownership
@@ -261,7 +265,9 @@ pub(crate) async fn serve_stream(
                     if let Some(Err(error)) = completed { tracing::debug!(%error, "mux request task ended"); }
                 }
                 stream = inbound.recv() => match stream {
-                    Some(mut stream) => {
+                    Some(stream) => {
+                        let mut stream = stream.with_protocol_minor(protocol_minor);
+                        let minor = protocol_minor;
                         let state = state.clone();
                         let cancel = connection_cancel.clone();
                         let forwards = forwards.clone();
@@ -291,7 +297,7 @@ pub(crate) async fn serve_stream(
                                     }).await;
                                 }
                                 Ok((MessageKind::ForwardDial, body)) => {
-                                    match serde_json::from_slice::<ForwardDial>(&body) {
+                                    match value::decode::<ForwardDial>(&body, minor) {
                                         Ok(dial) => { guard.disarm(); forwards.handle_dial(stream, dial).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ForwardDial preface");
@@ -299,7 +305,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::TranscriptOpen, body)) => {
-                                    match serde_json::from_slice::<TranscriptOpen>(&body) {
+                                    match value::decode::<TranscriptOpen>(&body, minor) {
                                         Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid TranscriptOpen preface");
@@ -307,7 +313,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecOpen, body)) => {
-                                    match serde_json::from_slice::<ExecOpen>(&body) {
+                                    match value::decode::<ExecOpen>(&body, minor) {
                                         Ok(open) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-output-stream", async move {
@@ -322,7 +328,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecRelease, body)) => {
-                                    match serde_json::from_slice::<ExecRelease>(&body) {
+                                    match value::decode::<ExecRelease>(&body, minor) {
                                         Ok(release) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-release-stream", async move {
@@ -337,7 +343,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExportOpen, body)) => {
-                                    match serde_json::from_slice::<ExportOpen>(&body) {
+                                    match value::decode::<ExportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ExportOpen preface");
@@ -345,7 +351,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ImportOpen, body)) => {
-                                    match serde_json::from_slice::<ImportOpen>(&body) {
+                                    match value::decode::<ImportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_import(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ImportOpen preface");
@@ -414,7 +420,7 @@ async fn serve_forward(
         biased;
         _ = cancel.cancelled() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-        result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards)) => result,
+        result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards, stream.protocol_minor())) => result,
     };
     match result {
         Ok(Ok((kind, body))) => {
@@ -436,12 +442,13 @@ async fn prepare_forward(
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
     forwards: &Arc<ForwardManager>,
+    minor: u16,
 ) -> Result<(MessageKind, Vec<u8>), remote_exec_mux::MuxError> {
     use remote_exec_proto::generated::contract::MessageKind;
     match kind {
         MessageKind::ForwardRegister => {
             let registration: ForwardRegister =
-                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
+                value::decode(body, minor).map_err(remote_exec_mux::MuxError::Codec)?;
             let forward_id = registration.forward_id.clone();
             let registered = forwards.register(registration).await;
             let (listen_endpoint, error) = match registered {
@@ -450,22 +457,28 @@ async fn prepare_forward(
             };
             Ok((
                 MessageKind::ForwardRegisterAck,
-                serde_json::to_vec(&ForwardRegisterAck {
-                    forward_id,
-                    listen_endpoint,
-                    error: error.as_ref().map(remote_exec_mux::domain_to_wire),
-                })?,
+                value::encode(
+                    &ForwardRegisterAck {
+                        forward_id,
+                        listen_endpoint,
+                        error: error.as_ref().map(remote_exec_mux::domain_to_wire),
+                    },
+                    minor,
+                )?,
             ))
         }
         MessageKind::ForwardRemove => {
             let removal: ForwardRemove =
-                serde_json::from_slice(body).map_err(remote_exec_mux::MuxError::Json)?;
+                value::decode(body, minor).map_err(remote_exec_mux::MuxError::Codec)?;
             forwards.remove(&removal.forward_id).await;
             Ok((
                 MessageKind::ForwardRemoveAck,
-                serde_json::to_vec(&ForwardRemoveAck {
-                    forward_id: removal.forward_id,
-                })?,
+                value::encode(
+                    &ForwardRemoveAck {
+                        forward_id: removal.forward_id,
+                    },
+                    minor,
+                )?,
             ))
         }
         MessageKind::Error => {
@@ -563,6 +576,7 @@ mod management_tests {
         });
         let forwards = Arc::new(ForwardManager::new(
             Arc::new(server),
+            0,
             CancellationToken::new(),
             "connection".into(),
             "broker".into(),
@@ -578,7 +592,7 @@ mod management_tests {
         let endpoint = reservation.local_addr().unwrap();
         drop(reservation);
         let mut request = client.open_stream().await.unwrap();
-        remote_exec_mux::write_json(
+        remote_exec_test_support::wire_fixture::write_json(
             &mut request,
             MessageKind::ForwardRegister,
             &ForwardRegister {

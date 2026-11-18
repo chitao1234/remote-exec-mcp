@@ -7,6 +7,10 @@ version.workspace = true
 publish = false
 
 [dependencies]
+anyhow = { workspace = true }
+remote-exec-mux = { path = "../remote-exec-mux" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 rcgen = { workspace = true }
 remote-exec-pki = { path = "../remote-exec-pki" }
 remote-exec-proto = { path = "../remote-exec-proto" }

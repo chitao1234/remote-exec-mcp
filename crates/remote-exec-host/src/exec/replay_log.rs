@@ -169,12 +169,10 @@ impl ReplayLog {
         Ok(buffer)
     }
 
-    pub async fn write_exit(&mut self, exit_json: &[u8]) -> std::io::Result<()> {
-        // A successful write_all can still own a pending Tokio blocking write.
-        // Its actual outcome must precede the successful capture terminal fact.
-        self.file_mut()?.flush().await?;
-        let path = self.path.with_file_name("exit.json");
-        tokio::fs::write(path, exit_json).await
+    pub async fn finish_capture(&mut self) -> std::io::Result<()> {
+        // Observe the actual write result before publishing successful capture.
+        // Replay has no restart reader; a shadow terminal file adds no recovery.
+        self.file_mut()?.flush().await
     }
 
     pub fn session_dir(&self) -> &Path {
@@ -284,7 +282,7 @@ mod tests {
     use super::{ReplayLog, cleanup_other_instances};
 
     #[tokio::test]
-    async fn exit_record_waits_for_the_actual_output_write_result() {
+    async fn capture_completion_waits_for_the_actual_output_write_result() {
         let root = tempfile::tempdir().unwrap();
         let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 1024)
             .await
@@ -296,7 +294,7 @@ mod tests {
             std::fs::File::open(&output_path).unwrap(),
         ));
         log.append("not written").await.unwrap();
-        assert!(log.write_exit(br#"{"exit_code":0}"#).await.is_err());
+        assert!(log.finish_capture().await.is_err());
         assert_eq!(std::fs::metadata(&output_path).unwrap().len(), 0);
         assert!(!log.session_dir().join("exit.json").exists());
     }

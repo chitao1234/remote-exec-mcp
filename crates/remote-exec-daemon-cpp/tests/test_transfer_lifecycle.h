@@ -140,7 +140,11 @@ public:
         remote_exec::wire::TransferAccept value;
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(Json::parse(bytes_string(accepted.body)), &value, &error)
+            remote_exec::wire::decode(
+                test_wire_fixture::json(accepted.kind, accepted.body),
+                &value,
+                &error
+            )
         );
         return value;
     }
@@ -325,7 +329,7 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
     const auto failed = fixture.reply(3U);
     TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
-    TEST_ASSERT(Json::parse(bytes_string(failed.body))["code"] == "bad_request");
+    TEST_ASSERT(test_wire_fixture::json(failed.kind, failed.body)["code"] == "bad_request");
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         // The transfer handler has retired. A decoded suffix or queued wake

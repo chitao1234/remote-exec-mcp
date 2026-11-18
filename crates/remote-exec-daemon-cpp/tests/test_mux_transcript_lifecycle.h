@@ -211,7 +211,7 @@ void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
 void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() {
     TranscriptHarness fixture;
     fixture.open(3U, "persist");
-    const auto blocker = fixture.root / "session-persist.json.tmp";
+    const auto blocker = fixture.root / "session-persist.tlv.tmp";
     test_fs::create_directories(blocker); // deterministic even for a privileged test runner
     fixture.append(3U, 0U, "saved");
     TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
@@ -240,7 +240,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
         )
     );
     TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
-    const auto metadata = read_text_file(fixture.root / "session-persist.json");
+    const auto metadata = read_text_file(fixture.root / "session-persist.tlv");
     TEST_ASSERT(metadata.find("sink_outage") != std::string::npos);
 }
 
@@ -269,7 +269,8 @@ void test_transcript_backpressure_retains_one_bounded_read_and_resumes() {
         const auto metadata = fixture.reply(3U);
         TEST_ASSERT(metadata.kind == MessageKind::TranscriptReadResult);
         TEST_ASSERT(
-            Json::parse(bytes_string(metadata.body))["length"].get<std::uint64_t>() == 64U * 1024U
+            test_wire_fixture::json(metadata.kind, metadata.body)["length"].get<std::uint64_t>()
+            == 64U * 1024U
         );
         const auto data = fixture.reply(3U);
         TEST_ASSERT(data.kind == MessageKind::RawData && data.body.size() == 64U * 1024U);
@@ -477,10 +478,10 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
     {
         TranscriptStore store(config);
         TEST_ASSERT(store.open_session("append", &opened, &error));
-        const auto metadata = read_text_file(root / "session-append.json");
+        const auto metadata = read_text_file(root / "session-append.tlv");
         TEST_ASSERT(store.append("append", 0U, "abc", nullptr, &error));
         TEST_ASSERT(store.append("append", 3U, "def", nullptr, &error));
-        TEST_ASSERT(read_text_file(root / "session-append.json") == metadata);
+        TEST_ASSERT(read_text_file(root / "session-append.tlv") == metadata);
         TEST_ASSERT(read_text_file(root / "session-append.log") == "abcdef");
         TEST_ASSERT(store.record_gap("append", 6U, 10U, "sink_outage", &error));
         TEST_ASSERT(store.append("append", 10U, "ghij", nullptr, &error));
@@ -500,9 +501,9 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
         TEST_ASSERT(store.offsets("trim", &earliest, &total, &error));
         TEST_ASSERT(earliest == 5U && total == 17U);
         TEST_ASSERT(read_text_file(root / "session-trim.log") == "56789abcdefg");
-        const auto checkpoint = read_text_file(root / "session-trim.json");
+        const auto checkpoint = read_text_file(root / "session-trim.tlv");
         TEST_ASSERT(store.append("trim", 17U, "hij", nullptr, &error));
-        TEST_ASSERT(read_text_file(root / "session-trim.json") == checkpoint);
+        TEST_ASSERT(read_text_file(root / "session-trim.tlv") == checkpoint);
         TEST_ASSERT(read_text_file(root / "session-trim.log") == "56789abcdefghij");
     }
     {
@@ -532,10 +533,10 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
     TEST_ASSERT(store.open_session("bad", &opened, &error));
     TEST_ASSERT(store.append("bad", 0U, "old", nullptr, &error));
     TEST_ASSERT(store.seal("bad", test_exec::seal(3U), &error));
-    test_fs::remove_all(root / "session-bad.json");
-    test_fs::create_directories(root / "session-bad.json");
+    test_fs::remove_all(root / "session-bad.tlv");
+    test_fs::create_directories(root / "session-bad.tlv");
     test_fs::write_file_bytes(
-        root / "session-bad.json" / "blocker",
+        root / "session-bad.tlv" / "blocker",
         "cannot unlink a nonempty directory"
     );
     TEST_ASSERT(store.open_session("active", &opened, &error));
@@ -549,7 +550,7 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
     TEST_ASSERT(text == "live");
     TEST_ASSERT(store.seal("good", test_exec::seal(7U), &error));
     TEST_ASSERT(!test_fs::exists(root / "session-good.log"));
-    TEST_ASSERT(test_fs::exists(root / "session-bad.json" / "blocker"));
+    TEST_ASSERT(test_fs::exists(root / "session-bad.tlv" / "blocker"));
     TEST_ASSERT(store.seal("active", test_exec::seal(4U), &error));
     TEST_ASSERT(read_text_file(root / "session-active.log") == "live");
     test_fs::remove_all(root);

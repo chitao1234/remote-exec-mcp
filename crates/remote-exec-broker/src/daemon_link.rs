@@ -1,5 +1,7 @@
 //! Broker-side yamux connection to one daemon.
 
+#[cfg(test)]
+use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,9 +14,10 @@ use anyhow::Context;
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, FrameError, FrameRead, FrameWrite, MuxHandle, MuxStream, RpcError,
     RpcOperation, read_frame, read_response_tlv, read_welcome, start_client, write_hello,
-    write_json, write_request,
+    write_message, write_request,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
+use remote_exec_proto::id_tlv::value::{self, Value};
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecOutputChunk, ExecProgress, ExecReadFailure, ExecRelease,
     ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen, ForwardAccept,
@@ -22,8 +25,6 @@ use remote_exec_proto::wire_contract::{
     ImportOpen, ReplayInfo, Roots, SourceTerminal, TranscriptOpen, TranscriptOpenResult,
     TransferAccept,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
@@ -68,7 +69,7 @@ impl PendingExecStart {
             ..
         } = self;
         tokio::time::timeout_at(deadline, async move {
-            write_json(&mut stream, MessageKind::ExecTakeover, &ExecTakeover {})
+            write_message(&mut stream, MessageKind::ExecTakeover, &ExecTakeover {})
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             DaemonLink::finish_exec_stream(stream, abort).await
@@ -152,6 +153,9 @@ impl AsyncWrite for TrackedMuxStream {
 }
 
 impl FrameRead for TrackedMuxStream {
+    fn protocol_minor(&self) -> u16 {
+        self.inner.protocol_minor()
+    }
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -160,6 +164,9 @@ impl FrameRead for TrackedMuxStream {
     }
 }
 impl FrameWrite for TrackedMuxStream {
+    fn protocol_minor(&self) -> u16 {
+        self.inner.protocol_minor()
+    }
     fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
         self.inner.enqueue_frame(kind, body)
     }
@@ -171,6 +178,20 @@ impl FrameWrite for TrackedMuxStream {
     }
     fn frame_pending(&self) -> bool {
         self.inner.frame_pending()
+    }
+}
+
+trait ForwardAcknowledgement: Value {
+    fn forward_id(&self) -> &str;
+}
+impl ForwardAcknowledgement for ForwardRegisterAck {
+    fn forward_id(&self) -> &str {
+        &self.forward_id
+    }
+}
+impl ForwardAcknowledgement for ForwardRemoveAck {
+    fn forward_id(&self) -> &str {
+        &self.forward_id
     }
 }
 
@@ -360,10 +381,6 @@ impl DaemonLink {
         }
         let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
-        let dispatcher_routes = forward_routes.clone();
-        tokio::spawn(async move {
-            run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
-        });
 
         let (control, welcome) = tokio::time::timeout_at(deadline, async {
             let mut control = handle.open_stream().await?;
@@ -377,6 +394,7 @@ impl DaemonLink {
             )
             .await?;
             let welcome = read_welcome(&mut control).await?;
+            let control = control.with_protocol_minor(welcome.protocol_minor);
             Ok::<_, remote_exec_mux::MuxError>((control, welcome))
         })
         .await
@@ -389,7 +407,7 @@ impl DaemonLink {
         .map_err(|error| match error {
             remote_exec_mux::MuxError::Protocol(_)
             | remote_exec_mux::MuxError::Frame(_)
-            | remote_exec_mux::MuxError::Json(_) => DaemonClientError::ConnectionRejected(
+            | remote_exec_mux::MuxError::Codec(_) => DaemonClientError::ConnectionRejected(
                 anyhow::Error::new(error)
                     .context(format!("daemon `{target_name}` rejected the mux handshake")),
             ),
@@ -429,6 +447,11 @@ impl DaemonLink {
             Ok(())
         })();
         checked.map_err(DaemonClientError::ConnectionRejected)?;
+        let dispatcher_routes = forward_routes.clone();
+        let minor = welcome.protocol_minor;
+        tokio::spawn(async move {
+            run_inbound_dispatcher(&mut inbound, dispatcher_routes, minor).await;
+        });
         close_on_cancel.0 = None;
         Ok(Self {
             handle,
@@ -452,8 +475,9 @@ impl DaemonLink {
             )));
         };
         let mut close_on_cancel = CandidateClose(Some(self.handle.clone()));
+        let minor = self.protocol_minor;
         tokio::time::timeout_at(deadline, async {
-            write_json(
+            write_message(
                 &mut control,
                 MessageKind::Activate,
                 &Activate {
@@ -466,7 +490,7 @@ impl DaemonLink {
                 .await
                 .map_err(|error| transport_error("daemon", error.into()))?;
             if kind == MessageKind::Error {
-                return Err(remote_wire_error(&body));
+                return Err(remote_wire_error(&body, minor));
             }
             if kind != MessageKind::Activated {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
@@ -474,7 +498,7 @@ impl DaemonLink {
                     kind.name()
                 )));
             }
-            let accepted: Activated = serde_json::from_slice(&body)
+            let accepted: Activated = value::decode(&body, minor)
                 .map_err(|error| DaemonClientError::ConnectionRejected(error.into()))?;
             if accepted.connection_id != self.connection_id {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
@@ -533,9 +557,10 @@ impl DaemonLink {
         open: &ExportOpen,
         deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, Roots), DaemonClientError> {
+        let minor = self.protocol_minor;
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
-            write_json(&mut stream, MessageKind::ExportOpen, open)
+            write_message(&mut stream, MessageKind::ExportOpen, open)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let (kind, body) = read_frame(&mut stream)
@@ -543,11 +568,11 @@ impl DaemonLink {
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             match kind {
                 MessageKind::Roots => {
-                    let roots = serde_json::from_slice(&body)
+                    let roots = value::decode(&body, minor)
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                     Ok((stream, roots))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body)),
+                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer export response {}",
                     other.name()
@@ -565,9 +590,10 @@ impl DaemonLink {
         open: &ImportOpen,
         deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, TransferAccept), DaemonClientError> {
+        let minor = self.protocol_minor;
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
-            write_json(&mut stream, MessageKind::ImportOpen, open)
+            write_message(&mut stream, MessageKind::ImportOpen, open)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let (kind, body) = read_frame(&mut stream)
@@ -575,11 +601,11 @@ impl DaemonLink {
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             match kind {
                 MessageKind::TransferAccept => {
-                    let accept = serde_json::from_slice(&body)
+                    let accept = value::decode(&body, minor)
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                     Ok((stream, accept))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body)),
+                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer import response {}",
                     other.name()
@@ -596,6 +622,7 @@ impl DaemonLink {
         &self,
         public_session_id: &str,
     ) -> Result<Option<(MuxStream, TranscriptOpenResult)>, DaemonClientError> {
+        let minor = self.protocol_minor;
         if !self.supports_transcript_sink() {
             return Ok(None);
         }
@@ -605,9 +632,10 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            .map_err(|error| DaemonClientError::Transport(error.into()))?
+            .with_protocol_minor(self.protocol_minor);
         let abort = stream.abort_guard();
-        write_json(
+        write_message(
             &mut stream,
             MessageKind::TranscriptOpen,
             &TranscriptOpen {
@@ -621,13 +649,13 @@ impl DaemonLink {
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
         match kind {
             MessageKind::TranscriptOpenResult => {
-                let result = serde_json::from_slice(&body)
+                let result = value::decode(&body, minor)
                     .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                 abort.disarm();
                 Ok(Some((stream, result)))
             }
             MessageKind::Error => {
-                let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body)
+                let error: remote_exec_proto::wire_contract::Error = value::decode(&body, minor)
                     .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                 Err(DaemonClientError::Rpc {
                     error: remote_exec_mux::wire_to_domain(&error),
@@ -646,7 +674,8 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            .map_err(|error| DaemonClientError::Transport(error.into()))?
+            .with_protocol_minor(self.protocol_minor);
         Ok(TrackedMuxStream {
             abort: Some(inner.abort_guard()),
             inner,
@@ -728,7 +757,8 @@ impl DaemonLink {
                 .handle
                 .open_stream()
                 .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+                .map_err(|error| DaemonClientError::Transport(error.into()))?
+                .with_protocol_minor(self.protocol_minor);
             let abort = stream.abort_guard();
             let _: ForwardRemoveAck = Self::forward_exchange(
                 &mut stream,
@@ -760,8 +790,8 @@ impl DaemonLink {
         expected_forward_id: &str,
     ) -> Result<Ack, DaemonClientError>
     where
-        Req: Serialize,
-        Ack: DeserializeOwned,
+        Req: Value,
+        Ack: ForwardAcknowledgement,
     {
         let _in_flight = RpcInFlight::new(&self.in_flight);
         tokio::time::timeout(CONTROL_TIMEOUT, async {
@@ -788,18 +818,19 @@ impl DaemonLink {
         expected_forward_id: &str,
     ) -> Result<Ack, DaemonClientError>
     where
-        Req: Serialize,
-        Ack: DeserializeOwned,
+        Req: Value,
+        Ack: ForwardAcknowledgement,
         S: FrameRead + FrameWrite + Unpin,
     {
-        write_json(stream, kind, request)
+        write_message(stream, kind, request)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
+        let minor = FrameRead::protocol_minor(stream);
         let (kind, body) = read_frame(stream)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
         if kind == MessageKind::Error {
-            return Err(remote_wire_error(&body));
+            return Err(remote_wire_error(&body, minor));
         }
         if kind != expected {
             return Err(DaemonClientError::Decode(anyhow::anyhow!(
@@ -807,16 +838,13 @@ impl DaemonLink {
                 kind.name()
             )));
         }
-        let value: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|error| DaemonClientError::Decode(error.into()))?;
-        if value.get("forward_id").and_then(serde_json::Value::as_str) != Some(expected_forward_id)
-        {
+        let value: Ack =
+            value::decode(&body, minor).map_err(|error| DaemonClientError::Decode(error.into()))?;
+        if value.forward_id() != expected_forward_id {
             return Err(DaemonClientError::Decode(anyhow::anyhow!(
                 "forward acknowledgement belongs to another forward"
             )));
         }
-        let value = serde_json::from_value(value)
-            .map_err(|error| DaemonClientError::Decode(error.into()))?;
         Ok(value)
     }
 
@@ -851,9 +879,10 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            .map_err(|error| DaemonClientError::Transport(error.into()))?
+            .with_protocol_minor(self.protocol_minor);
         let abort = stream.abort_guard();
-        write_json(
+        write_message(
             &mut stream,
             MessageKind::ExecOpen,
             &ExecOpen::Resume(resume.clone()),
@@ -867,13 +896,14 @@ impl DaemonLink {
         mut stream: MuxStream,
         mut abort: remote_exec_mux::StreamAbortGuard,
     ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
+        let minor = stream.protocol_minor();
         let (kind, body) = read_frame(&mut stream)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
         if kind == MessageKind::Error {
-            return Err(remote_wire_error(&body));
+            return Err(remote_wire_error(&body, minor));
         }
-        let first = decode_exec_event(kind, &body).ok_or_else(|| {
+        let first = decode_exec_event(kind, &body, minor).ok_or_else(|| {
             DaemonClientError::Decode(anyhow::anyhow!("unexpected exec frame {}", kind.name()))
         })?;
         let (mut reader, mut writer) = stream.into_split();
@@ -885,9 +915,9 @@ impl DaemonLink {
             loop {
                 tokio::select! {
                     permit=events.reserve(),if event.is_some()=>{let Ok(permit)=permit else{break;};let next=event.take().unwrap();let terminal=matches!(next,crate::exec_stream::ExecEvent::Terminal(_)|crate::exec_stream::ExecEvent::ReadFailure(_));permit.send(next);if terminal { let _=abort.finish_ref(&mut writer).await;break;}}
-                    frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,&body)else{break;};event=Some(next);}
+                    frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,&body,minor)else{break;};event=Some(next);}
                     result=remote_exec_mux::flush_frame(&mut writer),if flushing=>{if result.is_err(){break;}flushing=false;}
-                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(body)=serde_json::to_vec(&ExecProgress{through_offset:through})else{break;};if writer.enqueue_frame(MessageKind::ExecProgress,&body).is_err(){break;}flushing=true;}
+                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(body)=value::encode(&ExecProgress{through_offset:through},minor)else{break;};if writer.enqueue_frame(MessageKind::ExecProgress,&body).is_err(){break;}flushing=true;}
                 }
             }
         });
@@ -921,9 +951,10 @@ impl DaemonLink {
                 .handle
                 .open_stream()
                 .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+                .map_err(|error| DaemonClientError::Transport(error.into()))?
+                .with_protocol_minor(self.protocol_minor);
             let abort = stream.abort_guard();
-            write_json(
+            write_message(
                 &mut stream,
                 MessageKind::ExecOpen,
                 &ExecOpen::Start(request.clone()),
@@ -974,7 +1005,7 @@ impl DaemonLink {
         )
         .await
     }
-    async fn exec_control<Req: Serialize, Resp: DeserializeOwned>(
+    async fn exec_control<Req: Value, Resp: Value>(
         &self,
         kind: MessageKind,
         request: &Req,
@@ -982,23 +1013,24 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<Resp, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
+        let minor = self.protocol_minor;
         tokio::time::timeout(timeout, async {
             let mut stream = self.open_stream().await?;
-            write_json(&mut stream, kind, request)
+            write_message(&mut stream, kind, request)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let (kind, body) = read_frame(&mut stream)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             if kind == MessageKind::Error {
-                return Err(remote_wire_error(&body));
+                return Err(remote_wire_error(&body, minor));
             }
             if kind != response {
                 return Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected exec control response"
                 )));
             }
-            let value = serde_json::from_slice(&body)
+            let value = value::decode(&body, minor)
                 .map_err(|error| DaemonClientError::Decode(error.into()))?;
             stream.finish().await?;
             Ok(value)
@@ -1040,7 +1072,8 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            .map_err(|error| DaemonClientError::Transport(error.into()))?
+            .with_protocol_minor(self.protocol_minor);
         let abort = stream.abort_guard();
         write_request(&mut stream, operation, request, self.protocol_minor)
             .await
@@ -1091,40 +1124,45 @@ impl Drop for RpcInFlight<'_> {
 async fn read_exec_opened(
     stream: &mut MuxStream,
 ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
+    let minor = FrameRead::protocol_minor(stream);
     let (kind, body) = read_frame(stream)
         .await
         .map_err(|error| DaemonClientError::Transport(error.into()))?;
     if kind == MessageKind::Error {
-        return Err(remote_wire_error(&body));
+        return Err(remote_wire_error(&body, minor));
     }
     if kind != MessageKind::ExecOpened {
         return Err(DaemonClientError::Decode(anyhow::anyhow!(
             "expected ExecOpened"
         )));
     }
-    serde_json::from_slice(&body).map_err(|error| DaemonClientError::Decode(error.into()))
+    value::decode(&body, minor).map_err(|error| DaemonClientError::Decode(error.into()))
 }
-fn decode_exec_event(kind: MessageKind, body: &[u8]) -> Option<crate::exec_stream::ExecEvent> {
+fn decode_exec_event(
+    kind: MessageKind,
+    body: &[u8],
+    minor: u16,
+) -> Option<crate::exec_stream::ExecEvent> {
     use crate::exec_stream::ExecEvent;
     match kind {
-        MessageKind::ReplayInfo => serde_json::from_slice::<ReplayInfo>(body)
+        MessageKind::ReplayInfo => value::decode::<ReplayInfo>(body, minor)
             .ok()
             .map(ExecEvent::Replay),
         MessageKind::ExecOutputChunk => {
-            serde_json::from_slice::<ExecOutputChunk>(body)
+            value::decode::<ExecOutputChunk>(body, minor)
                 .ok()
                 .map(|chunk| ExecEvent::Output {
                     from_offset: chunk.from_offset,
                     text: chunk.text,
                 })
         }
-        MessageKind::ExecGap => serde_json::from_slice::<GapInfo>(body)
+        MessageKind::ExecGap => value::decode::<GapInfo>(body, minor)
             .ok()
             .map(ExecEvent::Gap),
-        MessageKind::ExecTerminal => serde_json::from_slice::<SourceTerminal>(body)
+        MessageKind::ExecTerminal => value::decode::<SourceTerminal>(body, minor)
             .ok()
             .map(ExecEvent::Terminal),
-        MessageKind::ExecReadFailure => serde_json::from_slice::<ExecReadFailure>(body)
+        MessageKind::ExecReadFailure => value::decode::<ExecReadFailure>(body, minor)
             .ok()
             .map(ExecEvent::ReadFailure),
         _ => None,
@@ -1134,6 +1172,7 @@ fn decode_exec_event(kind: MessageKind, body: &[u8]) -> Option<crate::exec_strea
 async fn run_inbound_dispatcher(
     inbound: &mut mpsc::Receiver<MuxStream>,
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
+    minor: u16,
 ) {
     const MAX_PENDING_PREFACES: usize = 64;
     let mut pending = tokio::task::JoinSet::new();
@@ -1150,6 +1189,7 @@ async fn run_inbound_dispatcher(
                 stream
             }
         };
+        stream = stream.with_protocol_minor(minor);
         if pending.len() >= MAX_PENDING_PREFACES {
             stream.abort_handle().abort();
             tracing::debug!("rejecting inbound mux stream: too many pending prefaces");
@@ -1162,7 +1202,7 @@ async fn run_inbound_dispatcher(
             Err(_) => tracing::debug!("inbound mux stream preface timed out"),
             Ok(result) => match result {
             Ok((MessageKind::ForwardAccept, body)) => {
-                match serde_json::from_slice::<ForwardAccept>(&body) {
+                match value::decode::<ForwardAccept>(&body, minor) {
                     Ok(accept) => {
                         let sender = routes.lock().await.get(&accept.forward_id).cloned();
                         if let Some(sender) = sender {
@@ -1356,8 +1396,8 @@ fn hex_id(bytes: &[u8; 16]) -> String {
     text
 }
 
-fn transfer_wire_error(body: &[u8]) -> DaemonClientError {
-    match serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
+fn transfer_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
+    match value::decode::<remote_exec_proto::wire_contract::Error>(body, minor) {
         Ok(error) => DaemonClientError::Rpc {
             error: remote_exec_proto::transfer::error_from_wire(&error),
         },
@@ -1365,8 +1405,8 @@ fn transfer_wire_error(body: &[u8]) -> DaemonClientError {
     }
 }
 
-fn remote_wire_error(body: &[u8]) -> DaemonClientError {
-    match serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body) {
+fn remote_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
+    match value::decode::<remote_exec_proto::wire_contract::Error>(body, minor) {
         Ok(error) => DaemonClientError::Rpc {
             error: remote_exec_mux::wire_to_domain(&error),
         },
@@ -1391,7 +1431,7 @@ mod inbound_tests {
             ("ready".to_string(), ready_tx),
         ])));
         let dispatcher = tokio::spawn(async move {
-            run_inbound_dispatcher(&mut inbound, routes).await;
+            run_inbound_dispatcher(&mut inbound, routes, 0).await;
         });
         let mut held = Vec::new();
         if partial_preface {
@@ -1508,7 +1548,7 @@ mod tests {
             let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
             let (kind, body) = read_frame(&mut control).await.unwrap();
             assert_eq!(kind, MessageKind::Activate);
-            let activate: Activate = serde_json::from_slice(&body).unwrap();
+            let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             write_json(
                 &mut control,
                 MessageKind::Activated,
@@ -2049,7 +2089,7 @@ pub(crate) mod health_tests {
         });
         let (kind, body) = read_frame(&mut control).await.unwrap();
         assert_eq!(kind, MessageKind::Activate);
-        let activate: Activate = serde_json::from_slice(&body).unwrap();
+        let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         write_json(
             &mut control,
             MessageKind::Activated,

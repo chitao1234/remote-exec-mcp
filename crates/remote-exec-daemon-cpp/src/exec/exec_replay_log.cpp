@@ -10,10 +10,8 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
-#include "core/json_value.h"
 #include "core/logging.h"
 #include "core/utf8_text.h"
-#include "generated/wire_codecs.h"
 #include "platform/path_utils.h"
 
 namespace {
@@ -29,8 +27,7 @@ bool seek_file(FILE* file, std::uint64_t offset) {
 
 ExecReplayLog::ExecReplayLog(const std::string& session_dir, std::uint64_t window_bytes)
     : mutex_(), session_dir_(session_dir),
-      output_path_(path_utils::join_path(session_dir, "output.log")),
-      exit_path_(path_utils::join_path(session_dir, "exit.json")), file_(),
+      output_path_(path_utils::join_path(session_dir, "output.log")), file_(),
       window_bytes_(window_bytes), capacity_(window_bytes + 3U), earliest_offset_(0U),
       total_bytes_(0U), terminal_(), retention_active_(false), retention_floor_(0U),
       discard_(false) {
@@ -137,15 +134,11 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
     return true;
 }
 
-bool ExecReplayLog::write_terminal(const remote_exec::wire::SourceTerminal& terminal) {
+bool ExecReplayLog::finish_capture() {
     BasicLockGuard lock(mutex_);
-    const std::string body = remote_exec::wire::encode(terminal).dump();
-    ScopedFile out(path_utils::open_file(exit_path_, "wb"));
-    if (!out.valid())
-        return false;
-    if (std::fwrite(body.data(), 1U, body.size(), out.get()) != body.size())
-        return false;
-    return out.close() == 0;
+    // Publish the terminal only after observing the actual output write result.
+    // There is no reader for an on-disk terminal shadow and no replay recovery.
+    return file_.valid() && std::fflush(file_.get()) == 0;
 }
 
 void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& terminal) {
@@ -339,8 +332,6 @@ bool ExecReplayLog::remove_session_dir() {
     // Missing is success; ordinary permission/type/nonempty failures retain
     // the service's cleanup ownership for a later bounded retry.
     if (!path_utils::remove_path(output_path_) && errno != ENOENT)
-        removed = false;
-    if (!path_utils::remove_path(exit_path_) && errno != ENOENT)
         removed = false;
     if (!path_utils::remove_directory(session_dir_) && errno != ENOENT)
         removed = false;

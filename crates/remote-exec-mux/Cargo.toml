@@ -15,3 +15,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 yamux = { workspace = true }
+
+[dev-dependencies]
+remote-exec-test-support = { path = "../remote-exec-test-support" }

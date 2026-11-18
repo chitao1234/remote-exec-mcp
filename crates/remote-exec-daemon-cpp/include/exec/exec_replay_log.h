@@ -19,8 +19,8 @@ class EventLoop;
 
 // Bounded, offset-addressable replay log for one exec session. Output is
 // stored in a private circular file under the session directory; attach streams
-// read absolute offsets and acknowledge bytes by advancing the logical head. Exit
-// state is written to exit.json next to the log.
+// read absolute offsets and acknowledge bytes by advancing the logical head.
+// Replay has no restart reader; its terminal result lives in the source owner.
 class ExecReplayLog : public std::enable_shared_from_this<ExecReplayLog> {
 public:
     ExecReplayLog(const std::string& session_dir, std::uint64_t window_bytes);
@@ -37,7 +37,7 @@ public:
     void configure_io(EventLoop* owner, BlockingPool* pool);
     void stop_io();
     void enqueue_io(const std::function<void()>& work);
-    bool write_terminal(const remote_exec::wire::SourceTerminal& terminal);
+    bool finish_capture();
     void publish_terminal(const remote_exec::wire::SourceTerminal& terminal);
 
     // Keeps bytes from `offset` onward available to a polling reader. While a
@@ -100,7 +100,6 @@ private:
     std::shared_ptr<IoWork> io_active_;
     std::string session_dir_;
     std::string output_path_;
-    std::string exit_path_;
     ScopedFile file_;
     std::uint64_t window_bytes_;
     std::uint64_t capacity_;

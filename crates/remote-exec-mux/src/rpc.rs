@@ -7,7 +7,7 @@ use remote_exec_proto::wire_contract::Error as WireError;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
-use crate::frame::{read_frame, write_json, write_tlv};
+use crate::frame::{read_frame, write_message, write_tlv};
 use crate::mux::MuxStream;
 
 /// Operations that use one request and one response stream.
@@ -101,7 +101,7 @@ pub async fn read_request(stream: &mut MuxStream) -> Result<(RpcOperation, Vec<u
     let guard = stream.abort_guard();
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
-        let error = decode_wire_error(&body)?;
+        let error = decode_wire_error(&body, stream.protocol_minor())?;
         guard.disarm();
         return Err(RpcError::Remote(error));
     }
@@ -136,7 +136,7 @@ pub async fn read_response(
     let guard = stream.abort_guard();
     let (kind, body) = read_frame(stream).await?;
     if kind == MessageKind::Error {
-        let error = decode_wire_error(&body)?;
+        let error = decode_wire_error(&body, stream.protocol_minor())?;
         guard.disarm();
         return Err(RpcError::Remote(error));
     }
@@ -178,12 +178,12 @@ where
     W: crate::frame::FrameWrite + ?Sized,
 {
     let wire = domain_to_wire(error);
-    write_json(stream, MessageKind::Error, &wire).await?;
+    write_message(stream, MessageKind::Error, &wire).await?;
     Ok(())
 }
 
-fn decode_wire_error(body: &[u8]) -> Result<DomainError, RpcError> {
-    let wire: WireError = serde_json::from_slice(body)
+fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, RpcError> {
+    let wire: WireError = value::decode(body, minor)
         .map_err(|error| RpcError::Protocol(format!("invalid error body: {error}")))?;
     Ok(wire_to_domain(&wire))
 }

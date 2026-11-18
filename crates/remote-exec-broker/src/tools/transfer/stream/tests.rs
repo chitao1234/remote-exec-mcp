@@ -1,6 +1,7 @@
 use super::*;
+use remote_exec_test_support::wire_fixture::write_json;
 
-use remote_exec_mux::{Framed, read_frame, write_error, write_frame, write_json};
+use remote_exec_mux::{Framed, read_frame, write_error, write_frame};
 use remote_exec_proto::wire_contract::{Roots, TransferWarning};
 use tokio::io::DuplexStream;
 
@@ -191,7 +192,7 @@ async fn source_error_receives_one_authoritative_destination_partial() {
     write_error(&mut source_peer, &cause).await.unwrap();
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    assert_eq!(decode_wire_error(&body).unwrap(), cause);
+    assert_eq!(decode_wire_error(&body, 0).unwrap(), cause);
     let partial = TransferComplete {
         destination_state: DestinationState::Partial,
         committed_roots: vec![],
@@ -298,52 +299,56 @@ async fn caller_cancellation_resets_destination_while_finish_is_running() {
 
 #[tokio::test]
 async fn normal_finish_is_not_limited_by_abort_timeout_and_preserves_both_warnings() {
-    let (source, mut source_peer) = pair(64);
-    let (destination, mut destination_peer) = pair(64);
-    let task = tokio::spawn(async move {
-        relay(
-            source,
-            destination,
-            &accept(),
-            CancellationToken::new(),
-            Duration::from_millis(5),
+    for destination_minor in [0, 1] {
+        let (source, mut source_peer) = pair(64);
+        let (destination, destination_peer) = pair(64);
+        let destination = destination.with_protocol_minor(destination_minor);
+        let mut destination_peer = destination_peer.with_protocol_minor(destination_minor);
+        let task = tokio::spawn(async move {
+            relay(
+                source,
+                destination,
+                &accept(),
+                CancellationToken::new(),
+                Duration::from_millis(5),
+            )
+            .await
+        });
+        read_frame(&mut source_peer).await.unwrap();
+        let mut source_complete = complete();
+        source_complete.warnings.push(TransferWarning {
+            code: "source_warning".into(),
+            message: "source warning".into(),
+        });
+        write_json(
+            &mut source_peer,
+            MessageKind::TransferComplete,
+            &source_complete,
         )
         .await
-    });
-    read_frame(&mut source_peer).await.unwrap();
-    let mut source_complete = complete();
-    source_complete.warnings.push(TransferWarning {
-        code: "source_warning".into(),
-        message: "source warning".into(),
-    });
-    write_json(
-        &mut source_peer,
-        MessageKind::TransferComplete,
-        &source_complete,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        read_frame(&mut destination_peer).await.unwrap().0,
-        MessageKind::TransferComplete
-    );
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(!task.is_finished());
-    let mut destination_complete = complete();
-    destination_complete.warnings.push(TransferWarning {
-        code: "destination_warning".into(),
-        message: "destination warning".into(),
-    });
-    write_json(
-        &mut destination_peer,
-        MessageKind::TransferComplete,
-        &destination_complete,
-    )
-    .await
-    .unwrap();
-    let complete = result(task).await.unwrap();
-    assert_eq!(complete.warnings.len(), 2);
-    assert_eq!(complete.committed_roots, ["/destination"]);
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut destination_peer).await.unwrap().0,
+            MessageKind::TransferComplete
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task.is_finished());
+        let mut destination_complete = complete();
+        destination_complete.warnings.push(TransferWarning {
+            code: "destination_warning".into(),
+            message: "destination warning".into(),
+        });
+        write_json(
+            &mut destination_peer,
+            MessageKind::TransferComplete,
+            &destination_complete,
+        )
+        .await
+        .unwrap();
+        let complete = result(task).await.unwrap();
+        assert_eq!(complete.warnings.len(), 2);
+        assert_eq!(complete.committed_roots, ["/destination"]);
+    }
 }
 
 #[tokio::test]
@@ -455,7 +460,7 @@ async fn source_completion_body_is_validated_before_forwarding() {
         .unwrap();
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error = decode_wire_error(&body).unwrap();
+    let error = decode_wire_error(&body, 0).unwrap();
     assert!(error.message.contains("invalid source completion"));
     write_error(&mut destination_peer, &error).await.unwrap();
     assert_eq!(result(task).await.unwrap_err(), error);

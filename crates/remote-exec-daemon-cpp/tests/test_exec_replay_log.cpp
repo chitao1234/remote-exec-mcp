@@ -14,6 +14,7 @@
 #include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
 #include "exec/transcript_store.h"
+#include "generated/wire_tlv.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
 
@@ -24,6 +25,25 @@ test_fs::path make_root(const std::string& name) {
     test_fs::remove_all(root);
     test_fs::create_directories(root);
     return root;
+}
+
+const char disk_magic[8] = {'R', 'E', 'X', 'T', 'R', 'S', 'C', 0};
+remote_exec::id_tlv::store::Record read_disk_record(
+    const test_fs::path& path,
+    std::uint16_t* minor = nullptr
+) {
+    const auto bytes = test_fs::read_file_bytes(path);
+    std::uint16_t found_minor;
+    remote_exec::id_tlv::View body;
+    std::string error;
+    TEST_ASSERT(
+        remote_exec::id_tlv::store::decode_file(bytes, disk_magic, 1U, &found_minor, &body, &error)
+    );
+    remote_exec::id_tlv::store::Record fields;
+    TEST_ASSERT(fields.read(body, &error));
+    if (minor)
+        *minor = found_minor;
+    return fields;
 }
 
 void test_window_trims_and_reads_absolute_offsets() {
@@ -132,12 +152,12 @@ void test_utf8_trim_never_splits_a_character() {
     TEST_ASSERT(partial.bytes == "\xc3");
 }
 
-void test_finish_records_terminal_state_and_exit_json() {
+void test_finish_publishes_terminal_without_a_disk_shadow() {
     const test_fs::path root = make_root("cpp-replay-exit");
     ExecReplayLog log((root / "session").string(), 1024U);
     TEST_ASSERT(log.append("done"));
     const auto terminal = test_exec::terminal(4U, 7, 1250U);
-    TEST_ASSERT(log.write_terminal(terminal));
+    TEST_ASSERT(log.finish_capture());
     TEST_ASSERT(!log.terminal());
     log.publish_terminal(terminal);
 
@@ -147,9 +167,8 @@ void test_finish_records_terminal_state_and_exit_json() {
     TEST_ASSERT(!snapshot.terminal->outcome.as_exited()->as_signal());
     TEST_ASSERT(snapshot.terminal->wall_time_ms == 1250U);
 
-    const std::string exit_record = test_fs::read_file_bytes(root / "session" / "exit.json");
-    TEST_ASSERT(Json::parse(exit_record) == remote_exec::wire::encode(terminal));
-    TEST_ASSERT(exit_record.find("\"wall_time_ms\":1250") != std::string::npos);
+    TEST_ASSERT(!test_fs::exists(root / "session" / "exit.json"));
+    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log") == "done");
 }
 
 void test_finish_records_a_signal() {
@@ -158,15 +177,14 @@ void test_finish_records_a_signal() {
     auto terminal = test_exec::terminal(0U, 137, 20U);
     terminal.outcome =
         remote_exec::wire::SourceOutcome::exited(remote_exec::wire::ProcessExit::signal(9));
-    TEST_ASSERT(log.write_terminal(terminal));
+    TEST_ASSERT(log.finish_capture());
     log.publish_terminal(terminal);
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.terminal);
     TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_signal() == 9);
 
-    const std::string exit_record = test_fs::read_file_bytes(root / "session" / "exit.json");
-    TEST_ASSERT(Json::parse(exit_record) == remote_exec::wire::encode(terminal));
+    TEST_ASSERT(!test_fs::exists(root / "session" / "exit.json"));
 }
 
 void test_retention_floor_blocks_ack_trim() {
@@ -265,11 +283,106 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     }
 }
 
+void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
+    const auto root = make_root("cpp-transcript-future-minor");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    std::string error;
+    const auto seal = test_exec::seal(11U);
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session("future", &opened, &error));
+        TEST_ASSERT(store.append("future", 0U, "pre", nullptr, &error));
+        TEST_ASSERT(store.record_gap("future", 3U, 8U, "sink_outage", &error));
+        TEST_ASSERT(store.append("future", 8U, "END", nullptr, &error));
+        TEST_ASSERT(store.seal("future", seal, &error));
+    }
+    const auto path = root / "session-future.tlv";
+    auto fields = read_disk_record(path);
+    const std::vector<std::uint8_t> future{0U, 255U, 128U, 7U};
+    fields.set_raw(901U, future);
+    std::vector<std::uint8_t> seal_bytes;
+    TEST_ASSERT(fields.get(4U, &seal_bytes, &error));
+    remote_exec::id_tlv::store::Record saved_seal;
+    TEST_ASSERT(
+        saved_seal.read(remote_exec::id_tlv::View{seal_bytes.data(), seal_bytes.size()}, &error)
+    );
+    saved_seal.set_raw(902U, future);
+    seal_bytes = saved_seal.bytes();
+    fields.set_raw(4U, seal_bytes);
+    std::vector<std::vector<std::uint8_t>> gaps;
+    TEST_ASSERT(fields.get(7U, &gaps, &error) && gaps.size() == 1U);
+    remote_exec::id_tlv::store::Record gap;
+    TEST_ASSERT(gap.read(remote_exec::id_tlv::View{gaps[0].data(), gaps[0].size()}, &error));
+    gap.set_raw(903U, future);
+    gaps[0] = gap.bytes();
+    fields.set_raw(7U, remote_exec::id_tlv::encode(gaps, 0U));
+    test_fs::write_file_bytes(
+        path,
+        remote_exec::id_tlv::store::encode_file(disk_magic, 1U, 9U, fields.bytes())
+    );
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session("future", &opened, &error));
+        TEST_ASSERT(
+            opened.seal
+            && remote_exec::id_tlv::encode(*opened.seal, 0U)
+                   == remote_exec::id_tlv::encode(seal, 0U)
+        );
+        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
+    }
+    std::uint16_t minor;
+    fields = read_disk_record(path, &minor);
+    TEST_ASSERT(minor == 9U);
+    std::vector<std::uint8_t> saved;
+    TEST_ASSERT(fields.get(901U, &saved, &error) && saved == future);
+    TEST_ASSERT(fields.get(4U, &saved, &error) && saved == seal_bytes);
+    TEST_ASSERT(fields.get(7U, &gaps, &error) && gaps.size() == 1U);
+    TEST_ASSERT(gap.read(remote_exec::id_tlv::View{gaps[0].data(), gaps[0].size()}, &error));
+    TEST_ASSERT(gap.get(903U, &saved, &error) && saved == future);
+}
+
+void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
+    const auto root = make_root("cpp-transcript-unsupported-metadata");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        TEST_ASSERT(store.open_session("major", &opened, &error));
+    }
+    const auto path = root / "session-major.tlv";
+    auto bytes = test_fs::read_file_bytes(path);
+    bytes[8] = 2;
+    test_fs::write_file_bytes(path, bytes);
+    bool rejected = false;
+    try {
+        TranscriptStore store(config);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()).find("major") != std::string::npos;
+    }
+    TEST_ASSERT(rejected && test_fs::read_file_bytes(path) == bytes);
+    test_fs::remove_all(path);
+    const auto legacy = root / "session-old.json";
+    test_fs::write_file_bytes(legacy, "{}");
+    rejected = false;
+    try {
+        TranscriptStore store(config);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()).find("explicit migration") != std::string::npos;
+    }
+    TEST_ASSERT(rejected && test_fs::read_file_bytes(legacy) == "{}");
+    TEST_ASSERT(!test_fs::exists(root / "session-old.tlv"));
+}
+
 void test_transcript_control_characters_survive_metadata_reopen() {
-    const auto root = make_root("cpp-transcript-json-controls");
+    const auto root = make_root("cpp-transcript-tlv-controls");
     TranscriptStore::Config config;
 #ifndef _WIN32
-    // POSIX permits these real directory bytes; JSON requires them escaped.
+    // POSIX permits control bytes in directory names; the path remains native.
     config.dir = (root / "output-\a\f").string();
 #else
     config.dir = root.string();
@@ -289,11 +402,17 @@ void test_transcript_control_characters_survive_metadata_reopen() {
         TEST_ASSERT(store.append(id, 8U, "END", nullptr, &error));
         TEST_ASSERT(store.seal(id, seal, &error));
     }
-    const auto metadata = Json::parse(
-        test_fs::read_file_bytes(test_fs::path(path.substr(0U, path.size() - 4U) + ".json"))
+    const auto metadata =
+        read_disk_record(test_fs::path(path.substr(0U, path.size() - 4U) + ".tlv"));
+    std::string saved_id, saved_reason;
+    std::vector<std::vector<std::uint8_t>> saved_gaps;
+    TEST_ASSERT(metadata.get(1U, &saved_id, &error) && saved_id == id);
+    TEST_ASSERT(metadata.get(7U, &saved_gaps, &error) && saved_gaps.size() == 1U);
+    remote_exec::id_tlv::store::Record gap;
+    TEST_ASSERT(
+        gap.read(remote_exec::id_tlv::View{saved_gaps[0].data(), saved_gaps[0].size()}, &error)
     );
-    TEST_ASSERT(metadata["id"] == id && metadata["path"] == path);
-    TEST_ASSERT(metadata["gaps"][0]["reason"] == reason);
+    TEST_ASSERT(gap.get(3U, &saved_reason, &error) && saved_reason == reason);
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
@@ -301,7 +420,8 @@ void test_transcript_control_characters_survive_metadata_reopen() {
         TEST_ASSERT(opened.path == path && opened.received_offset == 11U);
         TEST_ASSERT(
             opened.seal
-            && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(seal)
+            && remote_exec::id_tlv::encode(*opened.seal, 0U)
+                   == remote_exec::id_tlv::encode(seal, 0U)
         );
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(path)) == "preEND");
         std::string bytes;
@@ -312,7 +432,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
 }
 
 void test_transcript_invalid_utf8_does_not_publish_a_seal() {
-    const auto root = make_root("cpp-transcript-invalid-json-text");
+    const auto root = make_root("cpp-transcript-invalid-utf8");
     TranscriptStore::Config config;
     config.dir = root.string();
     TranscriptStore store(config);
@@ -335,13 +455,15 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
     TranscriptStore reopened(config);
     TEST_ASSERT(reopened.open_session("source", &opened, &error));
     TEST_ASSERT(
-        opened.seal && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(valid)
+        opened.seal
+        && remote_exec::id_tlv::encode(*opened.seal, 0U) == remote_exec::id_tlv::encode(valid, 0U)
     );
 #ifndef _WIN32
     config.dir = (root / "invalid-\xff").string();
     TranscriptStore invalid_path(config);
-    TEST_ASSERT(!invalid_path.open_session("source", &opened, &error));
-    TEST_ASSERT(!test_fs::exists(test_fs::path(config.dir) / "session-source.json"));
+    // Native directory bytes do not belong in UTF-8 metadata: the path is derived.
+    TEST_ASSERT(invalid_path.open_session("source", &opened, &error));
+    TEST_ASSERT(test_fs::exists(test_fs::path(config.dir) / "session-source.tlv"));
 #endif
 }
 
@@ -353,7 +475,7 @@ void test_replay_changes_notify_only_on_real_progress() {
     TEST_ASSERT(log.version() == 0U && changed == 0U);
     TEST_ASSERT(log.append("data"));
     TEST_ASSERT(changed == 1U);
-    TEST_ASSERT(log.write_terminal(test_exec::terminal(4U)));
+    TEST_ASSERT(log.finish_capture());
     log.publish_terminal(test_exec::terminal(4U));
     TEST_ASSERT(changed == 2U);
     log.unsubscribe(subscription);
@@ -366,15 +488,15 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     const auto session = root / "session";
     ExecReplayLog log(session.string(), 1024U);
     TEST_ASSERT(log.append("data"));
-    TEST_ASSERT(log.write_terminal(test_exec::terminal(4U)));
+    TEST_ASSERT(log.finish_capture());
     log.publish_terminal(test_exec::terminal(4U));
-    test_fs::remove_all(session / "exit.json");
-    test_fs::create_directories(session / "exit.json");
-    test_fs::write_file_bytes(session / "exit.json" / "blocker", "keep");
+    test_fs::remove_all(session / "blocker-dir");
+    test_fs::create_directories(session / "blocker-dir");
+    test_fs::write_file_bytes(session / "blocker-dir" / "blocker", "keep");
     log.mark_discard();
     TEST_ASSERT(!log.discard_files());
-    TEST_ASSERT(test_fs::exists(session / "exit.json" / "blocker"));
-    test_fs::remove_all(session / "exit.json");
+    TEST_ASSERT(test_fs::exists(session / "blocker-dir" / "blocker"));
+    test_fs::remove_all(session / "blocker-dir");
     TEST_ASSERT(log.discard_files());
     TEST_ASSERT(!test_fs::exists(session));
     TEST_ASSERT(log.discard_files());
@@ -433,11 +555,12 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     TranscriptStore reopened(config);
     TEST_ASSERT(reopened.open_session("source", &opened, &error));
     TEST_ASSERT(
-        opened.seal && remote_exec::wire::encode(*opened.seal) == remote_exec::wire::encode(seal)
+        opened.seal
+        && remote_exec::id_tlv::encode(*opened.seal, 0U) == remote_exec::id_tlv::encode(seal, 0U)
     );
     // Failure to persist never publishes a seal or acknowledges it as saved.
     TEST_ASSERT(store.open_session("blocked", &opened, &error));
-    const auto temporary = root / "session-blocked.json.tmp";
+    const auto temporary = root / "session-blocked.tlv.tmp";
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
     TEST_ASSERT(!store.seal("blocked", test_exec::seal(0U), &error));
@@ -451,7 +574,7 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 #ifndef _WIN32
     if (test_fs::exists(test_fs::path("/dev/full"))) {
         TEST_ASSERT(store.open_session("close-failure", &opened, &error));
-        const auto temporary = root / "session-close-failure.json.tmp";
+        const auto temporary = root / "session-close-failure.tlv.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
         TEST_ASSERT(!store.seal("close-failure", test_exec::seal(0U), &error));
         test_fs::remove_all(temporary);
@@ -510,7 +633,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
     auto ready = done->get_future();
     output->enqueue_io([output, &loop, &completed, done]() {
         const auto terminal = test_exec::terminal(11U);
-        TEST_ASSERT(output->write_terminal(terminal));
+        TEST_ASSERT(output->finish_capture());
         TEST_ASSERT(!output->terminal());
         TEST_ASSERT(++completed == 3U);
         loop.post([output, terminal, done]() {
@@ -546,6 +669,8 @@ int main() {
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
+    test_transcript_future_minor_fields_survive_reopen_checkpoint();
+    test_transcript_unknown_major_and_legacy_metadata_are_rejected();
     test_transcript_control_characters_survive_metadata_reopen();
     test_transcript_invalid_utf8_does_not_publish_a_seal();
     test_replay_changes_notify_only_on_real_progress();
@@ -555,7 +680,7 @@ int main() {
     test_large_appends_keep_a_small_private_file();
     test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
-    test_finish_records_terminal_state_and_exit_json();
+    test_finish_publishes_terminal_without_a_disk_shadow();
     test_finish_records_a_signal();
     test_retention_floor_blocks_ack_trim();
     test_retention_floor_does_not_block_overflow();

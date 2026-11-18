@@ -1,6 +1,7 @@
 use remote_exec_proto::rpc::{
     ExecControlResponse, ExecStartRequest, ExecWriteRequest, RpcErrorCode,
 };
+use remote_exec_test_support::wire_fixture::write_json;
 
 use super::StubDaemonState;
 use remote_exec_proto::error::Error as DomainError;
@@ -13,7 +14,7 @@ pub enum ExecWriteBehavior {
     #[allow(dead_code, reason = "Shared across broker integration test crates")]
     UnknownSession,
     #[allow(dead_code, reason = "Shared across broker integration test crates")]
-    MalformedCompletedMissingExitCode,
+    MalformedMissingInstanceId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,13 +112,13 @@ pub(super) async fn exec_write(
                 "Unknown daemon session",
             ));
         }
-        ExecWriteBehavior::MalformedCompletedMissingExitCode => {}
+        ExecWriteBehavior::MalformedMissingInstanceId => {}
     }
     drop(behavior);
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
     let body = match response_behavior {
-        ExecWriteBehavior::MalformedCompletedMissingExitCode => {
+        ExecWriteBehavior::MalformedMissingInstanceId => {
             serde_json::json!({"daemon_session_id": req.daemon_session_id, "warnings": []})
         }
         _ => {
@@ -140,66 +141,71 @@ pub(super) async fn serve(
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
 ) -> anyhow::Result<()> {
-    use remote_exec_mux::{read_frame, write_json};
+    use remote_exec_mux::read_frame;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::*;
     match kind {
-        MessageKind::ExecOpen => match serde_json::from_slice::<ExecOpen>(body)? {
-            ExecOpen::Start(request) => {
-                let response = exec_start(state.clone(), request).await;
-                let id = state.daemon_session_id.lock().await.clone();
-                let delay = *state.exec_start_delay.lock().await;
-                let mut byte = [0; 1];
-                let sent = tokio::select! {_=tokio::time::sleep(delay)=>write_json(stream,MessageKind::ExecOpened,&response).await.is_ok(),_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>false};
-                let takeover = if sent {
-                    read_frame(stream).await.ok()
-                } else {
-                    None
-                };
-                if !takeover.is_some_and(|(kind, _)| kind == MessageKind::ExecTakeover) {
+        MessageKind::ExecOpen => {
+            match remote_exec_test_support::wire_fixture::decode::<ExecOpen>(body)? {
+                ExecOpen::Start(request) => {
+                    let response = exec_start(state.clone(), request).await;
+                    let id = state.daemon_session_id.lock().await.clone();
+                    let delay = *state.exec_start_delay.lock().await;
+                    let mut byte = [0; 1];
+                    let sent = tokio::select! {_=tokio::time::sleep(delay)=>write_json(stream,MessageKind::ExecOpened,&response).await.is_ok(),_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>false};
+                    let takeover = if sent {
+                        read_frame(stream).await.ok()
+                    } else {
+                        None
+                    };
+                    if !takeover.is_some_and(|(kind, _)| kind == MessageKind::ExecTakeover) {
+                        state
+                            .exec_active
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        state.exec_finished.send_replace(true);
+                        return Ok(());
+                    }
                     state
-                        .exec_active
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    state.exec_finished.send_replace(true);
-                    return Ok(());
-                }
-                state
-                    .exec_initial_ack_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                output(
-                    stream,
-                    state,
-                    &ExecResume {
-                        daemon_session_id: id,
-                        from_offset: 0,
-                    },
-                )
-                .await
-            }
-            ExecOpen::Resume(resume) => {
-                if resume.daemon_session_id != *state.daemon_session_id.lock().await
-                    || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    remote_exec_mux::write_error(
+                        .exec_initial_ack_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    output(
                         stream,
-                        &DomainError::new(RpcErrorCode::UnknownSession, "Unknown daemon session"),
+                        state,
+                        &ExecResume {
+                            daemon_session_id: id,
+                            from_offset: 0,
+                        },
+                    )
+                    .await
+                }
+                ExecOpen::Resume(resume) => {
+                    if resume.daemon_session_id != *state.daemon_session_id.lock().await
+                        || !state.exec_active.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        remote_exec_mux::write_error(
+                            stream,
+                            &DomainError::new(
+                                RpcErrorCode::UnknownSession,
+                                "Unknown daemon session",
+                            ),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    write_json(
+                        stream,
+                        MessageKind::ExecOpened,
+                        &ExecControlResponse {
+                            daemon_session_id: resume.daemon_session_id.clone(),
+                            daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
+                            warnings: Vec::new(),
+                        },
                     )
                     .await?;
-                    return Ok(());
+                    output(stream, state, &resume).await
                 }
-                write_json(
-                    stream,
-                    MessageKind::ExecOpened,
-                    &ExecControlResponse {
-                        daemon_session_id: resume.daemon_session_id.clone(),
-                        daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
-                        warnings: Vec::new(),
-                    },
-                )
-                .await?;
-                output(stream, state, &resume).await
             }
-        },
+        }
         MessageKind::ExecStop => {
             state
                 .exec_terminate_calls
@@ -209,7 +215,7 @@ pub(super) async fn serve(
             Ok(())
         }
         MessageKind::ExecRelease => {
-            let release: ExecRelease = serde_json::from_slice(body)?;
+            let release: ExecRelease = remote_exec_test_support::wire_fixture::decode(body)?;
             state
                 .exec_release_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -266,7 +272,7 @@ async fn output(
     state: StubDaemonState,
     request: &remote_exec_proto::wire_contract::ExecResume,
 ) -> anyhow::Result<()> {
-    use remote_exec_mux::{read_frame, write_json};
+    use remote_exec_mux::read_frame;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::*;
     let delay = *state.exec_attach_delay.lock().await;
@@ -452,10 +458,10 @@ pub(super) async fn transcript(
     body: &[u8],
 ) -> anyhow::Result<()> {
     use remote_exec_host::exec::transcript_store::{TranscriptConfig, TranscriptStore};
-    use remote_exec_mux::{read_frame, write_frame, write_json};
+    use remote_exec_mux::{read_frame, write_frame};
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::*;
-    let open: TranscriptOpen = serde_json::from_slice(body)?;
+    let open: TranscriptOpen = remote_exec_test_support::wire_fixture::decode(body)?;
     let store = state
         .transcripts
         .get_or_try_init(|| {
@@ -475,7 +481,8 @@ pub(super) async fn transcript(
         let (kind, body) = read_frame(stream).await?;
         match kind {
             MessageKind::TranscriptAppendHeader => {
-                let header: TranscriptAppendHeader = serde_json::from_slice(&body)?;
+                let header: TranscriptAppendHeader =
+                    remote_exec_test_support::wire_fixture::decode(&body)?;
                 let (kind, bytes) = read_frame(stream).await?;
                 anyhow::ensure!(
                     kind == MessageKind::RawData && bytes.len() as u64 == header.length,
@@ -511,7 +518,7 @@ pub(super) async fn transcript(
                 .await?;
             }
             MessageKind::ExecGap => {
-                let gap: GapInfo = serde_json::from_slice(&body)?;
+                let gap: GapInfo = remote_exec_test_support::wire_fixture::decode(&body)?;
                 let reason = match gap.reason {
                     GapReason::ReplayOverflow => remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow,
                     GapReason::SinkOutage => remote_exec_host::exec::transcript_store::TranscriptGapReason::SinkOutage,
@@ -535,7 +542,8 @@ pub(super) async fn transcript(
                 .await?;
             }
             MessageKind::TranscriptRead => {
-                let request: TranscriptRead = serde_json::from_slice(&body)?;
+                let request: TranscriptRead =
+                    remote_exec_test_support::wire_fixture::decode(&body)?;
                 state
                     .transcript_read_calls
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -564,7 +572,7 @@ pub(super) async fn transcript(
                 write_frame(stream, MessageKind::RawData, &bytes).await?;
             }
             MessageKind::TranscriptSeal => {
-                let seal: TranscriptSeal = serde_json::from_slice(&body)?;
+                let seal: TranscriptSeal = remote_exec_test_support::wire_fixture::decode(&body)?;
                 if *state.transcript_rejected.borrow() == Some(MessageKind::TranscriptSeal) {
                     remote_exec_mux::write_error(
                         stream,

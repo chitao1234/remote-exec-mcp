@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/id_tlv_store.h"
 #include "generated/wire_types.h"
 #include <atomic>
 #include <cstddef>
@@ -21,6 +22,7 @@ struct TranscriptGap {
     std::uint64_t from_offset;
     std::uint64_t to_offset;
     std::string reason;
+    remote_exec::id_tlv::store::Record persistent_fields;
 };
 
 struct TranscriptOpenResult {
@@ -202,6 +204,8 @@ private:
         std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
+        std::uint16_t schema_minor = 0U;
+        remote_exec::id_tlv::store::Record persistent_fields;
         BasicMutex mutex;
         ScopedFile output;
         std::string io_error;

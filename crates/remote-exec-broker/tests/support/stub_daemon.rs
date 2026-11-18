@@ -354,12 +354,13 @@ async fn serve_mux_connection(
         kind == MessageKind::Activate,
         "expected activation after Welcome"
     );
-    let activate: remote_exec_proto::wire_contract::Activate = serde_json::from_slice(&body)?;
+    let activate: remote_exec_proto::wire_contract::Activate =
+        remote_exec_test_support::wire_fixture::decode(&body)?;
     anyhow::ensure!(
         activate.connection_id == welcome.connection_id,
         "wrong candidate activation"
     );
-    remote_exec_mux::write_json(
+    remote_exec_test_support::wire_fixture::write_json(
         &mut control,
         MessageKind::Activated,
         &remote_exec_proto::wire_contract::Activated {
@@ -464,7 +465,7 @@ async fn handle_stub_stream(
             unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::ExecWrite => {
-            let request: ExecWriteRequest = serde_json::from_slice(&body)?;
+            let request: ExecWriteRequest = remote_exec_test_support::wire_fixture::decode(&body)?;
             write_stub_result(
                 stream,
                 response_kind,
@@ -522,8 +523,24 @@ async fn write_stub_result<T: serde::Serialize>(
     kind: MessageKind,
     result: Result<T, DomainError>,
 ) -> anyhow::Result<()> {
+    if kind == MessageKind::ExecWriteResponse {
+        if let Ok(response) = &result {
+            let fields = serde_json::to_value(response)?;
+            if fields.get("daemon_instance_id").is_none() {
+                // Deliberately omit field 2 from a framed TLV acknowledgement.
+                let mut writer = remote_exec_proto::id_tlv::Writer::new();
+                writer
+                    .field(1, fields["daemon_session_id"].as_str().unwrap().as_bytes())
+                    .unwrap();
+                remote_exec_mux::write_frame(stream, kind, writer.as_slice()).await?;
+                return Ok(());
+            }
+        }
+    }
     match result {
-        Ok(response) => remote_exec_mux::write_json(stream, kind, &response).await?,
+        Ok(response) => {
+            remote_exec_test_support::wire_fixture::write_json(stream, kind, &response).await?
+        }
         Err(error) => remote_exec_mux::write_error(stream, &error).await?,
     }
     Ok(())

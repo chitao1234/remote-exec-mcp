@@ -2,16 +2,16 @@
 
 #![allow(dead_code, reason = "Shared across daemon integration test crates")]
 
+use remote_exec_test_support::wire_fixture::write_json;
 use std::net::SocketAddr;
 
 use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxHandle, MuxStream, read_frame, read_welcome, start_client,
-    write_frame, write_hello, write_json,
+    write_frame, write_hello,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::wire_contract::Hello;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 use yamux::Config;
 
@@ -81,10 +81,13 @@ impl TestMux {
         write_json(&mut self.control, kind, value).await.unwrap();
     }
 
-    pub async fn read_control<T: DeserializeOwned>(&mut self, expected: MessageKind) -> T {
+    pub async fn read_control<T: remote_exec_proto::id_tlv::value::Value>(
+        &mut self,
+        expected: MessageKind,
+    ) -> T {
         let (kind, body) = read_frame(&mut self.control).await.unwrap();
         assert_eq!(kind, expected);
-        serde_json::from_slice(&body).unwrap()
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap()
     }
 
     pub async fn write_request<T: Serialize>(

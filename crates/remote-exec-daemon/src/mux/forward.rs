@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
-use remote_exec_mux::{FrameWrite, MuxHandle, MuxStream, read_frame, write_frame, write_json};
+use remote_exec_mux::{FrameWrite, MuxHandle, MuxStream, read_frame, write_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::system_error;
 use remote_exec_proto::wire_contract::{
@@ -28,6 +29,7 @@ pub(crate) struct ForwardRuntimeLimits {
 
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
+    protocol_minor: u16,
     shutdown: CancellationToken,
     connection_id: String,
     broker_id: String,
@@ -310,8 +312,13 @@ impl ForwardRegistry {
 }
 
 impl ForwardManager {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the connection and its negotiated minor accompany owner and forward limits"
+    )]
     pub(crate) fn new(
         handle: Arc<MuxHandle>,
+        protocol_minor: u16,
         shutdown: CancellationToken,
         connection_id: String,
         broker_id: String,
@@ -321,6 +328,7 @@ impl ForwardManager {
     ) -> Self {
         Self {
             handle,
+            protocol_minor,
             shutdown,
             connection_id,
             broker_id,
@@ -429,6 +437,7 @@ impl ForwardManager {
                                 workers.listener_task = workers.listener.as_ref().map(|listener| {
                                     spawn_listener_task(
                                         self.handle.clone(),
+                                        self.protocol_minor,
                                         registration.forward_id.clone(),
                                         listener,
                                         entry.active_tcp_streams.clone(),
@@ -560,6 +569,7 @@ impl ForwardManager {
                         let task = listener.as_ref().map(|listener| {
                             spawn_listener_task(
                                 self.handle.clone(),
+                                self.protocol_minor,
                                 registration.forward_id.clone(),
                                 listener,
                                 entry.active_tcp_streams.clone(),
@@ -789,6 +799,7 @@ async fn prepare_listener(registration: ForwardRegister) -> Result<PreparedListe
 
 fn spawn_listener_task(
     handle: Arc<MuxHandle>,
+    minor: u16,
     forward_id: String,
     listener: &RetainedListener,
     active_tcp_streams: Arc<AtomicUsize>,
@@ -801,6 +812,7 @@ fn spawn_listener_task(
             tokio::spawn(async move {
                 run_tcp_listener(
                     handle,
+                    minor,
                     forward_id,
                     listener,
                     active_tcp_streams,
@@ -813,7 +825,7 @@ fn spawn_listener_task(
         RetainedListener::Udp(socket) => {
             let socket = socket.clone();
             tokio::spawn(async move {
-                run_udp_listener(handle, forward_id, socket, cancel).await;
+                run_udp_listener(handle, minor, forward_id, socket, cancel).await;
             })
         }
     }
@@ -829,6 +841,7 @@ impl Drop for ActiveTcpGuard {
 
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
+    minor: u16,
     forward_id: String,
     listener: Arc<TcpListener>,
     active_streams: Arc<AtomicUsize>,
@@ -877,7 +890,7 @@ async fn run_tcp_listener(
             opened = handle.open_stream() => opened,
         };
         let mut stream = match opened {
-            Ok(stream) => stream,
+            Ok(stream) => stream.with_protocol_minor(minor),
             Err(error) => {
                 tracing::debug!(forward_id = %forward_id, %error, "forward stream open failed");
                 continue;
@@ -892,7 +905,7 @@ async fn run_tcp_listener(
         };
         let written = tokio::select! {
             _ = cancel.cancelled() => break,
-            written = write_json(&mut stream, MessageKind::ForwardAccept, &accept) => written,
+            written = write_message(&mut stream, MessageKind::ForwardAccept, &accept) => written,
         };
         if let Err(error) = written {
             tracing::debug!(forward_id = %forward_id, %error, "forward accept preface failed");
@@ -966,6 +979,7 @@ async fn relay_tcp_connect(
 
 async fn run_udp_listener(
     handle: Arc<MuxHandle>,
+    minor: u16,
     forward_id: String,
     socket: Arc<UdpSocket>,
     cancel: CancellationToken,
@@ -975,7 +989,7 @@ async fn run_udp_listener(
         opened = handle.open_stream() => opened,
     };
     let mut stream = match opened {
-        Ok(stream) => stream,
+        Ok(stream) => stream.with_protocol_minor(minor),
         Err(error) => {
             tracing::debug!(forward_id = %forward_id, %error, "UDP forward stream open failed");
             return;
@@ -989,7 +1003,7 @@ async fn run_udp_listener(
     };
     let preface = tokio::select! {
         _ = cancel.cancelled() => return,
-        result = write_json(&mut stream, MessageKind::ForwardAccept, &accept) => result,
+        result = write_message(&mut stream, MessageKind::ForwardAccept, &accept) => result,
     };
     if let Err(error) = preface {
         tracing::debug!(forward_id = %forward_id, %error, "UDP forward preface failed");
@@ -1016,7 +1030,8 @@ async fn run_udp_listener(
                 let Ok((kind, body)) = frame else {
                     break;
                 };
-                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body) else {
+                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body, minor)
+                else {
                     break;
                 };
                 if let Some((peer, body)) = datagram {
@@ -1099,7 +1114,7 @@ async fn write_datagram(
     peer: &str,
     bytes: &[u8],
 ) -> Result<(), remote_exec_mux::FrameError> {
-    write_json(
+    write_message(
         stream,
         MessageKind::DatagramHeader,
         &DatagramHeader {
@@ -1140,6 +1155,7 @@ async fn relay_udp_connect(
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
+    let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let destination = tokio::select! {
         biased;
@@ -1177,7 +1193,8 @@ async fn relay_udp_connect(
                 let Ok((kind, body)) = frame else {
                     break;
                 };
-                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body) else {
+                let Ok(datagram) = decode_datagram_frame(&mut pending_header, kind, body, minor)
+                else {
                     break;
                 };
                 let Some((peer, body)) = datagram else {
@@ -1258,10 +1275,11 @@ fn decode_datagram_frame(
     pending: &mut Option<DatagramHeader>,
     kind: MessageKind,
     body: Vec<u8>,
+    minor: u16,
 ) -> Result<Option<(String, Vec<u8>)>, ()> {
     match kind {
         MessageKind::DatagramHeader if pending.is_none() => {
-            let header: DatagramHeader = serde_json::from_slice(&body).map_err(|_| ())?;
+            let header: DatagramHeader = value::decode(&body, minor).map_err(|_| ())?;
             if header.length > 65_536 {
                 return Err(());
             }
@@ -1343,6 +1361,7 @@ mod lifecycle_tests {
         let registry = ForwardRegistry::new(Duration::from_secs(10));
         Arc::new(ForwardManager::new(
             handle,
+            0,
             CancellationToken::new(),
             "connection-test".to_string(),
             "broker-test".to_string(),
@@ -1401,6 +1420,7 @@ mod lifecycle_tests {
         // A new connection takes the same socket without allocating a slot.
         let replacement = Arc::new(ForwardManager::new(
             manager.handle.clone(),
+            0,
             CancellationToken::new(),
             "replacement".into(),
             manager.broker_id.clone(),
@@ -1601,6 +1621,7 @@ mod lifecycle_tests {
         old.release_all().await;
         let replacement = Arc::new(ForwardManager::new(
             old.handle.clone(),
+            0,
             CancellationToken::new(),
             "replacement-connection".to_string(),
             old.broker_id.clone(),

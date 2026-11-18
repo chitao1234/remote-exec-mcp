@@ -129,7 +129,7 @@ async fn dispatch(
             "exec output/release requires its dedicated stream owner",
         )),
         RpcOperation::ExecWrite => {
-            let request: ExecWriteRequest = serde_json::from_slice(body)
+            let request: ExecWriteRequest = value::decode(body, minor)
                 .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_write_for_owner(
@@ -139,11 +139,11 @@ async fn dispatch(
                 cancel.clone(),
             )
             .await?;
-            serde_json::to_vec(&response)
+            value::encode(&response, minor)
                 .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::ExecStop => {
-            let request: ExecStop = serde_json::from_slice(body)
+            let request: ExecStop = value::decode(body, minor)
                 .map_err(|error| DomainError::new(RpcErrorCode::BadRequest, error.to_string()))?;
             let owner = ownership.exec_owner(broker_id)?;
             let response = remote_exec_host::exec::exec_stop_for_owner(
@@ -153,7 +153,7 @@ async fn dispatch(
                 cancel,
             )
             .await?;
-            serde_json::to_vec(&response)
+            value::encode(&response, minor)
                 .map_err(|error| DomainError::internal(RpcErrorCode::Internal, error.to_string()))
         }
         RpcOperation::PatchApply => {
@@ -328,14 +328,14 @@ mod tests {
         for kind in [MessageKind::FileWriteRequest, MessageKind::TranscriptOpen] {
             let mut request = client.open_stream().await.unwrap();
             let body = if kind == MessageKind::FileWriteRequest {
-                serde_json::to_vec(&FileWriteRequest {
+                remote_exec_test_support::wire_fixture::encode(&FileWriteRequest {
                     path: path.to_string_lossy().into_owned(),
                     content: "stale connection overwrite".into(),
                     max_bytes: 1024,
                 })
                 .unwrap()
             } else {
-                serde_json::to_vec(&TranscriptOpen {
+                remote_exec_test_support::wire_fixture::encode(&TranscriptOpen {
                     public_session_id: "stale-transcript".into(),
                 })
                 .unwrap()
@@ -361,7 +361,7 @@ mod tests {
             } else {
                 super::super::transcript::serve(
                     delayed,
-                    serde_json::from_slice(&body).unwrap(),
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
                     state.clone(),
                     cancel.clone(),
                     ownership.clone(),

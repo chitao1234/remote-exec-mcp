@@ -24,7 +24,12 @@ base_url = "reverse://"
 listen = "{broker_addr}"
 transport = "http"
 allow_insecure_http = true
+[exec_output]
+dir = {transcripts}
 "#,
+            transcripts = support::test_helpers::toml_string(
+                &dir.path().join("broker-transcripts").display().to_string()
+            ),
             state_dir = support::test_helpers::toml_string(
                 &dir.path().join("broker-state").display().to_string()
             )
@@ -46,7 +51,12 @@ transport = "http"
 allow_insecure_http = true
 reconnect_min_ms = 50
 reconnect_max_ms = 100
+[exec_output]
+dir = {transcripts}
 "#,
+        transcripts = support::test_helpers::toml_string(
+            &dir.path().join("daemon-transcripts").display().to_string()
+        ),
         state_dir = support::test_helpers::toml_string(
             &dir.path().join("daemon-state").display().to_string()
         ),

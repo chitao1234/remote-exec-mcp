@@ -1,6 +1,7 @@
+use remote_exec_test_support::wire_fixture::write_json;
 use std::path::Path;
 
-use remote_exec_mux::{read_frame, write_frame, write_json};
+use remote_exec_mux::{read_frame, write_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::transfer::{TransferCompression, TransferOverwrite, TransferSymlinkMode};
 use remote_exec_proto::wire_contract::{
@@ -37,7 +38,7 @@ async fn run_transfer(
     .unwrap();
     let (kind, body) = read_frame(&mut export).await.unwrap();
     assert_eq!(kind, MessageKind::Roots);
-    let roots: Roots = serde_json::from_slice(&body).unwrap();
+    let roots: Roots = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
 
     let mut import = mux.client.open_stream().await.unwrap();
     write_json(
@@ -58,7 +59,7 @@ async fn run_transfer(
     .unwrap();
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferAccept);
-    let accept: TransferAccept = serde_json::from_slice(&body).unwrap();
+    let accept: TransferAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     write_json(&mut export, MessageKind::TransferAccept, &accept)
         .await
         .unwrap();
@@ -95,7 +96,7 @@ async fn run_transfer(
 
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferComplete);
-    serde_json::from_slice(&body).unwrap()
+    remote_exec_test_support::wire_fixture::decode(&body).unwrap()
 }
 
 #[tokio::test]
@@ -234,7 +235,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
     .await;
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferAccept);
-    let accept: TransferAccept = serde_json::from_slice(&body).unwrap();
+    let accept: TransferAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     support::mux_client::write_fragmented_frame(
         &mut import,
         MessageKind::RootStart,
@@ -288,7 +289,8 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         MessageKind::Error,
         "a truncated payload cannot complete"
     );
-    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    let error: remote_exec_proto::wire_contract::Error =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "bad_request");
     assert_eq!(error.details.to_json()["partial"]["bytes"], 0);
     assert_eq!(
@@ -348,7 +350,10 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
     for (index, (kind, body)) in [
         (
             MessageKind::TransferComplete,
-            serde_json::to_vec(&complete).unwrap(),
+            remote_exec_test_support::wire_fixture::encode_request(
+                MessageKind::TransferComplete,
+                &complete,
+            ),
         ),
         (MessageKind::TransferComplete, b"{}".to_vec()),
         (MessageKind::EntryEnd, b"{}".to_vec()),
@@ -363,7 +368,8 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
         write_frame(&mut stream, kind, &body).await.unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+        let error: remote_exec_proto::wire_contract::Error =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, "bad_request");
         assert_eq!(
             error.details.to_json()["partial"]["destination_state"],
@@ -397,7 +403,8 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
             .unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+        let error: remote_exec_proto::wire_contract::Error =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, cause.code.as_str());
         assert_eq!(error.kind, cause.kind.as_str());
         assert_eq!(error.message, cause.message);
@@ -444,7 +451,7 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
         };
         let frame = remote_exec_proto::envelope::encode_frame(
             MessageKind::TransferAccept,
-            &serde_json::to_vec(&accept).unwrap(),
+            &remote_exec_proto::id_tlv::value::encode(&accept, 0).unwrap(),
         )
         .unwrap();
         let frames = if duplicate {
@@ -462,7 +469,7 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
                 MessageKind::Error => {
                     assert!(duplicate);
                     let error: remote_exec_proto::wire_contract::Error =
-                        serde_json::from_slice(&body).unwrap();
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                     assert_eq!(error.code, "bad_request");
                     break;
                 }

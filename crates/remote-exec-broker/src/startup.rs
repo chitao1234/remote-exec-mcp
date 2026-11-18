@@ -82,7 +82,9 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             .await
             .context("failed to open exec transcript store")?;
     let sessions = SessionStore::load(
-        config.state_dir().join("sessions.json"),
+        config
+            .state_dir()
+            .join(crate::session_store::STORE_FILE_NAME),
         &identity.broker_id,
         config.max_exec_sessions,
     )

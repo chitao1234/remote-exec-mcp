@@ -56,7 +56,7 @@ async fn owner_expiry_joins_reader_while_escaped_descendant_keeps_the_pipe_open(
             }
             assert_eq!(kind, MessageKind::Error);
             let error: remote_exec_proto::wire_contract::Error =
-                serde_json::from_slice(&body).unwrap();
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             assert_eq!(error.code, "exec_session_limit_exceeded");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -89,14 +89,16 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
         let mut denied = create(&other, "true").await;
         let (kind, body) = read_frame(&mut denied).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+        let error: remote_exec_proto::wire_contract::Error =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, "exec_session_limit_exceeded");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let mut attempt = create(&other, "printf reclaimed").await;
                 let (kind, body) = read_frame(&mut attempt).await.unwrap();
                 if kind == MessageKind::ExecOpened {
-                    let new: ExecControlResponse = serde_json::from_slice(&body).unwrap();
+                    let new: ExecControlResponse =
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                     assert_ne!(new.daemon_session_id, old.daemon_session_id);
                     support::exec::accept_start(&mut attempt).await;
                     assert_eq!(
@@ -149,7 +151,7 @@ async fn an_unactivated_candidate_does_not_renew_disconnected_resource_retention
             }
             assert_eq!(kind, MessageKind::Error);
             let error: remote_exec_proto::wire_contract::Error =
-                serde_json::from_slice(&body).unwrap();
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             assert_eq!(error.code, "exec_session_limit_exceeded");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

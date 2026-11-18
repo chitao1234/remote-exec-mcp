@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "core/blocking_pool.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
 
@@ -23,18 +23,19 @@ struct TranscriptFrame {
 
 struct TranscriptJob {
     MessageKind kind;
+    std::uint16_t minor;
     std::vector<std::uint8_t> body;
     std::uint64_t append_from = 0U;
     std::deque<TranscriptFrame> output;
 
     void frame(MessageKind kind, const std::vector<std::uint8_t>& body, bool finish = false) {
-        const auto encoded = remote_exec::mux::encode_envelope(kind, body);
+        const auto encoded = encode_protocol_envelope(kind, body, minor);
         if (encoded.empty())
             throw std::runtime_error("transcript result exceeds the envelope limit");
         output.push_back({encoded, finish});
     }
-    template <typename T> void json(MessageKind kind, const T& value, bool finish = false) {
-        frame(kind, string_to_bytes(remote_exec::wire::encode(value).dump()), finish);
+    template <typename T> void typed(MessageKind kind, const T& value, bool finish = false) {
+        frame(kind, remote_exec::id_tlv::encode(value, minor), finish);
     }
     void error(
         const std::string& code,
@@ -55,7 +56,7 @@ struct TranscriptJob {
                 remote_exec::id_tlv::ExtensionValue::string("transcript_bytes")
             );
         }
-        json(MessageKind::Error, error, true);
+        typed(MessageKind::Error, error, true);
     }
 };
 
@@ -90,9 +91,8 @@ void MuxSession::dispatch_transcript_open(
     const auto state = std::make_shared<TranscriptSinkState>();
     transcript_sinks_[stream_id] = state;
     remote_exec::wire::TranscriptOpen open;
-    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
     std::string error;
-    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &open, &error)
+    if (!remote_exec::id_tlv::decode(body, &open, protocol_minor_, &error)
         || open.public_session_id.empty()) {
         fail_transcript(
             stream_id,
@@ -119,6 +119,7 @@ void MuxSession::submit_transcript(
     if (state->stage == TranscriptSinkState::Stage::Reading) {
         state->job = std::make_shared<TranscriptJob>();
         state->job->kind = kind;
+        state->job->minor = protocol_minor_;
         state->job->body = body;
         if (state->append) {
             state->job->append_from = state->append->from_offset;
@@ -204,7 +205,7 @@ void MuxSession::submit_transcript(
                                 value.seal.has = true;
                                 value.seal.value = *opened.seal;
                             }
-                            job->json(MessageKind::TranscriptOpenResult, value);
+                            job->typed(MessageKind::TranscriptOpenResult, value);
                             return;
                         }
                         if (job->kind == MessageKind::RawData) {
@@ -271,12 +272,14 @@ void MuxSession::submit_transcript(
                                 return;
                             }
                         } else {
-                            const Json parsed =
-                                Json::parse(bytes_to_string(job->body), nullptr, false);
                             if (job->kind == MessageKind::ExecGap) {
                                 remote_exec::wire::GapInfo gap;
-                                if (parsed.is_discarded()
-                                    || !remote_exec::wire::decode(parsed, &gap, &error)) {
+                                if (!remote_exec::id_tlv::decode(
+                                        job->body,
+                                        &gap,
+                                        job->minor,
+                                        &error
+                                    )) {
                                     job->error(
                                         "bad_request",
                                         "invalid transcript gap",
@@ -284,8 +287,20 @@ void MuxSession::submit_transcript(
                                     );
                                     return;
                                 }
-                                const auto reason =
-                                    remote_exec::wire::encode(gap)["reason"].get<std::string>();
+                                const char* reason;
+                                switch (gap.reason) {
+                                case remote_exec::wire::GapReason::ReplayOverflow:
+                                    reason = "replay_overflow";
+                                    break;
+                                case remote_exec::wire::GapReason::SinkOutage:
+                                    reason = "sink_outage";
+                                    break;
+                                case remote_exec::wire::GapReason::TranscriptTrim:
+                                    reason = "transcript_trim";
+                                    break;
+                                default:
+                                    throw std::logic_error("invalid gap reason");
+                                }
                                 if (!locked.record_gap(
                                         id,
                                         gap.from_offset,
@@ -298,8 +313,12 @@ void MuxSession::submit_transcript(
                                 }
                             } else if (job->kind == MessageKind::TranscriptRead) {
                                 remote_exec::wire::TranscriptRead read;
-                                if (parsed.is_discarded()
-                                    || !remote_exec::wire::decode(parsed, &read, &error)) {
+                                if (!remote_exec::id_tlv::decode(
+                                        job->body,
+                                        &read,
+                                        job->minor,
+                                        &error
+                                    )) {
                                     job->error(
                                         "bad_request",
                                         "invalid transcript read",
@@ -327,13 +346,17 @@ void MuxSession::submit_transcript(
                                     return;
                                 }
                                 value.length = bytes.size();
-                                job->json(MessageKind::TranscriptReadResult, value);
+                                job->typed(MessageKind::TranscriptReadResult, value);
                                 job->frame(MessageKind::RawData, string_to_bytes(bytes));
                                 return;
                             } else if (job->kind == MessageKind::TranscriptSeal) {
                                 remote_exec::wire::TranscriptSeal seal;
-                                if (parsed.is_discarded()
-                                    || !remote_exec::wire::decode(parsed, &seal, &error)) {
+                                if (!remote_exec::id_tlv::decode(
+                                        job->body,
+                                        &seal,
+                                        job->minor,
+                                        &error
+                                    )) {
                                     job->error(
                                         "bad_request",
                                         "invalid transcript seal",
@@ -345,7 +368,7 @@ void MuxSession::submit_transcript(
                                     job->error("internal_error", error);
                                     return;
                                 }
-                                job->json(
+                                job->typed(
                                     MessageKind::TranscriptSealed,
                                     remote_exec::wire::TranscriptSealed(),
                                     true
@@ -366,7 +389,7 @@ void MuxSession::submit_transcript(
                             job->error("internal_error", error);
                             return;
                         }
-                        job->json(MessageKind::TranscriptAck, ack);
+                        job->typed(MessageKind::TranscriptAck, ack);
                     });
                 if (!ran)
                     return;
@@ -512,7 +535,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
         std::vector<std::uint8_t> body;
         std::size_t consumed = 0U;
         const auto status =
-            remote_exec::mux::decode_envelope_status(state->input, &kind, &body, &consumed);
+            decode_protocol_envelope(state->input, protocol_minor_, &kind, &body, &consumed);
         if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
             if (state->peer_fin_received)
                 fail_transcript(
@@ -557,9 +580,8 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
             return;
         }
         auto header = std::make_shared<remote_exec::wire::TranscriptAppendHeader>();
-        const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
         std::string error;
-        if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, header.get(), &error)
+        if (!remote_exec::id_tlv::decode(body, header.get(), protocol_minor_, &error)
             || header->length > remote_exec::contract::limits::kMaxEnvelopeBytes - 1U
             || header->from_offset > UINT64_MAX - header->length) {
             fail_transcript(

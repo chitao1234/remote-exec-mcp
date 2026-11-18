@@ -19,8 +19,9 @@
 #include "core/logging.h"
 #include "core/stream.h"
 #include "generated/contract.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
+#include "mux/mux_session_io.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
 #include "port_forward/port_forward_endpoint.h"
@@ -41,14 +42,6 @@ const std::size_t FORWARD_UDP_BUFFER = 64U * 1024U;
 const int FORWARD_READS_PER_EVENT = 4;
 const int FORWARD_ACCEPTS_PER_EVENT = 32;
 const int FORWARD_DATAGRAMS_PER_EVENT = 32;
-
-std::vector<std::uint8_t> string_bytes(const std::string& value) {
-    return std::vector<std::uint8_t>(value.begin(), value.end());
-}
-
-std::string bytes_string(const std::vector<std::uint8_t>& value) {
-    return std::string(value.begin(), value.end());
-}
 
 std::string forward_error_message(
     const std::string& operation,
@@ -487,7 +480,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     bool send_envelope(
         std::uint32_t stream_id,
         MessageKind kind,
-        const std::string& body,
+        const std::vector<std::uint8_t>& body,
         bool finish
     );
     bool send_datagram(
@@ -569,6 +562,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
 
     Options options_;
     bool closed_;
+    std::uint16_t protocol_minor_;
     std::string broker_id;
     std::shared_ptr<MuxOwnership> ownership;
     std::map<std::pair<std::string, bool>, std::shared_ptr<ForwardEntry>> forwards_;
@@ -584,7 +578,7 @@ MuxForwardManager::Options::Options()
 }
 
 MuxForwardManager::Impl::Impl(const Options& value)
-    : options_(value), closed_(false), broker_id(), ownership(), forwards_(),
+    : options_(value), closed_(false), protocol_minor_(0U), broker_id(), ownership(), forwards_(),
       registry(value.registry) {
 }
 
@@ -607,11 +601,15 @@ bool MuxForwardManager::Impl::send_bytes(
 bool MuxForwardManager::Impl::send_envelope(
     std::uint32_t stream_id,
     MessageKind kind,
-    const std::string& body,
+    const std::vector<std::uint8_t>& body,
     bool finish
 ) {
+    if (!mux_session_detail::message_allowed(kind, protocol_minor_)) {
+        reset_stream(stream_id);
+        return false;
+    }
     const std::vector<std::uint8_t> encoded =
-        remote_exec::mux::encode_envelope(kind, string_bytes(body));
+        mux_session_detail::encode_protocol_envelope(kind, body, protocol_minor_);
     if (encoded.empty()) {
         reset_stream(stream_id);
         return false;
@@ -651,14 +649,21 @@ bool MuxForwardManager::Impl::send_datagram(
     const std::string& peer,
     const std::vector<std::uint8_t>& data
 ) {
+    if (!mux_session_detail::message_allowed(MessageKind::DatagramHeader, protocol_minor_)
+        || !mux_session_detail::message_allowed(MessageKind::RawData, protocol_minor_)) {
+        reset_stream(stream_id);
+        return false;
+    }
     remote_exec::wire::DatagramHeader header;
     header.peer = peer;
     header.length = static_cast<std::uint32_t>(data.size());
-    const Json json = remote_exec::wire::encode(header);
-    std::vector<std::uint8_t> encoded_header =
-        remote_exec::mux::encode_envelope(MessageKind::DatagramHeader, string_bytes(json.dump()));
+    std::vector<std::uint8_t> encoded_header = mux_session_detail::encode_protocol_envelope(
+        MessageKind::DatagramHeader,
+        remote_exec::id_tlv::encode(header, protocol_minor_),
+        protocol_minor_
+    );
     std::vector<std::uint8_t> encoded_data =
-        remote_exec::mux::encode_envelope(MessageKind::RawData, data);
+        mux_session_detail::encode_protocol_envelope(MessageKind::RawData, data, protocol_minor_);
     if (encoded_header.empty() || encoded_data.empty()) {
         return false;
     }
@@ -674,8 +679,10 @@ bool MuxForwardManager::Impl::send_datagram(
 
 void MuxForwardManager::set_owner(
     const std::string& broker_id,
-    const std::shared_ptr<MuxOwnership>& ownership
+    const std::shared_ptr<MuxOwnership>& ownership,
+    std::uint16_t protocol_minor
 ) {
+    impl_->protocol_minor_ = protocol_minor;
     impl_->broker_id = broker_id;
     impl_->ownership = ownership;
 }
@@ -1183,8 +1190,8 @@ bool MuxForwardManager::Impl::register_udp_listener(
     accept.forward_id = entry->forward_id;
     accept.stream_seq = 0U;
     accept.peer = std::string();
-    const Json accept_json = remote_exec::wire::encode(accept);
-    if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_json.dump(), false)) {
+    const auto accept_body = remote_exec::id_tlv::encode(accept, protocol_minor_);
+    if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_body, false)) {
         entry->udp_socket.reset();
 
         if (error != nullptr) {
@@ -1319,8 +1326,8 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
         accept.stream_seq = entry->next_stream_seq++;
         accept.peer =
             printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
-        const Json accept_json = remote_exec::wire::encode(accept);
-        if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_json.dump(), false)) {
+        const auto accept_body = remote_exec::id_tlv::encode(accept, protocol_minor_);
+        if (!send_envelope(stream_id, MessageKind::ForwardAccept, accept_body, false)) {
             close_tcp_relay(relay, true);
         }
     }
@@ -1807,7 +1814,13 @@ void MuxForwardManager::Impl::udp_stream_data(
         std::vector<std::uint8_t> body;
         std::size_t consumed = 0U;
         const remote_exec::mux::EnvelopeStatus status =
-            remote_exec::mux::decode_envelope_status(relay->input, &kind, &body, &consumed);
+            mux_session_detail::decode_protocol_envelope(
+                relay->input,
+                protocol_minor_,
+                &kind,
+                &body,
+                &consumed
+            );
         if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
             return;
         }
@@ -1822,12 +1835,11 @@ void MuxForwardManager::Impl::udp_stream_data(
         );
 
         if (kind == MessageKind::DatagramHeader) {
-            Json parsed = Json::parse(bytes_string(body), nullptr, false);
             remote_exec::wire::DatagramHeader header;
             std::string error;
-            if (!relay->pending_peer.empty() || parsed.is_discarded()
-                || !remote_exec::wire::decode(parsed, &header, &error) || header.peer.empty()
-                || header.length > FORWARD_UDP_BUFFER) {
+            if (!relay->pending_peer.empty()
+                || !remote_exec::id_tlv::decode(body, &header, protocol_minor_, &error)
+                || header.peer.empty() || header.length > FORWARD_UDP_BUFFER) {
                 reset_stream(relay->stream_id);
                 close_udp_relay(relay, false);
                 return;

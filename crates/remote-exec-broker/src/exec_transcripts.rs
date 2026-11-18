@@ -1695,7 +1695,7 @@ mod tests {
         SessionStore,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let sessions = SessionStore::load(root.path().join("sessions.json"), "broker-test", 64)
+        let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
             .await
             .unwrap();
         let record = sessions

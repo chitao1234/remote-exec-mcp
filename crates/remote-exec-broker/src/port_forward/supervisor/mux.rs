@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use remote_exec_mux::write_json;
+use remote_exec_mux::{FrameError, FrameRead, FrameWrite, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::port_forward::{
     ForwardId, PortForwardProtoError, ensure_nonzero_connect_endpoint, normalize_endpoint,
 };
@@ -15,7 +16,7 @@ use remote_exec_proto::public::{
 };
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
+    DatagramHeader, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -333,7 +334,7 @@ async fn prepare_pair(
             stream_seq: 0,
             peer: String::new(),
         };
-        write_json(&mut dialed, MessageKind::ForwardDial, &dial).await?;
+        write_message(&mut dialed, MessageKind::ForwardDial, &dial).await?;
         Ok(Some(PreparedUdp {
             accepted: accepted.stream,
             dialed,
@@ -645,7 +646,7 @@ async fn run_relay(
                         stream_seq: inbound.accept.stream_seq,
                         peer: inbound.accept.peer,
                     };
-                    let writing = write_json(&mut dialed, MessageKind::ForwardDial, &dial);
+                    let writing = write_message(&mut dialed, MessageKind::ForwardDial, &dial);
                     let written = tokio::select! {
                         _ = relay_cancel.cancelled() => return,
                         written = writing => written,
@@ -686,7 +687,7 @@ async fn run_relay(
                 return RelayEnd::LinkLost;
             };
             let dial_abort = dialed.take_abort_guard();
-            let copying = tokio::io::copy_bidirectional(&mut accepted, &mut dialed);
+            let copying = relay_udp_lane(&mut accepted, &mut dialed);
             tokio::pin!(copying);
             loop {
                 tokio::select! {
@@ -710,9 +711,172 @@ async fn run_relay(
     }
 }
 
+/// Equal-minor lanes can preserve the framed bytes directly. Different peers
+/// need typed headers encoded for their own minor; datagram payloads stay raw.
+async fn relay_udp_lane<A, B>(left: &mut A, right: &mut B) -> anyhow::Result<()>
+where
+    A: FrameRead + FrameWrite + tokio::io::AsyncRead + tokio::io::AsyncWrite,
+    B: FrameRead + FrameWrite + tokio::io::AsyncRead + tokio::io::AsyncWrite,
+{
+    if FrameRead::protocol_minor(left) == FrameRead::protocol_minor(right) {
+        tokio::io::copy_bidirectional(left, right).await?;
+        return Ok(());
+    }
+    let mut to_right = UdpDirection::default();
+    let mut to_left = UdpDirection::default();
+    std::future::poll_fn(|cx| {
+        let right_done = poll_udp_direction(left, right, &mut to_right, cx)?;
+        let left_done = poll_udp_direction(right, left, &mut to_left, cx)?;
+        if matches!(right_done, std::task::Poll::Ready(true))
+            && matches!(left_done, std::task::Poll::Ready(true))
+        {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+#[derive(Default)]
+enum UdpDirection {
+    #[default]
+    Header,
+    Payload(u32),
+    Ending,
+    Closed,
+}
+
+fn poll_udp_direction<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    state: &mut UdpDirection,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<anyhow::Result<bool>>
+where
+    R: FrameRead,
+    W: FrameWrite + tokio::io::AsyncWrite,
+{
+    use std::pin::Pin;
+    use std::task::{Poll, ready};
+    if matches!(state, UdpDirection::Closed) {
+        return Poll::Ready(Ok(true));
+    }
+    // Bound work per wake without adding a timer or a per-lane worker.
+    for _ in 0..64 {
+        if writer.frame_pending() {
+            ready!(Pin::new(&mut *writer).poll_flush_frame(cx))?;
+        }
+        if matches!(state, UdpDirection::Ending) {
+            ready!(Pin::new(&mut *writer).poll_shutdown(cx))?;
+            *state = UdpDirection::Closed;
+            return Poll::Ready(Ok(true));
+        }
+        let (kind, body) = match ready!(Pin::new(&mut *reader).poll_frame(cx)) {
+            Ok(frame) => frame,
+            Err(FrameError::Eof) if matches!(state, UdpDirection::Header) => {
+                *state = UdpDirection::Ending;
+                continue;
+            }
+            Err(error) => return Poll::Ready(Err(error.into())),
+        };
+        let body = match kind {
+            MessageKind::DatagramHeader if matches!(state, UdpDirection::Header) => {
+                let header: DatagramHeader = value::decode(&body, reader.protocol_minor())?;
+                if header.length > 65_536 {
+                    return Poll::Ready(Err(anyhow::anyhow!("UDP datagram is too large")));
+                }
+                *state = UdpDirection::Payload(header.length);
+                value::encode(&header, writer.protocol_minor())?
+            }
+            MessageKind::RawData => {
+                let UdpDirection::Payload(length) = *state else {
+                    return Poll::Ready(Err(anyhow::anyhow!("UDP payload has no header")));
+                };
+                if body.len() != length as usize {
+                    return Poll::Ready(Err(anyhow::anyhow!("UDP datagram length mismatch")));
+                }
+                *state = UdpDirection::Header;
+                body
+            }
+            _ => return Poll::Ready(Err(anyhow::anyhow!("unexpected UDP lane frame"))),
+        };
+        writer.enqueue_frame(kind, &body)?;
+    }
+    cx.waker().wake_by_ref();
+    Poll::Pending
+}
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn different_minor_udp_lanes_relay_both_directions_after_a_half_close() {
+        use remote_exec_mux::{Framed, read_frame, write_frame, write_message};
+        use tokio::io::AsyncWriteExt;
+        let (left_user, left_relay) = tokio::io::duplex(8);
+        let (right_user, right_relay) = tokio::io::duplex(8);
+        let relay = tokio::spawn(async move {
+            relay_udp_lane(
+                &mut Framed::new(left_relay).with_protocol_minor(0),
+                &mut Framed::new(right_relay).with_protocol_minor(1),
+            )
+            .await
+            .unwrap();
+        });
+        let left = async move {
+            let mut peer = Framed::new(left_user).with_protocol_minor(0);
+            write_message(
+                &mut peer,
+                MessageKind::DatagramHeader,
+                &DatagramHeader {
+                    peer: "127.0.0.1:7".into(),
+                    length: 3,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut peer, MessageKind::RawData, b"one")
+                .await
+                .unwrap();
+            peer.shutdown().await.unwrap();
+            let (kind, body) = read_frame(&mut peer).await.unwrap();
+            assert_eq!(kind, MessageKind::DatagramHeader);
+            let header: DatagramHeader = value::decode(&body, 0).unwrap();
+            assert_eq!(header.length, 3);
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap(),
+                (MessageKind::RawData, b"two".to_vec())
+            );
+            assert!(matches!(read_frame(&mut peer).await, Err(FrameError::Eof)));
+        };
+        let right = async move {
+            let mut peer = Framed::new(right_user).with_protocol_minor(1);
+            let (kind, body) = read_frame(&mut peer).await.unwrap();
+            assert_eq!(kind, MessageKind::DatagramHeader);
+            let header: DatagramHeader = value::decode(&body, 1).unwrap();
+            assert_eq!(header.length, 3);
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap(),
+                (MessageKind::RawData, b"one".to_vec())
+            );
+            assert!(matches!(read_frame(&mut peer).await, Err(FrameError::Eof)));
+            write_message(&mut peer, MessageKind::DatagramHeader, &header)
+                .await
+                .unwrap();
+            write_frame(&mut peer, MessageKind::RawData, b"two")
+                .await
+                .unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(left, right);
+            relay.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn same_target_different_instances_remove_the_instance_that_actually_registered() {

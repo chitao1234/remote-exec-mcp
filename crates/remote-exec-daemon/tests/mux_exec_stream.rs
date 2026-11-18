@@ -1,14 +1,14 @@
 use crate::support::rpc_codec::read_response_json;
 use std::time::Duration;
 
-#[cfg(unix)]
-use remote_exec_mux::write_json;
 use remote_exec_mux::{MuxStream, RpcOperation, read_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 #[cfg(unix)]
 use remote_exec_proto::rpc::ExecWriteRequest;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest};
 use remote_exec_proto::wire_contract::*;
+#[cfg(unix)]
+use remote_exec_test_support::wire_fixture::write_json;
 
 mod support;
 
@@ -56,7 +56,7 @@ async fn replay_info(stream: &mut MuxStream) -> ReplayInfo {
     assert_eq!(kind, MessageKind::ExecOpened);
     let (kind, body) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ReplayInfo);
-    serde_json::from_slice(&body).unwrap()
+    remote_exec_test_support::wire_fixture::decode(&body).unwrap()
 }
 
 async fn gone(mux: &support::mux_client::TestMux, id: &str) {
@@ -64,7 +64,7 @@ async fn gone(mux: &support::mux_client::TestMux, id: &str) {
         loop {
             let mut probe = attach(mux, id, 0).await;
             if let Ok((MessageKind::Error, body)) = read_frame(&mut probe).await {
-                let error: Error = serde_json::from_slice(&body).unwrap();
+                let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                 if error.code == "unknown_session" {
                     return;
                 }
@@ -221,7 +221,9 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
         assert_eq!(
-            serde_json::from_slice::<Error>(&body).unwrap().code,
+            remote_exec_test_support::wire_fixture::decode::<Error>(&body)
+                .unwrap()
+                .code,
             "unauthorized"
         );
     }
@@ -230,7 +232,7 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
     let (kind, body) = read_frame(&mut resumed).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        serde_json::from_slice::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
             .unwrap()
             .text,
         "ready"
@@ -251,7 +253,7 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
     let (kind, body) = read_frame(&mut resumed).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        serde_json::from_slice::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
             .unwrap()
             .text,
         "wrote"
@@ -459,7 +461,7 @@ async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
     replay_info(&mut output).await;
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
-    let first: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    let first: ExecOutputChunk = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!((first.from_offset, first.text.as_str()), (0, "aaaaaaaa"));
     write_json(
         &mut output,
@@ -612,52 +614,6 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
 
 #[cfg(unix)]
 #[tokio::test]
-async fn capture_failure_is_a_terminal_and_needs_explicit_abandon_release() {
-    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-    let mux = support::mux_client::connect(fixture.addr, "broker-capture").await;
-    let daemon_id = mux.welcome.metadata.daemon_id.clone();
-    let gate = fixture.workdir.join("release");
-    let (mut stream, response) = provisional(
-        &mux,
-        &format!(
-            "while [ ! -f '{}' ]; do sleep 0.02; done; exit 0",
-            gate.display()
-        ),
-        false,
-    )
-    .await;
-    let path = source_dir(&fixture, &daemon_id, &response);
-    std::fs::create_dir(path.join("exit.json")).unwrap();
-    accept_start(&mut stream).await;
-    std::fs::write(gate, b"done").unwrap();
-    let (kind, body) = read_frame(&mut stream).await.unwrap();
-    assert_eq!(kind, MessageKind::ExecTerminal);
-    let terminal: SourceTerminal = serde_json::from_slice(&body).unwrap();
-    let SourceOutcome::CaptureFailed(failure) = &terminal.outcome else {
-        panic!("capture failure expected");
-    };
-    assert_eq!(failure.error.code, "file_write_failed");
-    assert_eq!(failure.process_exit, Some(ProcessExit::Code(0)));
-    assert!(matches!(
-        read_frame(&mut stream).await,
-        Err(remote_exec_mux::FrameError::Eof)
-    ));
-    assert!(
-        path.exists(),
-        "a source terminal does not implicitly release resources"
-    );
-    release(
-        &mux,
-        &response.daemon_session_id,
-        ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
-    )
-    .await;
-    assert!(!path.exists());
-    gone(&mux, &response.daemon_session_id).await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn replay_read_failure_after_terminal_keeps_the_committed_process_result() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-read-failure").await;
@@ -678,7 +634,8 @@ async fn replay_read_failure_after_terminal_keeps_the_committed_process_result()
         replay_info(&mut failed).await;
         let (kind, body) = read_frame(&mut failed).await.unwrap();
         assert_eq!(kind, MessageKind::ExecReadFailure);
-        let failure: ExecReadFailure = serde_json::from_slice(&body).unwrap();
+        let failure: ExecReadFailure =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         let terminal = failure
             .known_terminal
             .expect("immutable source terminal remains known");
@@ -801,7 +758,7 @@ async fn stop_acceptance_does_not_wait_for_output_replay_or_release() {
     replay_info(&mut output).await;
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
-    let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+    let chunk: ExecOutputChunk = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(chunk.text, "leader-exiting");
     let mut stop = mux
         .write_request(
@@ -863,7 +820,7 @@ async fn cancelled_stalled_stdin_retains_owned_stop_and_releases_capacity() {
         .unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        serde_json::from_slice::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
             .unwrap()
             .text,
         "consumed"

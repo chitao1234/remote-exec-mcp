@@ -348,9 +348,10 @@ fn owner_ended(identity: &Identity) -> DomainError {
 mod tests {
     use super::*;
     use crate::daemon_link::health_tests::peer_link;
-    use remote_exec_mux::{read_frame, write_json};
+    use remote_exec_mux::read_frame;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::{ForwardRemove, ForwardRemoveAck};
+    use remote_exec_test_support::wire_fixture::write_json;
 
     fn work(id: &str, record: Arc<ForwardRecordPermit>) -> CleanupWork {
         CleanupWork {
@@ -409,7 +410,7 @@ mod tests {
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardRemove);
         assert_eq!(
-            serde_json::from_slice::<ForwardRemove>(&body)
+            remote_exec_test_support::wire_fixture::decode::<ForwardRemove>(&body)
                 .unwrap()
                 .forward_id,
             "one"
@@ -447,7 +448,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (_, body) = read_frame(&mut stream).await.unwrap();
-            let removal: ForwardRemove = serde_json::from_slice(&body).unwrap();
+            let removal: ForwardRemove =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             if removal.forward_id == "sibling" {
                 acknowledge(&mut stream, "sibling").await;
             } else {

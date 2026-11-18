@@ -11,20 +11,22 @@
 #else
 #include <unistd.h>
 #endif
-#include <sstream>
 #include <vector>
 
-#include "core/json_value.h"
 #include "core/logging.h"
 #include "core/utf8_text.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 
 namespace {
 
 const std::string LOG_SUFFIX(".log");
-const std::string METADATA_SUFFIX(".json");
+const std::string METADATA_SUFFIX(".tlv");
+// C++ timestamps are monotonic, so this is deliberately a distinct private
+// schema from Rust transcript sidecars. It is independent of the wire version.
+const char METADATA_MAGIC[8] = {'R', 'E', 'X', 'T', 'R', 'S', 'C', 0};
+const std::uint16_t METADATA_MAJOR = 1U;
 
 // Own only a file successfully opened by this operation. The stream is
 // declared after this guard, so Windows closes it before removing the path.
@@ -74,7 +76,7 @@ bool read_file_size(const std::string& path, std::uint64_t* size) {
     return true;
 }
 
-bool read_metadata_text(const std::string& path, std::string* text) {
+bool read_metadata_bytes(const std::string& path, std::string* text) {
     FILE* file = path_utils::open_file(path, "rb");
     if (file == nullptr) {
         return false;
@@ -83,6 +85,10 @@ bool read_metadata_text(const std::string& path, std::string* text) {
     char buffer[4096];
     for (;;) {
         const std::size_t read = std::fread(buffer, 1U, sizeof(buffer), file);
+        if (text->size() + read > remote_exec::id_tlv::store::MAX_METADATA_BYTES) {
+            std::fclose(file);
+            return false;
+        }
         text->append(buffer, read);
         if (read < sizeof(buffer)) {
             break;
@@ -586,8 +592,8 @@ bool TranscriptStore::seal_locked(
         }
     }
     if (entry.seal) {
-        if (remote_exec::wire::encode(*entry.seal).dump()
-            != remote_exec::wire::encode(value).dump()) {
+        if (remote_exec::id_tlv::encode(*entry.seal, 0U)
+            != remote_exec::id_tlv::encode(value, 0U)) {
             if (error)
                 *error = "conflicting transcript seal";
             return false;
@@ -632,55 +638,74 @@ void TranscriptStore::load_existing() {
         if (!info.is_regular_file) {
             continue;
         }
+        if (info.name.compare(0U, 8U, "session-") == 0 && info.name.size() >= 5U
+            && info.name.compare(info.name.size() - 5U, 5U, ".json") == 0)
+            throw std::runtime_error(
+                "unsupported transcript metadata format; explicit migration required"
+            );
         if (info.name.size() <= METADATA_SUFFIX.size()
             || info.name.compare(
                    info.name.size() - METADATA_SUFFIX.size(),
                    METADATA_SUFFIX.size(),
                    METADATA_SUFFIX
-               ) != 0) {
+               ) != 0)
             continue;
-        }
         const std::string path = path_utils::join_path(config_.dir, info.name);
-        std::string text;
-        if (!read_metadata_text(path, &text)) {
-            continue;
-        }
-        const Json parsed = Json::parse(text, nullptr, false);
-        if (parsed.is_discarded() || !parsed.is_object()) {
-            continue;
-        }
+        std::string bytes;
+        if (!read_metadata_bytes(path, &bytes))
+            throw std::runtime_error("failed to read transcript metadata `" + path + "`");
         const auto holder = std::make_shared<Entry>();
         Entry& entry = *holder;
-        entry.id = parsed.value("id", std::string());
-        if (entry.id.empty()) {
-            continue;
-        }
+        remote_exec::id_tlv::View body;
+        std::string error;
+        if (!remote_exec::id_tlv::store::decode_file(
+                bytes,
+                METADATA_MAGIC,
+                METADATA_MAJOR,
+                &entry.schema_minor,
+                &body,
+                &error
+            )
+            || !entry.persistent_fields.read(body, &error))
+            throw std::runtime_error(error + " in `" + path + "`");
+        const auto& fields = entry.persistent_fields;
+        if (!fields.get(1U, &entry.id, &error) || entry.id.empty()
+            || !fields.get(2U, &entry.total_bytes, &error)
+            || !fields.get(3U, &entry.earliest_offset, &error)
+            || !fields.get(5U, &entry.created_at_ms, &error)
+            || !fields.get(6U, &entry.last_touched_ms, &error))
+            throw std::runtime_error("invalid transcript metadata: " + error);
         entry.path = session_path(config_, entry.id);
-        entry.total_bytes = parsed.value("total_bytes", 0ULL);
-        entry.earliest_offset = parsed.value("earliest_offset", 0ULL);
-        if (parsed.contains("seal")) {
+        if (metadata_path(config_, entry.id) != path)
+            throw std::runtime_error("transcript metadata ID does not match its filename");
+        if (fields.has(4U)) {
             remote_exec::wire::TranscriptSeal seal;
-            std::string error;
-            if (!remote_exec::wire::decode(parsed["seal"], &seal, &error))
-                continue;
+            if (!fields.get(4U, &seal, &error))
+                throw std::runtime_error("invalid transcript seal: " + error);
             entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(seal);
         }
-        entry.created_at_ms = parsed.value("created_at_ms", 0ULL);
-        entry.last_touched_ms = parsed.value("last_touched_ms", entry.created_at_ms);
-        const Json gaps = parsed.value("gaps", Json::array());
-        if (gaps.is_array()) {
-            for (std::size_t gap_index = 0U; gap_index < gaps.size(); ++gap_index) {
-                const Json& gap = gaps[gap_index];
-                if (!gap.is_object()) {
-                    continue;
-                }
-                entry.gaps.push_back(TranscriptGap(
-                    gap.value("from_offset", 0ULL),
-                    gap.value("to_offset", 0ULL),
-                    gap.value("reason", std::string())
-                ));
-            }
+        std::vector<std::vector<std::uint8_t>> gaps;
+        if (!fields.get(7U, &gaps, &error))
+            throw std::runtime_error("invalid transcript gaps: " + error);
+        std::uint64_t previous = entry.earliest_offset;
+        for (const auto& bytes : gaps) {
+            TranscriptGap gap;
+            if (!gap.persistent_fields
+                     .read(remote_exec::id_tlv::View{bytes.data(), bytes.size()}, &error)
+                || !gap.persistent_fields.get(1U, &gap.from_offset, &error)
+                || !gap.persistent_fields.get(2U, &gap.to_offset, &error)
+                || !gap.persistent_fields.get(3U, &gap.reason, &error) || gap.from_offset < previous
+                || gap.to_offset <= gap.from_offset || gap.to_offset > entry.total_bytes)
+                throw std::runtime_error("invalid transcript gap mapping: " + error);
+            previous = gap.to_offset;
+            for (std::uint32_t id = 1U; id <= 3U; ++id)
+                gap.persistent_fields.remove(id);
+            entry.gaps.push_back(std::move(gap));
         }
+        // Preserve unknown fields and the immutable seal, not a second copy
+        // of the known identity, offsets and complete gap list.
+        for (const auto id : {1U, 2U, 3U, 5U, 6U, 7U})
+            entry.persistent_fields.remove(id);
         std::uint64_t file_size = 0U;
         path_utils::PathMetadata file_metadata;
         if (!path_utils::path_metadata(entry.path, &file_metadata)
@@ -788,29 +813,38 @@ bool TranscriptStore::rotate_to(
 
 bool TranscriptStore::persist(Entry& entry) const {
     entry.checkpoint_pending = true;
-    std::string text;
+    std::string bytes;
     try {
-        std::ostringstream out;
-        out << "{\"id\":" << Json(entry.id).dump() << ",\"path\":" << Json(entry.path).dump()
-            << ",\"total_bytes\":" << entry.total_bytes
-            << ",\"earliest_offset\":" << entry.earliest_offset
-            << (entry.seal ? ",\"seal\":" + remote_exec::wire::encode(*entry.seal).dump()
-                           : std::string())
-            << ",\"created_at_ms\":" << entry.created_at_ms
-            << ",\"last_touched_ms\":" << entry.last_touched_ms << ",\"gaps\":[";
-        for (std::size_t i = 0U; i < entry.gaps.size(); ++i) {
-            if (i > 0U) {
-                out << ",";
-            }
-            out << "{\"from_offset\":" << entry.gaps[i].from_offset
-                << ",\"to_offset\":" << entry.gaps[i].to_offset
-                << ",\"reason\":" << Json(entry.gaps[i].reason).dump() << "}";
+        // Explicit IDs: 1 identity, 2 total logical bytes, 3 retained base,
+        // 4 seal, 5 creation time, 6 last touch, 7 gap records. Gaps use
+        // 1 from, 2 to, 3 reason. Paths derive from the native config directory.
+        auto fields = entry.persistent_fields;
+        fields.set(1U, entry.id);
+        fields.set(2U, entry.total_bytes);
+        fields.set(3U, entry.earliest_offset);
+        if (entry.seal)
+            fields.set(4U, *entry.seal);
+        else
+            fields.remove(4U);
+        fields.set(5U, entry.created_at_ms);
+        fields.set(6U, entry.last_touched_ms);
+        std::vector<std::vector<std::uint8_t>> gaps;
+        for (const auto& gap : entry.gaps) {
+            auto fields = gap.persistent_fields;
+            fields.set(1U, gap.from_offset);
+            fields.set(2U, gap.to_offset);
+            fields.set(3U, gap.reason);
+            gaps.push_back(fields.bytes());
         }
-        out << "]}";
-        text = out.str();
-    } catch (const Json::exception& error) {
-        // Serialization failure follows the same commit/rollback boundary as
-        // a failed metadata write; invalid UTF-8 is never silently replaced.
+        fields.set_raw(7U, remote_exec::id_tlv::encode(gaps, 0U));
+        bytes = remote_exec::id_tlv::store::encode_file(
+            METADATA_MAGIC,
+            METADATA_MAJOR,
+            entry.schema_minor,
+            fields.bytes()
+        );
+    } catch (const std::exception& error) {
+        // Encoding and I/O failures share the existing checkpoint rollback.
         log_message(
             LOG_WARN,
             "transcript",
@@ -824,7 +858,7 @@ bool TranscriptStore::persist(Entry& entry) const {
     if (!metadata) {
         return false;
     }
-    metadata.write(text.data(), static_cast<std::streamsize>(text.size()));
+    metadata.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (!metadata) {
         metadata.close();
         path_utils::remove_path(temp);

@@ -5,7 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use remote_exec_proto::id_tlv::{
+    store::{self, Record},
+    value::{self, Binary},
+};
 use remote_exec_proto::wire_contract::{BrokerCompletion, SourceOutcome, TranscriptSeal};
+
+// Rust-private archive metadata uses Unix timestamps; C++ has a distinct magic
+// because its retained timestamps and filesystem representation differ.
+const METADATA_MAGIC: &[u8; 8] = b"REXTRSR\0";
+const METADATA_MAJOR: u16 = 1;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -72,6 +81,8 @@ pub struct TranscriptGap {
     pub from_offset: u64,
     pub to_offset: u64,
     pub reason: TranscriptGapReason,
+    #[serde(skip)]
+    persistent_fields: Record,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +116,7 @@ pub struct TranscriptAppendResult {
     pub rotations: Vec<TranscriptRotation>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 struct Entry {
     id: String,
     path: PathBuf,
@@ -115,15 +126,13 @@ struct Entry {
     created_at_ms: u64,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
-    #[serde(skip)]
+    schema_minor: u16,
+    persistent_fields: Record,
     output: Option<TranscriptOutput>,
-    #[serde(skip)]
     removed: bool,
     // A failed structural checkpoint is retried before any further payload.
-    #[serde(skip)]
     checkpoint_pending: bool,
     // Present only while accepted file work may outlive its waiting future.
-    #[serde(skip)]
     pending_append_end: Option<u64>,
 }
 
@@ -286,6 +295,8 @@ impl TranscriptStore {
                         created_at_ms: now,
                         last_touched_ms: now,
                         gaps: Vec::new(),
+                        schema_minor: 0,
+                        persistent_fields: Record::default(),
                         output: None,
                         removed: false,
                         checkpoint_pending: false,
@@ -529,6 +540,7 @@ impl TranscriptStore {
                     from_offset: from,
                     to_offset,
                     reason,
+                    persistent_fields: Record::default(),
                 });
             }
             entry.total_bytes = to_offset;
@@ -872,11 +884,36 @@ impl TranscriptStore {
         let mut dir = tokio::fs::read_dir(&self.config.dir).await?;
         while let Some(file) = dir.next_entry().await? {
             let path = file.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            if extension == Some("json")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("session-"))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported transcript metadata format in `{}`; existing records require explicit migration",
+                        path.display()
+                    ),
+                ));
+            }
+            if extension != Some("tlv") {
                 continue;
             }
-            let bytes = tokio::fs::read(&path).await?;
-            if let Ok(mut entry) = serde_json::from_slice::<Entry>(&bytes) {
+            let read_path = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || store::read_file(&read_path))
+                .await
+                .map_err(std::io::Error::other)??;
+            {
+                let mut entry = decode_entry(&bytes, &self.config.dir)?;
+                if metadata_path(&self.config.dir, &entry.id) != path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "transcript metadata ID does not match its filename",
+                    ));
+                }
                 entry
                     .gaps
                     .retain(|gap| gap.to_offset > entry.earliest_offset);
@@ -1000,7 +1037,7 @@ fn remove_entry_files(dir: &Path, entry: &Entry) -> std::io::Result<()> {
         &entry.path,
         &metadata,
         &entry.path.with_extension("log.tmp"),
-        &metadata.with_extension("json.tmp"),
+        &metadata.with_extension("tlv.tmp"),
     ] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -1065,11 +1102,128 @@ fn compact_entry(dir: &Path, entry: &mut Entry, target: u64) -> std::io::Result<
     Ok(before.saturating_sub(retained_bytes(entry)))
 }
 
+// Entry IDs: 1 identity, 2 total logical bytes, 3 retained base, 4 seal,
+// 5 creation time, 6 last touch, 7 gap records. Gap IDs: 1 from, 2 to, 3 reason.
+// The .log path is derived locally; output bytes never enter the metadata codec.
+fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
+    let mut fields = entry.persistent_fields.clone();
+    fields.set(1, &entry.id)?;
+    fields.set(2, &entry.total_bytes)?;
+    fields.set(3, &entry.earliest_offset)?;
+    if let Some(seal) = &entry.seal {
+        fields.set(4, seal)?;
+    } else {
+        fields.remove(4);
+    }
+    fields.set(5, &entry.created_at_ms)?;
+    fields.set(6, &entry.last_touched_ms)?;
+    let gaps = entry
+        .gaps
+        .iter()
+        .map(|gap| {
+            let mut fields = gap.persistent_fields.clone();
+            fields.set(1, &gap.from_offset)?;
+            fields.set(2, &gap.to_offset)?;
+            fields.set(
+                3,
+                &match gap.reason {
+                    TranscriptGapReason::TranscriptTrim => 1u8,
+                    TranscriptGapReason::ReplayOverflow => 2u8,
+                    TranscriptGapReason::SinkOutage => 3u8,
+                },
+            )?;
+            Ok(Binary(fields.encode()?))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    fields.set_raw(7, value::encode(&gaps, 0).map_err(std::io::Error::other)?);
+    store::encode_file(
+        METADATA_MAGIC,
+        METADATA_MAJOR,
+        entry.schema_minor,
+        &fields.encode()?,
+    )
+}
+fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
+    let (schema_minor, body) = store::decode_file(bytes, METADATA_MAGIC, METADATA_MAJOR)?;
+    let fields = Record::decode(body)?;
+    let id: String = fields.required(1)?;
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid transcript metadata ID",
+        ));
+    }
+    let mut gaps = Vec::new();
+    for gap in fields.required::<Vec<Binary>>(7)? {
+        let fields = Record::decode(&gap.0)?;
+        let reason = match fields.required::<u8>(3)? {
+            1 => TranscriptGapReason::TranscriptTrim,
+            2 => TranscriptGapReason::ReplayOverflow,
+            3 => TranscriptGapReason::SinkOutage,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unknown transcript gap reason",
+                ));
+            }
+        };
+        let mut gap = TranscriptGap {
+            from_offset: fields.required(1)?,
+            to_offset: fields.required(2)?,
+            reason,
+            persistent_fields: fields,
+        };
+        for id in 1..=3 {
+            gap.persistent_fields.remove(id);
+        }
+        gaps.push(gap);
+    }
+    let total_bytes = fields.required(2)?;
+    let earliest_offset = fields.required(3)?;
+    let mut end = earliest_offset;
+    for gap in &gaps {
+        if gap.from_offset < end || gap.to_offset <= gap.from_offset || gap.to_offset > total_bytes
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid transcript gap mapping",
+            ));
+        }
+        end = gap.to_offset;
+    }
+    if earliest_offset > total_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid transcript retained base",
+        ));
+    }
+    let mut entry = Entry {
+        path: dir.join(format!("session-{id}.log")),
+        id,
+        total_bytes,
+        earliest_offset,
+        seal: fields.optional(4)?,
+        created_at_ms: fields.required(5)?,
+        last_touched_ms: fields.required(6)?,
+        gaps,
+        schema_minor,
+        persistent_fields: fields,
+        output: None,
+        removed: false,
+        checkpoint_pending: false,
+        pending_append_end: None,
+    };
+    for id in [1, 2, 3, 5, 6, 7] {
+        entry.persistent_fields.remove(id);
+    }
+    Ok(entry)
+}
+
 fn checkpoint_entry(dir: &Path, entry: &mut Entry) -> std::io::Result<()> {
     entry.checkpoint_pending = true;
-    let bytes = serde_json::to_vec(&*entry).map_err(std::io::Error::other)?;
+    let bytes = encode_entry(entry)?;
     let metadata = metadata_path(dir, &entry.id);
-    let temporary = metadata.with_extension("json.tmp");
+    let temporary = metadata.with_extension("tlv.tmp");
     std::fs::write(&temporary, bytes)?;
     std::fs::rename(&temporary, &metadata)?;
     entry.checkpoint_pending = false;
@@ -1167,7 +1321,7 @@ fn open_result(entry: &Entry) -> TranscriptOpenResult {
 }
 
 fn metadata_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("session-{id}.json"))
+    dir.join(format!("session-{id}.tlv"))
 }
 
 fn now_ms() -> u64 {
@@ -1181,6 +1335,87 @@ fn now_ms() -> u64 {
 mod tests {
     use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn metadata_preserves_future_minor_fields_and_immutable_seal_payload() {
+        use remote_exec_proto::id_tlv::{
+            store::{self, Record},
+            value::{self, Binary},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let archive = TranscriptStore::open(config.clone()).await.unwrap();
+        archive.open_session("future").await.unwrap();
+        archive.append("future", 0, b"pre").await.unwrap();
+        archive
+            .record_gap("future", 3, 8, TranscriptGapReason::SinkOutage)
+            .await
+            .unwrap();
+        archive.append("future", 8, b"END").await.unwrap();
+        archive.seal("future", &completed_seal(11)).await.unwrap();
+        let path = super::metadata_path(root.path(), "future");
+        let bytes = std::fs::read(&path).unwrap();
+        let (_, body) = store::decode_file(&bytes, super::METADATA_MAGIC, 1).unwrap();
+        let mut fields = Record::decode(body).unwrap();
+        let future = vec![0, 255, 128, 7];
+        fields.set_raw(901, future.clone());
+        let mut seal = Record::decode(&fields.required::<Binary>(4).unwrap().0).unwrap();
+        seal.set_raw(902, future.clone());
+        let seal_bytes = seal.encode().unwrap();
+        fields.set_raw(4, seal_bytes.clone());
+        let mut gaps: Vec<Binary> = fields.required(7).unwrap();
+        let mut gap = Record::decode(&gaps[0].0).unwrap();
+        gap.set_raw(903, future.clone());
+        gaps[0] = Binary(gap.encode().unwrap());
+        fields.set_raw(7, value::encode(&gaps, 0).unwrap());
+        std::fs::write(
+            &path,
+            store::encode_file(super::METADATA_MAGIC, 1, 9, &fields.encode().unwrap()).unwrap(),
+        )
+        .unwrap();
+        drop(archive);
+        let restored = TranscriptStore::open(config).await.unwrap();
+        let opened = restored.open_session("future").await.unwrap();
+        assert_eq!(opened.seal, Some(completed_seal(11)));
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
+        let bytes = std::fs::read(&path).unwrap();
+        let (minor, body) = store::decode_file(&bytes, super::METADATA_MAGIC, 1).unwrap();
+        assert_eq!(minor, 9);
+        let fields = Record::decode(body).unwrap();
+        assert_eq!(fields.required::<Binary>(901).unwrap().0, future);
+        assert_eq!(fields.required::<Binary>(4).unwrap().0, seal_bytes);
+        let gaps: Vec<Binary> = fields.required(7).unwrap();
+        assert_eq!(
+            Record::decode(&gaps[0].0)
+                .unwrap()
+                .required::<Binary>(903)
+                .unwrap()
+                .0,
+            future
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rejects_unknown_major_and_legacy_json_without_replacing_them() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let archive = TranscriptStore::open(config.clone()).await.unwrap();
+        archive.open_session("major").await.unwrap();
+        let path = super::metadata_path(root.path(), "major");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        drop(archive);
+        let error = TranscriptStore::open(config.clone()).await.err().unwrap();
+        assert!(error.to_string().contains("major 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        let legacy = root.path().join("session-old.json");
+        std::fs::write(&legacy, b"{}").unwrap();
+        let error = TranscriptStore::open(config).await.err().unwrap();
+        assert!(error.to_string().contains("explicit migration"));
+        assert_eq!(std::fs::read(legacy).unwrap(), b"{}");
+    }
 
     fn config(root: &std::path::Path) -> TranscriptConfig {
         TranscriptConfig {
@@ -1437,7 +1672,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
         store.open_session("fault").await.unwrap();
-        let temporary = super::metadata_path(root.path(), "fault").with_extension("json.tmp");
+        let temporary = super::metadata_path(root.path(), "fault").with_extension("tlv.tmp");
         std::fs::create_dir(&temporary).unwrap();
         let seal = completed_seal(0);
         assert!(store.seal("fault", &seal).await.is_err());
@@ -1817,7 +2052,7 @@ mod tests {
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
         store.open_session("gap-retry").await.unwrap();
         store.append("gap-retry", 0, b"pre").await.unwrap();
-        let temporary = super::metadata_path(root.path(), "gap-retry").with_extension("json.tmp");
+        let temporary = super::metadata_path(root.path(), "gap-retry").with_extension("tlv.tmp");
         std::fs::create_dir(&temporary).unwrap();
         assert!(
             store
@@ -1901,7 +2136,7 @@ mod tests {
         }
         let data_temp = old.path.with_extension("log.tmp");
         let metadata_temp =
-            super::metadata_path(root.path(), "old-cleanup").with_extension("json.tmp");
+            super::metadata_path(root.path(), "old-cleanup").with_extension("tlv.tmp");
         std::fs::write(&data_temp, b"abandoned").unwrap();
         std::fs::write(&metadata_temp, b"abandoned").unwrap();
         std::fs::remove_file(&blocked.path).unwrap();

@@ -1,6 +1,7 @@
 //! Low-level ID-TLV field framing shared by generated protocol codecs.
 
 pub mod extensions;
+pub mod store;
 pub mod value;
 
 /// Malformed or out-of-bounds ID-TLV data.

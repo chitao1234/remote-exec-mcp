@@ -487,3 +487,13 @@ fn long_incomplete_prefix_can_be_paused_but_is_never_accepted_at_eof() {
         Err(EnvelopeError::InvalidVarint)
     );
 }
+
+#[tokio::test]
+async fn negotiated_minor_survives_stream_split() {
+    let (io, _peer) = tokio::io::duplex(32);
+    let stream = super::Framed::new(io).with_protocol_minor(7);
+    assert_eq!(super::FrameRead::protocol_minor(&stream), 7);
+    let (reader, writer) = stream.into_split();
+    assert_eq!(super::FrameRead::protocol_minor(&reader), 7);
+    assert_eq!(super::FrameWrite::protocol_minor(&writer), 7);
+}

@@ -5,8 +5,6 @@ use std::task::{Context, Poll, ready};
 
 use remote_exec_proto::envelope::{EnvelopeError, decode_length, encode_frame};
 use remote_exec_proto::generated::contract::MessageKind;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A framing or stream-read failure.
@@ -22,6 +20,8 @@ pub enum FrameError {
     InvalidKind,
     #[error("invalid frame length prefix")]
     InvalidVarint,
+    #[error("message {kind:?} is unavailable at protocol minor {minor}")]
+    UnsupportedMinor { kind: MessageKind, minor: u16 },
     #[error("frame encoding failed: {0:?}")]
     Encode(EnvelopeError),
     #[error("a frame is still being sent; finish it before queuing another")]
@@ -34,6 +34,9 @@ pub enum FrameError {
 
 /// A stream whose partial frame receive state outlives the waiting future.
 pub trait FrameRead: Unpin {
+    fn protocol_minor(&self) -> u16 {
+        remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR
+    }
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -42,6 +45,9 @@ pub trait FrameRead: Unpin {
 
 /// A stream whose queued frame and short-write offset outlive waiting futures.
 pub trait FrameWrite: Unpin {
+    fn protocol_minor(&self) -> u16 {
+        remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR
+    }
     /// Enqueue exactly once. A cancelled flush must be resumed with `flush_frame`.
     fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError>;
     fn poll_flush_frame(self: Pin<&mut Self>, cx: &mut Context<'_>)
@@ -72,14 +78,13 @@ pub async fn write_frame<W: FrameWrite + ?Sized>(
     flush_frame(writer).await
 }
 
-pub async fn write_json<W: FrameWrite + ?Sized, T: Serialize>(
+/// Write a typed message using this stream's negotiated protocol minor.
+pub async fn write_message<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::value::Value>(
     writer: &mut W,
     kind: MessageKind,
     value: &T,
 ) -> Result<(), FrameError> {
-    let body = serde_json::to_vec(value)
-        .map_err(|err| FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
-    write_frame(writer, kind, &body).await
+    write_tlv(writer, kind, value, writer.protocol_minor()).await
 }
 
 pub async fn write_tlv<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::value::Value>(
@@ -92,15 +97,6 @@ pub async fn write_tlv<W: FrameWrite + ?Sized, T: remote_exec_proto::id_tlv::val
         FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     })?;
     write_frame(writer, kind, &body).await
-}
-
-pub async fn read_json<R: FrameRead + ?Sized, T: DeserializeOwned>(
-    reader: &mut R,
-) -> Result<(MessageKind, T), FrameError> {
-    let (kind, body) = read_frame(reader).await?;
-    let value = serde_json::from_slice(&body)
-        .map_err(|err| FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
-    Ok((kind, value))
 }
 
 #[derive(Default)]
@@ -267,15 +263,18 @@ impl SendState {
 
 /// A framed stream that may switch to raw byte forwarding at frame boundaries.
 pub struct Framed<S> {
+    protocol_minor: u16,
     inner: S,
     receive: ReceiveState,
     send: SendState,
 }
 pub struct FramedRead<R> {
+    protocol_minor: u16,
     inner: R,
     receive: ReceiveState,
 }
 pub struct FramedWrite<W> {
+    protocol_minor: u16,
     inner: W,
     send: SendState,
 }
@@ -283,10 +282,21 @@ pub struct FramedWrite<W> {
 impl<S> Framed<S> {
     pub fn new(inner: S) -> Self {
         Self {
+            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
             inner,
             receive: ReceiveState::default(),
             send: SendState::default(),
         }
+    }
+
+    /// Bind the immutable connection minor while admitting a newly created stream.
+    pub fn with_protocol_minor(mut self, minor: u16) -> Self {
+        self.protocol_minor = minor;
+        self
+    }
+
+    pub fn protocol_minor(&self) -> u16 {
+        self.protocol_minor
     }
 
     /// Inspect transport lifecycle without consuming or replacing frame state.
@@ -297,6 +307,7 @@ impl<S> Framed<S> {
 impl<R> FramedRead<R> {
     pub fn new(inner: R) -> Self {
         Self {
+            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
             inner,
             receive: ReceiveState::default(),
         }
@@ -305,6 +316,7 @@ impl<R> FramedRead<R> {
 impl<W> FramedWrite<W> {
     pub fn new(inner: W) -> Self {
         Self {
+            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
             inner,
             send: SendState::default(),
         }
@@ -321,10 +333,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
         let (reader, writer) = tokio::io::split(self.inner);
         (
             FramedRead {
+                protocol_minor: self.protocol_minor,
                 inner: reader,
                 receive: self.receive,
             },
             FramedWrite {
+                protocol_minor: self.protocol_minor,
                 inner: writer,
                 send: self.send,
             },
@@ -335,12 +349,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
 macro_rules! frame_read_impl {
     ($name:ident) => {
         impl<R: AsyncRead + Unpin> FrameRead for $name<R> {
+            fn protocol_minor(&self) -> u16 {
+                self.protocol_minor
+            }
             fn poll_frame(
                 self: Pin<&mut Self>,
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
                 let this = self.get_mut();
-                this.receive.poll(&mut this.inner, cx)
+                let (kind, body) = ready!(this.receive.poll(&mut this.inner, cx))?;
+                if kind.since_minor() > this.protocol_minor {
+                    this.receive.failed = true;
+                    return Poll::Ready(Err(FrameError::UnsupportedMinor {
+                        kind,
+                        minor: this.protocol_minor,
+                    }));
+                }
+                Poll::Ready(Ok((kind, body)))
             }
         }
         impl<R: AsyncRead + Unpin> AsyncRead for $name<R> {
@@ -364,7 +389,16 @@ macro_rules! frame_read_impl {
 macro_rules! frame_write_impl {
     ($name:ident) => {
         impl<W: AsyncWrite + Unpin> FrameWrite for $name<W> {
+            fn protocol_minor(&self) -> u16 {
+                self.protocol_minor
+            }
             fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError> {
+                if kind.since_minor() > self.protocol_minor {
+                    return Err(FrameError::UnsupportedMinor {
+                        kind,
+                        minor: self.protocol_minor,
+                    });
+                }
                 self.send.enqueue(kind, body)
             }
             fn poll_flush_frame(

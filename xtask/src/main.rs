@@ -52,6 +52,8 @@ struct ErrorSpec {
 struct MessageSpec {
     name: String,
     id: u8,
+    #[serde(default)]
+    since_minor: u16,
 }
 
 fn main() -> Result<()> {
@@ -184,6 +186,12 @@ fn validate(contract: &Contract) -> Result<()> {
         if message.id == 0 {
             bail!("message `{}` has id 0", message.name);
         }
+        if message.since_minor > contract.protocol.max_minor {
+            bail!(
+                "message `{}` exceeds the supported protocol minor",
+                message.name
+            );
+        }
         if message_ids.insert(message.id, ()).is_some() {
             bail!("duplicate message id {}", message.id);
         }
@@ -227,6 +235,14 @@ fn render_rust(contract: &Contract) -> String {
         out.push_str(&format!(
             "            Self::{} => {},\n",
             message.name, message.id
+        ));
+    }
+    out.push_str("        }\n    }\n\n");
+    out.push_str("    pub fn since_minor(self) -> u16 {\n        match self {\n");
+    for message in &contract.message {
+        out.push_str(&format!(
+            "            Self::{} => {},\n",
+            message.name, message.since_minor
         ));
     }
     out.push_str("        }\n    }\n\n");
@@ -365,6 +381,16 @@ fn render_cpp(contract: &Contract) -> String {
         out.push_str(&format!(
             "        case MessageKind::{}:\n            return {};\n",
             message.name, message.id
+        ));
+    }
+    out.push_str("    }\n    return 0;\n}\n\n");
+    out.push_str(
+        "inline std::uint16_t message_kind_since_minor(MessageKind kind) {\n    switch (kind) {\n",
+    );
+    for message in &contract.message {
+        out.push_str(&format!(
+            "        case MessageKind::{}: return {};\n",
+            message.name, message.since_minor
         ));
     }
     out.push_str("    }\n    return 0;\n}\n\n");
@@ -527,4 +553,21 @@ fn pascal(value: &str) -> String {
 
 fn upper_snake(value: &str) -> String {
     value.to_ascii_uppercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_minor_is_validated_and_generated_for_both_peers() {
+        let mut contract: Contract =
+            toml::from_str(include_str!("../../contract/contract.toml")).unwrap();
+        contract.message[0].since_minor = contract.protocol.max_minor + 1;
+        assert!(validate(&contract).is_err());
+        contract.protocol.max_minor += 1;
+        validate(&contract).unwrap();
+        assert!(render_rust(&contract).contains("pub fn since_minor(self) -> u16"));
+        assert!(render_cpp(&contract).contains("message_kind_since_minor(MessageKind kind)"));
+    }
 }

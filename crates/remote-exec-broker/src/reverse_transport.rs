@@ -567,8 +567,8 @@ mod tests {
         .unwrap();
         let (kind, body) = remote_exec_mux::read_frame(&mut control).await.unwrap();
         assert_eq!(kind, MessageKind::Activate);
-        let activate: Activate = serde_json::from_slice(&body).unwrap();
-        remote_exec_mux::write_json(
+        let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        remote_exec_test_support::wire_fixture::write_json(
             &mut control,
             MessageKind::Activated,
             &Activated {

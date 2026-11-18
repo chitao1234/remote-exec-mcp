@@ -1,5 +1,9 @@
 //! The broker's authority for captured results, caller delivery, and close intent.
 use anyhow::Context;
+use remote_exec_proto::id_tlv::{
+    store::{self, Record},
+    value::{self, Binary},
+};
 use remote_exec_proto::wire_contract::{BrokerCompletion, ExecCloseCause};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,7 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, Notify, watch};
 
-pub(crate) const STORE_VERSION: u32 = 2;
+// Private session metadata has its own schema; it does not negotiate wire versions.
+const STORE_MAGIC: &[u8; 8] = b"REXSESS\0";
+const STORE_MAJOR: u16 = 1;
+pub(crate) const STORE_FILE_NAME: &str = "sessions.tlv";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptEndpoint {
@@ -46,6 +53,8 @@ pub struct SessionRecord {
     pub intent: Option<ExecCloseCause>,
     pub last_used_order: u64,
     pub transcript_endpoint: TranscriptEndpoint,
+    #[serde(skip)]
+    pub(crate) persistent_fields: Record,
 }
 
 impl SessionRecord {
@@ -72,9 +81,10 @@ impl SessionRecord {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct StoreFile {
-    version: u32,
+    schema_minor: u16,
+    persistent_fields: Record,
     broker_id: String,
     sessions: BTreeMap<String, SessionRecord>,
     next_use_order: u64,
@@ -133,9 +143,10 @@ impl Default for SessionStore {
         Self::from_file(
             std::env::temp_dir()
                 .join(format!("broker-sessions-{}", uuid::Uuid::new_v4()))
-                .join("sessions.json"),
+                .join(STORE_FILE_NAME),
             StoreFile {
-                version: STORE_VERSION,
+                schema_minor: 0,
+                persistent_fields: Record::default(),
                 broker_id: "broker-test".into(),
                 sessions: BTreeMap::new(),
                 next_use_order: 0,
@@ -162,46 +173,44 @@ impl SessionStore {
             capacity > 0,
             "session mapping capacity must be greater than zero"
         );
-        let file = match tokio::fs::read(&path).await {
+        let read_path = path.clone();
+        let bytes = tokio::task::spawn_blocking(move || store::read_file(&read_path)).await?;
+        let file = match bytes {
             Ok(bytes) => {
-                let header: serde_json::Value = serde_json::from_slice(&bytes)
-                    .context("parsing broker session metadata header")?;
-                anyhow::ensure!(
-                    header.get("version").and_then(serde_json::Value::as_u64)
-                        == Some(u64::from(STORE_VERSION)),
-                    "unsupported broker session state version in `{}`: expected {}, existing records require explicit migration",
-                    path.display(),
-                    STORE_VERSION
-                );
-                let file: StoreFile = serde_json::from_slice(&bytes).with_context(|| {
+                let file = decode_store(&bytes).with_context(|| {
                     format!("parsing broker session state `{}`", path.display())
                 })?;
-                anyhow::ensure!(
-                    file.version == STORE_VERSION,
-                    "unsupported broker session state version {}",
-                    file.version
-                );
                 anyhow::ensure!(
                     file.broker_id == broker_id,
                     "broker session state belongs to another broker"
                 );
-                for (id, record) in &file.sessions {
-                    anyhow::ensure!(
-                        *id == record.session_id,
-                        "session map key differs from record identity"
-                    );
+                for record in file.sessions.values() {
                     record.validate().with_context(|| {
-                        format!("invalid session `{id}` in `{}`", path.display())
+                        format!(
+                            "invalid session `{}` in `{}`",
+                            record.session_id,
+                            path.display()
+                        )
                     })?;
                 }
                 file
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreFile {
-                version: STORE_VERSION,
-                broker_id: broker_id.into(),
-                sessions: BTreeMap::new(),
-                next_use_order: 0,
-            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A renamed store must never silently discard pre-migration state.
+                let legacy = path.with_extension("json");
+                anyhow::ensure!(
+                    !legacy.exists(),
+                    "unsupported broker session state format in `{}`; existing records require explicit migration",
+                    legacy.display()
+                );
+                StoreFile {
+                    schema_minor: 0,
+                    persistent_fields: Record::default(),
+                    broker_id: broker_id.into(),
+                    sessions: BTreeMap::new(),
+                    next_use_order: 0,
+                }
+            }
             Err(error) => return Err(error.into()),
         };
         Ok(Self::from_file(path, file, capacity))
@@ -571,12 +580,153 @@ impl SessionStore {
             intent: None,
             last_used_order: 0,
             transcript_endpoint,
+            persistent_fields: Record::default(),
         })
         .await
     }
 }
+// Field IDs are explicit and never renumbered. Store: 1 broker, 2 records,
+// 3 usage order. Session: 1 public ID, 2 target, 3 daemon, 4 source ID,
+// 5 instance, 6 command, 7 capture, 8 completion, 9 delivery kind,
+// 10 delivered cursor, 11 close intent, 12 usage order, 13 endpoint kind,
+// 14 endpoint daemon. Unknown fields remain attached to their record.
+fn encode_session(session: &SessionRecord) -> std::io::Result<Binary> {
+    let mut out = session.persistent_fields.clone();
+    out.set(1, &session.session_id)?;
+    out.set(2, &session.target)?;
+    out.set(3, &session.daemon_id)?;
+    out.set(4, &session.daemon_session_id)?;
+    out.set(5, &session.daemon_instance_id)?;
+    out.set(6, &session.session_command)?;
+    out.set(7, &session.captured_through)?;
+    if let Some(completion) = &session.completion {
+        out.set(8, completion)?;
+    } else {
+        out.remove(8);
+    }
+    out.set(
+        9,
+        &if session.delivery.terminal_delivered() {
+            2u8
+        } else {
+            1u8
+        },
+    )?;
+    out.set(10, &session.delivery.through_offset())?;
+    if let Some(intent) = &session.intent {
+        out.set(11, intent)?;
+    } else {
+        out.remove(11);
+    }
+    out.set(12, &session.last_used_order)?;
+    match &session.transcript_endpoint {
+        TranscriptEndpoint::EmbeddedLocal => {
+            out.set(13, &1u8)?;
+            out.remove(14);
+        }
+        TranscriptEndpoint::Daemon { daemon_id } => {
+            out.set(13, &2u8)?;
+            out.set(14, daemon_id)?;
+        }
+    }
+    Ok(Binary(out.encode()?))
+}
+fn decode_session(bytes: &[u8]) -> std::io::Result<SessionRecord> {
+    let fields = Record::decode(bytes)?;
+    let through = fields.required(10)?;
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unknown private session enum",
+        )
+    };
+    let delivery = match fields.required::<u8>(9)? {
+        1 => SessionDelivery::Pending(through),
+        2 => SessionDelivery::TerminalDelivered(through),
+        _ => return Err(invalid()),
+    };
+    let transcript_endpoint = match fields.required::<u8>(13)? {
+        1 => TranscriptEndpoint::EmbeddedLocal,
+        2 => TranscriptEndpoint::Daemon {
+            daemon_id: fields.required(14)?,
+        },
+        _ => return Err(invalid()),
+    };
+    let mut session = SessionRecord {
+        session_id: fields.required(1)?,
+        target: fields.required(2)?,
+        daemon_id: fields.required(3)?,
+        daemon_session_id: fields.required(4)?,
+        daemon_instance_id: fields.required(5)?,
+        session_command: fields.required(6)?,
+        captured_through: fields.required(7)?,
+        completion: fields.optional(8)?,
+        delivery,
+        intent: fields.optional(11)?,
+        last_used_order: fields.required(12)?,
+        transcript_endpoint,
+        persistent_fields: fields,
+    };
+    // Keep only unknown fields and the immutable nested result's original bytes.
+    // Retaining the known strings here would duplicate the session in memory.
+    for id in 1..=14 {
+        if id != 8 {
+            session.persistent_fields.remove(id);
+        }
+    }
+    Ok(session)
+}
+fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
+    let mut fields = file.persistent_fields.clone();
+    fields.set(1, &file.broker_id)?;
+    let records = file
+        .sessions
+        .values()
+        .map(encode_session)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    fields.set_raw(
+        2,
+        value::encode(&records, 0).map_err(std::io::Error::other)?,
+    );
+    fields.set(3, &file.next_use_order)?;
+    store::encode_file(
+        STORE_MAGIC,
+        STORE_MAJOR,
+        file.schema_minor,
+        &fields.encode()?,
+    )
+}
+fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
+    let (schema_minor, body) = store::decode_file(bytes, STORE_MAGIC, STORE_MAJOR)?;
+    let mut fields = Record::decode(body)?;
+    let mut sessions = BTreeMap::new();
+    for record in fields.required::<Vec<Binary>>(2)? {
+        let session = decode_session(&record.0)?;
+        if sessions
+            .insert(session.session_id.clone(), session)
+            .is_some()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate private session ID",
+            ));
+        }
+    }
+    let broker_id = fields.required(1)?;
+    let next_use_order = fields.required(3)?;
+    for id in 1..=3 {
+        fields.remove(id);
+    }
+    Ok(StoreFile {
+        schema_minor,
+        broker_id,
+        next_use_order,
+        sessions,
+        persistent_fields: fields,
+    })
+}
 fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(file)?;
+    let bytes = encode_store(file)?;
     remote_exec_host::state_lock::write_atomic(path, &bytes).context("persisting broker exec state")
 }
 
@@ -586,7 +736,7 @@ mod tests {
     use remote_exec_proto::wire_contract::{ProcessExit, SourceOutcome, SourceTerminal};
     async fn store() -> (tempfile::TempDir, SessionStore, SessionRecord) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
+        let store = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
             .await
             .unwrap();
         let record = store
@@ -616,13 +766,9 @@ mod tests {
     }
     #[tokio::test]
     async fn load_rejects_semantically_invalid_records_without_rewriting_the_file() {
-        for invalid in [
-            "terminal_without_result",
-            "delivery_ahead_of_capture",
-            "map_key_mismatch",
-        ] {
+        for invalid in ["terminal_without_result", "delivery_ahead_of_capture"] {
             let (dir, store, record) = store().await;
-            let path = dir.path().join("sessions.json");
+            let path = dir.path().join(STORE_FILE_NAME);
             let mut file = store.inner.lock().unwrap().clone();
             let entry = file.sessions.get_mut(&record.session_id).unwrap();
             match invalid {
@@ -651,7 +797,7 @@ mod tests {
             .unwrap();
         store.publish_delivered(&record.session_id, 0, true);
         flush(&store).await;
-        let loaded = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
+        let loaded = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
             .await
             .unwrap();
         let restored = loaded.snapshot(&record.session_id).unwrap();
@@ -666,7 +812,7 @@ mod tests {
             store.publish_delivered(&record.session_id, through / 2, false);
         }
         store.shutdown().await.unwrap();
-        let loaded = SessionStore::load(dir.path().join("sessions.json"), "broker-a", 64)
+        let loaded = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
             .await
             .unwrap();
         let restored = loaded.snapshot(&record.session_id).unwrap();
@@ -676,7 +822,7 @@ mod tests {
     #[tokio::test]
     async fn use_is_immediate_in_memory_and_checkpointed_without_waiting_for_the_writer() {
         let (dir, store, record) = store().await;
-        let path = dir.path().join("sessions.json");
+        let path = dir.path().join(STORE_FILE_NAME);
         let before = std::fs::read(&path).unwrap();
         let writer = store.persistence.lock().await;
         for _ in 0..100 {
@@ -804,17 +950,104 @@ mod tests {
     #[tokio::test]
     async fn legacy_metadata_is_rejected_before_its_records_are_deserialized() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
+        let path = dir.path().join(STORE_FILE_NAME);
         let legacy = br#"{"version":1,"broker_id":"broker-a","sessions":{"old":{"finished":true,"terminal_exit":0,"delivered_offset":0}},"next_use_order":1}"#;
         tokio::fs::write(&path, legacy).await.unwrap();
         let error = match SessionStore::load(path.clone(), "broker-a", 64).await {
             Ok(_) => panic!("legacy metadata must require explicit migration"),
             Err(error) => error,
         };
-        let message = error.to_string();
-        assert!(message.contains("unsupported broker session state version"));
-        assert!(message.contains("explicit migration"));
+        assert!(format!("{error:#}").contains("unsupported private metadata format"));
+        assert!(format!("{error:#}").contains("explicit migration"));
         assert_eq!(tokio::fs::read(path).await.unwrap(), legacy);
+    }
+    #[tokio::test]
+    async fn future_minor_metadata_survives_rewriting_known_progress() {
+        let (_dir, store, record) = store().await;
+        store
+            .complete(&record.session_id, 0, completion())
+            .await
+            .unwrap();
+        let path = store.path.as_ref().clone();
+        let bytes = std::fs::read(&path).unwrap();
+        let (_, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
+        let mut root = Record::decode(body).unwrap();
+        let mut records: Vec<Binary> = root.required(2).unwrap();
+        let mut saved = Record::decode(&records[0].0).unwrap();
+        let mut result = Record::decode(&saved.required::<Binary>(8).unwrap().0).unwrap();
+        let mut terminal = Record::decode(&result.required::<Binary>(1).unwrap().0).unwrap();
+        let future = vec![0, 255, 128, 7];
+        terminal.set_raw(901, future.clone());
+        result.set_raw(1, terminal.encode().unwrap());
+        let result_bytes = result.encode().unwrap();
+        saved.set_raw(8, result_bytes.clone());
+        saved.set_raw(902, future.clone());
+        records[0] = Binary(saved.encode().unwrap());
+        root.set_raw(2, value::encode(&records, 0).unwrap());
+        root.set_raw(903, future.clone());
+        std::fs::write(
+            &path,
+            store::encode_file(STORE_MAGIC, STORE_MAJOR, 7, &root.encode().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let restored = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
+        restored
+            .set_intent(&record.session_id, ExecCloseCause::Abandoned)
+            .await
+            .unwrap();
+        restored.shutdown().await.unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (minor, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
+        assert_eq!(minor, 7);
+        let root = Record::decode(body).unwrap();
+        assert_eq!(root.required::<Binary>(903).unwrap().0, future);
+        let records: Vec<Binary> = root.required(2).unwrap();
+        let saved = Record::decode(&records[0].0).unwrap();
+        assert_eq!(saved.required::<Binary>(902).unwrap().0, future);
+        assert_eq!(saved.required::<Binary>(8).unwrap().0, result_bytes);
+        assert_eq!(
+            restored.snapshot(&record.session_id).unwrap().completion,
+            Some(completion())
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_major_and_legacy_sibling_are_rejected_without_writes() {
+        let (dir, store, _) = store().await;
+        let path = store.path.as_ref().clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let error = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("major 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let path = dir.path().join("legacy.tlv");
+        std::fs::write(path.with_extension("json"), b"{}").unwrap();
+        assert!(
+            SessionStore::load(path.clone(), "broker-a", 64)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn malformed_persistent_array_lengths_and_missing_fields_are_rejected() {
+        let record = Record::default();
+        assert!(decode_session(&record.encode().unwrap()).is_err());
+        // Arrays are length-delimited and bounded by their enclosing field.
+        let mut root = Record::default();
+        root.set(1, &"broker-a".to_owned()).unwrap();
+        root.set_raw(2, vec![0xff, 0xff, 0x7f]);
+        root.set(3, &0u64).unwrap();
+        let bytes =
+            store::encode_file(STORE_MAGIC, STORE_MAJOR, 0, &root.encode().unwrap()).unwrap();
+        assert!(decode_store(&bytes).is_err());
     }
     #[tokio::test]
     async fn concurrent_mutations_and_delivery_remain_monotonic() {

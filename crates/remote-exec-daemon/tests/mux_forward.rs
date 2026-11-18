@@ -1,9 +1,10 @@
-use remote_exec_mux::{read_frame, write_json};
+use remote_exec_mux::read_frame;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
+use remote_exec_test_support::wire_fixture::write_json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -132,7 +133,7 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
         let mut accepted = inbound.recv().await.expect("forward accept stream");
         let (kind, body) = read_frame(&mut accepted).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let accept: ForwardAccept = serde_json::from_slice(&body).unwrap();
+        let accept: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(accept.forward_id, "fwd-test");
 
         let mut dialed = connect_client.open_stream().await.unwrap();
@@ -203,7 +204,7 @@ async fn udp_forward_relays_datagrams_and_replies() {
         let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let _: ForwardAccept = serde_json::from_slice(&body).unwrap();
+        let _: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
 
         let mut connect_stream = connect_client.open_stream().await.unwrap();
         write_json(
@@ -285,7 +286,8 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
         while let Some(mut accepted) = inbound.recv().await {
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
-            let accept: ForwardAccept = serde_json::from_slice(&body).unwrap();
+            let accept: ForwardAccept =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             let mut dialed = connect_client.open_stream().await.unwrap();
             write_json(
                 &mut dialed,
@@ -404,7 +406,7 @@ async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
         let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let _: ForwardAccept = serde_json::from_slice(&body).unwrap();
+        let _: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
 
         let mut connect_stream = connect_client.open_stream().await.unwrap();
         write_json(
@@ -513,7 +515,8 @@ async fn tcp_forward_rejects_streams_at_the_connect_daemon_limit() {
         while let Some(mut accepted) = inbound.recv().await {
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
-            let accept: ForwardAccept = serde_json::from_slice(&body).unwrap();
+            let accept: ForwardAccept =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             let mut dialed = connect_client.open_stream().await.unwrap();
             write_json(
                 &mut dialed,
@@ -1031,7 +1034,7 @@ async fn udp_lru_releases_evicted_return_sockets_and_keeps_admitting_new_peers()
             .unwrap();
         assert_eq!(kind, MessageKind::DatagramHeader);
         assert_eq!(
-            serde_json::from_slice::<DatagramHeader>(&body)
+            remote_exec_test_support::wire_fixture::decode::<DatagramHeader>(&body)
                 .unwrap()
                 .peer,
             peer

@@ -30,7 +30,7 @@ async fn exec_command_reports_malformed_acknowledgement_without_daemon_session_i
 async fn write_stdin_reports_malformed_acknowledgement_without_instance_id() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let session_id = fixture.start_running_session().await;
-    fixture.set_malformed_exec_write_missing_exit_code().await;
+    fixture.set_malformed_exec_write_missing_instance_id().await;
 
     let error = fixture
         .call_tool_error(
@@ -44,8 +44,5 @@ async fn write_stdin_reports_malformed_acknowledgement_without_instance_id() {
         .await;
 
     assert!(error.contains("tool=remote_write_stdin"), "{error}");
-    assert!(
-        error.contains("missing field `daemon_instance_id`"),
-        "{error}"
-    );
+    assert!(error.contains("missing required field 2"), "{error}");
 }

@@ -1000,7 +1000,7 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
     let output_path =
         std::path::PathBuf::from(started.structured_content["output_path"].as_str().unwrap());
     assert_eq!(std::fs::read_to_string(&output_path).unwrap(), "embedded");
-    let metadata_path = output_path.with_extension("json");
+    let metadata_path = output_path.with_extension("tlv");
     cluster.broker.restart().await;
 
     let lost = cluster
@@ -1019,7 +1019,7 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
         output_path.to_str()
     );
     let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(metadata_path).unwrap()).unwrap();
+        remote_exec_test_support::store_fixture::transcript_metadata(&metadata_path).unwrap();
     assert_eq!(metadata["seal"]["completion"]["kind"], "source_lost");
     assert_eq!(std::fs::read_to_string(output_path).unwrap(), "embedded");
     // A terminal result has been accepted, so the existing retirement owner may
@@ -1166,9 +1166,10 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
         remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
     );
     assert_eq!(std::fs::read_to_string(&output_path).unwrap(), "retained");
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output_path.with_extension("json")).unwrap())
-            .unwrap();
+    let metadata: serde_json::Value = remote_exec_test_support::store_fixture::transcript_metadata(
+        &output_path.with_extension("tlv"),
+    )
+    .unwrap();
     assert_eq!(metadata["seal"]["completion"]["kind"], "source_lost");
 }
 
@@ -2213,7 +2214,7 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
         remote_exec_broker::BrokerConfig::load(cluster.broker._tempdir.path().join("broker.toml"))
             .await
             .unwrap();
-    let sessions_file = config.state_dir().join("sessions.json");
+    let sessions_file = config.state_dir().join("sessions.tlv");
     let claimed = remote_exec_test_support::test_helpers::poll_until_ready(
         150,
         Duration::from_millis(10),
@@ -2221,7 +2222,7 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
             tokio::fs::read(&sessions_file)
                 .await
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|bytes| remote_exec_test_support::store_fixture::sessions(&bytes).ok())
                 .is_some_and(|store| store["sessions"][old_id]["intent"] == "capacity_evicted")
         },
         || false,
@@ -2290,8 +2291,8 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
     assert_eq!(lost.structured_content["error"]["code"], "unavailable");
     assert_eq!(lost.structured_content["next_offset"], 5);
     assert_eq!(std::fs::read_to_string(output_path).unwrap(), "saved");
-    let metadata: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(std::path::Path::new(output_path).with_extension("json")).unwrap(),
+    let metadata: serde_json::Value = remote_exec_test_support::store_fixture::transcript_metadata(
+        &std::path::Path::new(output_path).with_extension("tlv"),
     )
     .unwrap();
     assert_eq!(

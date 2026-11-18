@@ -1,10 +1,11 @@
 //! Deterministic barriers for MCP forward setup and cleanup cancellation tests.
 
+use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use remote_exec_mux::{MuxHandle, MuxStream, write_json};
+use remote_exec_mux::{MuxHandle, MuxStream};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     ForwardAccept, ForwardProtocol, ForwardRegister, ForwardRegisterAck, ForwardRemove,
@@ -147,7 +148,8 @@ impl ForwardStub {
         match kind {
             MessageKind::ForwardRegister => {
                 self.register_calls.fetch_add(1, Ordering::Release);
-                let request: ForwardRegister = serde_json::from_slice(body)?;
+                let request: ForwardRegister =
+                    remote_exec_test_support::wire_fixture::decode(body)?;
                 let barrier = {
                     let mut pending = self.register_barrier.lock().await;
                     match &mut *pending {
@@ -219,7 +221,7 @@ impl ForwardStub {
                 }
             }
             MessageKind::ForwardRemove => {
-                let request: ForwardRemove = serde_json::from_slice(body)?;
+                let request: ForwardRemove = remote_exec_test_support::wire_fixture::decode(body)?;
                 let barrier = {
                     let mut pending = self.remove_barrier.lock().await;
                     if pending.as_ref().is_some_and(|(repeat, _)| *repeat) {

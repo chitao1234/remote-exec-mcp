@@ -1,13 +1,14 @@
 //! Explicit push-output collection for shell and PTY behavior tests.
 #![allow(dead_code, reason = "shared by daemon integration tests")]
 use super::rpc_codec::read_response_json;
-use remote_exec_mux::{read_frame, write_json};
+use remote_exec_mux::read_frame;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecWarning};
 use remote_exec_proto::wire_contract::{
     ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode, ExecResume,
     ExecTakeover, GapInfo, ProcessExit, SourceOutcome, SourceTerminal,
 };
+use remote_exec_test_support::wire_fixture::write_json;
 use serde::Serialize;
 use std::time::Duration;
 
@@ -98,16 +99,21 @@ impl super::fixture::DaemonFixture {
             match kind {
                 MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
                 MessageKind::ExecOutputChunk => {
-                    let chunk: ExecOutputChunk = serde_json::from_slice(&body).unwrap();
+                    let chunk: ExecOutputChunk =
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                     *offset += chunk.text.len() as u64;
                     text.push_str(&chunk.text);
                 }
                 MessageKind::ExecGap => {
-                    let gap: GapInfo = serde_json::from_slice(&body).unwrap();
+                    let gap: GapInfo =
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                     panic!("unexpected output gap in behavior test: {gap:?}");
                 }
                 MessageKind::ExecTerminal => {
-                    exit = Some(serde_json::from_slice::<SourceTerminal>(&body).unwrap());
+                    exit = Some(
+                        remote_exec_test_support::wire_fixture::decode::<SourceTerminal>(&body)
+                            .unwrap(),
+                    );
                     break;
                 }
                 other => panic!(
@@ -186,12 +192,13 @@ pub async fn collect_to_exit(stream: &mut remote_exec_mux::MuxStream) -> (String
         match kind {
             MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
             MessageKind::ExecOutputChunk => output.push_str(
-                &serde_json::from_slice::<ExecOutputChunk>(&body)
+                &remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
                     .unwrap()
                     .text,
             ),
             MessageKind::ExecTerminal => {
-                let terminal: SourceTerminal = serde_json::from_slice(&body).unwrap();
+                let terminal: SourceTerminal =
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
                 let (code, signal) = match terminal.outcome {
                     SourceOutcome::Exited(ProcessExit::Code(code)) => (code, None),
                     SourceOutcome::Exited(ProcessExit::Signal(signal)) => (0, Some(signal)),
@@ -253,7 +260,7 @@ impl EscapedPipeWriter {
                 let (kind, body) = read_frame(stream).await.unwrap();
                 match kind {
                     MessageKind::ExecOutputChunk => text.push_str(
-                        &serde_json::from_slice::<ExecOutputChunk>(&body)
+                        &remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
                             .unwrap()
                             .text,
                     ),

@@ -95,7 +95,12 @@ async fn direct_client_rejects_hidden_file_tools_when_disabled() {
     let config_path = tempdir.path().join("broker.toml");
     std::fs::write(
         &config_path,
-        format!("[local]\ndefault_workdir = {}\n", toml_path(&workdir)),
+        format!(
+            "state_dir = {}\n[exec_output]\ndir = {}\n[local]\ndefault_workdir = {}\n",
+            toml_path(&tempdir.path().join("state")),
+            toml_path(&tempdir.path().join("transcripts")),
+            toml_path(&workdir)
+        ),
     )
     .unwrap();
     let client = RemoteExecClient::connect(Connection::Config { config_path })

@@ -985,7 +985,7 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
     session->output->enqueue_io([this, session, work]() {
         bool written = false;
         try {
-            written = session->output->write_terminal(work->terminal);
+            written = session->output->finish_capture();
         } catch (...) {
         }
         session_loop_->post([this, session, work, written]() {

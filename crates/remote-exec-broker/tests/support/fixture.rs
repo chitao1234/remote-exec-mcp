@@ -324,10 +324,10 @@ impl BrokerFixture {
         .await;
     }
 
-    pub async fn set_malformed_exec_write_missing_exit_code(&self) {
+    pub async fn set_malformed_exec_write_missing_instance_id(&self) {
         set_exec_write_behavior(
             &self.stub_state,
-            ExecWriteBehavior::MalformedCompletedMissingExitCode,
+            ExecWriteBehavior::MalformedMissingInstanceId,
         )
         .await;
     }

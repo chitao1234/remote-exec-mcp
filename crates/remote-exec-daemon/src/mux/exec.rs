@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use remote_exec_host::exec::session::SessionEvent;
-use remote_exec_mux::{MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_json};
+use remote_exec_mux::{
+    MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_message,
+};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value::{self, CodecError};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     ExecControlResponse, ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode,
@@ -99,7 +102,7 @@ pub(crate) async fn serve_release(
             _ = receipt.wait() => {},
         }
     }
-    if write_json(&mut stream, MessageKind::ExecReleased, &ExecReleased {})
+    if write_message(&mut stream, MessageKind::ExecReleased, &ExecReleased {})
         .await
         .is_err()
     {
@@ -119,6 +122,7 @@ async fn serve_start(
     broker_id: String,
     request_timeout: std::time::Duration,
 ) {
+    let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let deadline = tokio::time::Instant::now() + request_timeout;
     let creation = super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
@@ -148,14 +152,14 @@ async fn serve_start(
         return;
     };
     let handoff = async {
-        write_json(&mut stream, MessageKind::ExecOpened, &response).await?;
+        write_message(&mut stream, MessageKind::ExecOpened, &response).await?;
         let (kind, body) = read_frame(&mut stream).await?;
         if kind != MessageKind::ExecTakeover {
             return Err(MuxError::Protocol(
                 "exec start requires a takeover acknowledgement".into(),
             ));
         }
-        let _: ExecTakeover = serde_json::from_slice(&body)?;
+        let _: ExecTakeover = value::decode(&body, minor)?;
         ownership
             .owner_token(&broker_id)
             .map_err(|error| MuxError::Protocol(error.to_string()))?;
@@ -242,7 +246,7 @@ async fn serve_resume(
         daemon_instance_id: state.daemon_instance_id().to_string(),
         warnings: Vec::new(),
     };
-    if write_json(&mut stream, MessageKind::ExecOpened, &response)
+    if write_message(&mut stream, MessageKind::ExecOpened, &response)
         .await
         .is_err()
     {
@@ -260,6 +264,7 @@ async fn serve_output(
     mut guard: StreamAbortGuard,
 ) {
     use remote_exec_mux::FrameWrite;
+    let minor = stream.protocol_minor();
     let (mut reader, mut writer) = stream.into_split();
     let mut tail = output.tail(attachment, attach.from_offset);
     let mut pending = None;
@@ -271,7 +276,7 @@ async fn serve_output(
             frame = read_frame(&mut reader), if !input_closed => {
                 match frame {
                     Ok((MessageKind::ExecProgress, body)) => {
-                        let Ok(progress) = serde_json::from_slice::<ExecProgress>(&body) else { break; };
+                        let Ok(progress) = value::decode::<ExecProgress>(&body, minor) else { break; };
                         if progress.through_offset > output.state().total_bytes { break; }
                         output.acknowledge(progress.through_offset).await;
                     }
@@ -288,7 +293,7 @@ async fn serve_output(
             }
             event = tail.recv(), if pending.is_none() => {
                 let Some(event) = event else { break; };
-                let (kind, body) = match encode_event(event) {
+                let (kind, body) = match encode_event(event, minor) {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
@@ -310,35 +315,42 @@ async fn reject(
     let _ = guard.reject_ref(stream, &error).await;
 }
 
-fn encode_event(event: SessionEvent) -> Result<(MessageKind, Vec<u8>), serde_json::Error> {
+fn encode_event(event: SessionEvent, minor: u16) -> Result<(MessageKind, Vec<u8>), CodecError> {
     match event {
         SessionEvent::ReplayInfo(snapshot) => Ok((
             MessageKind::ReplayInfo,
-            serde_json::to_vec(&ReplayInfo {
-                earliest_offset: snapshot.earliest_offset,
-                total_bytes: snapshot.total_bytes,
-            })?,
+            value::encode(
+                &ReplayInfo {
+                    earliest_offset: snapshot.earliest_offset,
+                    total_bytes: snapshot.total_bytes,
+                },
+                minor,
+            )?,
         )),
         SessionEvent::Output { from_offset, text } => Ok((
             MessageKind::ExecOutputChunk,
-            serde_json::to_vec(&ExecOutputChunk { from_offset, text })?,
+            value::encode(&ExecOutputChunk { from_offset, text }, minor)?,
         )),
         SessionEvent::Gap {
             from_offset,
             to_offset,
         } => Ok((
             MessageKind::ExecGap,
-            serde_json::to_vec(&GapInfo {
-                from_offset,
-                to_offset,
-                reason: GapReason::ReplayOverflow,
-            })?,
+            value::encode(
+                &GapInfo {
+                    from_offset,
+                    to_offset,
+                    reason: GapReason::ReplayOverflow,
+                },
+                minor,
+            )?,
         )),
         SessionEvent::Terminal(terminal) => {
-            Ok((MessageKind::ExecTerminal, serde_json::to_vec(&terminal)?))
+            Ok((MessageKind::ExecTerminal, value::encode(&terminal, minor)?))
         }
-        SessionEvent::ReadFailure(failure) => {
-            Ok((MessageKind::ExecReadFailure, serde_json::to_vec(&failure)?))
-        }
+        SessionEvent::ReadFailure(failure) => Ok((
+            MessageKind::ExecReadFailure,
+            value::encode(&failure, minor)?,
+        )),
     }
 }

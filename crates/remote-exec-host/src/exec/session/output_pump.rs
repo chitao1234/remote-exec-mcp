@@ -696,8 +696,7 @@ impl SessionOutput {
             outcome: SourceOutcome::Exited(exit),
             wall_time_ms: self.wall_time_ms(),
         };
-        let bytes = serde_json::to_vec(&terminal)?;
-        replay.write_exit(&bytes).await?;
+        replay.finish_capture().await?;
         Ok(terminal)
     }
 
@@ -1024,7 +1023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_exit_record_cannot_publish_a_successful_exit() {
+    async fn failed_capture_flush_cannot_publish_a_successful_exit() {
         let root = tempfile::tempdir().unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(
@@ -1035,11 +1034,18 @@ mod tests {
             replay(root.path(), 1024),
             None,
         );
-        std::fs::create_dir(output.session_dir().join("exit.json")).unwrap();
+        output
+            .inner
+            .replay
+            .lock()
+            .await
+            .remove_session_dir()
+            .await
+            .unwrap();
         output.report_exit(super::SessionExit::Exited(0));
         drop(sender);
         output.join_capture().await;
-        let error = output.capture_error().expect("failed terminal record");
+        let error = output.capture_error().expect("failed final capture flush");
         assert_eq!(error.code.as_str(), "file_write_failed");
         assert!(error.message.contains("completion"));
         assert_eq!(output.state().exit_code(), None);
@@ -1060,7 +1066,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captures_output_without_a_reader_and_writes_exit_record() {
+    async fn captures_output_without_a_reader_and_flushes_before_terminal() {
         let root = tempfile::tempdir().unwrap();
         let log = replay(root.path(), 1024);
         let (sender, receiver) = channel(64);
@@ -1083,11 +1089,10 @@ mod tests {
         let state = output.state();
         assert_eq!(state.total_bytes, 4);
         assert_eq!(output.read(0, 64).await.unwrap(), b"red\n");
-        let exit =
-            std::fs::read_to_string(root.path().join("daemon/instance/session/exit.json")).unwrap();
-        assert!(
-            exit.contains("capture_failed") || exit.contains("exited"),
-            "{exit}"
+        assert_eq!(state.exit_code(), Some(0));
+        assert_eq!(
+            std::fs::read(root.path().join("daemon/instance/session/output.log")).unwrap()[..4],
+            *b"red\n"
         );
     }
 

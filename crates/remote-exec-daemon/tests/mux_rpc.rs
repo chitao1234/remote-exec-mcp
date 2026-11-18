@@ -231,13 +231,22 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
     let mut stream = mux
         .write_raw(
             MessageKind::ExecOpen,
-            br#"{"kind":"resume","value":{"daemon_session_id":"daemon-session-missing","from_offset":0}}"#,
+            &remote_exec_proto::id_tlv::value::encode(
+                &remote_exec_proto::wire_contract::ExecOpen::Resume(
+                    remote_exec_proto::wire_contract::ExecResume {
+                        daemon_session_id: "daemon-session-missing".into(),
+                        from_offset: 0,
+                    },
+                ),
+                0,
+            )
+            .unwrap(),
         )
         .await;
     let error = match remote_exec_mux::read_frame(&mut stream).await {
         Ok((MessageKind::Error, body)) => {
             let wire: remote_exec_proto::wire_contract::Error =
-                serde_json::from_slice(&body).unwrap();
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
             remote_exec_proto::error::Error::from_wire(&wire)
         }
         other => panic!("expected unknown_session error, got {other:?}"),

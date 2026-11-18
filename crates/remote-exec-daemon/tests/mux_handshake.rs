@@ -1,7 +1,8 @@
+use remote_exec_test_support::wire_fixture::write_json;
 use std::time::Duration;
 
 use crate::support::rpc_codec::read_response_json;
-use remote_exec_mux::{RpcOperation, write_json};
+use remote_exec_mux::RpcOperation;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::Activate;
 

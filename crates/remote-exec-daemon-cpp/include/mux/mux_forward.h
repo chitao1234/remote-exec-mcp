@@ -103,7 +103,11 @@ public:
     void cancel_registration(const std::string& forward_id, remote_exec::wire::ForwardRole role);
     void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
-    void set_owner(const std::string& broker_id, const std::shared_ptr<MuxOwnership>& ownership);
+    void set_owner(
+        const std::string& broker_id,
+        const std::shared_ptr<MuxOwnership>& ownership,
+        std::uint16_t protocol_minor
+    );
 
     // Hands an inbound ForwardDial stream to the connect side.
     void on_dial(std::uint32_t stream_id, const remote_exec::wire::ForwardDial& dial);

@@ -1,6 +1,7 @@
-use remote_exec_mux::{read_frame, write_frame, write_json};
+use remote_exec_mux::{read_frame, write_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::*;
+use remote_exec_test_support::wire_fixture::write_json;
 
 mod support;
 
@@ -23,7 +24,8 @@ async fn open_sink(
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptOpenResult);
-    let result: TranscriptOpenResult = serde_json::from_slice(&body).unwrap();
+    let result: TranscriptOpenResult =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     (stream, result)
 }
 
@@ -49,7 +51,7 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
         );
     }
     assert_eq!(kind, MessageKind::TranscriptAck);
-    let ack: TranscriptAck = serde_json::from_slice(&body).unwrap();
+    let ack: TranscriptAck = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     ack.through_offset
 }
 
@@ -83,7 +85,7 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptReadResult);
-    let read: TranscriptReadResult = serde_json::from_slice(&body).unwrap();
+    let read: TranscriptReadResult = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(read.from_offset, 0);
     assert_eq!(read.file_offset, 0);
     assert_eq!(read.length, 11);
@@ -117,9 +119,10 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
         std::fs::read_to_string(&opened.path).unwrap(),
         "hello world"
     );
-    let sidecar =
-        std::fs::read_to_string(std::path::Path::new(&opened.path).with_extension("json")).unwrap();
-    let metadata: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+    let metadata = remote_exec_test_support::store_fixture::transcript_metadata(
+        &std::path::Path::new(&opened.path).with_extension("tlv"),
+    )
+    .unwrap();
     assert_eq!(metadata["seal"]["completion"]["kind"], "captured");
     assert_eq!(
         metadata["seal"]["completion"]["value"]["outcome"]["value"]["value"],
@@ -152,7 +155,8 @@ async fn transcript_quota_error_carries_broker_details() {
         .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    let error: remote_exec_proto::wire_contract::Error =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "transfer_limit_exceeded");
     assert_eq!(error.details.to_json()["limit"], "broker");
     assert_eq!(error.details.to_json()["resource"], "transcript_bytes");
@@ -186,7 +190,7 @@ async fn transcript_rotation_releases_broker_quota_before_append() {
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptReadResult);
-    let read: TranscriptReadResult = serde_json::from_slice(&body).unwrap();
+    let read: TranscriptReadResult = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(read.from_offset, 4);
     assert_eq!(read.length, 4);
     assert_eq!(read.total_bytes, 8);
@@ -222,7 +226,8 @@ async fn transcript_owner_and_quota_survive_sink_disconnect() {
     .unwrap();
     let (kind, body) = read_frame(&mut foreign).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    let error: remote_exec_proto::wire_contract::Error =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "unauthorized");
 
     drop(mux);
@@ -246,7 +251,8 @@ async fn transcript_owner_and_quota_survive_sink_disconnect() {
         .unwrap();
     let (kind, body) = read_frame(&mut new_session).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: remote_exec_proto::wire_contract::Error = serde_json::from_slice(&body).unwrap();
+    let error: remote_exec_proto::wire_contract::Error =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "transfer_limit_exceeded");
 }
 
@@ -283,7 +289,7 @@ async fn transcript_payload_must_be_complete_before_acknowledgement() {
         support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::TranscriptAck);
-        let ack: TranscriptAck = serde_json::from_slice(&body).unwrap();
+        let ack: TranscriptAck = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(ack.through_offset, 130);
     }
 }
@@ -342,7 +348,7 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptAck);
     assert_eq!(
-        serde_json::from_slice::<TranscriptAck>(&body)
+        remote_exec_test_support::wire_fixture::decode::<TranscriptAck>(&body)
             .unwrap()
             .through_offset,
         100
@@ -390,7 +396,8 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
         .unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::TranscriptReadResult);
-        let header: TranscriptReadResult = serde_json::from_slice(&body).unwrap();
+        let header: TranscriptReadResult =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(
             (header.from_offset, header.file_offset, header.total_bytes),
             (actual, physical, 103)

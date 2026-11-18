@@ -20,9 +20,9 @@ pub enum MuxError {
     /// Envelope framing failed.
     #[error("mux frame error: {0}")]
     Frame(#[from] FrameError),
-    /// A JSON body could not be decoded.
-    #[error("mux JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    /// A typed message could not be decoded.
+    #[error("mux ID-TLV error: {0}")]
+    Codec(#[from] remote_exec_proto::id_tlv::value::CodecError),
     /// Yamux reported a connection failure.
     #[error("yamux error: {0}")]
     Yamux(#[from] yamux::ConnectionError),

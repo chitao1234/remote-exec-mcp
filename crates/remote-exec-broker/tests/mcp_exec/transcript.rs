@@ -26,7 +26,7 @@ async fn polling_captured_output_does_not_require_a_session_metadata_write() {
         remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
             .await
             .unwrap();
-    let path = config.state_dir().join("sessions.json");
+    let path = config.state_dir().join("sessions.tlv");
     let saved = tokio::fs::read(&path).await.unwrap();
     tokio::fs::remove_file(&path).await.unwrap();
     tokio::fs::create_dir(&path).await.unwrap();
@@ -360,8 +360,8 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
             remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
                 .await
                 .unwrap();
-        let stored: serde_json::Value = serde_json::from_slice(
-            &tokio::fs::read(config.state_dir().join("sessions.json"))
+        let stored: serde_json::Value = remote_exec_test_support::store_fixture::sessions(
+            &tokio::fs::read(config.state_dir().join("sessions.tlv"))
                 .await
                 .unwrap(),
         )
@@ -449,14 +449,15 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
         remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
             .await
             .unwrap();
-    let state_path = config.state_dir().join("sessions.json");
+    let state_path = config.state_dir().join("sessions.tlv");
     assert_eq!(
         poll_until_ready(
             200,
             Duration::from_millis(10),
             || async {
                 let bytes = tokio::fs::read(&state_path).await.unwrap();
-                let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let stored: serde_json::Value =
+                    remote_exec_test_support::store_fixture::sessions(&bytes).unwrap();
                 stored["sessions"]
                     .as_object()
                     .unwrap()
@@ -470,7 +471,8 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
         "recoverable delivery progress is checkpointed asynchronously"
     );
     let bytes = tokio::fs::read(state_path).await.unwrap();
-    let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let stored: serde_json::Value =
+        remote_exec_test_support::store_fixture::sessions(&bytes).unwrap();
     let records = stored["sessions"].as_object().unwrap();
     assert_eq!(
         records.len(),

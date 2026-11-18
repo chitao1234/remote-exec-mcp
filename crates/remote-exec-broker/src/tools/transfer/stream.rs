@@ -8,6 +8,7 @@ use std::time::Duration;
 use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value::{self, Value};
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferSourceType};
@@ -181,7 +182,14 @@ async fn relay<
     cancel: CancellationToken,
     cleanup_timeout: Duration,
 ) -> Result<TransferComplete, DomainError> {
-    let initial = queue_json(&mut source, MessageKind::TransferAccept, accept);
+    let source_minor = FrameRead::protocol_minor(&source);
+    let destination_minor = FrameRead::protocol_minor(&destination);
+    let initial = queue_tlv(
+        &mut source,
+        MessageKind::TransferAccept,
+        accept,
+        source_minor,
+    );
     let mut source = Some(source);
     let mut source_complete = false;
     let mut warnings = Vec::new();
@@ -200,8 +208,12 @@ async fn relay<
             source.take();
             if !abort_queued && !destination.frame_pending() {
                 let wire = remote_exec_mux::domain_to_wire(error);
-                if let Err(cleanup_error) = queue_json(&mut destination, MessageKind::Error, &wire)
-                {
+                if let Err(cleanup_error) = queue_tlv(
+                    &mut destination,
+                    MessageKind::Error,
+                    &wire,
+                    destination_minor,
+                ) {
                     return Err(unconfirmed(failure.take().unwrap(), Some(cleanup_error)));
                 }
                 abort_queued = true;
@@ -225,13 +237,12 @@ async fn relay<
         };
         match event {
             Event::Destination(Ok((MessageKind::Error, body))) => {
-                return Err(
-                    decode_wire_error(&body).unwrap_or_else(|error| unconfirmed(error, None))
-                );
+                return Err(decode_wire_error(&body, destination_minor)
+                    .unwrap_or_else(|error| unconfirmed(error, None)));
             }
             Event::Destination(Ok((MessageKind::TransferComplete, body))) => {
-                let mut complete: TransferComplete =
-                    serde_json::from_slice(&body).map_err(|error| {
+                let mut complete: TransferComplete = value::decode(&body, destination_minor)
+                    .map_err(|error| {
                         unconfirmed(
                             invalid_input(format!("invalid destination completion: {error}")),
                             None,
@@ -282,15 +293,21 @@ async fn relay<
             }
             Event::Source(Ok((kind, body))) => {
                 let validated = match kind {
-                    MessageKind::RootStart => validate_json::<RootStart>(&body),
-                    MessageKind::EntryStart => validate_json::<EntryStart>(&body),
-                    MessageKind::EntryEnd => validate_json::<EntryEnd>(&body),
-                    MessageKind::RawData => Ok(()),
+                    MessageKind::RootStart => {
+                        transcode::<RootStart>(&body, source_minor, destination_minor)
+                    }
+                    MessageKind::EntryStart => {
+                        transcode::<EntryStart>(&body, source_minor, destination_minor)
+                    }
+                    MessageKind::EntryEnd => {
+                        transcode::<EntryEnd>(&body, source_minor, destination_minor)
+                    }
+                    MessageKind::RawData => Ok(body),
                     MessageKind::TransferComplete => {
-                        match serde_json::from_slice::<TransferComplete>(&body) {
+                        match value::decode::<TransferComplete>(&body, source_minor) {
                             Ok(complete) => {
                                 source_complete = true;
-                                warnings = complete.warnings;
+                                warnings = complete.warnings.clone();
                                 if let Some(source) = source.as_mut() {
                                     if let Err(error) =
                                         tokio::io::AsyncWriteExt::shutdown(source).await
@@ -299,7 +316,8 @@ async fn relay<
                                     }
                                 }
                                 source.take();
-                                Ok(())
+                                value::encode(&complete, destination_minor)
+                                    .map_err(|error| invalid_input(error.to_string()))
                             }
                             Err(error) => {
                                 Err(invalid_input(format!("invalid source completion: {error}")))
@@ -307,36 +325,48 @@ async fn relay<
                         }
                     }
                     MessageKind::Error => {
-                        Err(decode_wire_error(&body).unwrap_or_else(|error| error))
+                        Err(decode_wire_error(&body, source_minor).unwrap_or_else(|error| error))
                     }
                     other => Err(invalid_input(format!(
                         "unexpected transfer source frame {}",
                         other.name()
                     ))),
                 };
-                if let Err(error) = validated {
-                    failure = Some(error);
-                    cleanup_deadline = Some(Instant::now() + cleanup_timeout);
-                } else if let Err(error) = destination.enqueue_frame(kind, &body) {
-                    return Err(unconfirmed(frame_error("destination", error), None));
+                match validated {
+                    Err(error) => {
+                        failure = Some(error);
+                        cleanup_deadline = Some(Instant::now() + cleanup_timeout);
+                    }
+                    Ok(body) => {
+                        if let Err(error) = destination.enqueue_frame(kind, &body) {
+                            return Err(unconfirmed(frame_error("destination", error), None));
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn validate_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<(), DomainError> {
-    serde_json::from_slice::<T>(body)
-        .map(|_| ())
-        .map_err(|error| invalid_input(format!("invalid transfer source message: {error}")))
+fn transcode<T: Value>(
+    body: &[u8],
+    source_minor: u16,
+    destination_minor: u16,
+) -> Result<Vec<u8>, DomainError> {
+    let value: T = value::decode(body, source_minor)
+        .map_err(|error| invalid_input(format!("invalid transfer source message: {error}")))?;
+    value::encode(&value, destination_minor).map_err(|error| {
+        invalid_input(format!("unsupported transfer destination message: {error}"))
+    })
 }
 
-fn queue_json<T: serde::Serialize, W: FrameWrite>(
+fn queue_tlv<T: Value, W: FrameWrite>(
     writer: &mut W,
     kind: MessageKind,
     value: &T,
+    minor: u16,
 ) -> Result<(), DomainError> {
-    let body = serde_json::to_vec(value)
+    let body = value::encode(value, minor)
         .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))?;
     writer
         .enqueue_frame(kind, &body)
@@ -416,8 +446,8 @@ fn cancelled() -> DomainError {
     DomainError::new(RpcErrorCode::TransferFailed, "transfer cancelled by caller")
 }
 
-fn decode_wire_error(body: &[u8]) -> Result<DomainError, DomainError> {
-    serde_json::from_slice::<remote_exec_proto::wire_contract::Error>(body)
+fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, DomainError> {
+    value::decode::<remote_exec_proto::wire_contract::Error>(body, minor)
         .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
         .map_err(|error| invalid_input(format!("invalid transfer error: {error}")))
 }

@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use remote_exec_mux::{MuxStream, StreamAbortGuard, read_frame, write_json};
+use remote_exec_mux::{MuxStream, StreamAbortGuard, read_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenResult, TranscriptRead,
@@ -27,6 +28,7 @@ pub(crate) async fn serve(
     ownership: crate::ownership::Ownership,
     broker_id: String,
 ) {
+    let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let session_id = open.public_session_id;
     let initialized = tokio::select! {
@@ -86,7 +88,7 @@ pub(crate) async fn serve(
         earliest_offset: opened.earliest_offset,
         seal: opened.seal,
     };
-    if write_json(&mut stream, MessageKind::TranscriptOpenResult, &result)
+    if write_message(&mut stream, MessageKind::TranscriptOpenResult, &result)
         .await
         .is_err()
     {
@@ -104,7 +106,7 @@ pub(crate) async fn serve(
         };
         match kind {
             MessageKind::TranscriptAppendHeader => {
-                let header: TranscriptAppendHeader = match serde_json::from_slice(&body) {
+                let header: TranscriptAppendHeader = match value::decode(&body, minor) {
                     Ok(header) => header,
                     Err(error) => {
                         reject_invalid(
@@ -221,7 +223,7 @@ pub(crate) async fn serve(
                         );
                     }
                 }
-                if write_json(
+                if write_message(
                     &mut stream,
                     MessageKind::TranscriptAck,
                     &TranscriptAck {
@@ -236,7 +238,7 @@ pub(crate) async fn serve(
             }
             MessageKind::ExecGap => {
                 let Ok(gap) =
-                    serde_json::from_slice::<remote_exec_proto::wire_contract::GapInfo>(&body)
+                    value::decode::<remote_exec_proto::wire_contract::GapInfo>(&body, minor)
                 else {
                     reject_invalid(&mut guard, &mut stream, "invalid transcript gap").await;
                     break;
@@ -268,7 +270,7 @@ pub(crate) async fn serve(
                 let Ok((_, total)) = store.offsets(&session_id).await else {
                     break;
                 };
-                if write_json(
+                if write_message(
                     &mut stream,
                     MessageKind::TranscriptAck,
                     &TranscriptAck {
@@ -282,7 +284,7 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::TranscriptRead => {
-                let Ok(read) = serde_json::from_slice::<TranscriptRead>(&body) else {
+                let Ok(read) = value::decode::<TranscriptRead>(&body, minor) else {
                     reject_invalid(&mut guard, &mut stream, "invalid transcript read").await;
                     break;
                 };
@@ -307,7 +309,7 @@ pub(crate) async fn serve(
                 let total = chunk.total_bytes;
                 let bytes = chunk.bytes;
                 let length = bytes.len() as u64;
-                if write_json(
+                if write_message(
                     &mut stream,
                     MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
@@ -330,7 +332,7 @@ pub(crate) async fn serve(
                 }
             }
             MessageKind::TranscriptSeal => {
-                let seal: TranscriptSeal = match serde_json::from_slice(&body) {
+                let seal: TranscriptSeal = match value::decode(&body, minor) {
                     Ok(seal) => seal,
                     Err(error) => {
                         reject_invalid(
@@ -344,7 +346,7 @@ pub(crate) async fn serve(
                 };
                 match store.seal(&session_id, &seal).await {
                     Ok(()) => {
-                        if write_json(
+                        if write_message(
                             &mut stream,
                             MessageKind::TranscriptSealed,
                             &TranscriptSealed {},
