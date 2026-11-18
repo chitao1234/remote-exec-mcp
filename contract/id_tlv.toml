@@ -1,0 +1,858 @@
+# Stable, explicit ID-TLV assignments. Do not renumber or reuse deleted IDs.
+# Rust wire types own value shapes; this file owns IDs and binary evolution.
+# Omitted since_minor means baseline minor 0. No schema hash or runtime tombstones.
+
+[struct.FileReadRequest]
+[struct.FileReadRequest.fields.path]
+id = 1
+presence = "required"
+[struct.FileReadRequest.fields.offset]
+id = 2
+presence = "optional"
+[struct.FileReadRequest.fields.limit]
+id = 3
+presence = "required"
+[struct.FileReadRequest.fields.max_bytes]
+id = 4
+presence = "required"
+
+[struct.FileReadResponse]
+[struct.FileReadResponse.fields.output]
+id = 1
+presence = "required"
+[struct.FileReadResponse.fields.lines_returned]
+id = 2
+presence = "required"
+[struct.FileReadResponse.fields.total_lines]
+id = 3
+presence = "required"
+[struct.FileReadResponse.fields.eof]
+id = 4
+presence = "required"
+
+[struct.FileWriteRequest]
+[struct.FileWriteRequest.fields.path]
+id = 1
+presence = "required"
+[struct.FileWriteRequest.fields.content]
+id = 2
+presence = "required"
+[struct.FileWriteRequest.fields.max_bytes]
+id = 3
+presence = "required"
+
+[struct.FileWriteResponse]
+[struct.FileWriteResponse.fields.created]
+id = 1
+presence = "required"
+[struct.FileWriteResponse.fields.line_count]
+id = 2
+presence = "required"
+
+[struct.FileEditRequest]
+[struct.FileEditRequest.fields.path]
+id = 1
+presence = "required"
+[struct.FileEditRequest.fields.old_string]
+id = 2
+presence = "required"
+[struct.FileEditRequest.fields.new_string]
+id = 3
+presence = "required"
+[struct.FileEditRequest.fields.replace_all]
+id = 4
+presence = "required"
+[struct.FileEditRequest.fields.max_bytes]
+id = 5
+presence = "required"
+
+[struct.FileEditResponse]
+[struct.FileEditResponse.fields.replacements]
+id = 1
+presence = "required"
+[struct.FileEditResponse.fields.line_count]
+id = 2
+presence = "required"
+
+[struct.ImageReadRequest]
+[struct.ImageReadRequest.fields.path]
+id = 1
+presence = "required"
+[struct.ImageReadRequest.fields.workdir]
+id = 2
+presence = "optional"
+[struct.ImageReadRequest.fields.detail]
+id = 3
+presence = "optional"
+
+[struct.ImageReadResponse]
+[struct.ImageReadResponse.fields.image_url]
+id = 1
+presence = "required"
+[struct.ImageReadResponse.fields.detail]
+id = 2
+presence = "optional"
+
+[struct.PatchApplyRequest]
+[struct.PatchApplyRequest.fields.patch]
+id = 1
+presence = "required"
+[struct.PatchApplyRequest.fields.workdir]
+id = 2
+presence = "optional"
+
+[struct.PatchApplyResponse]
+[struct.PatchApplyResponse.fields.output]
+id = 1
+presence = "required"
+[struct.PatchApplyResponse.fields.daemon_instance_id]
+id = 2
+presence = "optional"
+[struct.PatchApplyResponse.fields.updated_paths]
+id = 3
+presence = "defaulted"
+[struct.PatchApplyResponse.fields.environment_id]
+id = 4
+presence = "optional"
+
+[struct.DaemonIdentity]
+[struct.DaemonIdentity.fields.daemon_version]
+id = 1
+presence = "required"
+[struct.DaemonIdentity.fields.hostname]
+id = 2
+presence = "required"
+[struct.DaemonIdentity.fields.platform]
+id = 3
+presence = "required"
+[struct.DaemonIdentity.fields.arch]
+id = 4
+presence = "required"
+
+[struct.TargetCapabilities]
+[struct.TargetCapabilities.fields.supports_exec]
+id = 1
+presence = "required"
+[struct.TargetCapabilities.fields.supports_apply_patch]
+id = 2
+presence = "required"
+[struct.TargetCapabilities.fields.supports_pty]
+id = 3
+presence = "required"
+[struct.TargetCapabilities.fields.supports_port_forward]
+id = 4
+presence = "required"
+[struct.TargetCapabilities.fields.supports_file_tools]
+id = 5
+presence = "defaulted"
+
+[struct.TargetInfoResponse]
+[struct.TargetInfoResponse.fields.exec_yield_policy]
+id = 1
+presence = "required"
+[struct.TargetInfoResponse.fields.target]
+id = 2
+presence = "required"
+[struct.TargetInfoResponse.fields.daemon_id]
+id = 3
+presence = "defaulted"
+[struct.TargetInfoResponse.fields.daemon_instance_id]
+id = 4
+presence = "required"
+[struct.TargetInfoResponse.fields.identity]
+id = 5
+presence = "required"
+[struct.TargetInfoResponse.fields.capabilities]
+id = 6
+presence = "required"
+[struct.TargetInfoResponse.fields.supports_image_read]
+id = 7
+presence = "required"
+[struct.TargetInfoResponse.fields.supports_transcript_sink]
+id = 8
+presence = "required"
+[struct.TargetInfoResponse.fields.supports_transfer_compression]
+id = 9
+presence = "defaulted"
+
+[struct.ExecPtySize]
+[struct.ExecPtySize.fields.rows]
+id = 1
+presence = "required"
+[struct.ExecPtySize.fields.cols]
+id = 2
+presence = "required"
+
+[struct.ExecStartRequest]
+[struct.ExecStartRequest.fields.cmd]
+id = 1
+presence = "required"
+[struct.ExecStartRequest.fields.workdir]
+id = 2
+presence = "optional"
+[struct.ExecStartRequest.fields.shell]
+id = 3
+presence = "optional"
+[struct.ExecStartRequest.fields.tty]
+id = 4
+presence = "required"
+[struct.ExecStartRequest.fields.login]
+id = 5
+presence = "optional"
+
+[struct.ExecWriteRequest]
+[struct.ExecWriteRequest.fields.daemon_session_id]
+id = 1
+presence = "required"
+[struct.ExecWriteRequest.fields.chars]
+id = 2
+presence = "required"
+[struct.ExecWriteRequest.fields.pty_size]
+id = 3
+presence = "optional"
+
+[struct.ExecWarning]
+[struct.ExecWarning.fields.code]
+id = 1
+presence = "required"
+[struct.ExecWarning.fields.message]
+id = 2
+presence = "required"
+
+[struct.ExecControlResponse]
+[struct.ExecControlResponse.fields.daemon_session_id]
+id = 1
+presence = "required"
+[struct.ExecControlResponse.fields.daemon_instance_id]
+id = 2
+presence = "required"
+[struct.ExecControlResponse.fields.warnings]
+id = 3
+presence = "defaulted"
+
+[struct.ExecYieldTime]
+[struct.ExecYieldTime.fields.default_ms]
+id = 1
+presence = "required"
+[struct.ExecYieldTime.fields.min_ms]
+id = 2
+presence = "required"
+[struct.ExecYieldTime.fields.max_ms]
+id = 3
+presence = "required"
+
+[struct.ExecYieldPolicy]
+[struct.ExecYieldPolicy.fields.exec_command]
+id = 1
+presence = "required"
+[struct.ExecYieldPolicy.fields.write_stdin_poll]
+id = 2
+presence = "required"
+[struct.ExecYieldPolicy.fields.write_stdin_input]
+id = 3
+presence = "required"
+
+[struct.CaptureFailure]
+[struct.CaptureFailure.fields.error]
+id = 1
+presence = "required"
+[struct.CaptureFailure.fields.process_exit]
+id = 2
+presence = "optional"
+
+[struct.SourceTerminal]
+[struct.SourceTerminal.fields.final_offset]
+id = 1
+presence = "required"
+[struct.SourceTerminal.fields.outcome]
+id = 2
+presence = "required"
+[struct.SourceTerminal.fields.wall_time_ms]
+id = 3
+presence = "required"
+
+[struct.ExecSourceLost]
+[struct.ExecSourceLost.fields.reason]
+id = 1
+presence = "required"
+[struct.ExecSourceLost.fields.error]
+id = 2
+presence = "optional"
+[struct.ExecSourceLost.fields.known_terminal]
+id = 3
+presence = "optional"
+
+[struct.ExecResume]
+[struct.ExecResume.fields.daemon_session_id]
+id = 1
+presence = "required"
+[struct.ExecResume.fields.from_offset]
+id = 2
+presence = "required"
+
+[struct.ExecTakeover]
+
+[struct.ExecProgress]
+[struct.ExecProgress.fields.through_offset]
+id = 1
+presence = "required"
+
+[struct.ExecReadFailure]
+[struct.ExecReadFailure.fields.error]
+id = 1
+presence = "required"
+[struct.ExecReadFailure.fields.known_terminal]
+id = 2
+presence = "optional"
+
+[struct.ExecRelease]
+[struct.ExecRelease.fields.daemon_session_id]
+id = 1
+presence = "required"
+[struct.ExecRelease.fields.mode]
+id = 2
+presence = "required"
+
+[struct.ExecReleased]
+
+[struct.ExecStop]
+[struct.ExecStop.fields.daemon_session_id]
+id = 1
+presence = "required"
+[struct.ExecStop.fields.cause]
+id = 2
+presence = "required"
+
+[struct.ExecStopped]
+
+[struct.TranscriptSeal]
+[struct.TranscriptSeal.fields.completion]
+id = 1
+presence = "required"
+[struct.TranscriptSeal.fields.captured_through]
+id = 2
+presence = "required"
+[struct.TranscriptSeal.fields.close_cause]
+id = 3
+presence = "optional"
+
+[struct.TranscriptSealed]
+
+[struct.ForwardRegister]
+[struct.ForwardRegister.fields.forward_id]
+id = 1
+presence = "required"
+[struct.ForwardRegister.fields.role]
+id = 2
+presence = "required"
+[struct.ForwardRegister.fields.protocol]
+id = 3
+presence = "required"
+[struct.ForwardRegister.fields.listen_endpoint]
+id = 4
+presence = "required"
+[struct.ForwardRegister.fields.connect_endpoint]
+id = 5
+presence = "required"
+
+[struct.ForwardRemove]
+[struct.ForwardRemove.fields.forward_id]
+id = 1
+presence = "required"
+
+[struct.ForwardRegisterAck]
+[struct.ForwardRegisterAck.fields.forward_id]
+id = 1
+presence = "required"
+[struct.ForwardRegisterAck.fields.listen_endpoint]
+id = 2
+presence = "optional"
+[struct.ForwardRegisterAck.fields.error]
+id = 3
+presence = "optional"
+
+[struct.ForwardRemoveAck]
+[struct.ForwardRemoveAck.fields.forward_id]
+id = 1
+presence = "required"
+
+[struct.ForwardAccept]
+[struct.ForwardAccept.fields.forward_id]
+id = 1
+presence = "required"
+[struct.ForwardAccept.fields.stream_seq]
+id = 2
+presence = "required"
+[struct.ForwardAccept.fields.peer]
+id = 3
+presence = "required"
+
+[struct.ForwardDial]
+[struct.ForwardDial.fields.forward_id]
+id = 1
+presence = "required"
+[struct.ForwardDial.fields.stream_seq]
+id = 2
+presence = "required"
+[struct.ForwardDial.fields.peer]
+id = 3
+presence = "required"
+
+[struct.DatagramHeader]
+[struct.DatagramHeader.fields.peer]
+id = 1
+presence = "required"
+[struct.DatagramHeader.fields.length]
+id = 2
+presence = "required"
+
+[struct.InstanceId]
+[struct.InstanceId.fields.value]
+id = 1
+presence = "required"
+
+[struct.Error]
+[struct.Error.fields.kind]
+id = 1
+presence = "required"
+[struct.Error.fields.code]
+id = 2
+presence = "required"
+[struct.Error.fields.message]
+id = 3
+presence = "required"
+[struct.Error.fields.details]
+id = 4
+presence = "defaulted"
+[struct.Error.fields.retryable]
+id = 5
+presence = "required"
+[struct.Error.fields.retry_after_ms]
+id = 6
+presence = "optional"
+[struct.Error.fields.target]
+id = 7
+presence = "optional"
+[struct.Error.fields.instance_id]
+id = 8
+presence = "optional"
+[struct.Error.fields.operation]
+id = 9
+presence = "optional"
+[struct.Error.fields.request_id]
+id = 10
+presence = "optional"
+
+[struct.Hello]
+[struct.Hello.fields.min_minor]
+id = 1
+presence = "required"
+[struct.Hello.fields.max_minor]
+id = 2
+presence = "required"
+[struct.Hello.fields.broker_id]
+id = 3
+presence = "required"
+
+[struct.Welcome]
+[struct.Welcome.fields.protocol_minor]
+id = 1
+presence = "required"
+[struct.Welcome.fields.daemon_id]
+id = 2
+presence = "required"
+[struct.Welcome.fields.instance_id]
+id = 3
+presence = "required"
+[struct.Welcome.fields.connection_id]
+id = 4
+presence = "required"
+[struct.Welcome.fields.metadata]
+id = 5
+presence = "required"
+
+[struct.Activate]
+[struct.Activate.fields.connection_id]
+id = 1
+presence = "required"
+
+[struct.Activated]
+[struct.Activated.fields.connection_id]
+id = 1
+presence = "required"
+
+[struct.ExecOutputChunk]
+[struct.ExecOutputChunk.fields.from_offset]
+id = 1
+presence = "required"
+[struct.ExecOutputChunk.fields.text]
+id = 2
+presence = "required"
+
+[struct.TranscriptOpen]
+[struct.TranscriptOpen.fields.public_session_id]
+id = 1
+presence = "required"
+
+[struct.TranscriptOpenResult]
+[struct.TranscriptOpenResult.fields.path]
+id = 1
+presence = "required"
+[struct.TranscriptOpenResult.fields.received_offset]
+id = 2
+presence = "required"
+[struct.TranscriptOpenResult.fields.total_bytes]
+id = 3
+presence = "required"
+[struct.TranscriptOpenResult.fields.earliest_offset]
+id = 4
+presence = "required"
+[struct.TranscriptOpenResult.fields.seal]
+id = 5
+presence = "optional"
+
+[struct.TranscriptAppendHeader]
+[struct.TranscriptAppendHeader.fields.from_offset]
+id = 1
+presence = "required"
+[struct.TranscriptAppendHeader.fields.length]
+id = 2
+presence = "required"
+
+[struct.TranscriptAck]
+[struct.TranscriptAck.fields.through_offset]
+id = 1
+presence = "required"
+
+[struct.TranscriptRead]
+[struct.TranscriptRead.fields.from_offset]
+id = 1
+presence = "required"
+[struct.TranscriptRead.fields.max_bytes]
+id = 2
+presence = "required"
+
+[struct.TranscriptReadResult]
+[struct.TranscriptReadResult.fields.from_offset]
+id = 1
+presence = "required"
+[struct.TranscriptReadResult.fields.file_offset]
+id = 2
+presence = "required"
+[struct.TranscriptReadResult.fields.length]
+id = 3
+presence = "required"
+[struct.TranscriptReadResult.fields.total_bytes]
+id = 4
+presence = "required"
+
+[struct.GapInfo]
+[struct.GapInfo.fields.from_offset]
+id = 1
+presence = "required"
+[struct.GapInfo.fields.to_offset]
+id = 2
+presence = "required"
+[struct.GapInfo.fields.reason]
+id = 3
+presence = "required"
+
+[struct.ReplayInfo]
+[struct.ReplayInfo.fields.earliest_offset]
+id = 1
+presence = "required"
+[struct.ReplayInfo.fields.total_bytes]
+id = 2
+presence = "required"
+
+[struct.ExportOpen]
+[struct.ExportOpen.fields.transfer_id]
+id = 1
+presence = "required"
+[struct.ExportOpen.fields.sources]
+id = 2
+presence = "required"
+[struct.ExportOpen.fields.symlink_mode]
+id = 3
+presence = "required"
+[struct.ExportOpen.fields.exclude]
+id = 4
+presence = "required"
+[struct.ExportOpen.fields.compression]
+id = 5
+presence = "required"
+
+[struct.Root]
+[struct.Root.fields.name]
+id = 1
+presence = "required"
+[struct.Root.fields.kind]
+id = 2
+presence = "required"
+[struct.Root.fields.source_path]
+id = 3
+presence = "optional"
+
+[struct.Roots]
+[struct.Roots.fields.source_endpoint_id]
+id = 1
+presence = "required"
+[struct.Roots.fields.roots]
+id = 2
+presence = "required"
+[struct.Roots.fields.compression]
+id = 3
+presence = "required"
+
+[struct.ImportOpen]
+[struct.ImportOpen.fields.transfer_id]
+id = 1
+presence = "required"
+[struct.ImportOpen.fields.destination]
+id = 2
+presence = "required"
+[struct.ImportOpen.fields.mode]
+id = 3
+presence = "required"
+[struct.ImportOpen.fields.overwrite]
+id = 4
+presence = "required"
+[struct.ImportOpen.fields.create_parent]
+id = 5
+presence = "required"
+[struct.ImportOpen.fields.roots]
+id = 6
+presence = "required"
+[struct.ImportOpen.fields.source_endpoint_id]
+id = 7
+presence = "required"
+[struct.ImportOpen.fields.compression]
+id = 8
+presence = "required"
+
+[struct.TransferAccept]
+[struct.TransferAccept.fields.destination_mode]
+id = 1
+presence = "required"
+[struct.TransferAccept.fields.resolved_destination]
+id = 2
+presence = "required"
+[struct.TransferAccept.fields.root_plan]
+id = 3
+presence = "required"
+[struct.TransferAccept.fields.compression]
+id = 4
+presence = "required"
+
+[struct.RootStart]
+[struct.RootStart.fields.root_index]
+id = 1
+presence = "required"
+[struct.RootStart.fields.name]
+id = 2
+presence = "required"
+
+[struct.EntryStart]
+[struct.EntryStart.fields.root_index]
+id = 1
+presence = "required"
+[struct.EntryStart.fields.rel_path]
+id = 2
+presence = "required"
+[struct.EntryStart.fields.kind]
+id = 3
+presence = "required"
+[struct.EntryStart.fields.size]
+id = 4
+presence = "required"
+[struct.EntryStart.fields.mode]
+id = 5
+presence = "optional"
+[struct.EntryStart.fields.symlink_target]
+id = 6
+presence = "optional"
+
+[struct.EntryEnd]
+
+[struct.TransferWarning]
+[struct.TransferWarning.fields.code]
+id = 1
+presence = "required"
+[struct.TransferWarning.fields.message]
+id = 2
+presence = "required"
+
+[struct.TransferComplete]
+[struct.TransferComplete.fields.entries]
+id = 1
+presence = "required"
+[struct.TransferComplete.fields.files]
+id = 2
+presence = "required"
+[struct.TransferComplete.fields.directories]
+id = 3
+presence = "required"
+[struct.TransferComplete.fields.bytes]
+id = 4
+presence = "required"
+[struct.TransferComplete.fields.destination_state]
+id = 5
+presence = "required"
+[struct.TransferComplete.fields.committed_roots]
+id = 6
+presence = "required"
+[struct.TransferComplete.fields.warnings]
+id = 7
+presence = "defaulted"
+
+[enum.ProcessExit]
+openness = "closed"
+[enum.ProcessExit.variants.Code]
+id = 1
+[enum.ProcessExit.variants.Signal]
+id = 2
+
+[enum.SourceOutcome]
+openness = "closed"
+[enum.SourceOutcome.variants.Exited]
+id = 1
+[enum.SourceOutcome.variants.CaptureFailed]
+id = 2
+
+[enum.ExecLossReason]
+openness = "closed"
+[enum.ExecLossReason.variants.SourceGone]
+id = 1
+[enum.ExecLossReason.variants.DaemonRestarted]
+id = 2
+[enum.ExecLossReason.variants.ReplayUnavailable]
+id = 3
+[enum.ExecLossReason.variants.EndpointRemoved]
+id = 4
+[enum.ExecLossReason.variants.ArchiveUnavailable]
+id = 5
+
+[enum.BrokerCompletion]
+openness = "closed"
+[enum.BrokerCompletion.variants.Captured]
+id = 1
+[enum.BrokerCompletion.variants.SourceLost]
+id = 2
+
+[enum.ExecCloseCause]
+openness = "closed"
+[enum.ExecCloseCause.variants.Cancelled]
+id = 1
+[enum.ExecCloseCause.variants.CapacityEvicted]
+id = 2
+[enum.ExecCloseCause.variants.OwnerExpired]
+id = 3
+[enum.ExecCloseCause.variants.Abandoned]
+id = 4
+[enum.ExecCloseCause.variants.Stopped]
+id = 5
+
+[enum.ExecOpen]
+openness = "closed"
+[enum.ExecOpen.variants.Start]
+id = 1
+[enum.ExecOpen.variants.Resume]
+id = 2
+
+[enum.ExecReleaseMode]
+openness = "closed"
+[enum.ExecReleaseMode.variants.Committed]
+id = 1
+[enum.ExecReleaseMode.variants.Abandon]
+id = 2
+
+[enum.ForwardProtocol]
+openness = "closed"
+[enum.ForwardProtocol.variants.Tcp]
+id = 1
+[enum.ForwardProtocol.variants.Udp]
+id = 2
+
+[enum.ForwardRole]
+openness = "closed"
+[enum.ForwardRole.variants.Listen]
+id = 1
+[enum.ForwardRole.variants.Connect]
+id = 2
+
+[enum.GapReason]
+openness = "closed"
+[enum.GapReason.variants.ReplayOverflow]
+id = 1
+[enum.GapReason.variants.SinkOutage]
+id = 2
+[enum.GapReason.variants.TranscriptTrim]
+id = 3
+
+[enum.RootKind]
+openness = "closed"
+[enum.RootKind.variants.File]
+id = 1
+[enum.RootKind.variants.Directory]
+id = 2
+[enum.RootKind.variants.Symlink]
+id = 3
+[enum.RootKind.variants.Multiple]
+id = 4
+
+[enum.TransferMode]
+openness = "closed"
+[enum.TransferMode.variants.Exact]
+id = 1
+[enum.TransferMode.variants.IntoDirectory]
+id = 2
+[enum.TransferMode.variants.Auto]
+id = 3
+
+[enum.TransferCompression]
+openness = "closed"
+[enum.TransferCompression.variants.None]
+id = 1
+[enum.TransferCompression.variants.Zstd]
+id = 2
+
+[enum.TransferOverwrite]
+openness = "closed"
+[enum.TransferOverwrite.variants.Fail]
+id = 1
+[enum.TransferOverwrite.variants.Merge]
+id = 2
+[enum.TransferOverwrite.variants.Replace]
+id = 3
+
+[enum.TransferSymlinkMode]
+openness = "closed"
+[enum.TransferSymlinkMode.variants.Preserve]
+id = 1
+[enum.TransferSymlinkMode.variants.Follow]
+id = 2
+[enum.TransferSymlinkMode.variants.Skip]
+id = 3
+
+[enum.EntryKind]
+openness = "closed"
+[enum.EntryKind.variants.File]
+id = 1
+[enum.EntryKind.variants.Directory]
+id = 2
+[enum.EntryKind.variants.Symlink]
+id = 3
+
+[enum.DestinationState]
+openness = "closed"
+[enum.DestinationState.variants.Unchanged]
+id = 1
+[enum.DestinationState.variants.Created]
+id = 2
+[enum.DestinationState.variants.Merged]
+id = 3
+[enum.DestinationState.variants.Replaced]
+id = 4
+[enum.DestinationState.variants.Partial]
+id = 5
+

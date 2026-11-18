@@ -7,6 +7,8 @@ use syn::{
     Attribute, Expr, Fields, GenericArgument, Item, Lit, Meta, PathArguments, Type, Visibility,
 };
 
+mod tlv;
+
 const SOURCE_DIR: &str = "crates/remote-exec-proto/src/wire_contract";
 const RPC_SOURCE_FILES: &[&str] = &[
     "crates/remote-exec-proto/src/rpc/target.rs",
@@ -80,6 +82,7 @@ enum TypeRef {
 pub fn generate(root: &Path, check: bool) -> Result<bool> {
     let model = collect(root)?;
     validate(&model)?;
+    let tlv_schema = tlv::load(root, &model)?;
     let ordered = order(&model)?;
 
     let types = render_types(&ordered);
@@ -112,6 +115,7 @@ pub fn generate(root: &Path, check: bool) -> Result<bool> {
     ok &= crate::emit(root, TYPES_OUT, &types, check)?;
     ok &= crate::emit(root, CODECS_H_OUT, &codecs_h, check)?;
     ok &= crate::emit(root, CODECS_CPP_OUT, &codecs_cpp, check)?;
+    ok &= tlv::generate(root, &model, &tlv_schema, check)?;
     Ok(ok)
 }
 
