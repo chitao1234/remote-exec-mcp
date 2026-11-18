@@ -12,6 +12,7 @@
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
+#include "test_message_traits.h"
 
 using remote_exec::contract::MessageKind;
 using remote_exec::wire::EntryEnd;

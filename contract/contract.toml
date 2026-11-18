@@ -342,227 +342,319 @@ wire = "internal_error"
 kind = "internal"
 
 
-# HTTP endpoint names and paths for the C++ daemon.
-# Exec uses the mux transport.
+# Live mux message identifiers, body encodings and typed payloads.
 
 [[message]]
 name = "Hello"
 id = 1
+payload = "wire_contract::Hello"
+encoding = "bootstrap"
 
 [[message]]
 name = "Welcome"
 id = 2
+payload = "wire_contract::Welcome"
+encoding = "bootstrap"
 
 [[message]]
 name = "Error"
 id = 3
+payload = "wire_contract::Error"
 
 [[message]]
 name = "ExecOutputChunk"
 id = 4
+payload = "wire_contract::ExecOutputChunk"
 
 [[message]]
 name = "ExecTerminal"
 id = 5
+payload = "wire_contract::SourceTerminal"
 
 [[message]]
 name = "ExecProgress"
 id = 6
+payload = "wire_contract::ExecProgress"
 
 [[message]]
 name = "ReplayInfo"
 id = 7
+payload = "wire_contract::ReplayInfo"
 
 # Message ids 8 and 9 are reserved for removed daemon-side fetch messages.
 
 [[message]]
 name = "TranscriptOpen"
 id = 10
+payload = "wire_contract::TranscriptOpen"
 
 [[message]]
 name = "TranscriptOpenResult"
 id = 11
+payload = "wire_contract::TranscriptOpenResult"
 
 [[message]]
 name = "TranscriptAppendHeader"
 id = 12
+payload = "wire_contract::TranscriptAppendHeader"
 
 # Message id 13 is reserved for the removed TranscriptTrim message.
 
 [[message]]
 name = "TranscriptAck"
 id = 14
+payload = "wire_contract::TranscriptAck"
 
 [[message]]
 name = "TranscriptRead"
 id = 15
+payload = "wire_contract::TranscriptRead"
 
 [[message]]
 name = "TranscriptReadResult"
 id = 16
+payload = "wire_contract::TranscriptReadResult"
 
 [[message]]
 name = "TranscriptSeal"
 id = 17
+payload = "wire_contract::TranscriptSeal"
 
 [[message]]
 name = "ForwardRegister"
 id = 18
+payload = "wire_contract::ForwardRegister"
 
 [[message]]
 name = "ForwardRemove"
 id = 19
+payload = "wire_contract::ForwardRemove"
 
 [[message]]
 name = "ForwardAccept"
 id = 20
+payload = "wire_contract::ForwardAccept"
 
 [[message]]
 name = "ForwardDial"
 id = 21
+payload = "wire_contract::ForwardDial"
 
 [[message]]
 name = "DatagramHeader"
 id = 22
+payload = "wire_contract::DatagramHeader"
 
 [[message]]
 name = "ExportOpen"
 id = 23
+payload = "wire_contract::ExportOpen"
 
 [[message]]
 name = "Roots"
 id = 24
+payload = "wire_contract::Roots"
 
 [[message]]
 name = "ImportOpen"
 id = 25
+payload = "wire_contract::ImportOpen"
 
 [[message]]
 name = "TransferAccept"
 id = 26
+payload = "wire_contract::TransferAccept"
 
 [[message]]
 name = "RootStart"
 id = 27
+payload = "wire_contract::RootStart"
 
 [[message]]
 name = "EntryStart"
 id = 28
+payload = "wire_contract::EntryStart"
 
 [[message]]
 name = "EntryEnd"
 id = 29
+payload = "wire_contract::EntryEnd"
 
 [[message]]
 name = "TransferComplete"
 id = 30
+payload = "wire_contract::TransferComplete"
 
 [[message]]
 name = "RawData"
 id = 31
+encoding = "raw"
 
 [[message]]
 name = "ExecOpen"
 id = 34
+payload = "wire_contract::ExecOpen"
 
 [[message]]
 name = "ExecOpened"
 id = 35
+payload = "wire_contract::ExecControlResponse"
 
 [[message]]
 name = "ExecWriteRequest"
 id = 36
+payload = "wire_contract::ExecWriteRequest"
 
 [[message]]
 name = "ExecWriteResponse"
 id = 37
+payload = "wire_contract::ExecControlResponse"
 
 [[message]]
 name = "PatchApplyRequest"
 id = 38
+payload = "rpc::PatchApplyRequest"
 
 [[message]]
 name = "PatchApplyResponse"
 id = 39
+payload = "rpc::PatchApplyResponse"
 
 [[message]]
 name = "ImageReadRequest"
 id = 40
+payload = "rpc::ImageReadRequest"
 
 [[message]]
 name = "ImageReadResponse"
 id = 41
+payload = "rpc::ImageReadResponse"
 
 [[message]]
 name = "FileReadRequest"
 id = 42
+payload = "rpc::FileReadRequest"
 
 [[message]]
 name = "FileReadResponse"
 id = 43
+payload = "rpc::FileReadResponse"
 
 [[message]]
 name = "FileWriteRequest"
 id = 44
+payload = "rpc::FileWriteRequest"
 
 [[message]]
 name = "FileWriteResponse"
 id = 45
+payload = "rpc::FileWriteResponse"
 
 [[message]]
 name = "FileEditRequest"
 id = 46
+payload = "rpc::FileEditRequest"
 
 [[message]]
 name = "FileEditResponse"
 id = 47
+payload = "rpc::FileEditResponse"
 
 # Message ids 48 and 49 are reserved for removed application Ping/Pong.
 
 [[message]]
 name = "ForwardRegisterAck"
 id = 50
+payload = "wire_contract::ForwardRegisterAck"
 
 [[message]]
 name = "ForwardRemoveAck"
 id = 51
+payload = "wire_contract::ForwardRemoveAck"
 
 [[message]]
 name = "ExecTakeover"
 id = 52
+payload = "wire_contract::ExecTakeover"
 
 [[message]]
 name = "ExecGap"
 id = 53
+payload = "wire_contract::GapInfo"
 
 [[message]]
 name = "ExecStop"
 id = 54
+payload = "wire_contract::ExecStop"
 
 [[message]]
 name = "ExecStopped"
 id = 55
+payload = "wire_contract::ExecStopped"
 
 [[message]]
 name = "ExecReadFailure"
 id = 57
+payload = "wire_contract::ExecReadFailure"
 
 [[message]]
 name = "ExecRelease"
 id = 58
+payload = "wire_contract::ExecRelease"
 
 [[message]]
 name = "ExecReleased"
 id = 59
+payload = "wire_contract::ExecReleased"
 
 [[message]]
 name = "TranscriptSealed"
 id = 60
+payload = "wire_contract::TranscriptSealed"
 
 [[message]]
 name = "Activate"
 id = 62
+payload = "wire_contract::Activate"
 
 [[message]]
 name = "Activated"
 id = 63
+payload = "wire_contract::Activated"
+
+# One request and one response on an ordinary RPC stream. ExecOpen and
+# ExecRelease have dedicated stream owners and are not ordinary RPCs.
+[[rpc]]
+name = "ExecWrite"
+request = "ExecWriteRequest"
+response = "ExecWriteResponse"
+
+[[rpc]]
+name = "ExecStop"
+request = "ExecStop"
+response = "ExecStopped"
+
+[[rpc]]
+name = "PatchApply"
+request = "PatchApplyRequest"
+response = "PatchApplyResponse"
+
+[[rpc]]
+name = "ImageRead"
+request = "ImageReadRequest"
+response = "ImageReadResponse"
+
+[[rpc]]
+name = "FileRead"
+request = "FileReadRequest"
+response = "FileReadResponse"
+
+[[rpc]]
+name = "FileWrite"
+request = "FileWriteRequest"
+response = "FileWriteResponse"
+
+[[rpc]]
+name = "FileEdit"
+request = "FileEditRequest"
+response = "FileEditResponse"

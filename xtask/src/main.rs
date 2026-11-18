@@ -24,6 +24,8 @@ struct Contract {
     error: Vec<ErrorSpec>,
     #[serde(default)]
     message: Vec<MessageSpec>,
+    #[serde(default)]
+    rpc: Vec<RpcSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,12 +50,34 @@ struct ErrorSpec {
     retryable: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MessageSpec {
     name: String,
     id: u8,
     #[serde(default)]
     since_minor: u16,
+    #[serde(default)]
+    payload: Option<String>,
+    #[serde(default)]
+    encoding: MessageEncoding,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageEncoding {
+    #[default]
+    Tlv,
+    Bootstrap,
+    Raw,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RpcSpec {
+    name: String,
+    request: String,
+    response: String,
 }
 
 fn main() -> Result<()> {
@@ -95,9 +119,10 @@ fn main() -> Result<()> {
         &render_cpp(&contract),
     )?;
 
+    // Validate message/type/schema associations before writing any tracked output.
+    let ok_wire = wire::generate(&root, &contract, check)?;
     let ok_rust = emit(&root, RUST_OUT, &rust, check)?;
     let ok_cpp = emit(&root, CPP_OUT, &cpp, check)?;
-    let ok_wire = wire::generate(&root, check)?;
     let ok_schemas = schemas::generate(&root, check)?;
     let ok_fixtures = emit_fixtures(&root, &contract, check)?;
     if !ok_rust || !ok_cpp || !ok_wire || !ok_schemas || !ok_fixtures {

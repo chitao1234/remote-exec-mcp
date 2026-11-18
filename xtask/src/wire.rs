@@ -7,6 +7,7 @@ use syn::{
     Attribute, Expr, Fields, GenericArgument, Item, Lit, Meta, PathArguments, Type, Visibility,
 };
 
+mod messages;
 mod tlv;
 
 const SOURCE_DIR: &str = "crates/remote-exec-proto/src/wire_contract";
@@ -83,10 +84,11 @@ enum TypeRef {
     Named(String),
 }
 
-pub fn generate(root: &Path, check: bool) -> Result<bool> {
+pub fn generate(root: &Path, contract: &crate::Contract, check: bool) -> Result<bool> {
     let model = collect(root)?;
     validate(&model)?;
     let tlv_schema = tlv::load(root, &model)?;
+    messages::validate(contract, &model, &tlv_schema)?;
     let ordered = order(&model)?;
 
     let types = render_types(&ordered);
@@ -121,6 +123,7 @@ pub fn generate(root: &Path, check: bool) -> Result<bool> {
     ok &= crate::emit(root, CODECS_CPP_OUT, &codecs_cpp, check)?;
     ok &= tlv::generate(root, &model, &tlv_schema, check)?;
     ok &= tlv::generate_minor_fixture(root, check)?;
+    ok &= messages::generate(root, contract, check)?;
     Ok(ok)
 }
 

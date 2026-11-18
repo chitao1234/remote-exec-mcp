@@ -80,6 +80,15 @@ pub(super) fn load(root: &Path, model: &Model) -> Result<Schema> {
     Ok(schema)
 }
 
+impl Schema {
+    pub(super) fn introduction_minor(&self, name: &str) -> Option<u16> {
+        self.structs
+            .get(name)
+            .map(|spec| spec.since_minor)
+            .or_else(|| self.enums.get(name).map(|spec| spec.since_minor))
+    }
+}
+
 fn expected_presence(field: &FieldDef) -> Presence {
     if field.optional {
         Presence::Optional
