@@ -1,4 +1,4 @@
 pub mod contract;
 pub mod messages;
 pub mod store_layouts;
-mod wire_tlv;
+pub mod wire_tlv;

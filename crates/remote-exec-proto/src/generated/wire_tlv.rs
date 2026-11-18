@@ -2256,6 +2256,62 @@ impl Value for crate::wire_contract::ExecOutputChunk {
         })
     }
 }
+impl crate::message_codec::OwnedPayload for crate::wire_contract::ExecOutputChunk {
+    fn into_message_body(
+        self,
+        _minor: u16,
+    ) -> Result<crate::message_codec::MessageBody, CodecError> {
+        self.check_minor(_minor)?;
+        let mut metadata = Vec::new();
+        let mut chunks = Vec::new();
+        let value = &self.from_offset;
+        field(&mut metadata, 1, value, _minor);
+        crate::id_tlv::write_uvarint(&mut metadata, 2);
+        crate::id_tlv::write_uvarint(&mut metadata, self.text.len() as u64);
+        chunks.push(bytes::Bytes::from(std::mem::take(&mut metadata)));
+        chunks.push(bytes::Bytes::from(self.text));
+        if !metadata.is_empty() {
+            chunks.push(bytes::Bytes::from(metadata));
+        }
+        Ok(crate::message_codec::MessageBody::from_chunks(chunks))
+    }
+}
+/// A read view borrowing text and binary fields from its complete message.
+#[derive(Debug, PartialEq)]
+pub struct ExecOutputChunkView<'a> {
+    pub from_offset: u64,
+    pub text: &'a str,
+}
+impl<'a> ExecOutputChunkView<'a> {
+    pub fn decode(_bytes: &'a [u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut from_offset = None;
+        let mut text = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if from_offset.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    from_offset = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if text.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    text = Some(
+                        std::str::from_utf8(item.payload).map_err(|_| CodecError::InvalidValue)?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            from_offset: from_offset.ok_or(CodecError::MissingField(1))?,
+            text: text.ok_or(CodecError::MissingField(2))?,
+        })
+    }
+}
 impl Value for crate::wire_contract::ExecProgress {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.through_offset;
@@ -4044,6 +4100,76 @@ impl Value for crate::rpc::ImageReadResponse {
                         return Err(CodecError::DuplicateField(2));
                     }
                     detail = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            mime_type: mime_type.ok_or(CodecError::MissingField(3))?,
+            bytes: bytes.ok_or(CodecError::MissingField(4))?,
+            detail,
+        })
+    }
+}
+impl crate::message_codec::OwnedPayload for crate::rpc::ImageReadResponse {
+    fn into_message_body(
+        self,
+        _minor: u16,
+    ) -> Result<crate::message_codec::MessageBody, CodecError> {
+        self.check_minor(_minor)?;
+        let mut metadata = Vec::new();
+        let mut chunks = Vec::new();
+        if let Some(value) = &self.detail {
+            field(&mut metadata, 2, value, _minor);
+        }
+        let value = &self.mime_type;
+        field(&mut metadata, 3, value, _minor);
+        crate::id_tlv::write_uvarint(&mut metadata, 4);
+        crate::id_tlv::write_uvarint(&mut metadata, self.bytes.0.len() as u64);
+        chunks.push(bytes::Bytes::from(std::mem::take(&mut metadata)));
+        chunks.push(bytes::Bytes::from(self.bytes.0));
+        if !metadata.is_empty() {
+            chunks.push(bytes::Bytes::from(metadata));
+        }
+        Ok(crate::message_codec::MessageBody::from_chunks(chunks))
+    }
+}
+/// A read view borrowing text and binary fields from its complete message.
+#[derive(Debug, PartialEq)]
+pub struct ImageReadResponseView<'a> {
+    pub mime_type: &'a str,
+    pub bytes: &'a [u8],
+    pub detail: Option<&'a str>,
+}
+impl<'a> ImageReadResponseView<'a> {
+    pub fn decode(_bytes: &'a [u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut mime_type = None;
+        let mut bytes = None;
+        let mut detail = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                3 => {
+                    if mime_type.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    mime_type = Some(
+                        std::str::from_utf8(item.payload).map_err(|_| CodecError::InvalidValue)?,
+                    );
+                }
+                4 => {
+                    if bytes.is_some() {
+                        return Err(CodecError::DuplicateField(4));
+                    }
+                    bytes = Some(item.payload);
+                }
+                2 => {
+                    if detail.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    detail = Some(
+                        std::str::from_utf8(item.payload).map_err(|_| CodecError::InvalidValue)?,
+                    );
                 }
                 _ => {}
             }

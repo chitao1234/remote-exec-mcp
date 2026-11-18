@@ -1,6 +1,7 @@
 # Stable, explicit ID-TLV assignments. Do not renumber or reuse deleted IDs.
 # Rust wire types own value shapes; this file owns IDs and binary evolution.
 # Omitted since_minor means baseline minor 0. No schema hash or runtime tombstones.
+# owned_payload selects codec buffer ownership and borrowed views, not wire bytes.
 
 [struct.ReverseRegistration]
 [struct.ReverseRegistration.fields.target]
@@ -102,6 +103,7 @@ id = 3
 presence = "optional"
 
 [struct.ImageReadResponse]
+owned_payload = "bytes"
 # Field 1 held the removed internal data URL; it is not reused.
 [struct.ImageReadResponse.fields.mime_type]
 id = 3
@@ -502,6 +504,7 @@ id = 1
 presence = "required"
 
 [struct.ExecOutputChunk]
+owned_payload = "text"
 [struct.ExecOutputChunk.fields.from_offset]
 id = 1
 presence = "required"

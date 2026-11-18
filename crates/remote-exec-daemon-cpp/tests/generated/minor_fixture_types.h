@@ -3,6 +3,12 @@
 #include "generated/wire_types.h"
 namespace remote_exec {
 namespace wire {
+struct BorrowRecord {
+    std::string text{};
+    Optional<std::string> label{};
+    bool enabled{};
+};
+
 enum class MinorMode {
     Existing,
     Added,

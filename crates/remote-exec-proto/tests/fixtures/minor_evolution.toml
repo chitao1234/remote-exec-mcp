@@ -22,3 +22,17 @@ since_minor = 1
 id = 4
 presence = "defaulted"
 since_minor = 1
+
+[struct.BorrowRecord]
+owned_payload = "text"
+[struct.BorrowRecord.fields.text]
+id = 7
+presence = "required"
+[struct.BorrowRecord.fields.label]
+id = 9
+presence = "optional"
+since_minor = 1
+[struct.BorrowRecord.fields.enabled]
+id = 4
+presence = "defaulted"
+since_minor = 1

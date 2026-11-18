@@ -3,11 +3,90 @@
 use crate::generated::contract::MessageKind;
 use crate::generated::messages::TlvMessage;
 use crate::id_tlv::value::{self, CodecError};
+use bytes::Bytes;
+use std::collections::VecDeque;
+
+/// Owned, immutable payload ranges. Splitting a payload does not copy its bytes.
+#[derive(Debug, Default)]
+pub struct MessageBody {
+    chunks: VecDeque<Bytes>,
+}
+
+impl MessageBody {
+    pub fn new(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
+        Self {
+            chunks: if bytes.is_empty() {
+                VecDeque::new()
+            } else {
+                VecDeque::from([bytes])
+            },
+        }
+    }
+    pub fn from_chunks(chunks: impl IntoIterator<Item = Bytes>) -> Self {
+        Self {
+            chunks: chunks
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+                .collect(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.chunks.iter().map(Bytes::len).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+    pub fn into_chunks(self) -> VecDeque<Bytes> {
+        self.chunks
+    }
+}
+
+/// Generated only for messages whose large payload can retain its allocation.
+pub trait OwnedPayload {
+    fn into_message_body(self, minor: u16) -> Result<MessageBody, CodecError>;
+}
+
+pub struct OwnedMessage {
+    kind: MessageKind,
+    body: MessageBody,
+}
+
+impl OwnedMessage {
+    pub fn kind(&self) -> MessageKind {
+        self.kind
+    }
+    pub fn body_mut(&mut self) -> &mut MessageBody {
+        &mut self.body
+    }
+}
+
+pub fn encode_owned<M: TlvMessage>(
+    value: M::Payload,
+    minor: u16,
+) -> Result<OwnedMessage, CodecError>
+where
+    M::Payload: OwnedPayload,
+{
+    Ok(OwnedMessage {
+        kind: M::KIND,
+        body: value.into_message_body(minor)?,
+    })
+}
 
 /// A kind and body committed together by a generated message descriptor.
 pub struct EncodedMessage {
     kind: MessageKind,
     body: Vec<u8>,
+}
+
+impl From<EncodedMessage> for OwnedMessage {
+    fn from(message: EncodedMessage) -> Self {
+        Self {
+            kind: message.kind,
+            body: MessageBody::new(message.body),
+        }
+    }
 }
 
 impl EncodedMessage {

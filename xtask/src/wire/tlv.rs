@@ -23,6 +23,9 @@ pub(super) struct Schema {
 struct StructSchema {
     #[serde(default)]
     since_minor: u16,
+    /// Codec storage policy only; this does not change the wire layout.
+    #[serde(default)]
+    owned_payload: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, FieldSchema>,
 }
@@ -146,6 +149,24 @@ fn validate(schema: &Schema, model: &Model, max_minor: u16) -> Result<()> {
                     "{}.{}: minor additions must be optional or defaulted",
                     item.name,
                     field.name
+                );
+            }
+        }
+        if let Some(payload) = &spec.owned_payload {
+            let selected = item
+                .fields
+                .iter()
+                .find(|field| &field.name == payload)
+                .with_context(|| format!("{}: missing owned_payload {payload}", item.name))?;
+            if item.newtype
+                || selected.optional
+                || !matches!(selected.ty, super::TypeRef::String | super::TypeRef::Blob)
+                || spec.fields[payload].presence != Presence::Required
+                || spec.fields[payload].since_minor != spec.since_minor
+            {
+                bail!(
+                    "{}: owned_payload must be a baseline required string or bytes field of a named struct",
+                    item.name
                 );
             }
         }
@@ -285,6 +306,26 @@ mod tests {
         validate(&schema, &model, 0).unwrap();
         assert_eq!(schema.structs["Sample"].fields["name"].id, 3);
         assert_eq!(schema.structs["Sample"].fields["count"].id, 1);
+    }
+
+    #[test]
+    fn owned_payload_requires_a_real_required_text_or_binary_field() {
+        for payload in ["missing", "count", "enabled"] {
+            let mut schema: Schema = toml::from_str(SCHEMA).unwrap();
+            schema.structs.get_mut("Sample").unwrap().owned_payload = Some(payload.into());
+            assert!(validate(&schema, &model(), 0).is_err(), "{payload}");
+        }
+        let mut schema: Schema = toml::from_str(SCHEMA).unwrap();
+        let record = schema.structs.get_mut("Sample").unwrap();
+        record.owned_payload = Some("name".into());
+        validate(&schema, &model(), 0).unwrap();
+        // Baseline is relative to the record's introduction, not always zero.
+        let record = schema.structs.get_mut("Sample").unwrap();
+        record.since_minor = 1;
+        for field in record.fields.values_mut() {
+            field.since_minor = 1;
+        }
+        validate(&schema, &model(), 1).unwrap();
     }
 
     #[test]

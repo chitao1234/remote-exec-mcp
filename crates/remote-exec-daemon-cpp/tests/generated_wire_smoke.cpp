@@ -319,6 +319,47 @@ template <typename T> bool check(const std::string& path) {
     return true;
 }
 
+template <typename T> bool check_hot_codec(const T&, const std::vector<std::uint8_t>&) {
+    return true;
+}
+
+bool matches(ByteView view, const std::string& value) {
+    return view.size == value.size() && std::equal(view.data, view.data + view.size, value.begin());
+}
+
+bool check_hot_codec(
+    const remote_exec::wire::ExecOutputChunk& value,
+    const std::vector<std::uint8_t>& bytes
+) {
+    remote_exec::id_tlv::ExecOutputChunkView view;
+    std::string error;
+    if (!remote_exec::id_tlv::decode_view(ByteView(bytes.data(), bytes.size()), &view, 0U, &error)
+        || view.from_offset != value.from_offset || !matches(view.text, value.text)
+        || view.text.data < bytes.data()
+        || view.text.data + view.text.size > bytes.data() + bytes.size())
+        return false;
+    auto owned = value;
+    return remote_exec::id_tlv::encode_owned(std::move(owned), 0U).flatten() == bytes;
+}
+
+bool check_hot_codec(
+    const remote_exec::wire::ImageReadResponse& value,
+    const std::vector<std::uint8_t>& bytes
+) {
+    remote_exec::id_tlv::ImageReadResponseView view;
+    std::string error;
+    if (!remote_exec::id_tlv::decode_view(ByteView(bytes.data(), bytes.size()), &view, 0U, &error)
+        || !matches(view.mime_type, value.mime_type) || view.detail.has != value.detail.has
+        || (view.detail.has && !matches(view.detail.value, value.detail.value))
+        || view.bytes.size != value.bytes.size()
+        || !std::equal(view.bytes.data, view.bytes.data + view.bytes.size, value.bytes.begin())
+        || view.bytes.data < bytes.data()
+        || view.bytes.data + view.bytes.size > bytes.data() + bytes.size())
+        return false;
+    auto owned = value;
+    return remote_exec::id_tlv::encode_owned(std::move(owned), 0U).flatten() == bytes;
+}
+
 template <typename T>
 bool check_typed(
     const std::string& dir,
@@ -329,12 +370,89 @@ bool check_typed(
     std::string error;
     if (!remote_exec::id_tlv::decode(bytes, &value, 0U, &error))
         return false;
-    if (remote_exec::id_tlv::encode(value, 0U) != bytes)
+    if (remote_exec::id_tlv::encode(value, 0U) != bytes || !check_hot_codec(value, bytes))
         return false;
     T expected;
     if (!remote_exec::wire::decode(read_json(dir + "/wire/" + name + ".json"), &expected, &error))
         return false;
     return remote_exec::wire::encode(value) == remote_exec::wire::encode(expected);
+}
+
+bool check_borrowed_vectors(const std::string& dir) {
+    using namespace remote_exec;
+    std::ifstream input((dir + "/borrowed_tlv_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream parts(line);
+        std::string name, word, text;
+        if (!(parts >> name) || name[0] == '#')
+            continue;
+        while (parts >> word)
+            text += word;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(text, &bytes))
+            return false;
+        const ByteView body(bytes.data(), bytes.size());
+        std::string error;
+        if (name.compare(0U, 7U, "output_") == 0) {
+            wire::ExecOutputChunk owned;
+            id_tlv::ExecOutputChunkView view;
+            const bool expected = name == "output_unknown" || name == "output_empty";
+            if (id_tlv::decode(bytes, &owned, 0U, &error) != expected
+                || id_tlv::decode_view(body, &view, 0U, &error) != expected)
+                return false;
+            if (expected
+                && (owned.from_offset != view.from_offset || !matches(view.text, owned.text)))
+                return false;
+        } else if (name.compare(0U, 6U, "image_") == 0) {
+            wire::ImageReadResponse owned;
+            id_tlv::ImageReadResponseView view;
+            const bool expected = name == "image_optional_empty";
+            if (id_tlv::decode(bytes, &owned, 0U, &error) != expected
+                || id_tlv::decode_view(body, &view, 0U, &error) != expected)
+                return false;
+            if (expected && !check_hot_codec(owned, bytes))
+                return false;
+        } else if (name.compare(0U, 7U, "borrow_") == 0) {
+            for (std::uint16_t minor = 0U; minor <= 1U; ++minor) {
+                wire::BorrowRecord owned;
+                id_tlv::BorrowRecordView view;
+                const bool expected = minor == 0U
+                                      || (name.compare(0U, 15U, "borrow_invalid_") != 0
+                                          && name != "borrow_duplicate_later_text");
+                if (id_tlv::decode(bytes, &owned, minor, &error) != expected
+                    || id_tlv::decode_view(body, &view, minor, &error) != expected)
+                    return false;
+                if (expected) {
+                    if (!matches(view.text, owned.text) || view.label.has != owned.label.has
+                        || (view.label.has && !matches(view.label.value, owned.label.value))
+                        || view.enabled != owned.enabled)
+                        return false;
+                    const auto expected_bytes = id_tlv::encode(owned, minor);
+                    if (id_tlv::encode_owned(std::move(owned), minor).flatten() != expected_bytes)
+                        return false;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    wire::ExecOutputChunk output;
+    output.text.assign(128U * 1024U, 'x');
+    const auto original_text = reinterpret_cast<const std::uint8_t*>(output.text.data());
+    auto encoded_output = id_tlv::encode_owned(std::move(output), 0U);
+    bool retained_text = false;
+    encoded_output.for_each([&](ByteView part) { retained_text |= part.data == original_text; });
+    wire::ImageReadResponse image;
+    image.mime_type = "image/x";
+    image.bytes.assign(128U * 1024U, 255U);
+    const auto original_bytes = image.bytes.data();
+    auto encoded_image = id_tlv::encode_owned(std::move(image), 0U);
+    bool retained_bytes = false;
+    encoded_image.for_each([&](ByteView part) { retained_bytes |= part.data == original_bytes; });
+    return retained_text && retained_bytes;
 }
 
 template <typename T> bool rejects_old_minor_encoding(const T& value) {
@@ -699,6 +817,7 @@ int main(int argc, char** argv) {
     ok = check_hello_bootstrap_range() && ok;
     ok = check_fixture_dispatch(dir) && ok;
     ok = check_typed_vectors(dir) && ok;
+    ok = check_borrowed_vectors(dir) && ok;
     ok = check_minor_evolution_vectors(dir) && ok;
     ok = check_fixed_error_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
