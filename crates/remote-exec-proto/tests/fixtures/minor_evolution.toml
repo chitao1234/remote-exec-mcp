@@ -1,0 +1,24 @@
+# Test-only schema: the live protocol remains at its independently declared range.
+[enum.MinorMode]
+openness = "closed"
+[enum.MinorMode.variants.Existing]
+id = 1
+[enum.MinorMode.variants.Added]
+id = 2
+since_minor = 1
+
+[struct.MinorRecord]
+[struct.MinorRecord.fields.required]
+id = 1
+presence = "required"
+[struct.MinorRecord.fields.mode]
+id = 2
+presence = "required"
+[struct.MinorRecord.fields.label]
+id = 3
+presence = "optional"
+since_minor = 1
+[struct.MinorRecord.fields.enabled]
+id = 4
+presence = "defaulted"
+since_minor = 1

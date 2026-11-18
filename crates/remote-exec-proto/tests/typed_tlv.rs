@@ -1,18 +1,27 @@
+use remote_exec_proto::id_tlv;
 use remote_exec_proto::id_tlv::value::{CodecError, Value, decode, encode};
 use remote_exec_proto::wire_contract::*;
 use serde::de::DeserializeOwned;
 
-fn check<T: Value + DeserializeOwned + PartialEq + std::fmt::Debug>(name: &str, fixture: &str) {
-    let value: T = serde_json::from_str(fixture).unwrap();
-    let vector = include_str!("fixtures/typed_tlv_vectors.txt")
+#[path = "fixtures/generated_minor_tlv.rs"]
+mod generated_minor_tlv;
+#[path = "fixtures/minor_evolution_types.rs"]
+mod minor_fixture;
+
+fn vector_bytes(vectors: &str, name: &str) -> Vec<u8> {
+    vectors
         .lines()
         .find(|line| line.split_whitespace().next() == Some(name))
-        .unwrap();
-    let bytes: Vec<u8> = vector
+        .unwrap()
         .split_whitespace()
         .skip(1)
         .map(|byte| u8::from_str_radix(byte, 16).unwrap())
-        .collect();
+        .collect()
+}
+
+fn check<T: Value + DeserializeOwned + PartialEq + std::fmt::Debug>(name: &str, fixture: &str) {
+    let value: T = serde_json::from_str(fixture).unwrap();
+    let bytes = vector_bytes(include_str!("fixtures/typed_tlv_vectors.txt"), name);
     assert_eq!(decode::<T>(&bytes, 0).unwrap(), value);
     assert_eq!(encode(&value, 0).unwrap(), bytes);
 }
@@ -65,4 +74,71 @@ fn required_optional_defaulted_and_closed_values_are_distinct() {
     assert_eq!(value.daemon_session_id, "x");
     assert!(value.warnings.is_empty());
     assert_eq!(encode(&value, 0).unwrap(), [1, 1, b'x', 2, 0]);
+}
+
+#[test]
+fn generated_minor_fields_omit_old_additions_and_preserve_new_presence() {
+    use minor_fixture::{MinorMode, MinorRecord};
+    let vectors = include_str!("fixtures/minor_evolution_vectors.txt");
+    let baseline = MinorRecord {
+        required: 17,
+        mode: MinorMode::Existing,
+        label: None,
+        enabled: false,
+    };
+    let baseline_bytes = vector_bytes(vectors, "baseline");
+    assert_eq!(encode(&baseline, 0).unwrap(), baseline_bytes);
+    assert_eq!(encode(&baseline, 1).unwrap(), baseline_bytes);
+    for (name, enabled) in [("additions", true), ("optional_empty", false)] {
+        let current = MinorRecord {
+            label: Some(String::new()),
+            enabled,
+            ..baseline.clone()
+        };
+        let bytes = vector_bytes(vectors, name);
+        assert_eq!(encode(&current, 1).unwrap(), bytes);
+        assert_eq!(decode::<MinorRecord>(&bytes, 1).unwrap(), current);
+        assert_eq!(encode(&current, 0).unwrap(), baseline_bytes);
+        assert_eq!(decode::<MinorRecord>(&bytes, 0).unwrap(), baseline);
+    }
+    for (name, id) in [("duplicate_label", 3), ("duplicate_enabled", 4)] {
+        let bytes = vector_bytes(vectors, name);
+        assert_eq!(
+            decode::<MinorRecord>(&bytes, 1),
+            Err(CodecError::DuplicateField(id))
+        );
+        // Fields from later minors remain skippable for the old reader.
+        assert_eq!(decode::<MinorRecord>(&bytes, 0).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn generated_closed_enum_minor_gate_applies_to_direct_and_nested_values() {
+    use minor_fixture::{MinorMode, MinorRecord};
+    let vectors = include_str!("fixtures/minor_evolution_vectors.txt");
+    let bytes = vector_bytes(vectors, "enum_added");
+    assert_eq!(
+        encode(&MinorMode::Added, 0),
+        Err(CodecError::UnsupportedMinor(0))
+    );
+    assert_eq!(
+        decode::<MinorMode>(&bytes, 0),
+        Err(CodecError::UnknownVariant(2))
+    );
+    assert_eq!(encode(&MinorMode::Added, 1).unwrap(), bytes);
+    assert_eq!(decode::<MinorMode>(&bytes, 1).unwrap(), MinorMode::Added);
+    let record = MinorRecord {
+        required: 17,
+        mode: MinorMode::Added,
+        label: None,
+        enabled: false,
+    };
+    let bytes = vector_bytes(vectors, "record_added_mode");
+    assert_eq!(encode(&record, 0), Err(CodecError::UnsupportedMinor(0)));
+    assert_eq!(
+        decode::<MinorRecord>(&bytes, 0),
+        Err(CodecError::UnknownVariant(2))
+    );
+    assert_eq!(encode(&record, 1).unwrap(), bytes);
+    assert_eq!(decode::<MinorRecord>(&bytes, 1).unwrap(), record);
 }

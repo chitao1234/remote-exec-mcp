@@ -8,6 +8,7 @@
 
 #include "core/id_tlv.h"
 #include "generated/contract.h"
+#include "generated/minor_fixture_tlv.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
@@ -270,6 +271,76 @@ bool check_typed(
     return remote_exec::wire::encode(value) == remote_exec::wire::encode(expected);
 }
 
+template <typename T> bool rejects_old_minor_encoding(const T& value) {
+    try {
+        (void)remote_exec::id_tlv::encode(value, 0U);
+        return false;
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+}
+
+bool check_minor_evolution_vectors(const std::string& dir) {
+    using namespace remote_exec;
+    std::ifstream input((dir + "/minor_evolution_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    std::vector<std::uint8_t> baseline_bytes;
+    while (std::getline(input, line)) {
+        std::istringstream parts(line);
+        std::string name;
+        if (!(parts >> name) || name[0] == '#')
+            continue;
+        std::string hex, text;
+        while (parts >> hex)
+            text += hex;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(text, &bytes))
+            return false;
+        std::string error;
+        if (name == "enum_added") {
+            wire::MinorMode value;
+            if (id_tlv::decode(bytes, &value, 0U, &error)
+                || !id_tlv::decode(bytes, &value, 1U, &error) || value != wire::MinorMode::Added
+                || id_tlv::encode(value, 1U) != bytes || !rejects_old_minor_encoding(value))
+                return false;
+            continue;
+        }
+        wire::MinorRecord value;
+        if (name == "record_added_mode") {
+            if (id_tlv::decode(bytes, &value, 0U, &error)
+                || !id_tlv::decode(bytes, &value, 1U, &error)
+                || value.mode != wire::MinorMode::Added || id_tlv::encode(value, 1U) != bytes
+                || !rejects_old_minor_encoding(value))
+                return false;
+            continue;
+        }
+        if (name == "duplicate_label" || name == "duplicate_enabled") {
+            if (id_tlv::decode(bytes, &value, 1U, &error))
+                return false;
+        } else {
+            if (!id_tlv::decode(bytes, &value, 1U, &error) || value.required != 17U
+                || value.mode != wire::MinorMode::Existing
+                || value.label.has != (name != "baseline")
+                || (value.label.has && !value.label.value.empty())
+                || value.enabled != (name == "additions") || id_tlv::encode(value, 1U) != bytes)
+                return false;
+            if (name == "baseline")
+                baseline_bytes = bytes;
+            else if (name != "additions" && name != "optional_empty")
+                return false;
+            if (id_tlv::encode(value, 0U) != baseline_bytes)
+                return false;
+        }
+        if (!id_tlv::decode(bytes, &value, 0U, &error) || value.required != 17U
+            || value.mode != wire::MinorMode::Existing || value.label.has || value.enabled
+            || id_tlv::encode(value, 0U) != baseline_bytes)
+            return false;
+    }
+    return !baseline_bytes.empty();
+}
+
 bool check_typed_vectors(const std::string& dir) {
     std::ifstream input((dir + "/typed_tlv_vectors.txt").c_str());
     if (!input)
@@ -525,6 +596,7 @@ int main(int argc, char** argv) {
     ok = check_handshake_vectors(dir) && ok;
     ok = check_hello_bootstrap_range() && ok;
     ok = check_typed_vectors(dir) && ok;
+    ok = check_minor_evolution_vectors(dir) && ok;
     ok = check_fixed_error_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;

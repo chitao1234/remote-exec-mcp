@@ -120,6 +120,7 @@ pub fn generate(root: &Path, check: bool) -> Result<bool> {
     ok &= crate::emit(root, CODECS_H_OUT, &codecs_h, check)?;
     ok &= crate::emit(root, CODECS_CPP_OUT, &codecs_cpp, check)?;
     ok &= tlv::generate(root, &model, &tlv_schema, check)?;
+    ok &= tlv::generate_minor_fixture(root, check)?;
     Ok(ok)
 }
 
@@ -136,44 +137,37 @@ fn collect(root: &Path) -> Result<Model> {
     for file in files {
         let source =
             fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-        let parsed =
-            syn::parse_file(&source).with_context(|| format!("parse {}", file.display()))?;
-        for item in parsed.items {
-            match item {
-                Item::Struct(item) if is_public(&item.vis) => {
-                    model.rust_modules.insert(
-                        item.ident.to_string(),
-                        if file.starts_with(&dir) {
-                            "wire_contract"
-                        } else if file.ends_with("reverse.rs") {
-                            "reverse"
-                        } else {
-                            "rpc"
-                        },
-                    );
-                    model.structs.push(parse_struct(&item)?);
-                }
-                Item::Enum(item) if is_public(&item.vis) => {
-                    model.rust_modules.insert(
-                        item.ident.to_string(),
-                        if file.starts_with(&dir) {
-                            "wire_contract"
-                        } else if file.ends_with("reverse.rs") {
-                            "reverse"
-                        } else {
-                            "rpc"
-                        },
-                    );
-                    model.enums.push(parse_enum(&item)?);
-                }
-                _ => {}
-            }
-        }
+        let module = if file.starts_with(&dir) {
+            "wire_contract"
+        } else if file.ends_with("reverse.rs") {
+            "reverse"
+        } else {
+            "rpc"
+        };
+        collect_source(&mut model, &source, module)
+            .with_context(|| format!("parse {}", file.display()))?;
     }
     if model.structs.is_empty() && model.enums.is_empty() {
         bail!("no wire types found in {}", dir.display());
     }
     Ok(model)
+}
+
+fn collect_source(model: &mut Model, source: &str, module: &'static str) -> Result<()> {
+    for item in syn::parse_file(source)?.items {
+        match item {
+            Item::Struct(item) if is_public(&item.vis) => {
+                model.rust_modules.insert(item.ident.to_string(), module);
+                model.structs.push(parse_struct(&item)?);
+            }
+            Item::Enum(item) if is_public(&item.vis) => {
+                model.rust_modules.insert(item.ident.to_string(), module);
+                model.enums.push(parse_enum(&item)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn collect_rs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {

@@ -1,0 +1,8 @@
+# Shared test-only evolution vectors. All records use required=17.
+baseline 01 01 11 02 01 01
+additions 01 01 11 02 01 01 03 00 04 01 01
+optional_empty 01 01 11 02 01 01 03 00
+duplicate_label 01 01 11 02 01 01 03 00 04 01 01 03 01 78
+duplicate_enabled 01 01 11 02 01 01 03 00 04 01 01 04 01 00
+enum_added 02
+record_added_mode 01 01 11 02 01 02
