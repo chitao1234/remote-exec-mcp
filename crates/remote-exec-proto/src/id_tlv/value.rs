@@ -16,6 +16,8 @@ pub enum CodecError {
     UnsupportedMinor(u16),
     #[error("unknown closed enum value {0}")]
     UnknownVariant(u64),
+    #[error("message body exceeds its envelope limit")]
+    TooLarge,
 }
 
 impl From<super::Error> for CodecError {

@@ -60,6 +60,14 @@ version = "1"
 [dependencies.static_assertions]
 version = "1"
 
+[dependencies.tokio]
+version = "1"
+features = ["io-util"]
+
+[dependencies.tokio-util]
+version = "0.7"
+features = ["io"]
+
 [dependencies.web-time]
 version = "1"
 

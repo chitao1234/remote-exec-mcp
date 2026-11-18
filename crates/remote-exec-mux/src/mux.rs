@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
 use crate::error::MuxError;
@@ -19,7 +18,49 @@ impl<T> BoxedIoStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxedIo = Box<dyn BoxedIoStream>;
 /// A yamux stream exposed with Tokio I/O traits.
-pub type MuxStream = crate::frame::Framed<Compat<yamux::Stream>>;
+pub type MuxStream = crate::frame::Framed<YamuxIo>;
+
+/// Tokio I/O for one owned yamux stream. Reads preserve ReadBuf's initialized
+/// range instead of round-tripping through a borrowed futures read buffer.
+pub struct YamuxIo(yamux::Stream);
+
+impl YamuxIo {
+    pub fn get_ref(&self) -> &yamux::Stream {
+        &self.0
+    }
+
+    pub fn get_mut(&mut self) -> &mut yamux::Stream {
+        &mut self.0
+    }
+}
+
+impl AsyncRead for YamuxIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for YamuxIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        futures_util::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        futures_util::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        futures_util::io::AsyncWrite::poll_close(Pin::new(&mut self.0), cx)
+    }
+}
 
 /// An explicit whole-stream cancellation, independent of its write-side FIN.
 #[derive(Clone)]
@@ -87,8 +128,8 @@ impl Drop for StreamAbortGuard {
 }
 
 impl MuxStream {
-    fn owned_yamux(inner: Compat<yamux::Stream>) -> Self {
-        crate::frame::Framed::new(inner).with_owned_writer(|io, cx, chunks, limit| {
+    fn owned_yamux(inner: yamux::Stream) -> Self {
+        crate::frame::Framed::new(YamuxIo(inner)).with_owned_writer(|io, cx, chunks, limit| {
             Pin::new(io.get_mut()).poll_write_chunks(cx, chunks, limit)
         })
     }
@@ -328,7 +369,7 @@ async fn run_connection(
     state_tx: watch::Sender<MuxState>,
     close: tokio_util::sync::CancellationToken,
 ) {
-    let mut connection = Connection::new(socket.compat(), config, mode);
+    let mut connection = Connection::new(socket, config, mode);
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
     let mut pending_probe: Option<PendingProbe> = None;
     let reason = loop {
@@ -405,7 +446,7 @@ async fn run_connection(
                     let reply = pending_open.take().expect("polled an open interest");
                     match result {
                         Ok(stream) => {
-                            let stream = MuxStream::owned_yamux(stream.compat());
+                            let stream = MuxStream::owned_yamux(stream);
                             if let Err(Ok(stream)) = reply.send(Ok(stream)) { stream.abort_handle().abort(); }
                         }
                         Err(error @ yamux::ConnectionError::TooManyStreams) => { let _ = reply.send(Err(error.into())); }
@@ -432,7 +473,7 @@ async fn run_connection(
                         // The socket driver must keep polling every stream and
                         // local shutdown even when an application stops accepting.
                         // Dropping only this stream makes yamux reset it.
-                        match inbound_tx.try_send(MuxStream::owned_yamux(stream.compat())) {
+                        match inbound_tx.try_send(MuxStream::owned_yamux(stream)) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(stream)) => {
                                 drop(stream);

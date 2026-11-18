@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::task::{Context, Waker};
 use std::{fmt, sync::Arc, task::Poll};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use stream::{AbortHandle, Packet, State, Stream};
 

@@ -13,7 +13,7 @@ use super::{
     Frame,
 };
 use crate::connection::Id;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use futures::{prelude::*, ready};
 use std::collections::VecDeque;
 use std::{
@@ -21,6 +21,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Maximum Yamux frame body length
 ///
@@ -197,7 +198,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = Pin::into_inner(self);
         ready!(this.poll_ready_unpin(cx))?;
-        Pin::new(&mut this.io).poll_close(cx)
+        Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
 
@@ -213,7 +214,6 @@ enum ReadState {
     /// Reading the frame body.
     Body {
         header: header::Header<()>,
-        offset: usize,
         buffer: Vec<u8>,
     },
 }
@@ -265,15 +265,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
 
                         this.read_state = ReadState::Body {
                             header,
-                            offset: 0,
-                            buffer: vec![0; body_len],
+                            buffer: Vec::new(),
                         };
 
                         continue;
                     }
 
                     let buf = &mut buffer[*offset..header::HEADER_SIZE];
-                    match ready!(Pin::new(&mut this.io).poll_read(cx, buf))? {
+                    let mut read = ReadBuf::new(buf);
+                    ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
+                    match read.filled().len() {
                         0 => {
                             if *offset == 0 {
                                 return Poll::Ready(None);
@@ -286,12 +287,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
                 }
                 ReadState::Body {
                     ref header,
-                    ref mut offset,
                     ref mut buffer,
                 } => {
                     let body_len = header.len().val() as usize;
 
-                    if *offset == body_len {
+                    if buffer.len() == body_len {
                         let h = header.clone();
                         let v = std::mem::take(buffer);
                         this.read_state = ReadState::Init;
@@ -301,13 +301,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
                         })));
                     }
 
-                    let buf = &mut buffer[*offset..body_len];
-                    match ready!(Pin::new(&mut this.io).poll_read(cx, buf))? {
+                    // Reserve only an imminent read, not the advertised frame.
+                    // poll_read_buf exposes spare capacity through ReadBuf and
+                    // appends only initialized bytes returned by the transport.
+                    let remaining = body_len - buffer.len();
+                    if buffer.len() == buffer.capacity() {
+                        buffer.reserve(remaining.min(64 * 1024));
+                    }
+                    let mut target = buffer.limit(remaining);
+                    match ready!(tokio_util::io::poll_read_buf(
+                        Pin::new(&mut this.io),
+                        cx,
+                        &mut target,
+                    ))? {
                         0 => {
                             let e = FrameDecodeError::Io(io::ErrorKind::UnexpectedEof.into());
                             return Poll::Ready(Some(Err(e)));
                         }
-                        n => *offset += n,
+                        _ => {}
                     }
                 }
             }
@@ -322,16 +333,11 @@ impl fmt::Debug for ReadState {
             ReadState::Header { offset, .. } => {
                 write!(f, "(ReadState::Header (offset {offset}))")
             }
-            ReadState::Body {
-                header,
-                offset,
-                buffer,
-            } => {
+            ReadState::Body { header, buffer } => {
                 write!(
                     f,
-                    "(ReadState::Body (header {}) (offset {}) (buffer-len {}))",
+                    "(ReadState::Body (header {}) (buffer-len {}))",
                     header,
-                    offset,
                     buffer.len()
                 )
             }
@@ -409,7 +415,7 @@ mod tests {
         fn property(f: Frame<()>) -> bool {
             futures::executor::block_on(async move {
                 let id = crate::connection::Id::next();
-                let mut io = Io::new(id, futures::io::Cursor::new(Vec::new()));
+                let mut io = Io::new(id, std::io::Cursor::new(Vec::new()));
                 if io.send(f.clone()).await.is_err() {
                     return false;
                 }

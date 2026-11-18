@@ -376,12 +376,30 @@ impl futures::stream::Stream for Stream {
 // provided mutable slice.
 impl AsyncRead for Stream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        let mut read = tokio::io::ReadBuf::new(buf);
+        ready!(tokio::io::AsyncRead::poll_read(self, cx, &mut read))?;
+        Poll::Ready(Ok(read.filled().len()))
+    }
+}
+
+// Keep the initialized range visible through the host's Tokio I/O stack.
+// Going through futures::AsyncRead and Compat would initialize every supplied
+// byte before this already-initialized owned stream data can be copied into it.
+impl tokio::io::AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         if !self.config.read_after_close && self.sender.is_closed() {
-            return Poll::Ready(Ok(0));
+            return Poll::Ready(Ok(()));
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
 
         match self.send_window_update(cx) {
@@ -399,24 +417,24 @@ impl AsyncRead for Stream {
                 shared.buffer.pop();
                 continue;
             }
-            let k = std::cmp::min(chunk.len(), buf.len() - n);
-            buf[n..n + k].copy_from_slice(&chunk.as_ref()[..k]);
+            let k = std::cmp::min(chunk.len(), buf.remaining());
+            buf.put_slice(&chunk.as_ref()[..k]);
             n += k;
             chunk.advance(k);
-            if n == buf.len() {
+            if buf.remaining() == 0 {
                 break;
             }
         }
 
         if n > 0 {
             log::trace!("{}/{}: read {} bytes", self.conn, self.id, n);
-            return Poll::Ready(Ok(n));
+            return Poll::Ready(Ok(()));
         }
 
         // Buffer is empty, let's check if we can expect to read more data.
         if !shared.state().can_read() {
             log::debug!("{}/{}: eof", self.conn, self.id);
-            return Poll::Ready(Ok(0)); // stream has been reset
+            return Poll::Ready(Ok(())); // stream has been reset
         }
 
         // Since we have no more data at this point, we want to be woken up

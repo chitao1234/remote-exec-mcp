@@ -16,6 +16,8 @@ log = "0.4"
 nohash-hasher = "0.2"
 parking_lot = "0.12"
 static_assertions = "1"
+tokio = { version = "1", features = ["io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
 pin-project = "1"
 web-time = "1"
 

@@ -25,6 +25,7 @@ struct TransportState {
     write_zero: bool,
     shutdown: bool,
     owned_pointers: Vec<usize>,
+    uninitialized_reads: usize,
 }
 
 #[test]
@@ -99,6 +100,9 @@ impl AsyncRead for ControlledIo {
     ) -> Poll<io::Result<()>> {
         let mut state = self.0.lock().unwrap();
         if !state.input.is_empty() {
+            if buffer.initialized().is_empty() {
+                state.uninitialized_reads += 1;
+            }
             // Deliberately short-read even when more input is available.
             let byte = state.input.pop_front().unwrap();
             buffer.put_slice(&[byte]);
@@ -112,6 +116,29 @@ impl AsyncRead for ControlledIo {
         }
         Poll::Pending
     }
+}
+
+#[test]
+fn incomplete_large_frame_grows_only_with_received_bytes_and_preserves_spare_capacity() {
+    let io = ControlledIo::default();
+    let mut reader = FramedRead::new(io.clone());
+    let body_size = 16 * 1024 * 1024;
+    let header =
+        remote_exec_proto::envelope::encode_header(MessageKind::ImageReadResponse, body_size)
+            .unwrap();
+    io.feed(&header);
+    cancel_pending(read_frame(&mut reader));
+    assert!(reader.receive.body.is_empty());
+    assert!(reader.receive.body.capacity() <= 64 * 1024);
+
+    io.feed(b"first bytes");
+    cancel_pending(read_frame(&mut reader));
+    assert_eq!(reader.receive.body, b"first bytes");
+    assert!(reader.receive.body.capacity() <= 64 * 1024);
+    assert_eq!(
+        io.0.lock().unwrap().uninitialized_reads,
+        b"first bytes".len()
+    );
 }
 
 impl AsyncWrite for ControlledIo {

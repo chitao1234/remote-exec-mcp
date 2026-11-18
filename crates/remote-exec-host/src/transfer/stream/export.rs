@@ -496,9 +496,22 @@ fn send_file(
         } else {
             remaining.min(EXPORT_CHUNK_BYTES as u64) as usize
         };
-        buffer.resize(wanted, 0);
-        let read = std::io::Read::read(&mut file, &mut buffer)
-            .map_err(|err| map_source_error(path, err))?;
+        let read = if compressor.is_some() {
+            // Compression retains and reuses this initialized scratch.
+            buffer.resize(wanted, 0);
+            std::io::Read::read(&mut file, &mut buffer)
+                .map_err(|err| map_source_error(path, err))?
+        } else {
+            // File/Take's read_to_end appends initialized bytes into spare
+            // capacity. This allocation moves to the consumer, so zeroing the
+            // next owned chunk before the file overwrites it serves no purpose.
+            buffer.reserve(wanted);
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(&mut file, wanted as u64),
+                &mut buffer,
+            )
+            .map_err(|err| map_source_error(path, err))?
+        };
         if read == 0 {
             break;
         }

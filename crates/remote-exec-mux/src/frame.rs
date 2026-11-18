@@ -1,6 +1,6 @@
 //! Stream-owned envelope state. Waiting futures may be cancelled at any byte.
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use remote_exec_proto::message_codec::{EncodedMessage, MessageBody};
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -157,7 +157,6 @@ struct ReceiveState {
     prefix_len: usize,
     body: Vec<u8>,
     received: usize,
-    piece_received: usize,
     length: Option<usize>,
     kind: Option<MessageKind>,
     failed: bool,
@@ -181,7 +180,7 @@ impl ReceiveState {
         // Once a RawData prefix has been delivered in pieces, a complete-frame
         // read cannot reconstruct the consumed bytes. Reject that API switch
         // instead of labelling a remaining suffix as a whole message.
-        if !pieces && self.received > self.piece_received {
+        if !pieces && self.received > self.body.len() {
             self.failed = true;
             return Poll::Ready(Err(FrameError::Unusable));
         }
@@ -251,34 +250,37 @@ impl ReceiveState {
                 return Poll::Ready(Err(FrameError::TooLarge));
             }
         }
-        if self.body.is_empty() {
-            let remaining = self.length.unwrap() - 1 - self.received;
-            let count = if pieces && self.kind == Some(MessageKind::RawData) {
-                remaining.min(64 * 1024)
-            } else {
-                remaining
-            };
-            self.body.resize(count, 0);
-        }
-        while self.piece_received < self.body.len() {
+        let delivered = self.received - self.body.len();
+        let remaining = self.length.unwrap() - 1 - delivered;
+        let count = if pieces && self.kind == Some(MessageKind::RawData) {
+            remaining.min(64 * 1024)
+        } else {
+            remaining
+        };
+        while self.body.len() < count {
             if budget == 0 || bytes_budget == 0 {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             budget -= 1;
-            let end = self.body.len().min(self.piece_received + bytes_budget);
-            let mut buffer = ReadBuf::new(&mut self.body[self.piece_received..end]);
-            ready!(Pin::new(&mut *io).poll_read(cx, &mut buffer))?;
-            if buffer.filled().is_empty() {
+            let wanted = (count - self.body.len()).min(bytes_budget).min(64 * 1024);
+            if self.body.len() == self.body.capacity() {
+                self.body.reserve(wanted);
+            }
+            let mut buffer = (&mut self.body).limit(wanted);
+            let received = ready!(tokio_util::io::poll_read_buf(
+                Pin::new(&mut *io),
+                cx,
+                &mut buffer,
+            ))?;
+            if received == 0 {
                 return Poll::Ready(Err(FrameError::Truncated));
             }
-            self.piece_received += buffer.filled().len();
-            self.received += buffer.filled().len();
-            bytes_budget -= buffer.filled().len();
+            self.received += received;
+            bytes_budget -= received;
         }
         let kind = self.kind.expect("read message kind");
         let body = std::mem::take(&mut self.body);
-        self.piece_received = 0;
         let end = self.received == self.length.unwrap() - 1;
         if end {
             self.kind = None;

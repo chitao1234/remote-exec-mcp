@@ -4,6 +4,83 @@ use remote_exec_mux::{MuxState, start_client, start_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use yamux::Config;
 
+#[tokio::test]
+async fn native_transport_reads_owned_data_without_initializing_the_destination_first() {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use remote_exec_mux::{read_frame, write_frame};
+    use remote_exec_proto::generated::contract::MessageKind;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct Probe {
+        inner: tokio::io::DuplexStream,
+        uninitialized_read_bytes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Probe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let spare_is_uninitialized = buf.initialized().is_empty();
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(result, Poll::Ready(Ok(()))) && spare_is_uninitialized {
+                self.uninitialized_read_bytes
+                    .fetch_add(buf.filled().len() - before, Ordering::Relaxed);
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for Probe {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (left, right) = tokio::io::duplex(64 * 1024);
+    let received = Arc::new(AtomicUsize::new(0));
+    let (client, _, _) = start_client(Box::new(left), Config::default());
+    let (server, mut incoming, _) = start_server(
+        Box::new(Probe {
+            inner: right,
+            uninitialized_read_bytes: received.clone(),
+        }),
+        Config::default(),
+    );
+    let mut sender = client.open_stream().await.unwrap();
+    let payload = vec![0xa5; 32 * 1024];
+    write_frame(&mut sender, MessageKind::RawData, &payload)
+        .await
+        .unwrap();
+    let mut receiver = incoming.recv().await.unwrap();
+    assert_eq!(
+        read_frame(&mut receiver).await.unwrap(),
+        (MessageKind::RawData, payload.clone())
+    );
+    assert!(received.load(Ordering::Relaxed) >= payload.len());
+    client.close();
+    server.close();
+}
+
 async fn native_frame(peer: &mut tokio::io::DuplexStream) -> ([u8; 12], Vec<u8>) {
     let mut header = [0; 12];
     peer.read_exact(&mut header).await.unwrap();

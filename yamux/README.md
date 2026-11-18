@@ -8,7 +8,8 @@ dependency of the parent workspace and is maintained separately from the Rust
 Upstream: <https://github.com/paritytech/yamux>, commit
 `cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d`, package directory `yamux/`.
 The original Apache-2.0 OR MIT licenses and copyright notices are retained.
-`Cargo.toml` and `Cargo.toml.orig` add the `bytes` dependency for owned payloads. This is a crate
+`Cargo.toml` and `Cargo.toml.orig` add `bytes` for owned payloads and Tokio I/O
+traits/utilities for reads into uninitialized spare capacity. This is a crate
 source snapshot, not a checkout of the entire upstream repository and its test
 support packages.
 
@@ -26,7 +27,7 @@ support packages.
   `Connection::request_ping` and `Connection::take_ping_ack` using the existing
   RTT nonce allocator. Expired or superseded Pongs are ignored. The caller owns
   scheduling and deadlines and must continue polling the connection to observe
-  probe completion. No timer or async runtime dependency is added here.
+  probe completion. No runtime timer or task is started here.
 - **Stream capacity isolation** (`src/connection.rs`): a local outbound limit
   returns `TooManyStreams` while preserving the connection. Excess inbound
   streams receive RST rather than a connection-wide protocol failure.
@@ -52,6 +53,13 @@ support packages.
   machines yield after a finite number of steps while retaining partial headers,
   payloads and offsets. `src/frame.rs` supplies internal frame-length accounting
   for the connection's byte budget.
+- **Initialized receive ranges** (`src/frame/io.rs`, `src/connection.rs`,
+  `src/connection/stream.rs`): connection transports use Tokio's I/O traits so
+  `ReadBuf` preserves the initialized range down to TCP/TLS. Frame bodies grow
+  with received bytes instead of zeroing the full advertised length first.
+  Streams retain their futures I/O interfaces and additionally expose Tokio
+  reads, avoiding a Compat adapter that would initialize borrowed read buffers
+  before copying already initialized stream chunks.
 
 The yamux wire format is unchanged. Broker/daemon activation, application
 framing, scope guards, open/probe interest ownership and driver completion

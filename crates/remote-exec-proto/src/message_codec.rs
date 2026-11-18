@@ -2,7 +2,7 @@
 
 use crate::generated::contract::MessageKind;
 use crate::generated::messages::TlvMessage;
-use crate::id_tlv::value::{self, CodecError};
+use crate::id_tlv::value::{self, CodecError, Value};
 use bytes::Bytes;
 use std::collections::VecDeque;
 
@@ -68,6 +68,7 @@ pub fn encode_owned<M: TlvMessage>(
 where
     M::Payload: OwnedPayload,
 {
+    check_size::<M>(&value, minor)?;
     Ok(OwnedMessage {
         kind: M::KIND,
         body: value.into_message_body(minor)?,
@@ -113,12 +114,70 @@ impl EncodedMessage {
 /// message_codec::encode::<message::Hello>(&hello, 0);
 /// ```
 pub fn encode<M: TlvMessage>(value: &M::Payload, minor: u16) -> Result<EncodedMessage, CodecError> {
+    check_size::<M>(value, minor)?;
     Ok(EncodedMessage {
         kind: M::KIND,
         body: value::encode(value, minor)?,
     })
 }
 
+fn check_size<M: TlvMessage>(value: &M::Payload, minor: u16) -> Result<(), CodecError> {
+    let length = value.value_len(minor);
+    if length >= M::KIND.max_envelope_bytes() as usize {
+        return Err(CodecError::TooLarge);
+    }
+    Ok(())
+}
+
 pub fn decode<M: TlvMessage>(body: &[u8], minor: u16) -> Result<M::Payload, CodecError> {
     value::decode(body, minor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::messages::Message;
+
+    struct Oversized;
+
+    impl Value for Oversized {
+        fn value_len(&self, _: u16) -> usize {
+            MessageKind::ExecOutputChunk.max_envelope_bytes() as usize
+        }
+
+        fn write_value(&self, _: &mut Vec<u8>, _: u16) {
+            panic!("oversized payload must be rejected before encoding");
+        }
+
+        fn read_value(_: &[u8], _: u16) -> Result<Self, CodecError> {
+            unreachable!()
+        }
+    }
+
+    impl OwnedPayload for Oversized {
+        fn into_message_body(self, _: u16) -> Result<MessageBody, CodecError> {
+            panic!("oversized payload must be rejected before ownership transfer");
+        }
+    }
+
+    struct MessageLimit;
+
+    impl Message for MessageLimit {
+        type Payload = Oversized;
+        const KIND: MessageKind = MessageKind::ExecOutputChunk;
+    }
+
+    impl TlvMessage for MessageLimit {}
+
+    #[test]
+    fn oversized_typed_bodies_are_rejected_before_materializing_the_message() {
+        assert!(matches!(
+            encode::<MessageLimit>(&Oversized, 0),
+            Err(CodecError::TooLarge)
+        ));
+        assert!(matches!(
+            encode_owned::<MessageLimit>(Oversized, 0),
+            Err(CodecError::TooLarge)
+        ));
+    }
 }
