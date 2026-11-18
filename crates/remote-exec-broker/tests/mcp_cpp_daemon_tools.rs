@@ -128,7 +128,7 @@ async fn reverse_registration_preserves_control_characters_in_the_target() {
             "exec_command",
             &serde_json::json!({
                 "target": target,
-                "cmd": "printf reverse-json-ok",
+                "cmd": "printf reverse-tlv-ok",
                 "yield_time_ms": 5000,
             }),
         )
@@ -136,10 +136,10 @@ async fn reverse_registration_preserves_control_characters_in_the_target() {
         .unwrap();
     assert_tool_ok(
         &result,
-        "exec through a reverse target containing JSON controls",
+        "exec through a reverse target containing control characters",
     );
     assert_eq!(result.structured_content["target"], target);
-    assert_eq!(result.structured_content["output"], "reverse-json-ok");
+    assert_eq!(result.structured_content["output"], "reverse-tlv-ok");
     assert_eq!(result.structured_content["exit_code"], 0);
 }
 

@@ -2,6 +2,22 @@
 # Rust wire types own value shapes; this file owns IDs and binary evolution.
 # Omitted since_minor means baseline minor 0. No schema hash or runtime tombstones.
 
+[struct.ReverseRegistration]
+[struct.ReverseRegistration.fields.target]
+id = 1
+presence = "required"
+[struct.ReverseRegistration.fields.daemon_instance_id]
+id = 2
+presence = "required"
+
+[struct.ReverseRegistrationAck]
+[struct.ReverseRegistrationAck.fields.accepted]
+id = 1
+presence = "required"
+[struct.ReverseRegistrationAck.fields.message]
+id = 2
+presence = "required"
+
 [struct.FileReadRequest]
 [struct.FileReadRequest.fields.path]
 id = 1

@@ -4,7 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use remote_exec_proto::reverse::{MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC};
+use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
+use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::reverse::{
+    MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
@@ -54,17 +58,24 @@ impl Drop for RejectingReversePeer {
 }
 
 async fn reject_mux_hello(mut stream: TcpStream) -> anyhow::Result<()> {
-    let mut magic = [0; REVERSE_PROTOCOL_MAGIC.len()];
+    let mut magic = [0; PREFACE_LEN];
     stream.read_exact(&mut magic).await?;
-    anyhow::ensure!(&magic == REVERSE_PROTOCOL_MAGIC);
+    prefaced_body(&magic)?;
     let length = stream.read_u32().await? as usize;
     anyhow::ensure!(length <= MAX_REVERSE_REGISTRATION_BYTES);
     let mut registration = vec![0; length];
     stream.read_exact(&mut registration).await?;
-    let ack = br#"{"accepted":true,"message":"accepted"}"#;
-    stream.write_all(REVERSE_PROTOCOL_MAGIC).await?;
+    let _: ReverseRegistration = value::decode(&registration, 0)?;
+    let ack = value::encode(
+        &ReverseRegistrationAck {
+            accepted: true,
+            message: "accepted".into(),
+        },
+        0,
+    )?;
+    stream.write_all(&protocol_preface()).await?;
     stream.write_u32(ack.len() as u32).await?;
-    stream.write_all(ack).await?;
+    stream.write_all(&ack).await?;
     stream.flush().await?;
 
     let (mux, _inbound, _) =

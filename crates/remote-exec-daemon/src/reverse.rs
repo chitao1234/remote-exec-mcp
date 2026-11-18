@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::reverse::{
-    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, ReverseRegistration,
-    ReverseRegistrationAck,
+    MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -229,25 +230,23 @@ async fn register_lane(
 ) -> anyhow::Result<()> {
     let registration =
         ReverseRegistration::new(daemon_config.target.clone(), daemon_instance_id.to_string());
-    let payload = serde_json::to_vec(&registration)?;
+    let payload = value::encode(&registration, 0)?;
     anyhow::ensure!(
         payload.len() <= MAX_REVERSE_REGISTRATION_BYTES,
         "reverse registration exceeds size limit"
     );
-    let mut magic = [0u8; REVERSE_PROTOCOL_MAGIC.len()];
+    let mut magic = [0u8; PREFACE_LEN];
     tokio::time::timeout(
         Duration::from_millis(reverse.registration_timeout_ms),
         async {
-            io.write_all(REVERSE_PROTOCOL_MAGIC).await?;
+            io.write_all(&protocol_preface()).await?;
             io.write_u32(payload.len() as u32).await?;
             io.write_all(&payload).await?;
             io.flush().await?;
             io.read_exact(&mut magic).await?;
-            if &magic != REVERSE_PROTOCOL_MAGIC {
-                return Err(rejected_registration(
-                    "invalid reverse acknowledgement magic",
-                ));
-            }
+            prefaced_body(&magic).map_err(|error| {
+                rejected_registration(format!("invalid reverse acknowledgement preface: {error}"))
+            })?;
             let length = io.read_u32().await? as usize;
             if length > MAX_REVERSE_REGISTRATION_BYTES {
                 return Err(rejected_registration(
@@ -256,7 +255,7 @@ async fn register_lane(
             }
             let mut payload = vec![0u8; length];
             io.read_exact(&mut payload).await?;
-            let ack: ReverseRegistrationAck = serde_json::from_slice(&payload)
+            let ack: ReverseRegistrationAck = value::decode(&payload, 0)
                 .map_err(|error| rejected_registration(error.to_string()))?;
             if !ack.accepted {
                 return Err(rejected_registration(format!(
@@ -490,13 +489,13 @@ mod tests {
     }
 
     fn registration_wire() -> Vec<u8> {
-        let payload = serde_json::to_vec(&ReverseRegistration::new(
-            "reverse-target".into(),
-            "daemon-instance".into(),
-        ))
+        let payload = value::encode(
+            &ReverseRegistration::new("reverse-target".into(), "daemon-instance".into()),
+            0,
+        )
         .unwrap();
         [
-            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            protocol_preface().as_slice(),
             &(payload.len() as u32).to_be_bytes(),
             &payload,
         ]
@@ -504,13 +503,16 @@ mod tests {
     }
 
     fn ack_wire() -> Vec<u8> {
-        let payload = serde_json::to_vec(&ReverseRegistrationAck {
-            accepted: true,
-            message: "accepted".into(),
-        })
+        let payload = value::encode(
+            &ReverseRegistrationAck {
+                accepted: true,
+                message: "accepted".into(),
+            },
+            0,
+        )
         .unwrap();
         [
-            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            protocol_preface().as_slice(),
             &(payload.len() as u32).to_be_bytes(),
             &payload,
         ]
@@ -578,6 +580,44 @@ mod tests {
                 Ok(()) => panic!("ACK truncated at {cut} was accepted"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_ack_and_wrong_major_reject_only_the_current_candidate() {
+        let (daemon, reverse) = configuration();
+        let mut wrong_major = ack_wire();
+        wrong_major[8] ^= 1;
+        let mut oversized = protocol_preface().to_vec();
+        oversized.extend_from_slice(&((MAX_REVERSE_REGISTRATION_BYTES + 1) as u32).to_be_bytes());
+        let mut cases = vec![wrong_major, oversized];
+        for payload in [
+            vec![],
+            vec![1, 1, 2, 2, 0],
+            vec![1, 1, 1, 1, 1, 1, 2, 0],
+            vec![1, 1, 1],
+            br#"{"accepted":true}"#.to_vec(),
+        ] {
+            let mut wire = protocol_preface().to_vec();
+            wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&payload);
+            cases.push(wire);
+        }
+        for ack in cases {
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            let mut io: BoxIo = Box::new(stream);
+            peer.write_all(&ack).await.unwrap();
+            let error = register_lane(&mut io, &daemon, "daemon-instance", &reverse)
+                .await
+                .unwrap_err();
+            assert!(is_peer_rejection(&error), "{error:#}");
+        }
+        // A fresh candidate remains usable after every prior rejection.
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut io: BoxIo = Box::new(stream);
+        peer.write_all(&ack_wire()).await.unwrap();
+        register_lane(&mut io, &daemon, "daemon-instance", &reverse)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

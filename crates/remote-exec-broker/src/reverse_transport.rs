@@ -5,9 +5,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
+use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::reverse::{
-    MAX_REVERSE_REGISTRATION_BYTES, REVERSE_PROTOCOL_MAGIC, REVERSE_PROTOCOL_VERSION,
-    ReverseRegistration, ReverseRegistrationAck,
+    MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
@@ -372,11 +373,6 @@ async fn accept_reverse_io(
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
     let registration = read_registration(&mut io).await?;
-    anyhow::ensure!(
-        registration.protocol_version == REVERSE_PROTOCOL_VERSION,
-        "unsupported reverse protocol version {}",
-        registration.protocol_version
-    );
     let target = inner
         .targets
         .get(&registration.target)
@@ -459,12 +455,9 @@ fn reverse_tls_client_identity<S>(
 }
 
 async fn read_registration(io: &mut BoxIo) -> anyhow::Result<ReverseRegistration> {
-    let mut magic = [0u8; REVERSE_PROTOCOL_MAGIC.len()];
+    let mut magic = [0u8; PREFACE_LEN];
     io.read_exact(&mut magic).await?;
-    anyhow::ensure!(
-        &magic == REVERSE_PROTOCOL_MAGIC,
-        "invalid reverse protocol magic"
-    );
+    prefaced_body(&magic).context("invalid reverse protocol preface")?;
     let length = io.read_u32().await? as usize;
     anyhow::ensure!(
         length <= MAX_REVERSE_REGISTRATION_BYTES,
@@ -472,12 +465,12 @@ async fn read_registration(io: &mut BoxIo) -> anyhow::Result<ReverseRegistration
     );
     let mut payload = vec![0u8; length];
     io.read_exact(&mut payload).await?;
-    Ok(serde_json::from_slice(&payload)?)
+    Ok(value::decode(&payload, 0)?)
 }
 
 async fn write_ack(io: &mut BoxIo, ack: &ReverseRegistrationAck) -> anyhow::Result<()> {
-    let payload = serde_json::to_vec(ack)?;
-    io.write_all(REVERSE_PROTOCOL_MAGIC).await?;
+    let payload = value::encode(ack, 0)?;
+    io.write_all(&protocol_preface()).await?;
     io.write_u32(payload.len() as u32).await?;
     io.write_all(&payload).await?;
     io.flush().await?;
@@ -538,13 +531,13 @@ mod tests {
         let mut peer = TcpStream::connect(addr).await.unwrap();
         let (_, registration) = registration_wire();
         peer.write_all(&registration).await.unwrap();
-        let mut magic = [0u8; 8];
+        let mut magic = [0u8; PREFACE_LEN];
         peer.read_exact(&mut magic).await.unwrap();
-        assert_eq!(&magic, REVERSE_PROTOCOL_MAGIC);
+        assert_eq!(&magic, &protocol_preface());
         let size = peer.read_u32().await.unwrap() as usize;
         let mut payload = vec![0; size];
         peer.read_exact(&mut payload).await.unwrap();
-        let ack: ReverseRegistrationAck = serde_json::from_slice(&payload).unwrap();
+        let ack: ReverseRegistrationAck = value::decode(&payload, 0).unwrap();
         assert!(ack.accepted);
         let (server, mut inbound, _) =
             remote_exec_mux::start_server(Box::new(peer), yamux::Config::default());
@@ -616,11 +609,46 @@ mod tests {
     fn registration_wire() -> (ReverseRegistration, Vec<u8>) {
         let registration =
             ReverseRegistration::new("reverse-target".into(), "daemon-instance".into());
-        let payload = serde_json::to_vec(&registration).unwrap();
-        let mut bytes = REVERSE_PROTOCOL_MAGIC.to_vec();
+        let payload = value::encode(&registration, 0).unwrap();
+        let mut bytes = protocol_preface().to_vec();
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&payload);
         (registration, bytes)
+    }
+
+    #[tokio::test]
+    async fn reverse_bootstrap_rejects_wrong_major_and_malformed_tlv_before_ack() {
+        let (_, valid) = registration_wire();
+        let mut wrong_major = valid.clone();
+        wrong_major[8] ^= 1;
+        let mut oversized = protocol_preface().to_vec();
+        oversized.extend_from_slice(&((MAX_REVERSE_REGISTRATION_BYTES + 1) as u32).to_be_bytes());
+        let mut cases = vec![wrong_major, oversized, b"REXREV1\n".to_vec()];
+        // Empty, missing required field, duplicate known field, malformed field,
+        // and the removed JSON protocol are all rejected without guessing.
+        for payload in [
+            vec![],
+            vec![1, 1, b'x'],
+            vec![1, 1, b'x', 1, 1, b'y', 2, 0],
+            vec![1, 2, b'x'],
+            br#"{"target":"reverse-target"}"#.to_vec(),
+        ] {
+            let mut wire = protocol_preface().to_vec();
+            wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&payload);
+            cases.push(wire);
+        }
+        for wire in cases {
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            let mut io: BoxIo = Box::new(stream);
+            peer.write_all(&wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(read_registration(&mut io).await.is_err());
+            drop(io);
+            let mut ack = Vec::new();
+            peer.read_to_end(&mut ack).await.unwrap();
+            assert!(ack.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -740,14 +768,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse_ack_short_writes_keep_magic_length_and_json_in_order() {
+    async fn reverse_ack_short_writes_keep_preface_length_and_tlv_in_order() {
         let ack = ReverseRegistrationAck {
             accepted: true,
             message: "accepted".into(),
         };
-        let payload = serde_json::to_vec(&ack).unwrap();
+        let payload = value::encode(&ack, 0).unwrap();
         let expected = [
-            REVERSE_PROTOCOL_MAGIC.as_slice(),
+            protocol_preface().as_slice(),
             &(payload.len() as u32).to_be_bytes(),
             &payload,
         ]

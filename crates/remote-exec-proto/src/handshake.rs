@@ -8,7 +8,7 @@ use crate::id_tlv::{
     value::{self, CodecError, Value},
 };
 use crate::wire_contract::{Hello, Welcome};
-const PREFACE_LEN: usize = 10;
+pub const PREFACE_LEN: usize = 10;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HandshakeCodecError {
@@ -91,13 +91,20 @@ pub fn decode_welcome(bytes: &[u8]) -> Result<Welcome, HandshakeCodecError> {
 
 fn with_preface(mut body: Vec<u8>) -> Vec<u8> {
     let mut result = Vec::with_capacity(PREFACE_LEN + body.len());
-    result.extend_from_slice(PROTOCOL_MAGIC);
-    result.extend_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
+    result.extend_from_slice(&protocol_preface());
     result.append(&mut body);
     result
 }
 
-fn prefaced_body(bytes: &[u8]) -> Result<&[u8], HandshakeCodecError> {
+/// The live protocol format and major shared by bootstrap and mux handshakes.
+pub fn protocol_preface() -> [u8; PREFACE_LEN] {
+    let mut bytes = [0u8; PREFACE_LEN];
+    bytes[..8].copy_from_slice(PROTOCOL_MAGIC);
+    bytes[8..].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
+    bytes
+}
+
+pub fn prefaced_body(bytes: &[u8]) -> Result<&[u8], HandshakeCodecError> {
     if bytes.len() < PREFACE_LEN || &bytes[..8] != PROTOCOL_MAGIC {
         return Err(HandshakeCodecError::UnsupportedMajor);
     }

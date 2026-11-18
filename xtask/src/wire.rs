@@ -10,7 +10,8 @@ use syn::{
 mod tlv;
 
 const SOURCE_DIR: &str = "crates/remote-exec-proto/src/wire_contract";
-const RPC_SOURCE_FILES: &[&str] = &[
+const ADDITIONAL_SOURCE_FILES: &[&str] = &[
+    "crates/remote-exec-proto/src/reverse.rs",
     "crates/remote-exec-proto/src/rpc/target.rs",
     "crates/remote-exec-proto/src/rpc/file.rs",
     "crates/remote-exec-proto/src/rpc/image.rs",
@@ -126,7 +127,7 @@ fn collect(root: &Path) -> Result<Model> {
     let dir = root.join(SOURCE_DIR);
     let mut files = Vec::new();
     collect_rs(&dir, &mut files)?;
-    for rel in RPC_SOURCE_FILES {
+    for rel in ADDITIONAL_SOURCE_FILES {
         files.push(root.join(rel));
     }
     files.sort();
@@ -144,6 +145,8 @@ fn collect(root: &Path) -> Result<Model> {
                         item.ident.to_string(),
                         if file.starts_with(&dir) {
                             "wire_contract"
+                        } else if file.ends_with("reverse.rs") {
+                            "reverse"
                         } else {
                             "rpc"
                         },
@@ -155,6 +158,8 @@ fn collect(root: &Path) -> Result<Model> {
                         item.ident.to_string(),
                         if file.starts_with(&dir) {
                             "wire_contract"
+                        } else if file.ends_with("reverse.rs") {
+                            "reverse"
                         } else {
                             "rpc"
                         },

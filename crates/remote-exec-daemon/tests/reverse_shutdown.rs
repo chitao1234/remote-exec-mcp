@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use remote_exec_daemon::config::{DaemonConnectionMode, ProcessEnvironment, PtyMode};
-use remote_exec_proto::reverse::{REVERSE_PROTOCOL_MAGIC, ReverseRegistrationAck};
+use remote_exec_proto::handshake::{PREFACE_LEN, protocol_preface};
+use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::reverse::ReverseRegistrationAck;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -40,19 +42,22 @@ async fn reverse_shutdown_joins_both_registration_and_yamux_candidate_work() {
             .await
             .unwrap()
             .unwrap();
-        let mut magic = [0; REVERSE_PROTOCOL_MAGIC.len()];
+        let mut magic = [0; PREFACE_LEN];
         socket.read_exact(&mut magic).await.unwrap();
-        assert_eq!(&magic, REVERSE_PROTOCOL_MAGIC);
+        assert_eq!(&magic, &protocol_preface());
         let length = socket.read_u32().await.unwrap();
         let mut registration = vec![0; length as usize];
         socket.read_exact(&mut registration).await.unwrap();
         let candidate = if complete_registration {
-            let ack = serde_json::to_vec(&ReverseRegistrationAck {
-                accepted: true,
-                message: "accepted".into(),
-            })
+            let ack = value::encode(
+                &ReverseRegistrationAck {
+                    accepted: true,
+                    message: "accepted".into(),
+                },
+                0,
+            )
             .unwrap();
-            socket.write_all(REVERSE_PROTOCOL_MAGIC).await.unwrap();
+            socket.write_all(&protocol_preface()).await.unwrap();
             socket.write_u32(ack.len() as u32).await.unwrap();
             socket.write_all(&ack).await.unwrap();
             Some(

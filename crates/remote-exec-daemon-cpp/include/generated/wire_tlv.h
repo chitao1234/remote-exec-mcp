@@ -5756,6 +5756,158 @@ template <> struct Codec<wire::ReplayInfo> {
         return true;
     }
 };
+template <> struct Codec<wire::ReverseRegistration> {
+    using Type = wire::ReverseRegistration;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.target, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.daemon_instance_id, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.target, minor);
+        length += field_size(2U, value.daemon_instance_id, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.target, minor);
+        field(out, 2U, value.daemon_instance_id, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[2] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ReverseRegistration.target");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.target,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ReverseRegistration.daemon_instance_id");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.daemon_instance_id,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ReverseRegistration.target");
+        if (!seen[1])
+            return invalid(error, "missing ReverseRegistration.daemon_instance_id");
+        *out = std::move(value);
+        return true;
+    }
+};
+template <> struct Codec<wire::ReverseRegistrationAck> {
+    using Type = wire::ReverseRegistrationAck;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<bool>::check(value.accepted, minor, error))
+            return false;
+        if (!Codec<std::string>::check(value.message, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.accepted, minor);
+        length += field_size(2U, value.message, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.accepted, minor);
+        field(out, 2U, value.message, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[2] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ReverseRegistrationAck.accepted");
+                seen[0] = true;
+                if (!Codec<bool>::read(
+                        View{item.payload, item.length},
+                        &value.accepted,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ReverseRegistrationAck.message");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.message,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ReverseRegistrationAck.accepted");
+        if (!seen[1])
+            return invalid(error, "missing ReverseRegistrationAck.message");
+        *out = std::move(value);
+        return true;
+    }
+};
 template <> struct Codec<wire::RootStart> {
     using Type = wire::RootStart;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {

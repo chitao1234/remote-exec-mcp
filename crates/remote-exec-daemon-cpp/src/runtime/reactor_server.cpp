@@ -16,6 +16,7 @@
 #include "core/logging.h"
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
+#include "mux/handshake_codec.h"
 #include "mux/mux_service.h"
 #include "platform/deadline.h"
 #include "platform/platform.h"
@@ -34,7 +35,9 @@ namespace {
 
 const int MAX_ACCEPTS_PER_EVENT = 64;
 const unsigned long REVERSE_REGISTRATION_TIMEOUT_MS = 15000UL;
-const char REVERSE_MAGIC[] = "REXREV1\n";
+const std::size_t REVERSE_PREFACE_BYTES = 10U;
+const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
+const std::size_t MAX_REVERSE_REGISTRATION_BYTES = 16384U;
 
 bool split_host_port(const std::string& address, std::string* host, std::string* service) {
     if (host == nullptr || service == nullptr || address.empty()) {
@@ -402,27 +405,42 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     void on_read() {
         for (;;) {
-            std::size_t wanted = 12U;
-            if (ack.size() >= 12U) {
-                if (ack.compare(0U, 8U, REVERSE_MAGIC, 8U) != 0) {
-                    fail("invalid reverse acknowledgement magic", true);
+            std::size_t wanted = REVERSE_HEADER_BYTES;
+            if (ack.size() >= REVERSE_HEADER_BYTES) {
+                const std::vector<std::uint8_t> prefix(
+                    ack.begin(),
+                    ack.begin() + REVERSE_PREFACE_BYTES
+                );
+                const std::uint8_t* unused_body = nullptr;
+                std::size_t unused_size = 0U;
+                if (!remote_exec::mux::handshake_codec::prefaced_body(
+                        prefix,
+                        &unused_body,
+                        &unused_size
+                    )) {
+                    fail("invalid reverse acknowledgement preface or protocol major", true);
                     return;
                 }
-                const std::uint32_t length =
-                    (static_cast<std::uint32_t>(static_cast<unsigned char>(ack[8])) << 24)
-                    | (static_cast<std::uint32_t>(static_cast<unsigned char>(ack[9])) << 16)
-                    | (static_cast<std::uint32_t>(static_cast<unsigned char>(ack[10])) << 8)
-                    | static_cast<std::uint32_t>(static_cast<unsigned char>(ack[11]));
-                if (length > 16384U) {
+                std::uint32_t length = 0U;
+                for (std::size_t i = REVERSE_PREFACE_BYTES; i < REVERSE_HEADER_BYTES; ++i)
+                    length = (length << 8U) | static_cast<unsigned char>(ack[i]);
+                if (length > MAX_REVERSE_REGISTRATION_BYTES) {
                     fail("invalid reverse registration acknowledgement length", true);
                     return;
                 }
-                wanted = 12U + length;
+                wanted = REVERSE_HEADER_BYTES + length;
                 if (ack.size() >= wanted) {
-                    const Json parsed = Json::parse(ack.substr(12U), nullptr, false);
-                    if (!parsed.is_object() || parsed.find("accepted") == parsed.end()
-                        || !parsed["accepted"].is_boolean() || !parsed["accepted"].get<bool>()) {
-                        fail("broker rejected reverse registration", true);
+                    remote_exec::wire::ReverseRegistrationAck reply;
+                    const std::uint8_t* body =
+                        reinterpret_cast<const std::uint8_t*>(ack.data() + REVERSE_HEADER_BYTES);
+                    std::string error;
+                    if (!remote_exec::id_tlv::Codec<remote_exec::wire::ReverseRegistrationAck>::
+                            read(remote_exec::id_tlv::View{body, length}, &reply, 0U, &error)) {
+                        fail("invalid reverse registration acknowledgement: " + error, true);
+                        return;
+                    }
+                    if (!reply.accepted) {
+                        fail("broker rejected reverse registration: " + reply.message, true);
                         return;
                     }
                     finish();
@@ -846,21 +864,22 @@ void ReactorServer::schedule_reverse_connect() {
 void ReactorServer::start_reverse_connect() {
     reverse_mux_connect_in_progress_ = true;
     std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
-    const std::string payload =
-        Json{
-            {"protocol_version", 1},
-            {"target", config_.target},
-            {"daemon_instance_id", metadata_.daemon_instance_id},
-            {"protocol", "mux"}
-        }
-            .dump();
+    remote_exec::wire::ReverseRegistration registration;
+    registration.target = config_.target;
+    registration.daemon_instance_id = metadata_.daemon_instance_id;
+    const auto payload = remote_exec::id_tlv::encode(registration, 0U);
+    if (payload.size() > MAX_REVERSE_REGISTRATION_BYTES) {
+        conn->finish_failed("reverse registration exceeds size limit", true);
+        return;
+    }
     const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
-    conn->registration.assign(REVERSE_MAGIC, 8U);
+    const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
+    conn->registration.assign(prefix.begin(), prefix.end());
     conn->registration.push_back(static_cast<char>((payload_size >> 24U) & 0xffU));
     conn->registration.push_back(static_cast<char>((payload_size >> 16U) & 0xffU));
     conn->registration.push_back(static_cast<char>((payload_size >> 8U) & 0xffU));
     conn->registration.push_back(static_cast<char>(payload_size & 0xffU));
-    conn->registration += payload;
+    conn->registration.append(payload.begin(), payload.end());
     {
         BasicLockGuard lock(connections_mutex_);
         for (std::vector<std::weak_ptr<ReverseConn>>::iterator it = reverse_connections_.begin();

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/event_loop.h"
+#include "mux/handshake_codec.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
@@ -217,23 +218,35 @@ inline void reverse_handshake_timeout_retries() {
         if (read.status != IoStatus::Ok)
             return read.status;
         registration.append(buffer, read.bytes);
-        if (registration.size() < 12U)
+        if (registration.size() < 14U)
             return IoStatus::WouldBlock;
-        TEST_ASSERT(registration.compare(0U, 8U, "REXREV1\n", 8U) == 0);
+        TEST_ASSERT(registration.compare(0U, 8U, remote_exec::contract::kProtocolMagic, 8U) == 0);
+        TEST_ASSERT(
+            static_cast<unsigned char>(registration[8])
+            == (remote_exec::contract::kProtocolMajor & 0xffU)
+        );
+        TEST_ASSERT(
+            static_cast<unsigned char>(registration[9])
+            == (remote_exec::contract::kProtocolMajor >> 8U)
+        );
         std::uint32_t length = 0U;
-        for (unsigned i = 8U; i < 12U; ++i)
+        for (unsigned i = 10U; i < 14U; ++i)
             length = (length << 8U) | static_cast<unsigned char>(registration[i]);
         TEST_ASSERT(length <= 16384U);
-        return registration.size() >= 12U + length ? IoStatus::Ok : IoStatus::WouldBlock;
+        return registration.size() >= 14U + length ? IoStatus::Ok : IoStatus::WouldBlock;
     }));
     // Handshake succeeded, but registration is deliberately still waiting for
     // its ACK. The old short TLS timer must not close that next phase.
     wait_past_handshake_deadline(running);
-    const std::string body = "{\"accepted\":true}";
-    std::string ack("REXREV1\n", 8U);
+    remote_exec::wire::ReverseRegistrationAck reply;
+    reply.accepted = true;
+    reply.message = "accepted";
+    const auto body = remote_exec::id_tlv::encode(reply, 0U);
+    const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
+    std::string ack(prefix.begin(), prefix.end());
     for (unsigned shift = 32U; shift; shift -= 8U)
         ack.push_back(static_cast<char>((body.size() >> (shift - 8U)) & 0xffU));
-    ack += body;
+    ack.append(body.begin(), body.end());
     std::size_t sent = 0U;
     TEST_ASSERT(stream_operation(peer, [&]() {
         if (sent == ack.size())

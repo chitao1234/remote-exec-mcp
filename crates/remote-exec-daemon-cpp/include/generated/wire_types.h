@@ -658,6 +658,17 @@ struct ReplayInfo {
     std::uint64_t total_bytes{};
 };
 
+// Bootstrap routing before the ordinary Hello/Welcome minor negotiation.
+struct ReverseRegistration {
+    std::string target{};
+    std::string daemon_instance_id{};
+};
+
+struct ReverseRegistrationAck {
+    bool accepted{};
+    std::string message{};
+};
+
 // Start a source root.
 struct RootStart {
     // Index into `root_plan`.

@@ -19,6 +19,8 @@
 #include "core/byte_buffer.h"
 #include "core/event_loop.h"
 #include "core/json_value.h"
+#include "mux/handshake_codec.h"
+#include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
 #include "port_forward/port_forward_socket_ops.h"
@@ -130,6 +132,110 @@ void test_json_depth_limit() {
 }
 
 #ifndef _WIN32
+void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
+    NetworkSession network;
+    UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    DaemonConfig config;
+    config.target = "reverse-bootstrap-test";
+    config.daemon_id = "reverse-bootstrap-daemon";
+    config.default_workdir = ".";
+    config.connection_mode = ConnectionMode::Reverse;
+    config.reverse_transport = Transport::Http;
+    config.reverse_allow_insecure_http = true;
+    config.reverse_broker_host = "127.0.0.1";
+    config.reverse_broker_port = socket_bound_port_or_zero(listener.get());
+    config.reverse_reconnect_ms = 1UL;
+    config.io_threads = 1U;
+    config.blocking_workers = 1U;
+    config.allow_exec = false;
+    ReactorServer server(config);
+    std::string error;
+    TEST_ASSERT(server.start(&error));
+    std::thread worker([&]() { server.run(); });
+    const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
+    auto framed = [&](const std::vector<std::uint8_t>& body) {
+        auto bytes = prefix;
+        for (unsigned shift = 32U; shift; shift -= 8U)
+            bytes.push_back(static_cast<std::uint8_t>((body.size() >> (shift - 8U)) & 0xffU));
+        bytes.insert(bytes.end(), body.begin(), body.end());
+        return bytes;
+    };
+    remote_exec::wire::ReverseRegistrationAck accepted;
+    accepted.accepted = true;
+    accepted.message = "accepted";
+    const auto valid = framed(remote_exec::id_tlv::encode(accepted, 0U));
+    std::vector<std::vector<std::uint8_t>> failures;
+    auto wrong_major = valid;
+    wrong_major[8] ^= 1U;
+    failures.push_back(wrong_major);
+    failures.push_back(framed({}));
+    failures.push_back(framed({1U, 1U, 2U, 2U, 0U}));             // invalid bool
+    failures.push_back(framed({1U, 1U, 1U}));                     // missing required message
+    failures.push_back(framed({1U, 1U, 1U, 1U, 1U, 1U, 2U, 0U})); // duplicate
+    auto oversized = prefix;
+    oversized.insert(oversized.end(), {0U, 0U, 0x40U, 1U});
+    failures.push_back(oversized);
+    for (std::size_t cut = 0U; cut < valid.size(); ++cut)
+        failures.push_back(std::vector<std::uint8_t>(valid.begin(), valid.begin() + cut));
+    // Every rejected candidate must close and retry; the last candidate then
+    // proves a complete ACK leaves the following yamux bytes untouched.
+    for (std::size_t attempt = 0U; attempt <= failures.size(); ++attempt) {
+        TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+        UniqueSocket peer(accept_port_forward_peer(listener.get(), nullptr, nullptr));
+        auto read_exact = [&](std::size_t size) {
+            std::vector<std::uint8_t> bytes(size);
+            for (std::size_t offset = 0U; offset < size;) {
+                TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) > 0);
+                const auto count = recv(peer.get(), &bytes[offset], size - offset, 0);
+                TEST_ASSERT(count > 0);
+                offset += static_cast<std::size_t>(count);
+            }
+            return bytes;
+        };
+        const auto header = read_exact(14U);
+        TEST_ASSERT(std::equal(prefix.begin(), prefix.end(), header.begin()));
+        std::size_t size = 0U;
+        for (std::size_t i = 10U; i < 14U; ++i)
+            size = (size << 8U) | header[i];
+        TEST_ASSERT(size <= 16384U);
+        remote_exec::wire::ReverseRegistration registration;
+        TEST_ASSERT(remote_exec::id_tlv::decode(read_exact(size), &registration, 0U, &error));
+        TEST_ASSERT(registration.target == config.target);
+        TEST_ASSERT(!registration.daemon_instance_id.empty());
+        if (attempt < failures.size()) {
+            const auto& bytes = failures[attempt];
+            for (std::size_t sent = 0U; sent < bytes.size();) {
+                const auto count = send(peer.get(), bytes.data() + sent, bytes.size() - sent, 0);
+                TEST_ASSERT(count > 0);
+                sent += static_cast<std::size_t>(count);
+            }
+            TEST_ASSERT(shutdown(peer.get(), SHUT_WR) == 0);
+            TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) != 0);
+            char byte;
+            TEST_ASSERT(recv(peer.get(), &byte, 1U, 0) <= 0);
+        } else {
+            remote_exec::mux::Connection client(remote_exec::mux::Mode::Client);
+            TEST_ASSERT(client.ping(771U));
+            auto bytes = valid;
+            const auto ping = client.take_output();
+            bytes.insert(bytes.end(), ping.begin(), ping.end());
+            for (const auto byte : bytes)
+                TEST_ASSERT(send(peer.get(), &byte, 1U, 0) == 1);
+            bool pong = false;
+            while (!pong) {
+                const auto bytes = read_exact(12U);
+                client.on_input(bytes.data(), bytes.size());
+                for (const auto& event : client.take_events())
+                    if (event.type == remote_exec::mux::EventType::PingAck
+                        && event.ping_value == 771U)
+                        pong = true;
+            }
+        }
+    }
+    server.request_stop();
+    worker.join();
+}
+
 void test_shutdown_waits_for_each_shards_owner_cleanup() {
     DaemonConfig config;
     config.target = "shutdown-shards";
@@ -245,6 +351,7 @@ int main() {
     test_json_depth_limit();
 #ifndef _WIN32
     test_event_loop();
+    test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
     test_shutdown_waits_for_each_shards_owner_cleanup();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_handshake_deadlines();

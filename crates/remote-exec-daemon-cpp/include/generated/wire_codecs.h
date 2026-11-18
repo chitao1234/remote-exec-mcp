@@ -208,6 +208,12 @@ Json encode(const PatchApplyResponse& value);
 bool decode(const Json& value, ReplayInfo* out, std::string* error);
 Json encode(const ReplayInfo& value);
 
+bool decode(const Json& value, ReverseRegistration* out, std::string* error);
+Json encode(const ReverseRegistration& value);
+
+bool decode(const Json& value, ReverseRegistrationAck* out, std::string* error);
+Json encode(const ReverseRegistrationAck& value);
+
 bool decode(const Json& value, RootStart* out, std::string* error);
 Json encode(const RootStart& value);
 

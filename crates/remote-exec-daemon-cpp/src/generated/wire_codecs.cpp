@@ -2902,6 +2902,75 @@ Json encode(const ReplayInfo& value) {
     return out;
 }
 
+bool decode(const Json& value, ReverseRegistration* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ReverseRegistration must be an object", error);
+    }
+    {
+        const auto it = value.find("target");
+        if (it == value.end()) {
+            return fail("ReverseRegistration.target is required", error);
+        }
+        if (!decode_string(*it, &out->target, "ReverseRegistration.target", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("daemon_instance_id");
+        if (it == value.end()) {
+            return fail("ReverseRegistration.daemon_instance_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_instance_id,
+                "ReverseRegistration.daemon_instance_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ReverseRegistration& value) {
+    Json out = Json::object();
+    out["target"] = value.target;
+    out["daemon_instance_id"] = value.daemon_instance_id;
+    return out;
+}
+
+bool decode(const Json& value, ReverseRegistrationAck* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ReverseRegistrationAck must be an object", error);
+    }
+    {
+        const auto it = value.find("accepted");
+        if (it == value.end()) {
+            return fail("ReverseRegistrationAck.accepted is required", error);
+        }
+        if (!decode_bool(*it, &out->accepted, "ReverseRegistrationAck.accepted", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("message");
+        if (it == value.end()) {
+            return fail("ReverseRegistrationAck.message is required", error);
+        }
+        if (!decode_string(*it, &out->message, "ReverseRegistrationAck.message", error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ReverseRegistrationAck& value) {
+    Json out = Json::object();
+    out["accepted"] = value.accepted;
+    out["message"] = value.message;
+    return out;
+}
+
 bool decode(const Json& value, RootStart* out, std::string* error) {
     if (!value.is_object()) {
         return fail("RootStart must be an object", error);
