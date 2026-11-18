@@ -321,6 +321,52 @@ void test_timer_added_to_an_idle_loop_wakes_it() {
     TEST_ASSERT(woke);
 }
 
+void test_cached_watchers_follow_interest_and_callback_changes() {
+    EventLoop loop;
+    SOCKET fds[2];
+    test_net::connected_pair(fds);
+    unsigned writes = 0U;
+    std::atomic<bool> received(false);
+    TEST_ASSERT(loop.add(fds[0], IO_WRITE, [&](int bits) {
+        if ((bits & IO_WRITE) != 0) {
+            TEST_ASSERT(++writes == 1U);
+            TEST_ASSERT(loop.set_interest(fds[0], IO_READ));
+            loop.post([&]() {
+                const char byte = 'i';
+                TEST_ASSERT(send_bounded(fds[1], &byte, 1U, 0) == 1);
+            });
+        } else {
+            TEST_ASSERT((bits & IO_READ) != 0);
+            char byte;
+            TEST_ASSERT(recv_bounded(fds[0], &byte, 1U, 0) == 1);
+            TEST_ASSERT(byte == 'i');
+            // Reuse the same descriptor with a different callback. Cached
+            // membership must not retain its former readiness or callback.
+            loop.remove(fds[0]);
+            TEST_ASSERT(loop.add(fds[0], IO_READ, [&](int ready) {
+                TEST_ASSERT((ready & IO_READ) != 0);
+                char byte;
+                TEST_ASSERT(recv_bounded(fds[0], &byte, 1U, 0) == 1);
+                TEST_ASSERT(byte == 'r');
+                loop.remove(fds[0]);
+                received.store(true);
+                loop.stop();
+            }));
+            loop.post([&]() {
+                const char next = 'r';
+                TEST_ASSERT(send_bounded(fds[1], &next, 1U, 0) == 1);
+            });
+        }
+    }));
+    std::thread running([&]() { loop.run(); });
+    const bool completed = test_assert::wait_until_true(received, 2000U);
+    loop.stop();
+    running.join();
+    close_socket(fds[0]);
+    close_socket(fds[1]);
+    TEST_ASSERT(completed);
+}
+
 void test_event_loop() {
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -399,6 +445,7 @@ int main(int argc, char** argv) {
     test_byte_buffer();
     test_timer_cancellation_and_arm_identity();
     test_timer_added_to_an_idle_loop_wakes_it();
+    test_cached_watchers_follow_interest_and_callback_changes();
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
     test_shutdown_waits_for_each_shards_owner_cleanup();

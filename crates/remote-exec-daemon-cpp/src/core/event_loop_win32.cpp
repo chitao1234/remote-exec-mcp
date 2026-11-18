@@ -52,23 +52,27 @@ std::size_t select_group_count(std::size_t app_sockets) {
 }
 
 struct SelectGroup {
-    SelectGroup() : read_fds(), write_fds(), watched(), wake_ready(false) {
+    SelectGroup() : read_master(), write_master(), read_fds(), write_fds() {
+        FD_ZERO(&read_master);
+        FD_ZERO(&write_master);
         FD_ZERO(&read_fds);
         FD_ZERO(&write_fds);
     }
 
+    fd_set read_master;
+    fd_set write_master;
     fd_set read_fds;
     fd_set write_fds;
     std::vector<SOCKET> watched;
-    bool wake_ready;
 };
 
 } // namespace
 
 struct EventLoop::Impl {
     struct Entry {
-        Entry() : interest(0) {}
+        Entry() : interest(0), watch_group(0U) {}
         int interest;
+        std::size_t watch_group;
         std::function<void(int)> on_events;
     };
 
@@ -85,12 +89,17 @@ struct EventLoop::Impl {
     SOCKET wake_write;
     bool stop_requested;
     std::size_t capacity;
+    bool watchers_dirty = true;
+    std::vector<SOCKET> active;
+    std::vector<SelectGroup> groups;
+    std::vector<ReadyCallback> ready_callbacks;
 
     void detach_callbacks() {
         // Destroy callbacks while the loop state is still usable. Captured
         // objects may call remove() or cancel_timer() from their destructors.
         std::map<SOCKET, Entry> detached_fds;
         detached_fds.swap(fds);
+        ready_callbacks.clear();
         watched.store(0U);
         std::deque<std::function<void()>> detached_posted;
         detached_posted.swap(posted);
@@ -199,6 +208,7 @@ bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_
     Impl::Entry& entry = impl_->fds[fd];
     entry.interest = interest;
     entry.on_events = on_events;
+    impl_->watchers_dirty = true;
     return true;
 }
 
@@ -207,13 +217,30 @@ bool EventLoop::set_interest(SOCKET fd, int interest) {
     if (it == impl_->fds.end()) {
         return false;
     }
-    it->second.interest = interest;
+    if (it->second.interest != interest) {
+        if (!impl_->watchers_dirty && it->second.interest != 0 && interest != 0) {
+            auto& group = impl_->groups[it->second.watch_group];
+            if ((interest & IO_READ) != 0)
+                FD_SET(fd, &group.read_master);
+            else
+                FD_CLR(fd, &group.read_master);
+            if ((interest & IO_WRITE) != 0)
+                FD_SET(fd, &group.write_master);
+            else
+                FD_CLR(fd, &group.write_master);
+        } else {
+            impl_->watchers_dirty = true;
+        }
+        it->second.interest = interest;
+    }
     return true;
 }
 
 void EventLoop::remove(SOCKET fd) {
-    if (impl_->fds.erase(fd) != 0U)
+    if (impl_->fds.erase(fd) != 0U) {
         impl_->watched.fetch_sub(1U);
+        impl_->watchers_dirty = true;
+    }
 }
 
 void EventLoop::post(const std::function<void()>& fn) {
@@ -270,40 +297,57 @@ void EventLoop::run() {
              ++it) {
             (*it)();
         }
+        posted.clear();
 
-        std::vector<SOCKET> active;
-        active.reserve(impl_->fds.size());
-        for (std::map<SOCKET, Impl::Entry>::const_iterator it = impl_->fds.begin();
-             it != impl_->fds.end();
-             ++it) {
-            if (it->second.interest != 0) {
-                active.push_back(it->first);
+        auto& active = impl_->active;
+        auto& groups = impl_->groups;
+        if (impl_->watchers_dirty) {
+            active.clear();
+            active.reserve(impl_->fds.size());
+            for (std::map<SOCKET, Impl::Entry>::const_iterator it = impl_->fds.begin();
+                 it != impl_->fds.end();
+                 ++it) {
+                if (it->second.interest != 0) {
+                    active.push_back(it->first);
+                }
             }
-        }
 
-        const std::size_t per_group = app_sockets_per_select_group();
-        const std::size_t group_count = select_group_count(active.size());
-        std::vector<SelectGroup> groups(group_count);
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            if (i == 0U) {
-                // Only group 0 blocks; it carries the wake socket. The other
-                // groups are polled without waiting after it returns.
-                FD_SET(impl_->wake_read, &groups[0].read_fds);
+            const std::size_t per_group = app_sockets_per_select_group();
+            const std::size_t group_count = select_group_count(active.size());
+            groups.resize(group_count);
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                FD_ZERO(&groups[i].read_master);
+                FD_ZERO(&groups[i].write_master);
+                groups[i].watched.clear();
+                if (i == 0U) {
+                    // Only group 0 blocks; it carries the wake socket. The other
+                    // groups are polled without waiting after it returns.
+                    FD_SET(impl_->wake_read, &groups[0].read_master);
+                }
+                groups[i].watched.reserve(
+                    i + 1U == groups.size() ? active.size() - i * per_group : per_group
+                );
             }
-            groups[i].watched.reserve(
-                i + 1U == groups.size() ? active.size() - i * per_group : per_group
-            );
+            for (std::size_t i = 0; i < active.size(); ++i) {
+                const std::size_t group = std::min(i / per_group, groups.size() - 1U);
+                Impl::Entry& entry = impl_->fds.find(active[i])->second;
+                entry.watch_group = group;
+                if ((entry.interest & IO_READ) != 0) {
+                    FD_SET(active[i], &groups[group].read_master);
+                }
+                if ((entry.interest & IO_WRITE) != 0) {
+                    FD_SET(active[i], &groups[group].write_master);
+                }
+                groups[group].watched.push_back(active[i]);
+            }
+            impl_->watchers_dirty = false;
         }
-        for (std::size_t i = 0; i < active.size(); ++i) {
-            const std::size_t group = std::min(i / per_group, groups.size() - 1U);
-            const Impl::Entry& entry = impl_->fds.find(active[i])->second;
-            if ((entry.interest & IO_READ) != 0) {
-                FD_SET(active[i], &groups[group].read_fds);
-            }
-            if ((entry.interest & IO_WRITE) != 0) {
-                FD_SET(active[i], &groups[group].write_fds);
-            }
-            groups[group].watched.push_back(active[i]);
+        const auto group_count = groups.size();
+        for (auto& group : groups) {
+            // select overwrites its inputs; only the fixed-size working sets
+            // need restoring when watcher membership and interests are stable.
+            group.read_fds = group.read_master;
+            group.write_fds = group.write_master;
         }
 
         struct timeval timeout;
@@ -369,7 +413,7 @@ void EventLoop::run() {
             }
         }
 
-        std::vector<ReadyCallback> callbacks;
+        auto& callbacks = impl_->ready_callbacks;
         callbacks.reserve(active.size());
         for (std::size_t group = 0; group < groups.size(); ++group) {
             for (std::size_t i = 0; i < groups[group].watched.size(); ++i) {
@@ -394,6 +438,7 @@ void EventLoop::run() {
         for (std::size_t i = 0; i < callbacks.size(); ++i) {
             callbacks[i].callback(callbacks[i].bits);
         }
+        callbacks.clear();
     }
 }
 

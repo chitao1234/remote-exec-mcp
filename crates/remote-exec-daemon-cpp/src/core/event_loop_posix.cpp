@@ -24,6 +24,15 @@ namespace {
 const int MAX_POLL_TIMEOUT_MS = 60000;
 const std::size_t MAX_WATCHED_SOCKETS = 4096U;
 
+short poll_events(int interest) {
+    short events = 0;
+    if ((interest & IO_READ) != 0)
+        events |= POLLIN;
+    if ((interest & IO_WRITE) != 0)
+        events |= POLLOUT;
+    return events;
+}
+
 struct ReadyCallback {
     ReadyCallback(const std::function<void(int)>& callback_value, int bits_value)
         : callback(callback_value), bits(bits_value) {}
@@ -36,8 +45,9 @@ struct ReadyCallback {
 
 struct EventLoop::Impl {
     struct Entry {
-        Entry() : interest(0) {}
+        Entry() : interest(0), watch_index(0U) {}
         int interest;
+        std::size_t watch_index;
         std::function<void(int)> on_events;
     };
 
@@ -52,12 +62,17 @@ struct EventLoop::Impl {
     int wake_write;
     bool stop_requested;
     std::size_t capacity;
+    bool watchers_dirty = true;
+    std::vector<struct pollfd> poll_fds;
+    std::vector<SOCKET> poll_sockets;
+    std::vector<ReadyCallback> ready_callbacks;
 
     void detach_callbacks() {
         // Destroy callbacks while the loop state is still usable. Captured
         // objects may call remove() or cancel_timer() from their destructors.
         std::map<SOCKET, Entry> detached_fds;
         detached_fds.swap(fds);
+        ready_callbacks.clear();
         watched.store(0U);
         std::deque<std::function<void()>> detached_posted;
         detached_posted.swap(posted);
@@ -126,6 +141,7 @@ bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_
     Impl::Entry& entry = impl_->fds[fd];
     entry.interest = interest;
     entry.on_events = on_events;
+    impl_->watchers_dirty = true;
     return true;
 }
 
@@ -134,13 +150,21 @@ bool EventLoop::set_interest(SOCKET fd, int interest) {
     if (it == impl_->fds.end()) {
         return false;
     }
-    it->second.interest = interest;
+    if (it->second.interest != interest) {
+        if (!impl_->watchers_dirty && it->second.interest != 0 && interest != 0)
+            impl_->poll_fds[it->second.watch_index].events = poll_events(interest);
+        else
+            impl_->watchers_dirty = true;
+        it->second.interest = interest;
+    }
     return true;
 }
 
 void EventLoop::remove(SOCKET fd) {
-    if (impl_->fds.erase(fd) != 0U)
+    if (impl_->fds.erase(fd) != 0U) {
         impl_->watched.fetch_sub(1U);
+        impl_->watchers_dirty = true;
+    }
 }
 
 void EventLoop::post(const std::function<void()>& fn) {
@@ -197,6 +221,7 @@ void EventLoop::run() {
              ++it) {
             (*it)();
         }
+        posted.clear();
 
         int timeout_ms = -1;
         {
@@ -214,35 +239,35 @@ void EventLoop::run() {
             }
         }
 
-        std::vector<struct pollfd> poll_fds;
-        std::vector<SOCKET> poll_sockets;
-        poll_fds.reserve(impl_->fds.size() + 1U);
-        poll_sockets.reserve(impl_->fds.size());
-        for (std::map<SOCKET, Impl::Entry>::const_iterator it = impl_->fds.begin();
-             it != impl_->fds.end();
-             ++it) {
-            if (it->second.interest == 0) {
-                continue;
+        auto& poll_fds = impl_->poll_fds;
+        auto& poll_sockets = impl_->poll_sockets;
+        if (impl_->watchers_dirty) {
+            poll_fds.clear();
+            poll_sockets.clear();
+            poll_fds.reserve(impl_->fds.size() + 1U);
+            poll_sockets.reserve(impl_->fds.size());
+            for (std::map<SOCKET, Impl::Entry>::iterator it = impl_->fds.begin();
+                 it != impl_->fds.end();
+                 ++it) {
+                if (it->second.interest == 0) {
+                    continue;
+                }
+                struct pollfd descriptor;
+                descriptor.fd = it->first;
+                descriptor.events = poll_events(it->second.interest);
+                descriptor.revents = 0;
+                it->second.watch_index = poll_fds.size();
+                poll_fds.push_back(descriptor);
+                poll_sockets.push_back(it->first);
             }
-            struct pollfd descriptor;
-            descriptor.fd = it->first;
-            descriptor.events = 0;
-            if ((it->second.interest & IO_READ) != 0) {
-                descriptor.events |= POLLIN;
-            }
-            if ((it->second.interest & IO_WRITE) != 0) {
-                descriptor.events |= POLLOUT;
-            }
-            descriptor.revents = 0;
-            poll_fds.push_back(descriptor);
-            poll_sockets.push_back(it->first);
-        }
 
-        struct pollfd wakeup;
-        wakeup.fd = impl_->wake_read;
-        wakeup.events = POLLIN;
-        wakeup.revents = 0;
-        poll_fds.push_back(wakeup);
+            struct pollfd wakeup;
+            wakeup.fd = impl_->wake_read;
+            wakeup.events = POLLIN;
+            wakeup.revents = 0;
+            poll_fds.push_back(wakeup);
+            impl_->watchers_dirty = false;
+        }
 
         const int ready = poll(poll_fds.data(), poll_fds.size(), timeout_ms);
         if (ready < 0) {
@@ -267,7 +292,7 @@ void EventLoop::run() {
             }
         }
 
-        std::vector<ReadyCallback> callbacks;
+        auto& callbacks = impl_->ready_callbacks;
         callbacks.reserve(poll_sockets.size());
         for (std::size_t i = 0; i < poll_sockets.size(); ++i) {
             const short revents = poll_fds[i].revents;
@@ -295,6 +320,7 @@ void EventLoop::run() {
         for (std::size_t i = 0; i < callbacks.size(); ++i) {
             callbacks[i].callback(callbacks[i].bits);
         }
+        callbacks.clear();
     }
 }
 
