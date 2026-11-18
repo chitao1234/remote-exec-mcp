@@ -576,9 +576,11 @@ mod tests {
     fn long_batch_releases_history_after_publishing_pending_rows() {
         for debounce in [0, 100] {
             let mut filter = WinptyOutputFilter::new(debounce, 500);
-            let input: String = (0..super::REVISIT_ROWS * 3 + 7)
-                .map(|row| format!("row-{row}\r\n"))
-                .collect();
+            use std::fmt::Write as _;
+            let mut input = String::new();
+            for row in 0..super::REVISIT_ROWS * 3 + 7 {
+                write!(input, "row-{row}\r\n").unwrap();
+            }
             let mut actual = filter.filter_chunk_at(&input, 1000).output;
             actual.push_str(&filter.drain_pending());
             assert_eq!(actual, input.replace("\r\n", "\n"));
