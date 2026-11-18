@@ -40,28 +40,43 @@ fn terminate_unix_process_group(child: &mut std::process::Child) -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(not(unix))]
 type StopAction = Box<dyn FnMut() -> anyhow::Result<()> + Send>;
 
+#[cfg(not(unix))]
 #[derive(Clone)]
 pub(super) struct SessionStopper(std::sync::Arc<std::sync::Mutex<StopAction>>);
+#[cfg(unix)]
+#[derive(Clone)]
+pub(super) struct SessionStopper(Option<u32>);
+
 impl SessionStopper {
+    #[cfg(not(unix))]
     pub(super) fn stop(&self) -> anyhow::Result<()> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())()
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn stop(&self) -> anyhow::Result<()> {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+
+        let Some(pid) = self.0 else {
+            return Ok(());
+        };
+        let pgid = Pid::from_raw(pid as i32);
+        if killpg(pgid, Signal::SIGTERM) != Err(nix::errno::Errno::ESRCH) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = killpg(pgid, Signal::SIGKILL);
+        }
+        Ok(())
     }
 }
 
 impl SessionChild {
     pub(super) fn stopper(&self) -> SessionStopper {
         #[cfg(unix)]
-        let stop: StopAction = {
-            let pid = self.process_id();
-            Box::new(move || {
-                if let Some(pid) = pid {
-                    terminate_unix_group(pid);
-                }
-                Ok(())
-            })
-        };
+        return SessionStopper(self.process_id());
         #[cfg(not(unix))]
         let stop: StopAction = match self {
             Self::Pty(pty) => {
@@ -84,6 +99,7 @@ impl SessionChild {
                 })
             }
         };
+        #[cfg(not(unix))]
         SessionStopper(std::sync::Arc::new(std::sync::Mutex::new(stop)))
     }
     pub(super) fn process_id(&self) -> Option<u32> {

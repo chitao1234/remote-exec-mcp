@@ -250,13 +250,44 @@ struct StopJob {
     outcome: watch::Receiver<Option<Result<(), String>>>,
 }
 
-/// A process reader/exit waiter stays with the session until its actual thread
-/// ends. The completion signal makes cleanup event driven and cancel safe.
-pub(crate) struct CaptureWorker {
-    thread: Option<std::thread::JoinHandle<()>>,
-    done: CancellationToken,
+/// Physical work stays with the source until its actual completion. A cancelled
+/// cleanup waiter leaves its join handle in this owner rather than detaching it.
+pub(crate) enum CaptureWorker {
+    #[cfg(unix)]
+    Task(tokio::task::JoinHandle<()>),
+    #[cfg(not(unix))]
+    Thread {
+        thread: Option<std::thread::JoinHandle<()>>,
+        done: CancellationToken,
+    },
 }
 
+impl CaptureWorker {
+    pub(super) async fn join(&mut self) {
+        match self {
+            #[cfg(unix)]
+            Self::Task(task) => {
+                let _ = task.await;
+            }
+            #[cfg(not(unix))]
+            Self::Thread { thread, done } => {
+                done.cancelled().await;
+                if let Some(thread) = thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_capture_task(
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> CaptureWorker {
+    CaptureWorker::Task(tokio::spawn(work))
+}
+
+#[cfg(not(unix))]
 pub(crate) fn spawn_capture_worker(
     name: &str,
     work: impl FnOnce() + Send + 'static,
@@ -269,7 +300,7 @@ pub(crate) fn spawn_capture_worker(
             let _complete = complete;
             work();
         })?;
-    Ok(CaptureWorker {
+    Ok(CaptureWorker::Thread {
         thread: Some(thread),
         done,
     })
@@ -361,8 +392,13 @@ impl SessionOutput {
                 return Ok(());
             };
             let (outcome, result) = watch::channel(None);
-            // Stop work must not queue behind shared blocking filesystem or
-            // synchronous input work; one actual thread belongs to this stop.
+            #[cfg(unix)]
+            let worker = spawn_capture_task(async move {
+                outcome.send_replace(Some(
+                    stopper.stop().await.map_err(|error| error.to_string()),
+                ));
+            });
+            #[cfg(not(unix))]
             let worker = spawn_capture_worker("remote-exec-stop", move || {
                 outcome.send_replace(Some(stopper.stop().map_err(|error| error.to_string())));
             })?;
@@ -383,10 +419,7 @@ impl SessionOutput {
                 .map_err(|_| anyhow::anyhow!("session stop worker ended without a result"))?;
         };
         if let Some(worker) = current.worker.as_mut() {
-            worker.done.cancelled().await;
-            if let Some(thread) = worker.thread.take() {
-                let _ = thread.join();
-            }
+            worker.join().await;
         }
         current.worker = None;
         match outcome {
@@ -462,10 +495,7 @@ impl SessionOutput {
     async fn join_workers(&self) {
         let mut workers = self.inner.workers.lock().await;
         for worker in workers.iter_mut() {
-            worker.done.cancelled().await;
-            if let Some(thread) = worker.thread.take() {
-                let _ = thread.join();
-            }
+            worker.join().await;
         }
         workers.clear();
     }
@@ -893,32 +923,38 @@ async fn filter_chunk(
 
 #[cfg(unix)]
 fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) -> Option<CaptureWorker> {
-    let failed_exit = exit.clone();
-    let spawned = spawn_capture_worker("remote-exec-exit-waiter", move || {
-        use nix::sys::wait::{WaitStatus, waitpid};
+    // Tokio owns the shared native SIGCHLD registration. Subscribe before the
+    // initial nonblocking check so an exit during registration cannot be lost.
+    let mut changes = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::error!(%error, pid, "failed to register exec process exit notification");
+            exit.send_replace(Some(SessionExit::Unknown));
+            return None;
+        }
+    };
+    Some(spawn_capture_task(async move {
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
         use nix::unistd::Pid;
 
         let status = loop {
-            match waitpid(Pid::from_raw(pid as i32), None) {
+            // Never reap unrelated std::process/Tokio children with waitpid(-1).
+            match waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::Exited(_, code)) => break SessionExit::Exited(code),
                 Ok(WaitStatus::Signaled(_, signal, _)) => {
                     break SessionExit::Signaled(signal as i32);
                 }
+                Ok(WaitStatus::StillAlive) => {}
                 Ok(_) => break SessionExit::Unknown,
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(_) => break SessionExit::Unknown,
             }
+            if changes.recv().await.is_none() {
+                break SessionExit::Unknown;
+            }
         };
         let _ = exit.send_replace(Some(status));
-    });
-    match spawned {
-        Ok(worker) => Some(worker),
-        Err(error) => {
-            tracing::error!(%error, pid, "failed to start exec exit waiter thread");
-            failed_exit.send_replace(Some(SessionExit::Unknown));
-            None
-        }
-    }
+    }))
 }
 
 #[cfg(windows)]
@@ -979,6 +1015,39 @@ mod tests {
     #[cfg(windows)]
     use super::SessionExit;
     use super::{SessionWriter, start_output_pump};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_notification_handles_already_exited_children_without_reaping_other_pids() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        // Observe exit without consuming it, before the notification is installed.
+        let mut status: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                nix::libc::waitid(
+                    nix::libc::P_PID,
+                    child.id(),
+                    &mut status,
+                    nix::libc::WEXITED | nix::libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        let mut unrelated = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 9"])
+            .spawn()
+            .unwrap();
+        let (exit, observed) = tokio::sync::watch::channel(None);
+        let mut worker = super::spawn_exit_waiter(child.id(), exit).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker.join())
+            .await
+            .unwrap();
+        assert_eq!(*observed.borrow(), Some(super::SessionExit::Exited(7)));
+        assert_eq!(unrelated.wait().unwrap().code(), Some(9));
+    }
 
     #[tokio::test]
     async fn a_reader_waiting_for_replay_uses_the_actual_trimmed_offset() {
