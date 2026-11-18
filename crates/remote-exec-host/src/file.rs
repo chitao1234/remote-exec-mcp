@@ -613,30 +613,29 @@ pub async fn edit_file_local(
         .map_err(|err| text_write_encoding_error(path, err))?;
     let mut line_count = 0u64;
     let mut has_tail = false;
-    let mut at = 0;
-    for (position, _) in text.text.match_indices(&req.old_string) {
-        for piece in [&text.text[at..position], &req.new_string] {
+    let pieces = text
+        .text
+        .splitn(
+            if req.replace_all { usize::MAX } else { 2 },
+            &req.old_string,
+        )
+        .enumerate()
+        .flat_map(|(index, original)| {
+            [
+                (index != 0).then_some(req.new_string.as_str()),
+                Some(original),
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .inspect(|piece| {
             line_count += piece.bytes().filter(|byte| *byte == b'\n').count() as u64;
             if !piece.is_empty() {
                 has_tail = !piece.ends_with('\n');
             }
-            output
-                .write(piece)
-                .await
-                .map_err(|err| text_write_encoding_error(path, err))?;
-        }
-        at = position + req.old_string.len();
-        if !req.replace_all {
-            break;
-        }
-    }
-    let tail = &text.text[at..];
-    line_count += tail.bytes().filter(|byte| *byte == b'\n').count() as u64;
-    if !tail.is_empty() {
-        has_tail = !tail.ends_with('\n');
-    }
+        });
     output
-        .write(tail)
+        .write_pieces(pieces)
         .await
         .map_err(|err| text_write_encoding_error(path, err))?;
     output

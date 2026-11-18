@@ -343,9 +343,10 @@ async fn write_patch_sequence(
     let mut writer = TextWriter::new(file, encoding, Some(MAX_PATCH_FILE_BYTES))
         .await
         .map_err(map_error)?;
-    for piece in lines.pieces(ending) {
-        writer.write(piece).await.map_err(map_error)?;
-    }
+    writer
+        .write_pieces(lines.pieces(ending))
+        .await
+        .map_err(map_error)?;
     writer.finish().await.map_err(map_error)
 }
 

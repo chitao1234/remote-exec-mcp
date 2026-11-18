@@ -311,6 +311,48 @@ impl<W: AsyncWrite + Unpin> TextWriter<W> {
         Ok(())
     }
 
+    /// Coalesce only spans already available to this result. This avoids an
+    /// encoder/future call for every short source line or replacement without
+    /// waiting for a timer or retaining a document-sized output buffer.
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "Rust 1.85 needs the explicit Send future boundary for borrowed iterator spans"
+    )]
+    pub(crate) fn write_pieces<'a, 'writer, I>(
+        &'writer mut self,
+        pieces: I,
+    ) -> impl std::future::Future<Output = Result<(), TextFileError>> + Send + 'writer
+    where
+        'a: 'writer,
+        W: Send,
+        I: IntoIterator<Item = &'a str> + Send + 'writer,
+        I::IntoIter: Send,
+    {
+        async move {
+            const BATCH_BYTES: usize = 32 * 1024;
+            let mut batch = String::with_capacity(BATCH_BYTES);
+            for piece in pieces {
+                if piece.len() >= BATCH_BYTES {
+                    if !batch.is_empty() {
+                        self.write(&batch).await?;
+                        batch.clear();
+                    }
+                    self.write(piece).await?;
+                } else {
+                    if piece.len() > BATCH_BYTES - batch.len() {
+                        self.write(&batch).await?;
+                        batch.clear();
+                    }
+                    batch.push_str(piece);
+                }
+            }
+            if !batch.is_empty() {
+                self.write(&batch).await?;
+            }
+            Ok(())
+        }
+    }
+
     pub(crate) async fn finish(mut self) -> Result<(), TextFileError> {
         loop {
             let (_, bytes) = self.encoder.next("", true)?;
@@ -846,9 +888,10 @@ mod tests {
             let mut writer = super::TextWriter::new(&mut bytes, &descriptor, None)
                 .await
                 .unwrap();
-            for piece in text.split_inclusive('語') {
-                writer.write(piece).await.unwrap();
-            }
+            writer
+                .write_pieces(text.split_inclusive('語'))
+                .await
+                .unwrap();
             writer.finish().await.unwrap();
             assert_eq!(
                 bytes,
