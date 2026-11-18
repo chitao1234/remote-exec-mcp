@@ -281,6 +281,24 @@ C++11, and Windows-compatibility C++11 split actually needs them.
 
 ## Change Guidance
 
+Protocol generation has three declaration boundaries:
+
+- Rust wire types define payload shapes; `contract/id_tlv.toml` defines their
+  stable field IDs, presence, enum values and minor evolution.
+- `contract/contract.toml` defines message IDs, payload associations and ordinary
+  RPC request/response pairs. Use the generated descriptors at typed message
+  boundaries; keep stream ownership and scheduling in the runtime.
+- `contract/stores.toml` defines each private disk layout independently of the
+  live protocol. Its generated record codecs preserve unknown fields and the
+  declared immutable raw payloads; file transactions and semantic validation
+  remain with the store owner.
+
+Run `cargo run -p xtask -- gen` after changing these declarations and include the
+generated outputs. `cargo run -p xtask -- gen --check` checks both production
+codecs and generated test adapters. JSON fixture codecs belong to test builds.
+Keep independent byte vectors and malformed-input tests alongside generated
+adapters.
+
 When changing MCP tool arguments, result fields, validation, text output, or
 structured-content behavior, update these together:
 
