@@ -115,6 +115,8 @@ fn generated_minor_fields_omit_old_additions_and_preserve_new_presence() {
 #[test]
 fn generated_closed_enum_minor_gate_applies_to_direct_and_nested_values() {
     use minor_fixture::{MinorMode, MinorRecord};
+    assert_eq!(MinorMode::Added.wire_value(), "Added");
+    assert_eq!(MinorMode::from_wire_value("Added"), Some(MinorMode::Added));
     let vectors = include_str!("fixtures/minor_evolution_vectors.txt");
     let bytes = vector_bytes(vectors, "enum_added");
     assert_eq!(

@@ -8,15 +8,9 @@ use std::collections::BTreeMap;
 use super::value::{CodecError, Value, decode, encode, varint_len};
 use super::{read_uvarint, write_uvarint};
 
-pub const NULL: u8 = 0;
-pub const BOOL: u8 = 1;
-pub const UINT: u8 = 2;
-pub const SINT: u8 = 3;
-pub const FLOAT64: u8 = 4;
-pub const STRING: u8 = 5;
-pub const BYTES: u8 = 6;
-pub const ARRAY: u8 = 7;
-pub const MAP: u8 = 8;
+pub use crate::generated::contract::extension_kind::{
+    ARRAY, BOOL, BYTES, FLOAT64, MAP, NULL, SINT, STRING, UINT,
+};
 const MAX_DEPTH: usize = 64;
 
 /// A validated, canonical value. Unknown kinds retain their exact payload bytes.

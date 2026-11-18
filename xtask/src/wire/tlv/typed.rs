@@ -102,6 +102,20 @@ pub(super) fn render(
                 if spec.openness != Openness::Closed {
                     bail!("{name}: open enums need an explicit unknown numeric representation");
                 }
+                if item.tagging.is_none() {
+                    rust.push_str(&format!("impl {path} {{\npub fn wire_value(&self) -> &'static str {{ match self {{\n"));
+                    for variant in &item.variants {
+                        rust.push_str(&format!("Self::{} => {:?},\n", variant.rust, variant.wire));
+                    }
+                    rust.push_str("} }\npub fn from_wire_value(value: &str) -> Option<Self> { match value {\n");
+                    for variant in &item.variants {
+                        rust.push_str(&format!(
+                            "{:?} => Some(Self::{}),\n",
+                            variant.wire, variant.rust
+                        ));
+                    }
+                    rust.push_str("_ => None,\n} }\n}\n");
+                }
                 render_rust_enum(&mut rust, item, spec, &path);
                 render_cpp_enum(&mut cpp, item, spec);
             }

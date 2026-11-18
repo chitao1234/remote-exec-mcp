@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const MAX_REVERSE_REGISTRATION_BYTES: usize = 16 * 1024;
+pub const MAX_REVERSE_REGISTRATION_BYTES: usize =
+    crate::generated::contract::limits::MAX_REVERSE_REGISTRATION_BYTES as usize;
 
 /// Bootstrap routing before the ordinary Hello/Welcome minor negotiation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

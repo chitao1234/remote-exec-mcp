@@ -18,6 +18,7 @@ struct Contract {
     protocol: Protocol,
     #[serde(default)]
     limits: BTreeMap<String, u64>,
+    extension_kind: BTreeMap<String, u8>,
     #[serde(default)]
     error_kind: Vec<ErrorKindSpec>,
     #[serde(default)]
@@ -202,6 +203,13 @@ fn validate(contract: &Contract) -> Result<()> {
         }
     }
 
+    let mut extension_ids = std::collections::BTreeSet::new();
+    for (name, id) in &contract.extension_kind {
+        if !valid_ident(name) || !extension_ids.insert(id) {
+            bail!("invalid or duplicate extension kind {name}");
+        }
+    }
+
     let mut message_ids = BTreeMap::new();
     let mut message_names = BTreeMap::new();
     for message in &contract.message {
@@ -239,6 +247,12 @@ fn render_rust(contract: &Contract) -> String {
         contract.protocol.min_minor,
         contract.protocol.max_minor
     ));
+    out.push_str("pub const PROTOCOL_PREFACE_LEN: usize = PROTOCOL_MAGIC.len() + std::mem::size_of::<u16>();\n\n");
+    out.push_str("pub mod extension_kind {\n");
+    for (name, id) in &contract.extension_kind {
+        out.push_str(&format!("pub const {}: u8 = {id};\n", upper_snake(name)));
+    }
+    out.push_str("}\n\n");
     out.push_str("pub mod limits {\n");
     for (name, value) in &contract.limits {
         out.push_str(&format!(
@@ -385,6 +399,12 @@ fn render_cpp(contract: &Contract) -> String {
         contract.protocol.max_minor
     ));
 
+    out.push_str("constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);\n\n");
+    out.push_str("enum class ExtensionKind : std::uint8_t {\n");
+    for (name, id) in &contract.extension_kind {
+        out.push_str(&format!("{name} = {id},\n"));
+    }
+    out.push_str("};\n\n");
     out.push_str("namespace limits {\n");
     for (name, value) in &contract.limits {
         out.push_str(&format!(
@@ -583,6 +603,16 @@ fn upper_snake(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_kind_ids_are_unique_and_shared() {
+        let mut contract: Contract =
+            toml::from_str(include_str!("../../contract/contract.toml")).unwrap();
+        assert!(render_rust(&contract).contains("pub const UINT: u8 = 2"));
+        assert!(render_cpp(&contract).contains("UInt = 2"));
+        contract.extension_kind.insert("Other".into(), 2);
+        assert!(validate(&contract).is_err());
+    }
 
     #[test]
     fn message_minor_is_validated_and_generated_for_both_peers() {

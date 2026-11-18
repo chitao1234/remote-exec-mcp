@@ -12,6 +12,18 @@ max_minor = 0
 [limits]
 max_preview_tokens = 250000
 max_envelope_bytes = 8388608
+max_reverse_registration_bytes = 16384
+
+[extension_kind]
+Null = 0
+Bool = 1
+UInt = 2
+SInt = 3
+Float64 = 4
+String = 5
+Bytes = 6
+Array = 7
+Map = 8
 
 [[error_kind]]
 name = "invalid_input"

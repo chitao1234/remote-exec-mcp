@@ -8,21 +8,12 @@
 #include <vector>
 
 #include "core/id_tlv_value.h"
+#include "generated/contract.h"
 
 namespace remote_exec {
 namespace id_tlv {
 
-enum class ExtensionKind : std::uint8_t {
-    Null = 0,
-    Bool = 1,
-    UInt = 2,
-    SInt = 3,
-    Float64 = 4,
-    String = 5,
-    Bytes = 6,
-    Array = 7,
-    Map = 8
-};
+using contract::ExtensionKind;
 
 namespace extension_detail {
 constexpr std::size_t kMaxDepth = 64U;

@@ -34,6 +34,7 @@ pub type RpcResponse<R> = <<R as Rpc>::ResponseMessage as Message>::Payload;
 
 pub mod message {
     use super::{Message, MessageKind, TlvMessage};
+    pub const WELCOME_PROTOCOL_MINOR_FIELD_ID: u32 = 1;
     #[derive(Debug, Clone, Copy)]
     pub struct Hello;
     impl Message for Hello {

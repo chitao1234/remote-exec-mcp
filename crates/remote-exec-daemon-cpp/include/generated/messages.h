@@ -7,6 +7,7 @@
 namespace remote_exec {
 namespace contract {
 template <MessageKind Kind> struct MessageTraits;
+constexpr std::uint32_t kWelcomeProtocolMinorFieldId = 1;
 template <> struct MessageTraits<MessageKind::Hello> {
     using Payload = wire::Hello;
     static constexpr MessageKind kKind = MessageKind::Hello;

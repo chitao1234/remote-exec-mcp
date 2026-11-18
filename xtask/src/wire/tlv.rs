@@ -81,6 +81,10 @@ pub(super) fn load(root: &Path, model: &Model) -> Result<Schema> {
 }
 
 impl Schema {
+    pub(super) fn field_id(&self, record: &str, field: &str) -> Option<u32> {
+        Some(self.structs.get(record)?.fields.get(field)?.id)
+    }
+
     pub(super) fn introduction_minor(&self, name: &str) -> Option<u16> {
         self.structs
             .get(name)

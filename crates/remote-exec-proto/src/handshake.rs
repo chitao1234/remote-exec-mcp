@@ -1,14 +1,15 @@
 //! Protocol preface and minor negotiation; value layouts come from the shared schema.
 
 use crate::generated::contract::{
-    MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR,
+    MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_PREFACE_LEN,
 };
+use crate::generated::messages::message::WELCOME_PROTOCOL_MINOR_FIELD_ID;
 use crate::id_tlv::{
     Reader,
     value::{self, CodecError, Value},
 };
 use crate::wire_contract::{Hello, Welcome};
-pub const PREFACE_LEN: usize = 10;
+pub const PREFACE_LEN: usize = PROTOCOL_PREFACE_LEN;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HandshakeCodecError {
@@ -81,8 +82,8 @@ pub fn decode_welcome(bytes: &[u8]) -> Result<Welcome, HandshakeCodecError> {
         let item = reader
             .next_field()
             .map_err(CodecError::from)?
-            .ok_or(CodecError::MissingField(1))?;
-        if item.id == 1 {
+            .ok_or(CodecError::MissingField(WELCOME_PROTOCOL_MINOR_FIELD_ID))?;
+        if item.id == WELCOME_PROTOCOL_MINOR_FIELD_ID {
             break u16::read_value(item.payload, 0)?;
         }
     };

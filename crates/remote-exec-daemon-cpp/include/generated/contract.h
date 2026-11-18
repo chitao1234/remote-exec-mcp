@@ -14,9 +14,24 @@ constexpr char kProtocolMagic[] = "REXIDTLV";
 constexpr std::uint16_t kProtocolMajor = 1;
 constexpr std::uint16_t kMinProtocolMinor = 0;
 constexpr std::uint16_t kMaxProtocolMinor = 0;
+constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
+
+enum class ExtensionKind : std::uint8_t {
+    Array = 7,
+    Bool = 1,
+    Bytes = 6,
+    Float64 = 4,
+    Map = 8,
+    Null = 0,
+    SInt = 3,
+    String = 5,
+    UInt = 2,
+};
+
 namespace limits {
 constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;
+constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
 } // namespace limits
 
 enum class MessageKind {

@@ -5,9 +5,24 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
 pub const MAX_PROTOCOL_MINOR: u16 = 0;
 
+pub const PROTOCOL_PREFACE_LEN: usize = PROTOCOL_MAGIC.len() + std::mem::size_of::<u16>();
+
+pub mod extension_kind {
+    pub const ARRAY: u8 = 7;
+    pub const BOOL: u8 = 1;
+    pub const BYTES: u8 = 6;
+    pub const FLOAT64: u8 = 4;
+    pub const MAP: u8 = 8;
+    pub const NULL: u8 = 0;
+    pub const SINT: u8 = 3;
+    pub const STRING: u8 = 5;
+    pub const UINT: u8 = 2;
+}
+
 pub mod limits {
     pub const MAX_ENVELOPE_BYTES: u64 = 8388608;
     pub const MAX_PREVIEW_TOKENS: u64 = 250000;
+    pub const MAX_REVERSE_REGISTRATION_BYTES: u64 = 16384;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

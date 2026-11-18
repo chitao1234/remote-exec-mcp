@@ -239,6 +239,27 @@ impl Value for crate::wire_contract::QuotaContext {
         })
     }
 }
+impl crate::wire_contract::DestinationState {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Created => "created",
+            Self::Merged => "merged",
+            Self::Replaced => "replaced",
+            Self::Partial => "partial",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "unchanged" => Some(Self::Unchanged),
+            "created" => Some(Self::Created),
+            "merged" => Some(Self::Merged),
+            "replaced" => Some(Self::Replaced),
+            "partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::DestinationState {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -772,6 +793,21 @@ impl Value for crate::wire_contract::TransferContext {
             outcome: outcome.ok_or(CodecError::MissingField(1))?,
             cleanup_error,
         })
+    }
+}
+impl crate::wire_contract::ForwardRole {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Listen => "listen",
+            Self::Connect => "connect",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "listen" => Some(Self::Listen),
+            "connect" => Some(Self::Connect),
+            _ => None,
+        }
     }
 }
 impl Value for crate::wire_contract::ForwardRole {
@@ -1335,6 +1371,27 @@ impl Value for crate::wire_contract::SourceTerminal {
         })
     }
 }
+impl crate::wire_contract::ExecLossReason {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::SourceGone => "source_gone",
+            Self::DaemonRestarted => "daemon_restarted",
+            Self::ReplayUnavailable => "replay_unavailable",
+            Self::EndpointRemoved => "endpoint_removed",
+            Self::ArchiveUnavailable => "archive_unavailable",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "source_gone" => Some(Self::SourceGone),
+            "daemon_restarted" => Some(Self::DaemonRestarted),
+            "replay_unavailable" => Some(Self::ReplayUnavailable),
+            "endpoint_removed" => Some(Self::EndpointRemoved),
+            "archive_unavailable" => Some(Self::ArchiveUnavailable),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::ExecLossReason {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -1623,6 +1680,23 @@ impl Value for crate::wire_contract::EntryEnd {
         Ok(Self {})
     }
 }
+impl crate::wire_contract::EntryKind {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "file" => Some(Self::File),
+            "directory" => Some(Self::Directory),
+            "symlink" => Some(Self::Symlink),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::EntryKind {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -1764,6 +1838,27 @@ impl Value for crate::wire_contract::EntryStart {
             mode,
             symlink_target,
         })
+    }
+}
+impl crate::wire_contract::ExecCloseCause {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::CapacityEvicted => "capacity_evicted",
+            Self::OwnerExpired => "owner_expired",
+            Self::Abandoned => "abandoned",
+            Self::Stopped => "stopped",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "cancelled" => Some(Self::Cancelled),
+            "capacity_evicted" => Some(Self::CapacityEvicted),
+            "owner_expired" => Some(Self::OwnerExpired),
+            "abandoned" => Some(Self::Abandoned),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
     }
 }
 impl Value for crate::wire_contract::ExecCloseCause {
@@ -2665,6 +2760,23 @@ impl Value for crate::wire_contract::ExecYieldPolicy {
         })
     }
 }
+impl crate::wire_contract::TransferSymlinkMode {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Preserve => "preserve",
+            Self::Follow => "follow",
+            Self::Skip => "skip",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "preserve" => Some(Self::Preserve),
+            "follow" => Some(Self::Follow),
+            "skip" => Some(Self::Skip),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::TransferSymlinkMode {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -2694,6 +2806,21 @@ impl Value for crate::wire_contract::TransferSymlinkMode {
             2 => Ok(Self::Follow),
             3 => Ok(Self::Skip),
             _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
+impl crate::wire_contract::TransferCompression {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "zstd" => Some(Self::Zstd),
+            _ => None,
         }
     }
 }
@@ -3351,6 +3478,21 @@ impl Value for crate::wire_contract::ForwardDial {
         })
     }
 }
+impl crate::wire_contract::ForwardProtocol {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::ForwardProtocol {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -3601,6 +3743,23 @@ impl Value for crate::wire_contract::ForwardRemoveAck {
         Ok(Self {
             forward_id: forward_id.ok_or(CodecError::MissingField(1))?,
         })
+    }
+}
+impl crate::wire_contract::GapReason {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::ReplayOverflow => "replay_overflow",
+            Self::SinkOutage => "sink_outage",
+            Self::TranscriptTrim => "transcript_trim",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "replay_overflow" => Some(Self::ReplayOverflow),
+            "sink_outage" => Some(Self::SinkOutage),
+            "transcript_trim" => Some(Self::TranscriptTrim),
+            _ => None,
+        }
     }
 }
 impl Value for crate::wire_contract::GapReason {
@@ -3896,6 +4055,23 @@ impl Value for crate::rpc::ImageReadResponse {
         })
     }
 }
+impl crate::wire_contract::TransferMode {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::IntoDirectory => "into_directory",
+            Self::Auto => "auto",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "exact" => Some(Self::Exact),
+            "into_directory" => Some(Self::IntoDirectory),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::TransferMode {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -3928,6 +4104,23 @@ impl Value for crate::wire_contract::TransferMode {
         }
     }
 }
+impl crate::wire_contract::TransferOverwrite {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Merge => "merge",
+            Self::Replace => "replace",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "fail" => Some(Self::Fail),
+            "merge" => Some(Self::Merge),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
 impl Value for crate::wire_contract::TransferOverwrite {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         match self {
@@ -3957,6 +4150,25 @@ impl Value for crate::wire_contract::TransferOverwrite {
             2 => Ok(Self::Merge),
             3 => Ok(Self::Replace),
             _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
+impl crate::wire_contract::RootKind {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Multiple => "multiple",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "file" => Some(Self::File),
+            "directory" => Some(Self::Directory),
+            "symlink" => Some(Self::Symlink),
+            "multiple" => Some(Self::Multiple),
+            _ => None,
         }
     }
 }

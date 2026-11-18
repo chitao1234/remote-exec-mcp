@@ -35,9 +35,10 @@ namespace {
 
 const int MAX_ACCEPTS_PER_EVENT = 64;
 const unsigned long REVERSE_REGISTRATION_TIMEOUT_MS = 15000UL;
-const std::size_t REVERSE_PREFACE_BYTES = 10U;
+const std::size_t REVERSE_PREFACE_BYTES = remote_exec::contract::kProtocolPrefaceBytes;
 const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
-const std::size_t MAX_REVERSE_REGISTRATION_BYTES = 16384U;
+const std::size_t MAX_REVERSE_REGISTRATION_BYTES =
+    remote_exec::contract::limits::kMaxReverseRegistrationBytes;
 
 bool split_host_port(const std::string& address, std::string* host, std::string* service) {
     if (host == nullptr || service == nullptr || address.empty()) {

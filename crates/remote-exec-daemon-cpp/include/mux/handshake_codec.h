@@ -1,5 +1,6 @@
 #pragma once
 #include "generated/contract.h"
+#include "generated/messages.h"
 #include "generated/wire_tlv.h"
 #include <algorithm>
 
@@ -20,15 +21,15 @@ inline bool prefaced_body(
     const std::uint8_t** body,
     std::size_t* size
 ) {
-    if (bytes.size() < 10U
+    if (bytes.size() < contract::kProtocolPrefaceBytes
         || !std::equal(bytes.begin(), bytes.begin() + 8U, contract::kProtocolMagic))
         return false;
     const std::uint16_t major =
         static_cast<std::uint16_t>(bytes[8]) | static_cast<std::uint16_t>(bytes[9] << 8U);
     if (major != contract::kProtocolMajor)
         return false;
-    *body = bytes.data() + 10U;
-    *size = bytes.size() - 10U;
+    *body = bytes.data() + contract::kProtocolPrefaceBytes;
+    *size = bytes.size() - contract::kProtocolPrefaceBytes;
     return true;
 }
 
@@ -64,7 +65,7 @@ inline bool decode_welcome(const std::vector<std::uint8_t>& bytes, wire::Welcome
     for (;;) {
         if (reader.next(&item) != id_tlv::Result::Field)
             return false;
-        if (item.id == 1U) {
+        if (item.id == contract::kWelcomeProtocolMinorFieldId) {
             if (!id_tlv::Codec<std::uint16_t>::read(
                     id_tlv::View{item.payload, item.length},
                     &minor,

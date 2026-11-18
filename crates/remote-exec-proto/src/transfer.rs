@@ -94,23 +94,6 @@ pub use crate::wire_contract::{TransferOverwrite, TransferSymlinkMode};
 
 pub use crate::wire_contract::TransferCompression;
 
-wire::wire_value_mappings!(TransferCompression {
-    None => "none",
-    Zstd => "zstd",
-});
-
-wire::wire_value_mappings!(TransferOverwrite {
-    Fail => "fail",
-    Merge => "merge",
-    Replace => "replace",
-});
-
-wire::wire_value_mappings!(TransferSymlinkMode {
-    Preserve => "preserve",
-    Follow => "follow",
-    Skip => "skip",
-});
-
 impl TransferCompression {
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
