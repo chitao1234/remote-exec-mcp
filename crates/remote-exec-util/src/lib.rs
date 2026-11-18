@@ -2,6 +2,8 @@ use std::io::IsTerminal;
 
 use tracing_subscriber::EnvFilter;
 
+pub mod shutdown;
+
 pub fn init_compact_stderr_logging(log_env: &str, default_filter: &str) {
     let env_filter = EnvFilter::try_from_env(log_env)
         .or_else(|_| EnvFilter::try_from_default_env())

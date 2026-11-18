@@ -336,16 +336,42 @@ mod tool_router_contract_tests {
     }
 }
 
-pub async fn serve_stdio(state: crate::BrokerState) -> anyhow::Result<()> {
+async fn serve_stdio(
+    state: crate::BrokerState,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> anyhow::Result<()> {
     tracing::info!("starting broker MCP stdio service");
     let server = BrokerServer::new(state.clone());
-    let result = server
-        .serve(rmcp::transport::stdio())
-        .await
-        .context("starting broker MCP service")?
-        .waiting()
-        .await
-        .context("waiting for broker MCP service");
+    let cancel = CancellationToken::new();
+    let service = async {
+        use rmcp::service::ServerInitializeError;
+        let running = match server
+            .serve_with_ct(
+                crate::stdio::stdio().context("opening broker process stdio")?,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(running) => running,
+            // EOF is also a normal stdio lifecycle boundary before initialize.
+            Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+            Err(ServerInitializeError::Cancelled) if cancel.is_cancelled() => return Ok(()),
+            Err(error) => return Err(error).context("starting broker MCP service"),
+        };
+        running
+            .waiting()
+            .await
+            .context("waiting for broker MCP service")?;
+        Ok(())
+    };
+    tokio::pin!(service);
+    let result = tokio::select! {
+        result = &mut service => result,
+        _ = shutdown => {
+            cancel.cancel();
+            service.await
+        }
+    };
     crate::port_forward::close_all(&state.port_forwards).await;
     result?;
     tracing::info!("broker MCP stdio service stopped");
@@ -355,9 +381,10 @@ pub async fn serve_stdio(state: crate::BrokerState) -> anyhow::Result<()> {
 pub async fn serve(
     state: crate::BrokerState,
     config: &crate::config::McpServerConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     match config {
-        crate::config::McpServerConfig::Stdio => serve_stdio(state).await,
+        crate::config::McpServerConfig::Stdio => serve_stdio(state, shutdown).await,
         crate::config::McpServerConfig::StreamableHttp {
             listen,
             path,
@@ -403,48 +430,24 @@ pub async fn serve(
                 "starting broker MCP streamable HTTP service"
             );
 
-            let shutdown_token = cancellation_token.clone();
-            let result = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    wait_for_shutdown_signal().await;
-                    shutdown_token.cancel();
-                })
-                .await
-                .context("running broker MCP streamable HTTP service");
+            let server = axum::serve(listener, router)
+                .with_graceful_shutdown(cancellation_token.clone().cancelled_owned())
+                .into_future();
+            tokio::pin!(server);
+            let result = tokio::select! {
+                result = &mut server => result,
+                _ = shutdown => {
+                    cancellation_token.cancel();
+                    server.await
+                }
+            }
+            .context("running broker MCP streamable HTTP service");
             crate::port_forward::close_all(&state.port_forwards).await;
             result?;
 
             tracing::info!("broker MCP streamable HTTP service stopped");
             Ok(())
         }
-    }
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "failed to install SIGTERM handler; falling back to ctrl-c"
-                );
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

@@ -1837,6 +1837,7 @@ dependencies = [
 name = "remote-exec-util"
 version = "0.2.0"
 dependencies = [
+ "tokio",
  "tracing-subscriber",
  "windows-sys 0.61.2",
 ]

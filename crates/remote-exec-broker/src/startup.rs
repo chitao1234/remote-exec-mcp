@@ -19,6 +19,14 @@ use crate::{
 };
 
 pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
+    let mut shutdown = remote_exec_util::shutdown::ShutdownSignal::new()?;
+    run_until(config, shutdown.wait()).await
+}
+
+pub async fn run_until(
+    config: config::ValidatedBrokerConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> anyhow::Result<()> {
     crate::install_crypto_provider()?;
     let mcp = config.mcp.clone();
     tracing::info!(
@@ -34,7 +42,7 @@ pub async fn run(config: config::ValidatedBrokerConfig) -> anyhow::Result<()> {
         configured_targets = state.configured_target_count(),
         "broker ready"
     );
-    let serve_result = crate::mcp_server::serve(state.clone(), &mcp).await;
+    let serve_result = crate::mcp_server::serve(state.clone(), &mcp, shutdown).await;
     let maintenance_result = maintenance.shutdown().await;
     state.shutdown_connections().await;
 

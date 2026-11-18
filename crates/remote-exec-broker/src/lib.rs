@@ -16,6 +16,7 @@ mod reverse_transport;
 mod session_store;
 mod startup;
 mod state;
+mod stdio;
 mod target;
 mod tools;
 mod transcript_sink;
@@ -23,7 +24,7 @@ mod transcript_sink;
 pub use client::{Connection, RemoteExecClient, ToolResponse};
 pub use config::{BrokerConfig, ValidatedBrokerConfig};
 pub use logging::init_logging;
-pub use startup::{build_state, run};
+pub use startup::{build_state, run, run_until};
 pub use state::BrokerState;
 pub use target::TargetHandle;
 
