@@ -1,5 +1,5 @@
 use base64::Engine;
-use remote_exec_proto::public::{ViewImageInput, ViewImageResult};
+use remote_exec_proto::public::ViewImageInput;
 use remote_exec_proto::rpc::ImageReadRequest;
 use rmcp::model::ContentBlock;
 
@@ -34,8 +34,7 @@ pub async fn view_image(
         )
         .await?;
     let base64 = base64::engine::general_purpose::STANDARD.encode(&response.bytes.0);
-    let image_content = ContentBlock::image(base64.clone(), response.mime_type.clone());
-    let image_url = format!("data:{};base64,{base64}", response.mime_type);
+    let image_content = ContentBlock::image(base64, response.mime_type);
 
     tracing::info!(
         tool = "view_image",
@@ -45,12 +44,5 @@ pub async fn view_image(
         "image read completed"
     );
 
-    Ok(ToolCallOutput::content_and_structured(
-        vec![image_content],
-        serde_json::to_value(ViewImageResult {
-            target: input.target,
-            image_url,
-            detail: response.detail,
-        })?,
-    ))
+    Ok(ToolCallOutput::content(vec![image_content]))
 }

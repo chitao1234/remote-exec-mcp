@@ -361,7 +361,7 @@ async fn apply_patch_local_target_can_autodetect_existing_target_encoding_when_e
 }
 
 #[tokio::test]
-async fn view_image_returns_input_image_content_and_structured_content() {
+async fn view_image_returns_one_image_payload() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let result = fixture
         .call_tool(
@@ -379,8 +379,9 @@ async fn view_image_returns_input_image_content_and_structured_content() {
         result.raw_content[0]["image_url"],
         "data:image/png;base64,AAAA"
     );
-    assert_eq!(result.structured_content["target"], DEFAULT_TEST_TARGET);
-    assert_eq!(result.structured_content["detail"], "original");
+    assert_eq!(result.raw_content.len(), 1);
+    assert!(result.text_output.is_empty());
+    assert_eq!(result.structured_content, serde_json::Value::Null);
     fixture.shutdown().await;
 }
 
@@ -403,8 +404,8 @@ async fn view_image_reads_from_enabled_local_target() {
         .await;
 
     assert_eq!(result.raw_content[0]["type"], "input_image");
-    assert_eq!(result.structured_content["target"], "local");
-    assert_eq!(result.structured_content["detail"], "original");
+    assert_eq!(result.raw_content.len(), 1);
+    assert_eq!(result.structured_content, serde_json::Value::Null);
     fixture.shutdown().await;
 }
 

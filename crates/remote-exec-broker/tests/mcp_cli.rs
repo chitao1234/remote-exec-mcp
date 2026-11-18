@@ -648,8 +648,9 @@ async fn remote_exec_cli_view_image_writes_original_bytes() {
         if json {
             let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(response["is_error"], false);
-            assert_eq!(response["structured_content"]["target"], "local");
-            assert_eq!(response["structured_content"]["detail"], "original");
+            assert!(response["structured_content"].is_null());
+            assert_eq!(response["raw_content"].as_array().unwrap().len(), 1);
+            assert_eq!(response["raw_content"][0]["type"], "input_image");
         } else {
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap().trim(),

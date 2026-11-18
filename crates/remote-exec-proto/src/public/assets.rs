@@ -20,10 +20,3 @@ pub struct ViewImageInput {
     #[serde(default)]
     pub detail: Option<String>,
 }
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ViewImageResult {
-    pub target: String,
-    pub image_url: String,
-    pub detail: Option<String>,
-}

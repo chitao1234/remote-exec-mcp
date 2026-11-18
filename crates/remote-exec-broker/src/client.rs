@@ -130,22 +130,15 @@ impl ToolResponse {
         }
     }
 
-    pub fn first_image_url(&self) -> Option<String> {
-        self.structured_content
-            .get("image_url")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                self.raw_content.iter().find_map(|content| {
-                    content
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|kind| *kind == "input_image")
-                        .and_then(|_| content.get("image_url"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-            })
+    pub fn first_image_url(&self) -> Option<&str> {
+        self.raw_content.iter().find_map(|content| {
+            content
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| *kind == "input_image")
+                .and_then(|_| content.get("image_url"))
+                .and_then(serde_json::Value::as_str)
+        })
     }
 }
 

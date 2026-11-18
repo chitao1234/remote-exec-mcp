@@ -46,13 +46,10 @@ impl ToolCallOutput {
         }
     }
 
-    pub fn content_and_structured(
-        content: Vec<ContentBlock>,
-        structured: serde_json::Value,
-    ) -> Self {
+    pub fn content(content: Vec<ContentBlock>) -> Self {
         Self {
             content,
-            structured: Some(structured),
+            structured: None,
             exec_handoff: None,
             forward_handoff: None,
         }

@@ -57,7 +57,7 @@ pub async fn write_image_output(response: &ToolResponse, out: &Path) -> anyhow::
     let image_url = response
         .first_image_url()
         .context("view_image response did not include an image payload")?;
-    let bytes = decode_data_url(&image_url)?;
+    let bytes = decode_data_url(image_url)?;
     tokio::fs::write(out, bytes)
         .await
         .with_context(|| format!("writing {}", out.display()))?;
@@ -99,8 +99,13 @@ mod tests {
             let response = ToolResponse {
                 is_error: false,
                 text_output: String::new(),
-                structured_content: serde_json::json!({ "image_url": image_url }),
-                raw_content: Vec::new(),
+                structured_content: serde_json::Value::Null,
+                raw_content: image_url
+                    .map(|image_url| {
+                        serde_json::json!({ "type": "input_image", "image_url": image_url })
+                    })
+                    .into_iter()
+                    .collect(),
             };
             let error = write_image_output(&response, &output).await.unwrap_err();
             assert!(error.to_string().contains(expected_error), "{error:#}");

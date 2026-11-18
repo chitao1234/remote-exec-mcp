@@ -4,7 +4,7 @@ mod file;
 mod forward_ports;
 mod transfer;
 
-pub use assets::{ApplyPatchInput, ViewImageInput, ViewImageResult};
+pub use assets::{ApplyPatchInput, ViewImageInput};
 pub use exec::{
     CommandToolResult, ExecCommandInput, ListTargetDaemonInfo, ListTargetEntry, ListTargetsInput,
     ListTargetsResult, TargetHealthStatus, WriteStdinInput,
