@@ -934,7 +934,7 @@ async fn filter_chunk(
         return result.output;
     }
     if let Some(sanitizer) = sanitizer.as_mut() {
-        return sanitizer.push(&chunk);
+        return sanitizer.push_owned(chunk);
     }
     chunk
 }

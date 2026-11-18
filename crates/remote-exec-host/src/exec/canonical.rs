@@ -30,6 +30,21 @@ impl TextSanitizer {
         output
     }
 
+    /// Ordinary decoded pipe output already has its final representation. Keep
+    /// that allocation unless pending parser state or a character needs work.
+    pub(crate) fn push_owned(&mut self, chunk: String) -> String {
+        if self.state == State::Ground
+            && !self.pending_cr
+            && !chunk.chars().any(|ch| {
+                (ch < '\u{20}' && ch != '\n' && ch != '\t') || ('\u{7f}'..='\u{9f}').contains(&ch)
+            })
+        {
+            chunk
+        } else {
+            self.push(&chunk)
+        }
+    }
+
     pub(crate) fn finish(&mut self) -> String {
         let mut output = String::new();
         if self.pending_cr {
@@ -113,7 +128,50 @@ mod tests {
             let mut output = sanitizer.push(&case.input);
             output.push_str(&sanitizer.finish());
             assert_eq!(output, case.expected, "case `{}`", case.name);
+
+            // Exercise every legal two-chunk boundary, including a CR or an
+            // unfinished escape whose next chunk contains ordinary text.
+            for split in (0..=case.input.len()).filter(|&split| case.input.is_char_boundary(split))
+            {
+                let mut sanitizer = TextSanitizer::new();
+                let mut output = sanitizer.push_owned(case.input[..split].into());
+                output.push_str(&sanitizer.push_owned(case.input[split..].into()));
+                output.push_str(&sanitizer.finish());
+                assert_eq!(
+                    output, case.expected,
+                    "case `{}` split at {split}",
+                    case.name
+                );
+            }
         }
+    }
+
+    #[test]
+    fn ordinary_owned_text_retains_its_allocation() {
+        let input = String::from("ordinary héllo 中🙂\nwith\ttabs\n");
+        let original = input.as_ptr();
+        let mut sanitizer = TextSanitizer::new();
+        let output = sanitizer.push_owned(input);
+        assert_eq!(output.as_ptr(), original);
+        assert_eq!(output, "ordinary héllo 中🙂\nwith\ttabs\n");
+        assert!(sanitizer.finish().is_empty());
+    }
+
+    #[test]
+    fn owned_chunks_apply_pending_state_and_filter_unicode_controls() {
+        let mut sanitizer = TextSanitizer::new();
+        assert_eq!(sanitizer.push_owned("before\r".into()), "before");
+        assert_eq!(sanitizer.push_owned("after".into()), "\nafter");
+        assert_eq!(sanitizer.push_owned("\x1b]title".into()), "");
+        assert_eq!(sanitizer.push_owned("still title\x1b".into()), "");
+        assert_eq!(
+            sanitizer.push_owned("\\visible\u{7f}\u{85}\u{9f}".into()),
+            "visible"
+        );
+        let text = String::from("normal again\n");
+        let pointer = text.as_ptr();
+        let output = sanitizer.push_owned(text);
+        assert_eq!(output.as_ptr(), pointer);
     }
 
     #[test]
