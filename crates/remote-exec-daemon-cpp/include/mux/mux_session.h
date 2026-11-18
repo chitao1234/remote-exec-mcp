@@ -198,13 +198,14 @@ private:
         bool finish
     );
     void request_close();
-    std::string welcome_body() const;
+    std::vector<std::uint8_t> welcome_body() const;
 
     Options options_;
     bool closed_;
     bool handshake_stream_seen_;
     enum class Handshake { Hello, Activate, Active };
     Handshake handshake_;
+    std::uint16_t protocol_minor_;
     std::string candidate_id_;
     std::uint32_t handshake_stream_id_;
     std::vector<std::uint8_t> handshake_input_;

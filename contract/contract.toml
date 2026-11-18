@@ -4,7 +4,10 @@
 # Run `cargo run -p xtask -- gen` after editing, and `gen --check` in CI.
 
 [protocol]
-version = 7
+magic = "REXIDTLV"
+major = 1
+min_minor = 0
+max_minor = 0
 
 [limits]
 max_preview_tokens = 250000

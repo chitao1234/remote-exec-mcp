@@ -2348,11 +2348,20 @@ bool decode(const Json& value, Hello* out, std::string* error) {
         return fail("Hello must be an object", error);
     }
     {
-        const auto it = value.find("protocol_version");
+        const auto it = value.find("min_minor");
         if (it == value.end()) {
-            return fail("Hello.protocol_version is required", error);
+            return fail("Hello.min_minor is required", error);
         }
-        if (!decode_u32(*it, &out->protocol_version, "Hello.protocol_version", error)) {
+        if (!decode_u16(*it, &out->min_minor, "Hello.min_minor", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("max_minor");
+        if (it == value.end()) {
+            return fail("Hello.max_minor is required", error);
+        }
+        if (!decode_u16(*it, &out->max_minor, "Hello.max_minor", error)) {
             return false;
         }
     }
@@ -2370,7 +2379,8 @@ bool decode(const Json& value, Hello* out, std::string* error) {
 
 Json encode(const Hello& value) {
     Json out = Json::object();
-    out["protocol_version"] = value.protocol_version;
+    out["min_minor"] = value.min_minor;
+    out["max_minor"] = value.max_minor;
     out["broker_id"] = value.broker_id;
     return out;
 }
@@ -3651,11 +3661,11 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
         return fail("Welcome must be an object", error);
     }
     {
-        const auto it = value.find("protocol_version");
+        const auto it = value.find("protocol_minor");
         if (it == value.end()) {
-            return fail("Welcome.protocol_version is required", error);
+            return fail("Welcome.protocol_minor is required", error);
         }
-        if (!decode_u32(*it, &out->protocol_version, "Welcome.protocol_version", error)) {
+        if (!decode_u16(*it, &out->protocol_minor, "Welcome.protocol_minor", error)) {
             return false;
         }
     }
@@ -3700,7 +3710,7 @@ bool decode(const Json& value, Welcome* out, std::string* error) {
 
 Json encode(const Welcome& value) {
     Json out = Json::object();
-    out["protocol_version"] = value.protocol_version;
+    out["protocol_minor"] = value.protocol_minor;
     out["daemon_id"] = value.daemon_id;
     out["instance_id"] = encode(value.instance_id);
     out["connection_id"] = value.connection_id;

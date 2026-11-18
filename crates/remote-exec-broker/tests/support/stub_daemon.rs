@@ -162,7 +162,7 @@ pub(super) fn set_transfer_compression_support(state: &mut StubDaemonState, enab
     state.target_supports_transfer_compression = enabled;
 }
 
-pub(super) fn set_port_forward_support(state: &mut StubDaemonState, enabled: bool, _version: u32) {
+pub(super) fn set_port_forward_support(state: &mut StubDaemonState, enabled: bool) {
     state.target_supports_port_forward = enabled;
 }
 
@@ -396,7 +396,7 @@ async fn serve_mux_connection(
 async fn stub_welcome(state: &StubDaemonState) -> remote_exec_proto::wire_contract::Welcome {
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
     remote_exec_proto::wire_contract::Welcome {
-        protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+        protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
         daemon_id: state.welcome_daemon_id.lock().await.clone(),
         instance_id: remote_exec_proto::wire_contract::InstanceId(parse_instance_id_from_string(
             &daemon_instance_id,

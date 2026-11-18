@@ -10,7 +10,10 @@
 namespace remote_exec {
 namespace contract {
 
-constexpr std::uint32_t kProtocolVersion = 7;
+constexpr char kProtocolMagic[] = "REXIDTLV";
+constexpr std::uint16_t kProtocolMajor = 1;
+constexpr std::uint16_t kMinProtocolMinor = 0;
+constexpr std::uint16_t kMaxProtocolMinor = 0;
 namespace limits {
 constexpr std::uint64_t kMaxEnvelopeBytes = 8388608ULL;
 constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;

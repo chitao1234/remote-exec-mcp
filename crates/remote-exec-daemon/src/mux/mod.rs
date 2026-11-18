@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remote_exec_mux::{MuxState, read_frame, read_hello, start_server, write_welcome};
-use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecRelease, ExportOpen, ForwardDial, ForwardRegister,
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ImportOpen, TranscriptOpen, Welcome,
@@ -114,8 +114,9 @@ pub(crate) async fn serve_stream(
                 .ok_or(remote_exec_mux::MuxError::Closed)?;
             let guard = control.abort_guard();
             let hello = read_hello(&mut control).await?;
-            if hello.protocol_version != PROTOCOL_VERSION
-                || hello.broker_id.is_empty()
+            let protocol_minor = remote_exec_proto::handshake::negotiate_minor(&hello)
+                .map_err(|error| remote_exec_mux::MuxError::Protocol(error.to_string()))?;
+            if hello.broker_id.is_empty()
                 || !registry.broker_expected(&hello.broker_id)
                 || !registry.broker_allowed(&hello.broker_id)
                 || authenticated_broker_id
@@ -129,7 +130,12 @@ pub(crate) async fn serve_stream(
             // A candidate neither fences an incumbent nor renews its retained owner.
             let observed = registry.current_connection(&hello.broker_id);
             let connection_id = uuid::Uuid::new_v4().to_string();
-            let welcome = build_welcome(&state, &connection_id, daemon_id.as_deref());
+            let welcome = build_welcome(
+                &state,
+                &connection_id,
+                daemon_id.as_deref(),
+                protocol_minor,
+            );
             write_welcome(&mut control, &welcome).await?;
             let (kind, body) = read_frame(&mut control).await?;
             if kind != MessageKind::Activate {
@@ -474,14 +480,19 @@ async fn prepare_forward(
     }
 }
 
-fn build_welcome(state: &AppState, connection_id: &str, daemon_id: Option<&str>) -> Welcome {
+fn build_welcome(
+    state: &AppState,
+    connection_id: &str,
+    daemon_id: Option<&str>,
+    protocol_minor: u16,
+) -> Welcome {
     let daemon_id = daemon_id
         .map(str::to_string)
         .unwrap_or_else(|| state.config().target.clone());
     let mut metadata = crate::target_info_response(state);
     metadata.daemon_id = daemon_id.clone();
     Welcome {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_minor,
         daemon_id,
         instance_id: remote_exec_proto::wire_contract::InstanceId(parse_instance_id(
             state.daemon_instance_id(),

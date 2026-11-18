@@ -32,6 +32,7 @@
 #include "exec/transcript_store.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/handshake_codec.h"
 #include "mux/mux_connection.h"
 #include "mux/mux_forward.h"
 #include "mux/mux_service.h"
@@ -187,9 +188,16 @@ std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& bod
 
 std::string hello_body(const std::string& broker) {
     remote_exec::wire::Hello hello;
-    hello.protocol_version = remote_exec::contract::kProtocolVersion;
+    hello.min_minor = remote_exec::contract::kMinProtocolMinor;
+    hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = broker;
-    return remote_exec::wire::encode(hello).dump();
+    return bytes_string(remote_exec::mux::handshake_codec::encode_hello(hello));
+}
+
+remote_exec::wire::Welcome decode_welcome(const std::vector<std::uint8_t>& body) {
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(body, &welcome));
+    return welcome;
 }
 
 void native_ping(Connection& client, int fd, std::uint32_t value) {
@@ -272,9 +280,10 @@ void activate_candidate(
     std::uint32_t control,
     const std::vector<std::uint8_t>& welcome_body
 ) {
-    const auto welcome = Json::parse(bytes_string(welcome_body));
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
     remote_exec::wire::Activate activate;
-    activate.connection_id = welcome.at("connection_id").get<std::string>();
+    activate.connection_id = welcome.connection_id;
     send_json(
         client,
         fd,
@@ -286,7 +295,7 @@ void activate_candidate(
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, control, &kind, &body));
     TEST_ASSERT(kind == MessageKind::Activated);
-    TEST_ASSERT(Json::parse(bytes_string(body)).at("connection_id") == welcome.at("connection_id"));
+    TEST_ASSERT(Json::parse(bytes_string(body)).at("connection_id") == welcome.connection_id);
     TEST_ASSERT(client.finish_stream(control));
     pump(client, fd);
 }
@@ -732,9 +741,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         MessageKind kind;
         TEST_ASSERT(read_one(client, sockets[1], control, &kind, welcome));
         TEST_ASSERT(kind == MessageKind::Welcome && control == 1U);
-        const auto value = Json::parse(bytes_string(*welcome));
-        TEST_ASSERT(value["metadata"]["daemon_id"] == "candidate-daemon");
-        TEST_ASSERT(value["metadata"]["daemon_instance_id"] == "candidate-instance");
+        remote_exec::wire::Welcome value;
+        TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(*welcome, &value));
+        TEST_ASSERT(value.metadata.daemon_id == "candidate-daemon");
+        TEST_ASSERT(value.metadata.daemon_instance_id == "candidate-instance");
         return sockets[1];
     };
     Connection old(Mode::Client);
@@ -809,8 +819,9 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         TEST_ASSERT(!test_fs::exists(root / "fenced.txt"));
     }
     remote_exec::wire::Activate stale_activation;
-    stale_activation.connection_id =
-        Json::parse(bytes_string(stale_welcome))["connection_id"].get<std::string>();
+    remote_exec::wire::Welcome stale_value;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(stale_welcome, &stale_value));
+    stale_activation.connection_id = stale_value.connection_id;
     send_json(
         stale,
         stale_fd,
@@ -956,16 +967,14 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
     activate_candidate(client, client_fd, control, welcome_body);
 
-    Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
-    TEST_ASSERT(!welcome.is_discarded());
-    TEST_ASSERT(welcome.value("protocol_version", 0UL) == remote_exec::contract::kProtocolVersion);
-    TEST_ASSERT(welcome.value("daemon_id", std::string()) == "cpp-mux-daemon");
-    TEST_ASSERT(welcome.value("instance_id", std::string()).size() == 32U);
-    TEST_ASSERT(welcome.value("connection_id", std::string()).size() > 0U);
-    TEST_ASSERT(welcome.find("capabilities") == welcome.end());
-    TEST_ASSERT(!welcome["metadata"].value("supports_exec", true));
-    TEST_ASSERT(!welcome["metadata"].value("supports_apply_patch", true));
-    TEST_ASSERT(!welcome["metadata"].value("supports_transcript_sink", true));
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
+    TEST_ASSERT(welcome.protocol_minor == remote_exec::contract::kMaxProtocolMinor);
+    TEST_ASSERT(welcome.daemon_id == "cpp-mux-daemon");
+    TEST_ASSERT(!welcome.connection_id.empty());
+    TEST_ASSERT(!welcome.metadata.capabilities.supports_exec);
+    TEST_ASSERT(!welcome.metadata.capabilities.supports_apply_patch);
+    TEST_ASSERT(!welcome.metadata.supports_transcript_sink);
 
     TEST_ASSERT(
         wait_event(client, client_fd, EventType::StreamReset, rejected, 3000UL, &premature_reset)
@@ -983,7 +992,7 @@ void test_handshake_control_and_metadata() {
     std::vector<std::uint8_t> target_body;
     TEST_ASSERT(read_one(client, client_fd, target_stream, &target_kind, &target_body));
     TEST_ASSERT(target_kind == MessageKind::Error);
-    const Json target = welcome["metadata"];
+    const Json target = remote_exec::wire::encode(welcome.metadata);
     TEST_ASSERT(!target.is_discarded());
     TEST_ASSERT(target.value("target", std::string()) == "cpp-mux-test");
     TEST_ASSERT(target.value("daemon_instance_id", std::string()) == "cpp-mux-instance");
@@ -1509,9 +1518,9 @@ void test_transcript_sink_over_mux() {
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
     TEST_ASSERT(welcome_kind == MessageKind::Welcome);
     activate_candidate(client, client_fd, control, welcome_body);
-    const Json welcome = Json::parse(bytes_string(welcome_body), nullptr, false);
-    TEST_ASSERT(!welcome.is_discarded());
-    TEST_ASSERT(welcome["metadata"].value("supports_transcript_sink", false));
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
+    TEST_ASSERT(welcome.metadata.supports_transcript_sink);
 
     std::uint32_t sink = 0U;
     TEST_ASSERT(client.open_stream(&sink));
@@ -3608,9 +3617,16 @@ int run_mux_client(
     pump(client, fd);
 
     remote_exec::wire::Hello hello;
-    hello.protocol_version = remote_exec::contract::kProtocolVersion;
+    hello.min_minor = remote_exec::contract::kMinProtocolMinor;
+    hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = "cpp-mux-interop-client";
-    send_json(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
+    send_json(
+        client,
+        fd,
+        control,
+        MessageKind::Hello,
+        bytes_string(remote_exec::mux::handshake_codec::encode_hello(hello))
+    );
 
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
@@ -3619,14 +3635,8 @@ int run_mux_client(
     activate_candidate(client, fd, control, body);
     remote_exec::wire::Welcome welcome;
     std::string decode_error;
-    TEST_ASSERT(
-        remote_exec::wire::decode(
-            Json::parse(bytes_string(body), nullptr, false),
-            &welcome,
-            &decode_error
-        )
-    );
-    TEST_ASSERT(welcome.protocol_version == remote_exec::contract::kProtocolVersion);
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(body, &welcome));
+    TEST_ASSERT(welcome.protocol_minor == remote_exec::contract::kMaxProtocolMinor);
     TEST_ASSERT(welcome.daemon_id == expected_target);
 
     native_ping(client, fd, 7U);

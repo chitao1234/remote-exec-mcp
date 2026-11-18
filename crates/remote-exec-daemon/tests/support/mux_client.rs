@@ -8,7 +8,7 @@ use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxHandle, MuxStream, read_frame, read_welcome, start_client,
     write_frame, write_hello, write_json,
 };
-use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::wire_contract::Hello;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -49,7 +49,8 @@ pub async fn try_candidate_io(
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+            min_minor: MIN_PROTOCOL_MINOR,
+            max_minor: MAX_PROTOCOL_MINOR,
             broker_id: broker_id.to_string(),
         },
     )

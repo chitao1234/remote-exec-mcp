@@ -30,8 +30,7 @@ async fn hidden_file_tools_are_not_listed_by_default() {
 
 #[tokio::test]
 async fn legacy_mcp_tool_names_are_advertised_when_prefixing_is_disabled() {
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version_and_port_forward_limits(
-        4,
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub_config(
         "prepend_tool_names = false",
     )
     .await;

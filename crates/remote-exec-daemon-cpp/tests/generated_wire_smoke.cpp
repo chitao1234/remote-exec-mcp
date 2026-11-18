@@ -10,6 +10,7 @@
 #include "generated/contract.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/handshake_codec.h"
 
 using remote_exec::contract::MessageKind;
 using remote_exec::wire::EntryEnd;
@@ -119,6 +120,43 @@ bool check_id_tlv_vectors(const std::string& path) {
                 expected_invalid ? 1 : 0
             );
             return false;
+        }
+    }
+    return true;
+}
+
+bool check_handshake_vectors(const std::string& dir) {
+    namespace codec = remote_exec::mux::handshake_codec;
+    std::ifstream input((dir + "/handshake_vectors.txt").c_str());
+    if (!input)
+        return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream parts(line);
+        std::string name;
+        if (!(parts >> name) || name[0] == '#')
+            continue;
+        std::string hex, bytes_text;
+        while (parts >> hex)
+            bytes_text += hex;
+        std::vector<std::uint8_t> bytes;
+        if (!hex_decode(bytes_text, &bytes))
+            return false;
+        Hello hello;
+        if (name.compare(0U, 8U, "invalid_") == 0) {
+            if (codec::decode_hello(bytes, &hello))
+                return false;
+        } else if (name == "welcome") {
+            Welcome welcome;
+            if (!codec::decode_welcome(bytes, &welcome) || codec::encode_welcome(welcome) != bytes
+                || remote_exec::wire::encode(welcome) != read_json(dir + "/wire/welcome.json"))
+                return false;
+        } else {
+            if (!codec::decode_hello(bytes, &hello)
+                || remote_exec::wire::encode(hello) != read_json(dir + "/wire/hello.json"))
+                return false;
+            if (name == "hello" && codec::encode_hello(hello) != bytes)
+                return false;
         }
     }
     return true;
@@ -327,6 +365,7 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const std::string wire = dir + "/wire";
     bool ok = true;
+    ok = check_handshake_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;
     ok = check<Error>(wire + "/error.json") && ok;

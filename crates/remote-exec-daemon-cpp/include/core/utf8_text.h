@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace utf8_text {
@@ -56,6 +57,22 @@ inline bool is_valid_sequence_byte(unsigned char lead, std::size_t offset, unsig
         return ch >= 0x80U && ch <= 0x8FU;
     }
     return is_continuation_byte(ch);
+}
+
+// Strict UTF-8 validation without allocating a decoded string.
+inline bool valid(const std::uint8_t* bytes, std::size_t size) {
+    for (std::size_t offset = 0U; offset < size;) {
+        const unsigned char lead = bytes[offset];
+        const std::size_t length = sequence_length(lead);
+        if (length == 0U || length > size - offset)
+            return false;
+        for (std::size_t index = 1U; index < length; ++index) {
+            if (!is_valid_sequence_byte(lead, index, bytes[offset + index]))
+                return false;
+        }
+        offset += length;
+    }
+    return true;
 }
 
 inline unsigned int decode_codepoint(const std::string& utf8) {

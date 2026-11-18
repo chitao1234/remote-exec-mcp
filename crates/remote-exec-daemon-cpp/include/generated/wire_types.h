@@ -550,8 +550,10 @@ struct GapInfo {
 
 // First message on a broker-daemon connection.
 struct Hello {
-    // Negotiated protocol version.
-    std::uint32_t protocol_version{};
+    // Lowest compatible minor version supported by this peer.
+    std::uint16_t min_minor{};
+    // Highest compatible minor version supported by this peer.
+    std::uint16_t max_minor{};
     // Stable broker identifier.
     std::string broker_id{};
 };
@@ -799,8 +801,8 @@ struct TransferComplete {
 
 // Daemon response to `Hello`.
 struct Welcome {
-    // Negotiated protocol version.
-    std::uint32_t protocol_version{};
+    // Highest minor version supported by both peers.
+    std::uint16_t protocol_minor{};
     // Stable daemon identifier.
     std::string daemon_id{};
     // Per-process instance identifier.

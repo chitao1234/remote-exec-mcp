@@ -38,8 +38,7 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
                     std::size_t consumed;
                     TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
                     if (kind == MessageKind::Welcome)
-                        candidate =
-                            Json::parse(bytes_string(body))["connection_id"].get<std::string>();
+                        candidate = decode_welcome(body).connection_id;
                     return MuxSendResult::Accepted;
                 };
             session = std::make_shared<MuxSession>(options);

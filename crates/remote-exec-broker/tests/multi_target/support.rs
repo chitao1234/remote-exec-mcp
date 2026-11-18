@@ -453,7 +453,8 @@ impl DaemonFixture {
         write_hello(
             &mut control,
             &remote_exec_proto::wire_contract::Hello {
-                protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                min_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
+                max_minor: remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
                 broker_id: "daemon-test".to_string(),
             },
         )

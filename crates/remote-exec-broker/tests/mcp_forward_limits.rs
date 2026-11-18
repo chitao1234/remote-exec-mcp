@@ -191,10 +191,10 @@ async fn mcp_cancelled_open_reclaims_late_registration_without_restart() {
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version_and_port_forward_limits(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub_config(
         "[port_forward_limits]\nmax_open_forwards_total = 1\n",
-    ).await;
+    )
+    .await;
     let stub = fixture.forward_stub();
     let barrier = stub.pause_next_register().await;
     let echo = support::spawn_tcp_echo().await;
@@ -261,10 +261,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
     let stub = fixture.forward_stub();
     let echo = support::spawn_tcp_echo().await;
     let opened = fixture.call_tool("forward_ports", serde_json::json!({
@@ -334,10 +331,7 @@ async fn slow_batch_member_keeps_earlier_tcp_forward_running_before_publication(
     use std::time::Duration;
     use support::test_helpers::DEFAULT_TEST_TARGET;
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
     let stub = fixture.forward_stub();
     let barrier = stub.pause_register_after(1).await;
     let echo = support::spawn_tcp_echo().await;
@@ -427,10 +421,7 @@ async fn udp_datagram_is_forwarded_before_a_slow_batch_is_published() {
     use std::time::Duration;
     use support::test_helpers::DEFAULT_TEST_TARGET;
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
     let barrier = fixture.forward_stub().pause_register_after(1).await;
     let first_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let first_endpoint = first_socket.local_addr().unwrap();
@@ -478,10 +469,7 @@ async fn later_batch_bind_failure_closes_an_earlier_running_forward() {
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
     let stub = fixture.forward_stub();
     let barrier = stub.pause_register_after(1).await;
     let endpoint_reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -662,10 +650,7 @@ async fn cancelled_register_releases_setup_without_waiting_for_its_ack() {
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
-    )
-    .await;
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
     let stub = fixture.forward_stub();
     let barrier = stub.pause_next_register().await;
     let pending = fixture.cancellable_tool_call("forward_ports", serde_json::json!({
@@ -799,8 +784,7 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
-    let fixture = support::spawners::spawn_broker_with_local_and_stub_port_forward_version_and_port_forward_limits(
-        remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub_config(
         "connection_rotate_after_ms = 100\n[port_forward_limits]\nmax_open_forwards_total = 1\nmax_forward_records = 2\n",
     ).await;
     let stub = fixture.forward_stub();

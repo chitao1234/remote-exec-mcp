@@ -2,7 +2,7 @@ use remote_exec_mux::{
     BoxedIo, BoxedIoStream, MuxState, RpcOperation, read_hello, read_request, read_response_json,
     start_client, start_server, write_hello, write_request, write_response, write_welcome,
 };
-use remote_exec_proto::generated::contract::PROTOCOL_VERSION;
+use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR};
 use remote_exec_proto::wire_contract::{Hello, Welcome};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -72,7 +72,8 @@ async fn handshake_and_rpc_round_trip() {
     write_hello(
         &mut control,
         &Hello {
-            protocol_version: PROTOCOL_VERSION,
+            min_minor: MIN_PROTOCOL_MINOR,
+            max_minor: MAX_PROTOCOL_MINOR,
             broker_id: "broker-a".to_string(),
         },
     )
@@ -84,7 +85,7 @@ async fn handshake_and_rpc_round_trip() {
     write_welcome(
         &mut server_control,
         &Welcome {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_minor: MIN_PROTOCOL_MINOR,
             daemon_id: "daemon-a".to_string(),
             instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
             connection_id: "conn-a".to_string(),

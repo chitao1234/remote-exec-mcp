@@ -62,8 +62,7 @@ public:
                     }
                     if (id == 1U) {
                         if (kind == MessageKind::Welcome)
-                            candidate =
-                                Json::parse(bytes_string(body))["connection_id"].get<std::string>();
+                            candidate = decode_welcome(body).connection_id;
                     } else {
                         BasicLockGuard lock(mutex);
                         replies[id].push_back({kind, body, finish});

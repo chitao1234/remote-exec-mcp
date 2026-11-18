@@ -18,6 +18,7 @@
 #include "exec/exec_service.h"
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
+#include "mux/handshake_codec.h"
 #include "mux/mux_forward.h"
 #include "platform/platform.h"
 #include "rpc/mux_rpc.h"
@@ -201,8 +202,9 @@ MuxSession::Options::Options()
 
 MuxSession::MuxSession(const Options& options)
     : options_(options), closed_(false), handshake_stream_seen_(false),
-      handshake_(Handshake::Hello), candidate_id_(make_connection_id(options.connection_id)),
-      handshake_stream_id_(0U), handshake_input_(), broker_id_(), streams_(), forward_() {
+      handshake_(Handshake::Hello), protocol_minor_(0U),
+      candidate_id_(make_connection_id(options.connection_id)), handshake_stream_id_(0U),
+      handshake_input_(), broker_id_(), streams_(), forward_() {
     MuxForwardManager::Options forward_options;
     forward_options.limits =
         options_.config != nullptr ? &options_.config->port_forward_limits : nullptr;
@@ -543,26 +545,23 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
         return false;
     }
 
-    const Json parsed = Json::parse(bytes_to_string(body), nullptr, false);
     remote_exec::wire::Hello hello;
-    std::string decode_error;
-    if (parsed.is_discarded() || !remote_exec::wire::decode(parsed, &hello, &decode_error)) {
-        send_error(
-            handshake_stream_id_,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            decode_error.empty() ? "invalid mux hello body" : decode_error,
-            false
-        );
+    if (!remote_exec::mux::handshake_codec::decode_hello(body, &hello)) {
+        log_message(LOG_WARN, "mux", "invalid mux Hello preface or fields");
         request_close();
         return false;
     }
 
-    if (hello.protocol_version != remote_exec::contract::kProtocolVersion) {
-        log_message(LOG_WARN, "mux", "mux hello protocol version mismatch");
+    const std::uint16_t minimum =
+        std::max(hello.min_minor, remote_exec::contract::kMinProtocolMinor);
+    const std::uint16_t maximum =
+        std::min(hello.max_minor, remote_exec::contract::kMaxProtocolMinor);
+    if (minimum > maximum) {
+        log_message(LOG_WARN, "mux", "mux hello has no supported protocol minor");
         request_close();
         return false;
     }
+    protocol_minor_ = maximum;
     if (hello.broker_id.empty()) {
         log_message(LOG_WARN, "mux", "mux hello used an empty broker id");
         request_close();
@@ -609,7 +608,7 @@ bool MuxSession::handle_hello(const std::vector<std::uint8_t>& body) {
     send_stream(
         remote_exec::contract::MessageKind::Welcome,
         handshake_stream_id_,
-        string_to_bytes(welcome_body()),
+        welcome_body(),
         false
     );
     return !closed_;
@@ -1779,17 +1778,17 @@ void MuxSession::request_close() {
     }
 }
 
-std::string MuxSession::welcome_body() const {
+std::vector<std::uint8_t> MuxSession::welcome_body() const {
     const DaemonConfig& config = *options_.config;
     const AppMetadata& metadata = *options_.metadata;
 
     const std::string daemon_id = config.daemon_id.empty() ? config.target : config.daemon_id;
     remote_exec::wire::Welcome welcome;
-    welcome.protocol_version = remote_exec::contract::kProtocolVersion;
+    welcome.protocol_minor = protocol_minor_;
     welcome.daemon_id = daemon_id;
     welcome.instance_id = instance_id_from_string(metadata.daemon_instance_id);
     welcome.connection_id = candidate_id_;
     if (options_.mux_rpc)
         welcome.metadata = options_.mux_rpc->target_info(options_.transcript_store != nullptr);
-    return remote_exec::wire::encode(welcome).dump();
+    return remote_exec::mux::handshake_codec::encode_welcome(welcome);
 }

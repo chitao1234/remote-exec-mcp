@@ -1,5 +1,35 @@
 use remote_exec_proto::id_tlv::{Error, Reader, Writer};
 
+#[test]
+fn shared_handshake_vectors_match_and_reject_malformed_fields() {
+    use remote_exec_proto::handshake::{
+        decode_hello, decode_welcome, encode_hello, encode_welcome,
+    };
+    for line in include_str!("fixtures/handshake_vectors.txt").lines() {
+        let Some((name, hex)) = line.split_once(' ') else {
+            continue;
+        };
+        if name.starts_with('#') {
+            continue;
+        }
+        let bytes = decode_hex(hex);
+        if name.starts_with("invalid_") {
+            assert!(decode_hello(&bytes).is_err(), "{name}");
+        } else if name == "welcome" {
+            let expected =
+                serde_json::from_str(include_str!("fixtures/wire/welcome.json")).unwrap();
+            assert_eq!(decode_welcome(&bytes).unwrap(), expected);
+            assert_eq!(encode_welcome(&expected).unwrap(), bytes);
+        } else {
+            let expected = serde_json::from_str(include_str!("fixtures/wire/hello.json")).unwrap();
+            assert_eq!(decode_hello(&bytes).unwrap(), expected);
+            if name == "hello" {
+                assert_eq!(encode_hello(&expected).unwrap(), bytes);
+            }
+        }
+    }
+}
+
 fn decode_hex(text: &str) -> Vec<u8> {
     text.split_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).unwrap())

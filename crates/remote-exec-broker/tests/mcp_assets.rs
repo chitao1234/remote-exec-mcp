@@ -165,7 +165,7 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
 
 #[tokio::test]
 async fn list_targets_reports_port_forward_support() {
-    let fixture = support::spawners::spawn_broker_with_stub_port_forward_version(4).await;
+    let fixture = support::spawners::spawn_broker_with_forward_stub().await;
     let result = fixture
         .call_tool("list_targets", serde_json::json!({}))
         .await;

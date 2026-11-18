@@ -14,7 +14,7 @@ use remote_exec_mux::{
     RpcOperation, read_frame, read_response_json, read_welcome, start_client, write_hello,
     write_json, write_request,
 };
-use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecOutputChunk, ExecProgress, ExecReadFailure, ExecRelease,
     ExecReleased, ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen, ForwardAccept,
@@ -369,7 +369,8 @@ impl DaemonLink {
             write_hello(
                 &mut control,
                 &Hello {
-                    protocol_version: PROTOCOL_VERSION,
+                    min_minor: MIN_PROTOCOL_MINOR,
+                    max_minor: MAX_PROTOCOL_MINOR,
                     broker_id: broker_id.to_string(),
                 },
             )
@@ -393,10 +394,10 @@ impl DaemonLink {
             ),
             other => transport_error(target_name, other.into()),
         })?;
-        if welcome.protocol_version != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_MINOR..=MAX_PROTOCOL_MINOR).contains(&welcome.protocol_minor) {
             return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                "daemon `{target_name}` negotiated protocol version {}, expected {PROTOCOL_VERSION}",
-                welcome.protocol_version
+                "daemon `{target_name}` negotiated unsupported protocol minor {}",
+                welcome.protocol_minor
             )));
         }
         let info = &welcome.metadata;
@@ -1491,7 +1492,7 @@ mod tests {
             };
             let _ = remote_exec_mux::read_hello(&mut control).await;
             let welcome = remote_exec_proto::wire_contract::Welcome {
-                protocol_version: remote_exec_proto::generated::contract::PROTOCOL_VERSION,
+                protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
                 daemon_id: "slow-daemon".to_string(),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
                 connection_id: "slow-connection".to_string(),
@@ -2025,7 +2026,7 @@ pub(crate) mod health_tests {
         remote_exec_mux::write_welcome(
             &mut control,
             &Welcome {
-                protocol_version: PROTOCOL_VERSION,
+                protocol_minor: MIN_PROTOCOL_MINOR,
                 daemon_id: "test".into(),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
                 connection_id: "test".into(),

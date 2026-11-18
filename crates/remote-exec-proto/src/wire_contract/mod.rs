@@ -128,8 +128,10 @@ pub struct Error {
 /// First message on a broker-daemon connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Hello {
-    /// Negotiated protocol version.
-    pub protocol_version: u32,
+    /// Lowest compatible minor version supported by this peer.
+    pub min_minor: u16,
+    /// Highest compatible minor version supported by this peer.
+    pub max_minor: u16,
     /// Stable broker identifier.
     pub broker_id: String,
 }
@@ -137,8 +139,8 @@ pub struct Hello {
 /// Daemon response to `Hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Welcome {
-    /// Negotiated protocol version.
-    pub protocol_version: u32,
+    /// Highest minor version supported by both peers.
+    pub protocol_minor: u16,
     /// Stable daemon identifier.
     pub daemon_id: String,
     /// Per-process instance identifier.

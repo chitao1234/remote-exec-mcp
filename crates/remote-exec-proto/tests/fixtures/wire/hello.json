@@ -1,4 +1,5 @@
 {
-  "protocol_version": 7,
+  "min_minor": 0,
+  "max_minor": 0,
   "broker_id": "broker-a"
 }

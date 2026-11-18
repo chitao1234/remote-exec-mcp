@@ -4,12 +4,14 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{Error as WireError, Hello, Welcome};
 
 use crate::error::MuxError;
-use crate::frame::{read_frame, write_json};
+use crate::frame::{read_frame, write_frame, write_json};
 use crate::mux::MuxStream;
 
 /// Send `Hello` as the first frame on the control stream.
 pub async fn write_hello(stream: &mut MuxStream, hello: &Hello) -> Result<(), MuxError> {
-    write_json(stream, MessageKind::Hello, hello).await?;
+    let body = remote_exec_proto::handshake::encode_hello(hello)
+        .map_err(|error| MuxError::Protocol(error.to_string()))?;
+    write_frame(stream, MessageKind::Hello, &body).await?;
     Ok(())
 }
 
@@ -17,7 +19,8 @@ pub async fn write_hello(stream: &mut MuxStream, hello: &Hello) -> Result<(), Mu
 pub async fn read_hello(stream: &mut MuxStream) -> Result<Hello, MuxError> {
     let (kind, body) = read_frame(stream).await?;
     match kind {
-        MessageKind::Hello => serde_json::from_slice(&body).map_err(MuxError::Json),
+        MessageKind::Hello => remote_exec_proto::handshake::decode_hello(&body)
+            .map_err(|error| MuxError::Protocol(error.to_string())),
         MessageKind::Error => Err(remote_error(&body, "handshake")),
         other => Err(MuxError::Protocol(format!(
             "expected Hello, received {}",
@@ -28,7 +31,9 @@ pub async fn read_hello(stream: &mut MuxStream) -> Result<Hello, MuxError> {
 
 /// Send `Welcome` as the handshake response on the control stream.
 pub async fn write_welcome(stream: &mut MuxStream, welcome: &Welcome) -> Result<(), MuxError> {
-    write_json(stream, MessageKind::Welcome, welcome).await?;
+    let body = remote_exec_proto::handshake::encode_welcome(welcome)
+        .map_err(|error| MuxError::Protocol(error.to_string()))?;
+    write_frame(stream, MessageKind::Welcome, &body).await?;
     Ok(())
 }
 
@@ -36,7 +41,8 @@ pub async fn write_welcome(stream: &mut MuxStream, welcome: &Welcome) -> Result<
 pub async fn read_welcome(stream: &mut MuxStream) -> Result<Welcome, MuxError> {
     let (kind, body) = read_frame(stream).await?;
     match kind {
-        MessageKind::Welcome => serde_json::from_slice(&body).map_err(MuxError::Json),
+        MessageKind::Welcome => remote_exec_proto::handshake::decode_welcome(&body)
+            .map_err(|error| MuxError::Protocol(error.to_string())),
         MessageKind::Error => Err(remote_error(&body, "handshake")),
         other => Err(MuxError::Protocol(format!(
             "expected Welcome, received {}",

@@ -519,7 +519,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_live_reverse_transport_exhausts_admission_and_shutdown_joins_it() {
-        use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_VERSION};
+        use remote_exec_proto::generated::contract::{MIN_PROTOCOL_MINOR, MessageKind};
         use remote_exec_proto::wire_contract::{Activate, Activated, InstanceId, Welcome};
         let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = reserved.local_addr().unwrap();
@@ -553,7 +553,7 @@ mod tests {
         remote_exec_mux::write_welcome(
             &mut control,
             &Welcome {
-                protocol_version: PROTOCOL_VERSION,
+                protocol_minor: MIN_PROTOCOL_MINOR,
                 daemon_id: "daemon".into(),
                 instance_id: InstanceId([1; 16]),
                 connection_id: "permit-test".into(),
