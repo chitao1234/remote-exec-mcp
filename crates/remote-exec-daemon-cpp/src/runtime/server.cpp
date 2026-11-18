@@ -18,6 +18,10 @@
 #include "runtime/reactor_server.h"
 #include "runtime/server.h"
 
+#ifdef _WIN32
+#include "runtime/console_shutdown.h"
+#endif
+
 #ifndef _WIN32
 #include "platform/posix_eintr.h"
 #include "platform/posix_fd.h"
@@ -82,69 +86,17 @@ void wake_shutdown_waiter() {
 #else
 namespace {
 
-struct ConsoleShutdownState {
-    ConsoleShutdownState()
-        : requested(CreateEvent(nullptr, TRUE, FALSE, nullptr)),
-          completed(CreateEvent(nullptr, TRUE, FALSE, nullptr)) {
-        if (requested == nullptr || completed == nullptr) {
-            if (requested != nullptr) {
-                CloseHandle(requested);
-            }
-            if (completed != nullptr) {
-                CloseHandle(completed);
-            }
-            throw std::runtime_error("failed to create console shutdown events");
-        }
-    }
-
-    const HANDLE requested;
-    const HANDLE completed;
-};
-
-ConsoleShutdownState& console_shutdown_state() {
-    // Console callbacks may still be running after the handler is unregistered.
-    // Keep only these events for process lifetime; callbacks never own or touch
-    // the runtime. Windows reclaims the handles when the process exits.
-    static ConsoleShutdownState* const state = new ConsoleShutdownState();
-    return *state;
-}
-
-BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
-    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT
-        || ctrl_type == CTRL_CLOSE_EVENT) {
-        ConsoleShutdownState& state = console_shutdown_state();
-        SetEvent(state.requested);
-        // CTRL_CLOSE_EVENT terminates the process after this callback returns.
-        // Allow the main thread to finish shutting down before acknowledging it.
-        WaitForSingleObject(state.completed, INFINITE);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-class ConsoleShutdownRegistration {
-public:
-    ConsoleShutdownRegistration() {
-        ConsoleShutdownState& state = console_shutdown_state();
-        ResetEvent(state.requested);
-        ResetEvent(state.completed);
-        if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE)) {
-            throw std::runtime_error("failed to register console shutdown handler");
-        }
-    }
-
-    ~ConsoleShutdownRegistration() {
-        SetEvent(console_shutdown_state().completed);
-        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-    }
-};
-
 void wait_for_shutdown_signal() {
-    WaitForSingleObject(console_shutdown_state().requested, INFINITE);
+    if (!console_shutdown_detail::wait())
+        log_message(
+            LOG_ERROR,
+            "server",
+            "waiting for console shutdown failed: Win32 error " + std::to_string(GetLastError())
+        );
 }
 
 void wake_shutdown_waiter() {
-    SetEvent(console_shutdown_state().requested);
+    console_shutdown_detail::wake();
 }
 
 } // namespace
@@ -166,12 +118,16 @@ static void write_test_bound_addr_file(const DaemonConfig& config, unsigned shor
 }
 
 int run_server(const DaemonConfig& config) {
+#ifdef _WIN32
+    // A terminating console callback may return only after every runtime
+    // resource below has been destroyed, including Winsock and the state lock.
+    console_shutdown_detail::Registration shutdown_registration;
+#endif
     StateLock state_lock(daemon_state_dir(config));
     NetworkSession network;
-#ifdef _WIN32
-    ConsoleShutdownRegistration shutdown_registration;
-#else
-    install_shutdown_signal_handlers();
+#ifndef _WIN32
+    if (!install_shutdown_signal_handlers())
+        throw std::runtime_error("failed to install shutdown signal handlers");
 #endif
 
     ReactorServer server(config);

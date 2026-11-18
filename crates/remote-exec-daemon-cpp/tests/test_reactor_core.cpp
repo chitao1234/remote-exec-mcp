@@ -1,5 +1,6 @@
 #include "test_assert.h"
 #ifdef _WIN32
+#include "test_console_shutdown_windows.h"
 #include "test_exec_output_cancel_windows.h"
 #endif
 
@@ -313,6 +314,7 @@ int main() {
     test_tls_handshake_deadlines();
 #endif
 #else
+    test_console_shutdown_waits_for_cleanup();
     test_windows_output_reader_cancel();
 #endif
     return 0;

@@ -1,0 +1,89 @@
+#pragma once
+
+#ifdef _WIN32
+
+#include <stdexcept>
+#include <string>
+
+#include "platform/win32_scoped.h"
+
+namespace console_shutdown_detail {
+
+struct State {
+    State() : requested(CreateEvent(nullptr, TRUE, FALSE, nullptr)), completed() {
+        if (!requested.valid())
+            throw std::runtime_error(
+                "failed to create console shutdown request event: Win32 error "
+                + std::to_string(GetLastError())
+            );
+        completed.reset(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+        if (!completed.valid())
+            throw std::runtime_error(
+                "failed to create console shutdown completion event: Win32 error "
+                + std::to_string(GetLastError())
+            );
+    }
+
+    UniqueHandle requested;
+    UniqueHandle completed;
+};
+
+inline State& state() {
+    // Unregistering a handler does not join callbacks already running. These
+    // events live until process exit; callbacks never touch runtime objects.
+    static State* const value = new State();
+    return *value;
+}
+
+inline BOOL WINAPI handle(DWORD event) {
+    switch (event) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        break;
+    default:
+        return FALSE;
+    }
+    State& signals = state();
+    if (!SetEvent(signals.requested.get()))
+        return FALSE;
+    // Windows may terminate the process as soon as a close/logoff/shutdown
+    // callback returns. Wait for all run_server resources to finish, subject to
+    // the OS's deadline; merely requesting loop shutdown is not completion.
+    return WaitForSingleObject(signals.completed.get(), INFINITE) == WAIT_OBJECT_0;
+}
+
+class Registration {
+public:
+    Registration() {
+        State& signals = state();
+        if (!ResetEvent(signals.requested.get()) || !ResetEvent(signals.completed.get())
+            || !SetConsoleCtrlHandler(handle, TRUE))
+            throw std::runtime_error(
+                "failed to register console shutdown handler: Win32 error "
+                + std::to_string(GetLastError())
+            );
+    }
+
+    ~Registration() {
+        SetEvent(state().completed.get());
+        SetConsoleCtrlHandler(handle, FALSE);
+    }
+
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+};
+
+inline bool wait() {
+    return WaitForSingleObject(state().requested.get(), INFINITE) == WAIT_OBJECT_0;
+}
+
+inline void wake() {
+    SetEvent(state().requested.get());
+}
+
+} // namespace console_shutdown_detail
+
+#endif
