@@ -771,7 +771,7 @@ impl Drop for CrashableCppDaemonBrokerFixture {
 pub struct CppReverseBrokerFixture {
     _tempdir: TempDir,
     pub rejecting_peer: super::reverse_peer::RejectingReversePeer,
-    pub client: RemoteExecClient,
+    pub client: super::broker_process::BrokerProcess,
     daemon: tokio::process::Child,
 }
 
@@ -822,9 +822,6 @@ impl CppReverseBrokerFixture {
         let daemon_binary = cpp_daemon_binary();
         remote_exec_broker::install_crypto_provider().unwrap();
 
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let reverse_addr = probe.local_addr().unwrap();
-        drop(probe);
         let rejecting_peer = super::reverse_peer::RejectingReversePeer::spawn().await;
         let rejected_reverse_port = rejecting_peer.addr.port();
 
@@ -896,12 +893,19 @@ base_url = "reverse://"
 expected_daemon_name = {quoted_target}
 {target_identity}
 [reverse]
-listen = "{reverse_addr}"
+listen = "127.0.0.1:0"
 {broker_transport}
 "#
             ),
         )
         .unwrap();
+
+        let client = super::broker_process::BrokerProcess::spawn(
+            &broker_config,
+            &tempdir.path().join("broker.log"),
+        )
+        .await;
+        let reverse_addr = client.reverse_addr();
 
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
@@ -913,12 +917,6 @@ listen = "{reverse_addr}"
             cpp_config_path(&state_dir),
         );
         std::fs::write(&daemon_config, daemon_body).unwrap();
-
-        let client = RemoteExecClient::connect(Connection::Config {
-            config_path: broker_config,
-        })
-        .await
-        .unwrap();
 
         let mut command = tokio::process::Command::new(&daemon_binary);
         command.arg(&daemon_config);
@@ -936,28 +934,32 @@ listen = "{reverse_addr}"
     }
 
     async fn wait_until_ready(&self, target_name: &str) {
-        let started = std::time::Instant::now();
-        loop {
-            if let Ok(result) = self
-                .client
-                .call_tool("list_targets", &serde_json::json!({}))
-                .await
-            {
-                if !result.is_error {
-                    if let Some(targets) = result.structured_content["targets"].as_array() {
-                        if targets.iter().any(|target| {
-                            target["name"] == target_name && target["healthy"] == true
-                        }) {
-                            return;
-                        }
-                    }
+        tokio::time::timeout(CPP_READY_TIMEOUT, async {
+            loop {
+                let result = self
+                    .client
+                    .call_tool("list_targets", &serde_json::json!({}))
+                    .await
+                    .unwrap();
+                assert!(!result.is_error, "{}", result.text_output);
+                if result.structured_content["targets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|target| target["name"] == target_name && target["healthy"] == true)
+                {
+                    return;
                 }
+                tokio::time::sleep(CPP_READY_POLL).await;
             }
-            if started.elapsed() >= CPP_READY_TIMEOUT {
-                panic!("C++ reverse daemon did not become healthy");
-            }
-            tokio::time::sleep(CPP_READY_POLL).await;
-        }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "C++ reverse daemon did not become healthy:\n{}",
+                self.client.logs()
+            )
+        });
     }
 }
 

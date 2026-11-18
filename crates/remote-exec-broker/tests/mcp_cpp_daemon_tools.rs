@@ -423,12 +423,7 @@ async fn cpp_patch_applies_the_daemon_write_sandbox() {
         .await
         .unwrap();
 
-    assert!(result.is_error, "expected a sandbox denial");
-    assert!(
-        result.text_output.contains("sandbox_denied"),
-        "unexpected apply_patch output: {}",
-        result.text_output
-    );
+    assert_tool_error(&result, "sandbox_denied");
     assert!(!fixture.daemon_workdir().join("denied.txt").exists());
     fixture.shutdown().await;
 }
@@ -542,18 +537,35 @@ default_read_limit_lines = 20\n\
 max_read_limit_lines = 200\n\
 max_read_bytes = 1048576\n";
 
-/// The hidden file tools must work end to end against the real C++ daemon:
-/// broker routing, the daemon capability gate, and the daemon's own
-/// read/write/edit semantics.
+async fn file_tools_fixture() -> CppDaemonBrokerFixture {
+    CppDaemonBrokerFixture::spawn_mux_with_broker_config(CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG).await
+}
+
+async fn file_tool(
+    fixture: &CppDaemonBrokerFixture,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> ToolResponse {
+    let mut arguments = arguments.as_object().expect("file tool object").clone();
+    arguments.insert("target".into(), CPP_TARGET.into());
+    fixture.client.call_tool(tool, &arguments).await.unwrap()
+}
+
+fn assert_tool_error(result: &ToolResponse, code: &str) {
+    assert!(result.is_error, "expected {code}: {}", result.text_output);
+    assert_eq!(
+        result.structured_content["error"]["code"], code,
+        "{}",
+        result.text_output
+    );
+}
+
+/// Keep the real write/read/edit workflow together, with error contracts in
+/// separate tests so a failed rejection identifies the behavior that regressed.
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn hidden_file_tools_work_against_real_cpp_daemon() {
-    let fixture =
-        CppDaemonBrokerFixture::spawn_mux_with_broker_config(CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG)
-            .await;
-
-    // The daemon now advertises file tool protocol version 1, which is what
-    // lets the broker route these tools to it at all.
+    let fixture = file_tools_fixture().await;
     let targets = fixture
         .client
         .call_tool("list_targets", &serde_json::json!({}))
@@ -565,133 +577,107 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
         .unwrap()
         .iter()
         .find(|target| target["name"] == CPP_TARGET)
-        .expect("C++ daemon target should be listed");
-    assert_eq!(
-        target["daemon_info"]["supports_file_tools"], true,
-        "C++ daemon should advertise file tool support: {target}"
-    );
+        .expect("C++ target metadata");
+    assert_eq!(target["daemon_info"]["supports_file_tools"], true);
 
-    let write = fixture
-        .client
-        .call_tool(
-            "write",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "cpp-file-tool.txt",
-                "content": "alpha\nbeta\nalpha\n"
-            }),
-        )
-        .await
-        .unwrap();
+    let write = file_tool(
+        &fixture,
+        "write",
+        serde_json::json!({
+            "file_path": "cpp-file-tool.txt", "content": "alpha\nbeta\nalpha\n",
+        }),
+    )
+    .await;
     assert_tool_ok(&write, "write");
     assert!(
         write.text_output.contains("created"),
-        "unexpected write output: {}",
+        "{}",
         write.text_output
     );
 
-    let read = fixture
-        .client
-        .call_tool(
-            "read",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "cpp-file-tool.txt",
-                "limit": 2
-            }),
-        )
-        .await
-        .unwrap();
+    let read = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({
+            "file_path": "cpp-file-tool.txt", "limit": 2,
+        }),
+    )
+    .await;
     assert_tool_ok(&read, "read");
     assert!(
         read.text_output.contains("1: alpha") && read.text_output.contains("2: beta"),
-        "unexpected read output: {}",
+        "{}",
         read.text_output
     );
 
-    // A duplicated search string is ambiguous unless replace_all is set.
-    let ambiguous = fixture
-        .client
-        .call_tool(
-            "edit",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "cpp-file-tool.txt",
-                "old_string": "alpha",
-                "new_string": "gamma"
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(ambiguous.is_error, "expected an ambiguity error");
-    assert!(
-        ambiguous.text_output.contains("file_old_string_ambiguous")
-            || ambiguous.text_output.contains("matched 2 times"),
-        "unexpected ambiguity output: {}",
-        ambiguous.text_output
-    );
-
-    let edit = fixture
-        .client
-        .call_tool(
-            "edit",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "cpp-file-tool.txt",
-                "old_string": "alpha",
-                "new_string": "gamma",
-                "replace_all": true
-            }),
-        )
-        .await
-        .unwrap();
+    let edit = file_tool(&fixture, "edit", serde_json::json!({
+        "file_path": "cpp-file-tool.txt", "old_string": "alpha", "new_string": "gamma", "replace_all": true,
+    })).await;
     assert_tool_ok(&edit, "edit");
     assert!(
         edit.text_output.contains("2 replacements"),
-        "unexpected edit output: {}",
+        "{}",
         edit.text_output
     );
 
-    let reread = fixture
-        .client
-        .call_tool(
-            "read",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "cpp-file-tool.txt",
-                "limit": 10
-            }),
-        )
-        .await
-        .unwrap();
+    let reread = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({
+            "file_path": "cpp-file-tool.txt", "limit": 10,
+        }),
+    )
+    .await;
     assert_tool_ok(&reread, "read");
     assert!(
         reread.text_output.contains("1: gamma")
             && reread.text_output.contains("3: gamma")
             && !reread.text_output.contains("alpha"),
-        "unexpected read output after edit: {}",
+        "{}",
         reread.text_output
     );
-
-    // A path outside the daemon workdir still resolves through the same
-    // sandbox-checked path rules as the other tools.
-    let missing = fixture
-        .client
-        .call_tool(
-            "read",
-            &serde_json::json!({
-                "target": CPP_TARGET,
-                "file_path": "does-not-exist.txt"
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(missing.is_error, "expected a missing-file error");
-    assert!(
-        missing.text_output.contains("file_missing"),
-        "unexpected missing-file output: {}",
-        missing.text_output
+    assert_eq!(
+        std::fs::read_to_string(fixture.daemon_workdir().join("cpp-file-tool.txt")).unwrap(),
+        "gamma\nbeta\ngamma\n"
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_file_edit_rejects_ambiguous_matches_without_modifying_the_file() {
+    let fixture = file_tools_fixture().await;
+    let path = fixture.daemon_workdir().join("ambiguous.txt");
+    std::fs::write(&path, "alpha\nbeta\nalpha\n").unwrap();
+    let result = file_tool(
+        &fixture,
+        "edit",
+        serde_json::json!({
+            "file_path": "ambiguous.txt", "old_string": "alpha", "new_string": "gamma",
+        }),
+    )
+    .await;
+    assert_tool_error(&result, "file_old_string_ambiguous");
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "alpha\nbeta\nalpha\n"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_file_read_reports_missing_file() {
+    let fixture = file_tools_fixture().await;
+    let result = file_tool(
+        &fixture,
+        "read",
+        serde_json::json!({
+            "file_path": "does-not-exist.txt",
+        }),
+    )
+    .await;
+    assert_tool_error(&result, "file_missing");
     fixture.shutdown().await;
 }
 

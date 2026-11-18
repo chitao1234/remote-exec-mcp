@@ -440,7 +440,7 @@ async fn enabled_file_write_creates_and_updates_files() {
 }
 
 #[tokio::test]
-async fn enabled_file_edit_replaces_unique_or_all_matches() {
+async fn enabled_file_edit_rejects_ambiguous_matches_without_changing_the_file() {
     let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
         hidden_file_tools_config(),
     )
@@ -449,7 +449,7 @@ async fn enabled_file_edit_replaces_unique_or_all_matches() {
     std::fs::write(&file_path, "red blue red\n").unwrap();
 
     let err = fixture
-        .call_tool_error(
+        .call_tool_error_result(
             "edit",
             serde_json::json!({
                 "target": "local",
@@ -459,10 +459,27 @@ async fn enabled_file_edit_replaces_unique_or_all_matches() {
             }),
         )
         .await;
-    assert!(
-        err.contains("file_old_string_ambiguous") || err.contains("old_string matched 2 times"),
-        "{err}"
+    assert_eq!(
+        err.structured_content["error"]["code"], "file_old_string_ambiguous",
+        "{}",
+        err.text_output
     );
+
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "red blue red\n"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn enabled_file_edit_replaces_all_matches() {
+    let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
+        hidden_file_tools_config(),
+    )
+    .await;
+    let file_path = fixture.local_workdir().join("edit.txt");
+    std::fs::write(&file_path, "red blue red\n").unwrap();
 
     let result = fixture
         .call_tool(

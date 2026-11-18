@@ -2,16 +2,13 @@
 //! keep any delayed/proxied listener owned until its relay is enabled.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::Path;
 use std::time::Duration;
 
 use remote_exec_test_support::certs::TestCerts;
-use rmcp::{RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService};
 use tokio_util::sync::CancellationToken;
 
-use super::blocking_child_process::BlockingChildProcess;
-use super::fixture::{DummyClientHandler, ToolResult, mcp_tool_name};
+use super::broker_process::BrokerProcess;
 use super::test_helpers::{DEFAULT_TEST_TARGET, toml_string};
 
 pub const BROKER_ID: &str = "00000000-0000-4000-8000-0000000000a1";
@@ -20,8 +17,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct RustReverseBroker {
     pub addr: SocketAddr,
-    client: RunningService<RoleClient, DummyClientHandler>,
-    log_path: PathBuf,
+    process: BrokerProcess,
 }
 
 impl RustReverseBroker {
@@ -55,51 +51,17 @@ impl RustReverseBroker {
             ),
         )
         .unwrap();
-        let log_path = root.join("broker.log");
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"));
-        command
-            .arg(config_path)
-            .env("REMOTE_EXEC_LOG", "warn,remote_exec_broker=info")
-            .stderr(Stdio::from(std::fs::File::create(&log_path).unwrap()));
-        let transport = BlockingChildProcess::spawn(command).unwrap();
-        let client = tokio::time::timeout(READY_TIMEOUT, DummyClientHandler.serve(transport))
-            .await
-            .expect("reverse broker MCP initialization timed out")
-            .unwrap();
-        // MCP initialize completes after build_state has bound the reverse
-        // listener and written this startup record. No preallocated port or
-        // race between releasing a socket and the broker binding it is needed.
-        let logs = std::fs::read_to_string(&log_path).unwrap();
-        let addr = logs
-            .lines()
-            .filter(|line| line.contains("broker reverse listener bound"))
-            .find_map(|line| {
-                let start = line.find("listen=")? + "listen=".len();
-                line[start..]
-                    .split_whitespace()
-                    .next()?
-                    .trim_matches('"')
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or_else(|| panic!("reverse broker did not report its bound address:\n{logs}"));
-        Self {
-            addr,
-            client,
-            log_path,
-        }
+        let process = BrokerProcess::spawn(&config_path, &root.join("broker.log")).await;
+        let addr = process.reverse_addr();
+        Self { addr, process }
     }
 
-    pub async fn call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
-        let result = self
-            .client
-            .call_tool(
-                CallToolRequestParams::new(mcp_tool_name(name))
-                    .with_arguments(arguments.as_object().unwrap().clone()),
-            )
-            .await
-            .unwrap();
-        ToolResult::from_call_tool_result(result)
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> remote_exec_broker::ToolResponse {
+        self.process.call_tool(name, &arguments).await.unwrap()
     }
 
     pub async fn target_healthy(&self) -> bool {
@@ -139,7 +101,7 @@ impl RustReverseBroker {
         .unwrap_or_else(|_| {
             panic!(
                 "reverse daemon did not execute {marker}: {last_error}\n{}",
-                std::fs::read_to_string(&self.log_path).unwrap()
+                self.process.logs()
             )
         });
         assert_eq!(
@@ -160,10 +122,7 @@ impl RustReverseBroker {
     }
 
     pub async fn shutdown(&mut self) {
-        tokio::time::timeout(READY_TIMEOUT, self.client.close())
-            .await
-            .expect("reverse broker did not shut down")
-            .unwrap();
+        self.process.close().await.unwrap();
     }
 }
 
