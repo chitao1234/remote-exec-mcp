@@ -257,13 +257,13 @@ On the execution machine, run all tests, list them, or select individual tests:
 ```sh
 ./run-tests
 ./run-tests --list
-./run-tests transfer server-streaming
+./run-tests mux wire-codecs
 ```
 
 ```bat
 run-tests.exe
 run-tests.exe --list
-run-tests.exe transfer server-streaming
+run-tests.exe mux wire-codecs
 ```
 
 Set `TEST_BUNDLE_DIR` to stage directly into an artifact-collection directory:

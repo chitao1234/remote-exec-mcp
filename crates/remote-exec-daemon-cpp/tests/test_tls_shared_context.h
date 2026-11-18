@@ -2,7 +2,7 @@
 
 #include "tls/features.h"
 
-#if defined(REMOTE_EXEC_CPP_HAS_TLS) && !defined(_WIN32)
+#if defined(REMOTE_EXEC_CPP_HAS_TLS)
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -10,11 +10,14 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 
 #include "platform/platform.h"
 #include "platform/socket.h"
 #include "test_assert.h"
+#include "test_socket.h"
 #include "tls/tls_connection_transport.h"
 
 namespace tls_shared_test {
@@ -77,13 +80,20 @@ inline void test_tls_context_shared_across_connection_threads() {
     std::vector<std::shared_ptr<Stream>> servers;
     std::vector<std::shared_ptr<Stream>> clients;
     for (unsigned i = 0U; i < 8U; ++i) {
-        int sockets[2];
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        SOCKET sockets[2];
+        test_net::connected_pair(sockets);
         for (unsigned side = 0U; side < 2U; ++side) {
             TEST_ASSERT(socket_set_nonblocking(sockets[side], true));
             const int small = 4096;
             TEST_ASSERT(
-                setsockopt(sockets[side], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0
+                setsockopt(
+                    sockets[side],
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    reinterpret_cast<const char*>(&small),
+                    sizeof(small)
+                )
+                == 0
             );
         }
         servers.push_back(make_tls_server_stream(UniqueSocket(sockets[0]), server_context));

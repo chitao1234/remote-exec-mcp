@@ -25,6 +25,7 @@
 #include "platform/socket.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "runtime/reactor_server.h"
+#include "test_socket.h"
 #include "test_tls_handshake_timeout.h"
 
 namespace {
@@ -89,7 +90,6 @@ void test_byte_buffer() {
     TEST_ASSERT(buffer.empty());
 }
 
-#ifndef _WIN32
 void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
     NetworkSession network;
     UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
@@ -144,7 +144,12 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
             std::vector<std::uint8_t> bytes(size);
             for (std::size_t offset = 0U; offset < size;) {
                 TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) > 0);
-                const auto count = recv(peer.get(), &bytes[offset], size - offset, 0);
+                const auto count = recv_bounded(
+                    peer.get(),
+                    reinterpret_cast<char*>(&bytes[offset]),
+                    size - offset,
+                    0
+                );
                 TEST_ASSERT(count > 0);
                 offset += static_cast<std::size_t>(count);
             }
@@ -163,11 +168,16 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
         if (attempt < failures.size()) {
             const auto& bytes = failures[attempt];
             for (std::size_t sent = 0U; sent < bytes.size();) {
-                const auto count = send(peer.get(), bytes.data() + sent, bytes.size() - sent, 0);
+                const auto count = send_bounded(
+                    peer.get(),
+                    reinterpret_cast<const char*>(bytes.data()) + sent,
+                    bytes.size() - sent,
+                    0
+                );
                 TEST_ASSERT(count > 0);
                 sent += static_cast<std::size_t>(count);
             }
-            TEST_ASSERT(shutdown(peer.get(), SHUT_WR) == 0);
+            shutdown_socket_send(peer.get());
             TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) != 0);
             char byte;
             TEST_ASSERT(recv(peer.get(), &byte, 1U, 0) <= 0);
@@ -178,7 +188,9 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
             const auto ping = client.take_output();
             bytes.insert(bytes.end(), ping.begin(), ping.end());
             for (const auto byte : bytes)
-                TEST_ASSERT(send(peer.get(), &byte, 1U, 0) == 1);
+                TEST_ASSERT(
+                    send_bounded(peer.get(), reinterpret_cast<const char*>(&byte), 1U, 0) == 1
+                );
             bool pong = false;
             while (!pong) {
                 const auto bytes = read_exact(12U);
@@ -241,8 +253,8 @@ void test_event_loop() {
     EventLoop loop;
     TEST_ASSERT(loop.valid());
 
-    int fds[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    SOCKET fds[2];
+    test_net::connected_pair(fds);
 
     std::atomic<bool> timer_fired(false);
     std::atomic<bool> post_fired(false);
@@ -250,7 +262,7 @@ void test_event_loop() {
 
     TEST_ASSERT(loop.add(fds[0], IO_READ, [&](int) {
         char byte = 0;
-        if (read(fds[0], &byte, 1U) == 1) {
+        if (recv_bounded(fds[0], &byte, 1U, 0) == 1) {
             read_fired.store(true);
         }
     }));
@@ -261,7 +273,7 @@ void test_event_loop() {
     loop.post([&]() { post_fired.store(true); });
 
     const char byte = 'x';
-    TEST_ASSERT(write(fds[1], &byte, 1U) == 1);
+    TEST_ASSERT(send_bounded(fds[1], &byte, 1U, 0) == 1);
 
     TEST_ASSERT(test_assert::wait_until_true(timer_fired, 2000U));
     TEST_ASSERT(test_assert::wait_until_true(post_fired, 2000U));
@@ -269,13 +281,13 @@ void test_event_loop() {
 
     loop.stop();
     loop_thread.join();
-    close(fds[0]);
-    close(fds[1]);
+    close_socket(fds[0]);
+    close_socket(fds[1]);
 
     // EventLoop must release callbacks while its internal state is still
     // usable so owners can deregister from their own destructors.
-    int probe_fds[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, probe_fds) == 0);
+    SOCKET probe_fds[2];
+    test_net::connected_pair(probe_fds);
     struct LoopCallbackProbe {
         LoopCallbackProbe(EventLoop* loop_value, SOCKET fd_value)
             : loop(loop_value), fd(fd_value) {}
@@ -296,26 +308,29 @@ void test_event_loop() {
         doomed.add_timer(platform::monotonic_ms() + 1000U, [probe]() {});
         doomed.post([probe]() {});
     }
-    close(probe_fds[0]);
-    close(probe_fds[1]);
+    close_socket(probe_fds[0]);
+    close_socket(probe_fds[1]);
 }
-#endif
-
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    NetworkSession network;
+    const bool network_only = argc == 2 && std::string(argv[1]) == "--network";
+    if (argc != 1 && !network_only)
+        return 2;
     test_socket_capacity_and_thread_configuration();
     test_byte_buffer();
-#ifndef _WIN32
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
     test_shutdown_waits_for_each_shards_owner_cleanup();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_handshake_deadlines();
 #endif
-#else
-    test_console_shutdown_waits_for_cleanup();
-    test_windows_output_reader_cancel();
+#ifdef _WIN32
+    if (!network_only) {
+        test_console_shutdown_waits_for_cleanup();
+        test_windows_output_reader_cancel();
+    }
 #endif
     return 0;
 }

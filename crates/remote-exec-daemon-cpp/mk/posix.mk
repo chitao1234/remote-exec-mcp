@@ -104,7 +104,7 @@ $1: $2 $1.link-config
 endef
 
 define register_host_test
-$(call run_test,$(HOST_$(1)_TEST_TARGET),$(HOST_$(1)))
+$(call run_test,$(HOST_$(1)_TEST_TARGET),$(HOST_$(1)),$(HOST_$(1)_ARGS))
 $(call link_host_test,$(HOST_$(1)),$(HOST_$(1)_OBJS))
 endef
 
@@ -152,14 +152,15 @@ $(HOST_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(BUILD_
 $(foreach test,$(HOST_POSIX_TESTS),$(eval $(call register_host_test,$(test))))
 
 test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER)
-	mkdir -p $(POSIX_TEST_BUNDLE_DIR)/config $(POSIX_TEST_BUNDLE_DIR)/tests
+	mkdir -p $(POSIX_TEST_BUNDLE_DIR)/config $(POSIX_TEST_BUNDLE_DIR)/tests/wire-fixtures
 	cp $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET) $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_DIR)/
 	cp $(MAKEFILE_DIR)config/daemon-cpp.example.ini $(POSIX_TEST_BUNDLE_DIR)/config/
 	cp -R $(MAKEFILE_DIR)tests/fixtures $(POSIX_TEST_BUNDLE_DIR)/tests/
 	cp -R $(MAKEFILE_DIR)../../tests/contracts $(POSIX_TEST_BUNDLE_DIR)/tests/
+	cp -R $(MAKEFILE_DIR)../remote-exec-proto/tests/fixtures/. $(POSIX_TEST_BUNDLE_DIR)/tests/wire-fixtures/
 	cp $(POSIX_APPLY_PATCH_TEST_SCRIPT) $(POSIX_TEST_BUNDLE_DIR)/tests/
 	{ \
-		$(foreach test,$(HOST_POSIX_TESTS),printf '%s %s\n' '$(HOST_$(test)_NAME)' './$(HOST_$(test)_BIN)';) \
+		$(foreach test,$(HOST_POSIX_TESTS),printf '%s %s\n' '$(HOST_$(test)_NAME)' './$(HOST_$(test)_BIN) $(HOST_$(test)_BUNDLE_ARGS)';) \
 		printf '%s %s\n' 'apply-patch-cli' 'sh tests/test_apply_patch_cli.sh ./apply_patch'; \
 	} > $(POSIX_TEST_BUNDLE_MANIFEST)
 	@echo "C++ POSIX test bundle: $(POSIX_TEST_BUNDLE_DIR)"

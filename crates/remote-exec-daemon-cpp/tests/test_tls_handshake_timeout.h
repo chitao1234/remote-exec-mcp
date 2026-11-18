@@ -2,7 +2,7 @@
 
 #include "tls/features.h"
 
-#if defined(REMOTE_EXEC_CPP_HAS_TLS) && !defined(_WIN32)
+#if defined(REMOTE_EXEC_CPP_HAS_TLS)
 #include <chrono>
 #include <functional>
 #include <future>

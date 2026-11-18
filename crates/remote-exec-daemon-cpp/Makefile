@@ -263,22 +263,23 @@ test-host-build-version:
 	sh ${MAKEFILE_DIR}tests/test_build_version.sh
 
 test-bundle-posix: all-posix ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_RUNNER}
-	mkdir -p ${POSIX_TEST_BUNDLE_DIR}/config ${POSIX_TEST_BUNDLE_DIR}/tests
+	mkdir -p ${POSIX_TEST_BUNDLE_DIR}/config ${POSIX_TEST_BUNDLE_DIR}/tests/wire-fixtures
 	cp ${POSIX_TARGET} ${POSIX_APPLY_PATCH_TARGET} ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_DIR}/
 	cp ${MAKEFILE_DIR}config/daemon-cpp.example.ini ${POSIX_TEST_BUNDLE_DIR}/config/
 	cp -R ${MAKEFILE_DIR}tests/fixtures ${POSIX_TEST_BUNDLE_DIR}/tests/
 	cp -R ${MAKEFILE_DIR}../../tests/contracts ${POSIX_TEST_BUNDLE_DIR}/tests/
+	cp -R ${MAKEFILE_DIR}../remote-exec-proto/tests/fixtures/. ${POSIX_TEST_BUNDLE_DIR}/tests/wire-fixtures/
 	cp ${POSIX_APPLY_PATCH_TEST_SCRIPT} ${POSIX_TEST_BUNDLE_DIR}/tests/
 	: > ${POSIX_TEST_BUNDLE_MANIFEST}
 .for test in ${HOST_POSIX_TESTS}
-	printf '%s %s\n' '${HOST_${test}_NAME}' './${HOST_${test}_BIN}' >> ${POSIX_TEST_BUNDLE_MANIFEST}
+	printf '%s %s\n' '${HOST_${test}_NAME}' './${HOST_${test}_BIN} ${HOST_${test}_BUNDLE_ARGS}' >> ${POSIX_TEST_BUNDLE_MANIFEST}
 .endfor
 	printf '%s %s\n' 'apply-patch-cli' 'sh tests/test_apply_patch_cli.sh ./apply_patch' >> ${POSIX_TEST_BUNDLE_MANIFEST}
 	@echo "C++ POSIX test bundle: ${POSIX_TEST_BUNDLE_DIR}"
 
 .for test in ${HOST_POSIX_TESTS}
 ${HOST_${test}_TEST_TARGET}: ${HOST_${test}}
-	${TEST_LOG_ENV} ${HOST_${test}}
+	${TEST_LOG_ENV} ${HOST_${test}} ${HOST_${test}_ARGS}
 .endfor
 
 # Public binary paths are shared by the cached provider object directories.

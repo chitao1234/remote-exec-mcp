@@ -1,0 +1,738 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <iterator>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/blocking_pool.h"
+#include "core/event_loop.h"
+#include "core/stream.h"
+#include "generated/wire_codecs.h"
+#include "mux/envelope.h"
+#include "mux/handshake_codec.h"
+#include "mux/mux_service.h"
+#include "mux/yamux.h"
+#include "platform/platform.h"
+#include "port_forward/port_forward_socket_ops.h"
+#include "test_assert.h"
+#include "test_filesystem.h"
+#include "test_socket.h"
+#include "test_wire_fixture.h"
+
+// Protocol peers and loop/pool rendezvous are shared by native business tests.
+// Production code retains ownership of every real session, worker and socket.
+namespace test_mux_peer {
+
+using remote_exec::contract::MessageKind;
+using remote_exec::mux::Connection;
+using remote_exec::mux::Event;
+using remote_exec::mux::EventType;
+using remote_exec::mux::Mode;
+
+thread_local std::deque<Event> pending_events;
+thread_local std::map<std::uint32_t, std::vector<std::uint8_t>> pending_frames;
+thread_local std::map<std::string, std::uint32_t> started_exec_streams;
+
+// Exercise the real connection's short-read/short-write offsets and repeated
+// WouldBlock transitions without relying on TCP packet boundaries or sleeps.
+class FragmentedStream : public Stream {
+public:
+    explicit FragmentedStream(const std::shared_ptr<Stream>& stream)
+        : inner_(stream), pause_write_(false) {}
+    SOCKET native_fd() const override { return inner_->native_fd(); }
+    ReadResult read(char* data, std::size_t size) override {
+        return inner_->read(data, std::min<std::size_t>(size, 3U));
+    }
+    WriteResult write(const char* data, std::size_t size) override {
+        if (pause_write_) {
+            pause_write_ = false;
+            return WriteResult(IoStatus::WouldBlock, 0U);
+        }
+        pause_write_ = true;
+        return inner_->write(data, std::min<std::size_t>(size, 2U));
+    }
+    void close() override { inner_->close(); }
+
+private:
+    std::shared_ptr<Stream> inner_;
+    bool pause_write_;
+};
+
+std::shared_ptr<Stream> fragmented_stream(SOCKET fd) {
+    return std::shared_ptr<Stream>(new FragmentedStream(make_socket_stream(UniqueSocket(fd))));
+}
+
+void reset_pending_events() {
+    pending_events.clear();
+    pending_frames.clear();
+    started_exec_streams.clear();
+}
+
+std::vector<std::uint8_t> string_bytes(const std::string& value) {
+    return std::vector<std::uint8_t>(value.begin(), value.end());
+}
+
+std::string bytes_string(const std::vector<std::uint8_t>& value) {
+    return std::string(value.begin(), value.end());
+}
+
+void write_all(SOCKET fd, const std::vector<std::uint8_t>& bytes) {
+    std::size_t offset = 0U;
+    while (offset < bytes.size()) {
+        const int written = send_bounded(
+            fd,
+            reinterpret_cast<const char*>(bytes.data()) + offset,
+            bytes.size() - offset,
+            0
+        );
+        if (written < 0) {
+            if (test_net::interrupted(last_socket_error())) {
+                continue;
+            }
+            TEST_FAIL_MESSAGE("socket write failed");
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+}
+
+void pump(Connection& client, SOCKET fd) {
+    const std::vector<std::uint8_t> output = client.take_output();
+    if (!output.empty()) {
+        write_all(fd, output);
+    }
+}
+
+bool wait_event(
+    Connection& client,
+    SOCKET fd,
+    EventType type,
+    std::uint32_t stream_id,
+    unsigned long timeout_ms,
+    Event* result
+) {
+    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    for (;;) {
+        for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();
+             ++it) {
+            if (it->type == type && it->stream_id == stream_id) {
+                *result = *it;
+                pending_events.erase(it);
+                return true;
+            }
+        }
+        std::vector<Event> events = client.take_events();
+        if (!events.empty()) {
+            for (std::size_t index = 0U; index < events.size(); ++index) {
+                pending_events.push_back(events[index]);
+            }
+            continue;
+        }
+        const std::uint64_t now = platform::monotonic_ms();
+        if (now >= deadline) {
+            return false;
+        }
+        const unsigned long remaining = static_cast<unsigned long>(deadline - now);
+        const unsigned long slice = remaining < 50UL ? remaining : 50UL;
+        const int ready = wait_socket_readable(fd, slice);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        char buffer[4096];
+        const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
+        if (received <= 0) {
+            return false;
+        }
+        client.on_input(
+            reinterpret_cast<const std::uint8_t*>(buffer),
+            static_cast<std::size_t>(received)
+        );
+    }
+}
+
+std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& body) {
+    return remote_exec::mux::encode_envelope(kind, test_wire_fixture::encode_wire_body(kind, body));
+}
+
+std::string hello_body(const std::string& broker) {
+    remote_exec::wire::Hello hello;
+    hello.min_minor = remote_exec::contract::kMinProtocolMinor;
+    hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
+    hello.broker_id = broker;
+    return remote_exec::wire::encode(hello).dump();
+}
+
+remote_exec::wire::Welcome decode_welcome(const std::vector<std::uint8_t>& body) {
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(body, &welcome));
+    return welcome;
+}
+
+template <typename T> T decode_tlv(const std::vector<std::uint8_t>& body) {
+    T value;
+    std::string error;
+    TEST_ASSERT(
+        remote_exec::id_tlv::decode(body, &value, remote_exec::contract::kMaxProtocolMinor, &error)
+    );
+    return value;
+}
+
+void native_ping(Connection& client, SOCKET fd, std::uint32_t value) {
+    TEST_ASSERT(client.ping(value));
+    pump(client, fd);
+    Event pong;
+    TEST_ASSERT(wait_event(client, fd, EventType::PingAck, 0U, 3000UL, &pong));
+    TEST_ASSERT(pong.ping_value == value);
+}
+
+// Deterministically keep preparation queued while the event loop continues to
+// receive resets/removals and native heartbeat frames.
+class PoolGate {
+public:
+    PoolGate(BlockingPool& pool, std::size_t workers)
+        : release_(), released_(release_.get_future().share()), open_(false) {
+        for (std::size_t i = 0; i < workers; ++i) {
+            const auto entered = std::make_shared<std::promise<void>>();
+            auto ready = entered->get_future();
+            const auto release = released_;
+            TEST_ASSERT(pool.post([entered, release]() {
+                entered->set_value();
+                release.wait();
+            }));
+            TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        }
+    }
+    ~PoolGate() { release(); }
+    void release() {
+        if (!open_) {
+            open_ = true;
+            release_.set_value();
+        }
+    }
+
+private:
+    std::promise<void> release_;
+    std::shared_future<void> released_;
+    bool open_;
+};
+
+void on_loop(EventLoop& loop, const std::function<void()>& action) {
+    const auto done = std::make_shared<std::promise<void>>();
+    auto ready = done->get_future();
+    loop.post([action, done]() {
+        action();
+        done->set_value();
+    });
+    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+}
+
+bool read_buffered(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    std::vector<std::uint8_t>* pending,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+);
+
+bool read_one(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+);
+
+void send_fixture(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const std::string& body
+);
+
+template <typename T>
+void send_tlv(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const T& value
+) {
+    const auto frame = remote_exec::mux::encode_envelope(
+        kind,
+        remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor)
+    );
+    for (std::size_t offset = 0U; offset < frame.size(); ++offset) {
+        TEST_ASSERT(client.write_stream(stream_id, frame.data() + offset, 1U));
+        pump(client, fd);
+    }
+}
+
+void activate_candidate(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t control,
+    const std::vector<std::uint8_t>& welcome_body
+) {
+    remote_exec::wire::Welcome welcome;
+    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
+    remote_exec::wire::Activate activate;
+    activate.connection_id = welcome.connection_id;
+    send_fixture(
+        client,
+        fd,
+        control,
+        MessageKind::Activate,
+        remote_exec::wire::encode(activate).dump()
+    );
+    MessageKind kind;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Activated);
+    TEST_ASSERT(test_wire_fixture::json(kind, body).at("connection_id") == welcome.connection_id);
+    TEST_ASSERT(client.finish_stream(control));
+    pump(client, fd);
+}
+
+SOCKET connect_mux_service(
+    MuxService& service,
+    EventLoop& loop,
+    std::uint64_t id,
+    const std::string& principal,
+    Connection& client
+) {
+    SOCKET sockets[2];
+    test_net::connected_pair(sockets);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+    on_loop(loop, [&]() {
+        TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(sockets[0])), ""));
+    });
+    reset_pending_events();
+    std::uint32_t control;
+    TEST_ASSERT(client.open_stream(&control));
+    send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body(principal));
+    MessageKind kind;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, sockets[1], control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, sockets[1], control, body);
+    return sockets[1];
+}
+
+std::string read_text_file(const test_fs::path& path);
+
+bool read_one(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+) {
+    return read_buffered(client, fd, stream_id, &pending_frames[stream_id], kind, body);
+}
+
+bool read_buffered(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    std::vector<std::uint8_t>* pending,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body
+) {
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    for (;;) {
+        for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
+            if (it->type == EventType::StreamData && it->stream_id == stream_id) {
+                (void)client.consume_stream(stream_id, it->data.size());
+                pending->insert(pending->end(), it->data.begin(), it->data.end());
+                it = pending_events.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::size_t consumed = 0U;
+        const remote_exec::mux::EnvelopeStatus status =
+            remote_exec::mux::decode_envelope_status(*pending, kind, body, &consumed);
+        if (status == remote_exec::mux::EnvelopeStatus::Ok) {
+            pending->erase(
+                pending->begin(),
+                pending->begin() + static_cast<std::ptrdiff_t>(consumed)
+            );
+            return true;
+        }
+        if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            return false;
+        }
+        if (platform::monotonic_ms() >= deadline) {
+            return false;
+        }
+        for (const auto& event : pending_events) {
+            if (event.stream_id == stream_id
+                && (event.type == EventType::StreamClosed
+                    || event.type == EventType::StreamReset)) {
+                return false;
+            }
+        }
+        const int ready = wait_socket_readable(fd, 50);
+        if (ready > 0) {
+            char buffer[4096];
+            const int received =
+                recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
+            if (received <= 0) {
+                return false;
+            }
+            client.on_input(
+                reinterpret_cast<const std::uint8_t*>(buffer),
+                static_cast<std::size_t>(received)
+            );
+        }
+        std::vector<Event> events = client.take_events();
+        for (std::size_t i = 0U; i < events.size(); ++i) {
+            if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
+                (void)client.consume_stream(stream_id, events[i].data.size());
+                pending->insert(pending->end(), events[i].data.begin(), events[i].data.end());
+            } else {
+                pending_events.push_back(events[i]);
+            }
+        }
+    }
+}
+
+void send_fixture(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream_id,
+    MessageKind kind,
+    const std::string& body
+) {
+    const std::vector<std::uint8_t> frame = request_frame(kind, body);
+    for (std::size_t offset = 0U; offset < frame.size(); ++offset) {
+        TEST_ASSERT(client.write_stream(stream_id, frame.data() + offset, 1U));
+        pump(client, fd);
+    }
+}
+
+std::string read_text_file(const test_fs::path& path) {
+    std::ifstream input(path.string().c_str(), std::ios::binary);
+    TEST_ASSERT(static_cast<bool>(input));
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    return text;
+}
+
+template <typename Request>
+remote_exec::wire::ExecControlResponse exec_control(
+    Connection& client,
+    SOCKET fd,
+    MessageKind request_kind,
+    const Request& request
+) {
+    std::uint32_t stream = 0U;
+    TEST_ASSERT(client.open_stream(&stream));
+    pump(client, fd);
+    const auto body_json = remote_exec::wire::encode(request);
+    send_fixture(
+        client,
+        fd,
+        stream,
+        request_kind,
+        (request_kind == MessageKind::ExecOpen ? Json{{"kind", "start"}, {"value", body_json}}
+                                               : body_json)
+            .dump()
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
+    TEST_ASSERT(
+        kind
+        == (request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
+                                                  : MessageKind::ExecWriteResponse)
+    );
+    const Json value = test_wire_fixture::json(kind, body);
+    TEST_ASSERT(!value.is_discarded());
+    TEST_ASSERT(value.find("output") == value.end());
+    TEST_ASSERT(value.find("running") == value.end());
+    remote_exec::wire::ExecControlResponse response;
+    std::string error;
+    TEST_ASSERT(remote_exec::wire::decode(value, &response, &error));
+    TEST_ASSERT(!response.daemon_session_id.empty());
+    TEST_ASSERT(!response.daemon_instance_id.empty());
+    if (request_kind == MessageKind::ExecOpen) {
+        send_fixture(client, fd, stream, MessageKind::ExecTakeover, "{}");
+        started_exec_streams[response.daemon_session_id] = stream;
+    } else {
+        TEST_ASSERT(client.finish_stream(stream));
+        pump(client, fd);
+    }
+    return response;
+}
+
+struct CollectedExec {
+    std::string output;
+    int exit_code;
+};
+
+CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& session_id) {
+    std::uint32_t stream = 0U;
+    const auto initial = started_exec_streams.find(session_id);
+    if (initial != started_exec_streams.end()) {
+        stream = initial->second;
+        started_exec_streams.erase(initial);
+    } else {
+        TEST_ASSERT(client.open_stream(&stream));
+        pump(client, fd);
+        remote_exec::wire::ExecResume resume;
+        resume.daemon_session_id = session_id;
+        resume.from_offset = 0U;
+        send_fixture(
+            client,
+            fd,
+            stream,
+            MessageKind::ExecOpen,
+            remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+        );
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::ExecOpened);
+    }
+    CollectedExec result;
+    std::uint64_t final_offset = 0U;
+    for (;;) {
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
+        const Json value = test_wire_fixture::json(kind, body);
+        std::string error;
+        if (kind == MessageKind::ReplayInfo || kind == MessageKind::ExecGap)
+            continue;
+        if (kind == MessageKind::ExecOutputChunk) {
+            remote_exec::wire::ExecOutputChunk chunk;
+            TEST_ASSERT(remote_exec::wire::decode(value, &chunk, &error));
+            result.output += chunk.text;
+            continue;
+        }
+        TEST_ASSERT(kind == MessageKind::ExecTerminal);
+        remote_exec::wire::SourceTerminal terminal;
+        TEST_ASSERT(remote_exec::wire::decode(value, &terminal, &error));
+        TEST_ASSERT(terminal.outcome.as_exited());
+        const auto exited = terminal.outcome.as_exited();
+        result.exit_code = exited->as_code() ? *exited->as_code() : 128 + *exited->as_signal();
+        final_offset = terminal.final_offset;
+        break;
+    }
+    Event ended;
+    TEST_ASSERT(wait_event(client, fd, EventType::StreamClosed, stream, 3000U, &ended));
+    TEST_ASSERT(client.finish_stream(stream));
+    pump(client, fd);
+    // Source terminal is already authoritative: release immediately on a new
+    // stream, without another completion flag or terminal ACK handshake.
+    std::uint32_t release_stream;
+    TEST_ASSERT(client.open_stream(&release_stream));
+    remote_exec::wire::ExecRelease release;
+    release.daemon_session_id = session_id;
+    release.mode = remote_exec::wire::ExecReleaseMode::committed(final_offset);
+    send_fixture(
+        client,
+        fd,
+        release_stream,
+        MessageKind::ExecRelease,
+        remote_exec::wire::encode(release).dump()
+    );
+    MessageKind confirmed;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, fd, release_stream, &confirmed, &body));
+    TEST_ASSERT(confirmed == MessageKind::ExecReleased);
+    TEST_ASSERT(client.finish_stream(release_stream));
+    pump(client, fd);
+    return result;
+}
+
+SOCKET connect_mux_client(const std::string& endpoint) {
+    const std::string::size_type colon = endpoint.rfind(':');
+    TEST_ASSERT(colon != std::string::npos);
+    const std::string host = endpoint.substr(0U, colon);
+    const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
+    TEST_ASSERT(port > 0);
+
+    const SOCKET fd = create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(fd != INVALID_SOCKET);
+    sockaddr_in address;
+    std::memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    address.sin_addr.s_addr = inet_addr(host.c_str());
+    TEST_ASSERT(address.sin_addr.s_addr != INADDR_NONE);
+    if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        close_socket(fd);
+        TEST_FAIL_MESSAGE("connect to mux server failed");
+    }
+    return fd;
+}
+
+void set_receive_timeout(SOCKET fd, unsigned long timeout_ms) {
+    set_socket_timeout_ms(fd, timeout_ms);
+}
+
+SOCKET connect_endpoint_socket(const std::string& endpoint, int type, int protocol) {
+    const std::string::size_type colon = endpoint.rfind(':');
+    TEST_ASSERT(colon != std::string::npos);
+    const std::string host = endpoint.substr(0U, colon);
+    const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
+    TEST_ASSERT(port > 0);
+
+    const SOCKET fd = create_socket_cloexec(AF_INET, type, protocol);
+    TEST_ASSERT(fd != INVALID_SOCKET);
+    sockaddr_in address;
+    std::memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    address.sin_addr.s_addr = inet_addr(host.c_str());
+    TEST_ASSERT(address.sin_addr.s_addr != INADDR_NONE);
+    if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        close_socket(fd);
+        TEST_FAIL_MESSAGE("connect to forwarded endpoint failed");
+    }
+    return fd;
+}
+
+bool next_event(
+    Connection& client,
+    SOCKET fd,
+    std::deque<Event>* pending,
+    EventType type,
+    bool any_stream,
+    std::uint32_t stream_id,
+    unsigned long timeout_ms,
+    Event* result
+) {
+    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    for (;;) {
+        for (std::deque<Event>::iterator it = pending->begin(); it != pending->end(); ++it) {
+            if (it->type == type && (any_stream || it->stream_id == stream_id)) {
+                *result = *it;
+                pending->erase(it);
+                return true;
+            }
+        }
+        const std::vector<std::uint8_t> output = client.take_output();
+        if (!output.empty()) {
+            write_all(fd, output);
+        }
+        std::vector<Event> events = client.take_events();
+        for (std::size_t index = 0U; index < events.size(); ++index) {
+            pending->push_back(events[index]);
+        }
+        const std::uint64_t now = platform::monotonic_ms();
+        if (now >= deadline) {
+            return false;
+        }
+        const unsigned long remaining = static_cast<unsigned long>(deadline - now);
+        const unsigned long slice = remaining < 50UL ? remaining : 50UL;
+        const int ready = wait_socket_readable(fd, slice);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        char buffer[8192];
+        const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
+        if (received <= 0) {
+            return false;
+        }
+        client.on_input(
+            reinterpret_cast<const std::uint8_t*>(buffer),
+            static_cast<std::size_t>(received)
+        );
+    }
+}
+
+bool read_envelope_pending(
+    Connection& client,
+    SOCKET fd,
+    std::deque<Event>* pending,
+    std::uint32_t stream_id,
+    MessageKind* kind,
+    std::vector<std::uint8_t>* body,
+    unsigned long timeout_ms
+) {
+    Event event;
+    if (!next_event(
+            client,
+            fd,
+            pending,
+            EventType::StreamData,
+            false,
+            stream_id,
+            timeout_ms,
+            &event
+        )) {
+        return false;
+    }
+    TEST_ASSERT(client.consume_stream(stream_id, event.data.size()));
+    std::size_t consumed = 0U;
+    return remote_exec::mux::decode_envelope(event.data, kind, body, &consumed)
+           && consumed == event.data.size();
+}
+
+bool register_forward(
+    Connection& client,
+    SOCKET fd,
+    std::deque<Event>* pending,
+    std::uint32_t control,
+    const std::string& forward_id,
+    remote_exec::wire::ForwardRole role,
+    remote_exec::wire::ForwardProtocol protocol,
+    const std::string& listen_endpoint,
+    const std::string& connect_endpoint,
+    std::string* bound_endpoint
+) {
+    (void)control;
+    std::uint32_t management = 0U;
+    TEST_ASSERT(client.open_stream(&management));
+    remote_exec::wire::ForwardRegister registration;
+    registration.forward_id = forward_id;
+    registration.role = role;
+    registration.protocol = protocol;
+    registration.listen_endpoint = listen_endpoint;
+    registration.connect_endpoint = connect_endpoint;
+    send_fixture(
+        client,
+        fd,
+        management,
+        MessageKind::ForwardRegister,
+        remote_exec::wire::encode(registration).dump()
+    );
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    if (!read_envelope_pending(client, fd, pending, management, &kind, &body, 5000UL)) {
+        return false;
+    }
+    if (kind != MessageKind::ForwardRegisterAck) {
+        return false;
+    }
+    remote_exec::wire::ForwardRegisterAck ack;
+    std::string decode_error;
+    if (!remote_exec::wire::decode(test_wire_fixture::json(kind, body), &ack, &decode_error)) {
+        return false;
+    }
+    if (ack.error.has) {
+        std::fprintf(stderr, "forward registration failed: %s\n", ack.error.value.message.c_str());
+        return false;
+    }
+    if (ack.listen_endpoint.has) {
+        *bound_endpoint = ack.listen_endpoint.value;
+    }
+    return true;
+}
+
+} // namespace test_mux_peer

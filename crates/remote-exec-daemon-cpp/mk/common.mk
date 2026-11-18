@@ -74,5 +74,5 @@ cpp_objs = $(patsubst $(MAKEFILE_DIR)%.cpp,$(1)/%.o,$(2))
 
 define run_test
 $1: $2
-	REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $2
+	REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $2 $3
 endef

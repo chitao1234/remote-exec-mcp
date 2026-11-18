@@ -91,6 +91,7 @@ public:
         pool.stop();
         on_loop(loop, [&]() { loop.stop(); });
         owner.join();
+        store.reset();
         test_fs::remove_all(root);
     }
     void feed(std::uint32_t stream, const std::vector<std::uint8_t>& data) {
@@ -286,9 +287,84 @@ void test_transcript_seal_and_ttl_cleanup_reconcile_quota_before_reopen() {
         config.dir = root.string();
         config.max_entries = scenario ? 8U : 1U;
         config.ttl_seconds = scenario ? 0U : 100U;
+        {
+            TranscriptStore store(config);
+            auto ownership = std::make_shared<MuxOwnership>(8U, 8U);
+            auto owner = std::make_shared<MuxBrokerOwner>("owner");
+            const auto reconcile = [ownership](const std::vector<TranscriptRotation>& rotations) {
+                for (const auto& rotation : rotations) {
+                    const auto token = ownership->transcript_token(rotation.session_id);
+                    if (rotation.removed)
+                        ownership->release_transcript(rotation.session_id, token);
+                    else
+                        ownership->subtract_transcript_bytes_for_session(
+                            rotation.session_id,
+                            rotation.freed_bytes,
+                            token
+                        );
+                }
+            };
+            std::string error;
+            store.perform(
+                "old",
+                []() { return true; },
+                reconcile,
+                [&](TranscriptStore::Locked& locked) {
+                    TranscriptOpenResult opened;
+                    TEST_ASSERT(locked.open_session("old", &opened, &error));
+                    TEST_ASSERT(ownership->claim_transcript(owner, "old", &error));
+                    TEST_ASSERT(ownership->add_transcript_bytes(owner, "old", 4U, &error));
+                    TEST_ASSERT(locked.append("old", 0U, "data", nullptr, &error));
+                    TEST_ASSERT(locked.seal("old", test_exec::seal(4U), &error));
+                }
+            );
+            if (!scenario) {
+                store.perform(
+                    "other",
+                    []() { return true; },
+                    reconcile,
+                    [&](TranscriptStore::Locked& locked) {
+                        TranscriptOpenResult other;
+                        TEST_ASSERT(locked.open_session("other", &other, &error));
+                    }
+                );
+            }
+            if (scenario) {
+                // Wait for an actual clock tick: legacy Windows clocks can keep
+                // the same monotonic value after a two-millisecond sleep.
+                const auto sealed_at = platform::monotonic_ms();
+                while (platform::monotonic_ms() == sealed_at)
+                    platform::sleep_ms(1U);
+                store.perform(
+                    "old",
+                    []() { return true; },
+                    reconcile,
+                    [&](TranscriptStore::Locked& locked) {
+                        TranscriptOpenResult opened;
+                        TEST_ASSERT(locked.open_session("old", &opened, &error));
+                        TEST_ASSERT(opened.total_bytes == 0U);
+                        TEST_ASSERT(ownership->claim_transcript(owner, "old", &error));
+                    }
+                );
+            }
+            TEST_ASSERT(ownership->transcript_bytes_for_session("old") == 0U);
+            if (scenario)
+                TEST_ASSERT(ownership->transcript_token("old") == owner->token);
+        }
+        test_fs::remove_all(root);
+    }
+}
+
+void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-expiry-lock");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    {
         TranscriptStore store(config);
-        auto ownership = std::make_shared<MuxOwnership>(8U, 8U);
-        auto owner = std::make_shared<MuxBrokerOwner>("owner");
+        const auto ownership = std::make_shared<MuxOwnership>(8U, 8U);
+        const auto old_owner = std::make_shared<MuxBrokerOwner>("owner");
+        const auto new_owner = std::make_shared<MuxBrokerOwner>("owner");
         const auto reconcile = [ownership](const std::vector<TranscriptRotation>& rotations) {
             for (const auto& rotation : rotations) {
                 const auto token = ownership->transcript_token(rotation.session_id);
@@ -304,130 +380,63 @@ void test_transcript_seal_and_ttl_cleanup_reconcile_quota_before_reopen() {
         };
         std::string error;
         store.perform(
-            "old",
+            "shared",
             []() { return true; },
             reconcile,
             [&](TranscriptStore::Locked& locked) {
                 TranscriptOpenResult opened;
-                TEST_ASSERT(locked.open_session("old", &opened, &error));
-                TEST_ASSERT(ownership->claim_transcript(owner, "old", &error));
-                TEST_ASSERT(ownership->add_transcript_bytes(owner, "old", 4U, &error));
-                TEST_ASSERT(locked.append("old", 0U, "data", nullptr, &error));
-                TEST_ASSERT(locked.seal("old", test_exec::seal(4U), &error));
+                TEST_ASSERT(locked.open_session("shared", &opened, &error));
+                TEST_ASSERT(ownership->claim_transcript(old_owner, "shared", &error));
+                TEST_ASSERT(ownership->add_transcript_bytes(old_owner, "shared", 4U, &error));
+                TEST_ASSERT(locked.append("shared", 0U, "data", nullptr, &error));
             }
         );
-        if (!scenario) {
+        std::promise<void> old_entered, release_old, new_entered;
+        auto entered = old_entered.get_future();
+        auto release = release_old.get_future().share();
+        auto attempted = new_entered.get_future();
+        std::atomic<bool> reclaimed(false);
+        std::thread old([&]() {
             store.perform(
-                "other",
+                "shared",
                 []() { return true; },
                 reconcile,
                 [&](TranscriptStore::Locked& locked) {
-                    TranscriptOpenResult other;
-                    TEST_ASSERT(locked.open_session("other", &other, &error));
+                    old_entered.set_value();
+                    release.wait();
+                    std::uint64_t freed = 0U;
+                    TEST_ASSERT(locked.rotate_for_quota("shared", 4U, &freed, nullptr));
+                    TEST_ASSERT(freed == 4U);
                 }
             );
-        }
-        if (scenario) {
-            platform::sleep_ms(2U); // advance the real TTL boundary, not worker scheduling
+        });
+        TEST_ASSERT(entered.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        ownership->expire_owner(old_owner);
+        std::thread replacement([&]() {
+            new_entered.set_value();
             store.perform(
-                "old",
+                "shared",
                 []() { return true; },
                 reconcile,
                 [&](TranscriptStore::Locked& locked) {
                     TranscriptOpenResult opened;
-                    TEST_ASSERT(locked.open_session("old", &opened, &error));
-                    TEST_ASSERT(opened.total_bytes == 0U);
-                    TEST_ASSERT(ownership->claim_transcript(owner, "old", &error));
+                    std::string error;
+                    TEST_ASSERT(locked.open_session("shared", &opened, &error));
+                    TEST_ASSERT(ownership->claim_transcript(new_owner, "shared", &error));
+                    TEST_ASSERT(ownership->add_transcript_bytes(new_owner, "shared", 4U, &error));
+                    reclaimed.store(true);
                 }
             );
-        }
-        TEST_ASSERT(ownership->transcript_bytes_for_session("old") == 0U);
-        if (scenario)
-            TEST_ASSERT(ownership->transcript_token("old") == owner->token);
-        test_fs::remove_all(root);
+        });
+        TEST_ASSERT(attempted.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(!reclaimed.load());
+        release_old.set_value();
+        old.join();
+        replacement.join();
+        TEST_ASSERT(reclaimed.load());
+        TEST_ASSERT(ownership->transcript_bytes_for_session("shared") == 4U);
+        TEST_ASSERT(ownership->transcript_token("shared") == new_owner->token);
     }
-}
-
-void test_transcript_expiry_cannot_reclaim_during_the_old_locked_operation() {
-    const auto root = test_fs::unique_test_root("cpp-transcript-expiry-lock");
-    test_fs::create_directories(root);
-    TranscriptStore::Config config;
-    config.dir = root.string();
-    TranscriptStore store(config);
-    const auto ownership = std::make_shared<MuxOwnership>(8U, 8U);
-    const auto old_owner = std::make_shared<MuxBrokerOwner>("owner");
-    const auto new_owner = std::make_shared<MuxBrokerOwner>("owner");
-    const auto reconcile = [ownership](const std::vector<TranscriptRotation>& rotations) {
-        for (const auto& rotation : rotations) {
-            const auto token = ownership->transcript_token(rotation.session_id);
-            if (rotation.removed)
-                ownership->release_transcript(rotation.session_id, token);
-            else
-                ownership->subtract_transcript_bytes_for_session(
-                    rotation.session_id,
-                    rotation.freed_bytes,
-                    token
-                );
-        }
-    };
-    std::string error;
-    store.perform(
-        "shared",
-        []() { return true; },
-        reconcile,
-        [&](TranscriptStore::Locked& locked) {
-            TranscriptOpenResult opened;
-            TEST_ASSERT(locked.open_session("shared", &opened, &error));
-            TEST_ASSERT(ownership->claim_transcript(old_owner, "shared", &error));
-            TEST_ASSERT(ownership->add_transcript_bytes(old_owner, "shared", 4U, &error));
-            TEST_ASSERT(locked.append("shared", 0U, "data", nullptr, &error));
-        }
-    );
-    std::promise<void> old_entered, release_old, new_entered;
-    auto entered = old_entered.get_future();
-    auto release = release_old.get_future().share();
-    auto attempted = new_entered.get_future();
-    std::atomic<bool> reclaimed(false);
-    std::thread old([&]() {
-        store.perform(
-            "shared",
-            []() { return true; },
-            reconcile,
-            [&](TranscriptStore::Locked& locked) {
-                old_entered.set_value();
-                release.wait();
-                std::uint64_t freed = 0U;
-                TEST_ASSERT(locked.rotate_for_quota("shared", 4U, &freed, nullptr));
-                TEST_ASSERT(freed == 4U);
-            }
-        );
-    });
-    TEST_ASSERT(entered.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    ownership->expire_owner(old_owner);
-    std::thread replacement([&]() {
-        new_entered.set_value();
-        store.perform(
-            "shared",
-            []() { return true; },
-            reconcile,
-            [&](TranscriptStore::Locked& locked) {
-                TranscriptOpenResult opened;
-                std::string error;
-                TEST_ASSERT(locked.open_session("shared", &opened, &error));
-                TEST_ASSERT(ownership->claim_transcript(new_owner, "shared", &error));
-                TEST_ASSERT(ownership->add_transcript_bytes(new_owner, "shared", 4U, &error));
-                reclaimed.store(true);
-            }
-        );
-    });
-    TEST_ASSERT(attempted.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(!reclaimed.load());
-    release_old.set_value();
-    old.join();
-    replacement.join();
-    TEST_ASSERT(reclaimed.load());
-    TEST_ASSERT(ownership->transcript_bytes_for_session("shared") == 4U);
-    TEST_ASSERT(ownership->transcript_token("shared") == new_owner->token);
     test_fs::remove_all(root);
 }
 
@@ -436,34 +445,36 @@ void test_transcript_independent_archive_operations_do_not_share_an_io_lock() {
     test_fs::create_directories(root);
     TranscriptStore::Config config;
     config.dir = root.string();
-    TranscriptStore store(config);
-    TranscriptOpenResult opened;
-    std::string error;
-    TEST_ASSERT(store.open_session("a", &opened, &error));
-    TEST_ASSERT(store.open_session("b", &opened, &error));
-    std::promise<void> entered, release;
-    auto started = entered.get_future();
-    auto gate = release.get_future().share();
-    std::thread first([&]() {
-        store.perform(
-            "a",
-            []() { return true; },
-            {},
-            [&](TranscriptStore::Locked&) {
-                entered.set_value();
-                gate.wait();
-            }
-        );
-    });
-    TEST_ASSERT(started.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    auto second = std::async(std::launch::async, [&]() {
-        std::string failure;
-        return store.append("b", 0U, "independent", nullptr, &failure);
-    });
-    const bool finished = second.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
-    release.set_value();
-    first.join();
-    TEST_ASSERT(finished && second.get());
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        TEST_ASSERT(store.open_session("a", &opened, &error));
+        TEST_ASSERT(store.open_session("b", &opened, &error));
+        std::promise<void> entered, release;
+        auto started = entered.get_future();
+        auto gate = release.get_future().share();
+        std::thread first([&]() {
+            store.perform(
+                "a",
+                []() { return true; },
+                {},
+                [&](TranscriptStore::Locked&) {
+                    entered.set_value();
+                    gate.wait();
+                }
+            );
+        });
+        TEST_ASSERT(started.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        auto second = std::async(std::launch::async, [&]() {
+            std::string failure;
+            return store.append("b", 0U, "independent", nullptr, &failure);
+        });
+        const bool finished = second.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        release.set_value();
+        first.join();
+        TEST_ASSERT(finished && second.get());
+    }
     test_fs::remove_all(root);
 }
 
@@ -527,32 +538,34 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
     TranscriptStore::Config config;
     config.dir = root.string();
     config.max_entries = 2U;
-    TranscriptStore store(config);
-    TranscriptOpenResult opened;
-    std::string error;
-    TEST_ASSERT(store.open_session("bad", &opened, &error));
-    TEST_ASSERT(store.append("bad", 0U, "old", nullptr, &error));
-    TEST_ASSERT(store.seal("bad", test_exec::seal(3U), &error));
-    test_fs::remove_all(root / "session-bad.tlv");
-    test_fs::create_directories(root / "session-bad.tlv");
-    test_fs::write_file_bytes(
-        root / "session-bad.tlv" / "blocker",
-        "cannot unlink a nonempty directory"
-    );
-    TEST_ASSERT(store.open_session("active", &opened, &error));
-    TEST_ASSERT(store.open_session("good", &opened, &error));
-    TEST_ASSERT(store.append("good", 0U, "history", nullptr, &error));
-    // There are now three catalog entries. The oldest cannot be fully removed,
-    // but its failure must not make another archive's append/read/seal fail.
-    TEST_ASSERT(store.append("active", 0U, "live", nullptr, &error));
-    std::string text;
-    TEST_ASSERT(store.read("active", 0U, 32U, &text, nullptr, nullptr, nullptr, &error));
-    TEST_ASSERT(text == "live");
-    TEST_ASSERT(store.seal("good", test_exec::seal(7U), &error));
-    TEST_ASSERT(!test_fs::exists(root / "session-good.log"));
-    TEST_ASSERT(test_fs::exists(root / "session-bad.tlv" / "blocker"));
-    TEST_ASSERT(store.seal("active", test_exec::seal(4U), &error));
-    TEST_ASSERT(read_text_file(root / "session-active.log") == "live");
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        TEST_ASSERT(store.open_session("bad", &opened, &error));
+        TEST_ASSERT(store.append("bad", 0U, "old", nullptr, &error));
+        TEST_ASSERT(store.seal("bad", test_exec::seal(3U), &error));
+        test_fs::remove_all(root / "session-bad.tlv");
+        test_fs::create_directories(root / "session-bad.tlv");
+        test_fs::write_file_bytes(
+            root / "session-bad.tlv" / "blocker",
+            "cannot unlink a nonempty directory"
+        );
+        TEST_ASSERT(store.open_session("active", &opened, &error));
+        TEST_ASSERT(store.open_session("good", &opened, &error));
+        TEST_ASSERT(store.append("good", 0U, "history", nullptr, &error));
+        // There are now three catalog entries. The oldest cannot be fully removed,
+        // but its failure must not make another archive's append/read/seal fail.
+        TEST_ASSERT(store.append("active", 0U, "live", nullptr, &error));
+        std::string text;
+        TEST_ASSERT(store.read("active", 0U, 32U, &text, nullptr, nullptr, nullptr, &error));
+        TEST_ASSERT(text == "live");
+        TEST_ASSERT(store.seal("good", test_exec::seal(7U), &error));
+        TEST_ASSERT(!test_fs::exists(root / "session-good.log"));
+        TEST_ASSERT(test_fs::exists(root / "session-bad.tlv" / "blocker"));
+        TEST_ASSERT(store.seal("active", test_exec::seal(4U), &error));
+        TEST_ASSERT(read_text_file(root / "session-active.log") == "live");
+    }
     test_fs::remove_all(root);
 }
 
@@ -561,17 +574,19 @@ void test_transcript_failed_rotation_removes_its_temporary_file() {
     test_fs::create_directories(root);
     TranscriptStore::Config config;
     config.dir = root.string();
-    TranscriptStore store(config);
-    TranscriptOpenResult opened;
-    std::string error;
-    TEST_ASSERT(store.open_session("broken", &opened, &error));
-    TEST_ASSERT(store.append("broken", 0U, "abcdef", nullptr, &error));
-    // Simulate an external truncation after the owner recorded the data. The
-    // rotation creates a temporary output, then encounters a real short read.
-    test_fs::write_file_bytes(root / "session-broken.log", "abc");
-    std::uint64_t freed = 0U;
-    TEST_ASSERT(!store.rotate_for_quota("broken", 2U, &freed, &error));
-    TEST_ASSERT(!test_fs::exists(root / "session-broken.log.tmp"));
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        TEST_ASSERT(store.open_session("broken", &opened, &error));
+        TEST_ASSERT(store.append("broken", 0U, "abcdef", nullptr, &error));
+        // Simulate an external truncation after the owner recorded the data. The
+        // rotation creates a temporary output, then encounters a real short read.
+        test_fs::write_file_bytes(root / "session-broken.log", "abc");
+        std::uint64_t freed = 0U;
+        TEST_ASSERT(!store.rotate_for_quota("broken", 2U, &freed, &error));
+        TEST_ASSERT(!test_fs::exists(root / "session-broken.log.tmp"));
+    }
     test_fs::remove_all(root);
 }
 
