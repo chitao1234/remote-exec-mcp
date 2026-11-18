@@ -108,6 +108,8 @@ fn typed_families_match_shared_binary_vectors() {
         assert_eq!(decode::<Error>(&bytes, 0).unwrap(), expected);
         assert_eq!(encode(&expected, 0).unwrap(), bytes);
         let domain = DomainError::from_wire(&expected);
+        assert_eq!(Error::from(&domain), expected);
+        assert_eq!(Error::from(domain.clone()), expected);
         assert_eq!(
             domain.details.get("future").unwrap().payload(),
             [0, 255, 17]

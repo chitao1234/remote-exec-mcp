@@ -172,25 +172,6 @@ fn process_exit(exit: SessionExit) -> Option<ProcessExit> {
     }
 }
 
-pub(crate) fn domain_to_wire(error: DomainError) -> remote_exec_proto::wire_contract::Error {
-    remote_exec_proto::wire_contract::Error {
-        kind: error.kind.as_str().to_string(),
-        code: error.code.to_string(),
-        message: error.message,
-        details: error.details,
-        retryable: error.retryable,
-        retry_after_ms: error.retry_after_ms,
-        target: error.target,
-        instance_id: error.instance_id,
-        operation: error.operation,
-        request_id: error.request_id,
-        system: error.system,
-        quota: error.quota,
-        transfer: error.transfer,
-        forward_cleanup: error.forward_cleanup,
-    }
-}
-
 /// Point-in-time capture state. Cheap to clone so callers never hold the log
 /// lock just to inspect offsets.
 #[derive(Debug, Clone, PartialEq)]
@@ -546,7 +527,7 @@ impl SessionOutput {
         let terminal = SourceTerminal {
             final_offset: self.state().total_bytes,
             outcome: SourceOutcome::CaptureFailed(CaptureFailure {
-                error: domain_to_wire(error),
+                error: error.into(),
                 process_exit,
             }),
             wall_time_ms: self.wall_time_ms(),

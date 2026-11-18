@@ -167,7 +167,7 @@ async fn send_read_failure(
 ) {
     let _ = sender
         .send(SessionEvent::ReadFailure(ExecReadFailure {
-            error: super::output_pump::domain_to_wire(error),
+            error: error.into(),
             known_terminal: output.state().terminal,
         }))
         .await;

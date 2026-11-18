@@ -429,6 +429,33 @@ impl fmt::Display for Error {
     }
 }
 
+impl From<Error> for crate::wire_contract::Error {
+    fn from(error: Error) -> Self {
+        Self {
+            kind: error.kind.as_str().into(),
+            code: error.code.to_string(),
+            message: error.message,
+            details: error.details,
+            retryable: error.retryable,
+            retry_after_ms: error.retry_after_ms,
+            target: error.target,
+            instance_id: error.instance_id,
+            operation: error.operation,
+            request_id: error.request_id,
+            system: error.system,
+            quota: error.quota,
+            transfer: error.transfer,
+            forward_cleanup: error.forward_cleanup,
+        }
+    }
+}
+
+impl From<&Error> for crate::wire_contract::Error {
+    fn from(error: &Error) -> Self {
+        error.clone().into()
+    }
+}
+
 impl std::error::Error for Error {}
 
 #[cfg(test)]

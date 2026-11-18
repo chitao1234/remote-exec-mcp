@@ -1608,12 +1608,13 @@ mod tests {
         let seal = TranscriptSeal {
             completion: BrokerCompletion::SourceLost(ExecSourceLost {
                 reason: ExecLossReason::ReplayUnavailable,
-                error: Some(super::super::session::output_pump::domain_to_wire(
+                error: Some(
                     remote_exec_proto::error::Error::new(
                         remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
                         "replay unavailable",
-                    ),
-                )),
+                    )
+                    .into(),
+                ),
                 known_terminal: Some(SourceTerminal {
                     final_offset: 8,
                     outcome: SourceOutcome::Exited(ProcessExit::Code(23)),
