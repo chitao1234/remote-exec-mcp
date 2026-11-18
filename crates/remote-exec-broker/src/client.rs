@@ -40,6 +40,20 @@ struct McpBrokerClient {
 }
 
 impl RemoteExecClient {
+    /// Close the client and wait for work owned by its broker runtime.
+    pub async fn close(&mut self) -> anyhow::Result<()> {
+        match &mut self.transport {
+            ClientTransport::Direct(client) => {
+                crate::port_forward::close_all(&client.state.port_forwards).await;
+                client.state.shutdown_connections().await;
+            }
+            ClientTransport::Mcp(client) => {
+                client.service.close().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn connect(connection: Connection) -> anyhow::Result<Self> {
         let transport = match connection {
             Connection::Config { config_path } => {

@@ -41,6 +41,7 @@ async fn polling_captured_output_does_not_require_a_session_metadata_write() {
     assert!(!polled.is_error, "{}", polled.text_output);
     assert_eq!(polled.structured_content["status"], "running");
     fixture.finish_exec_session();
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -80,6 +81,7 @@ async fn transcript_open_timeout_keeps_the_endpoint_usable_without_starting_a_pr
     assert_eq!(fixture.exec_start_calls().await, 1);
     assert!(fixture.transcript_open_count() >= 2);
     fixture.finish_exec_session();
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -94,7 +96,7 @@ async fn cancelling_transcript_setup_releases_admission_before_the_request_deadl
             )
             .await;
         let ready = support::test_helpers::poll_until_ready(
-            100,
+            Duration::from_secs(1),
             Duration::from_millis(10),
             || async { fixture.transcript_open_count() >= expected },
             || false,
@@ -120,6 +122,7 @@ async fn cancelling_transcript_setup_releases_admission_before_the_request_deadl
     assert_eq!(recovered.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
     fixture.finish_exec_session();
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -135,7 +138,7 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
     let session_id = started.structured_content["session_id"].as_str().unwrap();
     let path = started.structured_content["output_path"].as_str().unwrap();
     let retried = support::test_helpers::poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         // Reopening can prove the first write committed even though its ACK
         // was lost. That range need not be sent or written a second time.
@@ -190,6 +193,7 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
         tokio::fs::read_to_string(path).await.unwrap(),
         "readypoll output"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -223,7 +227,7 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
         let path = result.structured_content["output_path"].as_str().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"END");
         let retired = poll_until_ready(
-            100,
+            Duration::from_secs(1),
             Duration::from_millis(10),
             || async { !fixture.exec_session_active() },
             || false,
@@ -239,6 +243,7 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
             0,
             "correct logical capture must not replay the same tail"
         );
+        fixture.shutdown().await;
     }
 }
 
@@ -282,7 +287,7 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
         use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
         assert_eq!(
             poll_until_ready(
-                100,
+                std::time::Duration::from_secs(1),
                 std::time::Duration::from_millis(10),
                 || async { !fixture.exec_session_active() },
                 || false
@@ -299,6 +304,7 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
             .await;
         assert_eq!(next.structured_content["status"], "exited");
         assert_eq!(next.structured_content["next_offset"], 103);
+        fixture.shutdown().await;
     }
 }
 
@@ -349,7 +355,7 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
         );
         assert!(failed.text_output.contains("storage failed"));
         let waiting = poll_until_ready(
-            100,
+            Duration::from_secs(1),
             Duration::from_millis(10),
             || async { fixture.exec_release_calls() >= 2 },
             || false,
@@ -386,7 +392,7 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
         );
         fixture.unblock_exec_release();
         let released = poll_until_ready(
-            100,
+            Duration::from_secs(1),
             Duration::from_millis(10),
             || async { !fixture.exec_session_active() },
             || false,
@@ -406,6 +412,7 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
         .expect("archive failure must release admission without restarting broker");
         assert_eq!(recovered.structured_content["status"], "exited");
         assert_eq!(recovered.structured_content["next_offset"], 103);
+        fixture.shutdown().await;
     }
 }
 
@@ -430,7 +437,7 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
     assert_eq!(result.structured_content["output"], "");
     assert_eq!(result.structured_content["exit_code"], 0);
     let retried = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async { fixture.exec_release_calls() >= 2 },
         || false,
@@ -452,7 +459,7 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
     let state_path = config.state_dir().join("sessions.tlv");
     assert_eq!(
         poll_until_ready(
-            200,
+            Duration::from_secs(2),
             Duration::from_millis(10),
             || async {
                 let bytes = tokio::fs::read(&state_path).await.unwrap();
@@ -494,11 +501,12 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
     }
     fixture.unblock_exec_release();
     let released = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async { !fixture.exec_session_active() },
         || false,
     )
     .await;
     assert_eq!(released, ReadinessWaitOutcome::Ready);
+    fixture.shutdown().await;
 }

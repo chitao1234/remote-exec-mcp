@@ -20,6 +20,13 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub async fn shutdown(mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), self.client.close())
+            .await
+            .expect("broker fixture shutdown exceeded 15s")
+            .expect("broker fixture shutdown failed");
+    }
+
     pub fn block_transcript(
         &self,
         kind: Option<remote_exec_proto::generated::contract::MessageKind>,

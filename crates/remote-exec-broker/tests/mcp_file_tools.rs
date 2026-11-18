@@ -26,6 +26,7 @@ async fn hidden_file_tools_are_not_listed_by_default() {
     assert!(!names.contains("remote_read"));
     assert!(!names.contains("remote_write"));
     assert!(!names.contains("remote_edit"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -50,6 +51,7 @@ async fn legacy_mcp_tool_names_are_advertised_when_prefixing_is_disabled() {
     assert!(names.contains("exec_command"));
     assert!(!names.contains("remote_list_targets"));
     assert!(!names.contains("remote_exec_command"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -85,6 +87,7 @@ async fn hidden_file_tools_are_listed_when_enabled() {
             .and_then(|annotations| annotations.read_only_hint),
         Some(true)
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -146,6 +149,7 @@ async fn each_file_tool_can_be_enabled_without_exposing_the_others() {
                 _ => "before\n",
             }
         );
+        fixture.shutdown().await;
     }
 }
 
@@ -231,6 +235,7 @@ async fn enabled_file_read_formats_line_numbers_and_reminders() {
         result.text_output,
         "(offset out of range, file only has 3 lines)"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -284,6 +289,7 @@ async fn remote_file_tools_forward_configured_byte_limit() {
         fixture.last_file_edit_request().await.unwrap().max_bytes,
         1048576
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -309,6 +315,7 @@ async fn hidden_file_tools_route_local_relay_to_backing_remote() {
         fixture.last_file_read_request().await.unwrap().path,
         "/relay/file.txt"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -339,6 +346,7 @@ async fn remote_file_tools_reject_targets_without_file_capability() {
         assert!(fixture.last_file_read_request().await.is_none());
         assert!(fixture.last_file_write_request().await.is_none());
         assert!(fixture.last_file_edit_request().await.is_none());
+        fixture.shutdown().await;
     }
 }
 
@@ -385,6 +393,7 @@ async fn exposing_file_tools_does_not_enable_an_unconfigured_local_endpoint() {
         )
         .await;
     assert!(fixture.last_file_read_request().await.is_some());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -427,6 +436,7 @@ async fn enabled_file_write_creates_and_updates_files() {
         std::fs::read_to_string(fixture.local_workdir().join("created.txt")).unwrap(),
         "gamma\n"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -475,6 +485,7 @@ async fn enabled_file_edit_replaces_unique_or_all_matches() {
         std::fs::read_to_string(file_path).unwrap(),
         "green blue green\n"
     );
+    fixture.shutdown().await;
 }
 
 fn hidden_file_tools_config() -> &'static str {

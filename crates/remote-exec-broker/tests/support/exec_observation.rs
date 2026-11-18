@@ -24,7 +24,7 @@ pub async fn wait_for_session_record(
             .unwrap();
     let path = config.state_dir().join("sessions.tlv");
     let outcome = poll_until_ready(
-        1000,
+        Duration::from_secs(10),
         Duration::from_millis(10),
         || async { predicate(&record(&path, session_id).await) },
         || false,

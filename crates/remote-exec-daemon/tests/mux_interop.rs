@@ -1,43 +1,54 @@
+#![cfg(unix)]
+
 #[path = "support/mod.rs"]
 mod support;
 
 use std::path::PathBuf;
 use std::process::Stdio;
 
-fn cpp_mux_client_binary() -> Option<PathBuf> {
+fn cpp_mux_client_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("REMOTE_EXEC_CPP_MUX_CLIENT").map(PathBuf::from) {
-        return path.exists().then_some(path);
+        assert!(
+            path.is_file(),
+            "REMOTE_EXEC_CPP_MUX_CLIENT is not a file: {}",
+            path.display()
+        );
+        return path;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../remote-exec-daemon-cpp/build/test_mux_connection");
-    path.exists().then_some(path)
+    assert!(
+        path.is_file(),
+        "build the POSIX C++ mux client with make test-host-mux-connection or set REMOTE_EXEC_CPP_MUX_CLIENT: {}",
+        path.display()
+    );
+    path
 }
 
 #[tokio::test]
+#[ignore = "requires the built POSIX C++ mux client; run this target with --ignored"]
 async fn cpp_mux_client_interops_with_rust_daemon() {
-    let Some(client) = cpp_mux_client_binary() else {
-        eprintln!(
-            "skipping C++ mux client interop: build \
-             crates/remote-exec-daemon-cpp with `make test-host-mux-connection` \
-             or set REMOTE_EXEC_CPP_MUX_CLIENT"
-        );
-        return;
-    };
+    let client = cpp_mux_client_binary();
 
     let target = "cpp-mux-interop-rust-daemon";
     let fixture = support::spawn::spawn_daemon(target).await;
     let tcp_echo = support::spawn_tcp_echo_with_summary().await;
     let udp_echo = support::spawn_udp_echo().await;
-    let output = tokio::process::Command::new(&client)
-        .arg("--client")
-        .arg(fixture.addr.to_string())
-        .arg(target)
-        .arg(tcp_echo.to_string())
-        .arg(udp_echo.to_string())
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .expect("run C++ mux client");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new(&client)
+            .arg("--client")
+            .arg(fixture.addr.to_string())
+            .arg(target)
+            .arg(tcp_echo.to_string())
+            .arg(udp_echo.to_string())
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("C++ mux client did not finish within its scenario deadline")
+    .expect("run C++ mux client");
 
     assert!(
         output.status.success(),

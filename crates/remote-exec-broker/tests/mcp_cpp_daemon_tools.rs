@@ -18,12 +18,10 @@ yield_time_write_stdin_input_max_ms = 5000\n\
 yield_time_write_stdin_input_min_ms = 1\n";
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn public_tools_smoke_against_real_cpp_daemon() {
-    let Some(fixture) =
-        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
-    else {
-        return;
-    };
+    let fixture =
+        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await;
 
     let supports_pty = assert_list_targets_smoke(&fixture).await;
     assert_exec_command_smoke(&fixture).await;
@@ -31,6 +29,7 @@ async fn public_tools_smoke_against_real_cpp_daemon() {
     assert_apply_patch_smoke(&fixture).await;
     assert_view_image_smoke(&fixture).await;
     assert_transfer_files_smoke(&fixture).await;
+    fixture.shutdown().await;
 }
 
 async fn assert_list_targets_smoke(fixture: &CppDaemonBrokerFixture) -> bool {
@@ -115,13 +114,10 @@ async fn assert_exec_command_smoke(fixture: &CppDaemonBrokerFixture) {
 
 #[cfg(not(windows))]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn reverse_registration_preserves_control_characters_in_the_target() {
     let target = "builder\twith\rcarriage\u{7}\u{c}controls\\and\"quotes";
-    let Some(fixture) =
-        support::cpp_daemon::CppReverseBrokerFixture::spawn_with_target(target).await
-    else {
-        return;
-    };
+    let fixture = support::cpp_daemon::CppReverseBrokerFixture::spawn_with_target(target).await;
     let result = fixture
         .client
         .call_tool(
@@ -141,16 +137,15 @@ async fn reverse_registration_preserves_control_characters_in_the_target() {
     assert_eq!(result.structured_content["target"], target);
     assert_eq!(result.structured_content["output"], "reverse-tlv-ok");
     assert_eq!(result.structured_content["exit_code"], 0);
+    fixture.shutdown().await;
 }
 
 #[cfg(not(windows))]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn exec_drains_late_output_before_reporting_exit() {
-    let Some(fixture) =
-        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await
-    else {
-        return;
-    };
+    let fixture =
+        CppDaemonBrokerFixture::spawn_mux_with_daemon_config(FAST_YIELD_DAEMON_CONFIG).await;
     // The shell exits before its child closes stdout, leaving an exited process
     // whose session must remain pollable until the child's output is drained.
     let mut result = fixture
@@ -194,14 +189,14 @@ async fn exec_drains_late_output_before_reporting_exit() {
             .unwrap();
     }
     assert_eq!(output, "before-exit\nafter-exit\n");
+    fixture.shutdown().await;
 }
 
 #[cfg(not(windows))]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn exec_completes_when_output_closes_before_process_exit() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let result = fixture
         .client
         .call_tool(
@@ -221,14 +216,14 @@ async fn exec_completes_when_output_closes_before_process_exit() {
     assert!(result.structured_content["session_id"].is_null());
     assert_eq!(result.structured_content["exit_code"], 7);
     assert_eq!(result.structured_content["output"], "final-output\n");
+    fixture.shutdown().await;
 }
 
 #[cfg(not(windows))]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_pty_preserves_nonzero_exit_status() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let result = fixture
         .client
         .call_tool(
@@ -253,14 +248,14 @@ async fn cpp_pty_preserves_nonzero_exit_status() {
             .unwrap()
             .contains("pty-final")
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn exec_accepts_a_custom_windows_shell_executable_name() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = std::env::var_os("COMSPEC").expect("Windows test host should provide COMSPEC");
     let shell = fixture.daemon_workdir().join("custom shell.exe");
     std::fs::copy(source, &shell).unwrap();
@@ -287,11 +282,31 @@ async fn exec_accepts_a_custom_windows_shell_executable_name() {
             .unwrap()
             .contains("custom-shell-ok")
     );
+    fixture.shutdown().await;
 }
 
 async fn assert_write_stdin_smoke(fixture: &CppDaemonBrokerFixture, supports_pty: bool) {
     if !supports_pty {
-        eprintln!("skipping interactive stdin smoke: C++ daemon does not advertise PTY support");
+        let unsupported = fixture
+            .client
+            .call_tool(
+                "exec_command",
+                &serde_json::json!({
+                    "target": CPP_TARGET,
+                    "cmd": stdin_command(),
+                    "shell": test_shell(),
+                    "login": false,
+                    "tty": true,
+                    "yield_time_ms": 1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(unsupported.is_error, "{}", unsupported.text_output);
+        assert_eq!(
+            unsupported.structured_content["error"]["code"],
+            "tty_unsupported"
+        );
         return;
     }
     let started = fixture
@@ -389,12 +404,11 @@ async fn assert_apply_patch_smoke(fixture: &CppDaemonBrokerFixture) {
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_patch_applies_the_daemon_write_sandbox() {
     let allowed = tempfile::tempdir().unwrap();
     let extra = format!("sandbox_write_allow = {}\n", allowed.path().display());
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(&extra).await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(&extra).await;
 
     let result = fixture
         .client
@@ -416,6 +430,7 @@ async fn cpp_patch_applies_the_daemon_write_sandbox() {
         result.text_output
     );
     assert!(!fixture.daemon_workdir().join("denied.txt").exists());
+    fixture.shutdown().await;
 }
 
 async fn assert_view_image_smoke(fixture: &CppDaemonBrokerFixture) {
@@ -531,13 +546,11 @@ max_read_bytes = 1048576\n";
 /// broker routing, the daemon capability gate, and the daemon's own
 /// read/write/edit semantics.
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn hidden_file_tools_work_against_real_cpp_daemon() {
-    let Some(fixture) =
+    let fixture =
         CppDaemonBrokerFixture::spawn_mux_with_broker_config(CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG)
-            .await
-    else {
-        return;
-    };
+            .await;
 
     // The daemon now advertises file tool protocol version 1, which is what
     // lets the broker route these tools to it at all.
@@ -679,6 +692,7 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
         "unexpected missing-file output: {}",
         missing.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(windows)]
@@ -722,24 +736,23 @@ fn test_shell() -> &'static str {
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn mux_public_tools_against_real_cpp_daemon() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
 
     let _ = assert_list_targets_smoke(&fixture).await;
     assert_exec_command_smoke(&fixture).await;
     assert_apply_patch_smoke(&fixture).await;
     assert_view_image_smoke(&fixture).await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
     use remote_exec_proto::public::ExecCommandInput;
 
-    let Some(fixture) = support::cpp_daemon::CppReverseBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = support::cpp_daemon::CppReverseBrokerFixture::spawn().await;
     assert!(
         fixture
             .rejecting_peer
@@ -769,20 +782,19 @@ async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
         "unexpected response: {}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(not(windows))]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn mux_cpp_daemon_streams_running_exec_output() {
     let transcript_dir = tempfile::tempdir().unwrap();
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_broker_config(&format!(
+    let fixture = CppDaemonBrokerFixture::spawn_mux_with_broker_config(&format!(
         "[exec_output]\ndir = \"{}\"\n",
         transcript_dir.path().display()
     ))
-    .await
-    else {
-        return;
-    };
+    .await;
 
     let started = fixture
         .client
@@ -842,4 +854,5 @@ async fn mux_cpp_daemon_streams_running_exec_output() {
         transcript.len(),
         std::fs::metadata(&output_path)
     );
+    fixture.shutdown().await;
 }

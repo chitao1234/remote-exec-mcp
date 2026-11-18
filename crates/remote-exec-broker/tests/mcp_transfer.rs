@@ -69,6 +69,7 @@ async fn transfer_files_is_listed_for_mcp_clients() {
             .iter()
             .any(|tool| tool.name.as_ref() == "remote_transfer_files")
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -110,6 +111,7 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
         result.structured_content["resolved_destination"]["path"],
         authorized_path(&destination)
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -125,6 +127,7 @@ async fn transfer_files_defaults_to_merge_overwrite() {
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new\n");
     assert_eq!(result.structured_content["replaced"], false);
     assert_eq!(result.structured_content["destination_state"], "merged");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -174,6 +177,7 @@ async fn transfer_files_into_directory_resolves_single_source_basename() {
         result.structured_content["committed_paths"],
         serde_json::json!([authorized_path(&destination.join("artifact.txt"))])
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -194,6 +198,7 @@ async fn transfer_files_auto_mode_treats_existing_directory_as_directory() {
         result.structured_content["resolved_destination"]["path"],
         authorized_path(&destination.join("source.txt"))
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -247,6 +252,7 @@ async fn transfer_files_excludes_matching_local_directory_entries() {
     assert!(!destination.join(".git").exists());
     assert!(!destination.join("src/a.rs").exists());
     assert_eq!(result.structured_content["source_type"], "directory");
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -283,6 +289,7 @@ async fn transfer_files_skips_local_special_files_with_warning() {
             .contains("Skipped unsupported transfer source entry")
     );
     std::fs::remove_file(&fifo).unwrap();
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -330,6 +337,7 @@ async fn transfer_files_bundles_multiple_local_sources_into_destination_director
     assert_eq!(result.structured_content["source_type"], "multiple");
     assert_eq!(result.structured_content["files_copied"], 2);
     assert_eq!(result.structured_content["directories_copied"], 1);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -392,6 +400,7 @@ async fn transfer_files_multi_source_replace_preserves_unrelated_destination_ent
     assert!(!destination.join("tree/stale/old.txt").exists());
     assert_eq!(result.structured_content["source_type"], "multiple");
     assert_eq!(result.structured_content["replaced"], true);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -412,6 +421,7 @@ async fn transfer_files_rejects_same_local_path_before_mutation() {
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "same\n");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -440,6 +450,7 @@ async fn transfer_files_rejects_public_compression_field() {
         .await;
 
     assert!(error.contains("unknown field `compression`"), "{error}");
+    fixture.shutdown().await;
 }
 
 #[cfg(not(windows))]
@@ -466,6 +477,7 @@ async fn transfer_files_rejects_windows_paths_for_unix_local_endpoints() {
         .await;
 
     assert!(error.contains("is not absolute"), "{error}");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -510,6 +522,7 @@ allow = {allow}
     assert!(error.contains("read access"), "{error}");
     assert_eq!(std::fs::read_to_string(&blocked_source).unwrap(), "hello\n");
     assert!(!allowed_destination.exists());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -531,6 +544,7 @@ async fn transfer_files_round_trips_a_large_file() {
         result.structured_content["resolved_destination"]["path"],
         authorized_path(&destination)
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -558,6 +572,7 @@ async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snap
     assert_eq!(partial["files"], 0);
     assert_eq!(partial["bytes"], 0);
     assert!(!destination.exists());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -595,6 +610,7 @@ async fn transfer_files_rejects_equivalent_local_file_before_truncating_eight_mi
         contents.len() as u64
     );
     assert_eq!(std::fs::read(&source).unwrap(), contents);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -630,6 +646,7 @@ async fn transfer_files_rejects_directory_overlap_before_creating_parent_or_prun
         assert_eq!(std::fs::read(nested.join("child.txt")).unwrap(), b"child");
         assert!(!tree.join("new-parent").exists());
     }
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -674,6 +691,7 @@ async fn transfer_files_replace_authorizes_denied_descendants_for_prune_and_type
             b"secret"
         );
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -699,6 +717,7 @@ async fn transfer_files_replaces_destination_symlink_without_writing_its_referen
         assert_eq!(std::fs::read(&destination).unwrap(), b"incoming");
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -730,6 +749,7 @@ async fn transfer_files_fail_treats_a_dangling_destination_symlink_as_existing()
             .is_symlink()
     );
     assert!(!referent.exists());
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -767,6 +787,7 @@ async fn transfer_files_replaces_a_symlink_to_source_directory_as_a_leaf() {
     assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
     std::fs::write(destination.join("keep.txt"), "independent").unwrap();
     assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -813,6 +834,7 @@ async fn transfer_files_follow_copies_sibling_aliases_and_rejects_an_ancestor_cy
         "{}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -836,6 +858,7 @@ async fn transfer_files_preserves_posix_backslash_components_and_root_names() {
         result.structured_content["committed_paths"],
         serde_json::json!([copied.display().to_string()])
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -879,6 +902,7 @@ async fn transfer_files_finalizes_readonly_directory_modes_after_children_and_re
     }
     support::transfer::restore_writable_directory(&source);
     support::transfer::restore_writable_directory(&source.join("nested"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -933,6 +957,7 @@ async fn transfer_files_counts_empty_entries_across_roots_and_keeps_limits_priva
         .call_tool("list_targets", serde_json::json!({}))
         .await;
     support::transfer::assert_no_transfer_limits(&targets.structured_content);
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -983,6 +1008,7 @@ async fn transfer_files_counts_preserved_symlinks_as_entries() {
         "{}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -1036,4 +1062,5 @@ async fn transfer_files_path_budget_counts_wire_utf8_bytes() {
     );
     assert!(result.structured_content["error"]["details"]["partial"].is_object());
     assert!(!root.join("e/éé").exists());
+    fixture.shutdown().await;
 }

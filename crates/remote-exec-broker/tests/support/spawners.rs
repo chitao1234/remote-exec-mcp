@@ -28,6 +28,12 @@ pub struct HttpBrokerFixture {
     _child: tokio::process::Child,
 }
 
+impl HttpBrokerFixture {
+    pub async fn shutdown(mut self) {
+        remote_exec_test_support::process::shutdown_child(&mut self._child).await;
+    }
+}
+
 pub struct BrokerConfigFixture {
     pub _tempdir: TempDir,
     pub config_path: PathBuf,
@@ -455,6 +461,7 @@ path = "/mcp"
     command.arg(&broker_config);
     apply_quiet_test_logging(&mut command, &[]);
     configure_streamable_http_broker_child(&mut command);
+    remote_exec_test_support::process::configure_process_group(&mut command);
     command.kill_on_drop(true);
     let mut child = command.spawn().unwrap();
     let broker_addr =

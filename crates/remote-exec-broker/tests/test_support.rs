@@ -8,6 +8,28 @@ mod blocking_child_process {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn normal_child_teardown_reports_unsuccessful_exit() {
+        use super::support::blocking_child_process::BlockingChildProcess;
+        use super::support::fixture::DummyClientHandler;
+
+        #[cfg(unix)]
+        let mut command = tokio::process::Command::new("/bin/sh");
+        #[cfg(unix)]
+        command.args(["-c", "exit 7"]);
+        #[cfg(windows)]
+        let mut command = tokio::process::Command::new("cmd.exe");
+        #[cfg(windows)]
+        command.args(["/C", "exit 7"]);
+        let transport = BlockingChildProcess::spawn(command).unwrap();
+        let running = rmcp::service::serve_directly(DummyClientHandler, transport, None);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), running.waiting())
+            .await
+            .expect("failed child teardown must finish")
+            .expect_err("transport close must expose unsuccessful child exit");
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
     async fn an_unpolled_request_is_written_before_a_later_cancellation() {
         let bytes = Arc::new(Mutex::new(Some(Vec::new())));
         let writer = spawn_writer(bytes.clone()).unwrap();

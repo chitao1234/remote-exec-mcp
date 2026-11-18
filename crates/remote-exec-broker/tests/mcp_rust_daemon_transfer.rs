@@ -36,6 +36,7 @@ async fn transfer_files_streams_from_local_to_remote_daemon() {
         "local payload\n"
     );
     assert_eq!(result.structured_content["files_copied"], 1);
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -69,6 +70,7 @@ async fn transfer_files_streams_from_remote_daemon_to_local() {
         "remote payload\n"
     );
     assert_eq!(result.structured_content["files_copied"], 1);
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -113,6 +115,7 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
         result.structured_content["resolved_destination"]["path"],
         destination.display().to_string()
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -159,6 +162,7 @@ async fn transfer_files_places_multiple_remote_sources_into_destination_director
     );
     assert_eq!(result.structured_content["source_type"], "multiple");
     assert_eq!(result.structured_content["files_copied"], 2);
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -195,6 +199,7 @@ async fn transfer_files_rejects_mixed_source_targets() {
         .await;
 
     assert!(error.contains("same target"), "{error}");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -254,6 +259,7 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
         std::fs::read_to_string(destination.join("second.txt")).unwrap(),
         "existing\n"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -293,4 +299,5 @@ async fn transfer_files_replace_removes_unwritten_remote_entries() {
     );
     assert!(!destination.join("stale").exists());
     assert_eq!(result.structured_content["replaced"], true);
+    cluster.shutdown().await;
 }

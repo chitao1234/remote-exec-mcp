@@ -11,7 +11,7 @@ use rmcp::{
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
-const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_EXIT_POLL: Duration = Duration::from_millis(10);
 
 pub struct BlockingChildProcess {
@@ -88,7 +88,7 @@ impl Transport<RoleClient> for BlockingChildProcess {
         let stdin = Arc::clone(&self.stdin);
         let child = Arc::clone(&self.child);
         async move {
-            tokio::task::spawn_blocking(move || {
+            let result: io::Result<()> = tokio::task::spawn_blocking(move || {
                 if let Ok(mut stdin) = stdin.lock() {
                     stdin.take();
                 }
@@ -101,7 +101,13 @@ impl Transport<RoleClient> for BlockingChildProcess {
                 Ok(())
             })
             .await
-            .map_err(join_error_to_io)?
+            .map_err(join_error_to_io)?;
+            // rmcp logs Transport::close errors without propagating them to
+            // RunningService::close. A fixture must fail when its child needed
+            // a kill fallback or exited unsuccessfully, so surface that failure
+            // through the service task's join result.
+            result.expect("broker fixture child must finish normal shutdown");
+            Ok(())
         }
     }
 }
@@ -191,12 +197,21 @@ fn write_message<W: Write>(
 fn wait_then_terminate_child(child: &mut std::process::Child) -> io::Result<()> {
     let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "broker fixture exited with {status}"
+                )))
+            };
         }
         if Instant::now() >= deadline {
             terminate_child(child);
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "broker fixture did not finish graceful shutdown within 10s",
+            ));
         }
         std::thread::sleep(CHILD_EXIT_POLL);
     }

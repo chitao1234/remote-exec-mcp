@@ -28,6 +28,7 @@ async fn apply_patch_returns_plain_text_without_structured_output() {
             .contains("Success. Updated the following files:")
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -57,6 +58,7 @@ async fn apply_patch_forwards_to_explicitly_enabled_insecure_http_target() {
             .patch,
         "*** Begin Patch\n*** Add File: hello.txt\n+hello xp\n*** End Patch\n"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -77,6 +79,7 @@ async fn malformed_patch_footer_is_rejected_by_stub_daemon() {
         error.contains("invalid patch footer"),
         "unexpected malformed patch footer error: {error}"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -131,6 +134,7 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
         && target["daemon_info"]["supports_apply_patch"] == serde_json::json!(false)
         && target["daemon_info"]["supports_file_tools"] == serde_json::json!(false)
         && target["daemon_info"]["supports_image_read"] == serde_json::json!(false)));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -148,6 +152,7 @@ async fn list_targets_omits_structured_content_when_broker_disables_it() {
     );
     assert!(result.text_output.contains("- local:"));
     assert_eq!(result.structured_content, serde_json::Value::Null);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -161,6 +166,7 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
         "- builder-a: healthy, windows/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=no, forward_ports=no"
     ));
     assert!(result.text_output.contains("- local:"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -180,6 +186,7 @@ async fn list_targets_reports_port_forward_support() {
         "unexpected text: {}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -210,6 +217,7 @@ async fn list_targets_includes_enabled_local_target() {
         "unexpected text output: {}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -236,6 +244,7 @@ async fn apply_patch_runs_against_enabled_local_target() {
         std::fs::read_to_string(workdir.join("hello.txt")).unwrap(),
         "hello local\n"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -281,6 +290,7 @@ async fn local_relay_routes_patch_and_image_to_backing_remote() {
         .await;
     assert_eq!(image.structured_content["target"], "local");
     assert_eq!(image.raw_content[0]["type"], "input_image");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -313,6 +323,7 @@ async fn apply_patch_local_target_preserves_earlier_updates_after_later_failure(
     assert!(result.text_output.contains(" tool=remote_apply_patch "));
     assert!(result.text_output.contains(" target=local: "));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after\n");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -346,6 +357,7 @@ async fn apply_patch_local_target_can_autodetect_existing_target_encoding_when_e
         std::fs::read(path).unwrap(),
         utf16le_bom_bytes("hello local\r\nworld\r\n")
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -369,6 +381,7 @@ async fn view_image_returns_input_image_content_and_structured_content() {
     );
     assert_eq!(result.structured_content["target"], DEFAULT_TEST_TARGET);
     assert_eq!(result.structured_content["detail"], "original");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -392,6 +405,7 @@ async fn view_image_reads_from_enabled_local_target() {
     assert_eq!(result.raw_content[0]["type"], "input_image");
     assert_eq!(result.structured_content["target"], "local");
     assert_eq!(result.structured_content["detail"], "original");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -415,6 +429,7 @@ async fn view_image_keeps_input_image_content_when_broker_disables_structured_co
         "data:image/png;base64,AAAA"
     );
     assert_eq!(result.structured_content, serde_json::Value::Null);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -452,6 +467,7 @@ async fn view_image_returns_text_only_errors_without_input_image_content() {
             "text": result.text_output
         })]
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -487,6 +503,7 @@ async fn view_image_invalid_detail_matches_daemon_message() {
         Some(DEFAULT_TEST_TARGET),
         "view_image.detail only supports `original`; omit `detail` for default resized behavior, got `low`",
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -512,6 +529,7 @@ async fn list_targets_is_advertised_as_read_only() {
             .and_then(|annotations| annotations.read_only_hint),
         Some(true)
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -537,6 +555,7 @@ async fn view_image_is_advertised_as_read_only() {
             .and_then(|annotations| annotations.read_only_hint),
         Some(true)
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -568,6 +587,7 @@ async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_s
         assert_eq!(result.structured_content["error"]["kind"], "unsupported");
         assert_eq!(result.structured_content["error"]["code"], code);
     }
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -581,4 +601,5 @@ async fn list_targets_reads_connection_snapshot_without_network_requests() {
         assert!(listed.structured_content["targets"][0]["daemon_info"].is_object());
     }
     assert_eq!(fixture.target_info_call_count().await, metadata_before);
+    fixture.shutdown().await;
 }

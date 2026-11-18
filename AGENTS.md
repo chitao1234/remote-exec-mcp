@@ -395,18 +395,19 @@ Focused Rust commands:
 - `cargo test -p remote-exec-daemon --test image_rpc`
 - `cargo test -p remote-exec-daemon --test mux_transfer`
 - `cargo test -p remote-exec-daemon --test mux_forward`
-- `cargo test -p remote-exec-daemon --test mux_interop`
+- `cargo test -p remote-exec-daemon --test mux_interop -- --ignored` (POSIX C++ client)
 - `cargo test -p remote-exec-daemon --test health`
 - `cargo test -p remote-exec-broker --test mcp_exec`
 - `cargo test -p remote-exec-broker --test mcp_assets`
 - `cargo test -p remote-exec-broker --test mcp_transfer`
 - `cargo test -p remote-exec-broker --test mcp_rust_daemon_transfer`
-- `cargo test -p remote-exec-broker --test mcp_cpp_daemon_transfer`
+- `cargo test -p remote-exec-broker --test mcp_cpp_daemon_tools -- --ignored`
+- `cargo test -p remote-exec-broker --test mcp_cpp_daemon_transfer -- --ignored`
 - `cargo test -p remote-exec-broker --test mcp_forward_limits`
-- `cargo test -p remote-exec-broker --test mcp_forward_ports_cpp`
+- `cargo test -p remote-exec-broker --test mcp_forward_ports_cpp -- --ignored`
 - `cargo test -p remote-exec-broker --test mcp_cli`
 - `cargo test -p remote-exec-broker --test mcp_http`
-- `cargo test -p remote-exec-broker --test mcp_tls`
+- `cargo test -p remote-exec-broker --test mcp_tls -- --ignored` (TLS-enabled C++ daemon)
 - `cargo test -p remote-exec-broker --test multi_target -- --nocapture`
 - `cargo test -p remote-exec-admin --test dev_init`
 - `cargo test -p remote-exec-admin --test certs_issue`

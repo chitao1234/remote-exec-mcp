@@ -221,10 +221,11 @@ fn available_windows_git_bash_path() -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
-/// Returns whether git bash is installed on this Windows host.
 #[cfg(windows)]
-fn skip_unless_git_bash() -> bool {
-    available_windows_git_bash_path().is_some()
+fn require_git_bash() -> String {
+    available_windows_git_bash_path().expect(
+        "these ignored Windows tests require installed Git Bash; install it before running exec_rpc with --ignored",
+    )
 }
 
 #[cfg(windows)]

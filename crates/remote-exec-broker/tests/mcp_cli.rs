@@ -464,6 +464,7 @@ async fn remote_exec_cli_forward_ports_opens_lists_and_closes_local_tcp_forward(
         close_response["structured_content"]["forwards"][0]["phase"],
         "closed"
     );
+    fixture.shutdown().await;
 }
 
 async fn enable_file_tools(config_path: &std::path::Path) {

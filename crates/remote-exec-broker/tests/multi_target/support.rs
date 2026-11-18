@@ -24,6 +24,14 @@ pub struct ClusterFixture {
     pub daemon_b: DaemonFixture,
 }
 
+impl ClusterFixture {
+    pub async fn shutdown(mut self) {
+        self.broker.stop().await;
+        self.daemon_a.stop().await;
+        self.daemon_b.stop().await;
+    }
+}
+
 pub async fn spawn_cluster() -> ClusterFixture {
     let daemon_a = DaemonFixture::spawn(DEFAULT_TEST_TARGET).await;
     let daemon_b = DaemonFixture::spawn("builder-b").await;
@@ -330,6 +338,7 @@ impl HttpBrokerFixture {
         command.arg(&config_path);
         apply_quiet_test_logging(&mut command);
         shared::streamable_http_child::configure_streamable_http_broker_child(&mut command);
+        remote_exec_test_support::process::configure_process_group(&mut command);
         command.kill_on_drop(true);
         let mut child = command.spawn().unwrap();
         let broker_addr = shared::streamable_http_child::wait_for_streamable_http_bound_addr(
@@ -602,7 +611,7 @@ impl DaemonFixture {
         self.start_on_listener(listener).await;
     }
 
-    async fn stop(&mut self) {
+    pub async fn stop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

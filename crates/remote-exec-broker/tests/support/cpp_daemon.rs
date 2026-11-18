@@ -1,6 +1,4 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::time::Duration;
 
 use remote_exec_broker::{Connection, RemoteExecClient, ToolResponse};
@@ -35,7 +33,6 @@ pub const CPP_MUX_TARGET_B: &str = "builder-cpp-b";
 
 const CPP_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const CPP_READY_POLL: Duration = Duration::from_millis(50);
-static MISSING_CPP_DAEMON_WARNING: Once = Once::new();
 
 // Every broker fixture owns its transcript directory as well as its state.
 // Concurrent fixtures must not load/rotate the operator's default store.
@@ -73,11 +70,20 @@ pub struct CppDaemonBrokerFixture {
 }
 
 impl CppDaemonBrokerFixture {
-    pub async fn spawn() -> Option<Self> {
+    pub async fn shutdown(mut self) {
+        tokio::time::timeout(Duration::from_secs(15), self.client.close())
+            .await
+            .expect("C++ fixture broker shutdown timed out")
+            .unwrap();
+        remote_exec_test_support::process::shutdown_child(&mut self.daemon).await;
+        self.proxy.stop();
+    }
+
+    pub async fn spawn() -> Self {
         Self::spawn_mux().await
     }
 
-    pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
+    pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Self {
         Self::spawn_mux_with_daemon_config(extra_daemon_config).await
     }
 
@@ -86,17 +92,17 @@ impl CppDaemonBrokerFixture {
     pub async fn spawn_with_daemon_and_broker_config(
         extra_daemon_config: &str,
         extra_broker_config: &str,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::spawn_with_transport(extra_daemon_config, extra_broker_config, None, None, None).await
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_tls() -> Option<Self> {
+    pub async fn spawn_tls() -> Self {
         Self::spawn_tls_with_daemon_config("").await
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_tls_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
+    pub async fn spawn_tls_with_daemon_config(extra_daemon_config: &str) -> Self {
         let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../remote-exec-daemon-cpp/tests/fixtures/tls");
         let certs = TestCerts {
@@ -110,7 +116,7 @@ impl CppDaemonBrokerFixture {
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_tls_with_principals(broker_id: &str, daemon_id: &str) -> Option<Self> {
+    pub async fn spawn_tls_with_principals(broker_id: &str, daemon_id: &str) -> Self {
         Self::spawn_tls_with_principals_and_allowlist(broker_id, broker_id, daemon_id, broker_id)
             .await
     }
@@ -121,7 +127,7 @@ impl CppDaemonBrokerFixture {
         certificate_broker_id: &str,
         daemon_id: &str,
         allowed_brokers: &str,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::spawn_tls_with_principals_using(
             broker_id,
             certificate_broker_id,
@@ -138,7 +144,7 @@ impl CppDaemonBrokerFixture {
         certificate_broker_id: &str,
         daemon_id: &str,
         allowed_brokers: &str,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::spawn_tls_with_principals_using(
             broker_id,
             certificate_broker_id,
@@ -156,8 +162,8 @@ impl CppDaemonBrokerFixture {
         daemon_id: &str,
         allowed_brokers: &str,
         write_certs: TestCertWriter,
-    ) -> Option<Self> {
-        let cert_dir = tempfile::tempdir().ok()?;
+    ) -> Self {
+        let cert_dir = tempfile::tempdir().expect("create certificate fixture directory");
         let spec = remote_exec_pki::DevInitSpec {
             broker_id: Some(certificate_broker_id.to_string()),
             ca_common_name: "remote-exec-ca".to_string(),
@@ -180,21 +186,21 @@ impl CppDaemonBrokerFixture {
         .await
     }
 
-    pub async fn spawn_mux() -> Option<Self> {
+    pub async fn spawn_mux() -> Self {
         Self::spawn_with_transport("", "", None, None, None).await
     }
 
-    pub async fn spawn_mux_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
+    pub async fn spawn_mux_with_daemon_config(extra_daemon_config: &str) -> Self {
         Self::spawn_with_transport(extra_daemon_config, "", None, None, None).await
     }
 
     pub async fn spawn_mux_with_daemon_config_for_workdir(
         config: impl FnOnce(&Path) -> String,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::spawn_with_transport_config(config, "", None, None, None).await
     }
 
-    pub async fn spawn_mux_with_broker_config(extra_broker_config: &str) -> Option<Self> {
+    pub async fn spawn_mux_with_broker_config(extra_broker_config: &str) -> Self {
         Self::spawn_with_transport("", extra_broker_config, None, None, None).await
     }
 
@@ -205,7 +211,7 @@ impl CppDaemonBrokerFixture {
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
         expected_daemon_id: Option<&str>,
         broker_id: Option<&str>,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::spawn_with_transport_config(
             |_| extra_daemon_config.to_string(),
             extra_broker_config,
@@ -226,15 +232,12 @@ impl CppDaemonBrokerFixture {
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
         expected_daemon_id: Option<&str>,
         broker_id: Option<&str>,
-    ) -> Option<Self> {
-        let daemon_binary = match cpp_daemon_binary() {
-            Some(path) => path,
-            None => {
-                warn_missing_cpp_daemon_executable();
-                return None;
-            }
-        };
+    ) -> Self {
+        let daemon_binary = cpp_daemon_binary();
         remote_exec_broker::install_crypto_provider().unwrap();
+
+        #[cfg(not(feature = "broker-tls"))]
+        let _ = expected_daemon_id;
 
         #[cfg(feature = "broker-tls")]
         let (cert_tempdir, certs) = tls
@@ -352,7 +355,7 @@ pty = "none"
         .await
         .unwrap();
 
-        Some(Self {
+        Self {
             _tempdir: tempdir,
             #[cfg(feature = "broker-tls")]
             _cert_tempdir: cert_tempdir,
@@ -361,7 +364,7 @@ pty = "none"
             daemon,
             daemon_workdir,
             local_workdir,
-        })
+        }
     }
 
     pub fn daemon_workdir(&self) -> &Path {
@@ -444,21 +447,25 @@ pub struct CppMuxPairBrokerFixture {
 }
 
 impl CppMuxPairBrokerFixture {
-    pub async fn spawn() -> Option<Self> {
+    pub async fn shutdown(mut self) {
+        tokio::time::timeout(Duration::from_secs(15), self.client.close())
+            .await
+            .expect("C++ pair broker shutdown timed out")
+            .unwrap();
+        for daemon in &mut self.daemons {
+            remote_exec_test_support::process::shutdown_child(daemon).await;
+        }
+        for proxy in &mut self.proxies {
+            proxy.stop();
+        }
+    }
+
+    pub async fn spawn() -> Self {
         Self::spawn_with_extra_config("", "").await
     }
 
-    pub async fn spawn_with_extra_config(
-        target_a_extra: &str,
-        target_b_extra: &str,
-    ) -> Option<Self> {
-        let daemon_binary = match cpp_daemon_binary() {
-            Some(path) => path,
-            None => {
-                warn_missing_cpp_daemon_executable();
-                return None;
-            }
-        };
+    pub async fn spawn_with_extra_config(target_a_extra: &str, target_b_extra: &str) -> Self {
+        let daemon_binary = cpp_daemon_binary();
         remote_exec_broker::install_crypto_provider().unwrap();
 
         let tempdir = tempfile::tempdir().unwrap();
@@ -526,13 +533,13 @@ impl CppMuxPairBrokerFixture {
         .await
         .unwrap();
 
-        Some(Self {
+        Self {
             _tempdir: tempdir,
             client,
             proxies,
             daemons,
             workdirs,
-        })
+        }
     }
 
     pub fn workdir(&self, index: usize) -> &Path {
@@ -665,14 +672,8 @@ pub struct CrashableCppDaemonBrokerFixture {
 }
 
 impl CrashableCppDaemonBrokerFixture {
-    pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Option<Self> {
-        let daemon_binary = match cpp_daemon_binary() {
-            Some(path) => path,
-            None => {
-                warn_missing_cpp_daemon_executable();
-                return None;
-            }
-        };
+    pub async fn spawn_with_daemon_config(extra_daemon_config: &str) -> Self {
+        let daemon_binary = cpp_daemon_binary();
         remote_exec_broker::install_crypto_provider().unwrap();
 
         let tempdir = tempfile::tempdir().unwrap();
@@ -745,13 +746,13 @@ path = "/mcp"
             .await
             .unwrap();
 
-        Some(Self {
+        Self {
             _tempdir: tempdir,
             broker_config,
             client,
             broker,
             daemon,
-        })
+        }
     }
 
     pub async fn kill_broker(&mut self) {
@@ -775,16 +776,24 @@ pub struct CppReverseBrokerFixture {
 }
 
 impl CppReverseBrokerFixture {
-    pub async fn spawn() -> Option<Self> {
+    pub async fn shutdown(mut self) {
+        tokio::time::timeout(Duration::from_secs(15), self.client.close())
+            .await
+            .expect("C++ reverse broker shutdown timed out")
+            .unwrap();
+        remote_exec_test_support::process::shutdown_child(&mut self.daemon).await;
+    }
+
+    pub async fn spawn() -> Self {
         Self::spawn_with_target(CPP_TARGET).await
     }
 
-    pub async fn spawn_with_target(target: &str) -> Option<Self> {
+    pub async fn spawn_with_target(target: &str) -> Self {
         Self::spawn_with_transport(target, None).await
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
+    pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Self {
         Self::spawn_with_transport(
             CPP_TARGET,
             Some((
@@ -797,7 +806,7 @@ impl CppReverseBrokerFixture {
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_rsa_tls(server_name: &str, require_broker_id: bool) -> Option<Self> {
+    pub async fn spawn_rsa_tls(server_name: &str, require_broker_id: bool) -> Self {
         Self::spawn_with_transport(
             CPP_TARGET,
             Some((server_name, require_broker_id, write_rsa_test_certs)),
@@ -809,14 +818,8 @@ impl CppReverseBrokerFixture {
         target: &str,
         #[cfg(feature = "broker-tls")] tls: Option<(&str, bool, TestCertWriter)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
-    ) -> Option<Self> {
-        let daemon_binary = match cpp_daemon_binary() {
-            Some(path) => path,
-            None => {
-                warn_missing_cpp_daemon_executable();
-                return None;
-            }
-        };
+    ) -> Self {
+        let daemon_binary = cpp_daemon_binary();
         remote_exec_broker::install_crypto_provider().unwrap();
 
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -831,8 +834,6 @@ impl CppReverseBrokerFixture {
         let daemon_config = tempdir.path().join("daemon-cpp.ini");
         let daemon_workdir = tempdir.path().join("daemon-workdir");
         std::fs::create_dir_all(&daemon_workdir).unwrap();
-        #[cfg(not(feature = "broker-tls"))]
-        let tls_settings: Option<(String, String, String, String)> = None;
         #[cfg(feature = "broker-tls")]
         let tls_settings = tls.map(|(server_name, require_broker_id, write_certs)| {
             let broker_id = "00000000-0000-4000-8000-0000000000a1";
@@ -870,15 +871,17 @@ impl CppReverseBrokerFixture {
             );
             (broker_identity, target_identity, broker_transport, daemon_transport)
         });
-        let (broker_identity, target_identity, broker_transport, daemon_transport) = tls_settings
-            .unwrap_or_else(|| {
-                (
-                    String::new(),
-                    String::new(),
-                    "transport = \"http\"\nallow_insecure_http = true\n".to_string(),
-                    "reverse_transport = http\nreverse_allow_insecure_http = true\n".to_string(),
-                )
-            });
+        let plain_settings = (
+            String::new(),
+            String::new(),
+            "transport = \"http\"\nallow_insecure_http = true\n".to_string(),
+            "reverse_transport = http\nreverse_allow_insecure_http = true\n".to_string(),
+        );
+        #[cfg(feature = "broker-tls")]
+        let (broker_identity, target_identity, broker_transport, daemon_transport) =
+            tls_settings.unwrap_or(plain_settings);
+        #[cfg(not(feature = "broker-tls"))]
+        let (broker_identity, target_identity, broker_transport, daemon_transport) = plain_settings;
         let broker_state_dir = super::test_helpers::toml_string(
             &tempdir.path().join("broker-state").display().to_string(),
         );
@@ -929,7 +932,7 @@ listen = "{reverse_addr}"
             daemon,
         };
         fixture.wait_until_ready(target).await;
-        Some(fixture)
+        fixture
     }
 
     async fn wait_until_ready(&self, target_name: &str) {
@@ -964,14 +967,18 @@ impl Drop for CppReverseBrokerFixture {
     }
 }
 
-fn cpp_daemon_binary() -> Option<PathBuf> {
+fn cpp_daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("REMOTE_EXEC_CPP_DAEMON").map(PathBuf::from) {
-        return path.exists().then_some(path);
+        assert!(
+            path.is_file(),
+            "REMOTE_EXEC_CPP_DAEMON is not a file: {}",
+            path.display()
+        );
+        return path;
     }
-
-    cpp_daemon_default_binaries()
-        .into_iter()
-        .find(|path| path.exists())
+    cpp_daemon_default_binaries().into_iter().find(|path| path.is_file()).expect(
+        "C++ integration tests require a built daemon; build remote-exec-daemon-cpp or set REMOTE_EXEC_CPP_DAEMON before running these ignored tests",
+    )
 }
 
 fn cpp_daemon_default_binaries() -> Vec<PathBuf> {
@@ -1018,6 +1025,7 @@ fn stage_cpp_daemon_companion(source: &Path, tempdir: &Path, file_name: &str) {
 }
 
 async fn spawn_cpp_daemon_process(command: &mut tokio::process::Command) -> tokio::process::Child {
+    remote_exec_test_support::process::configure_process_group(command);
     const ETXTBSY: i32 = 26;
     for attempt in 0..5 {
         match command.spawn() {
@@ -1086,49 +1094,4 @@ async fn wait_until_ready_mcp_http(url: &str) {
 
 fn cpp_config_path(path: &Path) -> String {
     path.display().to_string()
-}
-
-fn cpp_daemon_skip_message() -> String {
-    let default = cpp_daemon_default_binaries()
-        .into_iter()
-        .next()
-        .expect("at least one default C++ daemon path");
-    format!(
-        "set REMOTE_EXEC_CPP_DAEMON or build {} before running this test",
-        default.display()
-    )
-}
-
-fn warn_missing_cpp_daemon_executable() {
-    MISSING_CPP_DAEMON_WARNING.call_once(|| {
-        let env_path = std::env::var_os("REMOTE_EXEC_CPP_DAEMON")
-            .map(PathBuf::from)
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<not set>".to_string());
-        let default_paths = cpp_daemon_default_binaries()
-            .into_iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let message = format!(
-            "\n\
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n\
-!!! WARNING: SKIPPING REAL C++ DAEMON INTEGRATION TESTS                 !!!\n\
-!!!                                                                        !!!\n\
-!!! The remote-exec-daemon-cpp executable is not available. These Rust     !!!\n\
-!!! integration tests are being skipped instead of exercising the real     !!!\n\
-!!! C++ daemon.                                                           !!!\n\
-!!!                                                                        !!!\n\
-!!! REMOTE_EXEC_CPP_DAEMON = {env_path}\n\
-!!! default checked paths    = {default_paths}\n\
-!!!                                                                        !!!\n\
-!!! {skip_message}\n\
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n",
-            default_paths = default_paths,
-            skip_message = cpp_daemon_skip_message()
-        );
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(message.as_bytes());
-        let _ = stderr.flush();
-    });
 }

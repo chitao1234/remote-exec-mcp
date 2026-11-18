@@ -14,10 +14,9 @@ use support::{assert_stream_closed, spawn_tcp_echo, spawn_udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflicts() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn().await;
     let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -94,13 +93,13 @@ async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflict
     let close = fixture.close_forward(opened_forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_daemon() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn().await;
     let result = fixture
         .client
         .call_tool("list_targets", &serde_json::json!({}))
@@ -137,12 +136,14 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
             .get("port_forward_protocol_version")
             .is_none()
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn daemon_capacity_evicts_its_live_owner_without_deleting_broker_history() {
     for (global, owner) in [(2, 8), (8, 2)] {
-        let Some(fixture) = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(&format!(
+        let fixture = CppDaemonBrokerFixture::spawn_mux_with_daemon_config(&format!(
             "max_open_sessions = {global}\nmax_sessions_per_broker = {owner}\n\
 yield_time_exec_command_default_ms = 1\n\
 yield_time_exec_command_max_ms = 1000\n\
@@ -154,10 +155,7 @@ yield_time_write_stdin_input_default_ms = 1\n\
 yield_time_write_stdin_input_max_ms = 1000\n\
 yield_time_write_stdin_input_min_ms = 1\n"
         ))
-        .await
-        else {
-            return;
-        };
+        .await;
 
         let history = fixture
             .client
@@ -171,7 +169,7 @@ yield_time_write_stdin_input_min_ms = 1\n"
             .to_owned();
         let history_path = history.structured_content["output_path"].as_str().unwrap();
         let archived = support::test_helpers::poll_until_ready(
-            150,
+            Duration::from_millis(1500),
             Duration::from_millis(10),
             || async {
                 remote_exec_test_support::store_fixture::transcript_metadata(
@@ -290,14 +288,14 @@ yield_time_write_stdin_input_min_ms = 1\n"
             second_poll.text_output
         );
         assert_eq!(second_poll.structured_content["target"], "builder-cpp");
+        fixture.shutdown().await;
     }
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn().await;
     let echo_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -358,13 +356,13 @@ async fn broker_forwards_udp_datagrams_through_real_cpp_daemon_full_duplex() {
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
 
     let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
@@ -432,13 +430,13 @@ async fn cpp_mux_tcp_forward_between_two_daemons_relays_and_half_closes() {
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_on_the_same_daemon_relays() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
 
     let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
@@ -491,13 +489,13 @@ async fn cpp_mux_tcp_forward_on_the_same_daemon_relays() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
 
     let echo_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_socket.local_addr().unwrap();
@@ -559,18 +557,17 @@ async fn cpp_mux_udp_forward_between_two_daemons_relays_datagrams() {
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn_with_extra_config(
+    let fixture = CppMuxPairBrokerFixture::spawn_with_extra_config(
         "port_forward_max_active_tcp_streams = 1\n",
         "",
     )
-    .await
-    else {
-        return;
-    };
+    .await;
 
     let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
@@ -665,16 +662,15 @@ async fn cpp_mux_tcp_forward_rejects_streams_at_daemon_limit() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_udp_forward_reuses_bounded_peer_capacity_with_lru_eviction() {
-    let Some(fixture) =
+    let fixture =
         CppMuxPairBrokerFixture::spawn_with_extra_config("", "port_forward_max_udp_binds = 1\n")
-            .await
-    else {
-        return;
-    };
+            .await;
 
     let echo_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_socket.local_addr().unwrap();
@@ -739,13 +735,13 @@ async fn cpp_mux_udp_forward_reuses_bounded_peer_capacity_with_lru_eviction() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_recovers_on_the_same_listener_after_link_drop() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_tcp_echo().await;
 
     let open = fixture
@@ -805,13 +801,13 @@ async fn cpp_mux_tcp_forward_recovers_on_the_same_listener_after_link_drop() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_udp_forward_recovers_on_the_same_listener_after_link_drop() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_udp_echo().await;
 
     let open = fixture
@@ -867,13 +863,13 @@ async fn cpp_mux_udp_forward_recovers_on_the_same_listener_after_link_drop() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_tcp_echo().await;
 
     let open = fixture
@@ -935,13 +931,13 @@ async fn cpp_mux_tcp_forward_resets_active_streams_on_link_drop() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
-    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let mut fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_tcp_echo().await;
 
     let open = fixture
@@ -1040,13 +1036,13 @@ async fn cpp_mux_connect_side_link_loss_keeps_the_listen_listener() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_udp_echo().await;
 
     let open = fixture
@@ -1095,13 +1091,13 @@ async fn cpp_mux_connect_side_link_loss_recovers_udp_forward() {
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
-    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let mut fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_a = spawn_tcp_echo().await;
     let echo_b = spawn_tcp_echo().await;
 
@@ -1167,13 +1163,13 @@ async fn cpp_mux_reconnect_queue_does_not_stall_sibling_forward() {
     drop(flooded);
 
     fixture.start_target_proxy(1).await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
-    let Some(mut fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let mut fixture = CppMuxPairBrokerFixture::spawn().await;
     let echo_addr = spawn_tcp_echo().await;
 
     let open = fixture
@@ -1322,13 +1318,13 @@ async fn cpp_mux_close_during_connect_side_outage_releases_the_listener() {
                 .to_owned(),
         )
         .await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn cpp_mux_tcp_forward_reports_bind_conflict() {
-    let Some(fixture) = CppMuxPairBrokerFixture::spawn().await else {
-        return;
-    };
+    let fixture = CppMuxPairBrokerFixture::spawn().await;
 
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
@@ -1348,17 +1344,16 @@ async fn cpp_mux_tcp_forward_reports_bind_conflict() {
         open.structured_content["error"]["details"]["address_in_use"],
         occupied_addr.to_string()
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn real_cpp_daemon_releases_listener_after_broker_crash() {
-    let Some(mut fixture) = CrashableCppDaemonBrokerFixture::spawn_with_daemon_config(
+    let mut fixture = CrashableCppDaemonBrokerFixture::spawn_with_daemon_config(
         "broker_disconnect_ttl_seconds = 1\n",
     )
-    .await
-    else {
-        return;
-    };
+    .await;
 
     let open = fixture
         .client
@@ -1391,11 +1386,10 @@ async fn real_cpp_daemon_releases_listener_after_broker_crash() {
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 #[cfg(not(windows))]
-async fn windows_cpp_daemon_smoke() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn().await else {
-        return;
-    };
+async fn cpp_forward_capability_and_tcp_smoke() {
+    let fixture = CppDaemonBrokerFixture::spawn().await;
 
     let target_info = fixture
         .client
@@ -1421,29 +1415,7 @@ async fn windows_cpp_daemon_smoke() {
             .is_none()
     );
 
-    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = match echo_listener.accept().await {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                loop {
-                    let read = match stream.read(&mut buf).await {
-                        Ok(0) => return,
-                        Ok(read) => read,
-                        Err(_) => return,
-                    };
-                    if stream.write_all(&buf[..read]).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
+    let echo_addr = support::spawn_tcp_echo().await;
 
     let open = fixture.open_tcp_forward(&echo_addr.to_string()).await;
     assert!(!open.is_error, "open failed: {}", open.text_output);
@@ -1454,14 +1426,15 @@ async fn windows_cpp_daemon_smoke() {
     let mut stream = tokio::net::TcpStream::connect(&listen_endpoint)
         .await
         .unwrap();
-    stream.write_all(b"windows-cpp-forward").await.unwrap();
-    let mut echoed = [0u8; 19];
+    stream.write_all(b"cpp-forward").await.unwrap();
+    let mut echoed = [0u8; 11];
     stream.read_exact(&mut echoed).await.unwrap();
-    assert_eq!(&echoed, b"windows-cpp-forward");
+    assert_eq!(&echoed, b"cpp-forward");
 
     let close = fixture.close_forward(forward_id).await;
     assert!(!close.is_error, "close failed: {}", close.text_output);
     assert_eq!(close.structured_content["forwards"][0]["phase"], "closed");
+    fixture.shutdown().await;
 }
 
 fn exec_request(cmd: &str) -> ExecCommandInput {

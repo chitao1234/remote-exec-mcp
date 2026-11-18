@@ -13,6 +13,7 @@ async fn broker_executes_through_an_alternative_after_identity_rejection() {
         .await;
     assert_eq!(result.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -48,6 +49,7 @@ async fn broker_recovers_from_initial_identity_rejection_without_restart() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(fixture.exec_start_calls().await, 1);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -75,6 +77,7 @@ async fn broker_keeps_healthy_targets_available_when_one_target_is_down() {
         )
         .await;
     assert!(dead.contains("daemon") || dead.contains("connection"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -117,6 +120,7 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
         )
         .await;
     assert!(error.contains("unknown target `builder-a`"), "{error}");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -149,4 +153,5 @@ async fn request_failure_does_not_probe_for_daemon_instance_changes() {
         .call_tool("list_targets", serde_json::json!({}))
         .await;
     assert!(after.structured_content["targets"][0]["daemon_info"].is_object());
+    fixture.shutdown().await;
 }

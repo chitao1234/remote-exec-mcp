@@ -5,10 +5,9 @@ use remote_exec_broker::ToolResponse;
 use support::cpp_daemon::{CPP_TARGET, CppDaemonBrokerFixture};
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_streams_directory_over_cpp_mux() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
 
     let source = fixture.daemon_workdir().join("source-tree");
     let destination = fixture.daemon_workdir().join("copied-tree");
@@ -46,13 +45,13 @@ async fn transfer_files_streams_directory_over_cpp_mux() {
     );
     assert_eq!(result.structured_content["files_copied"], 2);
     assert_eq!(result.structured_content["directories_copied"], 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_replaces_existing_directory_over_cpp_mux() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
 
     let source = fixture.daemon_workdir().join("source-tree");
     let destination = fixture.daemon_workdir().join("copied-tree");
@@ -90,6 +89,7 @@ async fn transfer_files_replaces_existing_directory_over_cpp_mux() {
     );
     assert!(!destination.join("stale").exists());
     assert_eq!(result.structured_content["replaced"], true);
+    fixture.shutdown().await;
 }
 
 fn assert_tool_ok(result: &ToolResponse, tool: &str) {
@@ -98,10 +98,9 @@ fn assert_tool_ok(result: &ToolResponse, tool: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn skipped_entry_diagnostics_do_not_hide_a_completed_transfer() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     // Exercise both Rust host and C++ exporters through the public broker tool.
     for target in ["local", CPP_TARGET] {
         let source = fixture.daemon_workdir().join(format!("warnings-{target}"));
@@ -146,14 +145,14 @@ async fn skipped_entry_diagnostics_do_not_hide_a_completed_transfer() {
         );
         assert!(result.text_output.contains("additional transfer warnings"));
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_preserves_symlinks_over_cpp_mux() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
 
     let source = fixture.daemon_workdir().join("source-tree");
     let destination = fixture.daemon_workdir().join("copied-tree");
@@ -194,13 +193,13 @@ async fn transfer_files_preserves_symlinks_over_cpp_mux() {
         std::path::PathBuf::from("top.txt")
     );
     assert_eq!(result.structured_content["files_copied"], 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_rejects_equivalent_roots_before_mutation() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let root = fixture.daemon_workdir();
     let source = root.join("source.bin");
     let contents = vec![0x63; 256 * 1024];
@@ -237,22 +236,20 @@ async fn transfer_files_cpp_rejects_equivalent_roots_before_mutation() {
     assert_eq!(std::fs::read(&source).unwrap(), contents);
     assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
     assert!(!tree.join("new-parent").exists());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_replace_preserves_denied_descendants() {
-    let Some(fixture) =
-        CppDaemonBrokerFixture::spawn_mux_with_daemon_config_for_workdir(|workdir| {
-            format!(
-                "sandbox_write_deny = {};{}\n",
-                workdir.join("pruned/protected").display(),
-                workdir.join("type-change/protected").display()
-            )
-        })
-        .await
-    else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux_with_daemon_config_for_workdir(|workdir| {
+        format!(
+            "sandbox_write_deny = {};{}\n",
+            workdir.join("pruned/protected").display(),
+            workdir.join("type-change/protected").display()
+        )
+    })
+    .await;
     let root = fixture.daemon_workdir();
     let source_tree = fixture.local_workdir().join("source-tree");
     std::fs::create_dir_all(&source_tree).unwrap();
@@ -290,14 +287,14 @@ async fn transfer_files_cpp_replace_preserves_denied_descendants() {
             b"secret"
         );
     }
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_replaces_symlink_leaf_and_fail_preserves_dangling_link() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = fixture.local_workdir().join("source.txt");
     let outside = fixture.local_workdir().join("outside.txt");
     std::fs::write(&source, "incoming").unwrap();
@@ -363,14 +360,14 @@ async fn transfer_files_cpp_replaces_symlink_leaf_and_fail_preserves_dangling_li
             .is_symlink()
     );
     assert!(!referent.exists());
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_followed_root_file_delivers_the_whole_target() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = fixture.daemon_workdir().join("link");
     let target = fixture.daemon_workdir().join("target");
     let contents = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -394,14 +391,14 @@ async fn transfer_files_cpp_followed_root_file_delivers_the_whole_target() {
     assert_tool_ok(&result, "transfer_files");
     assert_eq!(std::fs::read(&destination).unwrap(), contents);
     assert_eq!(result.structured_content["bytes_copied"], 36);
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_follow_copies_sibling_aliases_and_rejects_a_cycle() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = fixture.daemon_workdir().join("source");
     std::fs::create_dir_all(source.join("real")).unwrap();
     std::fs::write(source.join("real/contents.txt"), "contents").unwrap();
@@ -450,14 +447,14 @@ async fn transfer_files_cpp_follow_copies_sibling_aliases_and_rejects_a_cycle() 
         "{}",
         result.text_output
     );
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_preserves_posix_backslash_names_in_both_cpp_directions() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = fixture.local_workdir().join("root\\name");
     std::fs::create_dir_all(source.join("a")).unwrap();
     std::fs::write(source.join("a\\b"), "backslash").unwrap();
@@ -489,14 +486,14 @@ async fn transfer_files_preserves_posix_backslash_names_in_both_cpp_directions()
     assert_tool_ok(&result, "transfer_files");
     assert_eq!(std::fs::read(restored.join("a\\b")).unwrap(), b"backslash");
     assert_eq!(std::fs::read(restored.join("a/b")).unwrap(), b"nested");
+    fixture.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_directions() {
-    let Some(fixture) = CppDaemonBrokerFixture::spawn_mux().await else {
-        return;
-    };
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = fixture.local_workdir().join("readonly-tree");
     std::fs::create_dir_all(source.join("nested")).unwrap();
     std::fs::write(source.join("nested/contents.txt"), "contents").unwrap();
@@ -541,9 +538,11 @@ async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_direction
         support::transfer::restore_writable_directory(tree);
         support::transfer::restore_writable_directory(&tree.join("nested"));
     }
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() {
     for (source_target, destination_target, daemon_limit, local_limit) in [
         (CPP_TARGET, "local", 2, 20),
@@ -551,14 +550,11 @@ async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() 
         (CPP_TARGET, "local", 20, 2),
         ("local", CPP_TARGET, 20, 2),
     ] {
-        let Some(fixture) = CppDaemonBrokerFixture::spawn_with_daemon_and_broker_config(
+        let fixture = CppDaemonBrokerFixture::spawn_with_daemon_and_broker_config(
             &format!("transfer_max_entries = {daemon_limit}\n"),
             &format!("[local.transfer_limits]\nmax_entries = {local_limit}\n"),
         )
-        .await
-        else {
-            return;
-        };
+        .await;
         let source_root = if source_target == CPP_TARGET {
             fixture.daemon_workdir()
         } else {
@@ -616,18 +612,17 @@ async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() 
             .unwrap();
         assert_tool_ok(&listed, "list_targets");
         support::transfer::assert_no_transfer_limits(&listed.structured_content);
+        fixture.shutdown().await;
     }
 }
 
 #[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_path_budget_applies_at_source_and_destination() {
     for (source_target, destination_target) in [(CPP_TARGET, "local"), ("local", CPP_TARGET)] {
-        let Some(fixture) =
+        let fixture =
             CppDaemonBrokerFixture::spawn_mux_with_daemon_config("transfer_max_path_bytes = 3\n")
-                .await
-        else {
-            return;
-        };
+                .await;
         let source_root = if source_target == CPP_TARGET {
             fixture.daemon_workdir()
         } else {
@@ -687,5 +682,6 @@ async fn transfer_files_cpp_path_budget_applies_at_source_and_destination() {
         );
         assert!(result.structured_content["error"]["details"]["partial"].is_object());
         assert!(!destination.join("long").exists());
+        fixture.shutdown().await;
     }
 }

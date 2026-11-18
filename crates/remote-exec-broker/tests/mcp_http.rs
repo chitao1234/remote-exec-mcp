@@ -47,6 +47,7 @@ async fn broker_serves_tools_over_streamable_http() {
             .contains("Process running with session ID")
     );
     assert_eq!(started.structured_content["output"], "ready");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -72,4 +73,5 @@ async fn stateless_http_serves_tools_with_sse_intervals_disabled() {
             DEFAULT_TEST_TARGET
         );
     }
+    fixture.shutdown().await;
 }

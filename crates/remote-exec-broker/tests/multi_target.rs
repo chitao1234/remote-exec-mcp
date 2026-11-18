@@ -10,6 +10,10 @@ use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// Reconnect and restored-identity reconciliation use backoff. This is a hang
+// guard for eventual recovery, not a performance assertion about that retry.
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[cfg(unix)]
 const PIPE_MODE_SHELL: &str = "/bin/sh";
 #[cfg(windows)]
@@ -60,6 +64,7 @@ async fn sessions_are_isolated_per_target() {
         )
         .await;
     assert!(mismatch.contains("does not belong"), "mismatch: {mismatch}");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -112,6 +117,7 @@ async fn patch_and_image_calls_only_touch_the_selected_target() {
             || wrong_target.contains("internal_error"),
         "wrong target error: {wrong_target}"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -143,6 +149,7 @@ async fn forward_ports_reports_daemon_listen_port_conflicts_cleanly() {
                 && error.contains("opening tcp listener on `builder-a`")),
         "expected clean bind failure, got: {error}"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -198,6 +205,7 @@ async fn forward_ports_relays_remote_udp_datagrams_from_two_peers_full_duplex() 
         )
         .await;
     assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -214,14 +222,16 @@ async fn forward_ports_release_remote_listeners_when_broker_stops() {
     cluster.broker.stop().await;
 
     support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(10)).await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
 async fn forward_ports_release_remote_listeners_after_broker_crash() {
-    let daemon_a = support::DaemonFixture::spawn_with_disconnect_ttl(DEFAULT_TEST_TARGET, 1).await;
-    let daemon_b = support::DaemonFixture::spawn("builder-b").await;
+    let mut daemon_a =
+        support::DaemonFixture::spawn_with_disconnect_ttl(DEFAULT_TEST_TARGET, 1).await;
+    let mut daemon_b = support::DaemonFixture::spawn("builder-b").await;
     let mut broker = support::HttpBrokerFixture::spawn(&daemon_a, &daemon_b).await;
-    let client = RemoteExecClient::connect(Connection::StreamableHttp {
+    let mut client = RemoteExecClient::connect(Connection::StreamableHttp {
         url: broker.url.clone(),
     })
     .await
@@ -253,7 +263,7 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
 
     support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(5)).await;
 
-    let reopened_broker = support::BrokerFixture::spawn(&daemon_a, &daemon_b).await;
+    let mut reopened_broker = support::BrokerFixture::spawn(&daemon_a, &daemon_b).await;
     let reopened = reopened_broker
         .open_tcp_forward(
             DEFAULT_TEST_TARGET,
@@ -278,6 +288,10 @@ async fn forward_ports_release_remote_listeners_after_broker_crash() {
         )
         .await;
     assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+    client.close().await.unwrap();
+    reopened_broker.stop().await;
+    daemon_a.stop().await;
+    daemon_b.stop().await;
 }
 
 #[tokio::test]
@@ -314,6 +328,7 @@ async fn exec_command_preserves_output_after_external_pipeline_steps() {
             .replace("\r\n", "\n"),
         "marker\nexternal\ndone\n"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -355,6 +370,7 @@ async fn transfer_files_copies_local_file_to_remote_exact_destination_path() {
             .join("releases/artifact.txt")
             .exists()
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -389,6 +405,7 @@ async fn transfer_files_copies_remote_file_back_to_local() {
         result.structured_content["source"]["target"],
         DEFAULT_TEST_TARGET
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -439,6 +456,7 @@ async fn transfer_files_moves_remote_directory_between_targets_without_basename_
     );
     assert!(!destination.join("dist").exists());
     assert_eq!(result.structured_content["source_type"], "directory");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -493,6 +511,7 @@ async fn transfer_files_bundles_multiple_local_sources_with_zstd_for_remote_dest
             .len(),
         2
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -516,6 +535,7 @@ async fn mux_cluster_runs_exec_and_file_tools() {
         "{}",
         result.text_output
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -553,6 +573,7 @@ async fn mux_cluster_forwards_tcp_and_closes_cleanly() {
         )
         .await;
     assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -590,6 +611,7 @@ async fn mux_cluster_forwards_tcp_on_the_same_daemon() {
         )
         .await;
     assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -613,7 +635,7 @@ async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capac
     cluster.daemon_a.restart().await;
 
     let finished = remote_exec_test_support::test_helpers::poll_until_ready(
-        200,
+        Duration::from_secs(5),
         Duration::from_millis(25),
         || async {
             let listed = cluster
@@ -679,6 +701,7 @@ async fn failed_forward_remains_observable_after_cleanup_and_releases_live_capac
             serde_json::json!({"action":"close", "forward_ids":[next.forward_id()]}),
         )
         .await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -720,6 +743,7 @@ async fn mux_cluster_forwards_udp_between_two_peers() {
         .unwrap()
         .0;
     assert_eq!(&buffer[..read_b], b"mux-udp-b");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -766,6 +790,7 @@ async fn mux_cluster_reconnects_after_daemon_restart() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -822,6 +847,7 @@ async fn remote_exec_output_streams_into_a_transcript() {
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("first"), "transcript: {transcript}");
     assert!(transcript.contains("second"), "transcript: {transcript}");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -879,6 +905,7 @@ async fn exec_stream_reattaches_after_transport_loss() {
         10,
         "unexpected transcript: {transcript}"
     );
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -976,6 +1003,7 @@ async fn broker_restart_rebinds_exec_to_the_verified_daemon_after_target_rename(
         .await;
     let transcript = std::fs::read_to_string(output_path).unwrap();
     assert!(transcript.contains("got:right") && !transcript.contains("got:wrong"));
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1025,7 +1053,7 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
     // A terminal result has been accepted, so the existing retirement owner may
     // now remove the mapping. The first caller did not get a retryable fiction.
     let retired = remote_exec_test_support::test_helpers::poll_until_ready(
-        50,
+        RECONCILE_TIMEOUT,
         Duration::from_millis(20),
         || async {
             let result = cluster
@@ -1046,6 +1074,7 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
         retired,
         remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
     );
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1079,7 +1108,7 @@ async fn unavailable_execution_endpoint_after_restart_keeps_the_session_recovera
     assert_eq!(unavailable.structured_content["error"]["retryable"], true);
     cluster.daemon_a.start_proxy().await;
     let recovered = remote_exec_test_support::test_helpers::poll_until_ready(
-        100,
+        RECONCILE_TIMEOUT,
         Duration::from_millis(50),
         || async {
             let result = cluster
@@ -1115,6 +1144,7 @@ async fn unavailable_execution_endpoint_after_restart_keeps_the_session_recovera
             .unwrap()
             .contains("restored:yes")
     );
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1139,7 +1169,7 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
         std::path::PathBuf::from(started.structured_content["output_path"].as_str().unwrap());
     cluster.daemon_a.restart().await;
     let lost = remote_exec_test_support::test_helpers::poll_until_ready(
-        100,
+        RECONCILE_TIMEOUT,
         Duration::from_millis(50),
         || async {
             let result = cluster
@@ -1171,6 +1201,7 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
     )
     .unwrap();
     assert_eq!(metadata["seal"]["completion"]["kind"], "source_lost");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1197,7 +1228,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
         .to_string();
 
     let first = remote_exec_test_support::test_helpers::poll_until_ready(
-        50,
+        RECONCILE_TIMEOUT,
         Duration::from_millis(100),
         || async {
             let result = cluster
@@ -1225,7 +1256,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
     );
 
     let transcript_ready = remote_exec_test_support::test_helpers::poll_until_ready(
-        50,
+        Duration::from_secs(5),
         Duration::from_millis(100),
         || async {
             std::fs::read_to_string(&output_path)
@@ -1242,7 +1273,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
     cluster.broker.restart().await;
 
     let second = remote_exec_test_support::test_helpers::poll_until_ready(
-        50,
+        RECONCILE_TIMEOUT,
         Duration::from_millis(100),
         || async {
             let result = cluster
@@ -1268,6 +1299,7 @@ async fn broker_restart_resumes_running_exec_session_from_delivered_offset() {
         second,
         remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1326,17 +1358,18 @@ async fn broker_mapping_capacity_evicts_oldest_live_session_and_keeps_transcript
         )
         .await;
     assert!(unknown.contains("unknown_session"), "{unknown}");
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn daemon_global_and_owner_capacity_preserve_broker_results_when_reclaiming_a_source() {
     for (global, owner) in [(1, 4), (4, 1)] {
-        let daemon =
+        let mut daemon =
             support::DaemonFixture::spawn_with_session_limits(DEFAULT_TEST_TARGET, global, owner)
                 .await;
-        let other = support::DaemonFixture::spawn("builder-b").await;
-        let broker = support::BrokerFixture::spawn(&daemon, &other).await;
+        let mut other = support::DaemonFixture::spawn("builder-b").await;
+        let mut broker = support::BrokerFixture::spawn(&daemon, &other).await;
         let first = broker
             .call_tool(
                 "exec_command",
@@ -1373,6 +1406,9 @@ async fn daemon_global_and_owner_capacity_preserve_broker_results_when_reclaimin
             .await;
         assert_ne!(history.structured_content["status"], "running");
         assert!(history.structured_content["session_id"].is_null());
+        broker.stop().await;
+        daemon.stop().await;
+        other.stop().await;
     }
 }
 
@@ -1439,6 +1475,7 @@ async fn exec_stream_survives_connection_rotation() {
         12,
         "unexpected transcript: {transcript}"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1488,6 +1525,7 @@ async fn write_stdin_input_that_completes_reports_the_exit() {
         finished.text_output
     );
     assert!(finished.structured_content["session_id"].is_null());
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1548,6 +1586,7 @@ async fn rotation_defers_while_a_forward_is_open() {
                 .is_none()
         );
     }
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1659,6 +1698,7 @@ async fn replay_window_gap_is_reported_after_an_outage() {
     );
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("start"), "transcript: {transcript}");
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1721,6 +1761,7 @@ async fn local_relay_archives_on_the_local_endpoint() {
         let transcript = std::fs::read_to_string(&output_path).unwrap();
         assert!(transcript.contains("relayed"), "{target}: {transcript}");
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1731,6 +1772,7 @@ async fn daemon_restart_keeps_identity_and_changes_instance() {
     let after = cluster.daemon_a.target_info().await;
     assert_eq!(before.daemon_id, after.daemon_id);
     assert_ne!(before.daemon_instance_id, after.daemon_instance_id);
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1784,6 +1826,7 @@ async fn mux_forward_recovers_after_transport_loss_with_an_active_stream() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1870,6 +1913,7 @@ async fn connect_side_link_loss_keeps_the_listen_listener() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1917,6 +1961,7 @@ async fn connect_side_link_loss_recovers_udp_forward() {
             "UDP forward did not recover after connect-side link loss"
         );
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -1979,6 +2024,7 @@ async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link()
     drop(flooded);
 
     cluster.daemon_b.start_proxy().await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -2118,6 +2164,7 @@ async fn close_during_connect_side_outage_releases_the_listener() {
             serde_json::json!({"action":"close", "forward_ids":[recovered.forward_id()]}),
         )
         .await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -2166,6 +2213,7 @@ async fn mux_udp_forward_recovers_after_transport_loss() {
             "mux UDP forward did not recover after transport loss"
         );
     }
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -2191,6 +2239,7 @@ async fn invalid_target_does_not_evict_a_live_mapping_at_broker_capacity() {
         .await;
     assert_eq!(original.structured_content["status"], "running");
     assert_eq!(original.structured_content["session_id"], id);
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -2216,7 +2265,7 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
             .unwrap();
     let sessions_file = config.state_dir().join("sessions.tlv");
     let claimed = remote_exec_test_support::test_helpers::poll_until_ready(
-        150,
+        Duration::from_millis(1500),
         Duration::from_millis(10),
         || async {
             tokio::fs::read(&sessions_file)
@@ -2252,6 +2301,7 @@ async fn unavailable_retirement_does_not_hold_global_admission_for_a_free_slot()
         .await
         .unwrap();
     cluster.daemon_a.start_proxy().await;
+    cluster.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -2299,4 +2349,5 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
         metadata["seal"]["completion"]["value"]["reason"],
         "endpoint_removed"
     );
+    cluster.shutdown().await;
 }

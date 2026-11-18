@@ -125,7 +125,7 @@ pub(super) fn bind_test_listener() -> (std::net::TcpListener, SocketAddr) {
     (listener, addr)
 }
 
-const STARTUP_POLL_ATTEMPTS: usize = 100;
+const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +150,7 @@ pub(super) async fn wait_until_ready_as(
     broker_id: &str,
 ) -> StartupWaitOutcome {
     match poll_until_ready(
-        STARTUP_POLL_ATTEMPTS,
+        STARTUP_READY_TIMEOUT,
         STARTUP_POLL_INTERVAL,
         || async {
             let Ok(io) = super::fixture::connect_io(addr, tls).await else {
@@ -179,7 +179,7 @@ pub(super) async fn wait_until_listener_ready(
     server_thread: &JoinHandle<anyhow::Result<()>>,
 ) -> StartupWaitOutcome {
     match poll_until_ready(
-        STARTUP_POLL_ATTEMPTS,
+        STARTUP_READY_TIMEOUT,
         STARTUP_POLL_INTERVAL,
         || async { tokio::net::TcpStream::connect(addr).await.is_ok() },
         || server_thread.is_finished(),
@@ -262,7 +262,7 @@ pub(super) fn startup_failure_error(
             match join_server_thread(server_thread) {
                 Ok(()) => anyhow::anyhow!(
                     "daemon did not become ready at {readiness_target} for target `{target}` on {addr} within {} ms",
-                    STARTUP_POLL_ATTEMPTS as u64 * STARTUP_POLL_INTERVAL.as_millis() as u64
+                    STARTUP_READY_TIMEOUT.as_millis()
                 ),
                 Err(err) => err.context(format!(
                     "daemon test startup timed out waiting for {readiness_target} for target `{target}` on {addr}"

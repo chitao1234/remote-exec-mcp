@@ -361,7 +361,7 @@ async fn initial_output_setup_timeout_fails_before_publication_and_next_start_re
     // a slow process launch or metadata initialization on an overloaded runner.
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            500,
+            std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(10),
             || async { fixture.exec_initial_ack_count() == 1 },
             || false,
@@ -387,7 +387,7 @@ async fn initial_output_setup_timeout_fails_before_publication_and_next_start_re
     fixture.block_exec_attach(false);
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            500,
+            std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(10),
             || async { !fixture.exec_session_active() },
             || false,
@@ -420,7 +420,7 @@ async fn mcp_cancelled_new_exec_reclaims_the_session_without_restart() {
         )
         .await;
     let ready = support::test_helpers::poll_until_ready(
-        100,
+        std::time::Duration::from_secs(1),
         std::time::Duration::from_millis(10),
         || async { fixture.exec_attach_count() > 0 },
         || false,
@@ -432,7 +432,7 @@ async fn mcp_cancelled_new_exec_reclaims_the_session_without_restart() {
         .await
         .unwrap();
     let reclaimed = support::test_helpers::poll_until_ready(
-        100,
+        std::time::Duration::from_secs(1),
         std::time::Duration::from_millis(10),
         || async { !fixture.exec_session_active() },
         || false,
@@ -550,7 +550,7 @@ async fn mcp_cancelled_start_response_wait_drops_provisional_stream_promptly() {
         .await;
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            100,
+            std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(10),
             || async { fixture.exec_start_calls().await == 1 },
             || false,
@@ -564,7 +564,7 @@ async fn mcp_cancelled_start_response_wait_drops_provisional_stream_promptly() {
         .unwrap();
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            100,
+            std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(10),
             || async { !fixture.exec_session_active() },
             || false,
@@ -605,7 +605,7 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
         .await;
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            100,
+            std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(10),
             || async { fixture.exec_initial_ack_count() == 1 },
             || false,
@@ -619,7 +619,7 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
         .unwrap();
     assert_eq!(
         support::test_helpers::poll_until_ready(
-            100,
+            std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(10),
             || async { fixture.exec_terminate_count() > 0 || !fixture.exec_session_active() },
             || false,

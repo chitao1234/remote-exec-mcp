@@ -45,6 +45,7 @@ async fn missing_forward_capability_is_unsupported_on_remote_and_relay_local() {
                 .is_empty(),
             "capability rejection never starts a forward or creates history"
         );
+        fixture.shutdown().await;
     }
 }
 
@@ -79,6 +80,7 @@ async fn unconfigured_local_still_forwards_ports() {
             serde_json::json!({ "action": "close", "forward_ids": [forward["forward_id"]] }),
         )
         .await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -117,6 +119,7 @@ async fn broker_open_limit_returns_resource_exhausted_details() {
         second.structured_content["error"]["details"]["resource"],
         "open_forwards"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -153,6 +156,7 @@ async fn broker_side_pair_limit_returns_resource_exhausted_details() {
         second.structured_content["error"]["details"]["resource"],
         "side_pair_forwards"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -184,6 +188,7 @@ async fn invalid_forward_endpoint_returns_invalid_input() {
         response.structured_content["error"]["kind"],
         "invalid_input"
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -225,7 +230,7 @@ async fn mcp_cancelled_open_reclaims_late_registration_without_restart() {
         .await
         .unwrap();
     let reclaimed = poll_until_ready(
-        200,
+        Duration::from_secs(2),
         Duration::from_millis(10),
         || async {
             let listed = fixture
@@ -254,6 +259,7 @@ async fn mcp_cancelled_open_reclaims_late_registration_without_restart() {
             serde_json::json!({"action":"close", "forward_ids":[id]}),
         )
         .await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -293,7 +299,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
         .await;
     assert_eq!(listed.structured_content["forwards"][0]["phase"], "closing");
     let released = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async { tokio::net::TcpListener::bind(endpoint).await.is_ok() },
         || false,
@@ -309,7 +315,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
         .await
         .unwrap();
     let finished = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async {
             let listed = fixture
@@ -324,6 +330,7 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
     )
     .await;
     assert_eq!(finished, ReadinessWaitOutcome::Ready);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -414,6 +421,7 @@ async fn slow_batch_member_keeps_earlier_tcp_forward_running_before_publication(
         "action":"close", "forward_ids":entries.iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
     })).await;
     tokio::net::TcpListener::bind(first_endpoint).await.unwrap();
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -461,6 +469,7 @@ async fn udp_datagram_is_forwarded_before_a_slow_batch_is_published() {
         "action":"close", "forward_ids":response.structured_content["forwards"].as_array().unwrap()
             .iter().map(|entry| entry["forward_id"].clone()).collect::<Vec<_>>(),
     })).await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -508,7 +517,7 @@ async fn later_batch_bind_failure_closes_an_earlier_running_forward() {
     let response = support::fixture::ToolResult::from_call_tool_result(response);
     assert!(response.is_error, "later bind must fail");
     let released = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async {
             tokio::net::TcpListener::bind(first_endpoint).await.is_ok()
@@ -537,6 +546,7 @@ async fn later_batch_bind_failure_closes_an_earlier_running_forward() {
             .iter()
             .any(|entry| entry["phase"] == "failed" && entry["error"]["code"] == "port_in_use")
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -595,7 +605,7 @@ async fn udp_missing_data_lane_times_out_while_ping_is_healthy_and_next_open_rec
     stub.suppress_udp_lane(true);
     stub.end_udp_lanes().await;
     let timed_out = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async {
             let listed = fixture
@@ -618,7 +628,7 @@ async fn udp_missing_data_lane_times_out_while_ping_is_healthy_and_next_open_rec
     stub.ping().await.unwrap();
     stub.suppress_udp_lane(false);
     let ready = poll_until_ready(
-        150,
+        Duration::from_millis(1500),
         Duration::from_millis(10),
         || async {
             let listed = fixture
@@ -643,6 +653,7 @@ async fn udp_missing_data_lane_times_out_while_ping_is_healthy_and_next_open_rec
             serde_json::json!({"action":"close", "forward_ids":[id]}),
         )
         .await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -673,7 +684,7 @@ async fn cancelled_register_releases_setup_without_waiting_for_its_ack() {
         .await
         .expect("cancelled register still blocked cleanup");
     let finished = poll_until_ready(
-        100,
+        Duration::from_secs(1),
         Duration::from_millis(10),
         || async {
             let result = fixture
@@ -689,6 +700,7 @@ async fn cancelled_register_releases_setup_without_waiting_for_its_ack() {
     .await;
     assert_eq!(finished, ReadinessWaitOutcome::Ready);
     assert_eq!(stub.registration_count().await, 0);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -723,6 +735,7 @@ async fn failed_batch_releases_unstarted_tail_without_ghost_results_or_close_del
             serde_json::to_value(local_forward(echo)).unwrap(),
         )
         .await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -777,6 +790,7 @@ async fn new_open_preserves_published_and_unread_terminal_history_outside_live_q
             .count(),
         1
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -841,7 +855,7 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
         .await
         .unwrap();
     let finished = poll_until_ready(
-        400,
+        Duration::from_secs(4),
         Duration::from_millis(10),
         || async {
             let listed = fixture
@@ -875,7 +889,7 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
         "remote cleanup remains genuinely unconfirmed"
     );
     let rotated = poll_until_ready(
-        400,
+        Duration::from_secs(4),
         Duration::from_millis(10),
         || async { stub.connection_count() > original_connections },
         || false,
@@ -915,4 +929,5 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
         "retained history has a separate explicit capacity error"
     );
     drop(listener);
+    fixture.shutdown().await;
 }

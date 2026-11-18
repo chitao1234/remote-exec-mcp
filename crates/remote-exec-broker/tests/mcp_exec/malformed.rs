@@ -24,6 +24,7 @@ async fn exec_command_reports_malformed_acknowledgement_without_daemon_session_i
         Some(DEFAULT_TEST_TARGET),
         "daemon returned malformed exec acknowledgement: missing session or instance identifier",
     );
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -45,4 +46,5 @@ async fn write_stdin_reports_malformed_acknowledgement_without_instance_id() {
 
     assert!(error.contains("tool=remote_write_stdin"), "{error}");
     assert!(error.contains("missing required field 2"), "{error}");
+    fixture.shutdown().await;
 }

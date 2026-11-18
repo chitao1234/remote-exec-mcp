@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "winpty")]
 use crate::support::rpc_codec::read_response_json;
 use remote_exec_proto::generated::contract::MessageKind;
 
@@ -172,10 +173,9 @@ async fn exec_start_uses_configured_default_shell_when_shell_is_omitted() {
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_prefers_git_bash_when_shell_is_omitted_on_windows() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
@@ -196,10 +196,9 @@ async fn exec_start_prefers_git_bash_when_shell_is_omitted_on_windows() {
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_on_windows() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
@@ -220,10 +219,9 @@ async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_on_windows() {
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_preserves_workdir_for_git_bash_login_shells_on_windows() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let workdir = fixture.workdir.join("git bash cwd");
@@ -310,13 +308,10 @@ async fn exec_start_accepts_windows_posix_root_workdirs_on_windows() {
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_resolves_windows_posix_root_shells_and_sets_chere_invoking() {
-    let Some(git_bash) = available_windows_git_bash_path() else {
-        return;
-    };
-    let Some(root) = windows_bash_root(&git_bash) else {
-        return;
-    };
+    let git_bash = require_git_bash();
+    let root = windows_bash_root(&git_bash).expect("Git Bash must have its installation root");
 
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
@@ -345,10 +340,9 @@ async fn exec_start_resolves_windows_posix_root_shells_and_sets_chere_invoking()
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_uses_git_bash_login_profiles_when_shell_is_omitted() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -410,10 +404,9 @@ async fn exec_start_keeps_windows_tty_sessions_alive_and_answers_terminal_querie
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_prefers_git_bash_for_windows_pty_when_shell_is_omitted() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     for_each_windows_pty_backend!(backend, fixture, {
         let response = fixture
@@ -446,10 +439,9 @@ async fn exec_start_prefers_git_bash_for_windows_pty_when_shell_is_omitted() {
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_for_windows_pty() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     for_each_windows_pty_backend!(backend, fixture, {
         assert_windows_git_bash_tty_read_line(&fixture, backend, Some("bash.exe")).await;
@@ -457,10 +449,9 @@ async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_for_windows_pt
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_preserves_workdir_for_git_bash_login_shells_over_windows_ptys() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     for_each_windows_pty_backend!(backend, fixture, {
         let workdir = fixture
@@ -669,11 +660,13 @@ async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
     });
 }
 
+#[cfg(feature = "winpty")]
 #[tokio::test]
 async fn exec_start_normalizes_winpty_repainted_split_lines_on_windows() {
-    if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {
-        return;
-    }
+    assert!(
+        support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty),
+        "the enabled winpty feature must provide its PTY backend",
+    );
 
     let fixture = support::spawn::spawn_daemon_for_windows_pty_backend(
         DEFAULT_TEST_TARGET,
@@ -708,11 +701,13 @@ async fn exec_start_normalizes_winpty_repainted_split_lines_on_windows() {
     );
 }
 
+#[cfg(feature = "winpty")]
 #[tokio::test]
 async fn exec_write_resizes_winpty_sessions_on_windows() {
-    if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {
-        return;
-    }
+    assert!(
+        support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty),
+        "the enabled winpty feature must provide its PTY backend",
+    );
 
     let fixture = support::spawn::spawn_daemon_for_windows_pty_backend(
         DEFAULT_TEST_TARGET,
@@ -964,10 +959,9 @@ async fn exec_start_preserves_cmd_command_quoting_across_windows_pty_backends() 
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_preserves_git_bash_command_quoting_across_windows_pty_backends() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     for_each_windows_pty_backend!(backend, fixture, {
         assert_windows_git_bash_command_quoting(&fixture, backend, Some("bash.exe")).await;
@@ -975,10 +969,9 @@ async fn exec_start_preserves_git_bash_command_quoting_across_windows_pty_backen
 }
 
 #[tokio::test]
+#[ignore = "requires installed Git Bash; run exec_rpc with --ignored"]
 async fn exec_start_accepts_git_bash_aliases_on_windows() {
-    if !skip_unless_git_bash() {
-        return;
-    }
+    require_git_bash();
 
     for alias in ["bash", "sh", "git-bash"] {
         let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
@@ -1008,13 +1001,15 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
     }
 }
 
+#[cfg(feature = "winpty")]
 #[tokio::test]
 async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     use remote_exec_proto::rpc::ExecControlResponse;
     use std::time::Duration;
-    if !support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty) {
-        return;
-    }
+    assert!(
+        support::spawn::supported_windows_pty_backends().contains(&WindowsPtyTestBackend::Winpty),
+        "the enabled winpty feature must provide its PTY backend",
+    );
     let fixture = support::spawn::spawn_daemon_for_windows_pty_backend(
         DEFAULT_TEST_TARGET,
         WindowsPtyTestBackend::Winpty,
