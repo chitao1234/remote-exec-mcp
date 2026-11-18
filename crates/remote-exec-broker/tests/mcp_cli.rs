@@ -618,6 +618,104 @@ async fn remote_exec_cli_help_lists_file_tools_and_positional_paths() {
 }
 
 #[tokio::test]
+async fn remote_exec_cli_view_image_writes_original_bytes() {
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let image_path = fixture._tempdir.path().join("source.png");
+    image::ImageBuffer::<image::Rgba<u8>, _>::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]))
+        .save(&image_path)
+        .unwrap();
+    let expected = std::fs::read(&image_path).unwrap();
+    let destination = fixture._tempdir.path().join("saved.png");
+
+    for json in [false, true] {
+        std::fs::write(&destination, b"previous image").unwrap();
+        let mut args = vec!["--broker-config", fixture.config_path.to_str().unwrap()];
+        if json {
+            args.push("--json");
+        }
+        args.extend([
+            "view-image",
+            "local",
+            image_path.to_str().unwrap(),
+            "--detail",
+            "original",
+            "--out",
+            destination.to_str().unwrap(),
+        ]);
+        let output = run_cli(&args).await;
+        assert_exit_code(&output, 0);
+        assert_eq!(std::fs::read(&destination).unwrap(), expected);
+        if json {
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["is_error"], false);
+            assert_eq!(response["structured_content"]["target"], "local");
+            assert_eq!(response["structured_content"]["detail"], "original");
+        } else {
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim(),
+                format!("Wrote image to {}", destination.display())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_exec_cli_view_image_reports_output_write_failures() {
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let image_path = fixture._tempdir.path().join("source.png");
+    image::ImageBuffer::<image::Rgba<u8>, _>::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]))
+        .save(&image_path)
+        .unwrap();
+    let directory = fixture._tempdir.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let missing_parent = fixture._tempdir.path().join("missing").join("saved.png");
+
+    for destination in [&directory, &missing_parent] {
+        let output = run_cli(&[
+            "--broker-config",
+            fixture.config_path.to_str().unwrap(),
+            "view-image",
+            "local",
+            image_path.to_str().unwrap(),
+            "--out",
+            destination.to_str().unwrap(),
+        ])
+        .await;
+        assert_exit_code(&output, 2);
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("writing {}", destination.display()))
+        );
+    }
+    assert!(directory.is_dir());
+    assert!(!missing_parent.exists());
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn remote_exec_cli_view_image_tool_error_preserves_existing_output() {
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let missing_image = fixture._tempdir.path().join("missing.png");
+    let destination = fixture._tempdir.path().join("saved.png");
+    std::fs::write(&destination, b"existing image").unwrap();
+    let output = run_cli(&[
+        "--broker-config",
+        fixture.config_path.to_str().unwrap(),
+        "view-image",
+        "local",
+        missing_image.to_str().unwrap(),
+        "--out",
+        destination.to_str().unwrap(),
+    ])
+    .await;
+    assert_exit_code(&output, 5);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing.png"));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"existing image");
+}
+
+#[tokio::test]
 async fn remote_exec_cli_accepts_mcp_style_tool_name_aliases() {
     let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
     let output = run_cli(&[

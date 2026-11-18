@@ -76,3 +76,35 @@ pub fn decode_data_url(image_url: &str) -> anyhow::Result<Vec<u8>> {
         .decode(payload)
         .context("decoding image data URL")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_image_payload_preserves_existing_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("image.png");
+        for (image_url, expected_error) in [
+            (None, "did not include an image payload"),
+            (Some("not-a-data-url"), "not a valid data URL"),
+            (Some("data:image/png,AAAA"), "not a base64 data URL"),
+            (
+                Some("https://example.invalid/;base64,AAAA"),
+                "not a base64 data URL",
+            ),
+            (Some("data:image/png;base64,%%%"), "decoding image data URL"),
+        ] {
+            std::fs::write(&output, b"existing image").unwrap();
+            let response = ToolResponse {
+                is_error: false,
+                text_output: String::new(),
+                structured_content: serde_json::json!({ "image_url": image_url }),
+                raw_content: Vec::new(),
+            };
+            let error = write_image_output(&response, &output).await.unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error:#}");
+            assert_eq!(std::fs::read(&output).unwrap(), b"existing image");
+        }
+    }
+}
