@@ -893,6 +893,15 @@ fn decode_utf8_lossy_stream_chunk(
     bytes: &[u8],
     flush: bool,
 ) -> Option<String> {
+    if pending.is_empty() {
+        let complete = if flush {
+            bytes.len()
+        } else {
+            complete_utf8_lossy_prefix_len(bytes)
+        };
+        pending.extend_from_slice(&bytes[complete..]);
+        return (complete != 0).then(|| String::from_utf8_lossy(&bytes[..complete]).into_owned());
+    }
     pending.extend_from_slice(bytes);
     if pending.is_empty() {
         return None;

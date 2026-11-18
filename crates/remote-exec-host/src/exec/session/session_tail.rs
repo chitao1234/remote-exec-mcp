@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 
 use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionOutput};
 
-// Keep the nominal queued byte window at 4 MiB as replay reads grow.
-const TAIL_QUEUE: usize = 16;
+// Replay owns the backlog. Reserve this one prefetch slot before reading so a
+// blocked consumer never also leaves a producer holding another payload.
+const TAIL_QUEUE: usize = 1;
 const TAIL_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,9 +99,13 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             next = state.earliest_offset;
         }
         if next < state.total_bytes {
+            let Ok(slot) = sender.reserve().await else {
+                return;
+            };
             let read = match output.read(next, TAIL_CHUNK_BYTES).await {
                 Ok(read) => read,
                 Err(error) => {
+                    drop(slot);
                     let error = output
                         .report_capture_failure(
                             RpcErrorCode::FileReadFailed,
@@ -112,25 +117,21 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 }
             };
             if next < read.from_offset {
-                if !send_gap(&sender, next, read.from_offset).await {
-                    return;
-                }
+                slot.send(SessionEvent::Gap {
+                    from_offset: next,
+                    to_offset: read.from_offset,
+                });
                 next = read.from_offset;
+                continue;
             }
             if read.text.is_empty() {
                 continue;
             }
             let through = read.from_offset + read.text.len() as u64;
-            if sender
-                .send(SessionEvent::Output {
-                    from_offset: read.from_offset,
-                    text: read.text,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
+            slot.send(SessionEvent::Output {
+                from_offset: read.from_offset,
+                text: read.text,
+            });
             next = through;
             continue;
         }

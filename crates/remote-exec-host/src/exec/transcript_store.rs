@@ -485,8 +485,13 @@ impl TranscriptStore {
         let file_offset = physical_offset(&entry, from);
         let mut file = tokio::fs::File::open(&entry.path).await?;
         file.seek(std::io::SeekFrom::Start(file_offset)).await?;
-        let mut bytes = vec![0u8; available];
-        file.read_exact(&mut bytes).await?;
+        let mut bytes = Vec::with_capacity(available);
+        let mut selected = file.take(available as u64);
+        while selected.limit() > 0 {
+            if selected.read_buf(&mut bytes).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
         Ok(TranscriptReadChunk {
             from_offset: from,
             file_offset,
