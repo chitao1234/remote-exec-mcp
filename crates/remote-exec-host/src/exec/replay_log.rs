@@ -182,8 +182,24 @@ impl ReplayLog {
         } else {
             (self.total_bytes - from).min(max_bytes.saturating_add(3) as u64) as usize
         };
-        let mut buffer = vec![0u8; available];
-        self.read_at(from, &mut buffer).await?;
+        // This allocation becomes the output payload. Append initialized bytes
+        // directly so it needs no full-buffer zeroing before the file read.
+        let mut buffer = Vec::with_capacity(available);
+        while buffer.len() < available {
+            let physical = (from + buffer.len() as u64) % self.capacity;
+            let count = ((available - buffer.len()) as u64).min(self.capacity - physical);
+            let file = self.file_mut()?;
+            file.seek(std::io::SeekFrom::Start(physical)).await?;
+            // Limit each segment at the ring boundary, even if the allocator
+            // provided more capacity than requested. Short reads append until
+            // the whole segment is present; EOF here means replay corruption.
+            let mut segment = file.take(count);
+            while segment.limit() > 0 {
+                if segment.read_buf(&mut buffer).await? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+        }
         let mut end = max_bytes.min(buffer.len());
         while end > 0 && end < buffer.len() && buffer[end] & 0xC0 == 0x80 {
             end -= 1;
@@ -461,6 +477,9 @@ mod tests {
         let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 17)
             .await
             .unwrap();
+        // Force short reads, including inside four-byte UTF-8 characters and
+        // across the physical ring boundary.
+        log.file_mut().unwrap().set_max_buf_size(3);
         let mut produced = String::new();
         for index in 0..100 {
             let text = format!("{index}é🙂");
