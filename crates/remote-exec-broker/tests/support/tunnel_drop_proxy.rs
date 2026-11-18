@@ -50,7 +50,17 @@ impl TunnelDropProxy {
         options: TunnelDropProxyOptions,
     ) -> std::io::Result<Self> {
         let listener = bind_reusable_result(listen_addr)?;
-        let listen_addr = listener.local_addr()?;
+        Ok(Self::spawn_on_listener(listener, daemon_addr, options).await)
+    }
+
+    /// Start relaying a listener that the test has kept reserved, without a
+    /// bind/drop/rebind window before its backend is ready.
+    pub async fn spawn_on_listener(
+        listener: TcpListener,
+        daemon_addr: std::net::SocketAddr,
+        options: TunnelDropProxyOptions,
+    ) -> Self {
+        let listen_addr = listener.local_addr().expect("bound proxy listener address");
         let daemon_addr = Arc::new(Mutex::new(daemon_addr));
         let active_connections = Arc::new(Mutex::new(Vec::new()));
         let background_tasks = Arc::new(Mutex::new(Vec::new()));
@@ -89,14 +99,14 @@ impl TunnelDropProxy {
             }
         });
 
-        Ok(Self {
+        Self {
             listen_addr,
             daemon_addr,
             active_connections,
             background_tasks,
             shutdown: Some(shutdown_tx),
             handle: Some(handle),
-        })
+        }
     }
 
     pub async fn set_daemon_addr(&self, addr: std::net::SocketAddr) {
