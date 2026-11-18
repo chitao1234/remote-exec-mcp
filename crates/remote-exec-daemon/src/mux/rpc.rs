@@ -29,8 +29,8 @@ pub(crate) async fn handle_frame(
     request_timeout: Duration,
     ownership: crate::ownership::Ownership,
     broker_id: String,
-    minor: u16,
 ) {
+    let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
         return;
@@ -355,7 +355,6 @@ mod tests {
                     Duration::from_secs(1),
                     ownership.clone(),
                     "broker".into(),
-                    0,
                 )
                 .await;
             } else {

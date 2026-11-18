@@ -146,7 +146,6 @@ async fn json_response_validation_aborts_bad_bodies_but_preserves_typed_errors()
         let result = read_response_tlv::<remote_exec_proto::rpc::FileReadResponse>(
             &mut request,
             RpcOperation::FileRead,
-            0,
         )
         .await;
         if remote_error {

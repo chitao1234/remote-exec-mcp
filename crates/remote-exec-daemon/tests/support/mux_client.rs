@@ -56,6 +56,7 @@ pub async fn try_candidate_io(
     )
     .await?;
     let welcome = read_welcome(&mut control).await?;
+    let control = control.with_protocol_minor(welcome.protocol_minor);
     Ok(TestMux {
         client,
         control,
@@ -95,7 +96,12 @@ impl TestMux {
         operation: remote_exec_mux::RpcOperation,
         value: &T,
     ) -> MuxStream {
-        let mut stream = self.client.open_stream().await.unwrap();
+        let mut stream = self
+            .client
+            .open_stream()
+            .await
+            .unwrap()
+            .with_protocol_minor(self.welcome.protocol_minor);
         remote_exec_mux::write_frame(
             &mut stream,
             operation.request_kind(),
@@ -107,7 +113,12 @@ impl TestMux {
     }
 
     pub async fn write_raw(&self, kind: MessageKind, body: &[u8]) -> MuxStream {
-        let mut stream = self.client.open_stream().await.unwrap();
+        let mut stream = self
+            .client
+            .open_stream()
+            .await
+            .unwrap()
+            .with_protocol_minor(self.welcome.protocol_minor);
         write_frame(&mut stream, kind, body).await.unwrap();
         stream
     }
@@ -148,7 +159,6 @@ impl TestMux {
             remote_exec_mux::read_response_tlv::<remote_exec_proto::rpc::FileReadResponse>(
                 &mut stream,
                 operation,
-                self.welcome.protocol_minor,
             ),
         )
         .await

@@ -32,22 +32,18 @@ inline bool prefaced_body(
     return true;
 }
 
+// Keep Hello baseline encoded while its min/max fields advertise later minors.
 inline std::vector<std::uint8_t> encode_hello(const wire::Hello& value) {
     if (value.min_minor > value.max_minor)
         throw std::invalid_argument("invalid protocol minor range");
-    return with_preface(id_tlv::encode(value, contract::kMaxProtocolMinor));
+    return with_preface(id_tlv::encode(value, 0U));
 }
 inline bool decode_hello(const std::vector<std::uint8_t>& bytes, wire::Hello* value) {
     const std::uint8_t* body;
     std::size_t size;
     std::string error;
     return prefaced_body(bytes, &body, &size)
-           && id_tlv::Codec<wire::Hello>::read(
-               id_tlv::View{body, size},
-               value,
-               contract::kMaxProtocolMinor,
-               &error
-           )
+           && id_tlv::Codec<wire::Hello>::read(id_tlv::View{body, size}, value, 0U, &error)
            && value->min_minor <= value->max_minor;
 }
 inline std::vector<std::uint8_t> encode_welcome(const wire::Welcome& value) {
@@ -72,7 +68,7 @@ inline bool decode_welcome(const std::vector<std::uint8_t>& bytes, wire::Welcome
             if (!id_tlv::Codec<std::uint16_t>::read(
                     id_tlv::View{item.payload, item.length},
                     &minor,
-                    contract::kMinProtocolMinor,
+                    0U,
                     &error
                 ))
                 return false;

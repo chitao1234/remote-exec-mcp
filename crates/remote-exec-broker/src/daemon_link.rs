@@ -1075,10 +1075,10 @@ impl DaemonLink {
             .map_err(|error| DaemonClientError::Transport(error.into()))?
             .with_protocol_minor(self.protocol_minor);
         let abort = stream.abort_guard();
-        write_request(&mut stream, operation, request, self.protocol_minor)
+        write_request(&mut stream, operation, request)
             .await
             .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        let result = read_response_tlv(&mut stream, operation, self.protocol_minor).await;
+        let result = read_response_tlv(&mut stream, operation).await;
         if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
             abort
                 .finish(&mut stream)

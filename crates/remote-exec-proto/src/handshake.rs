@@ -20,14 +20,15 @@ pub enum HandshakeCodecError {
     Codec(#[from] CodecError),
 }
 
+/// Hello is always baseline encoded; only its range advertises later minors.
 pub fn encode_hello(hello: &Hello) -> Result<Vec<u8>, HandshakeCodecError> {
     if hello.min_minor > hello.max_minor {
         return Err(HandshakeCodecError::NoCommonMinor);
     }
-    Ok(with_preface(value::encode(hello, MAX_PROTOCOL_MINOR)?))
+    Ok(with_preface(value::encode(hello, 0)?))
 }
 pub fn decode_hello(bytes: &[u8]) -> Result<Hello, HandshakeCodecError> {
-    let hello: Hello = value::decode(prefaced_body(bytes)?, MAX_PROTOCOL_MINOR)?;
+    let hello: Hello = value::decode(prefaced_body(bytes)?, 0)?;
     if hello.min_minor > hello.max_minor {
         return Err(HandshakeCodecError::NoCommonMinor);
     }
@@ -82,7 +83,7 @@ pub fn decode_welcome(bytes: &[u8]) -> Result<Welcome, HandshakeCodecError> {
             .map_err(CodecError::from)?
             .ok_or(CodecError::MissingField(1))?;
         if item.id == 1 {
-            break u16::read_value(item.payload, MIN_PROTOCOL_MINOR)?;
+            break u16::read_value(item.payload, 0)?;
         }
     };
     validate_welcome_minor(minor)?;
@@ -118,8 +119,8 @@ pub fn prefaced_body(bytes: &[u8]) -> Result<&[u8], HandshakeCodecError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HandshakeCodecError, decode_hello, decode_welcome, encode_hello, encode_welcome,
-        negotiate_minor,
+        HandshakeCodecError, PREFACE_LEN, decode_hello, decode_welcome, encode_hello,
+        encode_welcome, negotiate_minor,
     };
     use crate::generated::contract::{MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC};
     use crate::wire_contract::{Hello, InstanceId, Welcome};
@@ -138,6 +139,21 @@ mod tests {
         let encoded = encode_hello(&hello).unwrap();
         assert_eq!(&encoded[..8], PROTOCOL_MAGIC);
         assert_eq!(decode_hello(&encoded).unwrap(), hello);
+    }
+
+    #[test]
+    fn hello_bootstrap_encoding_is_independent_of_the_advertised_minor_range() {
+        let hello = Hello {
+            min_minor: 2,
+            max_minor: 7,
+            broker_id: "broker-newer".into(),
+        };
+        let wire = encode_hello(&hello).unwrap();
+        assert_eq!(
+            &wire[PREFACE_LEN..],
+            crate::id_tlv::value::encode(&hello, 0).unwrap()
+        );
+        assert_eq!(decode_hello(&wire).unwrap(), hello);
     }
 
     #[test]

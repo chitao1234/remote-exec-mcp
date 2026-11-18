@@ -7,7 +7,7 @@ use remote_exec_proto::wire_contract::Error as WireError;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{MuxError, RpcError, domain_to_wire, wire_to_domain};
-use crate::frame::{read_frame, write_message, write_tlv};
+use crate::frame::{read_frame, write_message};
 use crate::mux::MuxStream;
 
 /// Operations that use one request and one response stream.
@@ -85,13 +85,12 @@ pub async fn write_request<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
     request: &T,
-    minor: u16,
 ) -> Result<(), MuxError>
 where
     T: Value,
 {
     let guard = stream.abort_guard();
-    write_tlv(stream, operation.request_kind(), request, minor).await?;
+    write_message(stream, operation.request_kind(), request).await?;
     guard.disarm();
     Ok(())
 }
@@ -116,13 +115,12 @@ pub async fn write_response<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
     response: &T,
-    minor: u16,
 ) -> Result<(), MuxError>
 where
     T: Value,
 {
     let guard = stream.abort_guard();
-    write_tlv(stream, operation.response_kind(), response, minor).await?;
+    write_message(stream, operation.response_kind(), response).await?;
     stream.shutdown().await?;
     guard.disarm();
     Ok(())
@@ -155,14 +153,13 @@ pub async fn read_response(
 pub async fn read_response_tlv<T>(
     stream: &mut MuxStream,
     operation: RpcOperation,
-    minor: u16,
 ) -> Result<T, RpcError>
 where
     T: Value,
 {
     let guard = stream.abort_guard();
     let result = match read_response(stream, operation).await {
-        Ok(body) => value::decode(&body, minor)
+        Ok(body) => value::decode(&body, stream.protocol_minor())
             .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
         Err(error) => Err(error),
     };

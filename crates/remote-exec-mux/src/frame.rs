@@ -35,7 +35,7 @@ pub enum FrameError {
 /// A stream whose partial frame receive state outlives the waiting future.
 pub trait FrameRead: Unpin {
     fn protocol_minor(&self) -> u16 {
-        remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR
+        0
     }
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -46,7 +46,7 @@ pub trait FrameRead: Unpin {
 /// A stream whose queued frame and short-write offset outlive waiting futures.
 pub trait FrameWrite: Unpin {
     fn protocol_minor(&self) -> u16 {
-        remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR
+        0
     }
     /// Enqueue exactly once. A cancelled flush must be resumed with `flush_frame`.
     fn enqueue_frame(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), FrameError>;
@@ -280,9 +280,10 @@ pub struct FramedWrite<W> {
 }
 
 impl<S> Framed<S> {
+    // Before Hello/Welcome completes, only baseline bootstrap messages exist.
     pub fn new(inner: S) -> Self {
         Self {
-            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
+            protocol_minor: 0,
             inner,
             receive: ReceiveState::default(),
             send: SendState::default(),
@@ -307,7 +308,7 @@ impl<S> Framed<S> {
 impl<R> FramedRead<R> {
     pub fn new(inner: R) -> Self {
         Self {
-            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
+            protocol_minor: 0,
             inner,
             receive: ReceiveState::default(),
         }
@@ -316,7 +317,7 @@ impl<R> FramedRead<R> {
 impl<W> FramedWrite<W> {
     pub fn new(inner: W) -> Self {
         Self {
-            protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
+            protocol_minor: 0,
             inner,
             send: SendState::default(),
         }

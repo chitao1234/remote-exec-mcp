@@ -22,11 +22,7 @@ pub async fn read_hello(stream: &mut MuxStream) -> Result<Hello, MuxError> {
     match kind {
         MessageKind::Hello => remote_exec_proto::handshake::decode_hello(&body)
             .map_err(|error| MuxError::Protocol(error.to_string())),
-        MessageKind::Error => Err(remote_error(
-            &body,
-            "handshake",
-            remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
-        )),
+        MessageKind::Error => Err(remote_error(&body, "handshake", 0)),
         other => Err(MuxError::Protocol(format!(
             "expected Hello, received {}",
             other.name()
@@ -48,11 +44,7 @@ pub async fn read_welcome(stream: &mut MuxStream) -> Result<Welcome, MuxError> {
     match kind {
         MessageKind::Welcome => remote_exec_proto::handshake::decode_welcome(&body)
             .map_err(|error| MuxError::Protocol(error.to_string())),
-        MessageKind::Error => Err(remote_error(
-            &body,
-            "handshake",
-            remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
-        )),
+        MessageKind::Error => Err(remote_error(&body, "handshake", 0)),
         other => Err(MuxError::Protocol(format!(
             "expected Welcome, received {}",
             other.name()

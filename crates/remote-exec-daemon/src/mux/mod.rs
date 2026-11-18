@@ -369,7 +369,6 @@ pub(crate) async fn serve_stream(
                                         request_timeout,
                                         ownership,
                                         broker_id,
-                                        protocol_minor,
                                     )
                                     .await;
                                 }

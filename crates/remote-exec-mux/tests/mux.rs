@@ -111,7 +111,6 @@ async fn handshake_and_rpc_round_trip() {
             limit: 1,
             max_bytes: 1,
         },
-        0,
     )
     .await
     .unwrap();
@@ -137,13 +136,12 @@ async fn handshake_and_rpc_round_trip() {
             total_lines: 1,
             eof: true,
         },
-        0,
     )
     .await
     .unwrap();
 
     let response: remote_exec_proto::rpc::FileReadResponse =
-        read_response_tlv(&mut request, operation, 0).await.unwrap();
+        read_response_tlv(&mut request, operation).await.unwrap();
     assert_eq!(response.output, "daemon-a");
 }
 
@@ -433,4 +431,90 @@ async fn outbound_stream_capacity_rejects_only_the_open_and_recovers_after_relea
     peer.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"next");
     client.close();
+}
+
+/// A test payload which fails if either RPC direction uses a second minor value.
+#[derive(Debug, PartialEq, Eq)]
+struct MinorWitness(u16);
+
+impl remote_exec_proto::id_tlv::value::Value for MinorWitness {
+    fn check_minor(&self, minor: u16) -> Result<(), remote_exec_proto::id_tlv::value::CodecError> {
+        if self.0 == minor {
+            Ok(())
+        } else {
+            Err(remote_exec_proto::id_tlv::value::CodecError::UnsupportedMinor(minor))
+        }
+    }
+    fn value_len(&self, minor: u16) -> usize {
+        minor.value_len(minor)
+    }
+    fn write_value(&self, out: &mut Vec<u8>, minor: u16) {
+        minor.write_value(out, minor)
+    }
+    fn read_value(
+        bytes: &[u8],
+        minor: u16,
+    ) -> Result<Self, remote_exec_proto::id_tlv::value::CodecError> {
+        let value = Self(u16::read_value(bytes, minor)?);
+        value.check_minor(minor)?;
+        Ok(value)
+    }
+}
+
+#[tokio::test]
+async fn rpc_encoding_and_response_decoding_use_the_stream_minor() {
+    use remote_exec_proto::id_tlv::value;
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client, _, _) = start_client(boxed(client_io), Config::default());
+    let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
+    let mut request = client.open_stream().await.unwrap().with_protocol_minor(7);
+    write_request(&mut request, RpcOperation::FileRead, &MinorWitness(7))
+        .await
+        .unwrap();
+    let mut server_request = incoming.recv().await.unwrap().with_protocol_minor(7);
+    let (operation, body) = read_request(&mut server_request).await.unwrap();
+    assert_eq!(
+        value::decode::<MinorWitness>(&body, server_request.protocol_minor()).unwrap(),
+        MinorWitness(7)
+    );
+    write_response(&mut server_request, operation, &MinorWitness(7))
+        .await
+        .unwrap();
+    let reply: MinorWitness = read_response_tlv(&mut request, operation).await.unwrap();
+    assert_eq!(reply, MinorWitness(7));
+}
+
+#[tokio::test]
+async fn handshake_errors_are_read_as_baseline_messages() {
+    for expecting_welcome in [false, true] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = start_client(boxed(client_io), Config::default());
+        let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
+        let mut sender = client.open_stream().await.unwrap();
+        remote_exec_mux::write_error(
+            &mut sender,
+            &remote_exec_proto::error::Error::new(
+                remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                "bootstrap rejected",
+            ),
+        )
+        .await
+        .unwrap();
+        let mut receiver = incoming.recv().await.unwrap();
+        let message = if expecting_welcome {
+            remote_exec_mux::read_welcome(&mut receiver)
+                .await
+                .unwrap_err()
+                .to_string()
+        } else {
+            remote_exec_mux::read_hello(&mut receiver)
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            message.contains("bootstrap rejected (bad_request)"),
+            "{message}"
+        );
+    }
 }

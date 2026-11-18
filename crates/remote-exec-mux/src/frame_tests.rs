@@ -497,3 +497,16 @@ async fn negotiated_minor_survives_stream_split() {
     assert_eq!(super::FrameRead::protocol_minor(&reader), 7);
     assert_eq!(super::FrameWrite::protocol_minor(&writer), 7);
 }
+
+#[tokio::test]
+async fn unbound_streams_use_the_bootstrap_baseline() {
+    use super::{FrameRead, FrameWrite, Framed, FramedRead, FramedWrite};
+    let (io, _) = tokio::io::duplex(32);
+    let stream = Framed::new(io);
+    assert_eq!(FrameRead::protocol_minor(&stream), 0);
+    assert_eq!(FrameWrite::protocol_minor(&stream), 0);
+    let (io, _) = tokio::io::duplex(32);
+    assert_eq!(FrameRead::protocol_minor(&FramedRead::new(io)), 0);
+    let (io, _) = tokio::io::duplex(32);
+    assert_eq!(FrameWrite::protocol_minor(&FramedWrite::new(io)), 0);
+}

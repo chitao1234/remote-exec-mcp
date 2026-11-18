@@ -162,6 +162,20 @@ bool check_handshake_vectors(const std::string& dir) {
     return true;
 }
 
+bool check_hello_bootstrap_range() {
+    remote_exec::wire::Hello hello;
+    hello.broker_id = "broker-newer";
+    hello.min_minor = 2U;
+    hello.max_minor = 7U;
+    const auto encoded = remote_exec::mux::handshake_codec::encode_hello(hello);
+    const auto expected =
+        remote_exec::mux::handshake_codec::with_preface(remote_exec::id_tlv::encode(hello, 0U));
+    remote_exec::wire::Hello decoded;
+    return encoded == expected && remote_exec::mux::handshake_codec::decode_hello(encoded, &decoded)
+           && decoded.broker_id == hello.broker_id && decoded.min_minor == 2U
+           && decoded.max_minor == 7U;
+}
+
 template <typename T> bool check(const std::string& path) {
     const Json expected = read_json(path);
     if (expected.is_null()) {
@@ -454,6 +468,7 @@ int main(int argc, char** argv) {
     const std::string wire = dir + "/wire";
     bool ok = true;
     ok = check_handshake_vectors(dir) && ok;
+    ok = check_hello_bootstrap_range() && ok;
     ok = check_typed_vectors(dir) && ok;
     ok = check_id_tlv_vectors(dir + "/id_tlv_vectors.txt") && ok;
     ok = check_integer_boundaries() && ok;
