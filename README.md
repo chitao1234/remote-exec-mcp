@@ -113,9 +113,9 @@ Both daemons support direct connections and reverse mode, where the daemon
 connects to the broker. Alternative addresses can be configured for failover.
 Temporarily unreachable targets do not prevent broker startup.
 
-TLS is the default when supported by the build. Use the generated certificate
-snippets to configure both ends. Plain transport requires explicit opt-in and
-has no connection authentication or encryption.
+Use the generated certificate snippets to configure mutual TLS on both ends.
+Plain transport requires explicit opt-in in the broker and has no connection
+authentication or encryption.
 
 `default_workdir` must exist before starting the daemon or embedded local
 runtime. Use paths native to each machine, such as `/srv/work` on Linux,
