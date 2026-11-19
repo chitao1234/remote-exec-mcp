@@ -13,27 +13,52 @@ pub const PREFACE_LEN: usize = PROTOCOL_PREFACE_LEN;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HandshakeCodecError {
-    #[error("unsupported protocol format or major version")]
-    UnsupportedMajor,
-    #[error("protocol minor range does not overlap")]
-    NoCommonMinor,
+    #[error("truncated protocol preface: received {received} bytes, expected {PREFACE_LEN}")]
+    TruncatedPreface { received: usize },
+    #[error(
+        "invalid protocol magic: received {received:02x?}, expected {PROTOCOL_MAGIC:02x?} (REXIDTLV)"
+    )]
+    InvalidMagic { received: [u8; 8] },
+    #[error("unsupported protocol major: received {received}, expected {PROTOCOL_MAJOR}")]
+    UnsupportedMajor { received: u16 },
+    #[error("invalid protocol minor range: received {min}..={max}, expected minimum <= maximum")]
+    InvalidMinorRange { min: u16, max: u16 },
+    #[error(
+        "unsupported protocol minor range: received {peer_min}..={peer_max}, expected overlap with {local_min}..={local_max}"
+    )]
+    NoCommonMinor {
+        peer_min: u16,
+        peer_max: u16,
+        local_min: u16,
+        local_max: u16,
+    },
+    #[error(
+        "unsupported protocol minor: received {received}, expected {MIN_PROTOCOL_MINOR}..={MAX_PROTOCOL_MINOR}"
+    )]
+    UnsupportedMinor { received: u16 },
     #[error(transparent)]
     Codec(#[from] CodecError),
 }
 
 /// Hello is always baseline encoded; only its range advertises later minors.
 pub fn encode_hello(hello: &Hello) -> Result<Vec<u8>, HandshakeCodecError> {
-    if hello.min_minor > hello.max_minor {
-        return Err(HandshakeCodecError::NoCommonMinor);
-    }
+    validate_hello_range(hello)?;
     Ok(with_preface(value::encode(hello, 0)?))
 }
 pub fn decode_hello(bytes: &[u8]) -> Result<Hello, HandshakeCodecError> {
     let hello: Hello = value::decode(prefaced_body(bytes)?, 0)?;
-    if hello.min_minor > hello.max_minor {
-        return Err(HandshakeCodecError::NoCommonMinor);
-    }
+    validate_hello_range(&hello)?;
     Ok(hello)
+}
+
+fn validate_hello_range(hello: &Hello) -> Result<(), HandshakeCodecError> {
+    if hello.min_minor > hello.max_minor {
+        return Err(HandshakeCodecError::InvalidMinorRange {
+            min: hello.min_minor,
+            max: hello.max_minor,
+        });
+    }
+    Ok(())
 }
 pub fn negotiate_minor(hello: &Hello) -> Result<u16, HandshakeCodecError> {
     negotiate_minor_range(
@@ -53,7 +78,12 @@ fn negotiate_minor_range(
     let min = peer_min.max(local_min);
     let max = peer_max.min(local_max);
     if min > max {
-        return Err(HandshakeCodecError::NoCommonMinor);
+        return Err(HandshakeCodecError::NoCommonMinor {
+            peer_min,
+            peer_max,
+            local_min,
+            local_max,
+        });
     }
     Ok(max)
 }
@@ -62,7 +92,7 @@ pub fn validate_welcome_minor(minor: u16) -> Result<(), HandshakeCodecError> {
     if (MIN_PROTOCOL_MINOR..=MAX_PROTOCOL_MINOR).contains(&minor) {
         Ok(())
     } else {
-        Err(HandshakeCodecError::NoCommonMinor)
+        Err(HandshakeCodecError::UnsupportedMinor { received: minor })
     }
 }
 
@@ -107,12 +137,18 @@ pub fn protocol_preface() -> [u8; PREFACE_LEN] {
 }
 
 pub fn prefaced_body(bytes: &[u8]) -> Result<&[u8], HandshakeCodecError> {
-    if bytes.len() < PREFACE_LEN || &bytes[..8] != PROTOCOL_MAGIC {
-        return Err(HandshakeCodecError::UnsupportedMajor);
+    if bytes.len() < PREFACE_LEN {
+        return Err(HandshakeCodecError::TruncatedPreface {
+            received: bytes.len(),
+        });
+    }
+    let received = bytes[..8].try_into().unwrap();
+    if &received != PROTOCOL_MAGIC {
+        return Err(HandshakeCodecError::InvalidMagic { received });
     }
     let major = u16::from_le_bytes([bytes[8], bytes[9]]);
     if major != PROTOCOL_MAJOR {
-        return Err(HandshakeCodecError::UnsupportedMajor);
+        return Err(HandshakeCodecError::UnsupportedMajor { received: major });
     }
     Ok(&bytes[PREFACE_LEN..])
 }
@@ -182,7 +218,7 @@ mod tests {
         };
         assert!(matches!(
             negotiate_minor(&unsupported),
-            Err(HandshakeCodecError::NoCommonMinor)
+            Err(HandshakeCodecError::NoCommonMinor { .. })
         ));
     }
 
@@ -194,11 +230,20 @@ mod tests {
             broker_id: "broker-a".into(),
         };
         let mut encoded = encode_hello(&hello).unwrap();
-        encoded[8] ^= 1;
-        assert!(matches!(
-            decode_hello(&encoded),
-            Err(HandshakeCodecError::UnsupportedMajor)
-        ));
+        let major = super::PROTOCOL_MAJOR ^ 1;
+        encoded[8..PREFACE_LEN].copy_from_slice(&major.to_le_bytes());
+        let error = decode_hello(&encoded).unwrap_err();
+        assert_eq!(
+            error,
+            HandshakeCodecError::UnsupportedMajor { received: major }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsupported protocol major: received {major}, expected {}",
+                super::PROTOCOL_MAJOR
+            )
+        );
 
         let mut duplicate = encode_hello(&hello).unwrap();
         let mut payload = duplicate[10..].to_vec();

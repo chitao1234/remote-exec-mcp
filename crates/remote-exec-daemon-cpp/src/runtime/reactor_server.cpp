@@ -420,12 +420,14 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 );
                 const std::uint8_t* unused_body = nullptr;
                 std::size_t unused_size = 0U;
+                std::string error;
                 if (!remote_exec::mux::handshake_codec::prefaced_body(
                         prefix,
                         &unused_body,
-                        &unused_size
+                        &unused_size,
+                        &error
                     )) {
-                    fail("invalid reverse acknowledgement preface or protocol major", true);
+                    fail("invalid reverse acknowledgement: " + error, true);
                     return;
                 }
                 std::uint32_t length = 0U;
@@ -440,7 +442,6 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                     remote_exec::wire::ReverseRegistrationAck reply;
                     const std::uint8_t* body =
                         reinterpret_cast<const std::uint8_t*>(ack.data() + REVERSE_HEADER_BYTES);
-                    std::string error;
                     if (!remote_exec::id_tlv::Codec<remote_exec::wire::ReverseRegistrationAck>::
                             read(remote_exec::id_tlv::View{body, length}, &reply, 0U, &error)) {
                         fail("invalid reverse registration acknowledgement: " + error, true);

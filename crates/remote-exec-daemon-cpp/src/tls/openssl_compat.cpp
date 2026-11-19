@@ -139,8 +139,8 @@ bool configure_server_ecdh(SSL_CTX* context) {
 }
 
 bool set_expected_host(SSL* ssl, const std::string& host) {
-#if defined(LIBRESSL_VERSION_NUMBER)                                                               \
-    || (!defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER < 0x10100000L)
+#if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER)                              \
+    || OPENSSL_VERSION_NUMBER < 0x10100000L
     X509_VERIFY_PARAM* parameters = SSL_get0_param(ssl);
     return parameters != nullptr
            && X509_VERIFY_PARAM_set1_host(parameters, host.c_str(), host.size()) == 1;

@@ -295,8 +295,8 @@ source-tree development.
 
 `TLS=auto` is the default:
 
-- POSIX enables TLS when OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or newer, or
-  BoringSSL is detected, and uses the detected library automatically;
+- POSIX enables TLS when it detects OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or
+  newer, or BoringSSL at commit `e4706906` (2016-09-21) or newer;
 - Windows XP and newer GNU/MSVC paths resolve `auto` to OpenSSL;
 - older Windows compatibility paths resolve `auto` to TLS off.
 
