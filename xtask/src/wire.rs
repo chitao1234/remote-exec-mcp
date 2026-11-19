@@ -1414,7 +1414,7 @@ mod tests {
         assert!(header.contains("std::shared_ptr<const void> payload_"));
         assert!(!header.contains("Optional<Exit>"));
         let codec = render_codecs_cpp(&ordered);
-        assert!(codec.contains("Result::exited(decoded)"));
+        assert!(codec.contains("Result::exited(std::move(decoded))"));
         assert!(codec.contains("unknown Result kind"));
     }
 
