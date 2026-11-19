@@ -451,6 +451,7 @@ int main(int argc, char** argv) {
     test_shutdown_waits_for_each_shards_owner_cleanup();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_handshake_deadlines();
+    tls_timeout_test::client_rejects_a_mismatched_dns_name();
 #endif
 #ifdef _WIN32
     if (!network_only) {

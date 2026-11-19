@@ -18,8 +18,8 @@ cat > "$source" <<'EOF'
 #include <openssl/opensslv.h>
 #include <openssl/ssl.h>
 
-#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070100fL
-#error LibreSSL 2.7.1 or newer is required
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2050000fL
+#error LibreSSL 2.5.0 or newer is required
 #endif
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER) \
@@ -32,7 +32,14 @@ cat > "$source" <<'EOF'
 #endif
 
 int main() {
-#if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER) \
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2060000fL
+    SSL_CTX* context = SSL_CTX_new(TLS_server_method());
+    if (context != 0) {
+        SSL_CTX_set_options(
+            context, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1
+        );
+    }
+#elif defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER) \
     || OPENSSL_VERSION_NUMBER >= 0x10100000L
     SSL_CTX* context = SSL_CTX_new(TLS_server_method());
     if (context != 0 && SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {

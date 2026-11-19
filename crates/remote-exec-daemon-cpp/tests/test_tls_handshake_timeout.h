@@ -186,6 +186,23 @@ inline void listener_timeout_releases_capacity() {
     peer->close();
 }
 
+inline void client_rejects_a_mismatched_dns_name() {
+    auto config = configuration();
+    config.transport = Transport::Tls;
+    RunningServer running(config);
+
+    UniqueSocket socket(connect_port_forward_socket(running.endpoint(), "tcp"));
+    TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
+    const auto peer =
+        make_tls_client_stream(std::move(socket), make_tls_client_context(config), "wrong.invalid");
+    IoStatus status = IoStatus::WouldBlock;
+    TEST_ASSERT(!stream_operation(peer, [&]() {
+        status = peer->handshake();
+        return status;
+    }));
+    TEST_ASSERT(status == IoStatus::Error);
+}
+
 inline void reverse_handshake_timeout_retries() {
     UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
     const auto port = socket_bound_port_or_zero(listener.get());

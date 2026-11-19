@@ -13,11 +13,12 @@
 
 #include "platform/basic_mutex.h"
 
-#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070100fL
-#error LibreSSL 2.7.1 or newer is required
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2050000fL
+#error LibreSSL 2.5.0 or newer is required
 #endif
 
-#if !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER < 0x10002000L
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                            \
+    && OPENSSL_VERSION_NUMBER < 0x10002000L
 #error OpenSSL 1.0.2 or newer is required
 #endif
 
@@ -71,10 +72,10 @@ void initialize() {
     if (initialized) {
         return;
     }
-#if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER)
-    // BoringSSL and LibreSSL initialize themselves and do not require
-    // process-wide cleanup.
-#elif OPENSSL_VERSION_NUMBER < 0x10100000L
+#if defined(OPENSSL_IS_BORINGSSL)                                                                  \
+    || (defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER >= 0x2070000fL)
+    // BoringSSL and LibreSSL 2.7 onward initialize themselves.
+#elif defined(LIBRESSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER < 0x10100000L
     SSL_library_init();
     SSL_load_error_strings();
     OpenSSL_add_all_algorithms();
@@ -111,8 +112,9 @@ const SSL_METHOD* client_method() {
 }
 
 bool set_minimum_tls12(SSL_CTX* context) {
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                            \
-    && OPENSSL_VERSION_NUMBER < 0x10100000L
+#if !defined(OPENSSL_IS_BORINGSSL)                                                                 \
+    && ((defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2060000fL)                \
+        || (!defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER < 0x10100000L))
     SSL_CTX_set_options(
         context,
         SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1
@@ -124,7 +126,9 @@ bool set_minimum_tls12(SSL_CTX* context) {
 }
 
 bool configure_server_ecdh(SSL_CTX* context) {
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070000fL
+    return SSL_CTX_set_ecdh_auto(context, 1) == 1;
+#elif !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
     EC_KEY* key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     if (key == nullptr) {
         return false;
@@ -138,7 +142,13 @@ bool configure_server_ecdh(SSL_CTX* context) {
 #endif
 }
 
-bool set_expected_host(SSL* ssl, const std::string& host) {
+bool set_expected_host(SSL* ssl, const std::string& host, std::string& deferred_host) {
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070000fL
+    (void)ssl;
+    deferred_host = host;
+    return true;
+#else
+    (void)deferred_host;
 #if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER)                              \
     || OPENSSL_VERSION_NUMBER < 0x10100000L
     X509_VERIFY_PARAM* parameters = SSL_get0_param(ssl);
@@ -146,6 +156,7 @@ bool set_expected_host(SSL* ssl, const std::string& host) {
            && X509_VERIFY_PARAM_set1_host(parameters, host.c_str(), host.size()) == 1;
 #else
     return SSL_set1_host(ssl, host.c_str()) == 1;
+#endif
 #endif
 }
 
