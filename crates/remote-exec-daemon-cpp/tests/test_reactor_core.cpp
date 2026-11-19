@@ -2,6 +2,7 @@
 #ifdef _WIN32
 #include "test_console_shutdown_windows.h"
 #include "test_exec_output_cancel_windows.h"
+#include "test_exec_output_windows.h"
 #endif
 
 #include <atomic>
@@ -453,6 +454,14 @@ void test_event_loop() {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--emit-exec-output")
+        return emit_windows_exec_output();
+    if (argc == 2 && std::string(argv[1]) == "--exec-output") {
+        test_windows_external_process_output();
+        return 0;
+    }
+#endif
     NetworkSession network;
     const bool network_only = argc == 2 && std::string(argv[1]) == "--network";
     if (argc != 1 && !network_only)
@@ -473,6 +482,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef _WIN32
     if (!network_only) {
+        test_windows_external_process_output();
         test_console_shutdown_waits_for_cleanup();
         test_windows_output_reader_cancel();
     }

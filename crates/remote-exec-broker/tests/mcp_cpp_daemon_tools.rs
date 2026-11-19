@@ -297,6 +297,37 @@ async fn cpp_pty_preserves_nonzero_exit_status() {
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn exec_captures_stdout_and_stderr_from_an_external_windows_process() {
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+    // The inner cmd.exe is an external process. Echo in the daemon's immediate
+    // shell still works with DETACHED_PROCESS and would miss this regression.
+    let result = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "cmd": "cmd.exe /D /S /C \"echo external-stdout&echo external-stderr 1>&2&exit /b 17\"",
+                "shell": "cmd.exe",
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 5000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "exec_command with external Windows stdout/stderr");
+    assert!(result.structured_content["session_id"].is_null());
+    assert_eq!(result.structured_content["exit_code"], 17);
+    let output = result.structured_content["output"].as_str().unwrap();
+    assert_eq!(output.matches("external-stdout").count(), 1, "{output:?}");
+    assert_eq!(output.matches("external-stderr").count(), 1, "{output:?}");
+    fixture.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn exec_accepts_a_custom_windows_shell_executable_name() {
     let fixture = CppDaemonBrokerFixture::spawn_mux().await;
     let source = std::env::var_os("COMSPEC").expect("Windows test host should provide COMSPEC");

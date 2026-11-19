@@ -491,7 +491,11 @@ BasicMutex& inherited_handle_launch_mutex() {
 }
 
 DWORD windows_pipe_creation_flags(DWORD environment_flags) {
-    return environment_flags | DETACHED_PROCESS;
+    // A detached cmd.exe can give external children a new console instead of
+    // retaining redirected stdio. Hide the NT console without detaching it.
+    // Win9x does not support CREATE_NO_WINDOW.
+    const bool legacy_windows = (GetVersion() & 0x80000000UL) != 0U;
+    return environment_flags | (legacy_windows ? DETACHED_PROCESS : CREATE_NO_WINDOW);
 }
 
 void write_stdin_to_pipe(const UniqueHandle& stdin_write, const std::string& chars) {
