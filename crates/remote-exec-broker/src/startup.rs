@@ -396,7 +396,7 @@ mod tests {
                     continue;
                 }
                 let store = opening.unwrap();
-                let opened = store.open_session("same-session").await.unwrap();
+                let opened = store.create_session("same-session").await.unwrap();
                 store.append("same-session", 0, text).await.unwrap();
                 assert!(opened.path.starts_with(&archive_root));
                 assert_eq!(opened.path.parent().unwrap(), archive_root);
@@ -467,18 +467,14 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                state_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                ),
+                state_dir: Some(tempdir.path().join("state")),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    dir: tempdir.path().join("transcripts"),
                     ..Default::default()
                 }
                 .into(),
@@ -529,18 +525,14 @@ mod tests {
         let state = build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                state_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                ),
+                state_dir: Some(tempdir.path().join("state")),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    dir: tempdir.path().join("transcripts"),
                     ..Default::default()
                 }
                 .into(),
@@ -616,18 +608,14 @@ mod tests {
         let err = match build_state(
             BrokerConfig {
                 broker_id: String::new(),
-                state_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                ),
+                state_dir: Some(tempdir.path().join("state")),
                 connection_rotate_after_ms: 0,
                 liveness: Default::default(),
                 mcp: Default::default(),
                 host_sandbox: None,
                 enable_transfer_compression: true,
                 exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
-                    dir: std::env::temp_dir()
-                        .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
+                    dir: tempdir.path().join("transcripts"),
                     ..Default::default()
                 }
                 .into(),

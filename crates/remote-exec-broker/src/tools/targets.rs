@@ -122,6 +122,14 @@ mod tests {
 
     #[tokio::test]
     async fn list_targets_returns_empty_text_and_array_for_empty_state() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = SessionStore::load(
+            root.path().join(crate::session_store::STORE_FILE_NAME),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
         let state = BrokerState::new(BrokerStateInit {
             enable_transfer_compression: true,
             exec_transcripts: None,
@@ -131,13 +139,9 @@ mod tests {
             prepend_tool_names: true,
             tools: crate::config::BrokerToolsConfig::default(),
             port_forward_limits: crate::port_forward::BrokerPortForwardLimits::default(),
-            sessions: SessionStore::default(),
+            sessions,
             state_lock: std::sync::Arc::new(
-                remote_exec_host::state_lock::StateLock::acquire(
-                    &std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                )
-                .unwrap(),
+                remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: crate::port_forward::PortForwardStore::default(),
             targets: Default::default(),

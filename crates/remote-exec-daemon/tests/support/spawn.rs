@@ -62,7 +62,10 @@ pub(crate) fn base_daemon_config(
         target: target.to_string(),
         daemon_id: Some(target.to_string()),
         state_dir: Some(
-            std::env::temp_dir().join(format!("remote-exec-daemon-state-{}", uuid::Uuid::new_v4())),
+            default_workdir
+                .parent()
+                .unwrap_or(default_workdir)
+                .join("daemon-state"),
         ),
         allowed_brokers: None,
         expected_broker_id: None,
@@ -426,10 +429,8 @@ where
     std::fs::create_dir_all(&workdir).unwrap();
     let extra_config = render_extra_config(&workdir);
     let config_path = tempdir.path().join("daemon.toml");
-    std::fs::write(
-        &config_path,
-        format!(
-            r#"target = {target}
+    let config_text = format!(
+        r#"target = {target}
 listen = {listen}
 default_workdir = {default_workdir}
 transport = "http"
@@ -437,16 +438,17 @@ exec_replay = {{ dir = {exec_replay_dir} }}
 exec_output = {{ dir = {exec_output_dir} }}
 {extra_config}
 "#,
-            target = toml_string(target),
-            listen = toml_string(&addr.to_string()),
-            default_workdir = toml_string(&workdir.display().to_string()),
-            exec_replay_dir =
-                toml_string(&tempdir.path().join("exec-replay").display().to_string()),
-            exec_output_dir =
-                toml_string(&tempdir.path().join("transcripts").display().to_string()),
-        ),
-    )
-    .unwrap();
+        target = toml_string(target),
+        listen = toml_string(&addr.to_string()),
+        default_workdir = toml_string(&workdir.display().to_string()),
+        exec_replay_dir = toml_string(&tempdir.path().join("exec-replay").display().to_string()),
+        exec_output_dir = toml_string(&tempdir.path().join("transcripts").display().to_string()),
+    );
+    let mut options: toml::Table = toml::from_str(&config_text).unwrap();
+    options.entry("state_dir").or_insert_with(|| {
+        toml::Value::String(tempdir.path().join("daemon-state").display().to_string())
+    });
+    std::fs::write(&config_path, toml::to_string(&options).unwrap()).unwrap();
     let mut config = remote_exec_daemon::config::DaemonConfig::load(&config_path)
         .await
         .unwrap()

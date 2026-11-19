@@ -312,8 +312,16 @@ mod tool_router_contract_tests {
         }
     }
 
-    #[test]
-    fn default_server_hides_hidden_file_tools() {
+    #[tokio::test]
+    async fn default_server_hides_hidden_file_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = crate::session_store::SessionStore::load(
+            root.path().join(crate::session_store::STORE_FILE_NAME),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
         let state = crate::BrokerState::new(crate::state::BrokerStateInit {
             enable_transfer_compression: true,
             exec_transcripts: None,
@@ -323,13 +331,9 @@ mod tool_router_contract_tests {
             prepend_tool_names: true,
             tools: Default::default(),
             port_forward_limits: Default::default(),
-            sessions: Default::default(),
+            sessions,
             state_lock: std::sync::Arc::new(
-                remote_exec_host::state_lock::StateLock::acquire(
-                    &std::env::temp_dir()
-                        .join(format!("remote-exec-broker-state-{}", uuid::Uuid::new_v4())),
-                )
-                .unwrap(),
+                remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: Default::default(),
             targets: Default::default(),
