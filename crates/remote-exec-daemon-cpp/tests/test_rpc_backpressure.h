@@ -180,7 +180,7 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
     std::uint32_t stream_id;
     TEST_ASSERT(connection->open_stream(&stream_id));
     std::vector<std::uint8_t> backing;
-    backing.reserve(32U * 1024U * 1024U);
+    backing.reserve(MuxConnection::budget_for_testing());
     backing.push_back('x');
     OwnedBytes bytes(std::move(backing));
     const auto pointer = bytes.front().data;
@@ -192,13 +192,24 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
     on_loop(loop, [&]() {
         TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
         TEST_ASSERT(!connection->closed());
-        std::uint32_t image_stream;
-        TEST_ASSERT(connection->open_stream(&image_stream));
-        OwnedBytes image(std::vector<std::uint8_t>(20U * 1024U * 1024U, 'i'));
-        TEST_ASSERT(connection->send_stream(image_stream, image, true) == MuxSendResult::Accepted);
-        TEST_ASSERT(image.empty());
-        TEST_ASSERT(connection->retained_for_testing(image_stream) == 20U * 1024U * 1024U);
-        TEST_ASSERT(connection->buffered_for_testing() < 32U * 1024U * 1024U);
+        // Ordinary metadata near its existing 8 MiB envelope limit still fits
+        // admission together with its TLV, envelope and yamux framing. Larger
+        // file payloads use a producer instead of one whole-image allocation.
+        std::uint32_t metadata_stream;
+        TEST_ASSERT(connection->open_stream(&metadata_stream));
+        remote_exec::wire::PatchApplyResponse response;
+        response.output.assign(remote_exec::contract::limits::kMaxEnvelopeBytes - 1024U, 'm');
+        auto metadata =
+            mux_session_detail::encode_message<MessageKind::PatchApplyResponse>(response, 0U)
+                .take_envelope(0U);
+        const auto retained = metadata.retained_size();
+        TEST_ASSERT(metadata.size() > 7U * 1024U * 1024U);
+        TEST_ASSERT(
+            connection->send_stream(metadata_stream, metadata, true) == MuxSendResult::Accepted
+        );
+        TEST_ASSERT(metadata.empty());
+        TEST_ASSERT(connection->retained_for_testing(metadata_stream) == retained);
+        TEST_ASSERT(connection->buffered_for_testing() < MuxConnection::budget_for_testing());
         connection->close();
         loop.stop();
     });

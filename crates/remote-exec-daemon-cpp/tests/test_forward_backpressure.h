@@ -135,14 +135,14 @@ struct ForwardBudgetHarness {
             on_loop(loop, [&]() { drained = connection->buffered_for_testing() == 0U; });
         TEST_ASSERT(drained);
         on_loop(loop, [&]() {
-            const std::size_t budget = 32U * 1024U * 1024U - 64U * 1024U - 12U;
+            const auto budget = MuxConnection::data_budget_for_testing();
             std::size_t lane = 0U;
             for (;;) {
                 auto free = budget - connection->buffered_for_testing();
                 if (free < 13U)
                     break;
                 auto id = fillers[lane];
-                if (connection->queued_stream_bytes(id) > 14U * 1024U * 1024U) {
+                if (connection->queued_stream_bytes(id) > budget / 3U) {
                     TEST_ASSERT(++lane < fillers.size());
                     continue;
                 }

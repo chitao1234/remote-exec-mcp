@@ -380,7 +380,9 @@ void test_consumed_source_chunks_release_real_storage() {
         options
     );
     connection->start("");
-    const std::size_t length = 1024U * 1024U;
+    // Retain sixteen independent large allocations with space for their
+    // framing under connection admission. Stop each one a byte before release.
+    const std::size_t length = 960U * 1024U;
     const std::vector<std::uint8_t> payload(length, 'r');
     std::vector<std::uint32_t> ids;
     std::vector<std::uint8_t> credit;
@@ -478,7 +480,7 @@ void test_driver_retry_budget_and_fair_pump() {
         TEST_ASSERT(
             send_owned(connection, second, string_bytes("late"), false) == MuxSendResult::Accepted
         );
-        TEST_ASSERT(connection->buffered_for_testing() < 32U * 1024U * 1024U);
+        TEST_ASSERT(connection->buffered_for_testing() < MuxConnection::budget_for_testing());
     });
     Connection peer(Mode::Client);
     TEST_ASSERT(peer.ping(909U));
@@ -523,7 +525,9 @@ void test_driver_retry_budget_and_fair_pump() {
             TEST_ASSERT(result == MuxSendResult::Backpressured);
             backpressured = true;
         }
-        TEST_ASSERT(budget_connection->buffered_for_testing() <= 32U * 1024U * 1024U);
+        TEST_ASSERT(
+            budget_connection->buffered_for_testing() <= MuxConnection::budget_for_testing()
+        );
     }
     TEST_ASSERT(accepted > 1U && accepted < 40U && backpressured);
     TEST_ASSERT(!budget_connection->closed());
@@ -539,7 +543,10 @@ void test_driver_retry_budget_and_fair_pump() {
     budget_loop.post([&]() {
         // An always-writable socket cannot consume every stream before the
         // already-posted marker/timer gets a turn.
-        TEST_ASSERT(budget_connection->buffered_for_testing() > 30U * 1024U * 1024U);
+        TEST_ASSERT(
+            budget_connection->buffered_for_testing()
+            > MuxConnection::data_budget_for_testing() - 2U * 1024U * 1024U
+        );
         TEST_ASSERT(eager->calls < 100U);
         budget_connection->close();
         budget_loop.stop();

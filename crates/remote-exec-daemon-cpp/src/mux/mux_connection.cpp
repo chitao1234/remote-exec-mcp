@@ -19,7 +19,9 @@ const std::size_t DATA_CHUNK = 16U * 1024U;
 const std::size_t PUMP_TURNS = 16U;
 const std::size_t NETWORK_QUEUE_TARGET = 128U * 1024U;
 const std::size_t CONTROL_RESERVE = 64U * 1024U;
-const std::size_t CONNECTION_BUDGET = 32U * 1024U * 1024U;
+// Admission charges retained allocations across the output pipeline. This is
+// neither an upfront allocation nor a cap on the process's other resources.
+const std::size_t CONNECTION_BUDGET = 16U * 1024U * 1024U;
 // Keep space for a transport header while payload ownership moves between queues.
 const std::size_t ENCODING_RESERVE = remote_exec::mux::YAMUX_HEADER_LEN;
 const std::size_t DATA_BUDGET = CONNECTION_BUDGET - CONTROL_RESERVE - ENCODING_RESERVE;
@@ -29,12 +31,21 @@ remote_exec::mux::Config connection_config() {
     config.max_output_bytes = CONTROL_RESERVE;
     return config;
 }
-// A valid image response can exceed the ordinary RPC envelope limit. Stream
-// queues share the same connection budget instead of imposing another message
-// size limit below the image allowance.
+// Producers hand off bounded fragments, so a logical response may exceed this
+// queue budget. All streams share admission for their currently retained bytes.
 const std::size_t MAX_STREAM_QUEUED_BYTES = DATA_BUDGET;
 
 } // namespace
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+std::size_t MuxConnection::budget_for_testing() {
+    return CONNECTION_BUDGET;
+}
+
+std::size_t MuxConnection::data_budget_for_testing() {
+    return DATA_BUDGET;
+}
+#endif
 
 MuxConnection::MuxConnection(
     std::uint64_t id,

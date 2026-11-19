@@ -51,6 +51,8 @@ public:
     // Bytes queued for the stream that have not reached the peer window yet.
     std::size_t queued_stream_bytes(std::uint32_t stream_id) const;
 #ifdef REMOTE_EXEC_CPP_TESTING
+    static std::size_t budget_for_testing();
+    static std::size_t data_budget_for_testing();
     std::size_t buffered_for_testing() const { return buffered_bytes(); }
     std::size_t retained_for_testing(std::uint32_t id) const {
         const auto found = pending_.find(id);

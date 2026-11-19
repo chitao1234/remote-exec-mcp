@@ -235,6 +235,15 @@ void on_loop(EventLoop& loop, const std::function<void()>& action) {
     TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 }
 
+void drain_pool_work(BlockingPool& pool, EventLoop& loop) {
+    const auto done = std::make_shared<std::promise<void>>();
+    auto ready = done->get_future();
+    // Fence already-admitted work without racing the ordinary queue capacity.
+    TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
+    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    on_loop(loop, []() {});
+}
+
 bool read_buffered(
     Connection& client,
     SOCKET fd,

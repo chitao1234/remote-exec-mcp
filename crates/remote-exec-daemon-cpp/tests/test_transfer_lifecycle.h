@@ -125,16 +125,7 @@ public:
         replies[id].pop_front();
         return result;
     }
-    void drain_work() {
-        const auto done = std::make_shared<std::promise<void>>();
-        auto ready = done->get_future();
-        // The queue can legitimately contain the transfer batch we are
-        // waiting for. Enqueue the completion fence behind accepted work
-        // without racing ordinary admission capacity or adding a timed retry.
-        TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        on_loop(loop, []() {});
-    }
+    void drain_work() { drain_pool_work(pool, loop); }
     remote_exec::wire::TransferAccept import(std::uint32_t id) {
         remote_exec::wire::ImportOpen open;
         open.transfer_id = "lifecycle-import";
