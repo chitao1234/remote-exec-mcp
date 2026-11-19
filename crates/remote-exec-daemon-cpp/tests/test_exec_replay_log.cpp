@@ -293,35 +293,53 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("prefix", &opened, &error));
-        TEST_ASSERT(store.append("prefix", 0U, "pre", nullptr, &error));
-        TEST_ASSERT(store.record_gap("prefix", 3U, 100U, "replay_overflow", &error));
-        TEST_ASSERT(store.append("prefix", 100U, "END", nullptr, &error));
-        TEST_ASSERT(store.record_gap("prefix", 0U, 100U, "replay_overflow", &error));
+        TEST_ASSERT(store.open_session("test-broker", "prefix", &opened, &error));
+        TEST_ASSERT(store.append("test-broker", "prefix", 0U, "pre", &error));
+        TEST_ASSERT(store.record_gap("test-broker", "prefix", 3U, 100U, "replay_overflow", &error));
+        TEST_ASSERT(store.append("test-broker", "prefix", 100U, "END", &error));
+        TEST_ASSERT(store.record_gap("test-broker", "prefix", 0U, 100U, "replay_overflow", &error));
         std::string bytes;
         std::uint64_t from, total, earliest, file;
-        TEST_ASSERT(
-            store.read("prefix", 0U, 100U, &bytes, &from, &total, &earliest, &error, &file)
-        );
+        TEST_ASSERT(store.read(
+            "test-broker",
+            "prefix",
+            0U,
+            100U,
+            &bytes,
+            &from,
+            &total,
+            &earliest,
+            &error,
+            &file
+        ));
         TEST_ASSERT(bytes == "pre" && from == 0U && file == 0U && total == 103U);
-        TEST_ASSERT(
-            store.read("prefix", 3U, 100U, &bytes, &from, &total, &earliest, &error, &file)
-        );
+        TEST_ASSERT(store.read(
+            "test-broker",
+            "prefix",
+            3U,
+            100U,
+            &bytes,
+            &from,
+            &total,
+            &earliest,
+            &error,
+            &file
+        ));
         TEST_ASSERT(bytes == "END" && from == 100U && file == 3U && total == 103U);
-        TEST_ASSERT(store.seal("prefix", test_exec::seal(103U), &error));
-        TEST_ASSERT(store.open_session("tail", &opened, &error));
-        TEST_ASSERT(store.record_gap("tail", 0U, 100U, "replay_overflow", &error));
-        TEST_ASSERT(store.append("tail", 100U, "END", nullptr, &error));
+        TEST_ASSERT(store.seal("test-broker", "prefix", test_exec::seal(103U), &error));
+        TEST_ASSERT(store.open_session("test-broker", "tail", &opened, &error));
+        TEST_ASSERT(store.record_gap("test-broker", "tail", 0U, 100U, "replay_overflow", &error));
+        TEST_ASSERT(store.append("test-broker", "tail", 100U, "END", &error));
     }
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("prefix", &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", "prefix", &opened, &error));
         TEST_ASSERT(
             opened.seal && opened.seal->captured_through == 103U && opened.received_offset == 103U
         );
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
-        TEST_ASSERT(store.open_session("tail", &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", "tail", &opened, &error));
         TEST_ASSERT(opened.received_offset == 103U);
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "END");
     }
@@ -336,13 +354,13 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("future", &opened, &error));
-        TEST_ASSERT(store.append("future", 0U, "pre", nullptr, &error));
-        TEST_ASSERT(store.record_gap("future", 3U, 8U, "sink_outage", &error));
-        TEST_ASSERT(store.append("future", 8U, "END", nullptr, &error));
-        TEST_ASSERT(store.seal("future", seal, &error));
+        TEST_ASSERT(store.open_session("test-broker", "future", &opened, &error));
+        TEST_ASSERT(store.append("test-broker", "future", 0U, "pre", &error));
+        TEST_ASSERT(store.record_gap("test-broker", "future", 3U, 8U, "sink_outage", &error));
+        TEST_ASSERT(store.append("test-broker", "future", 8U, "END", &error));
+        TEST_ASSERT(store.seal("test-broker", "future", seal, &error));
     }
-    const auto path = root / "session-future.tlv";
+    const auto path = root / "broker-746573742d62726f6b6572" / "session-future.tlv";
     auto fields = read_disk_record(path);
     const std::vector<std::uint8_t> future{0U, 255U, 128U, 7U};
     fields.set_raw(901U, future);
@@ -374,7 +392,7 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session("future", &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", "future", &opened, &error));
         TEST_ASSERT(
             opened.seal
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
@@ -401,9 +419,9 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
         std::string error;
-        TEST_ASSERT(store.open_session("major", &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", "major", &opened, &error));
     }
-    const auto path = root / "session-major.tlv";
+    const auto path = root / "broker-746573742d62726f6b6572" / "session-major.tlv";
     auto bytes = test_fs::read_file_bytes(path);
     bytes[8] = 2;
     test_fs::write_file_bytes(path, bytes);
@@ -415,7 +433,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
     }
     TEST_ASSERT(rejected && test_fs::read_file_bytes(path) == bytes);
     test_fs::remove_all(path);
-    const auto legacy = root / "session-old.json";
+    const auto legacy = root / "broker-746573742d62726f6b6572" / "session-old.json";
     test_fs::write_file_bytes(legacy, "{}");
     rejected = false;
     try {
@@ -424,7 +442,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
         rejected = std::string(error.what()).find("explicit migration") != std::string::npos;
     }
     TEST_ASSERT(rejected && test_fs::read_file_bytes(legacy) == "{}");
-    TEST_ASSERT(!test_fs::exists(root / "session-old.tlv"));
+    TEST_ASSERT(!test_fs::exists(root / "broker-746573742d62726f6b6572" / "session-old.tlv"));
 }
 
 void test_transcript_control_characters_survive_metadata_reopen() {
@@ -436,7 +454,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
 #else
     config.dir = root.string();
 #endif
-    const std::string id = "source\t\r\a\f\\\"";
+    const std::string id = "source";
     const std::string reason = "missing\b\f\x01";
     const auto seal = test_exec::seal(11U, 7);
     std::string path;
@@ -444,12 +462,12 @@ void test_transcript_control_characters_survive_metadata_reopen() {
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session(id, &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", id, &opened, &error));
         path = opened.path;
-        TEST_ASSERT(store.append(id, 0U, "pre", nullptr, &error));
-        TEST_ASSERT(store.record_gap(id, 3U, 8U, reason, &error));
-        TEST_ASSERT(store.append(id, 8U, "END", nullptr, &error));
-        TEST_ASSERT(store.seal(id, seal, &error));
+        TEST_ASSERT(store.append("test-broker", id, 0U, "pre", &error));
+        TEST_ASSERT(store.record_gap("test-broker", id, 3U, 8U, reason, &error));
+        TEST_ASSERT(store.append("test-broker", id, 8U, "END", &error));
+        TEST_ASSERT(store.seal("test-broker", id, seal, &error));
     }
     disk_layout::Root metadata;
     std::uint16_t minor;
@@ -466,7 +484,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
-        TEST_ASSERT(store.open_session(id, &opened, &error));
+        TEST_ASSERT(store.open_session("test-broker", id, &opened, &error));
         TEST_ASSERT(opened.path == path && opened.received_offset == 11U);
         TEST_ASSERT(
             opened.seal
@@ -476,7 +494,9 @@ void test_transcript_control_characters_survive_metadata_reopen() {
         TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(path)) == "preEND");
         std::string bytes;
         std::uint64_t from, total, earliest;
-        TEST_ASSERT(store.read(id, 3U, 64U, &bytes, &from, &total, &earliest, &error));
+        TEST_ASSERT(
+            store.read("test-broker", id, 3U, 64U, &bytes, &from, &total, &earliest, &error)
+        );
         TEST_ASSERT(bytes == "END" && from == 8U && total == 11U);
     }
 }
@@ -485,25 +505,27 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
     const auto root = make_root("cpp-transcript-invalid-utf8");
     TranscriptStore::Config config;
     config.dir = root.string();
-    TranscriptStore store(config);
     TranscriptOpenResult opened;
     std::string error;
-    TEST_ASSERT(store.open_session("source", &opened, &error));
-    auto invalid = test_exec::seal(0U);
-    remote_exec::wire::ExecSourceLost lost;
-    lost.error.has = true;
-    lost.error.value.kind = "internal";
-    lost.error.value.code = "internal_error";
-    lost.error.value.message = "invalid UTF-8: \xff";
-    invalid.completion = remote_exec::wire::BrokerCompletion::source_lost(lost);
-    TEST_ASSERT(!store.seal("source", invalid, &error));
-    TEST_ASSERT(!error.empty());
-    TEST_ASSERT(store.open_session("source", &opened, &error));
-    TEST_ASSERT(!opened.seal);
     const auto valid = test_exec::seal(0U);
-    TEST_ASSERT(store.seal("source", valid, &error));
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session("test-broker", "source", &opened, &error));
+        auto invalid = test_exec::seal(0U);
+        remote_exec::wire::ExecSourceLost lost;
+        lost.error.has = true;
+        lost.error.value.kind = "internal";
+        lost.error.value.code = "internal_error";
+        lost.error.value.message = "invalid UTF-8: \xff";
+        invalid.completion = remote_exec::wire::BrokerCompletion::source_lost(lost);
+        TEST_ASSERT(!store.seal("test-broker", "source", invalid, &error));
+        TEST_ASSERT(!error.empty());
+        TEST_ASSERT(store.open_session("test-broker", "source", &opened, &error));
+        TEST_ASSERT(!opened.seal);
+        TEST_ASSERT(store.seal("test-broker", "source", valid, &error));
+    }
     TranscriptStore reopened(config);
-    TEST_ASSERT(reopened.open_session("source", &opened, &error));
+    TEST_ASSERT(reopened.open_session("test-broker", "source", &opened, &error));
     TEST_ASSERT(
         opened.seal
         && remote_exec::id_tlv::encode(*opened.seal, 0U) == remote_exec::id_tlv::encode(valid, 0U)
@@ -512,8 +534,12 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
     config.dir = (root / "invalid-\xff").string();
     TranscriptStore invalid_path(config);
     // Native directory bytes do not belong in UTF-8 metadata: the path is derived.
-    TEST_ASSERT(invalid_path.open_session("source", &opened, &error));
-    TEST_ASSERT(test_fs::exists(test_fs::path(config.dir) / "session-source.tlv"));
+    TEST_ASSERT(invalid_path.open_session("test-broker", "source", &opened, &error));
+    TEST_ASSERT(
+        test_fs::exists(
+            test_fs::path(config.dir) / "broker-746573742d62726f6b6572" / "session-source.tlv"
+        )
+    );
 #endif
 }
 
@@ -579,58 +605,63 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     const auto root = make_root("cpp-transcript-seal");
     TranscriptStore::Config config;
     config.dir = root.string();
-    TranscriptStore store(config);
     TranscriptOpenResult opened;
     std::string error;
-    TEST_ASSERT(store.open_session("source", &opened, &error));
-    TEST_ASSERT(store.append("source", 0U, "pre", nullptr, &error));
     auto seal = test_exec::seal(10U);
-    seal.captured_through = 3U;
-    TEST_ASSERT(!store.seal("source", seal, &error)); // A normal exit requires all output.
-    remote_exec::wire::CaptureFailure failure;
-    failure.error.kind = "internal";
-    failure.error.code = "internal_error";
-    failure.error.message = "capture write failed";
-    auto terminal = test_exec::terminal(10U);
-    terminal.outcome = remote_exec::wire::SourceOutcome::capture_failed(failure);
-    seal.completion = remote_exec::wire::BrokerCompletion::captured(terminal);
-    TEST_ASSERT(store.seal("source", seal, &error));
-    TEST_ASSERT(store.seal("source", seal, &error));
-    auto conflict = seal;
-    conflict.completion =
-        remote_exec::wire::BrokerCompletion::source_lost(remote_exec::wire::ExecSourceLost());
-    TEST_ASSERT(!store.seal("source", conflict, &error));
-    TEST_ASSERT(!store.append("source", 3U, "late", nullptr, &error));
-    TEST_ASSERT(!store.record_gap("source", 3U, 10U, "replay_overflow", &error));
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session("test-broker", "source", &opened, &error));
+        TEST_ASSERT(store.append("test-broker", "source", 0U, "pre", &error));
+        seal.captured_through = 3U;
+        TEST_ASSERT(
+            !store.seal("test-broker", "source", seal, &error)
+        ); // A normal exit requires all output.
+        remote_exec::wire::CaptureFailure failure;
+        failure.error.kind = "internal";
+        failure.error.code = "internal_error";
+        failure.error.message = "capture write failed";
+        auto terminal = test_exec::terminal(10U);
+        terminal.outcome = remote_exec::wire::SourceOutcome::capture_failed(failure);
+        seal.completion = remote_exec::wire::BrokerCompletion::captured(terminal);
+        TEST_ASSERT(store.seal("test-broker", "source", seal, &error));
+        TEST_ASSERT(store.seal("test-broker", "source", seal, &error));
+        auto conflict = seal;
+        conflict.completion =
+            remote_exec::wire::BrokerCompletion::source_lost(remote_exec::wire::ExecSourceLost());
+        TEST_ASSERT(!store.seal("test-broker", "source", conflict, &error));
+        TEST_ASSERT(!store.append("test-broker", "source", 3U, "late", &error));
+        TEST_ASSERT(!store.record_gap("test-broker", "source", 3U, 10U, "replay_overflow", &error));
+    }
     TranscriptStore reopened(config);
-    TEST_ASSERT(reopened.open_session("source", &opened, &error));
+    TEST_ASSERT(reopened.open_session("test-broker", "source", &opened, &error));
     TEST_ASSERT(
         opened.seal
         && remote_exec::id_tlv::encode(*opened.seal, 0U) == remote_exec::id_tlv::encode(seal, 0U)
     );
     // Failure to persist never publishes a seal or acknowledges it as saved.
-    TEST_ASSERT(store.open_session("blocked", &opened, &error));
-    const auto temporary = root / "session-blocked.tlv.tmp";
+    TEST_ASSERT(reopened.open_session("test-broker", "blocked", &opened, &error));
+    const auto temporary = root / "broker-746573742d62726f6b6572" / "session-blocked.tlv.tmp";
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
-    TEST_ASSERT(!store.seal("blocked", test_exec::seal(0U), &error));
+    TEST_ASSERT(!reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
     // Opening also persists the refreshed metadata, so the same real I/O
     // failure must stay visible until its cause is removed.
-    TEST_ASSERT(!store.open_session("blocked", &opened, &error));
+    TEST_ASSERT(!reopened.open_session("test-broker", "blocked", &opened, &error));
     test_fs::remove_all(temporary);
-    TEST_ASSERT(store.open_session("blocked", &opened, &error));
+    TEST_ASSERT(reopened.open_session("test-broker", "blocked", &opened, &error));
     TEST_ASSERT(!opened.seal);
-    TEST_ASSERT(store.seal("blocked", test_exec::seal(0U), &error));
+    TEST_ASSERT(reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
 #ifndef _WIN32
     if (test_fs::exists(test_fs::path("/dev/full"))) {
-        TEST_ASSERT(store.open_session("close-failure", &opened, &error));
-        const auto temporary = root / "session-close-failure.tlv.tmp";
+        TEST_ASSERT(reopened.open_session("test-broker", "close-failure", &opened, &error));
+        const auto temporary =
+            root / "broker-746573742d62726f6b6572" / "session-close-failure.tlv.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
-        TEST_ASSERT(!store.seal("close-failure", test_exec::seal(0U), &error));
+        TEST_ASSERT(!reopened.seal("test-broker", "close-failure", test_exec::seal(0U), &error));
         test_fs::remove_all(temporary);
-        TEST_ASSERT(store.open_session("close-failure", &opened, &error));
+        TEST_ASSERT(reopened.open_session("test-broker", "close-failure", &opened, &error));
         TEST_ASSERT(!opened.seal);
-        TEST_ASSERT(store.seal("close-failure", test_exec::seal(0U), &error));
+        TEST_ASSERT(reopened.seal("test-broker", "close-failure", test_exec::seal(0U), &error));
     }
 #endif
 }

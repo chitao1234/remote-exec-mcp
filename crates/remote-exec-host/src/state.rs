@@ -62,8 +62,9 @@ pub struct HostRuntimeState {
     pub(crate) replay_root: crate::exec::replay_root::ReplayRoot,
     pub(crate) background_tasks: BackgroundTasks,
     transcript_store: std::sync::Arc<OnceCell<crate::exec::transcript_store::TranscriptStore>>,
-    transcript_config:
-        std::sync::Arc<std::sync::Mutex<Option<crate::exec::transcript_store::TranscriptConfig>>>,
+    transcript_config: std::sync::Arc<
+        std::sync::Mutex<Option<(crate::exec::transcript_store::TranscriptConfig, u64)>>,
+    >,
 }
 
 impl HostRuntimeState {
@@ -101,10 +102,19 @@ impl HostRuntimeState {
 
     /// Configure the daemon-side transcript sink store.
     pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {
+        self.set_transcript_config_with_owner_limit(config, u64::MAX);
+    }
+
+    pub fn set_transcript_config_with_owner_limit(
+        &self,
+        config: crate::exec::transcript_store::TranscriptConfig,
+        max_bytes_per_broker: u64,
+    ) {
         *self
             .transcript_config
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((config, max_bytes_per_broker));
     }
 
     pub fn has_transcript_config(&self) -> bool {
@@ -118,7 +128,7 @@ impl HostRuntimeState {
     pub async fn transcript_store(
         &self,
     ) -> std::io::Result<&crate::exec::transcript_store::TranscriptStore> {
-        let config = self
+        let (config, max_bytes_per_broker) = self
             .transcript_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -126,7 +136,11 @@ impl HostRuntimeState {
             .ok_or_else(|| std::io::Error::other("exec transcript store is not configured"))?;
         self.transcript_store
             .get_or_try_init(|| async move {
-                crate::exec::transcript_store::TranscriptStore::open(config).await
+                crate::exec::transcript_store::TranscriptStore::open_with_owner_limit(
+                    config,
+                    max_bytes_per_broker,
+                )
+                .await
             })
             .await
     }

@@ -46,7 +46,7 @@ struct ForwardBudgetHarness {
         connection->start("");
         MuxForwardManager::Options options;
         options.limits = &config.port_forward_limits;
-        ownership = std::make_shared<MuxOwnership>(32U, 1024U);
+        ownership = std::make_shared<MuxOwnership>(32U);
         registry = std::make_shared<MuxForwardRegistry>(ownership, &loop, 3600000U);
         registry->set_self(registry);
         options.registry = registry;

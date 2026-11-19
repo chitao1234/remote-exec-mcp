@@ -517,7 +517,7 @@ impl BrokerState {
                 ))
             }
             TranscriptEndpoint::EmbeddedLocal => Ok(
-                crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store()),
+                crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store().await?),
             ),
         }
     }
@@ -1356,7 +1356,7 @@ mod recovery_tests {
     }
 
     #[tokio::test]
-    async fn restart_preserves_unfetched_terminal_output_without_a_daemon() {
+    async fn restart_preserves_embedded_archive_after_switching_to_relay() {
         for terminal in [
             Some(SourceTerminal {
                 final_offset: 9,
@@ -1385,7 +1385,13 @@ mod recovery_tests {
                 )
                 .await
                 .unwrap();
-            let store = state.exec_transcripts.as_ref().unwrap().local_store();
+            let store = state
+                .exec_transcripts
+                .as_ref()
+                .unwrap()
+                .local_store()
+                .await
+                .unwrap();
             store.open_session(&record.session_id).await.unwrap();
             store
                 .append(&record.session_id, 0, b"seen:tail")
@@ -1423,7 +1429,22 @@ mod recovery_tests {
                 "broker state lock still has a runtime owner"
             );
 
-            let restarted = crate::build_state(config).await.unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut config = config.into_inner();
+            config.local = Some(crate::config::LocalConfig::Remote("new-relay".into()));
+            config.targets.insert(
+                "new-relay".into(),
+                serde_json::from_value(serde_json::json!({
+                    "base_url": format!("http://{}", listener.local_addr().unwrap()),
+                    "allow_insecure_http": true,
+                    "expected_daemon_id": "unrelated-new-daemon",
+                    "timeouts": {"connect_ms": 50, "startup_probe_ms": 50}
+                }))
+                .unwrap(),
+            );
+            let restarted = crate::build_state(config.into_validated().unwrap())
+                .await
+                .unwrap();
             let view = restarted
                 .exec_view(&record.session_id)
                 .await

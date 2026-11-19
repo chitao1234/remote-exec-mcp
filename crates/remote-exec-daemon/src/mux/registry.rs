@@ -77,29 +77,30 @@ impl MuxRegistry {
         self: &Arc<Self>,
         state: &Arc<crate::AppState>,
     ) {
-        self.transcript_maintenance.get_or_init(|| async {
-            let runtime = Arc::downgrade(state);
-            let registry = Arc::downgrade(self);
-            let shutdown = state.shutdown_token();
-            state.spawn_background_task("transcript-history", async move {
-                loop {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {},
-                    }
-                    let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
-                        return Ok(());
-                    };
-                    if let Some(store) = runtime.initialized_transcript_store() {
-                        let tokens = registry.ownership.transcript_tokens();
-                        match store.maintain().await {
-                            Ok(rotations) => registry.ownership.reconcile_transcript_history(&tokens, &rotations),
-                            Err(error) => tracing::warn!(%error, "transcript history maintenance failed"),
+        self.transcript_maintenance
+            .get_or_init(|| async {
+                let runtime = Arc::downgrade(state);
+                let shutdown = state.shutdown_token();
+                state
+                    .spawn_background_task("transcript-history", async move {
+                        loop {
+                            tokio::select! {
+                                _ = shutdown.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+                            }
+                            let Some(runtime) = runtime.upgrade() else {
+                                return Ok(());
+                            };
+                            if let Some(store) = runtime.initialized_transcript_store() {
+                                if let Err(error) = store.maintain().await {
+                                    tracing::warn!(%error, "transcript history maintenance failed");
+                                }
+                            }
                         }
-                    }
-                }
-            }).await;
-        }).await;
+                    })
+                    .await;
+            })
+            .await;
     }
 
     /// Whether `broker_id` is in the configured principal allowlist. An empty
@@ -291,7 +292,6 @@ impl MuxRegistry {
             })).await;
         };
         tokio::join!(self.forwards.evict_owner(&owner.token), sessions);
-        self.ownership.release_owner_transcripts(&owner.token);
     }
 }
 

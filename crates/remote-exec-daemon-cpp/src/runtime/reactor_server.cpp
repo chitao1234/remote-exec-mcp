@@ -684,6 +684,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         transcript_config.per_session_bytes = config_.exec_output_per_session_bytes;
         transcript_config.max_entries = config_.exec_output_max_entries;
         transcript_config.total_bytes = config_.exec_output_total_bytes;
+        transcript_config.max_transcript_bytes_per_broker = config_.max_transcript_bytes_per_broker;
         transcript_config.ttl_seconds = config_.exec_output_ttl_seconds;
         transcript_store_ = std::make_shared<TranscriptStore>(transcript_config);
     }

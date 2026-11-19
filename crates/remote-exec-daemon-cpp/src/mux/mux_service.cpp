@@ -31,12 +31,9 @@ MuxService::MuxService(
           static_cast<std::uint64_t>(config.broker_disconnect_ttl_seconds) * 1000U
       ),
       exec_(exec), session_options_(),
-      ownership_(new MuxOwnership(
-          config.max_forward_streams_per_broker,
-          static_cast<std::uint64_t>(config.max_transcript_bytes_per_broker)
-      )),
-      forward_registry_(), loops_(loops), mutex_(), on_listener_closed_(on_listener_closed),
-      active_(), listener_connections_(), reverse_closed_(), current_() {
+      ownership_(new MuxOwnership(config.max_forward_streams_per_broker)), forward_registry_(),
+      loops_(loops), mutex_(), on_listener_closed_(on_listener_closed), active_(),
+      listener_connections_(), reverse_closed_(), current_() {
     forward_registry_.reset(new MuxForwardRegistry(
         ownership_,
         loops_.empty() ? nullptr : loops_[0],
@@ -344,29 +341,11 @@ void MuxService::on_closed(std::uint64_t id) {
 
 std::function<void()> MuxService::transcript_maintenance() const {
     const auto store = session_options_.transcript_store;
-    const auto ownership = ownership_;
-    return [store, ownership]() {
+    return [store]() {
         if (!store)
             return;
         std::string error;
-        if (!store->maintain(
-                [ownership](const std::vector<TranscriptRotation>& rotations) {
-                    // Called under the selected archive's lock, so a replacement
-                    // claim cannot overtake cleanup accounting for the same ID.
-                    for (const auto& rotation : rotations) {
-                        const auto token = ownership->transcript_token(rotation.session_id);
-                        if (rotation.removed)
-                            ownership->release_transcript(rotation.session_id, token);
-                        else
-                            ownership->subtract_transcript_bytes_for_session(
-                                rotation.session_id,
-                                rotation.freed_bytes,
-                                token
-                            );
-                    }
-                },
-                &error
-            ))
+        if (!store->maintain(&error))
             log_message(LOG_WARN, "transcript", error);
     };
 }

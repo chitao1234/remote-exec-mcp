@@ -32,13 +32,17 @@ pub(crate) async fn serve(
     let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let session_id = open.public_session_id;
+    if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
+        return;
+    }
     let initialized = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
+        _ = ownership.owner_expired() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
         result = state.transcript_store() => result,
     };
-    let store = match initialized {
+    let store = match initialized.and_then(|store| store.for_broker(&broker_id)) {
         Ok(store) => store,
         Err(error) => {
             reject(
@@ -51,22 +55,13 @@ pub(crate) async fn serve(
             return;
         }
     };
-    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
-        return;
-    }
-    if let Err(error) = ownership.claim_transcript(&broker_id, &session_id) {
-        reject(
-            &mut guard,
-            &mut stream,
-            RpcErrorCode::Unauthorized,
-            &error.message,
-        )
-        .await;
+    if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
         return;
     }
     let opened = match tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
+        _ = ownership.owner_expired() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
         result = store.open_session(&session_id) => result,
     } {
@@ -100,11 +95,15 @@ pub(crate) async fn serve(
         let frame = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = ownership.owner_expired() => break,
             frame = read_frame(&mut stream) => frame,
         };
         let Ok((kind, body)) = frame else {
             break;
         };
+        if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
+            break;
+        }
         match kind {
             MessageKind::TranscriptAppendHeader => {
                 let header: TranscriptAppendHeader =
@@ -123,6 +122,7 @@ pub(crate) async fn serve(
                 let payload_frame = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
+                    _ = ownership.owner_expired() => break,
                     frame = read_frame(&mut stream) => frame,
                 };
                 let payload = match payload_frame {
@@ -154,48 +154,7 @@ pub(crate) async fn serve(
                     .await;
                     break;
                 }
-                let existing_total = match store.offsets(&session_id).await {
-                    Ok((_, total)) => total,
-                    Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            RpcErrorCode::Internal,
-                            &format!("failed to read transcript offsets: {error}"),
-                        )
-                        .await;
-                        break;
-                    }
-                };
-                let delta = header
-                    .from_offset
-                    .saturating_add(payload.len() as u64)
-                    .saturating_sub(existing_total);
-                let current = ownership.transcript_bytes_for_session(&session_id);
-                let max = ownership.max_transcript_bytes_per_broker();
-                if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
-                    break;
-                }
-                if current.saturating_add(delta) > max {
-                    let needed = current.saturating_add(delta) - max;
-                    match store.rotate_for_quota(&session_id, needed).await {
-                        Ok(freed) => {
-                            ownership.subtract_transcript_bytes_for_session(&session_id, freed)
-                        }
-                        Err(error) => {
-                            reject(
-                                &mut guard,
-                                &mut stream,
-                                RpcErrorCode::Internal,
-                                &format!("failed to rotate transcript output: {error}"),
-                            )
-                            .await;
-                            break;
-                        }
-                    }
-                }
-                if let Err(error) = ownership.add_transcript_bytes(&broker_id, &session_id, delta) {
-                    let _ = guard.reject_ref(&mut stream, &error).await;
+                if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
                     break;
                 }
                 let appended = match store
@@ -204,7 +163,6 @@ pub(crate) async fn serve(
                 {
                     Ok(appended) => appended,
                     Err(error) => {
-                        ownership.subtract_transcript_bytes(&broker_id, &session_id, delta);
                         reject(
                             &mut guard,
                             &mut stream,
@@ -215,16 +173,6 @@ pub(crate) async fn serve(
                         break;
                     }
                 };
-                for rotation in appended.rotations {
-                    if rotation.removed {
-                        ownership.release_transcript(&rotation.session_id);
-                    } else {
-                        ownership.subtract_transcript_bytes_for_session(
-                            &rotation.session_id,
-                            rotation.freed_bytes,
-                        );
-                    }
-                }
                 if write_message::<msg::TranscriptAck>(
                     &mut stream,
                     &TranscriptAck {
@@ -264,6 +212,9 @@ pub(crate) async fn serve(
                         &format!("failed to save transcript gap: {error}"),
                     )
                     .await;
+                    break;
+                }
+                if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
                     break;
                 }
                 let Ok((_, total)) = store.offsets(&session_id).await else {
@@ -380,6 +331,23 @@ pub(crate) async fn serve(
     }
 }
 
+async fn check_active(
+    ownership: &crate::ownership::Ownership,
+    broker_id: &str,
+    cancel: &CancellationToken,
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+) -> bool {
+    if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
+        return false;
+    }
+    if let Err(error) = ownership.owner_token(broker_id) {
+        let _ = guard.reject_ref(stream, &error).await;
+        return false;
+    }
+    true
+}
+
 async fn reject(
     guard: &mut StreamAbortGuard,
     stream: &mut MuxStream,
@@ -393,4 +361,92 @@ async fn reject(
 
 async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {
     reject(guard, stream, RpcErrorCode::BadRequest, message).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ownership::{BrokerOwner, Ownership};
+
+    #[tokio::test]
+    async fn expired_owner_waiting_for_payload_cannot_modify_a_resumed_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "target": "transcript-owner",
+            "daemon_id": "transcript-owner",
+            "default_workdir": directory.path(),
+            "exec_replay": { "dir": directory.path().join("replay") },
+            "exec_output": { "dir": directory.path().join("output") },
+        }))
+        .unwrap();
+        let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
+        state.set_transcript_config(config.exec_output);
+        let ownership = Ownership::default();
+        let owner = BrokerOwner::new("broker-a");
+        let stale = ownership.bind(owner.clone());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut request = client.open_stream().await.unwrap();
+        write_message::<msg::TranscriptOpen>(
+            &mut request,
+            &TranscriptOpen {
+                public_session_id: "same-session".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut stream = inbound.recv().await.unwrap();
+        let (_, body) = read_frame(&mut stream).await.unwrap();
+        let open = message_codec::decode::<msg::TranscriptOpen>(&body, 0).unwrap();
+        let task = tokio::spawn(serve(
+            stream,
+            open,
+            state.clone(),
+            CancellationToken::new(),
+            stale,
+            "broker-a".into(),
+        ));
+        assert_eq!(
+            read_frame(&mut request).await.unwrap().0,
+            MessageKind::TranscriptOpenResult
+        );
+        write_message::<msg::TranscriptAppendHeader>(
+            &mut request,
+            &TranscriptAppendHeader {
+                from_offset: 0,
+                length: 3,
+            },
+        )
+        .await
+        .unwrap();
+        ownership.expire(&owner);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = ownership.bind(BrokerOwner::new("broker-a"));
+        assert!(restored.owner_token("broker-a").is_ok());
+        let store = state
+            .transcript_store()
+            .await
+            .unwrap()
+            .for_broker("broker-a")
+            .unwrap();
+        assert_eq!(store.offsets("same-session").await.unwrap(), (0, 0));
+        store.append("same-session", 0, b"fresh").await.unwrap();
+        let result = remote_exec_mux::write_frame(&mut request, MessageKind::RawData, b"old").await;
+        if result.is_ok() {
+            assert!(read_frame(&mut request).await.is_err());
+        }
+        assert_eq!(
+            store.read_chunk("same-session", 0, 32).await.unwrap().bytes,
+            b"fresh"
+        );
+        client.close();
+        server.close();
+        client.wait_closed().await;
+        server.wait_closed().await;
+    }
 }

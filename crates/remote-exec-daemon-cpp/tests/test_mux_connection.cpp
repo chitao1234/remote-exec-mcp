@@ -1441,151 +1441,156 @@ void test_transcript_rotation_releases_quota_over_mux() {
     TranscriptStore::Config store_config;
     store_config.dir = root.string();
     store_config.per_session_bytes = 4U;
+    store_config.max_transcript_bytes_per_broker = 4U;
     std::shared_ptr<TranscriptStore> store(new TranscriptStore(store_config));
+    {
+        DaemonConfig config;
+        config.target = "cpp-rotation";
+        config.daemon_id = "cpp-rotation-daemon";
+        config.max_open_sessions = 4UL;
+        config.max_transcript_bytes_per_broker = 4UL;
+        config.allow_exec = false;
+        config.allow_apply_patch = false;
 
-    DaemonConfig config;
-    config.target = "cpp-rotation";
-    config.daemon_id = "cpp-rotation-daemon";
-    config.max_open_sessions = 4UL;
-    config.max_transcript_bytes_per_broker = 4UL;
-    config.allow_exec = false;
-    config.allow_apply_patch = false;
+        AppMetadata metadata;
+        metadata.daemon_instance_id = "cpp-rotation-instance";
+        metadata.hostname = "cpp-rotation-host";
+        metadata.capabilities = DaemonCapabilities();
 
-    AppMetadata metadata;
-    metadata.daemon_instance_id = "cpp-rotation-instance";
-    metadata.hostname = "cpp-rotation-host";
-    metadata.capabilities = DaemonCapabilities();
+        AppSandboxState sandbox;
+        MuxRpc mux_rpc(config, metadata, sandbox);
+        EventLoop loop;
+        TEST_ASSERT(loop.valid());
+        std::vector<EventLoop*> loops;
+        loops.push_back(&loop);
+        BlockingPool pool(2U, 16U);
+        MuxService service(
+            config,
+            metadata,
+            nullptr,
+            &pool,
+            loops,
+            std::function<void(std::size_t)>(),
+            store,
+            &mux_rpc
+        );
 
-    AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
-    EventLoop loop;
-    TEST_ASSERT(loop.valid());
-    std::vector<EventLoop*> loops;
-    loops.push_back(&loop);
-    BlockingPool pool(2U, 16U);
-    MuxService service(
-        config,
-        metadata,
-        nullptr,
-        &pool,
-        loops,
-        std::function<void(std::size_t)>(),
-        store,
-        &mux_rpc
-    );
+        SOCKET fds[2];
+        test_net::connected_pair(fds);
+        TEST_ASSERT(socket_set_nonblocking(fds[0], true));
+        service.adopt(1U, 0U, fragmented_stream(fds[0]), std::string());
+        std::thread loop_thread([&loop]() { loop.run(); });
+        const SOCKET client_fd = fds[1];
 
-    SOCKET fds[2];
-    test_net::connected_pair(fds);
-    TEST_ASSERT(socket_set_nonblocking(fds[0], true));
-    service.adopt(1U, 0U, fragmented_stream(fds[0]), std::string());
-    std::thread loop_thread([&loop]() { loop.run(); });
-    const SOCKET client_fd = fds[1];
+        Connection client(Mode::Client);
+        reset_pending_events();
+        std::uint32_t control = 0U;
+        TEST_ASSERT(client.open_stream(&control));
+        pump(client, client_fd);
+        send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::Welcome);
+        activate_candidate(client, client_fd, control, body);
 
-    Connection client(Mode::Client);
-    reset_pending_events();
-    std::uint32_t control = 0U;
-    TEST_ASSERT(client.open_stream(&control));
-    pump(client, client_fd);
-    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
-    MessageKind kind = MessageKind::Error;
-    std::vector<std::uint8_t> body;
-    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::Welcome);
-    activate_candidate(client, client_fd, control, body);
+        std::uint32_t sink = 0U;
+        TEST_ASSERT(client.open_stream(&sink));
+        pump(client, client_fd);
+        send_fixture(
+            client,
+            client_fd,
+            sink,
+            MessageKind::TranscriptOpen,
+            "{\"public_session_id\":\"sess_cpp_rotation\"}"
+        );
+        std::vector<std::uint8_t> pending;
+        TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
+        const Json opened = test_wire_fixture::json(kind, body);
+        const std::string transcript_path = opened.value("path", std::string());
+        TEST_ASSERT(!transcript_path.empty());
 
-    std::uint32_t sink = 0U;
-    TEST_ASSERT(client.open_stream(&sink));
-    pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptOpen,
-        "{\"public_session_id\":\"sess_cpp_rotation\"}"
-    );
-    std::vector<std::uint8_t> pending;
-    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
-    const Json opened = test_wire_fixture::json(kind, body);
-    const std::string transcript_path = opened.value("path", std::string());
-    TEST_ASSERT(!transcript_path.empty());
+        send_fixture(
+            client,
+            client_fd,
+            sink,
+            MessageKind::TranscriptAppendHeader,
+            "{\"from_offset\":0,\"length\":4}"
+        );
+        const std::vector<std::uint8_t> first = string_bytes("aaaa");
+        const std::vector<std::uint8_t> first_frame =
+            remote_exec::mux::encode_envelope(MessageKind::RawData, first);
+        TEST_ASSERT(client.write_stream(sink, first_frame.data(), first_frame.size()));
+        pump(client, client_fd);
+        TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::TranscriptAck);
+        Json ack = test_wire_fixture::json(kind, body);
+        TEST_ASSERT(ack.value("through_offset", 0UL) == 4UL);
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptAppendHeader,
-        "{\"from_offset\":0,\"length\":4}"
-    );
-    const std::vector<std::uint8_t> first = string_bytes("aaaa");
-    const std::vector<std::uint8_t> first_frame =
-        remote_exec::mux::encode_envelope(MessageKind::RawData, first);
-    TEST_ASSERT(client.write_stream(sink, first_frame.data(), first_frame.size()));
-    pump(client, client_fd);
-    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TranscriptAck);
-    Json ack = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(ack.value("through_offset", 0UL) == 4UL);
+        send_fixture(
+            client,
+            client_fd,
+            sink,
+            MessageKind::TranscriptAppendHeader,
+            "{\"from_offset\":4,\"length\":4}"
+        );
+        const std::vector<std::uint8_t> second = string_bytes("bbbb");
+        const std::vector<std::uint8_t> second_frame =
+            remote_exec::mux::encode_envelope(MessageKind::RawData, second);
+        TEST_ASSERT(client.write_stream(sink, second_frame.data(), second_frame.size()));
+        pump(client, client_fd);
+        TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::TranscriptAck);
+        ack = test_wire_fixture::json(kind, body);
+        TEST_ASSERT(ack.value("through_offset", 0UL) == 8UL);
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptAppendHeader,
-        "{\"from_offset\":4,\"length\":4}"
-    );
-    const std::vector<std::uint8_t> second = string_bytes("bbbb");
-    const std::vector<std::uint8_t> second_frame =
-        remote_exec::mux::encode_envelope(MessageKind::RawData, second);
-    TEST_ASSERT(client.write_stream(sink, second_frame.data(), second_frame.size()));
-    pump(client, client_fd);
-    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TranscriptAck);
-    ack = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(ack.value("through_offset", 0UL) == 8UL);
+        send_fixture(
+            client,
+            client_fd,
+            sink,
+            MessageKind::TranscriptRead,
+            "{\"from_offset\":0,\"max_bytes\":64}"
+        );
+        TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::TranscriptReadResult);
+        const Json read = test_wire_fixture::json(kind, body);
+        TEST_ASSERT(read.value("from_offset", 0UL) == 5UL);
+        TEST_ASSERT(read.value("length", 0UL) == 3UL);
+        TEST_ASSERT(read.value("total_bytes", 0UL) == 8UL);
+        TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::RawData);
+        TEST_ASSERT(bytes_string(body) == "bbb");
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptRead,
-        "{\"from_offset\":0,\"max_bytes\":64}"
-    );
-    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::TranscriptReadResult);
-    const Json read = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(read.value("from_offset", 0UL) == 4UL);
-    TEST_ASSERT(read.value("length", 0UL) == 4UL);
-    TEST_ASSERT(read.value("total_bytes", 0UL) == 8UL);
-    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::RawData);
-    TEST_ASSERT(bytes_string(body) == "bbbb");
+        send_fixture(
+            client,
+            client_fd,
+            sink,
+            MessageKind::TranscriptSeal,
+            remote_exec::wire::encode(test_exec::seal(8U)).dump()
+        );
+        Event closed;
+        TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
+        TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "bbb");
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptSeal,
-        remote_exec::wire::encode(test_exec::seal(8U)).dump()
-    );
-    Event closed;
-    TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
-    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "bbbb");
-
-    loop.post([&service, &loop]() {
-        service.close_all();
-        loop.stop();
-    });
-    loop_thread.join();
-    close_socket(client_fd);
-
-    TranscriptStore reloaded(store_config);
-    TranscriptOpenResult reopened;
-    std::string reopen_error;
-    TEST_ASSERT(reloaded.open_session("sess_cpp_rotation", &reopened, &reopen_error));
-    TEST_ASSERT(reopened.earliest_offset == 4UL);
-    TEST_ASSERT(reopened.total_bytes == 8UL);
-
+        loop.post([&service, &loop]() {
+            service.close_all();
+            loop.stop();
+        });
+        loop_thread.join();
+        close_socket(client_fd);
+    }
+    store.reset();
+    {
+        TranscriptStore reloaded(store_config);
+        TranscriptOpenResult reopened;
+        std::string reopen_error;
+        TEST_ASSERT(
+            reloaded.open_session("broker-a", "sess_cpp_rotation", &reopened, &reopen_error)
+        );
+        TEST_ASSERT(reopened.earliest_offset == 5UL);
+        TEST_ASSERT(reopened.total_bytes == 8UL);
+    }
     test_fs::remove_all(root);
 }
 
@@ -3167,7 +3172,7 @@ int run_mux_client(
 } // namespace
 
 static void test_ownership_quotas() {
-    MuxOwnership ownership(1UL, 8U);
+    MuxOwnership ownership(1UL);
     std::string error;
     const auto owner_b = std::make_shared<MuxBrokerOwner>("broker-b");
 
@@ -3178,33 +3183,10 @@ static void test_ownership_quotas() {
     TEST_ASSERT(ownership.reserve_forward("broker-a", &error));
 
     const auto transcript_owner = std::make_shared<MuxBrokerOwner>("broker-a");
-    TEST_ASSERT(ownership.claim_transcript(transcript_owner, "sess_a", &error));
-    TEST_ASSERT(!ownership.claim_transcript(owner_b, "sess_a", &error));
-    TEST_ASSERT(ownership.add_transcript_bytes(transcript_owner, "sess_a", 8U, &error));
-    TEST_ASSERT(!ownership.add_transcript_bytes(transcript_owner, "sess_a", 1U, &error));
     ownership.expire_owner(transcript_owner);
-    TEST_ASSERT(!ownership.claim_transcript(transcript_owner, "late", &error));
-    TEST_ASSERT(!ownership.add_transcript_bytes(transcript_owner, "sess_a", 1U, &error));
-    // Archive authorization survives runtime expiry; knowing its opaque ID
-    // does not let another principal adopt retained output or charge bytes.
-    TEST_ASSERT(!ownership.claim_transcript(owner_b, "sess_a", &error));
-    TEST_ASSERT(!ownership.add_transcript_bytes(owner_b, "sess_a", 1U, &error));
-    const auto reconnected = std::make_shared<MuxBrokerOwner>("broker-a");
-    TEST_ASSERT(ownership.claim_transcript(reconnected, "sess_a", &error));
-    TEST_ASSERT(ownership.add_transcript_bytes(reconnected, "sess_a", 8U, &error));
-    // A late completion from the expired runtime cannot subtract the newly
-    // reclaimed archive's quota or its logical per-session charge.
-    ownership.subtract_transcript_bytes(transcript_owner->token, "sess_a", 8U);
-    TEST_ASSERT(ownership.transcript_bytes_for_session("sess_a") == 8U);
-    TEST_ASSERT(!ownership.add_transcript_bytes(reconnected, "sess_a", 1U, &error));
-    ownership.subtract_transcript_bytes(reconnected->token, "sess_a", 3U);
-    TEST_ASSERT(ownership.transcript_bytes_for_session("sess_a") == 5U);
-    TEST_ASSERT(ownership.add_transcript_bytes(reconnected, "sess_a", 3U, &error));
-    ownership.release_transcript("sess_a");
-    TEST_ASSERT(ownership.claim_transcript(owner_b, "sess_a", &error));
-    TEST_ASSERT(ownership.add_transcript_bytes(owner_b, "sess_a", 8U, &error));
+    TEST_ASSERT(transcript_owner->expired.load());
 
-    std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL, 8U));
+    std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL));
     std::shared_ptr<MuxForwardRegistry> registry(
         new MuxForwardRegistry(registry_ownership, nullptr, 1000U)
     );
@@ -3235,7 +3217,7 @@ static void test_ownership_quotas() {
 }
 
 void test_forward_registry_sweep_expiry() {
-    std::shared_ptr<MuxOwnership> ownership(new MuxOwnership(1UL, 8U));
+    std::shared_ptr<MuxOwnership> ownership(new MuxOwnership(1UL));
     EventLoop loop;
     TEST_ASSERT(loop.valid());
     std::shared_ptr<MuxForwardRegistry> registry(new MuxForwardRegistry(ownership, &loop, 50U));
@@ -3272,7 +3254,7 @@ void test_forward_registry_sweep_expiry() {
 void test_forward_role_retirement_across_loops() {
     EventLoop first_loop, second_loop;
     BlockingPool pool(1U, 8U);
-    auto ownership = std::make_shared<MuxOwnership>(1UL, 8U);
+    auto ownership = std::make_shared<MuxOwnership>(1UL);
     auto registry = std::make_shared<MuxForwardRegistry>(ownership, &first_loop, 10000U);
     registry->set_self(registry);
     MuxForwardManager::Options first_options;
@@ -4097,11 +4079,12 @@ void test_forward_quota_details_over_mux() {
     test_fs::remove_all(root);
 }
 
-void test_transcript_quota_details_over_mux() {
+void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-transcript-quota");
     test_fs::create_directory_if_missing(root.string());
     TranscriptStore::Config store_config;
     store_config.dir = root.string();
+    store_config.max_transcript_bytes_per_broker = 4U;
     std::shared_ptr<TranscriptStore> store(new TranscriptStore(store_config));
 
     {
@@ -4179,11 +4162,10 @@ void test_transcript_quota_details_over_mux() {
         TEST_ASSERT(client.write_stream(sink, frame.data(), frame.size()));
         pump(client, client_fd);
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::Error);
-        const Json error = test_wire_fixture::json(kind, body);
-        TEST_ASSERT(error["code"] == "transfer_limit_exceeded");
-        TEST_ASSERT(error["details"]["limit"] == "broker");
-        TEST_ASSERT(error["details"]["resource"] == "transcript_bytes");
+        TEST_ASSERT(kind == MessageKind::TranscriptAck);
+        const Json ack = test_wire_fixture::json(kind, body);
+        TEST_ASSERT(ack["through_offset"] == 5U);
+        TEST_ASSERT(store->retained_bytes_for_broker("broker-a") == 3U);
 
         loop.post([&service, &loop]() {
             service.close_all();
@@ -4294,6 +4276,6 @@ int main(int argc, char** argv) {
     test_exec_global_cap_reports_daemon_details();
 #endif
     test_forward_quota_details_over_mux();
-    test_transcript_quota_details_over_mux();
+    test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux();
     return 0;
 }

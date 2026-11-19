@@ -187,7 +187,10 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
               "exec_output_max_entries = 3\n"
               "exec_output_total_bytes = 384\n"
     );
-    TEST_ASSERT(config_rejected(path));
+    const DaemonConfig independent_limits = load_config(path.string());
+    TEST_ASSERT(independent_limits.exec_output_per_session_bytes == 129UL);
+    TEST_ASSERT(independent_limits.exec_output_max_entries == 3UL);
+    TEST_ASSERT(independent_limits.exec_output_total_bytes == 384UL);
     write_text(path, minimal_config_text(default_workdir) + "exec_replay_dir =\n");
     TEST_ASSERT(config_rejected(path));
 }

@@ -49,11 +49,6 @@ struct TranscriptJob {
         error.code = code;
         error.message = message;
         error.retryable = retryable;
-        if (code == "transfer_limit_exceeded") {
-            error.quota.has = true;
-            error.quota.value.scope = "broker";
-            error.quota.value.resource = "transcript_bytes";
-        }
         typed<MessageKind::Error>(error, true);
     }
 };
@@ -140,58 +135,25 @@ void MuxSession::submit_transcript(
     }
     const auto job = state->job;
     const auto store = options_.transcript_store;
-    const auto ownership = options_.ownership;
     const auto broker = options_.broker_owner;
     const auto id = state->session_id;
     EventLoop* const loop = options_.loop;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     state->stage = TranscriptSinkState::Stage::Running;
     const bool posted =
-        options_.pool->post([job, store, ownership, broker, id, active, loop, weak, stream_id]() {
+        options_.pool->post([job, store, broker, id, active, loop, weak, stream_id]() {
             try {
-                const auto reconcile =
-                    [ownership](const std::vector<TranscriptRotation>& rotations) {
-                        if (!ownership)
-                            return;
-                        // Claims and accounting for an archive run under its
-                        // own operation lock. Replacement claims for this ID
-                        // wait for reconciliation; unrelated archives proceed.
-                        // The ledger never acquires archive locks in reverse.
-                        for (const auto& rotation : rotations) {
-                            const auto token = ownership->transcript_token(rotation.session_id);
-                            if (rotation.removed)
-                                ownership->release_transcript(rotation.session_id, token);
-                            else
-                                ownership->subtract_transcript_bytes_for_session(
-                                    rotation.session_id,
-                                    rotation.freed_bytes,
-                                    token
-                                );
-                        }
-                    };
-                const bool ran =
-                    store->perform(id, active, reconcile, [&](TranscriptStore::Locked& locked) {
+                std::string store_error;
+                const bool ran = store->perform(
+                    broker->principal,
+                    id,
+                    active,
+                    [&](TranscriptStore::Locked& locked) {
                         std::string error;
                         if (job->kind == MessageKind::TranscriptOpen) {
-                            if (ownership && !ownership->check_transcript(broker, id, &error)) {
-                                job->error(
-                                    "unauthorized",
-                                    error,
-                                    remote_exec::contract::ErrorKind::PermissionDenied
-                                );
-                                return;
-                            }
                             TranscriptOpenResult opened;
                             if (!locked.open_session(id, &opened, &error)) {
                                 job->error("internal_error", error);
-                                return;
-                            }
-                            if (ownership && !ownership->claim_transcript(broker, id, &error)) {
-                                job->error(
-                                    "unauthorized",
-                                    error,
-                                    remote_exec::contract::ErrorKind::PermissionDenied
-                                );
                                 return;
                             }
                             remote_exec::wire::TranscriptOpenResult value;
@@ -207,59 +169,7 @@ void MuxSession::submit_transcript(
                             return;
                         }
                         if (job->kind == MessageKind::RawData) {
-                            std::uint64_t earliest = 0U, total = 0U;
-                            if (!locked.offsets(id, &earliest, &total, &error)) {
-                                job->error("internal_error", error);
-                                return;
-                            }
-                            const auto end =
-                                job->append_from + static_cast<std::uint64_t>(job->body.size());
-                            const auto delta = end > total ? end - total : 0U;
-                            if (ownership) {
-                                const auto current = ownership->transcript_bytes_for_session(id);
-                                const auto max = ownership->max_transcript_bytes_per_broker();
-                                if (delta > max) {
-                                    job->error(
-                                        "transfer_limit_exceeded",
-                                        "broker transcript byte quota is exhausted",
-                                        remote_exec::contract::ErrorKind::ResourceExhausted
-                                    );
-                                    return;
-                                }
-                                if (current <= max && delta > max - current) {
-                                    std::uint64_t freed = 0U;
-                                    const bool rotated = locked.rotate_for_quota(
-                                        id,
-                                        current + delta - max,
-                                        &freed,
-                                        &error
-                                    );
-                                    if (!rotated) {
-                                        job->error("internal_error", error);
-                                        return;
-                                    }
-                                }
-                                if (!ownership->add_transcript_bytes(broker, id, delta, &error)) {
-                                    job->error(
-                                        "transfer_limit_exceeded",
-                                        error,
-                                        remote_exec::contract::ErrorKind::ResourceExhausted
-                                    );
-                                    return;
-                                }
-                            }
-                            if (!locked.append(id, job->append_from, job->body, nullptr, &error)) {
-                                if (ownership) {
-                                    std::uint64_t after = total;
-                                    (void)locked.offsets(id, &earliest, &after, nullptr);
-                                    const auto written =
-                                        std::min(delta, after > total ? after - total : 0U);
-                                    ownership->subtract_transcript_bytes(
-                                        broker->token,
-                                        id,
-                                        delta - written
-                                    );
-                                }
+                            if (!locked.append(id, job->append_from, job->body, &error)) {
                                 job->error("internal_error", error);
                                 return;
                             }
@@ -384,9 +294,14 @@ void MuxSession::submit_transcript(
                             return;
                         }
                         job->typed<MessageKind::TranscriptAck>(ack);
-                    });
-                if (!ran)
-                    return;
+                    },
+                    &store_error
+                );
+                if (!ran) {
+                    if (store_error.empty())
+                        return;
+                    job->error("internal_error", store_error);
+                }
             } catch (const std::exception& error) {
                 job->error("internal_error", error.what());
             } catch (...) {

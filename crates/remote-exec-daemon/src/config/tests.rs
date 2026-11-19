@@ -673,17 +673,17 @@ async fn exec_output_defaults_bound_the_store() {
 }
 
 #[tokio::test]
-async fn exec_output_rejects_an_oversubscribed_store() {
+async fn exec_output_accepts_independent_soft_thresholds() {
     let dir = tempfile::tempdir().unwrap();
-    let error = load_http_config_error(
+    let config = load_http_config_with_extra(
         &dir,
         "[exec_output]\nper_session_bytes = 1024\nmax_entries = 64\ntotal_bytes = 1024\n",
     )
-    .await;
-    assert!(
-        error.contains("exec_output.per_session_bytes * max_entries"),
-        "{error}"
-    );
+    .await
+    .unwrap();
+    assert_eq!(config.exec_output.per_session_bytes, 1024);
+    assert_eq!(config.exec_output.max_entries, 64);
+    assert_eq!(config.exec_output.total_bytes, 1024);
 }
 
 #[tokio::test]

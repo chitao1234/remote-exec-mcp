@@ -80,12 +80,17 @@ disable_structured_content = true
 
 # Exec transcript storage on the broker host, also used when [local] is absent.
 # In local relay mode the selected daemon's exec_output store is used instead.
-# Stores retain bounded recent output; ttl accepts seconds or e.g. "24h".
-# Output stays one append-only text file until it exceeds per_session_bytes;
-# then an older prefix is removed in one pass, retaining about 75% of the cap.
-# The directory default is under the platform's user state directory.
+# A relay opens this local store only when restoring older broker-host archives.
+# dir defaults to state_dir/transcripts; an explicit dir remains the store root.
+# Output files live in broker-<hex broker ID> subdirectories of that root.
+# Each running broker/daemon needs its own store root; an in-use root is rejected.
+# Old flat session files are unsupported; select an empty root or move them out first.
+# Retention is independent of durable session mappings; ttl accepts e.g. "24h".
+# Byte quotas are soft thresholds: an append may cross them before bulk cleanup.
+# Output stays one text file; per-session pressure trims an older prefix once,
+# retaining about 75% of that cap, and store pressure reclaims older output.
 #[exec_output]
-#dir = "/var/lib/remote-exec/transcripts"
+#dir = "/var/lib/remote-exec/broker-state/transcripts"
 #per_session_bytes = 16777216
 #max_entries = 64
 #total_bytes = 1073741824

@@ -187,16 +187,16 @@ std::string daemon_state_dir(const DaemonConfig& config) {
     return path_utils::join_path(path_utils::join_path(root, "daemon"), config.daemon_id);
 }
 
-StateLock::StateLock(const std::string& state_dir)
+StateLock::StateLock(const std::string& state_dir, const std::string& lock_name)
 #ifdef _WIN32
     : handle_(nullptr)
 #else
     : fd_(-1)
 #endif
 {
-    path_utils::create_parent_directories(path_utils::join_path(state_dir, "state.lock"));
+    path_utils::create_parent_directories(path_utils::join_path(state_dir, lock_name));
     path_utils::make_directory_if_missing(state_dir);
-    const std::string path = path_utils::join_path(state_dir, "state.lock");
+    const std::string path = path_utils::join_path(state_dir, lock_name);
 #ifdef _WIN32
     const HANDLE handle = create_exclusive_file(path);
     if (handle == INVALID_HANDLE_VALUE) {

@@ -542,8 +542,7 @@ async fn mcp_cancelled_poll_keeps_existing_session_and_its_output() {
 async fn unavailable_transcript_fails_before_spawn_and_recovers_without_restart() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let transcripts = fixture._tempdir.path().join("transcripts");
-    let saved = fixture._tempdir.path().join("transcripts-saved");
-    tokio::fs::rename(&transcripts, &saved).await.unwrap();
+    assert!(!transcripts.exists(), "local store must open lazily");
     tokio::fs::write(&transcripts, b"not a directory")
         .await
         .unwrap();
@@ -558,7 +557,6 @@ async fn unavailable_transcript_fails_before_spawn_and_recovers_without_restart(
     assert!(failed.is_error);
     assert_eq!(fixture.exec_start_calls().await, 0);
     tokio::fs::remove_file(&transcripts).await.unwrap();
-    tokio::fs::rename(&saved, &transcripts).await.unwrap();
     let next = fixture
         .call_tool(
             "exec_command",

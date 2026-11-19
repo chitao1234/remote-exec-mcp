@@ -16,9 +16,13 @@ pub struct StateLock {
 
 impl StateLock {
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
+        Self::acquire_named(state_dir, "state.lock")
+    }
+
+    pub(crate) fn acquire_named(state_dir: &Path, name: &str) -> anyhow::Result<Self> {
         std::fs::create_dir_all(state_dir)
             .with_context(|| format!("creating state directory `{}`", state_dir.display()))?;
-        let path = state_dir.join("state.lock");
+        let path = state_dir.join(name);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

@@ -85,10 +85,12 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     )
     .await?;
     insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
-    let exec_transcripts =
-        crate::exec_transcripts::ExecTranscripts::open(config.exec_output.clone())
-            .await
-            .context("failed to open exec transcript store")?;
+    let exec_transcripts = crate::exec_transcripts::ExecTranscripts::open(
+        config.exec_output.resolve(&config.state_dir()),
+        &identity.broker_id,
+    )
+    .await
+    .context("failed to open exec transcript store")?;
     let sessions = SessionStore::load(
         config
             .state_dir()
@@ -336,7 +338,7 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
             },
             _ = history_timer.tick(), if state.exec_transcripts.is_some() => {
                 if let Some(transcripts) = &state.exec_transcripts {
-                    if let Err(error) = transcripts.local_store().maintain_if_due().await {
+                    if let Err(error) = transcripts.maintain_local_if_initialized().await {
                         tracing::warn!(%error, "exec transcript history maintenance failed");
                     }
                 }
@@ -358,6 +360,104 @@ mod tests {
     use super::build_state;
     #[cfg(not(feature = "broker-tls"))]
     use crate::config::{TargetConfig, TargetTimeoutConfig};
+
+    #[tokio::test]
+    async fn brokers_isolate_default_archive_roots_and_reject_shared_store_owners() {
+        let root = tempfile::tempdir().unwrap();
+        for shared in [false, true] {
+            let mut states = Vec::new();
+            let mut paths = Vec::new();
+            for (id, name, text) in [
+                ("00000000-0000-4000-8000-000000000001", "one", b"one"),
+                ("00000000-0000-4000-8000-000000000002", "two", b"two"),
+            ] {
+                let state_dir = root.path().join(format!("state-{shared}-{name}"));
+                let mut config = serde_json::json!({"broker_id": id, "state_dir": state_dir});
+                let archive_root = if shared {
+                    let shared_root = root.path().join("shared");
+                    config["exec_output"] = serde_json::json!({"dir": shared_root});
+                    shared_root
+                } else {
+                    state_dir.join("transcripts")
+                };
+                let config: BrokerConfig = serde_json::from_value(config).unwrap();
+                let state = build_state(config.into_validated().unwrap()).await.unwrap();
+                let opening = state.exec_transcripts.as_ref().unwrap().local_store().await;
+                if shared && !states.is_empty() {
+                    assert!(
+                        opening.is_err(),
+                        "two broker catalogs must not maintain the same store root"
+                    );
+                    state.shutdown_connections().await;
+                    continue;
+                }
+                let store = opening.unwrap();
+                let opened = store.open_session("same-session").await.unwrap();
+                store.append("same-session", 0, text).await.unwrap();
+                assert!(opened.path.starts_with(archive_root));
+                let owner_dir = opened
+                    .path
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(owner_dir.starts_with("broker-"), "{owner_dir}");
+                paths.push(opened.path);
+                states.push(state);
+            }
+            if !shared {
+                assert_ne!(paths[0], paths[1]);
+            }
+            for state in &states {
+                state
+                    .exec_transcripts
+                    .as_ref()
+                    .unwrap()
+                    .maintain_local_if_initialized()
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(tokio::fs::read(&paths[0]).await.unwrap(), b"one");
+            if !shared {
+                assert_eq!(tokio::fs::read(&paths[1]).await.unwrap(), b"two");
+            }
+            for state in states {
+                state.shutdown_connections().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_startup_and_maintenance_leave_unused_local_archive_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let poison = root.path().join("not-a-directory");
+        tokio::fs::write(&poison, b"unused local archive")
+            .await
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "state_dir": root.path().join("state"), "local": "relay",
+            "exec_output": {"dir": poison},
+            "targets": {"relay": {"base_url": format!("http://{}", listener.local_addr().unwrap()),
+                "allow_insecure_http": true, "timeouts": {"connect_ms": 50, "startup_probe_ms": 50}}}
+        }))
+        .unwrap();
+        let state = build_state(config.into_validated().unwrap()).await.unwrap();
+        state
+            .exec_transcripts
+            .as_ref()
+            .unwrap()
+            .maintain_local_if_initialized()
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(&poison).await.unwrap(),
+            b"unused local archive"
+        );
+        state.shutdown_connections().await;
+    }
 
     #[tokio::test]
     async fn build_state_rejects_unusable_local_default_shell() {
@@ -383,7 +483,8 @@ mod tests {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
                     ..Default::default()
-                },
+                }
+                .into(),
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -444,7 +545,8 @@ mod tests {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
                     ..Default::default()
-                },
+                }
+                .into(),
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
@@ -530,7 +632,8 @@ mod tests {
                     dir: std::env::temp_dir()
                         .join(format!("remote-exec-transcripts-{}", uuid::Uuid::new_v4())),
                     ..Default::default()
-                },
+                }
+                .into(),
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),

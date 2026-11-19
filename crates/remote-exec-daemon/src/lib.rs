@@ -77,7 +77,10 @@ where
     tls::install_crypto_provider()?;
     let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
-    state.set_transcript_config(daemon_config.exec_output.clone());
+    state.set_transcript_config_with_owner_limit(
+        daemon_config.exec_output.clone(),
+        daemon_config.max_transcript_bytes_per_broker,
+    );
     tracing::info!(
         target = %daemon_config.target,
         transport = ?daemon_config.reverse.as_ref().map(|reverse| reverse.transport),
@@ -114,7 +117,10 @@ where
     tls::install_crypto_provider()?;
     let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
-    state.set_transcript_config(daemon_config.exec_output.clone());
+    state.set_transcript_config_with_owner_limit(
+        daemon_config.exec_output.clone(),
+        daemon_config.max_transcript_bytes_per_broker,
+    );
     let listen = listener.local_addr().unwrap_or(daemon_config.listen);
     tracing::info!(
         target = %daemon_config.target,

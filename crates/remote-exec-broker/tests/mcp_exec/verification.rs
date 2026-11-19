@@ -85,6 +85,14 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("local = \"builder-a\"")
             .await;
+    let unused_archive = fixture._tempdir.path().join("transcripts");
+    assert!(
+        !unused_archive.exists(),
+        "relay startup must not open a broker archive"
+    );
+    tokio::fs::write(&unused_archive, b"poisoned unused local store")
+        .await
+        .unwrap();
 
     let listed = fixture
         .call_tool("list_targets", serde_json::json!({}))
@@ -112,6 +120,10 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
     assert_eq!(result.structured_content["target"], "local");
     assert_eq!(result.structured_content["output"], "ready");
     assert_eq!(fixture.exec_start_calls().await, 1);
+    assert_eq!(
+        tokio::fs::read(&unused_archive).await.unwrap(),
+        b"poisoned unused local store"
+    );
 
     let error = fixture
         .call_tool_error(

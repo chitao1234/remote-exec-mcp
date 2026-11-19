@@ -44,7 +44,7 @@ pub struct BrokerConfig {
     #[serde(default = "default_enable_transfer_compression")]
     pub enable_transfer_compression: bool,
     #[serde(default)]
-    pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
+    pub exec_output: BrokerTranscriptConfig,
     #[serde(default)]
     pub disable_structured_content: bool,
     #[serde(default = "default_prepend_tool_names")]
@@ -61,6 +61,39 @@ pub struct BrokerConfig {
     pub liveness: LivenessConfig,
     #[serde(default)]
     pub reverse: Option<ReverseListenerConfig>,
+}
+
+/// Only the broker derives an omitted archive root from its state directory.
+/// Keep presence here: an explicitly selected host-default path is still an
+/// explicit root, and must not change when broker state_dir changes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BrokerTranscriptConfig {
+    pub dir: Option<PathBuf>,
+    #[serde(flatten)]
+    options: remote_exec_host::exec::transcript_store::TranscriptConfig,
+}
+
+impl BrokerTranscriptConfig {
+    pub(crate) fn resolve(
+        &self,
+        state_dir: &Path,
+    ) -> remote_exec_host::exec::transcript_store::TranscriptConfig {
+        let mut config = self.options.clone();
+        config.dir = self
+            .dir
+            .clone()
+            .unwrap_or_else(|| state_dir.join("transcripts"));
+        config
+    }
+}
+
+impl From<remote_exec_host::exec::transcript_store::TranscriptConfig> for BrokerTranscriptConfig {
+    fn from(config: remote_exec_host::exec::transcript_store::TranscriptConfig) -> Self {
+        Self {
+            dir: Some(config.dir.clone()),
+            options: config,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -564,7 +597,7 @@ impl BrokerConfig {
                 .map_err(|_| anyhow::anyhow!("broker_id must be a UUID"))?;
         }
         self.mcp.validate()?;
-        self.exec_output.validate()?;
+        self.exec_output.resolve(&self.state_dir()).validate()?;
         self.port_forward_limits.validate()?;
         anyhow::ensure!(
             self.max_exec_sessions > 0,

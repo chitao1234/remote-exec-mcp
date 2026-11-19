@@ -728,14 +728,56 @@ async fn exec_output_accepts_a_duration_ttl() {
     )
     .await
     .unwrap();
-    assert_eq!(config.exec_output.ttl, std::time::Duration::from_secs(7200));
-    assert_eq!(config.exec_output.dir, dir.path());
+    let output = config.exec_output.resolve(&config.state_dir());
+    assert_eq!(output.ttl, std::time::Duration::from_secs(7200));
+    assert_eq!(output.dir, dir.path());
+}
+
+#[test]
+fn transcript_root_defaults_only_when_dir_is_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    for output in [None, Some(serde_json::json!({"ttl": "2h"}))] {
+        let mut value = serde_json::json!({"state_dir": state});
+        if let Some(output) = output {
+            value["exec_output"] = output;
+        }
+        let config: BrokerConfig = serde_json::from_value(value).unwrap();
+        let config = config.into_validated().unwrap();
+        assert_eq!(
+            config.exec_output.resolve(&config.state_dir()).dir,
+            state.join("transcripts")
+        );
+    }
+    // An explicitly selected path equal to the old shared default is still
+    // explicit. Comparing against TranscriptConfig::default() would lose it.
+    let explicit = remote_exec_host::exec::transcript_store::TranscriptConfig::default().dir;
+    let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+        "state_dir": state, "exec_output": {"dir": explicit}
+    }))
+    .unwrap();
+    let config = config.into_validated().unwrap();
+    assert_eq!(
+        config.exec_output.resolve(&config.state_dir()).dir,
+        explicit
+    );
+    let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+        "state_dir": state, "exec_output": {"dir": ""}
+    }))
+    .unwrap();
+    assert!(
+        config
+            .into_validated()
+            .unwrap_err()
+            .to_string()
+            .contains("exec_output.dir must not be empty")
+    );
 }
 
 #[tokio::test]
-async fn exec_output_rejects_an_oversubscribed_store() {
+async fn exec_output_accepts_independent_soft_thresholds() {
     let dir = tempfile::tempdir().unwrap();
-    let err = load_config(
+    let config = load_config(
         &dir,
         format!(
             "{}\n[exec_output]\ndir = {}\nper_session_bytes = 1024\nmax_entries = 64\ntotal_bytes = 1024\n",
@@ -744,12 +786,11 @@ async fn exec_output_rejects_an_oversubscribed_store() {
         ),
     )
     .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("exec_output.per_session_bytes * max_entries"),
-        "{err}"
-    );
+    .unwrap();
+    let output = config.exec_output.resolve(&config.state_dir());
+    assert_eq!(output.per_session_bytes, 1024);
+    assert_eq!(output.max_entries, 64);
+    assert_eq!(output.total_bytes, 1024);
 }
 
 #[tokio::test]

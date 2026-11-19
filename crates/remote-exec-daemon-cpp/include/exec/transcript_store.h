@@ -2,6 +2,7 @@
 
 #include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
+#include "core/state_lock.h"
 #include "generated/wire_types.h"
 #include <atomic>
 #include <cstddef>
@@ -37,16 +38,6 @@ struct TranscriptOpenResult {
     std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
 };
 
-struct TranscriptRotation {
-    TranscriptRotation() : session_id(), freed_bytes(0U), removed(false) {}
-    TranscriptRotation(const std::string& id, std::uint64_t freed, bool was_removed = false)
-        : session_id(id), freed_bytes(freed), removed(was_removed) {}
-
-    std::string session_id;
-    std::uint64_t freed_bytes;
-    bool removed;
-};
-
 // Bounded agent-facing transcript store for the daemon transcript sink.
 class TranscriptStore {
     struct Entry;
@@ -55,12 +46,15 @@ public:
     struct Config {
         Config()
             : dir(), per_session_bytes(16U * 1024U * 1024U), max_entries(64U),
-              total_bytes(1024U * 1024U * 1024U), ttl_seconds(24U * 60U * 60U) {}
+              total_bytes(1024U * 1024U * 1024U),
+              max_transcript_bytes_per_broker(1024U * 1024U * 1024U), ttl_seconds(24U * 60U * 60U) {
+        }
 
         std::string dir;
         std::uint64_t per_session_bytes;
         std::uint64_t max_entries;
         std::uint64_t total_bytes;
+        std::uint64_t max_transcript_bytes_per_broker;
         std::uint64_t ttl_seconds;
     };
 
@@ -69,15 +63,21 @@ public:
     TranscriptStore(const TranscriptStore&) = delete;
     TranscriptStore& operator=(const TranscriptStore&) = delete;
 
-    bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
+    bool open_session(
+        const std::string& broker_id,
+        const std::string& id,
+        TranscriptOpenResult* result,
+        std::string* error
+    );
     bool append(
+        const std::string& broker_id,
         const std::string& id,
         std::uint64_t from_offset,
         const std::string& bytes,
-        std::vector<TranscriptRotation>* rotations,
         std::string* error
     );
     bool record_gap(
+        const std::string& broker_id,
         const std::string& id,
         std::uint64_t from_offset,
         std::uint64_t to_offset,
@@ -85,6 +85,7 @@ public:
         std::string* error
     );
     bool read(
+        const std::string& broker_id,
         const std::string& id,
         std::uint64_t from_offset,
         std::size_t max_bytes,
@@ -96,22 +97,26 @@ public:
         std::uint64_t* file_offset = nullptr
     );
     bool rotate_for_quota(
+        const std::string& broker_id,
         const std::string& id,
         std::uint64_t max_free,
         std::uint64_t* freed_bytes,
         std::string* error
     );
     bool seal(
+        const std::string& broker_id,
         const std::string& id,
         const remote_exec::wire::TranscriptSeal& value,
         std::string* error
     );
     bool offsets(
+        const std::string& broker_id,
         const std::string& id,
         std::uint64_t* earliest_offset,
         std::uint64_t* total_bytes,
         std::string* error
     ) const;
+    std::uint64_t retained_bytes_for_broker(const std::string& broker_id) const;
 
     class Locked {
     public:
@@ -120,21 +125,18 @@ public:
             const std::string& id,
             std::uint64_t from_offset,
             const std::string& bytes,
-            std::vector<TranscriptRotation>* rotations,
             std::string* error
         );
         bool append(
             const std::string& id,
             std::uint64_t from_offset,
             ByteView bytes,
-            std::vector<TranscriptRotation>* rotations,
             std::string* error
         );
         bool append(
             const std::string& id,
             std::uint64_t from_offset,
             const OwnedBytes& bytes,
-            std::vector<TranscriptRotation>* rotations,
             std::string* error
         );
         bool record_gap(
@@ -175,42 +177,37 @@ public:
 
     private:
         friend class TranscriptStore;
-        Locked(
-            TranscriptStore& store,
-            Entry& entry,
-            const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations
-        )
-            : store_(store), entry_(entry), on_rotations_(on_rotations) {}
-        void reconcile();
+        Locked(TranscriptStore& store, Entry& entry) : store_(store), entry_(entry) {}
         TranscriptStore& store_;
         Entry& entry_;
-        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations_;
-        std::vector<TranscriptRotation> rotations_;
     };
 
     // One archive owns its entire synchronous operation, including claims and
     // accounting. Never acquire the catalog or another archive lock in this view.
-    bool maintain(
-        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
-        std::string* error
-    ) {
-        return maintenance(on_rotations, error);
-    }
+    bool maintain(std::string* error);
 
     bool perform(
+        const std::string& broker_id,
         const std::string& id,
         const std::function<bool()>& active,
-        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
-        const std::function<void(Locked&)>& operation
+        const std::function<void(Locked&)>& operation,
+        std::string* error = nullptr
     );
 
 private:
+    struct OwnerStats {
+        OwnerStats() : retained(0U) {}
+        std::atomic<std::uint64_t> retained;
+    };
+
     struct Entry {
         Entry();
 
+        std::string broker_id;
         std::string id;
         std::string path;
         std::uint64_t total_bytes;
+        std::uint64_t file_bytes;
         std::uint64_t earliest_offset;
         std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
         std::uint64_t created_at_ms;
@@ -225,21 +222,16 @@ private:
         std::atomic<std::uint64_t> retained;
         std::atomic<std::uint64_t> touched;
         std::atomic<bool> inactive;
+        std::shared_ptr<OwnerStats> owner_stats;
         bool initialized;
         bool checkpoint_pending;
     };
 
-    bool open_session_locked(
-        Entry& entry,
-        TranscriptOpenResult* result,
-        std::string* error,
-        std::vector<TranscriptRotation>* rotations = nullptr
-    );
+    bool open_session_locked(Entry& entry, TranscriptOpenResult* result, std::string* error);
     bool append_locked(
         Entry& entry,
         std::uint64_t from_offset,
         ByteView bytes,
-        std::vector<TranscriptRotation>* rotations,
         std::string* error,
         const OwnedBytes* fragments = nullptr
     );
@@ -270,8 +262,7 @@ private:
     bool seal_locked(
         Entry& entry,
         const remote_exec::wire::TranscriptSeal& value,
-        std::string* error,
-        std::vector<TranscriptRotation>* rotations = nullptr
+        std::string* error
     );
     bool offsets_locked(
         Entry& entry,
@@ -280,13 +271,17 @@ private:
         std::string* error
     ) const;
 
-    std::shared_ptr<Entry> find_entry(const std::string& id, bool create) const;
+    std::shared_ptr<Entry> find_entry(
+        const std::string& broker_id,
+        const std::string& id,
+        bool create
+    ) const;
+    std::shared_ptr<OwnerStats> find_owner_stats(const std::string& broker_id, bool create) const;
     std::vector<std::shared_ptr<Entry>> entry_snapshot() const;
+    std::vector<std::shared_ptr<Entry>> owner_entry_snapshot(const std::string& broker_id) const;
     void publish_accounting(Entry& entry);
-    bool maintenance(
-        const std::function<void(const std::vector<TranscriptRotation>&)>& on_rotations,
-        std::string* error
-    );
+    bool maintenance(std::string* error);
+    bool maintain_owner(const std::string& broker_id, std::string* error);
     bool flush(Entry& entry, std::string* error);
     bool close_output(Entry& entry, std::string* error);
     bool remove_entry(Entry& entry, std::string* error);
@@ -305,11 +300,14 @@ private:
     );
     bool persist(Entry& entry) const;
 
+    // Declared first so the lifetime lock outlives all open payload files.
+    std::unique_ptr<StateLock> root_lock_;
     mutable BasicMutex mutex_;
     Config config_;
     // Catalog lock never nests with Entry::mutex; cached statistics are only
     // maintenance hints, rechecked under the selected archive's operation lock.
-    mutable std::map<std::string, std::shared_ptr<Entry>> entries_;
+    mutable std::map<std::pair<std::string, std::string>, std::shared_ptr<Entry>> entries_;
+    mutable std::map<std::string, std::shared_ptr<OwnerStats>> owner_stats_;
     std::atomic<std::uint64_t> retained_bytes_{0U};
     std::atomic<std::uint64_t> last_cleanup_ms_{0U};
     mutable std::atomic<std::size_t> entry_count_{0U};

@@ -15,7 +15,7 @@ use remote_exec_proto::wire_contract::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 const BYTES_PER_TOKEN: u64 = 4;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
@@ -718,7 +718,9 @@ pub(crate) struct ExecTranscripts {
 }
 
 struct Inner {
-    store: Arc<TranscriptStore>,
+    store: Arc<OnceCell<Arc<TranscriptStore>>>,
+    store_config: TranscriptConfig,
+    broker_id: String,
     views: Mutex<HashMap<String, watch::Receiver<RuntimePublication>>>,
     work: StdMutex<tokio::task::JoinSet<()>>,
     shutdown: CancellationToken,
@@ -822,11 +824,12 @@ impl ExecInitializationFailure {
 }
 
 impl ExecTranscripts {
-    pub(crate) async fn open(config: TranscriptConfig) -> std::io::Result<Self> {
-        let store = Arc::new(TranscriptStore::open(config).await?);
+    pub(crate) async fn open(config: TranscriptConfig, broker_id: &str) -> std::io::Result<Self> {
         Ok(Self {
             inner: Arc::new(Inner {
-                store,
+                store: Arc::new(OnceCell::new()),
+                store_config: config,
+                broker_id: broker_id.to_owned(),
                 views: Mutex::new(HashMap::new()),
                 work: StdMutex::new(tokio::task::JoinSet::new()),
                 shutdown: CancellationToken::new(),
@@ -834,8 +837,49 @@ impl ExecTranscripts {
         })
     }
 
-    pub(crate) fn local_store(&self) -> Arc<TranscriptStore> {
-        self.inner.store.clone()
+    pub(crate) async fn local_store(&self) -> std::io::Result<Arc<TranscriptStore>> {
+        let stopped = || {
+            std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "exec observers are shutting down",
+            )
+        };
+        if self.inner.shutdown.is_cancelled() {
+            return Err(stopped());
+        }
+        if let Some(store) = self.inner.store.get() {
+            return Ok(store.clone());
+        }
+        let store = self.inner.store.clone();
+        let config = self.inner.store_config.clone();
+        let broker_id = self.inner.broker_id.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // Initialization belongs to the observer work group, including when
+        // its first caller disappears. Concurrent waiters share the same open;
+        // shutdown closes admission and joins it with the other observers.
+        if !self.inner.spawn_work(async move {
+            let result = store
+                .get_or_try_init(|| async {
+                    Ok::<_, std::io::Error>(Arc::new(
+                        TranscriptStore::open(config)
+                            .await?
+                            .for_broker(&broker_id)?,
+                    ))
+                })
+                .await
+                .cloned();
+            let _ = send.send(result);
+        }) {
+            return Err(stopped());
+        }
+        receive.await.map_err(|_| stopped())?
+    }
+
+    pub(crate) async fn maintain_local_if_initialized(&self) -> std::io::Result<()> {
+        if let Some(store) = self.inner.store.get() {
+            store.maintain_if_due().await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn remote_sink(
@@ -1723,6 +1767,40 @@ async fn relay_stream(
 mod tests {
     use super::*;
     use crate::session_store::{SessionDelivery, TranscriptEndpoint};
+
+    #[tokio::test]
+    async fn lazy_store_has_one_owner_after_waiter_cancellation_and_stops_with_observers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("transcripts");
+        let transcripts = ExecTranscripts::open(
+            TranscriptConfig {
+                dir: path.clone(),
+                ..Default::default()
+            },
+            "broker-test",
+        )
+        .await
+        .unwrap();
+        transcripts.maintain_local_if_initialized().await.unwrap();
+        assert!(!path.exists());
+        {
+            let first = transcripts.local_store();
+            tokio::pin!(first);
+            assert!(first.as_mut().now_or_never().is_none());
+        }
+        let (one, two) = tokio::join!(transcripts.local_store(), transcripts.local_store());
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(
+            Arc::ptr_eq(&one, &two),
+            "cancelled initialization must not open a second store"
+        );
+        one.open_session("owner").await.unwrap();
+        one.append("owner", 0, b"kept").await.unwrap();
+        assert_eq!(two.read("owner", 0, 4).await.unwrap(), b"kept");
+        transcripts.shutdown().await;
+        assert!(transcripts.local_store().await.is_err());
+    }
+
     async fn context() -> (
         tempfile::TempDir,
         ExecTranscripts,
@@ -1743,17 +1821,20 @@ mod tests {
             )
             .await
             .unwrap();
-        let transcripts = ExecTranscripts::open(TranscriptConfig {
-            dir: root.path().join("transcripts"),
-            ..TranscriptConfig::default()
-        })
+        let transcripts = ExecTranscripts::open(
+            TranscriptConfig {
+                dir: root.path().join("transcripts"),
+                ..TranscriptConfig::default()
+            },
+            "broker-test",
+        )
         .await
         .unwrap();
         let view = transcripts
             .open_view(
                 &record,
                 sessions.clone(),
-                ViewTranscript::Local(transcripts.local_store()),
+                ViewTranscript::Local(transcripts.local_store().await.unwrap()),
             )
             .await
             .unwrap();
@@ -1870,6 +1951,8 @@ mod tests {
         let completion = BrokerCompletion::Captured(terminal(103));
         transcripts
             .local_store()
+            .await
+            .unwrap()
             .seal(
                 &view.public_session_id,
                 &TranscriptSeal {
@@ -1892,7 +1975,7 @@ mod tests {
             .open_view(
                 &record,
                 sessions.clone(),
-                ViewTranscript::Local(transcripts.local_store()),
+                ViewTranscript::Local(transcripts.local_store().await.unwrap()),
             )
             .await
             .unwrap();
@@ -2000,9 +2083,13 @@ mod tests {
                     .unwrap();
             }
             let record = sessions.snapshot(&view.public_session_id).unwrap();
-            let path = transcripts.local_store().entries().await[0].path.clone();
+            let path = transcripts.local_store().await.unwrap().entries().await[0]
+                .path
+                .clone();
             transcripts
                 .local_store()
+                .await
+                .unwrap()
                 .read(&record.session_id, 0, 6)
                 .await
                 .unwrap();
@@ -2023,7 +2110,7 @@ mod tests {
                         .open_view(
                             &record,
                             failure_sessions.clone(),
-                            ViewTranscript::Local(restoring.local_store()),
+                            ViewTranscript::Local(restoring.local_store().await.unwrap()),
                         )
                         .await;
                     match opened {
@@ -2070,7 +2157,7 @@ mod tests {
                 .open_view(
                     &record,
                     sessions.clone(),
-                    ViewTranscript::Local(transcripts.local_store()),
+                    ViewTranscript::Local(transcripts.local_store().await.unwrap()),
                 )
                 .await
                 .unwrap();
@@ -2160,12 +2247,16 @@ mod tests {
             let record = sessions.snapshot(&view.public_session_id).unwrap();
             transcripts
                 .local_store()
+                .await
+                .unwrap()
                 .append(&record.session_id, 0, b"restored")
                 .await
                 .unwrap();
             if sealed {
                 transcripts
                     .local_store()
+                    .await
+                    .unwrap()
                     .seal(
                         &record.session_id,
                         &TranscriptSeal {
@@ -2188,7 +2279,7 @@ mod tests {
                 .open_view(
                     &record,
                     sessions.clone(),
-                    ViewTranscript::Local(transcripts.local_store()),
+                    ViewTranscript::Local(transcripts.local_store().await.unwrap()),
                 )
                 .await
                 .unwrap();

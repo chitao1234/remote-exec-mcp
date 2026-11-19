@@ -48,8 +48,8 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
     let (kind, body) = read_frame(stream).await.unwrap();
     if kind == MessageKind::Error {
         panic!(
-            "transcript append failed: {}",
-            String::from_utf8_lossy(&body)
+            "transcript append failed: {:?}",
+            remote_exec_test_support::wire_fixture::decode::<Error>(&body).unwrap()
         );
     }
     assert_eq!(kind, MessageKind::TranscriptAck);
@@ -140,157 +140,178 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
     .await;
 }
 
+async fn read_sink(
+    stream: &mut remote_exec_mux::MuxStream,
+    from_offset: u64,
+) -> (TranscriptReadResult, Vec<u8>) {
+    write_json(
+        stream,
+        MessageKind::TranscriptRead,
+        &TranscriptRead {
+            from_offset,
+            max_bytes: 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TranscriptReadResult);
+    let read: TranscriptReadResult = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let (kind, bytes) = read_frame(stream).await.unwrap();
+    assert_eq!(kind, MessageKind::RawData);
+    assert_eq!(read.length, bytes.len() as u64);
+    (read, bytes)
+}
+
 #[tokio::test]
-async fn transcript_quota_error_carries_broker_details() {
+async fn transcript_large_append_trims_after_write_and_keeps_the_sink_usable() {
     within(
         Duration::from_secs(15),
-        "transcript_quota_error_carries_broker_details",
+        "transcript_large_append_trims_after_write_and_keeps_the_sink_usable",
         async {
             let fixture = spawn::spawn_daemon_with_extra_config(
                 DEFAULT_TEST_TARGET,
-                "max_transcript_bytes_per_broker = 4\n",
+                "max_transcript_bytes_per_broker = 8\n",
             )
             .await;
             let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-
-            let (mut stream, _) = open_sink(&mux, "sess_over_quota").await;
-            write_json(
-                &mut stream,
-                MessageKind::TranscriptAppendHeader,
-                &TranscriptAppendHeader {
-                    from_offset: 0,
-                    length: 5,
-                },
-            )
-            .await
-            .unwrap();
-            write_frame(&mut stream, MessageKind::RawData, b"hello")
-                .await
-                .unwrap();
-            let (kind, body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            assert_eq!(error.code, "transfer_limit_exceeded");
-            let quota = error.quota.expect("transcript quota context");
-            assert_eq!(quota.scope, "broker");
-            assert_eq!(quota.resource, "transcript_bytes");
-            assert_eq!(quota.same_owner_sessions, None);
-            assert!(error.details.is_empty());
-
-            let (mut stream, _) = open_sink(&mux, "sess_after_release").await;
-            assert_eq!(append(&mut stream, 0, b"four").await, 4);
+            let (mut stream, opened) = open_sink(&mux, "large-append").await;
+            assert_eq!(append(&mut stream, 0, b"0123456789abcdefghij").await, 20);
+            let (read, bytes) = read_sink(&mut stream, 0).await;
+            assert_eq!((read.from_offset, read.total_bytes), (14, 20));
+            assert_eq!(bytes, b"efghij");
+            assert_eq!(std::fs::read(&opened.path).unwrap(), b"efghij");
+            assert_eq!(append(&mut stream, 20, b"kl").await, 22);
+            assert_eq!(std::fs::read(&opened.path).unwrap(), b"efghijkl");
+            assert_eq!(append(&mut stream, 22, b"mn").await, 24);
+            assert_eq!(std::fs::read(&opened.path).unwrap(), b"ijklmn");
+            let (mut resumed, reopened) = open_sink(&mux, "large-append").await;
+            assert_eq!(
+                (
+                    reopened.earliest_offset,
+                    reopened.received_offset,
+                    reopened.total_bytes
+                ),
+                (18, 24, 24)
+            );
+            assert_eq!(read_sink(&mut resumed, 0).await.1, b"ijklmn");
+            mux.assert_alive().await;
         },
     )
     .await;
 }
 
 #[tokio::test]
-async fn transcript_rotation_releases_broker_quota_before_append() {
+async fn transcript_owner_limit_trims_across_sessions_after_sink_disconnect() {
     within(
         Duration::from_secs(15),
-        "transcript_rotation_releases_broker_quota_before_append",
+        "transcript_owner_limit_trims_across_sessions_after_sink_disconnect",
         async {
+            use tokio::io::AsyncWriteExt;
             let fixture = spawn::spawn_daemon_with_extra_config(
                 DEFAULT_TEST_TARGET,
-                "max_transcript_bytes_per_broker = 4\n",
+                "max_transcript_bytes_per_broker = 12\n",
             )
             .await;
             let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-            let (mut stream, opened) = open_sink(&mux, "sess_rotation_quota").await;
-
-            assert_eq!(append(&mut stream, 0, b"aaaa").await, 4);
-            assert_eq!(append(&mut stream, 4, b"bbbb").await, 8);
-
-            write_json(
-                &mut stream,
-                MessageKind::TranscriptRead,
-                &TranscriptRead {
-                    from_offset: 0,
-                    max_bytes: 64,
-                },
-            )
-            .await
-            .unwrap();
-            let (kind, body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(kind, MessageKind::TranscriptReadResult);
-            let read: TranscriptReadResult =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            assert_eq!(read.from_offset, 4);
-            assert_eq!(read.length, 4);
+            let (mut first, first_opened) = open_sink(&mux, "owner-first").await;
+            assert_eq!(append(&mut first, 0, b"abcdefgh").await, 8);
+            first.shutdown().await.unwrap();
+            assert!(read_frame(&mut first).await.is_err());
+            let (mut second, second_opened) = open_sink(&mux, "owner-second").await;
+            assert_eq!(append(&mut second, 0, b"ijklmnop").await, 8);
+            let retained = std::fs::metadata(&first_opened.path).unwrap().len()
+                + std::fs::metadata(&second_opened.path).unwrap().len();
+            assert_eq!(
+                retained, 9,
+                "crossing the owner threshold trims to 75 percent"
+            );
+            let (mut first, reopened) = open_sink(&mux, "owner-first").await;
+            assert_eq!(reopened.total_bytes, 8);
+            let (read, bytes) = read_sink(&mut first, 0).await;
             assert_eq!(read.total_bytes, 8);
-            let (kind, payload) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(kind, MessageKind::RawData);
-            assert_eq!(payload, b"bbbb");
-            assert_eq!(std::fs::read_to_string(opened.path).unwrap(), "bbbb");
+            assert_eq!(bytes, &b"abcdefgh"[read.from_offset as usize..]);
+            assert_eq!(append(&mut second, 8, b"qrst").await, 12);
+            let retained = std::fs::metadata(&first_opened.path).unwrap().len()
+                + std::fs::metadata(&second_opened.path).unwrap().len();
+            assert!(retained <= 9);
+            assert_eq!(append(&mut first, 8, b"uv").await, 10);
         },
     )
     .await;
 }
 
 #[tokio::test]
-async fn transcript_owner_and_quota_survive_sink_disconnect() {
+async fn transcript_broker_scopes_survive_daemon_restart_and_rebuild_owner_usage() {
     within(
-        Duration::from_secs(15),
-        "transcript_owner_and_quota_survive_sink_disconnect",
+        Duration::from_secs(20),
+        "transcript_broker_scopes_survive_daemon_restart_and_rebuild_owner_usage",
         async {
-            let fixture = spawn::spawn_daemon_with_extra_config(
+            let mut fixture = spawn::spawn_daemon_with_extra_config(
                 DEFAULT_TEST_TARGET,
-                "max_transcript_bytes_per_broker = 4\n",
+                "max_transcript_bytes_per_broker = 8\n",
             )
             .await;
-            let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-            {
-                use tokio::io::AsyncWriteExt;
-                let (mut stream, _) = open_sink(&mux, "sess_disconnect_quota").await;
-                assert_eq!(append(&mut stream, 0, b"four").await, 4);
-                // FIN ends this sink without sealing or releasing its persistent owner.
-                // The peer closes its read direction only after processing that EOF.
-                stream.shutdown().await.unwrap();
-                assert!(read_frame(&mut stream).await.is_err());
-            }
-            let other_broker = support::mux_client::connect(fixture.addr, "broker-b").await;
-            let mut foreign = other_broker.client.open_stream().await.unwrap();
-            write_json(
-                &mut foreign,
-                MessageKind::TranscriptOpen,
-                &TranscriptOpen {
-                    public_session_id: "sess_disconnect_quota".to_string(),
-                },
+            let broker_a = support::mux_client::connect(fixture.addr, "broker-a").await;
+            let broker_b = support::mux_client::connect(fixture.addr, "broker-b").await;
+            let (mut sink_a, opened_a) = open_sink(&broker_a, "same-session").await;
+            let (mut sink_b, opened_b) = open_sink(&broker_b, "same-session").await;
+            assert_ne!(opened_a.path, opened_b.path);
+            assert_eq!(append(&mut sink_a, 0, b"aaaaaa").await, 6);
+            assert_eq!(append(&mut sink_b, 0, b"bbbbbb").await, 6);
+            assert_eq!(read_sink(&mut sink_a, 0).await.1, b"aaaaaa");
+            assert_eq!(read_sink(&mut sink_b, 0).await.1, b"bbbbbb");
+            fixture.shutdown().await;
+            drop((sink_a, sink_b, broker_a, broker_b));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut config = remote_exec_daemon::config::DaemonConfig::load(
+                &fixture._tempdir.path().join("daemon.toml"),
             )
             .await
-            .unwrap();
-            let (kind, body) = read_frame(&mut foreign).await.unwrap();
-            assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            assert_eq!(error.code, "unauthorized");
-
-            drop(mux);
-            let broker_a_reconnected = support::mux_client::connect(fixture.addr, "broker-a").await;
-            let (mut stream, _) = open_sink(&broker_a_reconnected, "sess_disconnect_quota").await;
-            assert_eq!(append(&mut stream, 4, b"more").await, 8);
-
-            let (mut new_session, _) =
-                open_sink(&broker_a_reconnected, "sess_after_disconnect").await;
-            write_json(
-                &mut new_session,
-                MessageKind::TranscriptAppendHeader,
-                &TranscriptAppendHeader {
-                    from_offset: 0,
-                    length: 4,
+            .unwrap()
+            .into_inner();
+            config.listen = address;
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(remote_exec_daemon::run_until_on_listener(
+                config.into_validated().unwrap(),
+                listener,
+                async move {
+                    let _ = shutdown.await;
                 },
-            )
-            .await
-            .unwrap();
-            write_frame(&mut new_session, MessageKind::RawData, b"four")
-                .await
-                .unwrap();
-            let (kind, body) = read_frame(&mut new_session).await.unwrap();
-            assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            assert_eq!(error.code, "transfer_limit_exceeded");
+            ));
+            let broker_a = support::mux_client::connect(address, "broker-a").await;
+            let broker_b = support::mux_client::connect(address, "broker-b").await;
+            let (mut resumed_a, reopened_a) = open_sink(&broker_a, "same-session").await;
+            let (mut resumed_b, reopened_b) = open_sink(&broker_b, "same-session").await;
+            assert_eq!(
+                (reopened_a.path, reopened_a.received_offset),
+                (opened_a.path.clone(), 6)
+            );
+            assert_eq!(
+                (reopened_b.path, reopened_b.received_offset),
+                (opened_b.path.clone(), 6)
+            );
+            assert_eq!(read_sink(&mut resumed_a, 0).await.1, b"aaaaaa");
+            assert_eq!(read_sink(&mut resumed_b, 0).await.1, b"bbbbbb");
+            let (mut next_a, opened_next_a) = open_sink(&broker_a, "after-restart").await;
+            assert_eq!(append(&mut next_a, 0, b"cccccc").await, 6);
+            let retained_a = std::fs::metadata(&opened_a.path).unwrap().len()
+                + std::fs::metadata(&opened_next_a.path).unwrap().len();
+            assert_eq!(
+                retained_a, 6,
+                "restart must rebuild old owner bytes before admitting an append"
+            );
+            assert_eq!(
+                std::fs::read(&opened_b.path).unwrap(),
+                b"bbbbbb",
+                "one owner cannot trim another owner's archive"
+            );
+            assert_eq!(append(&mut resumed_b, 6, b"dd").await, 8);
+            assert_eq!(std::fs::read(&opened_b.path).unwrap(), b"bbbbbbdd");
+            stop.send(()).unwrap();
+            server.await.unwrap().unwrap();
         },
     )
     .await;

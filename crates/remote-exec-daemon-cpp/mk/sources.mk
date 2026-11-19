@@ -328,6 +328,7 @@ EXEC_REPLAY_RUNTIME_SRCS = \
 
 HOST_EXEC_REPLAY_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_lock.cpp \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \
@@ -341,6 +342,7 @@ HOST_EXEC_REPLAY_SRCS = \
 
 WINDOWS_EXEC_REPLAY_TEST_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_lock.cpp \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \

@@ -188,7 +188,6 @@ impl DaemonConfig {
         crate::ownership::OwnershipLimits {
             max_sessions_per_broker: self.max_sessions_per_broker,
             max_forward_streams_per_broker: self.max_forward_streams_per_broker,
-            max_transcript_bytes_per_broker: self.max_transcript_bytes_per_broker,
         }
     }
 
