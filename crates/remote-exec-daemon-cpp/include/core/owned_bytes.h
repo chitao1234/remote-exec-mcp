@@ -68,6 +68,15 @@ public:
                    ? OwnedBytes(std::vector<std::uint8_t>(bytes.data, bytes.data + bytes.size))
                    : OwnedBytes();
     }
+    // A short read does not hand its whole reusable socket allocation to a
+    // delayed consumer. Full blocks still move without copying their payload.
+    static OwnedBytes from_read(std::vector<std::uint8_t>& buffer, std::size_t length) {
+        assert(length <= buffer.size());
+        if (sparse_backing(length, buffer.capacity()))
+            return copy(ByteView(buffer.data(), length));
+        buffer.resize(length);
+        return OwnedBytes(std::move(buffer));
+    }
     bool empty() const { return size_ == 0U; }
     std::size_t size() const { return size_; }
     ByteView front() const {
@@ -104,6 +113,12 @@ public:
                 total += parts_[i].retained;
         }
         return total;
+    }
+    // Apply only at ingress queue handoff. Already retained output has a
+    // separate release obligation which slicing/consumption must preserve.
+    void compact_ingress() {
+        if (!keep_alive_ && sparse_backing(size_, retained_size()))
+            *this = OwnedBytes(flatten());
     }
     OwnedBytes slice(std::size_t offset, std::size_t length) const {
         assert(offset <= size_ && length <= size_ - offset);
@@ -177,6 +192,10 @@ public:
     }
 
 private:
+    static bool sparse_backing(std::size_t length, std::size_t retained) {
+        return retained >= 16U * 1024U && length <= retained / 8U;
+    }
+
     struct Part {
         std::shared_ptr<const void> owner;
         const std::uint8_t* data;
@@ -195,6 +214,7 @@ private:
 class OwnedByteQueue {
 public:
     void append(OwnedBytes bytes) {
+        bytes.compact_ingress();
         if (ready_.empty() && tail_.empty() && !assembly_size_) {
             ready_ = std::move(bytes);
             return;
@@ -242,11 +262,17 @@ public:
         assert(length <= size());
         if (length > ready_.size())
             freeze_tail();
-        return ready_.take_prefix(length);
+        auto bytes = ready_.take_prefix(length);
+        bytes.compact_ingress();
+        // A small partial header must not pin the previous receive block.
+        ready_.compact_ingress();
+        return bytes;
     }
     OwnedBytes take_all() {
         freeze_tail();
-        return std::move(ready_);
+        auto bytes = std::move(ready_);
+        bytes.compact_ingress();
+        return bytes;
     }
     void clear() {
         ready_.clear();

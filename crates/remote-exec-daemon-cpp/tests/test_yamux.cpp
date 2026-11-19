@@ -716,6 +716,87 @@ void test_yamux_receive_moves_owned_payload_and_survives_next_input() {
     }
 }
 
+void test_short_reads_reuse_scratch_and_full_reads_move_their_backing() {
+    std::vector<std::uint8_t> scratch(16384U, 'a');
+    const auto address = scratch.data();
+    auto first = OwnedBytes::from_read(scratch, 13U);
+    TEST_ASSERT(scratch.data() == address && scratch.size() == 16384U);
+    TEST_ASSERT(first.size() == 13U && first.retained_size() <= 64U);
+    TEST_ASSERT(first.front().data != address);
+    std::fill(scratch.begin(), scratch.end(), 'b');
+    auto second = OwnedBytes::from_read(scratch, 1024U);
+    TEST_ASSERT(scratch.data() == address && scratch.size() == 16384U);
+    std::fill(scratch.begin(), scratch.end(), 'c');
+    auto full = OwnedBytes::from_read(scratch, 16000U);
+    TEST_ASSERT(full.front().data == address && full.size() == 16000U);
+    TEST_ASSERT(first.flatten() == std::vector<std::uint8_t>(13U, 'a'));
+    TEST_ASSERT(second.flatten() == std::vector<std::uint8_t>(1024U, 'b'));
+    TEST_ASSERT(full.flatten() == std::vector<std::uint8_t>(16000U, 'c'));
+}
+
+void test_delayed_small_frames_do_not_pin_independent_read_slabs() {
+    Connection server(Mode::Server);
+    std::vector<OwnedBytes> delayed;
+    std::size_t retained = 0U;
+    // Supply the old read handoff's oversized backing directly, so this also
+    // exercises queue handoff independently of the new short-read fast path.
+    for (std::uint32_t index = 0U; index < 512U; ++index) {
+        const auto header = make_header(YAMUX_VERSION, 0U, FLAG_SYN, index * 2U + 1U, 1U);
+        std::vector<std::uint8_t> read(16384U, 'x');
+        std::copy(header.begin(), header.end(), read.begin());
+        read.resize(header.size() + 1U);
+        server.on_input(OwnedBytes(std::move(read)));
+        TEST_ASSERT(!server.failed());
+        for (auto& event : server.take_events()) {
+            if (event.type == EventType::StreamData) {
+                retained += event.data.retained_size();
+                delayed.push_back(std::move(event.data));
+            }
+        }
+        server.take_output_frames();
+    }
+    TEST_ASSERT(delayed.size() == 512U);
+    TEST_ASSERT(retained <= 64U * 1024U);
+    for (const auto& bytes : delayed)
+        TEST_ASSERT(bytes.size() == 1U && bytes.front().data[0] == 'x');
+}
+
+void test_mixed_read_preserves_large_payload_and_detaches_small_tail() {
+    const auto large_header = make_header(YAMUX_VERSION, 0U, FLAG_SYN, 1U, 15000U);
+    const auto small_header = make_header(YAMUX_VERSION, 0U, FLAG_SYN, 3U, 1U);
+    std::vector<std::uint8_t> read(16384U, 'v');
+    std::copy(large_header.begin(), large_header.end(), read.begin());
+    const auto small_at = large_header.size() + 15000U;
+    std::copy(small_header.begin(), small_header.end(), read.begin() + small_at);
+    read[small_at + small_header.size()] = 's';
+    read.resize(small_at + small_header.size() + 1U);
+    const auto address = read.data();
+    Connection server(Mode::Server);
+    server.on_input(OwnedBytes(std::move(read)));
+    auto events = server.take_events();
+    auto large = find_event(events, EventType::StreamData, 1U);
+    auto small = find_event(events, EventType::StreamData, 3U);
+    TEST_ASSERT(large && small);
+    TEST_ASSERT(large->data.front().data == address + large_header.size());
+    TEST_ASSERT(large->data.size() == 15000U);
+    TEST_ASSERT(small->data.front().data[0] == 's' && small->data.retained_size() <= 64U);
+    auto delayed = small->data.slice(0U, 1U);
+    events.clear();
+    TEST_ASSERT(delayed.flatten() == std::vector<std::uint8_t>(1U, 's'));
+
+    // An incomplete next header has the same lifetime requirement even before
+    // it can be delivered as a payload event.
+    OwnedByteQueue queue;
+    std::vector<std::uint8_t> packed(16384U, 'h');
+    queue.append(OwnedBytes(std::move(packed)));
+    auto complete = queue.take(16383U);
+    auto header_tail = queue.take_all();
+    TEST_ASSERT(complete.size() == 16383U);
+    TEST_ASSERT(header_tail.size() == 1U && header_tail.retained_size() <= 64U);
+    complete.clear();
+    TEST_ASSERT(header_tail.front().data[0] == 'h');
+}
+
 void test_owned_frames_keep_payload_storage_until_the_last_slice() {
     Connection connection(Mode::Client);
     std::uint32_t id;
@@ -742,6 +823,9 @@ void test_owned_frames_keep_payload_storage_until_the_last_slice() {
     TEST_ASSERT(!released);
     auto last = frames.front().body.slice(16383U, 1U);
     frames.clear();
+    // Ingress compaction must not discard an existing output charge or its
+    // release owner, even when only one byte of that backing remains visible.
+    last.compact_ingress();
     TEST_ASSERT(!released);
     TEST_ASSERT(last.front().data == address + 16383U && last.front().data[0] == 's');
     last.clear();
@@ -833,6 +917,9 @@ void test_noncanonical_and_overflowed_lengths() {
 } // namespace
 
 int main() {
+    test_short_reads_reuse_scratch_and_full_reads_move_their_backing();
+    test_delayed_small_frames_do_not_pin_independent_read_slabs();
+    test_mixed_read_preserves_large_payload_and_detaches_small_tail();
     test_yamux_receive_moves_owned_payload_and_survives_next_input();
     test_owned_frames_keep_payload_storage_until_the_last_slice();
     test_tiny_reads_use_one_frame_assembly();

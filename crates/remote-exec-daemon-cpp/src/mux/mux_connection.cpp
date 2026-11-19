@@ -360,8 +360,7 @@ bool MuxConnection::read_once() {
     const auto result =
         stream_->read(reinterpret_cast<char*>(read_buffer_.data()), read_buffer_.size());
     if (result.status == IoStatus::Ok && result.bytes) {
-        read_buffer_.resize(result.bytes);
-        core_.on_input(OwnedBytes(std::move(read_buffer_)));
+        core_.on_input(OwnedBytes::from_read(read_buffer_, result.bytes));
         if (core_.failed() || core_.closed()) {
             close(); // A parsed fatal terminates the entire batch before dispatch.
             return false;
