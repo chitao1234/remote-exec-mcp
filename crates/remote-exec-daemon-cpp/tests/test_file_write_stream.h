@@ -30,19 +30,15 @@ inline void feed(
     const std::vector<std::uint8_t>& bytes,
     std::size_t from,
     std::size_t length,
-    std::atomic<std::size_t>& consumed
+    std::atomic<std::size_t>&
 ) {
     on_loop(fixture.loop, [&]() {
-        bool deferred = false;
         fixture.session->on_stream_data(
             3U,
             OwnedBytes(
                 std::vector<std::uint8_t>(bytes.begin() + from, bytes.begin() + from + length)
-            ),
-            &deferred
+            )
         );
-        if (!deferred)
-            consumed.fetch_add(length);
     });
 }
 

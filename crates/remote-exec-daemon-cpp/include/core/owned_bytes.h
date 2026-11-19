@@ -166,8 +166,19 @@ public:
             keep_alive_.reset();
     }
     void append(OwnedBytes bytes) {
-        assert(!bytes.keep_alive_ && "join fragments before attaching queue retention");
+        // Slices of the same retained allocation may be assembled again.
+        // Independent queue charges must still be joined before retention.
+        assert(
+            (!bytes.keep_alive_ || bytes.keep_alive_ == keep_alive_)
+            && "join independent fragments before attaching queue retention"
+        );
         size_ += bytes.size_;
+        if (!parts_.empty() && !bytes.parts_.empty()
+            && parts_.back().owner == bytes.parts_.front().owner
+            && parts_.back().data + parts_.back().size == bytes.parts_.front().data) {
+            parts_.back().size += bytes.parts_.front().size;
+            bytes.parts_.erase(bytes.parts_.begin());
+        }
         parts_.insert(
             parts_.end(),
             std::make_move_iterator(bytes.parts_.begin()),

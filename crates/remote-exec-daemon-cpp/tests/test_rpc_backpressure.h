@@ -1,6 +1,202 @@
 #pragma once
 
+#include "core/worker_notify.h"
 #include "test_transfer_lifecycle.h"
+
+void test_pending_send_commits_only_accepted_frames_and_keeps_backing() {
+    struct Frame : PendingSend {
+        Frame(OwnedBytes bytes, bool finish, unsigned cursor)
+            : PendingSend(std::move(bytes), finish), cursor(cursor) {}
+        unsigned cursor;
+    };
+    std::deque<Frame> queue;
+    queue.emplace_back(OwnedBytes(std::string(4096U, 'p')), false, 4096U);
+    queue.emplace_back(OwnedBytes(), true, 4096U);
+    const auto original = queue.front().bytes.front().data;
+    bool allow = false;
+    unsigned committed = 0U;
+    unsigned calls = 0U;
+    const auto send = [&](OwnedBytes& bytes, bool finish) {
+        ++calls;
+        if (!finish)
+            TEST_ASSERT(bytes.front().data == original && bytes.size() == 4096U);
+        else
+            TEST_ASSERT(bytes.empty());
+        if (!allow)
+            return MuxSendResult::Backpressured;
+        bytes.clear();
+        return MuxSendResult::Accepted;
+    };
+    const auto commit = [&](const Frame& frame) { committed = frame.cursor; };
+    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::Backpressured);
+    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::Backpressured);
+    TEST_ASSERT(committed == 0U && queue.size() == 2U && calls == 2U);
+    allow = true;
+    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::TerminalAccepted);
+    TEST_ASSERT(committed == 4096U && queue.empty() && calls == 4U);
+}
+
+void test_capacity_waiter_does_not_own_cancelled_work() {
+    TransferHarness fixture(1U);
+    bool resumed = false;
+    {
+        PoolGate gate(fixture.pool, 1U);
+        TEST_ASSERT(fixture.pool.post([]() {}));
+        auto work = std::make_shared<std::string>(512U * 1024U, 'w');
+        const std::weak_ptr<std::string> pending = work;
+        when_available_on(
+            fixture.pool,
+            fixture.loop,
+            pending,
+            [&](const std::shared_ptr<std::string>&) { resumed = true; }
+        );
+        work.reset();
+        TEST_ASSERT(pending.expired());
+    }
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() { TEST_ASSERT(!resumed); });
+}
+
+void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
+    TransferHarness fixture;
+    test_fs::write_file_bytes(fixture.root / "source", std::string(2U * 1024U * 1024U, 'x'));
+    std::size_t queued = 0U;
+    unsigned blocks = 0U;
+    on_loop(fixture.loop, [&]() {
+        fixture.queued_bytes = [&](std::uint32_t id) { return id == 3U ? queued : 0U; };
+        fixture.send_filter = [&](std::uint32_t id, OwnedBytes& bytes, bool) {
+            if (id == 3U) {
+                remote_exec::mux::EnvelopeReader reader;
+                reader.append(bytes.slice(0U, bytes.size()));
+                remote_exec::mux::Envelope frame;
+                TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+                if (frame.kind == MessageKind::RawData) {
+                    ++blocks;
+                    queued = bytes.size();
+                }
+            }
+            return MuxSendResult::Accepted;
+        };
+        fixture.session->on_stream_opened(3U);
+    });
+    remote_exec::wire::ExportOpen open;
+    open.transfer_id = "single-block-export";
+    open.sources.push_back((fixture.root / "source").string());
+    open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
+    fixture.feed(3U, MessageKind::ExportOpen, remote_exec::wire::encode(open));
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::Roots);
+    remote_exec::wire::TransferAccept accept;
+    accept.compression = remote_exec::wire::TransferCompression::None;
+    accept.root_plan.push_back("source");
+    fixture.feed(3U, MessageKind::TransferAccept, remote_exec::wire::encode(accept));
+    for (;;) {
+        if (fixture.reply(3U).kind == MessageKind::RawData)
+            break;
+    }
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 16U);
+        fixture.session->on_stream_opened(5U);
+    });
+    fixture.feed(
+        5U,
+        MessageKind::FileReadRequest,
+        Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
+    );
+    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::Error);
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 1U);
+        queued = 0U;
+        fixture.session->on_stream_writable(3U);
+    });
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::RawData);
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 2U);
+        fixture.session->on_stream_reset(3U);
+    });
+}
+
+void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
+    TransferHarness fixture(8U, true);
+    std::size_t queued = 0U;
+    unsigned blocks = 0U;
+    bool allow_opened = false;
+    std::atomic<bool> blocked_opened(false);
+    const std::uint8_t* opened_backing = nullptr;
+    on_loop(fixture.loop, [&]() {
+        fixture.queued_bytes = [&](std::uint32_t id) { return id == 3U ? queued : 0U; };
+        fixture.send_filter = [&](std::uint32_t id, OwnedBytes& bytes, bool) {
+            if (id != 3U)
+                return MuxSendResult::Accepted;
+            remote_exec::mux::EnvelopeReader reader;
+            reader.append(bytes.slice(0U, bytes.size()));
+            remote_exec::mux::Envelope frame;
+            TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+            if (frame.kind == MessageKind::ExecOpened) {
+                if (!opened_backing)
+                    opened_backing = bytes.front().data;
+                TEST_ASSERT(opened_backing == bytes.front().data);
+                if (!allow_opened) {
+                    blocked_opened.store(true);
+                    return MuxSendResult::Backpressured;
+                }
+            } else if (frame.kind == MessageKind::ExecOutputChunk) {
+                ++blocks;
+                queued = bytes.size();
+            }
+            return MuxSendResult::Accepted;
+        };
+        fixture.session->on_stream_opened(3U);
+    });
+    remote_exec::wire::ExecStartRequest start;
+    start.cmd = test_commands::delay_command(30000U);
+    start.tty = false;
+    fixture.feed(
+        3U,
+        MessageKind::ExecOpen,
+        remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(start))
+    );
+    TEST_ASSERT(test_assert::wait_until_true(blocked_opened, 3000U));
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 0U);
+        allow_opened = true;
+        fixture.session->on_stream_writable(3U);
+    });
+    const auto opened = fixture.reply(3U);
+    TEST_ASSERT(opened.kind == MessageKind::ExecOpened);
+    remote_exec::wire::ExecControlResponse control;
+    std::string error;
+    TEST_ASSERT(remote_exec::id_tlv::decode(opened.body, &control, 0U, &error));
+    const auto output = fixture.exec->find_output(control.daemon_session_id);
+    TEST_ASSERT(output && output->append(std::string(2U * 1024U * 1024U, 'e')));
+    fixture.feed(3U, MessageKind::ExecTakeover, Json::object());
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ReplayInfo);
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ExecOutputChunk);
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 128U);
+        fixture.session->on_stream_opened(5U);
+    });
+    fixture.feed(
+        5U,
+        MessageKind::FileReadRequest,
+        Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
+    );
+    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::Error);
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 1U);
+        queued = 0U;
+        fixture.session->on_stream_writable(3U);
+    });
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ExecOutputChunk);
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(blocks == 2U);
+        fixture.session->on_stream_reset(3U);
+    });
+}
 
 void test_control_replies_keep_fifo_order_while_backpressured() {
     DaemonConfig config;
@@ -243,6 +439,10 @@ void test_cancelled_queued_rpc_releases_its_unclaimed_request_body() {
 }
 
 void run_rpc_backpressure_tests() {
+    test_pending_send_commits_only_accepted_frames_and_keeps_backing();
+    test_capacity_waiter_does_not_own_cancelled_work();
+    test_export_reads_one_block_while_an_unrelated_rpc_advances();
+    test_exec_reads_one_block_and_keeps_opened_in_its_fifo();
     test_control_replies_keep_fifo_order_while_backpressured();
     test_rpc_reply_waits_for_writable_and_survives_request_fin();
     test_rpc_reply_reset_and_connection_close_release_pending_ownership();

@@ -8,39 +8,6 @@ namespace mux {
 
 namespace {
 
-enum class VarintStatus {
-    Ok,
-    Truncated,
-    Invalid,
-};
-
-VarintStatus read_varint(
-    const std::vector<std::uint8_t>& input,
-    std::uint64_t* value,
-    std::size_t* prefix
-) {
-    std::uint64_t result = 0U;
-    for (std::size_t index = 0U; index < 10U; ++index) {
-        if (index >= input.size()) {
-            return VarintStatus::Truncated;
-        }
-        const std::uint8_t byte = input[index];
-        if (index == 9U && byte > 1U) {
-            return VarintStatus::Invalid;
-        }
-        result |= static_cast<std::uint64_t>(byte & 0x7fU) << (index * 7U);
-        if ((byte & 0x80U) == 0U) {
-            if (index != 0U && byte == 0U) {
-                return VarintStatus::Invalid;
-            }
-            *value = result;
-            *prefix = index + 1U;
-            return VarintStatus::Ok;
-        }
-    }
-    return VarintStatus::Invalid;
-}
-
 void write_varint(std::vector<std::uint8_t>* output, std::uint64_t value) {
     for (;;) {
         std::uint8_t byte = static_cast<std::uint8_t>(value & 0x7fU);
@@ -115,6 +82,7 @@ EnvelopeStatus EnvelopeReader::next(std::uint16_t minor, Envelope* message) {
         return EnvelopeStatus::Truncated;
     }
     message->kind = header.kind;
+    message->wire_bytes = total;
     auto frame = input_.take(total);
     message->body = frame.slice(header.bytes, static_cast<std::size_t>(header.length) - 1U);
     if (header.kind != contract::MessageKind::RawData)
@@ -128,6 +96,34 @@ bool EnvelopePieceReader::append(OwnedBytes bytes) {
         return false;
     input_.append(std::move(bytes));
     return true;
+}
+
+OwnedBytes EnvelopePieceReader::take_raw(std::size_t max_bytes) {
+    return input_.take(std::min(max_bytes, input_.size()));
+}
+
+void EnvelopePieceReader::clear() {
+    input_.clear();
+    active_ = false;
+    remaining_ = header_bytes_ = 0U;
+}
+
+EnvelopeStatus EnvelopePieceReader::peek_kind(
+    std::uint16_t minor,
+    contract::MessageKind* kind
+) const {
+    if (active_) {
+        *kind = kind_;
+        return EnvelopeStatus::Ok;
+    }
+    std::uint8_t prefix[11];
+    const auto available = std::min<std::size_t>(input_.size(), sizeof(prefix));
+    input_.copy_to(prefix, available);
+    Header header;
+    const auto status = read_header(prefix, available, minor, &header);
+    if (status == EnvelopeStatus::Ok)
+        *kind = header.kind;
+    return status;
 }
 
 EnvelopeStatus EnvelopePieceReader::next(
@@ -180,41 +176,24 @@ EnvelopeStatus decode_envelope_status(
         return EnvelopeStatus::Invalid;
     }
 
-    std::uint64_t length = 0U;
-    std::size_t prefix = 0U;
-    const VarintStatus varint = read_varint(input, &length, &prefix);
-    if (varint == VarintStatus::Truncated) {
-        return EnvelopeStatus::Truncated;
-    }
-    if (varint == VarintStatus::Invalid) {
-        return EnvelopeStatus::Invalid;
-    }
-    if (length == 0U || length > contract::kMaxMessageBytes) {
-        return EnvelopeStatus::Invalid;
-    }
-    if (length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() - prefix)) {
-        return EnvelopeStatus::Invalid;
-    }
-
-    if (input.size() <= prefix) {
-        return EnvelopeStatus::Truncated;
-    }
-
-    contract::MessageKind parsed = contract::MessageKind::Error;
-    if (!contract::message_kind_from_id(input[prefix], &parsed)) {
-        return EnvelopeStatus::Invalid;
-    }
-    if (length > contract::message_max_envelope_bytes(parsed))
-        return EnvelopeStatus::Invalid;
-    const std::size_t end = prefix + static_cast<std::size_t>(length);
+    Header header;
+    const auto status = read_header(
+        input.data(),
+        std::min<std::size_t>(input.size(), 11U),
+        contract::kMaxProtocolMinor,
+        &header
+    );
+    if (status != EnvelopeStatus::Ok)
+        return status;
+    const auto end = header.bytes + static_cast<std::size_t>(header.length) - 1U;
     if (input.size() < end)
         return EnvelopeStatus::Truncated;
 
     body->assign(
-        input.begin() + static_cast<std::ptrdiff_t>(prefix + 1U),
+        input.begin() + static_cast<std::ptrdiff_t>(header.bytes),
         input.begin() + static_cast<std::ptrdiff_t>(end)
     );
-    *kind = parsed;
+    *kind = header.kind;
     *consumed = end;
     return EnvelopeStatus::Ok;
 }

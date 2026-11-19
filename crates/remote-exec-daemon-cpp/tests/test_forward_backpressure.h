@@ -21,6 +21,7 @@ struct ForwardBudgetHarness {
     std::thread worker;
     std::vector<std::uint32_t> fillers;
     std::vector<Sent> sent;
+    std::set<std::uint32_t> awaiting_drain;
     std::size_t refused = 0U;
     std::size_t resets = 0U;
     BasicMutex changed_mutex;
@@ -64,6 +65,7 @@ struct ForwardBudgetHarness {
                 if (result == MuxSendResult::Accepted) {
                     TEST_ASSERT(bytes.empty());
                     sent.push_back({id, contents, finish});
+                    awaiting_drain.insert(id);
                 } else if (result == MuxSendResult::Backpressured) {
                     TEST_ASSERT(bytes.front().data == pointer && bytes.flatten() == contents);
                     ++refused;
@@ -167,10 +169,28 @@ struct ForwardBudgetHarness {
         });
     }
     void wait_counts(std::size_t messages, std::size_t blocked) {
-        BasicLockGuard lock(changed_mutex);
         const auto deadline = platform::monotonic_ms() + 5000U;
-        while ((sent.size() < messages || refused < blocked) && platform::monotonic_ms() < deadline)
-            changed.timed_wait_ms(changed_mutex, 100U);
+        bool ready = false;
+        while (!ready && platform::monotonic_ms() < deadline) {
+            // The standalone manager does not sit inside connection->session_.
+            // Forward the real application-drain transition normally routed
+            // there by on_stream_writable, without pretending queued bytes are
+            // already gone when send_stream first accepts their ownership.
+            on_loop(loop, [&]() {
+                const auto waiting = awaiting_drain;
+                for (const auto id : waiting) {
+                    if (connection->queued_stream_bytes(id) == 0U) {
+                        awaiting_drain.erase(id);
+                        manager->on_stream_writable(id);
+                    }
+                }
+            });
+            BasicLockGuard lock(changed_mutex);
+            ready = sent.size() >= messages && refused >= blocked && awaiting_drain.empty();
+            if (!ready)
+                changed.timed_wait_ms(changed_mutex, 10U);
+        }
+        BasicLockGuard lock(changed_mutex);
         if (sent.size() < messages || refused < blocked)
             std::fprintf(
                 stderr,

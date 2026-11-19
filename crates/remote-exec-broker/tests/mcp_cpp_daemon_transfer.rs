@@ -96,6 +96,45 @@ fn assert_tool_ok(result: &ToolResponse, tool: &str) {
     assert!(!result.is_error, "{tool} failed: {}", result.text_output());
 }
 
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn concurrent_large_transfers_share_the_cpp_link_with_a_control_request() {
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+    let source = fixture.daemon_workdir().join("large-source.bin");
+    let uploaded = fixture.daemon_workdir().join("large-upload.bin");
+    let downloaded = fixture.local_workdir().join("large-download.bin");
+    let expected = vec![0x73; 12 * 1024 * 1024 + 17];
+    std::fs::write(&source, &expected).unwrap();
+    let upload =
+        support::transfer::exact_transfer("local", &source, CPP_TARGET, &uploaded, "merge", true);
+    let download =
+        support::transfer::exact_transfer(CPP_TARGET, &source, "local", &downloaded, "merge", true);
+    let command = serde_json::json!({
+        "target": CPP_TARGET,
+        "cmd": if cfg!(windows) { "echo shared-link-ready" } else { "printf shared-link-ready" },
+        "login": false,
+        "yield_time_ms": 5000,
+    });
+    let (upload, download, control) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(
+                fixture.client.call_tool("transfer_files", &upload),
+                fixture.client.call_tool("transfer_files", &download),
+                fixture.client.call_tool("exec_command", &command),
+            )
+        })
+        .await
+        .expect("both transfer directions and a control request must finish on one link");
+    assert_tool_ok(&upload.unwrap(), "large upload");
+    assert_tool_ok(&download.unwrap(), "large download");
+    let control = control.unwrap();
+    assert_tool_ok(&control, "exec during transfer");
+    assert!(control.text_output().contains("shared-link-ready"));
+    assert_eq!(std::fs::read(uploaded).unwrap(), expected);
+    assert_eq!(std::fs::read(downloaded).unwrap(), expected);
+    fixture.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]

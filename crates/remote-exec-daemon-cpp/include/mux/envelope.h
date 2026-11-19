@@ -19,6 +19,7 @@ enum class EnvelopeStatus {
 struct Envelope {
     contract::MessageKind kind = contract::MessageKind::Error;
     OwnedBytes body;
+    std::size_t wire_bytes = 0U;
 };
 
 struct EnvelopePiece {
@@ -37,8 +38,11 @@ class EnvelopePieceReader {
 public:
     bool append(OwnedBytes bytes);
     EnvelopeStatus next(std::uint16_t minor, std::size_t max_bytes, EnvelopePiece* piece);
+    EnvelopeStatus peek_kind(std::uint16_t minor, contract::MessageKind* kind) const;
     bool pending() const { return active_ || !input_.empty(); }
     std::size_t size() const { return input_.size() + header_bytes_; }
+    OwnedBytes take_raw(std::size_t max_bytes);
+    void clear();
 
 private:
     OwnedByteQueue input_;

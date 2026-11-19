@@ -20,6 +20,8 @@
 #include "generated/wire_types.h"
 #include "mux/envelope.h"
 #include "mux/mux_ownership.h"
+#include "mux/pending_send.h"
+#include "mux/receive_input.h"
 #include "rpc/mux_rpc.h"
 #include "runtime/app_state.h"
 
@@ -85,7 +87,7 @@ public:
 
     void on_stream_opened(std::uint32_t stream_id);
     void on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_t> data);
-    void on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* defer_credit = nullptr);
+    void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
@@ -105,7 +107,7 @@ private:
             : input(), handled(false), startup(), registering_forward(),
               registering_role(remote_exec::wire::ForwardRole::Listen) {}
 
-        remote_exec::mux::EnvelopeReader input;
+        std::shared_ptr<remote_exec::mux::ReceiveInput> input;
         bool handled;
         std::shared_ptr<ExecStartup> startup;
         std::shared_ptr<ExecRequestInterest> interest;
@@ -120,18 +122,8 @@ private:
     bool handle_activate(const OwnedBytes& body);
     void handle_forward_register(std::uint32_t stream_id, const OwnedBytes& body);
     void handle_forward_remove(std::uint32_t stream_id, const OwnedBytes& body);
-    void process_request_stream(
-        std::uint32_t stream_id,
-        std::size_t event_bytes,
-        bool* defer_credit
-    );
-    void dispatch_file_write(
-        std::uint32_t stream_id,
-        const OwnedBytes& body,
-        OwnedBytes remaining,
-        std::size_t event_bytes,
-        std::size_t start_credit
-    );
+    void process_request_stream(std::uint32_t stream_id);
+    void dispatch_file_write(std::uint32_t stream_id, const OwnedBytes& body);
     void process_incremental_file_write(std::uint32_t stream_id);
     void append_file_write(std::uint32_t stream_id, OwnedBytes bytes);
     void run_file_write(std::uint32_t stream_id);
@@ -159,7 +151,8 @@ private:
     void submit_transcript(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
-        OwnedBytes body
+        OwnedBytes body,
+        std::size_t input_bytes = 0U
     );
     void fail_transcript(
         std::uint32_t stream_id,
@@ -184,13 +177,7 @@ private:
     void flush_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void handle_exec_attach_data(std::uint32_t stream_id, OwnedBytes data);
     void drop_exec_attach(std::uint32_t stream_id);
-    void dispatch_exec_input(
-        std::uint32_t stream_id,
-        const OwnedBytes& body,
-        OwnedBytes remaining,
-        std::size_t event_bytes,
-        std::size_t start_credit
-    );
+    void dispatch_exec_input(std::uint32_t stream_id, const OwnedBytes& body);
     void append_exec_input(std::uint32_t stream_id, OwnedBytes bytes);
     void process_exec_input(std::uint32_t stream_id);
     void close_exec_input(std::uint32_t stream_id);
@@ -235,24 +222,17 @@ private:
     std::uint16_t protocol_minor_;
     std::string candidate_id_;
     std::uint32_t handshake_stream_id_;
-    remote_exec::mux::EnvelopeReader handshake_input_;
+    std::shared_ptr<remote_exec::mux::ReceiveInput> handshake_input_;
     std::string broker_id_;
     std::map<std::uint32_t, StreamState> streams_;
     // An egress queue, independent of whether the producer has retired its
     // request handler or transferred the stream to exec output.
     struct Reply {
-        Reply(
-            OwnedBytes value,
-            bool terminal,
-            std::shared_ptr<MuxRpc::Result::Producer> producer = {}
-        )
-            : bytes(std::move(value)), finish(terminal), source(std::move(producer)) {}
-        OwnedBytes bytes;
-        bool finish;
+        std::deque<PendingSend> pending;
         std::shared_ptr<MuxRpc::Result::Producer> source;
         std::shared_ptr<RpcResponseRead> read;
     };
-    std::map<std::uint32_t, std::deque<Reply>> replies_;
+    std::map<std::uint32_t, Reply> replies_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;

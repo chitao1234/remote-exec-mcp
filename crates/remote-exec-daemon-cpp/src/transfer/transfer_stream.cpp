@@ -1335,18 +1335,19 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
     data(ByteView(bytes.data(), bytes.size()));
 }
-void ImportWriter::data(const OwnedBytes& bytes) {
-    // Reject the whole logical message before writing its first fragment.
+void ImportWriter::validate_data_length(std::uint64_t length) const {
     check_active();
     if (entry_phase_ != EntryPhase::File || current_file_ == nullptr
-        || bytes.size() > current_size_ - current_written_)
+        || length > current_size_ - current_written_)
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer data exceeds its file entry");
-    if (bytes_ > plan_.limits.max_archive_bytes
-        || bytes.size() > plan_.limits.max_archive_bytes - bytes_)
+    if (bytes_ > plan_.limits.max_archive_bytes || length > plan_.limits.max_archive_bytes - bytes_)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
             "transfer archive byte limit exceeded"
         );
+}
+void ImportWriter::data(const OwnedBytes& bytes) {
+    validate_data_length(bytes.size());
     bytes.for_each([this](ByteView part) { data(part); });
 }
 void ImportWriter::data(ByteView bytes) {

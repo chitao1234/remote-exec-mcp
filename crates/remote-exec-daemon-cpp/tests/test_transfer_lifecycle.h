@@ -18,6 +18,7 @@ public:
     std::unique_ptr<MuxRpc> rpc;
     EventLoop loop;
     BlockingPool pool;
+    std::unique_ptr<ExecService> exec;
     std::shared_ptr<MuxBrokerOwner> broker = std::make_shared<MuxBrokerOwner>("transfer-owner");
     std::shared_ptr<MuxConnectionLease> lease = std::make_shared<MuxConnectionLease>(1U, broker);
     std::shared_ptr<MuxSession> session;
@@ -35,12 +36,30 @@ public:
     std::function<std::size_t(std::uint32_t)> queued_bytes;
     std::function<void(std::uint32_t, std::size_t)> consumed;
 
-    explicit TransferHarness(std::size_t queue = 8U) : pool(1U, queue) {
+    explicit TransferHarness(std::size_t queue = 8U, bool with_exec = false) : pool(1U, queue) {
         test_fs::create_directories(root);
         config.default_workdir = root.string();
         config.target = "transfer-owner";
         config.daemon_id = config.target;
         metadata.daemon_instance_id = "transfer-instance";
+        if (with_exec) {
+            config.exec_replay.dir = (root / "replay").string();
+            metadata.default_shell = platform::resolve_default_shell("");
+            PathResolutionContext paths(config.default_workdir, config.windows_posix_root, nullptr);
+            ExecRequestContext context(paths, metadata.capabilities, metadata.default_shell, true);
+            exec.reset(new ExecService(
+                context,
+                config.target,
+                metadata.daemon_instance_id,
+                config.stdin_write_timeout_ms,
+                config.max_open_sessions,
+                true,
+                &loop,
+                &pool,
+                config.exec_replay,
+                config.daemon_id
+            ));
+        }
         rpc.reset(new MuxRpc(config, metadata, sandbox));
         owner = std::thread([&]() { loop.run(); });
         on_loop(loop, [&]() {
@@ -49,6 +68,7 @@ public:
             options.metadata = &metadata;
             options.mux_rpc = rpc.get();
             options.pool = &pool;
+            options.exec = exec.get();
             options.loop = &loop;
             options.activate = [&](const std::string&) { return lease; };
             options.reset = [&](std::uint32_t) { ++resets; };
@@ -107,9 +127,19 @@ public:
                 session->on_connection_closed();
             session.reset();
         });
+        if (exec) {
+            const auto done = std::make_shared<std::promise<void>>();
+            auto retired = done->get_future();
+            exec->evict_owner_async(broker, [done]() { done->set_value(); });
+            TEST_ASSERT(retired.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+            // Retirement and its posted handoffs must run before stopping the
+            // loop. Windows does not permit deleting an open replay file.
+            on_loop(loop, []() {});
+        }
         pool.stop();
         on_loop(loop, [&]() { loop.stop(); });
         owner.join();
+        exec.reset();
         test_fs::remove_all(root);
     }
     void feed(std::uint32_t id, MessageKind kind, const Json& body) {
@@ -364,6 +394,84 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     TEST_ASSERT(fixture.resets.load() == 0U);
 }
 
+void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
+    TransferHarness fixture;
+    const auto accepted = fixture.import(3U);
+    const std::size_t length = 9U * 1024U * 1024U + 7U;
+    remote_exec::wire::RootStart root;
+    root.root_index = 0U;
+    root.name = accepted.root_plan[0];
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.size = length;
+    fixture.feed(3U, MessageKind::RootStart, remote_exec::wire::encode(root));
+    fixture.feed(3U, MessageKind::EntryStart, remote_exec::wire::encode(entry));
+    fixture.drain_work();
+    std::atomic<std::size_t> credited(0U);
+    on_loop(fixture.loop, [&]() {
+        fixture.consumed = [&](std::uint32_t id, std::size_t count) {
+            TEST_ASSERT(id == 3U);
+            credited.fetch_add(count);
+        };
+    });
+    const std::string contents(length, 'i');
+    std::size_t sent = 0U, at = 0U, frame_at = 0U;
+    std::vector<std::uint8_t> frame;
+    auto send_available = [&]() {
+        if (frame_at == frame.size()) {
+            const auto count = std::min<std::size_t>(256U * 1024U, length - at);
+            frame = request_frame(MessageKind::RawData, contents.substr(at, count));
+            frame_at = 0U;
+            at += count;
+        }
+        const auto available = remote_exec::mux::YAMUX_INITIAL_WINDOW + credited.load() - sent;
+        const auto count = std::min<std::size_t>(available, frame.size() - frame_at);
+        if (!count)
+            return false;
+        on_loop(fixture.loop, [&]() {
+            fixture.session->on_stream_data(
+                3U,
+                OwnedBytes(
+                    std::vector<std::uint8_t>(
+                        frame.begin() + frame_at,
+                        frame.begin() + frame_at + count
+                    )
+                )
+            );
+        });
+        frame_at += count;
+        sent += count;
+        return true;
+    };
+    {
+        PoolGate slow(fixture.pool, 1U);
+        TEST_ASSERT(send_available());
+        on_loop(fixture.loop, []() {});
+        TEST_ASSERT(sent == remote_exec::mux::YAMUX_INITIAL_WINDOW);
+        TEST_ASSERT(credited.load() == 0U);
+        TEST_ASSERT(!send_available());
+        TEST_ASSERT(fixture.resets.load() == 0U);
+    }
+    while (at < length || frame_at < frame.size()) {
+        if (!send_available())
+            fixture.drain_work();
+    }
+    fixture.drain_work();
+    fixture
+        .feed(3U, MessageKind::EntryEnd, remote_exec::wire::encode(remote_exec::wire::EntryEnd()));
+    fixture.feed(
+        3U,
+        MessageKind::TransferComplete,
+        remote_exec::wire::encode(remote_exec::wire::TransferComplete())
+    );
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TransferComplete);
+    fixture.drain_work();
+    TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "destination") == contents);
+    TEST_ASSERT(credited.load() >= sent);
+    TEST_ASSERT(fixture.resets.load() == 0U);
+}
+
 void run_transfer_lifecycle_tests() {
     {
         std::vector<remote_exec::wire::TransferWarning> warnings;
@@ -381,4 +489,5 @@ void run_transfer_lifecycle_tests() {
     test_transfer_queued_work_checks_connection_lease();
     test_transfer_export_backpressure_waits_for_writable_without_timer();
     test_transfer_fin_and_late_events_follow_the_installed_handler();
+    test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
 }

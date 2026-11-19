@@ -269,6 +269,30 @@ void send_fixture(
     const std::string& body
 );
 
+// Shared large-message sender: the receiver must release real yamux credit
+// while parsing/consuming input; application frames may exceed one window.
+inline void send_windowed_frame(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream,
+    const std::vector<std::uint8_t>& frame
+) {
+    for (std::size_t sent = 0U; sent < frame.size();) {
+        const auto available = client.send_window(stream);
+        if (!available) {
+            Event writable;
+            TEST_ASSERT(
+                wait_event(client, fd, EventType::StreamWritable, stream, 3000U, &writable)
+            );
+            continue;
+        }
+        const auto take = std::min<std::size_t>(available, frame.size() - sent);
+        TEST_ASSERT(client.write_stream(stream, frame.data() + sent, take));
+        sent += take;
+        pump(client, fd);
+    }
+}
+
 template <typename T>
 void send_tlv(
     Connection& client,
@@ -308,20 +332,7 @@ inline void send_file_write(
             MessageKind::RawData,
             std::vector<std::uint8_t>(content.begin() + offset, content.begin() + offset + count)
         );
-        for (std::size_t sent = 0U; sent < frame.size();) {
-            const auto available = client.send_window(stream_id);
-            if (!available) {
-                Event writable;
-                TEST_ASSERT(
-                    wait_event(client, fd, EventType::StreamWritable, stream_id, 3000U, &writable)
-                );
-                continue;
-            }
-            const auto take = std::min<std::size_t>(available, frame.size() - sent);
-            TEST_ASSERT(client.write_stream(stream_id, frame.data() + sent, take));
-            sent += take;
-            pump(client, fd);
-        }
+        send_windowed_frame(client, fd, stream_id, frame);
         offset += count;
     }
     TEST_ASSERT(client.finish_stream(stream_id));
@@ -503,20 +514,7 @@ inline void send_exec_write(
             MessageKind::RawData,
             std::vector<std::uint8_t>(request.chars.begin() + at, request.chars.begin() + at + size)
         );
-        for (std::size_t sent = 0U; sent < frame.size();) {
-            const auto credit = client.send_window(stream);
-            if (!credit) {
-                Event writable;
-                TEST_ASSERT(
-                    wait_event(client, fd, EventType::StreamWritable, stream, 3000U, &writable)
-                );
-                continue;
-            }
-            const auto take = std::min<std::size_t>(credit, frame.size() - sent);
-            TEST_ASSERT(client.write_stream(stream, frame.data() + sent, take));
-            sent += take;
-            pump(client, fd);
-        }
+        send_windowed_frame(client, fd, stream, frame);
         at += size;
     }
     TEST_ASSERT(client.finish_stream(stream));

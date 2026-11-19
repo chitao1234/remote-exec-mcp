@@ -53,13 +53,9 @@ void add_partial(
     error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
 }
 
-struct TransferFrame {
-    remote_exec::contract::MessageKind kind;
-    OwnedBytes bytes;
-    bool terminal;
-};
+using TransferFrame = PendingSend;
 TransferFrame frame(EncodedMessage message, std::uint16_t minor, bool terminal) {
-    return {message.kind(), message.take_envelope(minor), terminal};
+    return {message.take_envelope(minor), terminal};
 }
 struct TransferResult {
     enum class Kind { Progress, Ready, Accepted, Output, Terminal, Failed, PeerError };
@@ -189,7 +185,14 @@ private:
             finalizer();
             return;
         }
-        pool->when_available([self, work]() { self->dispatch(work); });
+        const std::weak_ptr<TransferBackend> waiting = self;
+        const std::weak_ptr<TransferWork> pending = work;
+        pool->when_available([waiting, pending]() {
+            const auto owner = waiting.lock();
+            const auto work = pending.lock();
+            if (owner && work)
+                owner->dispatch(work);
+        });
     }
     void execute(const std::shared_ptr<TransferWork>& work) {
         const auto result = std::make_shared<TransferResult>();
@@ -230,6 +233,7 @@ private:
             BasicLockGuard lock(mutex);
             work->phase = TransferWork::Phase::Complete;
         }
+        work->run = {};
         const auto done = work->done;
         loop->post([work, result, done]() { done(work, result); });
     }
@@ -270,16 +274,14 @@ struct TransferExportState {
     std::uint32_t stream_id;
     Phase phase = Phase::AwaitAccept;
     std::shared_ptr<TransferBackend> backend;
-    remote_exec::mux::EnvelopeReader input;
-    bool peer_fin = false;
-    std::unique_ptr<TransferFrame> pending;
+    std::shared_ptr<remote_exec::mux::ReceiveInput> input;
+    std::deque<PendingSend> pending;
 };
 struct TransferImportState {
     std::uint32_t stream_id;
     std::shared_ptr<TransferBackend> backend;
-    remote_exec::mux::EnvelopeReader input;
-    bool peer_fin = false;
-    std::unique_ptr<TransferFrame> pending;
+    std::shared_ptr<remote_exec::mux::ReceiveInput> input;
+    std::deque<PendingSend> pending;
 };
 
 void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBytes& body) {
@@ -311,6 +313,7 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
     }
     const auto state = std::make_shared<TransferExportState>();
     state->stream_id = stream_id;
+    state->input = std::move(streams_[stream_id].input);
     state->backend = std::make_shared<TransferBackend>(
         options_.pool,
         options_.loop,
@@ -350,7 +353,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = std::move(result->output);
+        if (result->output)
+            state->pending.push_back(std::move(*result->output));
         owner->pump_export(stream_id);
     };
     backend->submit(work);
@@ -383,6 +387,7 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
     }
     const auto state = std::make_shared<TransferImportState>();
     state->stream_id = stream_id;
+    state->input = std::move(streams_[stream_id].input);
     state->backend = std::make_shared<TransferBackend>(
         options_.pool,
         options_.loop,
@@ -423,37 +428,43 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = std::move(result->output);
+        if (result->output)
+            state->pending.push_back(std::move(*result->output));
         owner->pump_import(stream_id);
     };
     state->backend->submit(work);
 }
 
 void MuxSession::handle_transfer_data(std::uint32_t id, OwnedBytes data, bool exporting) {
-    remote_exec::mux::EnvelopeReader* input = nullptr;
+    std::shared_ptr<remote_exec::mux::ReceiveInput> input;
     if (exporting) {
         const auto found = transfer_exports_.find(id);
         if (found != transfer_exports_.end())
-            input = &found->second->input;
+            input = found->second->input;
     } else {
         const auto found = transfer_imports_.find(id);
         if (found != transfer_imports_.end())
-            input = &found->second->input;
+            input = found->second->input;
     }
     if (!input)
         return;
-    if (input->size() > MAX_STREAM_INPUT_BYTES
-        || data.size() > MAX_STREAM_INPUT_BYTES - input->size()) {
+    if (!input->append(std::move(data))) {
         drop_transfer(id);
         if (options_.reset)
             options_.reset(id);
         return;
     }
-    input->append(std::move(data));
-    if (exporting)
-        pump_export(id);
-    else
-        pump_import(id);
+    // One loop notification coalesces already received yamux DATA events. It
+    // never waits for a target size or for another network read.
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    options_.loop->post([weak, id, exporting]() {
+        if (const auto owner = weak.lock()) {
+            if (exporting)
+                owner->pump_export(id);
+            else
+                owner->pump_import(id);
+        }
+    });
 }
 
 void MuxSession::pump_export(std::uint32_t id) {
@@ -465,24 +476,23 @@ void MuxSession::pump_export(std::uint32_t id) {
         drop_transfer(id);
         return;
     }
-    if (state->pending) {
-        const auto sent = options_.send(id, state->pending->bytes, state->pending->terminal);
-        if (sent == MuxSendResult::Backpressured)
-            return;
-        if (sent == MuxSendResult::Closed || state->pending->terminal) {
-            drop_transfer(id);
-            return;
-        }
-        state->pending.reset();
+    const auto sent = drain_pending(state->pending, [&](OwnedBytes& bytes, bool finish) {
+        return options_.send(id, bytes, finish);
+    });
+    if (sent == PendingDrain::Backpressured)
+        return;
+    if (sent == PendingDrain::Closed || sent == PendingDrain::TerminalAccepted) {
+        drop_transfer(id);
+        return;
     }
     if (state->backend->working())
         return;
-    if (!state->input.empty()) {
+    if (!state->input->empty()) {
         process_transfer_export_input(id);
         return;
     }
     if (state->phase == TransferExportState::Phase::AwaitAccept) {
-        if (state->peer_fin) {
+        if (state->input->peer_fin()) {
             send_error(
                 id,
                 remote_exec::contract::ErrorKind::InvalidInput,
@@ -494,6 +504,9 @@ void MuxSession::pump_export(std::uint32_t id) {
         }
         return;
     }
+    const auto queued = options_.queued_bytes ? options_.queued_bytes(id) : 0U;
+    if (!source_can_advance(state->pending.empty(), state->backend->working(), queued))
+        return;
     const auto work = std::make_shared<TransferWork>();
     work->run = [](TransferBackend& backend, TransferResult& result) {
         transfer_stream::ExportStep step;
@@ -566,7 +579,8 @@ void MuxSession::pump_export(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
-        state->pending = std::move(result->output);
+        if (result->output)
+            state->pending.push_back(std::move(*result->output));
         owner->pump_export(id);
     };
     state->backend->submit(work);
@@ -578,19 +592,21 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
         return;
     const auto state = found->second;
     const auto batch = std::make_shared<std::vector<remote_exec::mux::Envelope>>();
+    std::size_t input_bytes = 0U;
     remote_exec::mux::EnvelopeStatus status = remote_exec::mux::EnvelopeStatus::Ok;
     while (batch->size() < 32U) {
         remote_exec::mux::Envelope message;
-        status = state->input.next(protocol_minor_, &message);
+        status = state->input->next(protocol_minor_, &message);
         if (status != remote_exec::mux::EnvelopeStatus::Ok)
             break;
+        input_bytes += message.wire_bytes;
         batch->push_back(std::move(message));
     }
-    const bool eof = state->peer_fin;
+    const bool eof = state->input->peer_fin();
     if (batch->empty() && status == remote_exec::mux::EnvelopeStatus::Truncated && !eof)
         return;
     const bool malformed = status == remote_exec::mux::EnvelopeStatus::Invalid;
-    const bool incomplete = eof && !state->input.empty();
+    const bool incomplete = eof && !state->input->empty();
     const bool awaiting = state->phase == TransferExportState::Phase::AwaitAccept;
     const auto work = std::make_shared<TransferWork>();
     work->run = [batch,
@@ -636,7 +652,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
     };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferExportState> weak_state = state;
-    work->done = [weak, weak_state, id](
+    work->done = [weak, weak_state, id, input_bytes](
                      const std::shared_ptr<TransferWork>& work,
                      const std::shared_ptr<TransferResult>& result
                  ) {
@@ -644,6 +660,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        state->input->complete(input_bytes);
         if (result->kind == TransferResult::Kind::PeerError) {
             owner->drop_transfer(id);
             return;
@@ -651,7 +668,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
         if (result->kind == TransferResult::Kind::Accepted)
             state->phase = TransferExportState::Phase::Streaming;
         if (result->output)
-            state->pending = std::move(result->output);
+            state->pending.push_back(std::move(*result->output));
         owner->pump_export(id);
     };
     state->backend->submit(work);
@@ -666,17 +683,16 @@ void MuxSession::pump_import(std::uint32_t id) {
         drop_transfer(id);
         return;
     }
-    if (state->pending) {
-        const auto sent = options_.send(id, state->pending->bytes, state->pending->terminal);
-        if (sent == MuxSendResult::Backpressured)
-            return;
-        if (sent == MuxSendResult::Closed || state->pending->terminal) {
-            drop_transfer(id);
-            return;
-        }
-        state->pending.reset();
+    const auto sent = drain_pending(state->pending, [&](OwnedBytes& bytes, bool finish) {
+        return options_.send(id, bytes, finish);
+    });
+    if (sent == PendingDrain::Backpressured)
+        return;
+    if (sent == PendingDrain::Closed || sent == PendingDrain::TerminalAccepted) {
+        drop_transfer(id);
+        return;
     }
-    if (!state->backend->working() && (!state->input.empty() || state->peer_fin))
+    if (!state->backend->working() && (!state->input->empty() || state->input->peer_fin()))
         process_transfer_import_input(id);
 }
 void MuxSession::process_transfer_import_input(std::uint32_t id) {
@@ -684,20 +700,24 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
     if (found == transfer_imports_.end())
         return;
     const auto state = found->second;
-    const auto batch = std::make_shared<std::vector<remote_exec::mux::Envelope>>();
+    const auto batch = std::make_shared<std::vector<remote_exec::mux::EnvelopePiece>>();
+    std::size_t input_bytes = 0U;
+    std::size_t data_bytes = 0U;
     remote_exec::mux::EnvelopeStatus status = remote_exec::mux::EnvelopeStatus::Ok;
-    while (batch->size() < 32U) {
-        remote_exec::mux::Envelope message;
-        status = state->input.next(protocol_minor_, &message);
+    while (batch->size() < 32U && data_bytes < 256U * 1024U) {
+        remote_exec::mux::EnvelopePiece message;
+        status = state->input->next_data(protocol_minor_, 256U * 1024U - data_bytes, &message);
         if (status != remote_exec::mux::EnvelopeStatus::Ok)
             break;
+        input_bytes += message.wire_bytes;
+        data_bytes += message.body.size();
         batch->push_back(std::move(message));
     }
-    const bool eof = state->peer_fin;
+    const bool eof = state->input->peer_fin();
     if (batch->empty() && status == remote_exec::mux::EnvelopeStatus::Truncated && !eof)
         return;
     const bool malformed = status == remote_exec::mux::EnvelopeStatus::Invalid;
-    const bool trailing = !state->input.empty();
+    const bool trailing = !state->input->empty();
     const bool incomplete = eof && status == remote_exec::mux::EnvelopeStatus::Truncated;
     const auto work = std::make_shared<TransferWork>();
     work->run = [batch,
@@ -718,9 +738,11 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                 backend.writer->begin_entry(
                     decode_body<remote_exec::contract::MessageKind::EntryStart>(body, backend.minor)
                 );
-            else if (kind == remote_exec::contract::MessageKind::RawData)
+            else if (kind == remote_exec::contract::MessageKind::RawData) {
+                if (message.first)
+                    backend.writer->validate_data_length(message.body_length);
                 backend.writer->data(body);
-            else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
+            } else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
                 (
                     void
                 )decode_body<remote_exec::contract::MessageKind::EntryEnd>(body, backend.minor);
@@ -771,7 +793,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
     };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferImportState> weak_state = state;
-    work->done = [weak, weak_state, id](
+    work->done = [weak, weak_state, id, input_bytes](
                      const std::shared_ptr<TransferWork>& work,
                      const std::shared_ptr<TransferResult>& result
                  ) {
@@ -779,8 +801,9 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        state->input->complete(input_bytes);
         if (result->output)
-            state->pending = std::move(result->output);
+            state->pending.push_back(std::move(*result->output));
         owner->pump_import(id);
     };
     state->backend->submit(work);
@@ -801,12 +824,12 @@ void MuxSession::drop_transfer(std::uint32_t id) {
 void MuxSession::close_transfer_input(std::uint32_t id) {
     const auto exported = transfer_exports_.find(id);
     if (exported != transfer_exports_.end()) {
-        exported->second->peer_fin = true;
+        exported->second->input->finish_input();
         pump_export(id);
     }
     const auto imported = transfer_imports_.find(id);
     if (imported != transfer_imports_.end()) {
-        imported->second->peer_fin = true;
+        imported->second->input->finish_input();
         pump_import(id);
     }
 }

@@ -1375,17 +1375,57 @@ void test_transcript_sink_over_mux() {
     TEST_ASSERT(kind == MessageKind::Error);
     TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello");
 
+    // A complete append is one atomic store operation even when its body is
+    // larger than native credit. Assembly must not wait for a final worker to
+    // release the first window, or publish a partial append while assembling.
+    const std::string large(1024U * 1024U + 11U, 'a');
+    remote_exec::wire::TranscriptAppendHeader append;
+    append.from_offset = 5U;
+    append.length = large.size();
+    send_tlv(client, client_fd, sink, MessageKind::TranscriptAppendHeader, append);
+    send_windowed_frame(client, client_fd, sink, request_frame(MessageKind::RawData, large));
+    TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::TranscriptAck);
+    TEST_ASSERT(
+        decode_tlv<remote_exec::wire::TranscriptAck>(body).through_offset == 5U + large.size()
+    );
+    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello" + large);
+
+    // A large finite metadata request uses the same assembly admission, while
+    // its ordinary typed error remains isolated from the live sink stream.
+    std::uint32_t large_metadata = 0U;
+    TEST_ASSERT(client.open_stream(&large_metadata));
+    remote_exec::wire::FileEditRequest missing;
+    missing.path = "missing-large-metadata";
+    missing.old_string = std::string(512U * 1024U, 'z');
+    missing.new_string = "replacement";
+    missing.max_bytes = 1024U * 1024U;
+    send_windowed_frame(
+        client,
+        client_fd,
+        large_metadata,
+        remote_exec::mux::encode_envelope(
+            MessageKind::FileEditRequest,
+            remote_exec::id_tlv::encode(missing, 0U)
+        )
+    );
+    TEST_ASSERT(client.finish_stream(large_metadata));
+    pump(client, client_fd);
+    TEST_ASSERT(read_one(client, client_fd, large_metadata, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    native_ping(client, client_fd, 88U);
+
     send_fixture(
         client,
         client_fd,
         sink,
         MessageKind::TranscriptSeal,
-        remote_exec::wire::encode(test_exec::seal(5U)).dump()
+        remote_exec::wire::encode(test_exec::seal(5U + large.size())).dump()
     );
     Event closed;
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
 
-    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello");
+    TEST_ASSERT(read_text_file(test_fs::path(transcript_path)) == "hello" + large);
 
     loop.post([&service, &loop]() {
         service.close_all();
@@ -4174,6 +4214,12 @@ void test_transcript_quota_details_over_mux() {
 
 int main(int argc, char** argv) {
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--receive-input") {
+        test_transcript_sink_over_mux();
+        run_file_write_stream_tests();
+        test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--exec-input") {
         test_finite_exec_input_over_mux();
         return 0;

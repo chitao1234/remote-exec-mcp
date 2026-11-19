@@ -14,6 +14,7 @@
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/logging.h"
+#include "core/worker_notify.h"
 #include "exec/exec_service.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
@@ -79,10 +80,10 @@ struct ExecStartup {
     Phase phase;
 };
 
-struct ExecPendingFrame {
-    OwnedBytes bytes;
+struct ExecPendingFrame : PendingSend {
+    ExecPendingFrame(OwnedBytes bytes, std::uint64_t next, bool finish)
+        : PendingSend(std::move(bytes), finish), next_offset(next) {}
     std::uint64_t next_offset;
-    remote_exec::contract::MessageKind kind;
 };
 struct ExecPumpResult {
     ExecReplayLog::Snapshot snapshot;
@@ -107,7 +108,7 @@ struct ExecAttachState {
     std::shared_ptr<ExecPumpResult> pump;
     std::shared_ptr<ExecProgressWork> progress;
     std::shared_ptr<ExecObservedSnapshot> observed;
-    remote_exec::mux::EnvelopeReader input;
+    std::shared_ptr<remote_exec::mux::ReceiveInput> input;
     std::deque<ExecPendingFrame> pending;
     std::shared_ptr<ExecStartup> startup;
 };
@@ -146,7 +147,8 @@ ExecPumpResult compute_exec_pump(
     result.snapshot = output->snapshot();
     auto cursor = from_offset;
     auto frame = [&](EncodedMessage message, std::uint64_t offset) {
-        result.frames.push_back({message.take_envelope(minor), offset, message.kind()});
+        const bool terminal = message.kind() == remote_exec::contract::MessageKind::ExecTerminal;
+        result.frames.emplace_back(message.take_envelope(minor), offset, terminal);
     };
     if (include_replay) {
         remote_exec::wire::ReplayInfo replay;
@@ -231,6 +233,7 @@ MuxSession::MuxSession(const Options& options)
     forward_options.queued_bytes = options_.queued_bytes;
     forward_options.send = options_.send;
     forward_options.reset = options_.reset;
+    forward_options.consume = options_.consume;
     forward_.reset(new MuxForwardManager(forward_options));
 }
 
@@ -250,6 +253,8 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     if (!handshake_stream_seen_) {
         handshake_stream_seen_ = true;
         handshake_stream_id_ = stream_id;
+        handshake_input_ =
+            std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
         return;
     }
     if (handshake_ != Handshake::Active) {
@@ -260,6 +265,8 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     }
     assert(stream_role(stream_id) == StreamRole::None);
     streams_[stream_id] = StreamState();
+    streams_[stream_id].input =
+        std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
     if (options_.loop != nullptr) {
         const std::weak_ptr<MuxSession> weak = shared_from_this();
         rpc_timers_[stream_id] = options_.loop->add_timer(
@@ -298,25 +305,16 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_
     on_stream_data(stream_id, OwnedBytes(std::move(data)));
 }
 
-void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* defer_credit) {
+void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
     if (closed_) {
         return;
     }
     const auto role = stream_role(stream_id);
     if (role == StreamRole::Control) {
-        if (handshake_input_.size() > MAX_STREAM_INPUT_BYTES
-            || data.size() > MAX_STREAM_INPUT_BYTES - handshake_input_.size()) {
-            send_error(
-                stream_id,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "mux control envelope is too large",
-                false
-            );
+        if (!handshake_input_->append(std::move(data))) {
             request_close();
             return;
         }
-        handshake_input_.append(std::move(data));
         process_handshake_stream();
         return;
     }
@@ -353,23 +351,19 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* 
 
     StreamState& stream = streams_.find(stream_id)->second;
     if (stream.exec_input) {
-        if (defer_credit)
-            *defer_credit = true;
         append_exec_input(stream_id, std::move(data));
         return;
     }
     if (stream.file_write) {
-        if (defer_credit)
-            *defer_credit = true;
-        // The write handler keeps its incremental reader, worker and credits.
         append_file_write(stream_id, std::move(data));
         return;
     }
     if (stream.handled && !stream.startup) {
+        if (options_.consume)
+            options_.consume(stream_id, data.size());
         return;
     }
-    if (stream.input.size() > MAX_STREAM_INPUT_BYTES
-        || data.size() > MAX_STREAM_INPUT_BYTES - stream.input.size()) {
+    if (!stream.input->append(std::move(data))) {
         cancel_rpc_timer(stream_id);
         send_error(
             stream_id,
@@ -381,10 +375,8 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data, bool* 
         streams_.erase(stream_id);
         return;
     }
-    const auto event_bytes = data.size();
-    stream.input.append(std::move(data));
     if (!stream.handled)
-        process_request_stream(stream_id, event_bytes, defer_credit);
+        process_request_stream(stream_id);
 }
 
 void MuxSession::on_stream_closed(std::uint32_t stream_id) {
@@ -393,7 +385,7 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
     }
     switch (stream_role(stream_id)) {
     case StreamRole::Control:
-        if (handshake_ != Handshake::Active || !handshake_input_.empty())
+        if (handshake_ != Handshake::Active || (handshake_input_ && !handshake_input_->empty()))
             request_close();
         return;
     case StreamRole::Forward:
@@ -405,7 +397,7 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         return;
     case StreamRole::Exec: {
         const auto state = exec_attaches_.find(stream_id)->second;
-        if (!state->input.empty() && options_.reset)
+        if (!state->input->empty() && options_.reset)
             options_.reset(stream_id);
         drop_exec_attach(stream_id);
         return;
@@ -517,7 +509,7 @@ void MuxSession::on_connection_closed() {
     streams_.clear();
     while (!replies_.empty())
         cancel_replies(replies_.begin()->first);
-    handshake_input_.clear();
+    handshake_input_.reset();
     if (forward_) {
         forward_->close();
         forward_.reset();
@@ -535,7 +527,7 @@ bool MuxSession::hello_complete() const {
 void MuxSession::process_handshake_stream() {
     for (;;) {
         remote_exec::mux::Envelope message;
-        const auto status = handshake_input_.next(protocol_minor_, &message);
+        const auto status = handshake_input_->next(protocol_minor_, &message);
         const auto kind = message.kind;
         auto& body = message.body;
         if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
@@ -553,6 +545,7 @@ void MuxSession::process_handshake_stream() {
             return;
         }
 
+        handshake_input_->complete(message.wire_bytes);
         if (handshake_ == Handshake::Hello) {
             if (kind != remote_exec::contract::MessageKind::Hello) {
                 request_close();
@@ -795,26 +788,18 @@ void MuxSession::cancel_forward_request(std::uint32_t stream_id) {
     }
 }
 
-void MuxSession::process_request_stream(
-    std::uint32_t stream_id,
-    std::size_t event_bytes,
-    bool* defer_credit
-) {
-    std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
-    if (it == streams_.end() || it->second.handled) {
+void MuxSession::process_request_stream(std::uint32_t stream_id) {
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end() || it->second.handled)
         return;
-    }
-    StreamState& stream = it->second;
-
+    const auto input = it->second.input;
     remote_exec::mux::Envelope message;
-    const auto status = stream.input.next(protocol_minor_, &message);
-    const auto kind = message.kind;
-    auto& body = message.body;
-    if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
+    const auto status = input->next(protocol_minor_, &message);
+    if (status == remote_exec::mux::EnvelopeStatus::Truncated)
         return;
-    }
     cancel_rpc_timer(stream_id);
     if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+        input->clear();
         send_error(
             stream_id,
             remote_exec::contract::ErrorKind::InvalidInput,
@@ -825,72 +810,54 @@ void MuxSession::process_request_stream(
         streams_.erase(stream_id);
         return;
     }
-
+    input->complete(message.wire_bytes);
+    const auto kind = message.kind;
+    auto& body = message.body;
     if (kind == remote_exec::contract::MessageKind::ForwardDial) {
-        auto leftover = stream.input.take_remaining();
-        streams_.erase(it);
-
         remote_exec::wire::ForwardDial dial;
-        std::string decode_error;
+        std::string error;
         if (!decode_message<remote_exec::contract::MessageKind::ForwardDial>(
                 body,
                 &dial,
                 protocol_minor_,
-                &decode_error
+                &error
             )
             || !forward_) {
-            if (options_.reset) {
+            if (options_.reset)
                 options_.reset(stream_id);
-            }
+            streams_.erase(stream_id);
             return;
         }
-
-        forward_->on_dial(stream_id, dial);
-        if (!leftover.empty()) {
-            forward_->on_stream_data(stream_id, std::move(leftover));
-        }
+        streams_.erase(stream_id);
+        forward_->on_dial(stream_id, dial, input);
         return;
     }
-
-    stream.handled = true;
-    auto leftover = stream.input.take_remaining();
+    it->second.handled = true;
     if (kind == remote_exec::contract::MessageKind::ExecWriteStart) {
-        if (defer_credit)
-            *defer_credit = true;
-        const auto start_credit = event_bytes - std::min(event_bytes, leftover.size());
-        dispatch_exec_input(stream_id, body, std::move(leftover), event_bytes, start_credit);
+        dispatch_exec_input(stream_id, body);
         return;
     }
     if (kind == remote_exec::contract::MessageKind::FileWriteStart) {
-        if (defer_credit)
-            *defer_credit = true;
-        const auto start_credit = event_bytes - std::min(event_bytes, leftover.size());
-        dispatch_file_write(stream_id, body, std::move(leftover), event_bytes, start_credit);
+        dispatch_file_write(stream_id, body);
         return;
     }
     dispatch_request(stream_id, kind, std::move(body));
-    // A preface and the next envelope may share a yamux DATA frame. Transfer
-    // the suffix to the installed stream handler rather than discarding it.
-    const auto installed = stream_role(stream_id);
-    if (!leftover.empty()) {
-        switch (installed) {
-        case StreamRole::Request: {
-            const auto starting = streams_.find(stream_id);
-            if (starting->second.startup)
-                starting->second.input.append(std::move(leftover));
-            break;
-        }
-        case StreamRole::Export:
-        case StreamRole::Import:
-        case StreamRole::Transcript:
-        case StreamRole::Exec:
-            on_stream_data(stream_id, std::move(leftover));
-            break;
-        case StreamRole::None:
-        case StreamRole::Control:
-        case StreamRole::Forward:
-            break;
-        }
+    // The installed owner retains this same queue, including a coalesced suffix.
+    switch (stream_role(stream_id)) {
+    case StreamRole::Export:
+        pump_export(stream_id);
+        break;
+    case StreamRole::Import:
+        pump_import(stream_id);
+        break;
+    case StreamRole::Transcript:
+        process_transcript_sink(stream_id);
+        break;
+    case StreamRole::Exec:
+        process_exec_attach_input(stream_id);
+        break;
+    default:
+        break;
     }
 }
 
@@ -1044,7 +1011,7 @@ void MuxSession::dispatch_typed_rpc(
                     return;
                 const auto source = result->take_producer();
                 if (source) {
-                    self->replies_[stream_id].emplace_back(OwnedBytes(), false, source);
+                    self->replies_[stream_id].source = source;
                     self->flush_replies(stream_id);
                 } else {
                     self->cancel_rpc_timer(stream_id);
@@ -1189,15 +1156,17 @@ void MuxSession::dispatch_exec_attach(
     state->daemon_session_id = attach.daemon_session_id;
     state->output = output;
     state->next_offset = attach.from_offset;
+    state->input = std::move(streams_[stream_id].input);
     streams_.erase(stream_id);
     exec_attaches_[stream_id] = state;
 
     remote_exec::wire::ExecControlResponse opened;
     opened.daemon_session_id = attach.daemon_session_id;
     opened.daemon_instance_id = options_.metadata->daemon_instance_id;
-    send_stream(
-        stream_id,
-        encode_message<remote_exec::contract::MessageKind::ExecOpened>(opened, protocol_minor_),
+    state->pending.emplace_back(
+        encode_message<remote_exec::contract::MessageKind::ExecOpened>(opened, protocol_minor_)
+            .take_envelope(protocol_minor_),
+        state->next_offset,
         false
     );
     begin_exec_output(state);
@@ -1229,7 +1198,7 @@ void MuxSession::begin_exec_output(const std::shared_ptr<ExecAttachState>& state
             self->pump_exec_attach(held->stream_id);
         });
     });
-    pump_exec_attach(state->stream_id);
+    flush_exec_output(state);
 }
 void MuxSession::on_stream_writable(std::uint32_t stream_id) {
     if (closed_)
@@ -1260,27 +1229,18 @@ void MuxSession::on_stream_writable(std::uint32_t stream_id) {
 }
 
 void MuxSession::flush_exec_output(const std::shared_ptr<ExecAttachState>& state) {
-    // A blocked ExecOpened still owns the first bytes on this stream. Only a
-    // writable notification retries it; source output must not overtake it.
-    if (replies_.count(state->stream_id))
+    const auto result = drain_pending(
+        state->pending,
+        [&](OwnedBytes& bytes, bool finish) {
+            return options_.send(state->stream_id, bytes, finish);
+        },
+        [&](const ExecPendingFrame& frame) { state->next_offset = frame.next_offset; }
+    );
+    if (result == PendingDrain::Backpressured)
         return;
-    while (!state->pending.empty()) {
-        auto& frame = state->pending.front();
-        const bool terminal = frame.kind == remote_exec::contract::MessageKind::ExecTerminal
-                              || frame.kind == remote_exec::contract::MessageKind::ExecReadFailure;
-        const auto result = options_.send(state->stream_id, frame.bytes, terminal);
-        if (result == MuxSendResult::Backpressured)
-            return;
-        if (result == MuxSendResult::Closed) {
-            drop_exec_attach(state->stream_id);
-            return;
-        }
-        state->next_offset = frame.next_offset;
-        state->pending.pop_front();
-        if (terminal) {
-            drop_exec_attach(state->stream_id);
-            return;
-        }
+    if (result == PendingDrain::Closed || result == PendingDrain::TerminalAccepted) {
+        drop_exec_attach(state->stream_id);
+        return;
     }
     pump_exec_attach(state->stream_id);
 }
@@ -1289,7 +1249,8 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
     if (found == exec_attaches_.end())
         return;
     const auto state = found->second;
-    if (state->startup || state->pump || !state->pending.empty())
+    const auto queued = options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U;
+    if (state->startup || !source_can_advance(state->pending.empty(), bool(state->pump), queued))
         return;
     if (state->output->discarded()) {
         drop_exec_attach(stream_id);
@@ -1345,9 +1306,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                             self->protocol_minor_
                         );
                     state->pending.push_back(
-                        {message.take_envelope(self->protocol_minor_),
-                         state->next_offset,
-                         message.kind()}
+                        {message.take_envelope(self->protocol_minor_), state->next_offset, true}
                     );
                 } else
                     state->pending.swap(result->frames);
@@ -1364,15 +1323,15 @@ void MuxSession::handle_exec_attach_data(std::uint32_t stream_id, OwnedBytes dat
         return;
     }
     std::shared_ptr<ExecAttachState> state = it->second;
-    if (state->input.size() > MAX_STREAM_INPUT_BYTES
-        || data.size() > MAX_STREAM_INPUT_BYTES - state->input.size()) {
+    if (state->input->size() > MAX_STREAM_INPUT_BYTES
+        || data.size() > MAX_STREAM_INPUT_BYTES - state->input->size()) {
         drop_exec_attach(stream_id);
         if (options_.reset) {
             options_.reset(stream_id);
         }
         return;
     }
-    state->input.append(std::move(data));
+    state->input->append(std::move(data));
     process_exec_attach_input(stream_id);
 }
 
@@ -1385,9 +1344,10 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
         return;
     }
     const auto state = found->second;
-    while (!state->input.empty()) {
+    while (!state->input->empty()) {
         remote_exec::mux::Envelope message;
-        const auto status = state->input.next(protocol_minor_, &message);
+        const auto status = state->input->next(protocol_minor_, &message);
+        state->input->complete(message.wire_bytes);
         const auto kind = message.kind;
         auto& body = message.body;
         if (status == remote_exec::mux::EnvelopeStatus::Truncated)
@@ -1482,24 +1442,14 @@ void MuxSession::drop_exec_attach(std::uint32_t stream_id) {
 // until its actual physical write callback returns; credit is released then.
 struct ExecInputState {
     remote_exec::wire::ExecWriteStart request;
-    remote_exec::mux::EnvelopePieceReader input;
+    remote_exec::mux::FiniteBodyInput input;
     std::shared_ptr<ExecControlWork> lease;
-    std::uint64_t received = 0U;
-    std::size_t uncredited = 0U;
     enum class Phase { Receiving, Writing, Finishing };
     Phase phase = Phase::Receiving;
-    bool peer_fin = false;
 };
 
-void MuxSession::dispatch_exec_input(
-    std::uint32_t id,
-    const OwnedBytes& body,
-    OwnedBytes remaining,
-    std::size_t event_bytes,
-    std::size_t start_credit
-) {
+void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
     const auto state = std::make_shared<ExecInputState>();
-    state->uncredited = event_bytes;
     streams_[id].exec_input = state;
     std::string error;
     if (!decode_message<remote_exec::contract::MessageKind::ExecWriteStart>(
@@ -1516,14 +1466,10 @@ void MuxSession::dispatch_exec_input(
         fail_exec_input(id, failure);
         return;
     }
-    if (!state->input.append(std::move(remaining))) {
-        remote_exec::wire::Error failure;
-        failure.kind = "invalid_input";
-        failure.code = "bad_request";
-        failure.message = "exec input is too large";
-        fail_exec_input(id, failure);
-        return;
-    }
+    state->input = remote_exec::mux::FiniteBodyInput(
+        std::move(streams_[id].input),
+        state->request.content_bytes
+    );
     const auto timeout =
         options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
@@ -1537,8 +1483,8 @@ void MuxSession::dispatch_exec_input(
     streams_[id].interest = options_.exec->open_input_async(
         state->request,
         options_.broker_owner,
-        [weak, loop, id, input, start_credit](const std::shared_ptr<ExecControlWork>& lease) {
-            loop->post([weak, id, input, lease, start_credit]() {
+        [weak, loop, id, input](const std::shared_ptr<ExecControlWork>& lease) {
+            loop->post([weak, id, input, lease]() {
                 const auto self = weak.lock();
                 const auto state = input.lock();
                 if (!self || self->closed_ || !state)
@@ -1547,9 +1493,6 @@ void MuxSession::dispatch_exec_input(
                 if (found == self->streams_.end() || found->second.exec_input != state)
                     return;
                 state->lease = lease;
-                state->uncredited -= start_credit;
-                if (self->options_.consume)
-                    self->options_.consume(id, start_credit);
                 self->process_exec_input(id);
             });
         },
@@ -1567,8 +1510,6 @@ void MuxSession::dispatch_exec_input(
                     self->fail_exec_input(id, result.error);
                     return;
                 }
-                if (self->options_.consume && state->uncredited)
-                    self->options_.consume(id, state->uncredited);
                 self->send_stream(
                     id,
                     encode_message<remote_exec::contract::MessageKind::ExecWriteResponse>(
@@ -1586,8 +1527,7 @@ void MuxSession::dispatch_exec_input(
 }
 void MuxSession::append_exec_input(std::uint32_t id, OwnedBytes bytes) {
     const auto state = streams_.find(id)->second.exec_input;
-    state->uncredited += bytes.size();
-    if (!state->input.append(std::move(bytes))) {
+    if (!state->input.owner()->append(std::move(bytes))) {
         remote_exec::wire::Error error;
         error.kind = "invalid_input";
         error.code = "bad_request";
@@ -1605,39 +1545,25 @@ void MuxSession::process_exec_input(std::uint32_t id) {
     if (!state || !state->lease || state->phase != ExecInputState::Phase::Receiving)
         return;
     remote_exec::mux::EnvelopePiece piece;
-    const auto status = state->input.next(protocol_minor_, 64U * 1024U, &piece);
-    const auto fail = [&](const std::string& text) {
+    const auto step = state->input.next(protocol_minor_, 64U * 1024U, &piece);
+    using Step = remote_exec::mux::FiniteBodyInput::Step;
+    if (step == Step::Waiting)
+        return;
+    if (step == Step::Invalid) {
         remote_exec::wire::Error error;
         error.kind = "invalid_input";
         error.code = "bad_request";
-        error.message = text;
+        error.message = "invalid or truncated exec input";
         fail_exec_input(id, error);
-    };
-    if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
-        fail("invalid exec input envelope");
         return;
     }
-    if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
-        if (!state->peer_fin)
-            return;
-        if (state->input.pending() || state->received != state->request.content_bytes) {
-            fail("exec input ended before its declared content");
-            return;
-        }
+    if (step == Step::End) {
         state->phase = ExecInputState::Phase::Finishing;
         options_.exec->finish_input_async(state->lease);
         return;
     }
-    if (piece.kind != remote_exec::contract::MessageKind::RawData
-        || (piece.first && piece.body_length > state->request.content_bytes - state->received)) {
-        fail("exec input exceeds its declared length or has unexpected frame");
-        return;
-    }
-    state->received += piece.body.size();
     if (piece.body.empty()) {
-        state->uncredited -= piece.wire_bytes;
-        if (options_.consume)
-            options_.consume(id, piece.wire_bytes);
+        state->input.owner()->complete(piece.wire_bytes);
         const std::weak_ptr<MuxSession> weak = shared_from_this();
         options_.loop->post([weak, id]() {
             if (const auto self = weak.lock())
@@ -1668,9 +1594,7 @@ void MuxSession::process_exec_input(std::uint32_t id) {
                 if (found == self->streams_.end() || found->second.exec_input != state)
                     return;
                 state->phase = ExecInputState::Phase::Receiving;
-                state->uncredited -= credit;
-                if (self->options_.consume)
-                    self->options_.consume(id, credit);
+                state->input.owner()->complete(credit);
                 self->process_exec_input(id);
             });
         }
@@ -1680,7 +1604,7 @@ void MuxSession::close_exec_input(std::uint32_t id) {
     const auto found = streams_.find(id);
     if (found == streams_.end() || !found->second.exec_input)
         return;
-    found->second.exec_input->peer_fin = true;
+    found->second.exec_input->input.owner()->finish_input();
     process_exec_input(id);
 }
 void MuxSession::cancel_exec_input(std::uint32_t id) {
@@ -1694,8 +1618,8 @@ void MuxSession::fail_exec_input(std::uint32_t id, const remote_exec::wire::Erro
         return;
     cancel_exec_input(id);
     cancel_rpc_timer(id);
-    if (found->second.exec_input && options_.consume)
-        options_.consume(id, found->second.exec_input->uncredited);
+    if (found->second.exec_input && found->second.exec_input->input.owner())
+        found->second.exec_input->input.owner()->clear();
     send_wire_error(id, error);
     streams_.erase(id);
 }
@@ -1773,15 +1697,17 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
             state->input = std::move(self->streams_[stream_id].input);
             self->exec_attaches_[stream_id] = state;
             self->streams_.erase(stream_id);
-            self->send_stream(
-                stream_id,
+            state->pending.emplace_back(
                 encode_message<remote_exec::contract::MessageKind::ExecOpened>(
                     held.response,
                     self->protocol_minor_
-                ),
+                )
+                    .take_envelope(self->protocol_minor_),
+                state->next_offset,
                 false
             );
-            if (!state->input.empty())
+            self->flush_exec_output(state);
+            if (!state->input->empty())
                 self->process_exec_attach_input(stream_id);
         });
     };
@@ -1970,49 +1896,35 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
     }
     if (!options_.send)
         return;
-    auto found = replies_.find(stream_id);
-    if (found != replies_.end()) {
-        if (!found->second.back().finish)
-            found->second.push_back({std::move(encoded), finish});
+    const bool waiting = replies_.count(stream_id) != 0U;
+    auto& reply = replies_[stream_id];
+    if (!reply.pending.empty() && reply.pending.back().finish)
         return;
-    }
-    if (options_.send(stream_id, encoded, finish) == MuxSendResult::Backpressured)
-        replies_[stream_id].push_back({std::move(encoded), finish});
+    reply.pending.emplace_back(std::move(encoded), finish);
+    if (!waiting)
+        flush_replies(stream_id);
 }
 
 bool MuxSession::flush_replies(std::uint32_t stream_id) {
     const auto found = replies_.find(stream_id);
     if (found == replies_.end())
         return true;
-    auto& replies = found->second;
-    while (!replies.empty()) {
-        auto& reply = replies.front();
-        if (reply.read)
-            return false;
-        if (reply.bytes.empty() && reply.source) {
-            // Only one producer chunk is resident. The connection notifies us
-            // when its previous application chunk has drained into transport.
-            if (options_.queued_bytes && options_.queued_bytes(stream_id))
-                return false;
+    auto& reply = found->second;
+    const auto result = drain_pending(reply.pending, [&](OwnedBytes& bytes, bool finish) {
+        return options_.send(stream_id, bytes, finish);
+    });
+    if (result == PendingDrain::Backpressured)
+        return false;
+    if (result == PendingDrain::Closed || result == PendingDrain::TerminalAccepted) {
+        cancel_rpc_timer(stream_id);
+        cancel_replies(stream_id);
+        return false;
+    }
+    if (reply.source) {
+        const auto queued = options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U;
+        if (source_can_advance(reply.pending.empty(), bool(reply.read), queued))
             read_reply(stream_id);
-            return false;
-        }
-        const auto result = options_.send(stream_id, reply.bytes, reply.finish);
-        if (result == MuxSendResult::Backpressured)
-            return false;
-        if (result == MuxSendResult::Closed) {
-            cancel_rpc_timer(stream_id);
-            replies_.erase(found);
-            return false;
-        }
-        const bool finish = reply.finish;
-        if (finish) {
-            cancel_rpc_timer(stream_id);
-            replies_.erase(found);
-            return false;
-        }
-        if (!reply.source)
-            replies.pop_front();
+        return false;
     }
     replies_.erase(found);
     return true;
@@ -2020,9 +1932,9 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
 
 void MuxSession::read_reply(std::uint32_t stream_id) {
     const auto found = replies_.find(stream_id);
-    if (found == replies_.end() || found->second.empty() || !options_.pool || !options_.loop)
+    if (found == replies_.end() || !options_.pool || !options_.loop)
         return;
-    auto& reply = found->second.front();
+    auto& reply = found->second;
     if (!reply.source || reply.read)
         return;
     const auto work = std::make_shared<RpcResponseRead>();
@@ -2047,8 +1959,7 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             if (!self || self->closed_)
                 return;
             const auto found = self->replies_.find(stream_id);
-            if (found == self->replies_.end() || found->second.empty()
-                || found->second.front().read != work)
+            if (found == self->replies_.end() || found->second.read != work)
                 return;
             if (!work->failure.empty()) {
                 log_message(LOG_WARN, "mux", work->failure);
@@ -2058,10 +1969,9 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
                     self->options_.reset(stream_id);
                 return;
             }
-            auto& reply = found->second.front();
+            auto& reply = found->second;
             reply.read.reset();
-            reply.bytes = std::move(work->chunk.bytes);
-            reply.finish = work->chunk.finish;
+            reply.pending.emplace_back(std::move(work->chunk.bytes), work->chunk.finish);
             self->flush_replies(stream_id);
         });
     });
@@ -2074,20 +1984,21 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             return;
         }
         const std::weak_ptr<RpcResponseRead> pending = work;
-        options_.pool->when_available([weak, pending, stream_id, loop]() {
-            loop->post([weak, pending, stream_id]() {
+        when_available_on(
+            *options_.pool,
+            *loop,
+            pending,
+            [weak, stream_id](const std::shared_ptr<RpcResponseRead>& work) {
                 const auto self = weak.lock();
-                const auto work = pending.lock();
-                if (!self || self->closed_ || !work)
+                if (!self || self->closed_)
                     return;
                 const auto found = self->replies_.find(stream_id);
-                if (found == self->replies_.end() || found->second.empty()
-                    || found->second.front().read != work)
+                if (found == self->replies_.end() || found->second.read != work)
                     return;
-                found->second.front().read.reset();
+                found->second.read.reset();
                 self->flush_replies(stream_id);
-            });
-        });
+            }
+        );
     }
 }
 
@@ -2095,9 +2006,8 @@ void MuxSession::cancel_replies(std::uint32_t stream_id) {
     const auto found = replies_.find(stream_id);
     if (found == replies_.end())
         return;
-    for (const auto& reply : found->second)
-        if (reply.source)
-            reply.source->cancelled.store(true);
+    if (found->second.source)
+        found->second.source->cancelled.store(true);
     replies_.erase(found);
 }
 

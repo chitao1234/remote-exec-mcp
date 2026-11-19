@@ -15,6 +15,7 @@
 #include "core/stream.h"
 #include "generated/wire_types.h"
 #include "mux/mux_ownership.h"
+#include "mux/receive_input.h"
 #include "platform/socket.h"
 
 class BlockingPool;
@@ -87,6 +88,7 @@ public:
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<MuxSendResult(std::uint32_t, OwnedBytes&, bool)> send;
         std::function<void(std::uint32_t)> reset;
+        remote_exec::mux::ReceiveInput::Consume consume;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::shared_ptr<MuxForwardRegistry> registry;
     };
@@ -111,7 +113,11 @@ public:
     );
 
     // Hands an inbound ForwardDial stream to the connect side.
-    void on_dial(std::uint32_t stream_id, const remote_exec::wire::ForwardDial& dial);
+    void on_dial(
+        std::uint32_t stream_id,
+        const remote_exec::wire::ForwardDial& dial,
+        std::shared_ptr<remote_exec::mux::ReceiveInput> input = {}
+    );
     void on_stream_data(std::uint32_t stream_id, OwnedBytes data);
     void on_stream_closed(std::uint32_t stream_id);
     void on_stream_reset(std::uint32_t stream_id);

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/blocking_pool.h"
+#include "core/worker_notify.h"
 #include "mux/mux_session_io.h"
 #include "platform/deadline.h"
 #include "platform/platform.h"
@@ -63,23 +64,13 @@ struct FileWriteWork {
 // survive individual callbacks; only file/backend state crosses worker calls.
 struct FileWriteState {
     remote_exec::wire::FileWriteStart request;
-    remote_exec::mux::EnvelopePieceReader input;
+    remote_exec::mux::FiniteBodyInput input;
     std::shared_ptr<FileWriteBackend> backend;
     std::shared_ptr<FileWriteWork> work;
-    std::uint64_t received = 0U;
-    std::size_t uncredited = 0U;
-    bool peer_fin = false;
 };
 
-void MuxSession::dispatch_file_write(
-    std::uint32_t stream_id,
-    const OwnedBytes& body,
-    OwnedBytes remaining,
-    std::size_t event_bytes,
-    std::size_t start_credit
-) {
+void MuxSession::dispatch_file_write(std::uint32_t stream_id, const OwnedBytes& body) {
     const auto state = std::make_shared<FileWriteState>();
-    state->uncredited = event_bytes;
     streams_[stream_id].file_write = state;
     std::string error;
     if (!decode_message<remote_exec::contract::MessageKind::FileWriteStart>(
@@ -97,10 +88,10 @@ void MuxSession::dispatch_file_write(
         return;
     }
     state->backend = make_backend(options_.pool);
-    if (!state->input.append(std::move(remaining))) {
-        fail_file_write(stream_id, write_error("bad_request", "file write input is too large"));
-        return;
-    }
+    state->input = remote_exec::mux::FiniteBodyInput(
+        std::move(streams_[stream_id].input),
+        state->request.content_bytes
+    );
     const auto timeout =
         options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
@@ -112,7 +103,6 @@ void MuxSession::dispatch_file_write(
         }
     );
     state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Open);
-    state->work->credit = start_credit;
     run_file_write(stream_id);
 }
 
@@ -121,8 +111,7 @@ void MuxSession::append_file_write(std::uint32_t stream_id, OwnedBytes bytes) {
     if (found == streams_.end() || !found->second.file_write)
         return;
     const auto state = found->second.file_write;
-    state->uncredited += bytes.size();
-    if (!state->input.append(std::move(bytes))) {
+    if (!state->input.owner()->append(std::move(bytes))) {
         fail_file_write(stream_id, write_error("bad_request", "file write input is too large"));
         return;
     }
@@ -137,33 +126,20 @@ void MuxSession::process_incremental_file_write(std::uint32_t stream_id) {
     if (state->work)
         return;
     remote_exec::mux::EnvelopePiece piece;
-    const auto status = state->input.next(protocol_minor_, 64U * 1024U, &piece);
-    if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
-        fail_file_write(stream_id, write_error("bad_request", "invalid file write envelope"));
+    const auto step = state->input.next(protocol_minor_, 64U * 1024U, &piece);
+    using Step = remote_exec::mux::FiniteBodyInput::Step;
+    if (step == Step::Waiting)
+        return;
+    if (step == Step::Invalid) {
+        fail_file_write(
+            stream_id,
+            write_error("bad_request", "invalid or truncated file write content")
+        );
         return;
     }
-    if (status == remote_exec::mux::EnvelopeStatus::Truncated) {
-        if (!state->peer_fin)
-            return;
-        if (state->input.pending() || state->received != state->request.content_bytes) {
-            fail_file_write(
-                stream_id,
-                write_error("bad_request", "file write ended before its declared content")
-            );
-            return;
-        }
+    if (step == Step::End)
         state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Finish);
-    } else {
-        if (piece.kind != remote_exec::contract::MessageKind::RawData
-            || (piece.first
-                && piece.body_length > state->request.content_bytes - state->received)) {
-            fail_file_write(
-                stream_id,
-                write_error("bad_request", "file write content exceeds its declared length")
-            );
-            return;
-        }
-        state->received += piece.body.size();
+    else {
         state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Write);
         state->work->bytes = std::move(piece.body);
         state->work->credit = piece.wire_bytes;
@@ -252,12 +228,8 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
                     self->fail_file_write(stream_id, *work->error);
                     return;
                 }
-                if (work->credit) {
-                    assert(work->credit <= state->uncredited);
-                    state->uncredited -= work->credit;
-                    if (self->options_.consume)
-                        self->options_.consume(stream_id, work->credit);
-                }
+                if (work->credit)
+                    state->input.owner()->complete(work->credit);
                 state->work.reset();
                 if (work->response) {
                     self->cancel_rpc_timer(stream_id);
@@ -273,18 +245,20 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
             return;
         }
         const std::weak_ptr<FileWriteWork> pending = work;
-        options_.pool->when_available([weak, pending, stream_id, loop]() {
-            loop->post([weak, pending, stream_id]() {
+        when_available_on(
+            *options_.pool,
+            *loop,
+            pending,
+            [weak, stream_id](const std::shared_ptr<FileWriteWork>& work) {
                 const auto self = weak.lock();
-                const auto work = pending.lock();
-                if (!self || self->closed_ || !work)
+                if (!self || self->closed_)
                     return;
                 const auto found = self->streams_.find(stream_id);
                 if (found != self->streams_.end() && found->second.file_write
                     && found->second.file_write->work == work)
                     self->run_file_write(stream_id);
-            });
-        });
+            }
+        );
     }
 }
 
@@ -292,7 +266,7 @@ void MuxSession::close_file_write(std::uint32_t stream_id) {
     const auto found = streams_.find(stream_id);
     if (found == streams_.end() || !found->second.file_write)
         return;
-    found->second.file_write->peer_fin = true;
+    found->second.file_write->input.owner()->finish_input();
     process_incremental_file_write(stream_id);
 }
 
@@ -311,8 +285,8 @@ void MuxSession::fail_file_write(std::uint32_t stream_id, const remote_exec::wir
         return;
     cancel_file_write(stream_id);
     cancel_rpc_timer(stream_id);
-    if (found->second.file_write && options_.consume)
-        options_.consume(stream_id, found->second.file_write->uncredited);
+    if (found->second.file_write && found->second.file_write->input.owner())
+        found->second.file_write->input.owner()->clear();
     send_wire_error(stream_id, error);
     streams_.erase(stream_id);
 }

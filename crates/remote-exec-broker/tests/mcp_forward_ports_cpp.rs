@@ -20,6 +20,103 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_tcp_forward_backpressures_a_slow_destination_without_resetting_the_link() {
+    within(
+        Duration::from_secs(45),
+        "cpp_tcp_forward_backpressures_a_slow_destination_without_resetting_the_link",
+        async {
+            let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+            let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            let destination_address = destination.local_addr().unwrap();
+            const LENGTH: usize = 32 * 1024 * 1024 + 19;
+            let sink = tokio::spawn(async move {
+                let (mut stream, _) = destination.accept().await.unwrap();
+                // Reverse traffic must reach the caller while this direction
+                // deliberately does not consume any data.
+                stream.write_all(b"ready").await.unwrap();
+                paused.await.unwrap();
+                let mut buffer = [0; 64 * 1024];
+                let mut received = 0;
+                loop {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    assert!(buffer[..count].iter().all(|byte| *byte == 0x59));
+                    received += count;
+                }
+                assert_eq!(received, LENGTH);
+                stream.write_all(b"complete").await.unwrap();
+            });
+            let opened = fixture
+                .open_forward(
+                    "local",
+                    "builder-cpp",
+                    "127.0.0.1:0".into(),
+                    destination_address.to_string(),
+                    ForwardPortProtocol::Tcp,
+                )
+                .await;
+            assert!(!opened.is_error, "{}", opened.text_output());
+            let forward = &opened.structured_content["forwards"][0];
+            let forward_id = forward["forward_id"].as_str().unwrap().to_owned();
+            let mut stream = tokio::net::TcpStream::connect(
+                forward["listen_endpoint"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let mut ready = [0; 5];
+            stream.read_exact(&mut ready).await.unwrap();
+            assert_eq!(&ready, b"ready");
+            let (mut reader, mut writer) = stream.into_split();
+            let mut sending = tokio::spawn(async move {
+                let buffer = [0x59; 64 * 1024];
+                let mut remaining = LENGTH;
+                while remaining != 0 {
+                    let count = remaining.min(buffer.len());
+                    writer.write_all(&buffer[..count]).await.unwrap();
+                    remaining -= count;
+                }
+                writer.shutdown().await.unwrap();
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut sending)
+                    .await
+                    .is_err(),
+                "a paused destination must hold the sender without resetting it"
+            );
+            let control = fixture
+                .client
+                .call_tool(
+                    "exec_command",
+                    &serde_json::json!({
+                        "target": "builder-cpp",
+                        "cmd": if cfg!(windows) { "echo control-ready" } else { "printf control-ready" },
+                        "login": false,
+                        "yield_time_ms": 5000,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(!control.is_error, "{}", control.text_output());
+            assert!(control.text_output().contains("control-ready"));
+            resume.send(()).unwrap();
+            sending.await.unwrap();
+            let mut completion = Vec::new();
+            reader.read_to_end(&mut completion).await.unwrap();
+            assert_eq!(completion, b"complete");
+            sink.await.unwrap();
+            let closed = fixture.close_forward(forward_id).await;
+            assert!(!closed.is_error, "{}", closed.text_output());
+            fixture.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn broker_forwards_ports_through_real_cpp_daemon_and_handles_port_conflicts() {
     within(
         Duration::from_secs(60),

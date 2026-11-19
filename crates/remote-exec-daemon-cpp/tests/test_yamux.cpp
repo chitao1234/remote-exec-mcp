@@ -916,7 +916,10 @@ void test_noncanonical_and_overflowed_lengths() {
 
 } // namespace
 
+#include "test_receive_input.h"
+
 int main() {
+    run_receive_input_tests();
     test_short_reads_reuse_scratch_and_full_reads_move_their_backing();
     test_delayed_small_frames_do_not_pin_independent_read_slabs();
     test_mixed_read_preserves_large_payload_and_detaches_small_tail();

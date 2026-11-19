@@ -146,7 +146,8 @@ PORT_FORWARD_SRCS = \
 
 MUX_CORE_SRCS = \
 	$(SOURCE_PREFIX)src/mux/yamux.cpp \
-	$(SOURCE_PREFIX)src/mux/envelope.cpp
+	$(SOURCE_PREFIX)src/mux/envelope.cpp \
+	$(SOURCE_PREFIX)src/mux/receive_input.cpp
 
 MUX_SRCS = \
 	$(SOURCE_PREFIX)src/mux/mux_ownership.cpp \

@@ -161,6 +161,7 @@ public:
 
     void begin_root(std::uint32_t root_index, const std::string& name);
     void begin_entry(const remote_exec::wire::EntryStart& entry);
+    void validate_data_length(std::uint64_t length) const;
     void data(const std::vector<std::uint8_t>& bytes);
     void data(const OwnedBytes& bytes);
     void data(ByteView bytes);

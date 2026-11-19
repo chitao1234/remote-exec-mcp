@@ -511,13 +511,9 @@ void MuxConnection::dispatch_events() {
             }
             break;
         case remote_exec::mux::EventType::StreamData: {
-            const auto received_size = event.data.size();
-            bool defer_credit = false;
             if (session) {
-                session->on_stream_data(event.stream_id, std::move(event.data), &defer_credit);
+                session->on_stream_data(event.stream_id, std::move(event.data));
             }
-            if (!defer_credit)
-                core_.consume_stream(event.stream_id, received_size);
             break;
         }
         case remote_exec::mux::EventType::StreamClosed:
